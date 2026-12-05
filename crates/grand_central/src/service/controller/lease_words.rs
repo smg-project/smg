@@ -16,12 +16,12 @@ use crate::{
     engine::{
         decision::Decision,
         decision_slot::DecisionSlot,
-        framework::{release, Issuing, Stood},
+        framework::{admission::booked::Key, release, Issuing, Stood},
         lease_events::{self, Hearers},
         view::WorkerId,
     },
-    store::{MemoryStore, Sides, StoreSnapshot},
-    tracking::lease::{Lease, Said},
+    store::{DecodeSide, MemoryStore, Sides, StoreSnapshot},
+    tracking::lease::{Lease, LeaseId, Said, Side},
 };
 
 /// Tells the engine what was said of a lease: one function of the record
@@ -61,6 +61,11 @@ use crate::{
 /// the generation in force, whichever generation issued the lease: a
 /// send is the host's, whatever document decided it
 /// ([`Engine::dispatched_sent`](crate::engine::Engine::dispatched_sent)).
+/// A pair's decode entered them where its issue was told, under the
+/// generation then in force
+/// ([`Engine::decode_issued`](crate::engine::Engine::decode_issued)): its
+/// dispatch enters none. That issue is its first with its prefill, a
+/// decode call's, or the one a late dispatch tells again.
 /// A count that does not know the rank
 /// the report names enters it only where `listed` says the worker
 /// stands at that rank. A served controller answers by its replica's
@@ -74,7 +79,9 @@ use crate::{
 /// target of the pick tells nothing. A pair's decode side that stood
 /// chosen is told its issue first: no call issued it, and it goes out as
 /// the first pick's, dated by the read of the dispatch's frame on the
-/// store's clock.
+/// store's clock. A lease its dispatch filed again, behind the end its
+/// deadline gave it, is told each side's issue again first, by that date
+/// ([`issued_again`]).
 ///
 /// A lease's words are told by the rule a host that holds its decisions
 /// tells them by ([`lease_events::single`], [`lease_events::pair`]), over
@@ -164,25 +171,225 @@ pub(crate) fn issuing<'a>(world: &'a StoreSnapshot, lease: &Lease) -> Option<Sto
 /// by [`lease_events::pair`] over [`Sides::with_held_pair`], a side at a
 /// time. This function says which engines hear, and by which clock the
 /// issue of a decode side sent with no call is dated: the store's own, at
-/// the read of the dispatch's frame. It says nothing more.
+/// the read of the dispatch's frame.
+///
+/// It says one rule of the stages' books beside: a dispatch on a side that
+/// stood released as abandoned is a lease filed again
+/// ([`Sides::filed_again_by`]), and the issue of each side its deadline's
+/// end took is told again ahead of it ([`issued_again`]). The stages heard
+/// those sides released at the deadline, so the dispatch and the end that
+/// follow would stand in their books with no issue under them. The
+/// dispatch itself goes by the rule above, over the lease as its file
+/// holds it again. The case is read first and told out of line
+/// ([`tell_again`]): a dispatch reads the state of the side it names for
+/// it, and no other word reads one.
 fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(WorkerId, u16) -> bool) {
+    if let Some(at) = found.filed_again_by(said) {
+        return tell_again(world, found, said, at, listed);
+    }
     let hearers = Hearers {
         issuing: issuing(world, &found.record.lease),
         sends: world.spec().engine(),
         listed,
     };
+    // A request that booked its part on an admission's lines: its booking
+    // ends behind the word, at the drop of the value made below.
+    let booked = found.record.picked.booked();
+    let lease = found.record.lease.id;
     if found.decode.is_none() {
+        let _ends = booked.then(|| Unbooks(world, lease, lease_events::FIRST_POOL));
         found.with_held_single(said, |held| lease_events::single(&hearers, held, said));
         return;
     }
+    // The decode side is read behind the test, as the file found it ahead
+    // of the word: a lease whose request booked nothing reads none of it.
+    let _ends = booked.then(|| Unbooks(world, lease, ended_by(said, found.decode.as_ref())));
     let micros = |at| world.micros(at);
     found.with_held_pair(said, |held, said| {
         lease_events::pair(&hearers, held, said, micros);
     });
 }
 
-/// Tells `engine`'s stages the issue of a pair's decode side a decode call
-/// files behind the pair's first decision.
+/// Ends, at its drop, the booking of a lease whose request booked its
+/// part on an admission's lines ([`PickRecord::booked`]), on the pools it
+/// names. A controller keeps that booking under the lease's number from
+/// the filing on. The teller makes this value ahead of a word of such a
+/// lease ([`tell`]), so the booking ends behind the word.
+///
+/// A single's lease ends its one pool at every word. A dispatch entered
+/// the request in the count of sends by then, a release gave it up, and
+/// an end leaves no booking behind it. A pair's lease ends the pools its
+/// word names ([`ended_by`]). The dispatch of a side its sessions rule
+/// keeps from the profile is counted inside the word, by the admissions'
+/// own count: the side's part ends behind that count, at this drop.
+/// Ahead of that word such a decode that was issued ends its part at its
+/// own end or release, or at a release that names no side. Its decider's
+/// take-back of the issue ends it too, past this value
+/// (`decision_slots::take_back`). A stage's call that unwinds the telling
+/// ends the booking all the same.
+///
+/// The engine in force is asked. A lease of an earlier document keeps no
+/// booking there: that document's lines went with it, and a later
+/// document's never held the part.
+///
+/// [`PickRecord::booked`]: crate::store::PickRecord
+struct Unbooks<'a>(&'a StoreSnapshot, LeaseId, u8);
+
+impl Drop for Unbooks<'_> {
+    /// Cold and out of line: a lease whose request booked nothing makes
+    /// no such value.
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        let (world, lease, pools) = (self.0, self.1, self.2);
+        if let Some(admitted) = world.spec().engine().admitted() {
+            admitted.unbook(Key::Lease(lease.0), pools);
+        }
+    }
+}
+
+/// The pools on which a pair's booking ends behind `said`, a word of its
+/// lease. A dispatch ends its own side's part: a count of sends took the
+/// send, or the admissions' own count did, of a side its sessions rule
+/// keeps from the profile. An end or a release of the decode's side ends
+/// the decodes' part.
+///
+/// An end or a release of the prefill's side ends both parts, and so does
+/// a release that names no side. A decode that stood chosen leaves with
+/// its prefill, and one whose stages heard its issue ended its part at
+/// that issue. One part stays behind a word of the prefill's side: the
+/// decodes' part of a side that was issued, that its sessions rule keeps
+/// from the profile, and that still waits for its dispatch. No count took
+/// that side at its issue, so its part books on to its own dispatch, or
+/// to its own end or release. `decode` is that side as the file found it
+/// ahead of the word: its state, and the word it was filed under
+/// ([`DecodeSide::untold`]). A word of a side that a pair does not hold
+/// ends none.
+fn ended_by(said: Said, decode: Option<&DecodeSide>) -> u8 {
+    const BOTH: u8 = lease_events::FIRST_POOL | lease_events::DECODE_POOL;
+    let side = match said {
+        Said::Dispatched(dispatch, _) => {
+            return match dispatch.side {
+                Side::Prefill => lease_events::FIRST_POOL,
+                Side::Decode => lease_events::DECODE_POOL,
+                Side::Single | Side::Encode => 0,
+            };
+        }
+        Said::Completed(outcome) => Some(outcome.side),
+        Said::Released(side, _) => side,
+    };
+    match side {
+        None => BOTH,
+        Some(Side::Prefill) => {
+            let waits = decode.is_some_and(|side| side.untold && side.state.is_issued());
+            if waits {
+                lease_events::FIRST_POOL
+            } else {
+                BOTH
+            }
+        }
+        Some(Side::Decode) => lease_events::DECODE_POOL,
+        Some(Side::Single | Side::Encode) => 0,
+    }
+}
+
+/// [`tell`] for the dispatch `said` that filed its lease again
+/// ([`Sides::filed_again_by`]), read at `at`. The issue of each side its
+/// deadline's end took is told first ([`issued_again`]). The dispatch then
+/// goes by [`tell`]'s own rule, over the lease as its file holds it again:
+/// no side of that lease stands released as abandoned, so the rule comes
+/// here once for a dispatch.
+///
+/// Cold and out of line: a dispatch that found its lease on file never
+/// comes here.
+#[cold]
+#[inline(never)]
+fn tell_again(
+    world: &StoreSnapshot,
+    found: &Sides,
+    said: Said,
+    at: Instant,
+    listed: &impl Fn(WorkerId, u16) -> bool,
+) {
+    let engine = issuing(world, &found.record.lease);
+    let again = issued_again(world, engine, found, at, listed);
+    tell(world, &again, said, listed);
+}
+
+/// Tells the stages the issue of each side of a lease its dispatch filed
+/// again, and answers the lease as its file holds it ahead of that
+/// dispatch ([`Sides::issued_again`]).
+///
+/// A lease past its dispatch deadline leaves its file, and its stages hear
+/// each side released. The file remembers it for a while, and a dispatch
+/// said late files it again: each side that waited stands issued once
+/// more. Its stages hear that issue here, ahead of the dispatch, so every
+/// dispatch and every end they hear follows an issue.
+///
+/// - **Who hears** is asked as at a decode call's later issue: `engine`,
+///   what hears the lease's generation under the world ([`issuing`]), and
+///   of its stages those the side's own word names
+///   ([`lease_events::stages_hear`]). A side its sessions rule keeps from
+///   the profile is told no issue, as at its first.
+/// - **The date** is `at`, the read of the dispatch's frame, by the rule
+///   of every later issue ([`issued_later`]).
+/// - **The pick** is the file's ([`Sides::with_issues`]): the targets the
+///   record keeps, under no trace.
+/// - **The session table** hears no issue. The claim the first decision
+///   made stands through the deadline's end, which takes none back, and
+///   the dispatch settles it as any dispatch does.
+/// - **The counts of sends** in force take a pair's decode at this issue,
+///   as at its first
+///   ([`Engine::decode_issued`](crate::engine::Engine::decode_issued)):
+///   its dispatch enters none. They take it ahead of every stage here, so
+///   a stage that unwinds leaves it counted. `listed` answers for a rank
+///   a count does not know.
+///
+/// A count that still holds the side's first issue holds the decode twice,
+/// until its worker's next report or the count's time limit.
+///
+/// A stage's call that unwinds here unwinds ahead of the dispatch's own
+/// telling: no count of sends takes that dispatch, and the session table
+/// hears none of it. The rule tells a dispatch to the counts and the table
+/// ahead of its stages, so a stage that unwinds there leaves both written.
+/// Either way the lease stands on file as dispatched, and the fault is
+/// counted ([`told`]).
+fn issued_again(
+    world: &StoreSnapshot,
+    engine: Option<Stood<'_>>,
+    found: &Sides,
+    at: Instant,
+    listed: &impl Fn(WorkerId, u16) -> bool,
+) -> Sides {
+    let again = found.issued_again();
+    // The counts first, whoever hears: a stage that unwinds below leaves
+    // the decode counted, and its dispatch enters no count.
+    again.with_issues(|lease, decision| {
+        if lease.side != Side::Decode || !lease_events::stages_hear(decision, Side::Decode) {
+            return;
+        }
+        if let Some(target) = lease_events::decode_target(decision) {
+            let issued = Lease {
+                issued_micros: world.micros(at),
+                ..*lease
+            };
+            let counts = world.spec().engine();
+            counts.decode_issued(&issued, &target, || listed(target.id, target.dp_rank));
+        }
+    });
+    if let Some(engine) = engine {
+        again.with_issues(|lease, decision| {
+            if lease_events::stages_hear(decision, lease.side) {
+                issued_later(world, engine, lease, decision, at);
+            }
+        });
+    }
+    again
+}
+
+/// Tells `engine`'s stages an issue the store files behind a lease's first
+/// decision: of a pair's decode side a decode call files, and of each side
+/// of a lease a late dispatch files again ([`issued_again`]).
 ///
 /// One rule dates an issue: the instant the store files the side, on the
 /// store's own clock. A side filed in its decision bears that decision's
@@ -192,7 +399,8 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// dated `at`, the decider's read at the call. At the dispatch that sends
 /// the side with no call the engine's rule tells it
 /// ([`lease_events::pair`]), dated by the read of that dispatch's frame on
-/// the same clock ([`tell`]).
+/// the same clock ([`tell`]). A side filed again is told here too, dated
+/// by the read of the dispatch's frame that filed it.
 /// The lease on file keeps the instant of the pair's first decision for
 /// its other words.
 ///
@@ -200,6 +408,10 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// its newest as a clock that went back, and ends what it passed. So a
 /// later issue bears neither the instant of that first decision nor the
 /// date a gateway gives a dispatch.
+///
+/// Inline at each caller: a decode call tells its issue here at each
+/// decision, whatever other caller tells one.
+#[inline(always)]
 pub(crate) fn issued_later(
     world: &StoreSnapshot,
     engine: Stood<'_>,

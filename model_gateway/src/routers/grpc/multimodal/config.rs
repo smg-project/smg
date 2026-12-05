@@ -1,18 +1,27 @@
 //! Multimodal model configuration: the shared config-file registry and the
 //! per-router component bundle (media connector + model registry).
 
-use std::{collections::HashMap, fmt, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
 use llm_multimodal::{
     registry::{ModelRegistryError, RegistryResult},
+    vision::processors::step3_vl::INCLUSIVE_WINDOW_KEY,
     AudioPreProcessor, EncoderDtype, MediaConnector, MediaConnectorConfig, Modality,
     ModelProcessorSpec, ModelRegistry, PreProcessorConfig, TransparencyPolicy, VisionPreProcessor,
 };
 use openai_protocol::worker::MmProcessingMode;
 use parking_lot::RwLock;
-use smg_worker::{connection::http_client::build_with, identity::basic::WorkerType};
+use smg_worker::{
+    connection::http_client::build_with,
+    identity::basic::{RuntimeType, WorkerType},
+};
 use tracing::{debug, warn};
 
 use super::{
@@ -41,6 +50,10 @@ pub(crate) struct MultimodalModelConfig {
     /// model, wire dtype and transparency policy a request named (see
     /// [`Self::image_fingerprint`]).
     image_fingerprints: RwLock<Vec<ImageFingerprint>>,
+    /// These configs as each runtime with an overlay reads them, built by
+    /// the first request that resolves that runtime (see
+    /// [`Self::for_runtime`]).
+    runtime_overlays: RwLock<Vec<(RuntimeType, Option<Arc<MultimodalModelConfig>>)>>,
 }
 
 /// One pixel-cache fingerprint of a loaded config, with the request
@@ -82,6 +95,106 @@ impl MultimodalModelConfig {
             vision_processors: DashMap::new(),
             audio_processors: DashMap::new(),
             image_fingerprints: RwLock::new(Vec::new()),
+            runtime_overlays: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// These configs as a worker of `runtime` reads them: the crate's
+    /// selectors of that engine's readings that the spec's processors read,
+    /// laid over the preprocessor configs; `None` where the runtime reads the
+    /// configs as they stand or the spec reads none of its selectors for
+    /// these configs. The worker media pipeline lays it once when it is
+    /// built, the router's pipeline per request through
+    /// [`Self::for_runtime`]. `loader` is `Some` where the engine's loader
+    /// laid the source images out before this pipeline saw them (a worker's
+    /// pipeline) and says whether the operator's processor kwargs set
+    /// `do_resize`; the router's pipeline has no loader ahead of it, so what
+    /// a loader did stays off its overlay.
+    pub(crate) fn runtime_overlay(
+        &self,
+        spec: &dyn ModelProcessorSpec,
+        runtime: RuntimeType,
+        loader: Option<bool>,
+    ) -> Option<Self> {
+        if !has_runtime_overlay(runtime) {
+            return None;
+        }
+        let window = spec.reads_inclusive_window_selector(&self.config);
+        let resize = loader.filter(|_| spec.resizes_source_images());
+        if !window && resize.is_none() {
+            return None;
+        }
+        let mut image = self.preprocessor_config.clone();
+        if window {
+            // A 728 px long side keeps the rule of the smaller images.
+            image
+                .extra
+                .insert(INCLUSIVE_WINDOW_KEY.into(), serde_json::json!(true));
+        }
+        let mut video = self.video_preprocessor_config.clone();
+        if let Some(do_resize_stated) = resize {
+            image.extra.insert(
+                llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY.into(),
+                serde_json::json!(true),
+            );
+            image.extra.insert(
+                llm_multimodal::minimax_resize::RESIZED_KEY.into(),
+                serde_json::json!(true),
+            );
+            let mut frames = video
+                .take()
+                .unwrap_or_else(|| self.preprocessor_config.clone());
+            // The day-0 builtin processor reads its frame cap from checkpoint size.
+            let size = self.preprocessor_config.size.as_ref();
+            let side = size
+                .and_then(|size| size.get("height").zip(size.get("width")))
+                .map_or(672, |(height, width)| (*height).max(*width));
+            frames.max_pixels = Some((side as usize).saturating_mul(side as usize));
+            // MiniMaxVLProcessor defaults videos_kwargs.do_resize to false: the
+            // SGLang loader already aligned the byte frames before this stage.
+            if !do_resize_stated {
+                frames.do_resize = Some(false);
+            }
+            frames.extra.insert(
+                llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY.into(),
+                serde_json::json!(true),
+            );
+            video = Some(frames);
+        }
+        Some(Self::new(self.config.clone(), image, video))
+    }
+
+    /// The overlay of these configs for a request whose workers all run
+    /// `runtime` ([`Self::runtime_overlay`] with no loader ahead of the
+    /// router's pipeline), built by the first such request and shared by
+    /// every later one; `None`, with nothing built or looked up, where the
+    /// runtime has no overlay or the spec reads no selector the router lays
+    /// for these configs.
+    pub(crate) fn for_runtime(
+        &self,
+        spec: &dyn ModelProcessorSpec,
+        runtime: RuntimeType,
+    ) -> Option<Arc<Self>> {
+        if !has_runtime_overlay(runtime) || !spec.reads_inclusive_window_selector(&self.config) {
+            return None;
+        }
+        if let Some((_, built)) = self
+            .runtime_overlays
+            .read()
+            .iter()
+            .find(|(built_for, _)| *built_for == runtime)
+        {
+            return built.clone();
+        }
+        let built = self.runtime_overlay(spec, runtime, None).map(Arc::new);
+        let mut overlays = self.runtime_overlays.write();
+        match overlays.iter().find(|(built_for, _)| *built_for == runtime) {
+            // A request that raced this one stored its build first: share it.
+            Some((_, first)) => first.clone(),
+            None => {
+                overlays.push((runtime, built.clone()));
+                built
+            }
         }
     }
 
@@ -130,6 +243,10 @@ impl MultimodalModelConfig {
     /// processor resolves the configs once per loaded model rather than once
     /// per request.
     pub(crate) fn vision_processors(&self, spec: &dyn ModelProcessorSpec) -> Arc<VisionProcessors> {
+        // `DashMap::entry` takes a shard write lock even on hits.
+        if let Some(built) = self.vision_processors.get(spec.name()) {
+            return Arc::clone(&built);
+        }
         self.vision_processors
             .entry(spec.name())
             .or_insert_with(|| Arc::new(VisionProcessors::build(spec, self)))
@@ -161,6 +278,13 @@ impl MultimodalModelConfig {
         self.vision_processors.insert(spec, Arc::new(processors));
         self
     }
+}
+
+/// Whether a worker of `runtime` reads some family's media other than its
+/// configs say, so that [`MultimodalModelConfig::runtime_overlay`] lays the
+/// crate's selector of that reading.
+fn has_runtime_overlay(runtime: RuntimeType) -> bool {
+    runtime == RuntimeType::Sglang
 }
 
 /// The vision processors one spec builds from a model's configs: the image
@@ -605,14 +729,36 @@ pub(crate) struct MultimodalComponents {
 }
 
 impl MultimodalComponents {
-    /// Create multimodal components with default registries and a reference
-    /// to the shared `MultimodalConfigRegistry` owned by `AppContext`.
-    /// `settings` is the resolved flag > env > default bundle.
+    /// Create multimodal components with a media connector of their own.
+    #[cfg(test)]
     pub fn new(
         config_registry: Arc<MultimodalConfigRegistry>,
         image_limit_override: Option<usize>,
         max_inflight_bytes: Option<usize>,
         settings: &MultimodalSettings,
+    ) -> Result<Self> {
+        Self::with_shared_connector(
+            config_registry,
+            image_limit_override,
+            max_inflight_bytes,
+            settings,
+            &OnceLock::new(),
+        )
+    }
+
+    /// Create multimodal components with default registries and a reference
+    /// to the shared `MultimodalConfigRegistry` owned by `AppContext`.
+    /// `settings` is the resolved flag > env > default bundle. The media
+    /// connector is taken from `shared_connector` where one is set there, and
+    /// set there when these components build, so every call that shares one
+    /// `shared_connector` must pass the same `settings`: a connector taken
+    /// from it enforces the settings it was built from.
+    pub fn with_shared_connector(
+        config_registry: Arc<MultimodalConfigRegistry>,
+        image_limit_override: Option<usize>,
+        max_inflight_bytes: Option<usize>,
+        settings: &MultimodalSettings,
+        shared_connector: &OnceLock<Arc<MediaConnector>>,
     ) -> Result<Self> {
         // The router fetches client-supplied media URLs itself here: the
         // connector's host policy (the allow-list and the address policy)
@@ -624,6 +770,7 @@ impl MultimodalComponents {
             video_fetch_timeout: std::time::Duration::from_millis(
                 settings.video_fetch_timeout_ms.value,
             ),
+            fetch_retry: settings.media_fetch_retry_config(),
             ..MediaConnectorConfig::default()
         };
         // The line shows the allow-list as the connector enforces it (trimmed,
@@ -633,15 +780,24 @@ impl MultimodalComponents {
                 ?llm_multimodal::effective_allowed_domains(connector_config.allowed_domains.as_deref()),
             allow_private_media_hosts = connector_config.allow_private_hosts,
             allow_private_media_hosts_source = settings.allow_private_media_hosts.source.as_str(),
+            fetch_max_retries = connector_config.fetch_retry.max_retries,
             "media fetch policy for router-side processing"
         );
-        let media_connector = build_with(
-            || crate::server::http_client_builder().timeout(std::time::Duration::from_secs(30)),
-            false,
-            "media HTTP client",
-            |client| MediaConnector::new(client, connector_config.clone()),
-        )
-        .map_err(anyhow::Error::msg)?;
+        let media_connector = match shared_connector.get() {
+            Some(connector) => Arc::clone(connector),
+            None => Arc::new(
+                build_with(
+                    || {
+                        crate::server::http_client_builder()
+                            .timeout(std::time::Duration::from_secs(30))
+                    },
+                    false,
+                    "media HTTP client",
+                    |client| MediaConnector::new(client, connector_config.clone()),
+                )
+                .map_err(anyhow::Error::msg)?,
+            ),
+        };
 
         super::report_jpeg_decoder();
         super::enforce_jpeg_decoder_policy(settings.turbojpeg.value)?;
@@ -681,8 +837,12 @@ impl MultimodalComponents {
             })
             .transpose()?;
 
+        // The next router of the context takes it: set only here, where the
+        // components built, so a components build that fails leaves no
+        // connector behind.
+        let media_connector = Arc::clone(shared_connector.get_or_init(|| media_connector));
         Ok(Self {
-            media_connector: Arc::new(media_connector),
+            media_connector,
             model_registry: Arc::new(ModelRegistry::default()),
             config_registry,
             pixel_cache: pixel_cache_with_budget(settings.pixel_cache_mb.value),

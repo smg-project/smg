@@ -1,110 +1,54 @@
 //! The holder's write side: a leader's write of a row is decided over the
 //! worker objects, and the store follows it.
 //!
-//! A door hands the holder the write it would have asked of the store's
-//! table: a registration's facts, a patch, or a removal. The holder takes
-//! its turn and decides over the row read back
-//! from the object that stands ([`Objects::row_of`]), by the rule every
-//! writer of a row decides by. It builds the object of the row the change
-//! leaves, tells the store the decided change
-//! ([`MemoryStore::follow_objects`]), and puts the object in the registry.
-//! So the object a write leaves stands when the write returns.
-//! No row of the store's table is read at the head of a write: every
-//! writer of a row holds the turn, so the object states the row.
-//! The store is handed the row before every change over a standing row
-//! too ([`Objects::row_before`]): the row a change in place is laid over,
-//! a removal's row, and the old life a key's next life replaces. It reads
-//! that row in its own row's place. The log is told a row a write takes
-//! out from it, in the status the table holds.
+//! A door hands the holder a registration's facts, a patch, or a removal.
+//! The holder takes its turn and decides over the row read back from the
+//! object that stands ([`Objects::row_of`]), by the rule every writer of a
+//! row decides by. It builds the object of the row the change leaves,
+//! tells the store the decided change ([`MemoryStore::follow_objects`]),
+//! and puts the object in the registry. So the object a write leaves
+//! stands when the write returns. The store is handed the row before every
+//! change over a standing row too ([`Objects::row_before`]).
 //!
 //! The store is told first, and the registry is written behind its yes.
-//! A row's object is built ahead of the store's word and put behind it:
-//! the store's write files the member, and a lease is filed on a member
+//! The store's write files the member, and a lease is filed on a member
 //! alone, the moment a decision picks the worker off the registry. A
 //! removal's object leaves the registry behind the store's word too, as
 //! the old object of a key's next life does. A build cannot fail, so the
 //! store is never told a change whose object was not built.
 //!
-//! So an object that leaves outlives its row for a moment. The moment
-//! opens inside the store's write, where the row leaves the table. The
-//! same write pays the removal's own build: the world it publishes does
-//! not list the worker, and holds no veto of a gateway on it. The moment
-//! lasts until the registry's removal makes a ready worker not ready,
-//! which it does under the worker's own lock and ahead of taking the
-//! object out. A status call can hold that lock. In the moment the worker
-//! stands in the lists a decision is lent, in the status its object
-//! states. The object counts each lease that stands on it until that
-//! lease ends, so a rule that places by the fewest requests reads them on
-//! it. A list lent ahead of the object's end holds the worker.
+//! So an object that leaves outlives its row for a moment, which the
+//! holder counts ([`Objects::leaving`]). The moment lasts until the
+//! registry's removal makes a ready worker not ready, which it does under
+//! the worker's own lock and ahead of taking the object out. A status call
+//! can hold that lock. The object counts each lease that stands on it
+//! until that lease ends, so a rule that places by the fewest requests
+//! reads them on it. A decision under a world that lists the worker takes
+//! it under that world's vetoes and is filed as any member's is. Its lease
+//! steps the object's count while the holder holds the object, and no
+//! count behind the object's end.
 //!
-//! The holder counts the removal from ahead of the store's write to the
-//! object's end ([`Objects::leaving`]). It counts a key's next life and a
-//! cut laid whole the same way: each takes a row out ahead of its
-//! object's end. A controller's decision reads the count behind its
-//! world. Where it reads a write, it takes no worker of a list that is no
-//! member of the store. So under the world the removal published it
-//! names the leaving worker on no target. A decision under a world that
-//! lists the worker takes it under that world's vetoes and is filed as
-//! any member's is. Its lease steps the object's count while the holder
-//! holds the object, and no count behind the object's end. A decision
-//! that reads no count, as a host's own does over the lists it is lent,
-//! can pick the worker in the moment.
-//!
-//! A controller's decision files no lease for a side it issues on a
-//! worker that neither its world nor the store's lookup lists
-//! ([`crate::store::LeaseRefused::NoMember`]). Where nothing else ended
-//! the decision, its request leaves as `Busy` with no reason.
-//!
-//! A write the store does not take answers `None`. The object built for
-//! a registration or a patch is dropped, and the objects stand as they
-//! stood. A removal's object was not touched: the same object stands
-//! under the same id in the registry, with its running state, and the
-//! lane its row holds in the host's KV tables keeps what it holds. The
-//! registry tells no event. The holder reads no row of the store behind
-//! a refusal.
-//!
-//! The store takes a change that fits its table, over a row that stands
-//! at the revision the holder read. It tests both under its own lock.
-//! Every product writer of a row holds the holder's turn: a door, a
-//! standby's applier and a watcher's. So the store refuses a change where
-//! its table was written around the holder, through an entry of the
-//! store's own ([`MemoryStore::follow`]). The row and the object then
-//! stand apart until a cut is laid whole ([`mod@super::standby`]). A
-//! standby's applier and a watcher also lay the row at the next event
-//! that tells it and that the store takes.
+//! A write the store does not take answers `None`. The object built for a
+//! registration or a patch is dropped, and the objects stand as they
+//! stood. The registry tells no event.
 //!
 //! A door's write names the term its call was admitted under
-//! ([`Objects::upsert_under`]). The store's journal takes the row's event
-//! only while the store leads that term, asked ahead of every move of the
-//! store's tables. A write the store refuses for its term is one it does
-//! not take: nothing moved there. A host's own write names no term.
+//! ([`Objects::upsert_under`]). A host's own write names no term.
 //!
-//! A writer's thread that ends between its two writes, the store's and
-//! the registry's, leaves a row and its object apart too, where the
-//! write lays an object: a registration's row then has no object, and no
-//! list lends it. A removal's two steps run under one catch
-//! ([`leave_whole`]). Where either unwinds and the store holds the row no
-//! more, the second step runs, a second time where it had begun. A fault
-//! of that run stops there, and its payload is released. Once that
-//! release returns, the caught unwinding is resumed. No line between the
-//! store's yes and the object's end returns early or unwraps a result.
+//! A removal's two steps run under one catch ([`leave_whole`]). No line
+//! between the store's yes and the object's end returns early or unwraps a
+//! result.
 //!
 //! A patch tells the store the whole row read back from the object, and
-//! the store writes it whole. It is the table's row with the patch laid
-//! on it while an object states what its row stated: what an object does not
-//! hold as stated is kept beside it. One thing in a controller sets a
-//! fact of an object behind its build: its health loop reads the engine's
-//! KV transfer id again, and the health adapter has the table written
-//! ahead of the probe's status ([`Objects::tell_engine_id`]). A gateway's
-//! refresh of a worker's models sets one in a gateway. Any other change
-//! that sets one writes the table at the row's next patch.
+//! the store writes it whole. One thing in a controller sets a fact of an
+//! object behind its build: its health loop reads the engine's KV transfer
+//! id again ([`Objects::tell_engine_id`]). A gateway's refresh of a
+//! worker's models sets one in a gateway. Any other change that sets one
+//! writes the table at the row's next patch.
 //!
 //! An object laid in a standing one's place keeps that object's KV
-//! transfer engine state ([`Objects::build_in_place`]): the mark of a
-//! re-read that did not complete, and the id in force where the row the
-//! write leaves states it. So a write of a row drops no re-read that is
-//! owed, and an id a probe reads behind the lay is told. A key's next
-//! life starts from its own registration.
+//! transfer engine state ([`Objects::build_in_place`]). A key's next life
+//! starts from its own registration.
 //!
 //! A status is the object's word ([`mod@super::status`]). A row changed in
 //! place keeps the status its table holds, and the holder tells the store
@@ -215,11 +159,10 @@ impl<G: Generation> Objects<G> {
 
     /// Write the row of the object under `object` again where the KV
     /// transfer engine id in force on the object is not the one it was
-    /// built with: a health loop read the id again of the engine, behind
-    /// its probe of the object at `revision`, the object's own. The row
-    /// read back from the object states the id in force among its labels,
-    /// so a patch that changes nothing writes it, under `term`, and lays an
-    /// object built with it in the standing one's place.
+    /// built with. A health loop read the engine's id again, behind its
+    /// probe of the object at `revision`, the object's own. A patch that
+    /// changes nothing writes the row, under `term`, and lays an object
+    /// built with the id in force in the standing one's place.
     ///
     /// The revision of the object the probe's outcome is judged over: the
     /// one asked of where the id stands, and the laid object's where the
@@ -232,7 +175,7 @@ impl<G: Generation> Objects<G> {
     /// under the id by now, or the id moved and the store did not take the
     /// write. The next probe that passes asks again. `None` too where the
     /// id moved on an object the holder did not lay, as a host's own
-    /// registered worker: no row is its to write, and no object built of a
+    /// registered worker. No row is its to write, and no object built of a
     /// row takes its place.
     pub(crate) fn tell_engine_id(
         &self,
@@ -302,14 +245,12 @@ impl<G: Generation> Objects<G> {
     }
 
     /// The decided `change` and the `row` it leaves, over a row read back
-    /// at the revision `seen` in the holder's turn: the row's object is
+    /// at the revision `seen` in the holder's turn. The row's object is
     /// built, the store is told, and the object is put in the registry. A
     /// change the store does not take builds an object nobody sees, and
     /// nothing is laid. `before` is the row before the change, where one
-    /// stood ([`Self::row_before`]): the store reads the row a change in
-    /// place is laid over off it, and tells the log the old life a key's
-    /// next life takes out from it. `term` is the
-    /// term the write is made under, where its caller names one: the
+    /// stood ([`Self::row_before`]): the store is handed it. `term` is the
+    /// term the write is made under, where its caller names one. The
     /// store's journal takes the write, and the status told behind a
     /// change in place, only while the store leads it.
     fn lay_decided(
@@ -359,19 +300,15 @@ impl<G: Generation> Objects<G> {
     }
 
     /// The decided removal of `row`, read back in the holder's turn: the
-    /// store is told, and the object leaves the registry behind its yes.
-    /// Where the store does not take the removal, the object is not
-    /// touched: the same object stands under the same id in the registry,
-    /// with its running state and its status, and the lane its row holds
-    /// in the host's KV tables keeps what it holds. Behind the store's
-    /// yes the removal's second step runs: the object's end. Where a
-    /// step unwinds and the store holds the row no more, the second
-    /// step runs on the way out
-    /// ([`leave_whole`]). The store is handed `before`, the row the
-    /// removal takes out ([`Self::row_before`]), and tells
-    /// the log from it, in the status the table holds. `term` is the term
-    /// the removal is made under, where its caller names one: a removal
-    /// the store refuses for that term is one it does not take.
+    /// store is told, and the object leaves the registry behind its yes
+    /// ([`leave_whole`]). Where the store does not take the removal, the
+    /// object is not touched. The same object stands under the same id in
+    /// the registry, with its running state and its status. The lane its
+    /// row holds in the host's KV tables keeps what it holds. The store is
+    /// handed `before`, the row the removal takes out
+    /// ([`Self::row_before`]). `term` is the term the removal is made
+    /// under, where its caller names one: a removal the store refuses for
+    /// that term is one it does not take.
     fn take_decided(
         &self,
         store: &MemoryStore,

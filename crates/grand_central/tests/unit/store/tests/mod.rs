@@ -42,6 +42,7 @@ mod counts;
 mod deciders;
 mod gateways;
 mod host_count;
+mod late;
 mod leases;
 mod pairs;
 pub(crate) mod pins;
@@ -187,6 +188,7 @@ fn done(side: Side) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 

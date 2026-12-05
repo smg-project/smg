@@ -497,6 +497,7 @@ fn tell(stage: &dyn Lifecycle) {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
     );
     stage.on_released(&lease, ReleaseReason::ClientGone);
@@ -626,6 +627,41 @@ fn an_adapter_hands_the_kinds_the_row_lists_and_no_other() {
         let picked = Told::listing(listed);
         tell(&PluginPicker::new(Arc::clone(&picked), None));
         assert_eq!(picked.told(), wanted, "the picker, {listed:?}");
+    }
+}
+
+/// An issue whose pick names no worker for its first target is forwarded
+/// to no plugin, by a scorer's adapter or a picker's. A controller lends
+/// such a pick with one issue alone: that of a pair's decode side it
+/// restored under a prefill that had ended. A pick that names its first
+/// target is forwarded, and so is the dispatch of either.
+#[test]
+fn an_issue_whose_pick_names_no_first_worker_is_forwarded_to_no_plugin() {
+    let issued = |first: u64| {
+        let mut targets = Targets::new();
+        for id in [first, 9] {
+            targets.push(Target {
+                id: WorkerId(id),
+                ..Target::default()
+            });
+        }
+        Decision::Pick(Pick {
+            targets,
+            ..Pick::default()
+        })
+    };
+    let lease = Lease {
+        side: Side::Decode,
+        ..Lease::default()
+    };
+    for as_picker in [false, true] {
+        let heard = Told::listing(EventSet::ALL);
+        let stage = staged(as_picker, &heard, None);
+        stage.on_decision_issued(&lease, &issued(0));
+        assert_eq!(heard.told(), [0; 6], "{}", role(as_picker));
+        stage.on_decision_issued(&lease, &issued(7));
+        stage.on_dispatched(&lease, &Target::default(), Side::Decode, 0);
+        assert_eq!(heard.told(), [1, 1, 0, 0, 0, 0], "{}", role(as_picker));
     }
 }
 

@@ -168,7 +168,7 @@ fn places(decision: &Decision) -> Vec<u32> {
 /// gives up one none of whose targets it can send to.
 fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -> Vec<u32> {
     let call = Call {
-        spent,
+        spent: Cell::new(spent),
         ..Call::default()
     };
     let made = Made::asked(engine.loaded(), request, &call);
@@ -311,7 +311,7 @@ fn by_size(canary: Option<&str>) -> (InProcess, Arc<TokenTree>) {
 /// where the decision finds the request's binding, behind the word of a
 /// caller that reads the first target alone. The decision takes that word
 /// back as the canary takes the request: the first ask keeps its four
-/// there too. Such a document holds one profile that reads who holds a
+/// there too. This document holds one profile that reads who holds a
 /// prompt, and no other puts rows in front, so the canary here names its
 /// binding's own profile. Without the canary the same first ask is named
 /// the holder alone.

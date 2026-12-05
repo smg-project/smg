@@ -15,7 +15,7 @@ use smg_grand_central::{
     service::proto::{
         completed::Class, controller_frame, decide_answer::Answer, decision::Outcome,
         gateway_frame::Frame, grand_central_client::GrandCentralClient, Completed, ControllerFrame,
-        DecideRequest, Decision, Dispatched, GatewayFrame, Hello, Phase as WirePhase,
+        DecideRequest, Decision, Dispatched, GatewayFrame, HashKind, Hello, Phase as WirePhase,
         RequestFacts as WireFacts, Side,
     },
     store::{GatewayId, Hand, MemoryStore},
@@ -42,6 +42,12 @@ const GATEWAY: &str = "bench-gateway";
 const RING: u64 = 1_024;
 /// The budget every request brings.
 const BUDGET_MICROS: u32 = 5_000_000;
+/// The prompts a row of hashed prompts asks in turn, and the blocks each
+/// carries: the depth a decision reads by default. A block is the
+/// document's, sixteen tokens.
+const PROMPTS: u64 = 64;
+const BLOCKS: u64 = 256;
+const BLOCK_TOKENS: u64 = 16;
 /// A stream's window of credit, as the `Welcome` states it.
 const WINDOW: u64 = 128;
 /// An offered request handed over this long after it was due is counted
@@ -81,8 +87,8 @@ async fn hello(addr: SocketAddr) -> (mpsc::Sender<GatewayFrame>, Streaming<Contr
         .into_inner();
     let hello = Hello {
         gateway_id: GATEWAY.to_owned(),
-        protocol_min: 1,
-        protocol_max: 1,
+        protocol_min: 2,
+        protocol_max: 2,
         ..Hello::default()
     };
     frames
@@ -297,9 +303,19 @@ fn slot(id: u64) -> usize {
     usize::try_from(id % RING).expect("a slot of the ring")
 }
 
+/// The block hashes of one of a hashed row's prompts: a value of its own
+/// for each block of each prompt, so two prompts share no block and a
+/// prompt asked again shares every one.
+fn blocks(prompt: u64) -> Vec<u64> {
+    (0..BLOCKS)
+        .map(|block| ((prompt << 32) | block).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .collect()
+}
+
 /// Request `id` of a row, for one of its models, as the row's road asks
 /// it: a pair's enters at its prefill, and says so where its decode is sent
-/// later.
+/// later. A hashed row's request carries one of its prompts, in turn, as
+/// blocks of tokens, or as windows of text on that row's road.
 ///
 /// With `call`, the lease the request's first answer carried, the frame is
 /// the request's decode call: the request's own frame under that lease. Its
@@ -315,6 +331,21 @@ fn request(id: u64, models: &[String], road: Road, call: Option<u64>) -> DecideR
         WirePhase::default()
     };
     let key = id.to_be_bytes();
+    let (block_hashes, prompt_tokens) = if road.hashed() {
+        let tokens = u32::try_from(BLOCKS * BLOCK_TOKENS).expect("a prompt's tokens");
+        (blocks(id % PROMPTS), tokens)
+    } else {
+        (Vec::new(), 0)
+    };
+    // A row of text states its kind and its window: a block's tokens at
+    // four bytes a token.
+    let (hash_kind, block_size) = match road {
+        Road::HashedText => {
+            let window = u32::try_from(4 * BLOCK_TOKENS).expect("a window's bytes");
+            (HashKind::Text.into(), window)
+        }
+        _ => Default::default(),
+    };
     DecideRequest {
         request_id: match call {
             None => key.to_vec(),
@@ -325,6 +356,10 @@ fn request(id: u64, models: &[String], road: Road, call: Option<u64>) -> DecideR
             seed: id,
             budget_micros: BUDGET_MICROS,
             phase: phase.into(),
+            block_hashes,
+            prompt_tokens,
+            hash_kind,
+            block_size,
             ..WireFacts::default()
         }),
         constraints: None,

@@ -21,8 +21,8 @@ use crate::{
     document::{
         routing_key::{KeptName, KeySources},
         spec::{
-            DecodePick, Digest, HashDepth, HashDepths, Needs, OverloadSwitch, Pairing, PolicySpec,
-            SpecError, ViewLists, ViewSpec, STOCK,
+            Admission, AdmissionLimit, DecodePick, Digest, HashDepth, HashDepths, Needs,
+            OverloadSwitch, Pairing, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
         },
     },
     engine::{
@@ -136,6 +136,9 @@ pub struct AppliedSpec {
     /// Whether a binding names a target source
     /// ([`AppliedSpec::names_target`]).
     names_target: bool,
+    /// Whether an admission that is on states a limit of tokens
+    /// ([`AppliedSpec::limits_tokens`]).
+    limits_tokens: bool,
     /// The profiles a request may name, for each binding that says
     /// `override: allowed`, by the binding's place and then by name
     /// ([`AppliedSpec::take_named`]). Empty under a document none of whose
@@ -213,9 +216,12 @@ impl AppliedSpec {
         // the hashes reads them whole. The lookup of what the workers hold
         // reads them for its stage, whatever that stage declares of them.
         // A shadow's ring is stated apart from the live one, and may be
-        // lent no place where the live ring is.
+        // lent no place where the live ring is. So is the ring of a canary
+        // profile that reads it by a place of its own, for the requests
+        // the canary takes.
         let rings_alone = matches!(depth.read, HashDepth::Tokens(_))
             && !engine.needs().affinity
+            && !engine.canary_places_apart()
             && document
                 .bindings
                 .iter()
@@ -253,6 +259,7 @@ impl AppliedSpec {
                 .map(|name| (name.as_str().into(), KeptName::of(name)))
                 .collect(),
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
+            limits_tokens: limits_tokens(document.admissions.values()),
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: key_sources
@@ -381,6 +388,7 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             names_key_source: false,
             names_target: false,
+            limits_tokens: false,
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: true,
@@ -447,6 +455,11 @@ impl AppliedSpec {
     /// profile decides with one set of stages, whichever binding's request
     /// names it.
     ///
+    /// Each one's document takes this generation's admissions as well
+    /// ([`Engine::share_admitted`]): a request that names its profile is
+    /// judged over the lines every request of its binding reads, and is
+    /// held by them.
+    ///
     /// A document that kept another object for a profile is let go, and a
     /// request that names its profile is declined. A word of a lease
     /// reaches this generation's stages alone: a second set would hear a
@@ -463,6 +476,9 @@ impl AppliedSpec {
                 return true;
             };
             spec.keep_from(self);
+            // One set of admissions too: the hold is the admission's,
+            // whichever profile a request names.
+            spec.engine.share_admitted(&self.engine);
             let (kept, own) = (spec.engine.profiles(), self.engine.profiles());
             kept.len() == own.len()
                 && kept
@@ -550,6 +566,25 @@ impl AppliedSpec {
         usize::try_from(self.max_block_hashes).unwrap_or(usize::MAX)
     }
 
+    /// The document's `view.boundaries` that lie past the blocks a request
+    /// is hashed to, ascending, as the view states them. A boundary is past
+    /// where its count of blocks at the document's block size is over
+    /// [`Self::max_block_hashes`]. A block size of 0 counts as 1.
+    ///
+    /// It reads no index entry: its caller asks where a hash entry stands.
+    /// The boundaries are kept in an `in-process` build alone.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn boundaries_past_hashes(&self) -> Vec<u32> {
+        let block = self.block_size().max(1);
+        let most = u32::try_from(self.max_block_hashes()).unwrap_or(u32::MAX);
+        self.boundaries()
+            .iter()
+            .copied()
+            .filter(|boundary| boundary / block > most)
+            .collect()
+    }
+
     /// How many of a request's prefix block hashes a decision under this
     /// generation reads, for a request counted in `kind` by blocks of
     /// `block_size`, `0` for the view's size. The generation's depth is in
@@ -611,11 +646,14 @@ impl AppliedSpec {
     /// Whether hash rings keyed by a prefix alone read a request's block
     /// hashes under this generation: its depth is a prefix's, no stage
     /// reads what the workers hold of a request
-    /// ([`Needs::affinity`]), and no binding names a shadow. Every other
-    /// stage that reads the hashes reads them whole. The lookup of what
-    /// the workers hold reads them for its stage, whatever that stage
-    /// declares of them, and a shadow's ring is stated apart from the live
-    /// one.
+    /// ([`Needs::affinity`]), no binding names a shadow, and no canary
+    /// profile reads a ring by a place of its own
+    /// (`Engine::canary_places_apart`). Every other stage that reads the
+    /// hashes reads them whole. The lookup of what the workers hold reads
+    /// them for its stage, whatever that stage declares of them. A
+    /// shadow's ring is stated apart from the live one, and so is such a
+    /// canary's: a request the live statement placed may be keyed by its
+    /// blocks on the second profile's own ring.
     ///
     /// Such a ring keys a request by its hashes on its own ring, and reads
     /// none of them for a request whose heads stand on a ring its caller
@@ -668,10 +706,65 @@ impl AppliedSpec {
     ///
     /// Under a document a binding of which matches by a fact of the
     /// request, no one binding answers for a model whose first binding
-    /// asks such a fact. The answer is `None` for that model, whatever its
-    /// bindings name. [`Self::key_sources_of`] answers for a request there.
+    /// asks such a fact. The answer is then the sources that every binding
+    /// a request of the model can take names alike: the bindings that name
+    /// the model and the phase, from the first to the first that asks
+    /// nothing. `None` where two of them differ, or where they name none.
+    /// [`Self::key_sources_of`] answers for a request there, whatever the
+    /// bindings name.
+    ///
+    /// Over a catalog that does not say
+    /// [`StageRegistry::keying_by_binding`] the validator holds the
+    /// bindings one request can be taken by to one key. So a host that
+    /// reads by this call under such a document states each request's key.
+    ///
+    /// The number a request names its worker by ([`KeySources::target`])
+    /// is read by the model's own lookup alone, this call's first step,
+    /// which answers none for such a model. So the validator refuses a
+    /// target source in such a document: under that model the number would
+    /// not be read.
     #[must_use]
     pub fn key_sources_for(&self, model: &str, phase: Phase) -> Option<&KeySources> {
+        match self.engine.binding_position(model, phase) {
+            Some(at) => self.key_sources_at(at),
+            None => self.key_sources_alike(model, phase),
+        }
+    }
+
+    /// [`Self::key_sources_for`] where no one binding answers for `model`:
+    /// the sources the bindings a request of the model can take name
+    /// alike (`Engine::taker_places`), and `None` where they differ or
+    /// name none. `None` too under a document that states no request
+    /// field, at one test: a model no binding names walks no binding
+    /// there. Under any other document such a model is answered `None`
+    /// behind a walk of the bindings.
+    ///
+    /// Cold and out of line: a model one binding takes whole never comes
+    /// here.
+    #[cold]
+    #[inline(never)]
+    fn key_sources_alike(&self, model: &str, phase: Phase) -> Option<&KeySources> {
+        if !self.engine.matches_requests() {
+            return None;
+        }
+        let named = |at: usize| self.key_sources.get(at).and_then(Option::as_ref);
+        let mut places = self.engine.taker_places(model, phase);
+        let first = named(places.next()?)?;
+        places.all(|at| named(at) == Some(first)).then_some(first)
+    }
+
+    /// [`Self::key_sources_for`]'s first step alone: the sources of the
+    /// one binding that answers for `model` at `phase`, by the model's own
+    /// lookup, and `None` where no one binding does.
+    ///
+    /// The engine's own calls ask this one. A placing call reads a
+    /// request's sources by the model at a place that lookup found
+    /// (`Engine::alone_for`). A worker named by a number is read by a
+    /// target source, which no binding beside a request match names. So
+    /// the second step could answer none of them, and it stays out of
+    /// their code.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn key_sources_by_lookup(&self, model: &str, phase: Phase) -> Option<&KeySources> {
         let at = self.engine.binding_position(model, phase)?;
         self.key_sources_at(at)
     }
@@ -696,8 +789,11 @@ impl AppliedSpec {
     /// model and phase.
     ///
     /// A host that derives its keys by this call says so on its catalog
-    /// ([`StageRegistry::keying_by_binding`]). The validator takes a
-    /// sessions rule beside such a match over that catalog alone.
+    /// ([`StageRegistry::keying_by_binding`]). Over that catalog alone the
+    /// validator takes a routing key beside such a match, and sessions
+    /// rules of two keys on the bindings one request can be taken by. A
+    /// binding that names no source answers `None` here: its requests carry
+    /// no key, whichever of the model's bindings names one.
     #[must_use]
     pub fn key_sources_of(&self, facts: &RequestFacts<'_>) -> Option<&KeySources> {
         let at = self.engine.binding_position_of(facts, facts.phase)?;
@@ -719,6 +815,16 @@ impl AppliedSpec {
         self.names_key_source
     }
 
+    /// Whether a binding of this generation issues a session id: its
+    /// sessions rule says `issue_session_id`, over sources one of which
+    /// takes an id back ([`KeySources::issues`]). Asked once where the
+    /// generation is put in force: the engine keeps the word for its host.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn issues_session_ids(&self) -> bool {
+        let mut sources = self.key_sources.iter().flatten();
+        sources.any(|sources| sources.issues().is_some())
+    }
+
     /// Whether a binding of this generation takes a routing key from the
     /// request's own id ([`KeySources::reads_rid`]). A host that learns
     /// which binding a request meets from its body alone, where the model
@@ -737,6 +843,21 @@ impl AppliedSpec {
     #[must_use]
     pub fn names_target(&self) -> bool {
         self.names_target
+    }
+
+    /// Whether an admission of this generation that is on states a limit
+    /// of tokens, decided when the document was applied: a budget that a
+    /// request is charged against by the size of its body. A host that
+    /// hands the engine less than a body as the prompt states that size
+    /// apart (`Stated::sized`) for every request while this generation
+    /// stands, and reads a body that it would send on unread. An admission
+    /// no binding names counts too.
+    ///
+    /// A host that counts no limit holds no such generation: its
+    /// validator refuses an admission that is on and states a limit.
+    #[must_use]
+    pub const fn limits_tokens(&self) -> bool {
+        self.limits_tokens
     }
 
     /// What the bindings of this generation say of the overload switch,
@@ -805,6 +926,13 @@ impl AppliedSpec {
     pub(crate) const fn hands_keys_whole(&self) -> bool {
         self.keys_whole
     }
+}
+
+/// Whether one of `admissions` is on and states a limit of tokens: a limit
+/// that writes `tokens_per_minute`.
+fn limits_tokens<'a>(mut admissions: impl Iterator<Item = &'a Admission>) -> bool {
+    let of_tokens = |limit: &AdmissionLimit| limit.tokens_per_minute.is_some();
+    admissions.any(|admission| admission.enabled && admission.limits.iter().any(of_tokens))
 }
 
 #[cfg(test)]

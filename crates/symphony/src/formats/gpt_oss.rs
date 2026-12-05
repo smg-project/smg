@@ -474,7 +474,8 @@ mod tests {
 
     /// The word is this table's own: every other table of the registry whose layout writes text
     /// after the thought's close still reads a prompt that ends with that close and that text as
-    /// a closed thought. The walk passes this table by its name, so it holds where the registry
+    /// a closed thought. The walk passes this table and Beam, whose close also ends every message,
+    /// by their names, so it holds where the registry
     /// lists the table, and it counts the tables it read, so it does not hold by reading none.
     #[test]
     fn the_close_and_its_text_still_read_closed_in_every_other_registry_table() {
@@ -489,7 +490,7 @@ mod tests {
             let Some(close) = thought.close.as_deref() else {
                 continue;
             };
-            if thought.after.is_empty() || table.name() == own.name() {
+            if thought.after.is_empty() || [own.name(), "beam"].contains(&table.name()) {
                 continue;
             }
             assert!(

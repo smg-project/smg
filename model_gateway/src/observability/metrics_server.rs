@@ -11,7 +11,10 @@ use tokio::task::JoinHandle;
 use tracing::{error, info};
 
 use super::metrics::{ShadowsPublished, UPKEEP_INTERVAL_SECS};
-use crate::config::bind_socket_addr;
+use crate::{
+    config::bind_socket_addr,
+    server::{connection_timeouts::ConnectionTimeouts, http_acceptor},
+};
 
 #[derive(Clone)]
 struct MetricsState {
@@ -34,6 +37,9 @@ async fn prometheus_handler(State(state): State<MetricsState>) -> impl IntoRespo
     }
     let mut body = state.handle.render();
     worker_series::render_into(&mut body);
+    if let Some((engine, _)) = &state.engine {
+        engine.render_series(&mut body);
+    }
     (
         [(
             http::header::CONTENT_TYPE,
@@ -62,11 +68,20 @@ async fn bind_metrics_listener(addr: SocketAddr) -> Result<tokio::net::TcpListen
 /// (`smg_manual_policy_cache_entries`), to the size of that engine's session
 /// table. With no engine a scrape writes nothing of that gauge: the classic
 /// manual policy alone writes it.
+///
+/// The engine writes the series it keeps itself, behind the page's other
+/// text (`InProcess::render_series`): the six `smg_policy_admission_*`
+/// families under a spec that turns an admission on, and nothing under
+/// any other spec. No recorder of the gateway holds one of them.
+///
+/// `timeouts` bound a connection that carries no request, as on the data
+/// listener.
 pub async fn start_metrics_server(
     handle: PrometheusHandle,
     host: String,
     port: u16,
     engine: Option<&'static InProcess>,
+    timeouts: ConnectionTimeouts,
 ) -> Result<(SocketAddr, JoinHandle<()>), String> {
     // The same spellings as `--host` (`::` and `[::]` both bind IPv6), and a
     // bad host is a startup error: a silent fallback to 0.0.0.0 would hide a
@@ -100,13 +115,20 @@ pub async fn start_metrics_server(
     };
 
     let app = Router::new().route("/metrics", get(prometheus_handler).with_state(prom_state));
+    // A connection that carries no request ends at the bounds of the data
+    // listener (`timeouts`), as there.
+    let server = listener
+        .into_std()
+        .and_then(axum_server::from_tcp)
+        .map_err(|e| format!("failed to adopt metrics server socket: {e}"))?
+        .acceptor(http_acceptor(timeouts));
 
     #[expect(
         clippy::disallowed_methods,
         reason = "metrics server runs for the lifetime of the process"
     )]
     let server_task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
+        if let Err(e) = server.serve(app.into_make_service()).await {
             error!("Metrics server error: {e}");
         }
     });

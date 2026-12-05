@@ -588,3 +588,44 @@ fn a_chat_estimate_charges_no_marker_of_a_part_that_is_no_text() {
         }
     }
 }
+
+/// A request's estimate reads the same with its routing text as without
+/// it, so a route that renders no text where no policy reads it charges
+/// the tenant the same figure.
+#[test]
+fn an_estimate_reads_the_same_with_or_without_the_routing_text() {
+    fn same(charge: &impl TenantCharge) {
+        assert_eq!(
+            charge.estimated_input_tokens(Some(&charge.routing_text())),
+            charge.estimated_input_tokens(None)
+        );
+    }
+    same(&request::<ChatCompletionRequest>(json!({
+        "model": "m",
+        "messages": [
+            {"role": "system", "content": TEN_WORDS},
+            {"role": "user", "content": [
+                {"type": "text", "text": TEN_WORDS},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            ]},
+        ],
+    })));
+    same(&request::<ChatCompletionRequest>(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": TEN_WORDS}],
+    })));
+    same(&request::<CompletionRequest>(
+        json!({"model": "m", "prompt": TEN_WORDS}),
+    ));
+    same(&request::<GenerateRequest>(
+        json!({"model": "m", "text": TEN_WORDS}),
+    ));
+    same(&request::<ResponsesRequest>(
+        json!({"model": "m", "input": TEN_WORDS}),
+    ));
+    same(&request::<CreateMessageRequest>(json!({
+        "model": "m",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": TEN_WORDS}],
+    })));
+}

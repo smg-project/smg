@@ -36,7 +36,7 @@ use tonic_health::pb::{
 };
 
 use crate::{
-    admin_ops::{AdminOps, ProfileOptions},
+    admin_ops::{AdminOps, Media, ProfileOptions},
     bootstrap::{accept_and_close, bind, handed},
     config::{Config, Role, SchedulerWire},
     drain::{InFlight, WorkerInFlight},
@@ -521,9 +521,14 @@ impl MockScheduler {
                     .unwrap_or(0)
             }
         };
+        Ok((rank, self.hold(rank)))
+    }
+
+    /// Count one more request on `rank` until the guard is dropped.
+    fn hold(&self, rank: usize) -> Placed {
         let in_flight = Arc::clone(&self.ranks[rank].in_flight);
         in_flight.fetch_add(1, Ordering::Relaxed);
-        Ok((rank, Placed(in_flight)))
+        Placed(in_flight)
     }
 }
 
@@ -547,6 +552,11 @@ pub(crate) struct GenerateInput {
     pub(crate) stream: bool,
     pub(crate) logprobs: Option<usize>,
     pub(crate) score_ids: Vec<u32>,
+    /// The top logprobs and the ids to score as the request names them,
+    /// where `logprobs` and `score_ids` are what the worker serves of them:
+    /// what [`script::asked`] reads.
+    pub(crate) named_logprobs: Option<i64>,
+    pub(crate) named_score_ids: Vec<u32>,
     pub(crate) pin: Option<i32>,
     pub(crate) rendezvous: Rendezvous,
     pub(crate) media: Box<dyn FnOnce() -> Vec<MediaSpan> + Send>,
@@ -926,20 +936,42 @@ pub(crate) fn health_service_name(wire: SchedulerWire, role: Option<Role>) -> &'
     }
 }
 
+/// How long an encode worker takes for `references` media references at
+/// `ms_per_item` each (`--encode-ms-per-item`): zero at the default.
+pub(crate) fn encode_wait(ms_per_item: u64, references: usize) -> Duration {
+    let references = u64::try_from(references).unwrap_or(u64::MAX);
+    Duration::from_millis(ms_per_item.saturating_mul(references))
+}
+
+/// The [`Media`] of a wire's modality: video and audio as named, anything
+/// else an image, as the engines read a media item that names no modality.
+pub(crate) fn media_of(modality: common::Modality) -> Media {
+    match modality {
+        common::Modality::Video => Media::Video,
+        common::Modality::Audio => Media::Audio,
+        _ => Media::Image,
+    }
+}
+
 impl MockScheduler {
     /// The realistic engine's fault and admission hooks for a side that
     /// serves no tokens (the prefill role's prompt-side completion, the
     /// encode role's encoder completion), as the regular path counts them
-    /// ([`Engine::admit_without_tokens`]), then the canned delay. `Ok(true)`
-    /// when the fault asks for a `finish=error` completion, counted as a cut.
+    /// ([`Engine::admit_without_tokens`]), then the canned delay. The first
+    /// field is true when the fault asks for a `finish=error` completion,
+    /// counted as a cut; the second is the rank the request was admitted on
+    /// (`None` on a worker of no ranks), whose count it leaves before the
+    /// canned delay.
     pub(crate) async fn admit_without_tokens(
         &self,
         request_id: &str,
         pin: Option<i32>,
-    ) -> Result<bool, Status> {
+    ) -> Result<(bool, Option<usize>), Status> {
         let mut finish_error = false;
+        let mut admitted_on = None;
         if !self.ranks.is_empty() {
             let (rank, _placed) = self.place_logged(request_id, pin)?;
+            admitted_on = Some(rank);
             finish_error = self.ranks[rank]
                 .engine
                 .admit_without_tokens()
@@ -949,7 +981,24 @@ impl MockScheduler {
         if !self.cfg.gen_delay.is_zero() {
             tokio::time::sleep(self.cfg.gen_delay).await;
         }
-        Ok(finish_error)
+        Ok((finish_error, admitted_on))
+    }
+
+    /// The encode role's own work on the media of an admitted request, each
+    /// entry `references` of one [`Media`]: they count in the admin answer,
+    /// then the answer waits `encode_ms_per_item` for each of them
+    /// ([`encode_wait`]; none at the default), the request in flight and
+    /// counted on `rank`, the rank it was admitted on.
+    pub(crate) async fn encode_media(&self, rank: Option<usize>, taken: &[(Media, usize)]) {
+        for &(media, references) in taken {
+            self.ops.record_encoded(media, references);
+        }
+        let references = taken.iter().map(|&(_, references)| references).sum();
+        let wait = encode_wait(self.cfg.encode_ms_per_item, references);
+        if !wait.is_zero() {
+            let _placed = rank.map(|rank| self.hold(rank));
+            tokio::time::sleep(wait).await;
+        }
     }
 
     /// Place a request on a rank ([`Self::place`]) and, where the worker
@@ -1105,14 +1154,10 @@ impl MockScheduler {
             if self.cfg.prefill_engine && !self.ranks.is_empty() {
                 return self.prefill_on_engine(input, in_flight).await;
             }
-            let finish_reason = if self
+            let (finish_error, _) = self
                 .admit_without_tokens(&input.request_id, input.pin)
-                .await?
-            {
-                "error"
-            } else {
-                "stop"
-            };
+                .await?;
+            let finish_reason = if finish_error { "error" } else { "stop" };
             let complete = Frame::Complete(Complete {
                 output_ids: Vec::new(),
                 finish_reason: finish_reason.to_string(),
@@ -1132,13 +1177,24 @@ impl MockScheduler {
         // beside the ids serves the answers filed under a text (read without
         // a tokenizer).
         let ask = input.asked.as_ref().map(script::ask_fold);
-        let scripted = script::take_ids_per_choice(
+        // What this call asked stays with its worker ([`script::asked`]):
+        // kept where it takes its answers, under the lock of the take.
+        let scripted = script::take_ids_kept(
             &self.cfg,
             &self.name,
             &input.prompt_ids,
             &input.rendered,
             input.choices,
             ask,
+            Some(&|| script::Asked {
+                request_id: input.request_id.clone(),
+                prompt_ids: input.prompt_ids.clone(),
+                choices: input.choices,
+                max_new: input.max_new,
+                stream: input.stream,
+                logprobs: input.named_logprobs,
+                score_ids: input.named_score_ids.clone(),
+            }),
         )
         .map_err(Status::failed_precondition)?;
         if let Some(answers) = scripted {
@@ -1148,6 +1204,12 @@ impl MockScheduler {
                 .into_iter()
                 .map(|answer| answer.cut_to(input.max_new).counted_on(self.cfg.grpc_wire))
                 .collect();
+            // A paused worker sends nothing: the answers wait, taken at
+            // their arrival, until no rank of the worker is paused (a canned
+            // worker runs no rank, so the pause holds nothing there).
+            for rank in &self.ranks {
+                rank.engine.until_resumed().await;
+            }
             // The answers' stall, ahead of all the call sends: the head of
             // the call waits with its first frame, and with the status of a
             // call that fails with nothing sent.
@@ -1883,8 +1945,12 @@ impl Drop for ChoiceRelay {
 }
 
 /// The choices of one request, streamed one after another in index order;
-/// every poll relays every choice's engine events first, so a later choice's
+/// every poll relays the engine events of the choice being read and of each
+/// choice whose prompt still counts as pending prefill, so a later choice's
 /// prefill settles as the engine produces it while an earlier one streams.
+/// Once settled, a later choice is relayed again at its turn: its events wait
+/// in its channel and wake the stream at most once more meanwhile, by the
+/// waker its last relay left.
 struct FanOut {
     relays: Vec<ChoiceRelay>,
     /// The frame streams still to be read, in index order.
@@ -1898,12 +1964,22 @@ impl Stream for FanOut {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
+        // A choice whose prompt still counts as pending prefill is relayed
+        // first, so it settles as the engine produces its first token.
         for relay in &mut this.relays {
-            relay.pump(cx);
+            if relay.share.is_some() {
+                relay.pump(cx);
+            }
         }
         loop {
             if this.current.is_none() {
                 this.current = this.streams.pop_front();
+            }
+            // The streams taken so far are done but the current one: its
+            // relay is the last of them.
+            let reading = this.relays.len().saturating_sub(this.streams.len() + 1);
+            if let Some(relay) = this.relays.get_mut(reading) {
+                relay.pump(cx);
             }
             let Some(current) = this.current.as_mut() else {
                 return Poll::Ready(None);
@@ -2103,7 +2179,8 @@ fn submit_choice(
     let relay = ChoiceRelay {
         from_engine: Some(from_engine),
         to_frames: Some(to_frames),
-        share: Some((Arc::clone(&rank.prefill_pending), prompt_tokens)),
+        // A prompt of no tokens leaves nothing to settle.
+        share: (prompt_tokens > 0).then(|| (Arc::clone(&rank.prefill_pending), prompt_tokens)),
     };
     (relay, frames)
 }
@@ -2130,6 +2207,7 @@ fn scripted_stream(
         /// Output tokens sent so far (the chunks' running `completion_tokens`).
         sent: u32,
         started: bool,
+        top: script::TopTable<u32>,
     }
     struct Scripted {
         choices: VecDeque<Choice>,
@@ -2153,6 +2231,7 @@ fn scripted_stream(
             answer,
             sent: 0,
             started: false,
+            top: script::TopTable::new(logprobs.unwrap_or(0)),
         })
         .collect();
     let init = Scripted {
@@ -2172,12 +2251,12 @@ fn scripted_stream(
             {
                 // Every frame of the choice went out: its completion, then
                 // the next choice from its first frame.
-                let choice = st.choices.pop_front()?;
+                let mut choice = st.choices.pop_front()?;
                 let answer = &choice.answer;
                 if answer.left_open() {
                     continue;
                 }
-                let mut logprobs = st.logprobs.and_then(|top| {
+                let mut logprobs = st.logprobs.and_then(|_| {
                     answer
                         .logprobs
                         .as_ref()
@@ -2185,7 +2264,11 @@ fn scripted_stream(
                         .map(|logprobs| LogProbs {
                             token_logprobs: logprobs.clone(),
                             token_ids: answer.output_ids.clone(),
-                            top: answer.top_logprobs(&answer.output_ids, logprobs, top),
+                            top: answer.top_logprobs_in(
+                                &mut choice.top,
+                                &answer.output_ids,
+                                logprobs,
+                            ),
                             scores: Vec::new(),
                         })
                 });
@@ -2253,10 +2336,14 @@ fn scripted_stream(
             let logprobs = st
                 .logprobs
                 .filter(|_| frame.logprobs.len() == frame.ids.len())
-                .map(|top| LogProbs {
+                .map(|_| LogProbs {
                     token_logprobs: frame.logprobs.clone(),
                     token_ids: frame.ids.clone(),
-                    top: choice.answer.top_logprobs(&frame.ids, &frame.logprobs, top),
+                    top: choice.answer.top_logprobs_in(
+                        &mut choice.top,
+                        &frame.ids,
+                        &frame.logprobs,
+                    ),
                     scores: Vec::new(),
                 });
             let chunk = Frame::Chunk(Chunk {
@@ -3460,6 +3547,87 @@ mod tests {
         );
     }
 
+    /// A later choice whose prompt has settled stops waking the stream while
+    /// an earlier choice is read: its events wait in its channel for its turn.
+    /// Each engine pass gives every choice one token and the stream is read
+    /// dry between passes: a pass wakes it twice for the choice being read
+    /// (its engine event and its frame), and a later choice only in the first
+    /// two passes (its first token, then once by the waker that the poll which
+    /// settled it left).
+    #[test]
+    fn a_settled_later_choice_stops_waking_the_stream_until_its_turn() {
+        struct Wakes(AtomicUsize);
+        impl std::task::Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        const TOKENS: usize = 32;
+        let mut counts = Vec::new();
+        for choices in [1usize, 4, 16] {
+            let pending = Arc::new(AtomicU64::new(choices as u64));
+            let mut engines = Vec::new();
+            let mut relays = Vec::new();
+            let mut streams = VecDeque::new();
+            for index in 0..choices {
+                let (to_relay, from_engine) = mpsc::unbounded_channel();
+                let (to_frames, frames) = mpsc::unbounded_channel();
+                relays.push(ChoiceRelay {
+                    from_engine: Some(from_engine),
+                    to_frames: Some(to_frames),
+                    share: Some((Arc::clone(&pending), 1)),
+                });
+                streams.push_back(generate_stream(frames, true, None, index as u32));
+                engines.push(to_relay);
+            }
+            let mut fan_out = FanOut {
+                relays,
+                streams,
+                current: None,
+            };
+            let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+            let waker = std::task::Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+            let mut read = 0;
+            assert!(fan_out.poll_next_unpin(&mut cx).is_pending());
+            for token_id in 0..TOKENS as u32 {
+                for engine in &engines {
+                    engine
+                        .send(engine::GenEvent::Token {
+                            token_id,
+                            prompt_tokens: 1,
+                            cached_tokens: 0,
+                        })
+                        .expect("the relay reads");
+                }
+                while let Poll::Ready(Some(frame)) = fan_out.poll_next_unpin(&mut cx) {
+                    frame.expect("a chunk");
+                    read += 1;
+                }
+            }
+            assert_eq!(
+                read, TOKENS,
+                "the first choice streams each token as it comes"
+            );
+            assert_eq!(pending.load(Ordering::Relaxed), 0, "every prompt settled");
+            counts.push((choices, wakes.0.load(Ordering::Relaxed)));
+            drop(engines);
+            while let Poll::Ready(Some(_)) = fan_out.poll_next_unpin(&mut cx) {}
+            assert!(
+                fan_out.current.is_none() && fan_out.streams.is_empty(),
+                "every choice read"
+            );
+        }
+        let expected: Vec<_> = [1usize, 4, 16]
+            .into_iter()
+            .map(|choices| (choices, 2 * TOKENS + 2 * (choices - 1)))
+            .collect();
+        assert_eq!(
+            counts, expected,
+            "the wakes of the stream by its count of choices"
+        );
+    }
+
     /// One `finish=error` cut on a non-streaming `n = 2` request ends the
     /// stream at the first choice's `error` complete and counts once: the
     /// second choice is never read, so it cannot run to a cut of its own.
@@ -3682,6 +3850,55 @@ mod tests {
             .map(|rank| rank.in_flight.load(Ordering::Relaxed))
             .collect();
         assert_eq!(counts, vec![0, 0, 0]);
+    }
+
+    /// An encode request's priced wait counts on the rank it was admitted
+    /// on, so an unpinned request admitted meanwhile goes to the other rank
+    /// even where the scan starts at the busy one.
+    #[tokio::test]
+    async fn a_priced_encode_wait_counts_on_its_rank() {
+        use futures::FutureExt;
+
+        let (service, _stop) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                grpc_dp_size: 2,
+                role: Some(Role::Encode),
+                encode_ms_per_item: 60_000,
+                engine: engine::EngineParams {
+                    timing: engine::TimingModel::linear(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            65_417,
+        );
+        let counts = |service: &MockScheduler| -> Vec<usize> {
+            service
+                .ranks
+                .iter()
+                .map(|rank| rank.in_flight.load(Ordering::Relaxed))
+                .collect()
+        };
+        async fn admit(service: &MockScheduler, id: &str) -> usize {
+            let (finish_error, rank) = service.admit_without_tokens(id, None).await.expect(id);
+            assert!(!finish_error);
+            rank.expect("a worker of ranks places its requests")
+        }
+        let busy = admit(&service, "enc-wait-a").await;
+        let mut wait = Box::pin(service.encode_media(Some(busy), &[(Media::Image, 1)]));
+        assert!(
+            wait.as_mut().now_or_never().is_none(),
+            "the image takes its cost"
+        );
+        let mut expected = vec![0, 0];
+        expected[busy] = 1;
+        assert_eq!(counts(&service), expected);
+        admit(&service, "enc-wait-b").await;
+        let next = admit(&service, "enc-wait-c").await;
+        assert_ne!(next, busy, "the scan starts at the busy rank");
+        drop(wait);
+        assert_eq!(counts(&service), vec![0, 0]);
     }
 
     /// Every rank of the worker `--worker-kv-tokens` names reports the
@@ -4893,6 +5110,8 @@ mod tests {
                         stream: true,
                         logprobs: None,
                         score_ids: Vec::new(),
+                        named_logprobs: None,
+                        named_score_ids: Vec::new(),
                         pin: None,
                         rendezvous: Rendezvous::None,
                         media: Box::new(Vec::new),
@@ -4946,6 +5165,8 @@ mod tests {
                     stream: true,
                     logprobs: None,
                     score_ids: Vec::new(),
+                    named_logprobs: None,
+                    named_score_ids: Vec::new(),
                     pin: None,
                     rendezvous: Rendezvous::None,
                     media: Box::new(Vec::new),
@@ -4962,5 +5183,53 @@ mod tests {
                 .await;
             assert_eq!(ids, [vec![], vec![7, 8, 9]], "{grpc_wire:?}");
         }
+    }
+
+    /// A paused worker holds its scripted answer as its engine holds a
+    /// queued request: nothing is sent while it is paused, and the whole
+    /// answer once it is resumed.
+    #[tokio::test]
+    async fn a_paused_worker_holds_its_scripted_answer_until_the_resume() {
+        let (service, _stop) = scheduler_with_ranks(1, 65_181);
+        let line = serde_json::json!({"output_ids": [7, 8, 9], "chunks": [0]});
+        script::enqueue(&service.name, vec![Answer::parse(&line).expect("a line")])
+            .expect("a registered worker");
+        let engine = &service.ranks[0].engine;
+        engine.pause();
+        let mut answer = std::pin::pin!(async {
+            let frames = service
+                .generate_frames(GenerateInput {
+                    request_id: "paused-scripted".to_string(),
+                    prompt_ids: vec![1, 2],
+                    rendered: String::new(),
+                    choices: 1,
+                    max_new: None,
+                    stream: true,
+                    logprobs: None,
+                    score_ids: Vec::new(),
+                    named_logprobs: None,
+                    named_score_ids: Vec::new(),
+                    pin: None,
+                    rendezvous: Rendezvous::None,
+                    media: Box::new(Vec::new),
+                    asked: None,
+                })
+                .await
+                .expect("accepted");
+            frames
+                .map(|frame| match frame.expect("a frame") {
+                    Frame::Chunk(chunk) => chunk.token_ids,
+                    Frame::Complete(complete) => complete.output_ids,
+                })
+                .collect::<Vec<Vec<u32>>>()
+                .await
+        });
+        let paused = tokio::time::timeout(Duration::from_millis(200), answer.as_mut()).await;
+        assert!(paused.is_err(), "a paused worker sent its scripted answer");
+        engine.resume();
+        let ids = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the answer is sent once the worker is resumed");
+        assert_eq!(ids, [vec![], vec![7, 8, 9]]);
     }
 }

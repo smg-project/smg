@@ -25,7 +25,7 @@ fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
         &classes,
         &Gates(|_| true, |at| at == 1),
     );
-    let again = decide_decode_records(
+    let again = decode_stated(
         pair.spec.engine(),
         &facts,
         (&Constraints::default(), unvetoed(None)),
@@ -35,7 +35,8 @@ fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
         &mut Scratch::default(),
     );
     assert_eq!(picked(&again), (1, 102));
-    let decode = issue_decode(pair.spec.engine(), &facts, &again, &lease, 9_500);
+    let engine = pair.spec.engine();
+    let decode = issue_decode(engine, engine, &facts, &again, &lease, 9_500);
     let decode = decode.expect("the decode side's lease");
     assert_eq!(
         (decode.id, decode.side, decode.booked, decode.session),
@@ -57,7 +58,7 @@ fn a_prefill_that_left_its_list_sheds_the_second_ask() {
     let (mut prefills, mut decodes) = lists(1, 1);
     let classes = every(1, 1);
     stamp(&mut prefills, &mut decodes, &classes, &OPEN);
-    let again = decide_decode_records(
+    let again = decode_stated(
         pair.spec.engine(),
         &facts(),
         (&Constraints::default(), unvetoed(None)),
@@ -93,7 +94,7 @@ fn the_decode_asked_again_is_held_to_the_places_that_partner_its_prefill() {
     let free = Constraints::default();
     let again = |seed: u64, places: &[u32]| {
         let facts = RequestFacts { seed, ..facts() };
-        decide_decode_records(
+        decode_stated(
             pair.spec.engine(),
             &facts,
             (&free, unvetoed(Some(places))),
@@ -238,7 +239,7 @@ fn a_decode_asked_again_over_no_decode_sheds_a_stated_demand_under_its_stage() {
         let classes = every(usize::from(prefills), u32::from(decodes));
         let (mut prefills, mut decodes) = lists(u64::from(prefills), u64::from(decodes));
         stamp(&mut prefills, &mut decodes, &classes, &OPEN);
-        let again = decide_decode_records(
+        let again = decode_stated(
             pair.spec.engine(),
             &facts(),
             (&demanded, unvetoed(None)),
@@ -456,7 +457,7 @@ fn a_decode_asked_for_a_prefill_that_left_reads_prefill_gone_whatever_it_states(
     let classes = every(1, 2);
     stamp(&mut prefills, &mut decodes, &classes, &OPEN);
     let again = |held: u64, cx: &Constraints<'_>, places: Option<&[u32]>| {
-        decide_decode_records(
+        decode_stated(
             pair.spec.engine(),
             &facts(),
             (cx, unvetoed(places)),

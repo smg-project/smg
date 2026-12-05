@@ -29,8 +29,8 @@ use ts::{
 };
 
 use super::{
-    constraint, media_id, media_identity, Frame, GenerateInput, LogProbs, MediaSpan, MockScheduler,
-    Rendezvous, Shaping, TokenizerStream,
+    constraint, media_id, media_identity, media_of, Frame, GenerateInput, LogProbs, MediaSpan,
+    MockScheduler, Rendezvous, Shaping, TokenizerStream,
 };
 use crate::{
     config::Role,
@@ -194,6 +194,8 @@ impl TokenSpeedScheduler for MockScheduler {
                     .then(|| usize::try_from(req.top_logprobs_num).unwrap_or(0)),
                 // This proto carries no scores row for requested token ids.
                 score_ids: Vec::new(),
+                named_logprobs: req.return_logprob.then(|| i64::from(req.top_logprobs_num)),
+                named_score_ids: req.token_ids_logprob.clone(),
                 pin: req.data_parallel_rank,
                 rendezvous,
                 media: Box::new(move || media),
@@ -770,7 +772,7 @@ impl TokenSpeedEncoder for MockScheduler {
         // prefill role, and the request counts in flight until its answer; an
         // armed `finish=error` is the engine refusing the request.
         let _in_flight = InFlight::enter_on(&self.in_flight);
-        let finish_error = self.admit_without_tokens(&req.request_id, None).await?;
+        let (finish_error, rank) = self.admit_without_tokens(&req.request_id, None).await?;
         self.ops.record_encode();
         let rooms: Vec<i64> = req.items.iter().map(|item| item.bootstrap_room).collect();
         tracing::info!(
@@ -783,6 +785,12 @@ impl TokenSpeedEncoder for MockScheduler {
                 "accepted"
             }
         );
+        // An accepted request's one item is the media the encoder takes.
+        let item = req.mm_inputs.as_ref().and_then(|mm| mm.items.first());
+        if let Some(item) = item.filter(|_| !finish_error) {
+            self.encode_media(rank, &[(media_of(item.modality()), 1)])
+                .await;
+        }
         Ok(Response::new(enc::EncodeResponse {
             accepted: !finish_error,
         }))
@@ -847,6 +855,7 @@ fn logprobs(logprobs: LogProbs) -> ts::OutputLogProbs {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use tokio::sync::watch;
     use tonic::Code;
 
@@ -924,6 +933,50 @@ mod tests {
             Err(status) => status,
             Ok(_) => panic!("the malformed media item was accepted"),
         }
+    }
+
+    /// A call on this wire that takes a scripted answer leaves what it asked
+    /// under its worker ([`script::asked`]): a request that names no `n`
+    /// reads 0 there, the top logprobs come from `return_logprob` with
+    /// `top_logprobs_num` as the request names it (-1 here, where the worker
+    /// serves no alternative), and the ids to score are kept though an
+    /// answer of this wire has no scores row.
+    #[tokio::test]
+    async fn a_scripted_call_leaves_what_it_asked() {
+        let (service, _stop) = service(65_475);
+        script::enqueue(
+            &service.name,
+            vec![
+                script::Answer::parse(&json!({"output_ids": [21, 22], "logprobs": [-0.1, -0.2]}))
+                    .expect("an answer"),
+            ],
+        )
+        .expect("a registered worker");
+        let mut req = request("ts-asked", &[3, 4, 5]);
+        req.return_logprob = true;
+        req.top_logprobs_num = -1;
+        req.token_ids_logprob = vec![42, 5];
+        let mut stream = service
+            .generate(Request::new(req))
+            .await
+            .expect("accepted")
+            .into_inner();
+        while let Some(frame) = stream.next().await {
+            frame.expect("a frame");
+        }
+
+        assert_eq!(
+            script::asked(&service.name),
+            Some(vec![json!({
+                "request_id": "ts-asked",
+                "prompt_ids": [3, 4, 5],
+                "n": 0,
+                "max_new_tokens": 2,
+                "stream": true,
+                "logprobs": -1,
+                "score_ids": [42, 5],
+            })])
+        );
     }
 
     /// The prompt `[1, 9, 9, 2]`: one image under tokens 1..=2.
@@ -1579,5 +1632,83 @@ mod tests {
         let label = |key: &str| labels.get(key).map(String::as_str);
         assert_eq!(label("shm_namespace_id"), Some(r#"["boot-a"]"#));
         assert_eq!(label("cache_trace_epochs"), None);
+    }
+
+    /// The encode role's `Encode` counts its one media item by modality in
+    /// the admin answer and, under `encode_ms_per_item`, waits for it before
+    /// it answers: the answer is still pending at its first poll, the item
+    /// counted, its wait the cost per item times the items counted, and then
+    /// it comes. At the default 0 it answers at its first poll. The wait is
+    /// the cost per item times the items, saturating.
+    #[tokio::test]
+    async fn an_encode_worker_takes_its_item_at_the_cost_per_item() {
+        use std::time::Duration;
+
+        use common::Modality::{Audio, Image, Video};
+        use futures::FutureExt;
+
+        use crate::{config::Role, grpc::encode_wait};
+
+        assert_eq!(encode_wait(25, 3), Duration::from_millis(75));
+        assert_eq!(encode_wait(0, 3), Duration::ZERO);
+        assert_eq!(encode_wait(u64::MAX, 2), Duration::from_millis(u64::MAX));
+        let encode = |modality: common::Modality| {
+            Request::new(enc::EncodeRequest {
+                request_id: "tw-encode".to_string(),
+                mm_inputs: Some(ts::MultimodalInputs {
+                    items: vec![ts::MultimodalItem {
+                        modality: modality as i32,
+                        ..image_item(0, 1)
+                    }],
+                }),
+                items: vec![enc::EncodeItemAssignment { bootstrap_room: 7 }],
+            })
+        };
+        let worker = |encode_ms_per_item, port| {
+            MockScheduler::for_tests(
+                Config {
+                    role: Some(Role::Encode),
+                    grpc_wire: SchedulerWire::TokenSpeed,
+                    encode_ms_per_item,
+                    ..Config::default()
+                },
+                port,
+            )
+        };
+        let (free, _stop) = worker(0, 65_411);
+        for modality in [Image, Image, Video, Audio] {
+            let answer = TokenSpeedEncoder::encode(&free, encode(modality))
+                .now_or_never()
+                .expect("no cost per item: answered at the first poll")
+                .expect("accepted");
+            assert!(answer.into_inner().accepted);
+        }
+        let status = free.ops.status();
+        assert_eq!(status["encodes"], 4);
+        assert_eq!(
+            status["encode_references"],
+            json!({"image": 2, "video": 1, "audio": 1})
+        );
+
+        let (priced, _stop) = worker(20, 65_412);
+        let call = TokenSpeedEncoder::encode(&priced, encode(Image));
+        tokio::pin!(call);
+        assert!(
+            call.as_mut().now_or_never().is_none(),
+            "the answer waits for its item"
+        );
+        let status = priced.ops.status();
+        assert_eq!(status["encodes"], 1);
+        assert_eq!(status["encode_references"]["image"], 1);
+        assert_eq!(
+            encode_wait(20, 1),
+            Duration::from_millis(20),
+            "the wait: 20 ms for the one item counted"
+        );
+        let answer = tokio::time::timeout(Duration::from_secs(60), call)
+            .await
+            .expect("the priced answer comes")
+            .expect("accepted");
+        assert!(answer.into_inner().accepted);
     }
 }

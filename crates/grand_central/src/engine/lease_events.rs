@@ -21,19 +21,24 @@
 //! or the stages a later engine kept that stood by the lease's generation.
 //! A host that holds its decisions names the first as the engine itself,
 //! and a controller names either as a `Stood`, the first under no bound
-//! (`Engine::stands`).
+//! (`Engine::stands`). An engine whole whose requests book their parts on
+//! an admission's lines is named apart (`Holding`): the rule tells that
+//! hearer where a booking ends, and tells no other hearer anything of one
+//! ([`Issuing::BOOKS`]).
 //!
 //! A request its binding's sessions rule keeps from the profile is told to
 //! the session table at its dispatch, and to no stage ahead of its end
 //! ([`stages_hear`]): a single request, and each side of a pair by that
 //! side's own word.
+//! Under a document that turns an admission on, the admissions' own count
+//! takes that dispatch ([`Engine::dispatched_untold`]).
 
 use std::time::Instant;
 
 use super::{
     decision::{Decision, Target},
     decision_engine::HeldDecision,
-    framework::{Engine, Issuing},
+    framework::{admission::booked::Key, Engine, Issuing, Stated},
     view::{Session, WorkerId},
 };
 use crate::tracking::{
@@ -98,20 +103,70 @@ pub(crate) fn stages_hear(decision: &Decision, side: Side) -> bool {
 /// ([`Pick::overlap`](super::decision::Pick::overlap)): the share stated,
 /// of the tokens `lease` states. The statement is of the pick's first
 /// target, so a dispatch that took another target states nothing
-/// ([`Lease::target_index`]). Nothing is stated either by a decision that
-/// states no share, as one a controller decided, or under a lease of no
-/// stated tokens. A count of sends that credits a send's remainder counts
-/// the send less this, and nothing else reads it.
+/// ([`Lease::target_index`]): the test a send owed under no lease states
+/// its share by ([`Pick::share_at`](super::decision::Pick::share_at)).
+/// Nothing is stated either by a decision that states no share, or under
+/// a lease of no stated tokens. A controller lends the statement its file
+/// kept of the decision (`Sides::with_held_single`,
+/// `Sides::with_held_pair`). A count of sends that credits a send's
+/// remainder counts the send less this, and nothing else reads it.
 fn holding(decision: &Decision, lease: &Lease) -> u32 {
-    let Some(pick) = decision.pick().filter(|_| lease.target_index == 0) else {
+    let Some(pick) = decision.pick() else {
         return 0;
     };
-    let overlap = pick.overlap();
-    if overlap.of == 0 {
-        return 0;
+    let share = pick.share_at(usize::from(lease.target_index));
+    share.held_of(lease.tokens)
+}
+
+/// What a single's dispatch states of its request ([`Stated`]) where the
+/// requests of its engine book their parts on an admission's lines
+/// ([`Issuing::BOOKS`]): what its host lends of the decision the dispatch
+/// is held under, and the lease it is told under. It states what the
+/// send's worker holds as every dispatch does, and the word of the part
+/// its request booked. Under any other hearer a dispatch states the first
+/// word alone, by a closure.
+struct SingleSend<'a, 'h> {
+    held: &'a HeldDecision<'h>,
+    lease: &'a Lease,
+}
+
+impl Stated for SingleSend<'_, '_> {
+    #[inline(always)]
+    fn holding(&self) -> u32 {
+        holding(self.held.decision, self.lease)
     }
-    let held = u64::from(lease.tokens) * u64::from(overlap.blocks) / u64::from(overlap.of);
-    u32::try_from(held).map_or(lease.tokens, |held| held.min(lease.tokens))
+
+    #[inline(always)]
+    fn booked(&self) -> Option<Key> {
+        booked(self.held.decision, self.held.lease)
+    }
+}
+
+/// What the dispatch of a pair's side states of its request
+/// ([`Stated`]) where the requests of its engine book their parts, as a
+/// single's does ([`SingleSend`]). A pair's pick states what its prefill
+/// holds, and nothing of its decode: a count counts a decode's send
+/// whole. The pair's booking is kept under its lease, whose number both
+/// sides' leases bear.
+struct PairSend<'a> {
+    decision: &'a Decision,
+    lease: &'a Lease,
+}
+
+impl Stated for PairSend<'_> {
+    #[inline(always)]
+    fn holding(&self) -> u32 {
+        match self.lease.side {
+            Side::Decode => 0,
+            Side::Single | Side::Prefill | Side::Encode => holding(self.decision, self.lease),
+        }
+    }
+
+    #[inline(always)]
+    fn booked(&self) -> Option<Key> {
+        let pick = self.decision.pick()?;
+        pick.targets.booked().then_some(Key::Lease(self.lease.id.0))
+    }
 }
 
 /// Who hears a lease's words, as the lease's host says it. The rule tells
@@ -172,8 +227,11 @@ pub(crate) fn sent_of_host(sends: &Engine, sent: RankSend) {
 /// A dispatch is told in one order: the counts of sends, the session
 /// table, then the stages. A stage's call that unwinds leaves the count
 /// and the table's entry written. The dispatch of a pick its sessions rule
-/// keeps from the profile is told to the session table alone
-/// ([`stages_hear`]): no count takes it and no stage hears it. An end and
+/// keeps from the profile is told to the session table
+/// ([`stages_hear`]): no profile's count takes it and no stage hears it.
+/// Under a document that turns an admission on, the admissions' own count
+/// takes it, and the part its request booked ends there
+/// ([`Engine::dispatched_untold`]). An end and
 /// a release are told to the stages of the engine that issued the lease,
 /// and to no other.
 pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
@@ -200,13 +258,52 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
                 // count no hearer to reach.
                 let (listed, id, dp_rank) = (hearers.listed, target.id, target.dp_rank);
                 let listed = move || listed(id, dp_rank);
-                // What the worker holds of the prompt is the decision's
-                // own statement: a count that credits a send's remainder
-                // asks for it, and no other does.
-                let stated = || holding(held.decision, &lease);
-                hearers
-                    .sends
-                    .dispatched_held(&lease, &target, side, since, listed, stated);
+                if I::BOOKS {
+                    // The requests of the lease's engine book their parts
+                    // on an admission's lines: the dispatch states the
+                    // word of its request's part too, which those lines
+                    // alone ask.
+                    let stated = SingleSend {
+                        held,
+                        lease: &lease,
+                    };
+                    hearers
+                        .sends
+                        .dispatched_held(&lease, &target, side, since, listed, stated);
+                } else {
+                    // What the worker holds of the prompt is the decision's
+                    // own statement: a count that credits a send's remainder
+                    // asks for it, and no other does.
+                    let stated = || holding(held.decision, &lease);
+                    hearers
+                        .sends
+                        .dispatched_held(&lease, &target, side, since, listed, stated);
+                }
+            } else {
+                // The pick is one its sessions rule keeps from the profile:
+                // no count of sends takes its send. Under a document that
+                // turns an admission on, the admissions' own count takes
+                // it, and a part its request booked ends there. The word
+                // of that part is stated as a told send states it
+                // ([`SingleSend`]) and asked behind the admission's test:
+                // read ahead of it, every such dispatch paid for the read
+                // under a document that turns no admission on.
+                let (listed, id, dp_rank) = (hearers.listed, target.id, target.dp_rank);
+                let listed = move || listed(id, dp_rank);
+                if I::BOOKS {
+                    let stated = SingleSend {
+                        held,
+                        lease: &lease,
+                    };
+                    hearers
+                        .sends
+                        .dispatched_untold(&lease, &target, side, since, listed, stated);
+                } else {
+                    // A hearer whose requests book no part states none.
+                    hearers
+                        .sends
+                        .dispatched_untold(&lease, &target, side, since, listed, || 0);
+                }
             }
             let Some(engine) = hearers.issuing else {
                 return;
@@ -229,10 +326,52 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
         }
         Said::Released(_, reason) => {
             if let Some(engine) = hearers.issuing {
+                if I::BOOKS {
+                    // A request given up ahead of its send books no part
+                    // from here. The booking ends ahead of the stages'
+                    // word: a stage that panics at it leaves none.
+                    engine.unbooked(held, FIRST_POOL);
+                }
                 engine.released(held.lease, reason);
             }
         }
     }
+}
+
+/// The pool of a plan's one list, and of a pair's prefills, as a booking
+/// on an admission's lines names its pools: the pool a single's word or a
+/// prefill's ends a booking on.
+pub(crate) const FIRST_POOL: u8 = 1;
+/// The pool of a pair's decodes: the pool a decode's word ends a booking
+/// on.
+pub(crate) const DECODE_POOL: u8 = 2;
+
+/// The pool a booking ends on at the dispatch of `side`: none at an
+/// encode side's, which books none.
+pub(crate) const fn pool_of(side: Side) -> u8 {
+    match side {
+        Side::Single | Side::Prefill => FIRST_POOL,
+        Side::Decode => DECODE_POOL,
+        Side::Encode => 0,
+    }
+}
+
+/// The key a request's booking is kept under, by the `decision` and the
+/// `lease` its host lends of it, where the pick bears the word that the
+/// request's part stands booked on an admission's lines. A single
+/// request's is its seed: its booking is kept ahead of its lease. A
+/// pair's is its lease, which every word of the pair is told under, a
+/// decode decided again too, and whose number both sides' leases bear.
+///
+/// It takes the two by themselves and not the held decision whole: a
+/// caller on a cold road that hands that value on by its address has it
+/// built in memory on its road in line too.
+pub(crate) fn booked(decision: &Decision, lease: &Lease) -> Option<Key> {
+    let pick = decision.pick()?;
+    pick.targets.booked().then_some(match lease.side {
+        Side::Single => Key::Seed(pick.trace.seed),
+        Side::Prefill | Side::Decode | Side::Encode => Key::Lease(lease.id.0),
+    })
 }
 
 /// The decode side's lease as issued beside `prefill`, the prefill side's:
@@ -252,15 +391,34 @@ pub(crate) fn decode_as_issued(prefill: &Lease, first: &Target, session: Session
     })
 }
 
+/// The decode a pair's pick names first, as the target a count of sends
+/// takes the side's issue under ([`Engine::decode_issued`]): the decode's
+/// worker and the rank of it. `None` for a decision that picks no pair.
+pub(crate) fn decode_target(decision: &Decision) -> Option<Target> {
+    let pair = decision.pick()?.targets.first()?.pair?;
+    Some(Target {
+        id: pair.decode_id,
+        dp_rank: pair.decode_dp_rank,
+        ..Target::default()
+    })
+}
+
 /// Tells those who hear it what was `said` of a pair's lease, a side at a
 /// time, from what the lease's host lends back: a request's guard, or a
 /// controller's file of leases.
 ///
 /// - A dispatch is told on the side it names: the counts of sends, the
-///   session table, then the stages. A side its sessions rule keeps from
-///   the profile is told to the session table alone, as a single is
-///   ([`stages_hear`]): no count takes it, and no stage hears it or the
-///   issue of a decode that stood chosen. The lease told is the side's as
+///   session table, then the stages. A decode issued with its prefill or
+///   by a decode call was counted where that issue was told
+///   ([`Engine::decode_issued`]). So the counts hear nothing of its
+///   dispatch to the pick's first target. They hear a decode that stood
+///   chosen, and one that goes to another target. A side its sessions rule
+///   keeps from the profile is told to the session table, as a single is
+///   ([`stages_hear`]): no profile's count takes it, and no stage hears it
+///   or the issue of a decode that stood chosen. Under a document that
+///   turns an admission on, the admissions' own count takes that side's
+///   dispatch, a decode's to whichever target it goes
+///   ([`Engine::dispatched_untold`]). The lease told is the side's as
 ///   issued, under the index the dispatch took, and the target is the
 ///   worker the side went to. A decode that stood chosen
 ///   ([`HeldDecode::chosen`](super::decision_engine::HeldDecode::chosen))
@@ -282,7 +440,9 @@ pub(crate) fn decode_as_issued(prefill: &Lease, first: &Target, session: Session
 /// no stage. Its host lends that word the pick: a request's guard its
 /// decision, a controller's file the first target, on the worker the side
 /// is filed on. A guard says no word for a chosen decode its host gives up
-/// by name (`DecisionGuard::released_decode`).
+/// by name (`DecisionGuard::released_decode`): the part such a decode
+/// keeps booked on an admission's lines leaves with its prefill's last
+/// word, its end or its release ([`Issuing::unbooked`]).
 ///
 /// The hearers are a single's ([`Hearers`]). The counts of sends are those
 /// of the engine that counts its host's sends, and a count asks the host's
@@ -346,7 +506,40 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
             // The side's own word: the rule may keep one side of a pair
             // from the profile and leave the other to its stages.
             let own = stages_hear(held.decision, dispatch.side);
-            if own {
+            if !own {
+                // The side is one its sessions rule keeps from the profile:
+                // the admissions' own count takes its send here, as a
+                // single's ([`single`]). A decode's too, to whichever
+                // target it goes: no issue counted it. The word of its
+                // pair's part is asked behind the admission's test
+                // ([`PairSend`]). The session table hears the side, and no
+                // stage does: the road ends here, on a branch of its own.
+                let (listed, id, dp_rank) = (hearers.listed, target.id, target.dp_rank);
+                let listed = move || listed(id, dp_rank);
+                let side = dispatch.side;
+                if I::BOOKS {
+                    let stated = PairSend {
+                        decision: held.decision,
+                        lease: &lease,
+                    };
+                    hearers
+                        .sends
+                        .dispatched_untold(&lease, &target, side, since, listed, stated);
+                } else {
+                    hearers
+                        .sends
+                        .dispatched_untold(&lease, &target, side, since, listed, || 0);
+                }
+                if let Some(engine) = hearers.issuing {
+                    engine.dispatched_table(&lease, &target, side);
+                }
+                return;
+            }
+            // A decode sent to the pick's first target was counted where
+            // its issue was told, unless it stood chosen: this dispatch is
+            // then its issue.
+            let counted = dispatch.side == Side::Decode && !chosen && dispatch.target_index == 0;
+            if !counted {
                 // The test goes to the count by value, as a single's does.
                 let (listed, id, dp_rank) = (hearers.listed, target.id, target.dp_rank);
                 let listed = move || listed(id, dp_rank);
@@ -359,21 +552,40 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
                 let (decision, told) = (held.decision, &lease);
                 // A pair's decode alone is told under a decode's lease.
                 debug_assert_eq!(told.side == Side::Decode, dispatch.side == Side::Decode);
-                let stated = move || match told.side {
-                    Side::Decode => 0,
-                    Side::Single | Side::Prefill | Side::Encode => holding(decision, told),
-                };
-                hearers
-                    .sends
-                    .dispatched_held(told, &target, dispatch.side, since, listed, stated);
+                if I::BOOKS {
+                    // The side states the word of its pair's part too
+                    // ([`PairSend`]).
+                    let stated = PairSend {
+                        decision,
+                        lease: told,
+                    };
+                    hearers.sends.dispatched_held(
+                        told,
+                        &target,
+                        dispatch.side,
+                        since,
+                        listed,
+                        stated,
+                    );
+                } else {
+                    let stated = move || match told.side {
+                        Side::Decode => 0,
+                        Side::Single | Side::Prefill | Side::Encode => holding(decision, told),
+                    };
+                    hearers.sends.dispatched_held(
+                        told,
+                        &target,
+                        dispatch.side,
+                        since,
+                        listed,
+                        stated,
+                    );
+                }
             }
             let Some(engine) = hearers.issuing else {
                 return;
             };
             engine.dispatched_table(&lease, &target, dispatch.side);
-            if !own {
-                return;
-            }
             if dispatch.side == Side::Decode && chosen {
                 // No call issued the side: this dispatch books it, so the
                 // stages hear its issue first, under the worker that serves.
@@ -392,7 +604,22 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
             }
         }
         Said::Completed(outcome) => match (hearers.issuing, outcome.side) {
-            (Some(engine), Side::Prefill) => engine.completed(prefill, &outcome),
+            (Some(engine), Side::Prefill) => {
+                // A decode that never went leaves with its prefill: its
+                // part leaves the decodes' lines. That is one that still
+                // stands chosen, and one its host gave up by name, of
+                // which no word was said. A decode that went ended its
+                // part at its send or its issue: nothing of it is booked
+                // here. A decode that was issued, with its prefill or by
+                // a call, and that its sessions rule keeps from the
+                // profile is still to go: its part stays until its send.
+                // The booking ends ahead of the stages' word, as at a
+                // release.
+                if I::BOOKS {
+                    engine.left(held);
+                }
+                engine.completed(prefill, &outcome);
+            }
             (Some(engine), Side::Decode) => {
                 let (Some(decode), Some(pair)) = (decode, held.target.pair) else {
                     return;
@@ -418,6 +645,27 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
             // with a release that names it alone.
             let ends_decode = matches!(side, None | Some(Side::Decode)) || (chosen && ends_prefill);
             let decode = decode.filter(|_| ends_decode);
+            if I::BOOKS {
+                // Each side the release ends books no part from here. The
+                // booking ends ahead of the stages' words: a stage that
+                // panics at one leaves none.
+                if ends_prefill && !ends_decode {
+                    // The prefill's release alone, of a pair whose decode
+                    // does not stand chosen. The decodes' part leaves as
+                    // at the prefill's end ([`Issuing::left`]): one given
+                    // up by name while it stood chosen was said by no
+                    // word, and its part goes here. A decode that was
+                    // issued and that its sessions rule keeps from the
+                    // profile is still to go: its part stays until its
+                    // send or its release.
+                    engine.unbooked(held, FIRST_POOL);
+                    engine.left(held);
+                } else {
+                    let first = if ends_prefill { FIRST_POOL } else { 0 };
+                    let second = if ends_decode { DECODE_POOL } else { 0 };
+                    engine.unbooked(held, first | second);
+                }
+            }
             if ends_prefill {
                 engine.released_table(prefill, reason);
             }

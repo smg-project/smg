@@ -100,9 +100,14 @@ struct ChatStreamUsage {
     /// The gateway's reasoning parser runs for this request and counts the
     /// tokens it routes to reasoning (reported even when zero).
     reasoning_parsed: bool,
+    /// The choices' counts as a snapshot reports them, moved by every record
+    /// so that a snapshot walks no choice.
+    totals: TokenCounts,
+    /// The sum of the choices' parsed reasoning tokens.
+    reasoning_parsed_total: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct ChatStreamTokenCounts {
     prompt: u32,
     completion: u32,
@@ -119,67 +124,106 @@ impl ChatStreamUsage {
             choices: (0..expected_choices)
                 .map(|index| (index, ChatStreamTokenCounts::default()))
                 .collect(),
-            reasoning_parsed: false,
+            ..Self::default()
         }
     }
 
     fn record_chunk(&mut self, chunk: &ProtoGenerateStreamChunk) {
-        let counts = self.choices.entry(chunk.index()).or_default();
-        counts.prompt = chunk.prompt_tokens();
-        counts.cached = chunk.cached_tokens();
-        counts.reasoning = chunk.reasoning_tokens();
-        if chunk.chunk_semantics().is_delta() {
-            counts.completion += chunk.token_ids().len() as u32;
-        } else {
-            counts.completion = chunk.completion_tokens();
-        }
+        self.record(chunk.index(), |counts| {
+            counts.prompt = chunk.prompt_tokens();
+            counts.cached = chunk.cached_tokens();
+            counts.reasoning = chunk.reasoning_tokens();
+            if chunk.chunk_semantics().is_delta() {
+                counts.completion += chunk.token_ids().len() as u32;
+            } else {
+                counts.completion = chunk.completion_tokens();
+            }
+        });
     }
 
     fn record_complete(&mut self, complete: &ProtoGenerateComplete) {
-        let counts = self.choices.entry(complete.index()).or_default();
-        counts.prompt = complete.prompt_tokens();
-        counts.cached = complete.cached_tokens();
-        counts.reasoning = complete.reasoning_tokens();
-        counts.spec_accepted = complete.spec_accepted_tokens();
-        counts.spec_drafted = complete.spec_draft_tokens();
-        // Match CompletionTokenTracker: delta streams retain their observed
-        // token count, including when a local stop suppresses subsequent output.
-        if !complete.chunk_semantics().is_delta() {
-            counts.completion = complete.completion_tokens();
-        }
+        self.record(complete.index(), |counts| {
+            counts.prompt = complete.prompt_tokens();
+            counts.cached = complete.cached_tokens();
+            counts.reasoning = complete.reasoning_tokens();
+            counts.spec_accepted = complete.spec_accepted_tokens();
+            counts.spec_drafted = complete.spec_draft_tokens();
+            // Match CompletionTokenTracker: delta streams retain their observed
+            // token count, including when a local stop suppresses subsequent output.
+            if !complete.chunk_semantics().is_delta() {
+                counts.completion = complete.completion_tokens();
+            }
+        });
     }
 
     /// Tokens of a chunk the reasoning parser attributed to reasoning.
     fn record_reasoning(&mut self, index: u32, tokens: u32) {
-        self.choices.entry(index).or_default().reasoning_parsed += tokens;
+        self.record(index, |counts| counts.reasoning_parsed += tokens);
+    }
+
+    /// Applies `update` to the counts of choice `index` (a choice first seen
+    /// here starts at zero) and moves the totals by what it changed. Only two
+    /// changes walk the choices: a choice that held the greatest prompt or
+    /// cache hit reporting less, and a choice joining or changing its
+    /// speculative counts, which sets the proposal sum again.
+    fn record(&mut self, index: u32, update: impl FnOnce(&mut ChatStreamTokenCounts)) {
+        let known = self.choices.len();
+        let counts = self.choices.entry(index).or_default();
+        let old = *counts;
+        update(counts);
+        let new = *counts;
+        let joined = self.choices.len() > known;
+
+        let totals = &mut self.totals;
+        totals.completion = totals.completion - old.completion + new.completion;
+        totals.reasoning = totals.reasoning - old.reasoning + new.reasoning;
+        totals.spec_accepted = totals.spec_accepted - old.spec_accepted + new.spec_accepted;
+        self.reasoning_parsed_total =
+            self.reasoning_parsed_total - old.reasoning_parsed + new.reasoning_parsed;
+        // Choices share one prompt/cache but each generates its own output.
+        self.totals.prompt = if new.prompt < old.prompt && old.prompt == self.totals.prompt {
+            self.walk().map(|c| c.prompt).max().unwrap_or(0)
+        } else {
+            self.totals.prompt.max(new.prompt)
+        };
+        self.totals.cached = if new.cached < old.cached && old.cached == self.totals.cached {
+            self.walk().map(|c| c.cached).max().unwrap_or(0)
+        } else {
+            self.totals.cached.max(new.cached)
+        };
+        if joined || (old.spec_accepted, old.spec_drafted) != (new.spec_accepted, new.spec_drafted)
+        {
+            // Expected but unseen choices retain the proto's unknown zero
+            // sentinel: they invalidate a measured partial proposal sum while
+            // preserving legacy all-zero/no-speculation usage defaults.
+            self.totals.spec_drafted =
+                known_spec_drafted(self.walk().map(|c| (c.spec_accepted, c.spec_drafted)));
+        }
+    }
+
+    /// Every choice's counts, for a total that is walked again.
+    fn walk(&self) -> impl Iterator<Item = &ChatStreamTokenCounts> {
+        #[cfg(test)]
+        CHOICES_WALKED.set(CHOICES_WALKED.get() + self.choices.len());
+        self.choices.values()
     }
 
     /// The usage so far, in the shape of the request's final usage.
     fn snapshot(&self, unbilled_prompt_tokens: u32, image_tokens: Option<u32>) -> Usage {
-        // Choices share one prompt/cache but each generates its own output.
-        let counts = TokenCounts {
-            prompt: self.choices.values().map(|c| c.prompt).max().unwrap_or(0),
-            completion: self.choices.values().map(|c| c.completion).sum(),
-            cached: self.choices.values().map(|c| c.cached).max().unwrap_or(0),
-            reasoning: self.choices.values().map(|c| c.reasoning).sum(),
-            spec_accepted: self.choices.values().map(|c| c.spec_accepted).sum(),
-            // Expected but unseen choices retain the proto's unknown zero
-            // sentinel: they invalidate a measured partial proposal sum while
-            // preserving legacy all-zero/no-speculation usage defaults.
-            spec_drafted: known_spec_drafted(
-                self.choices
-                    .values()
-                    .map(|c| (c.spec_accepted, c.spec_drafted)),
-            ),
-        };
         chat_usage(
-            counts.usage(),
-            self.reasoning_parsed
-                .then(|| self.choices.values().map(|c| c.reasoning_parsed).sum()),
+            self.totals.usage(),
+            self.reasoning_parsed.then_some(self.reasoning_parsed_total),
             unbilled_prompt_tokens,
             image_tokens,
         )
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The choices the usage walks on this thread read. A test reads it to
+    /// pin which records walk the choices.
+    static CHOICES_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The generate stream's usage, tallied the same way by its two loops (with
@@ -499,13 +543,28 @@ fn prompt_logprobs_text(rows: Option<&[Vec<Option<f64>>]>) -> BytesMut {
 /// A choice's output logprob rows as the JSON text an event writes for them:
 /// the list serde writes for the rows, kept whole. A chunk's rows go in ahead
 /// of the closing bracket, each through the call an event made for it, so the
-/// text is extended in step and never rewritten (a cumulative chunk starts it
-/// over), as [`EscapedText`] keeps the text of the same event.
-struct LogprobRowsText(BytesMut);
+/// text is extended in step and never rewritten, as [`EscapedText`] keeps the
+/// text of the same event. A cumulative chunk repeats the rows before its own:
+/// [`Self::replace`] reads them against the kept ones and writes the rest.
+struct LogprobRowsText {
+    text: BytesMut,
+    /// The rows of `text` as cumulative chunks brought them, each the bits of
+    /// its logprob and its token id: what the next such chunk is read
+    /// against, 8 bytes a row.
+    kept: Vec<(u32, u32)>,
+    /// The length of `text` when `kept` last held its rows: rows a delta
+    /// chunk appends since are not in `kept`.
+    kept_text_len: usize,
+}
 
 impl Default for LogprobRowsText {
     fn default() -> Self {
-        Self(BytesMut::from(&b"[]"[..]))
+        let text = BytesMut::from(&b"[]"[..]);
+        Self {
+            kept_text_len: text.len(),
+            text,
+            kept: Vec::new(),
+        }
     }
 }
 
@@ -515,24 +574,68 @@ impl LogprobRowsText {
         #[cfg(test)]
         LOGPROB_ROWS_WRITTEN.with(|written| written.set(written.get() + rows.len()));
         // The text ends in the list's closing bracket: the rows take its place.
-        self.0.truncate(self.0.len().saturating_sub(1));
+        self.text.truncate(self.text.len().saturating_sub(1));
         for row in rows {
-            if self.0.len() > 1 {
-                self.0.extend_from_slice(b",");
+            if self.text.len() > 1 {
+                self.text.extend_from_slice(b",");
             }
-            push_json(FrameSink(&mut self.0), row);
+            push_json(FrameSink(&mut self.text), row);
         }
-        self.0.extend_from_slice(b"]");
+        self.text.extend_from_slice(b"]");
+    }
+
+    /// Make the list the rows of `chunk`, a cumulative chunk: every row of
+    /// its choice so far. The rows the list holds are compared with the
+    /// chunk's first rows, which allocates nothing and writes no number, and
+    /// only the rows behind them are written, each in the shape
+    /// [`utils::convert_generate_output_logprobs`] gives a row. A chunk that
+    /// is shorter than the list or differs from it in a row starts the list
+    /// over, so the text is always the one a rewrite of every row gives.
+    fn replace(&mut self, chunk: ProtoOutputLogProbs<'_>) {
+        let mut rows = chunk.positions();
+        let repeated = self.text.len() == self.kept_text_len
+            && self.kept.iter().all(|kept| {
+                rows.next()
+                    .is_some_and(|row| (row.logprob.to_bits(), row.token_id) == *kept)
+            });
+        if !repeated {
+            self.clear();
+            rows = chunk.positions();
+        }
+        #[cfg(test)]
+        let kept_before = self.kept.len();
+        // The text ends in the list's closing bracket: the rows take its place.
+        self.text.truncate(self.text.len().saturating_sub(1));
+        for row in rows {
+            self.push_row(&[Some(f64::from(row.logprob)), Some(f64::from(row.token_id))]);
+            self.kept.push((row.logprob.to_bits(), row.token_id));
+        }
+        self.text.extend_from_slice(b"]");
+        self.kept_text_len = self.text.len();
+        #[cfg(test)]
+        LOGPROB_ROWS_WRITTEN
+            .with(|written| written.set(written.get() + self.kept.len() - kept_before));
+    }
+
+    /// Write `row` behind the rows of the open list, through the call an
+    /// event made for it.
+    fn push_row<R: Serialize + ?Sized>(&mut self, row: &R) {
+        if self.text.len() > 1 {
+            self.text.extend_from_slice(b",");
+        }
+        push_json(FrameSink(&mut self.text), row);
     }
 
     /// Start the list over, its room kept.
     fn clear(&mut self) {
-        self.0.clear();
-        self.0.extend_from_slice(b"[]");
+        self.text.clear();
+        self.text.extend_from_slice(b"[]");
+        self.kept.clear();
+        self.kept_text_len = self.text.len();
     }
 
     fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.text
     }
 }
 
@@ -1494,15 +1597,16 @@ impl StreamingProcessor {
                         // Handle output logprobs by the stream's chunk semantics:
                         // cumulative chunks replace, delta chunks accumulate.
                         if let Some(output_logprobs) = chunk.output_logprobs() {
-                            let converted =
-                                utils::convert_generate_output_logprobs(output_logprobs);
                             let rows = accumulated_output_logprobs.entry(index).or_default();
-                            if !chunk.chunk_semantics().is_delta() {
+                            if chunk.chunk_semantics().is_delta() {
+                                // Delta - extend existing logprobs
+                                rows.extend(&utils::convert_generate_output_logprobs(
+                                    output_logprobs,
+                                ));
+                            } else {
                                 // Cumulative - replace
-                                rows.clear();
+                                rows.replace(output_logprobs);
                             }
-                            // Delta - extend existing logprobs
-                            rows.extend(&converted);
                         }
 
                         // The streaming response chunk with the accumulated logprobs
@@ -3223,7 +3327,9 @@ impl StreamingProcessor {
                         }
                     }
 
-                    if include_usage {
+                    // A clean EOF may preserve partial text without completing
+                    // every choice; its counters are not final request usage.
+                    if include_usage && all_saw_complete {
                         let usage_chunk = CompletionStreamResponse {
                             id: dispatch.request_id.clone(),
                             object: "text_completion".to_string(),
@@ -4582,8 +4688,10 @@ impl<'a> ChatStream<'a> {
     /// the stream un-marked is the abort path a client disconnect takes (the
     /// abort RPC or frame, and the worker's end of the stream drained off
     /// this task), so the slot goes back to the engine's batch within a step
-    /// instead of running to `max_tokens` for nobody. An engine that ended
-    /// on its own is marked completed, so that its drop sends no abort.
+    /// instead of running to `max_tokens` for nobody. Its end states this
+    /// reader's two counts ([`ProtoStream::abort_past_stop`]). An engine
+    /// that ended on its own is marked completed, so that its drop sends no
+    /// abort.
     fn release_engine(&self, mut grpc_stream: ProtoStream, endpoint: &'static str) {
         if !self.engine_outlived {
             grpc_stream.mark_completed();
@@ -4596,7 +4704,10 @@ impl<'a> ChatStream<'a> {
             endpoint,
             tail_tokens: self.tail_tokens,
         });
-        grpc_stream.abort_past_stop();
+        grpc_stream.abort_past_stop(|| {
+            let counts = self.counts();
+            (counts.prompt, counts.completion)
+        });
     }
 
     /// The engine's end, one pass per call: first the choices Symphony reads
@@ -5749,8 +5860,9 @@ impl<'a> MessagesStream<'a> {
     /// An engine the gateway's own stop outlived is aborted now: dropping
     /// the stream un-marked is the abort path a client disconnect takes, so
     /// the slot goes back to the engine's batch within a step instead of
-    /// running to `max_tokens` for nobody. An engine that ended on its own
-    /// is marked completed, so that its drop sends no abort.
+    /// running to `max_tokens` for nobody. Its end states this reader's two
+    /// counts ([`ProtoStream::abort_past_stop`]). An engine that ended on
+    /// its own is marked completed, so that its drop sends no abort.
     fn release_engine(&self, mut grpc_stream: ProtoStream) {
         if !self.engine_outlived {
             grpc_stream.mark_completed();
@@ -5763,7 +5875,7 @@ impl<'a> MessagesStream<'a> {
             endpoint: metrics_labels::ENDPOINT_MESSAGES,
             tail_tokens: self.tail_tokens,
         });
-        grpc_stream.abort_past_stop();
+        grpc_stream.abort_past_stop(|| (self.prompt_tokens, self.completion_tokens.total()));
     }
 
     /// Phase 1: the `message_start` with the skeleton message.

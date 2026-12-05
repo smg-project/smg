@@ -470,12 +470,15 @@ tokio::task_local! {
 /// `policy_spec`, too) validated against `stages`. It is the table a host
 /// brings a served gateway (`smg::server::Extensions::policy_stages`): the
 /// stock stages and the test's own, so the document may name both. Outside
-/// this call a context's engine is started over the stock table.
+/// this call a context's engine is started over the stock table. The lent
+/// table says the default configuration's words and holds its judge
+/// (`RouterConfig::stage_table`): a context's own configuration never
+/// judges a lent table.
 ///
 /// The table is lent to the task that awaits this call: a context built on a
 /// task the test spawned does not see it.
 pub async fn with_policy_stages<T>(stages: StageRegistry, test: impl Future<Output = T>) -> T {
-    let stages = RouterConfig::hosted_stages(Some(stages));
+    let stages = RouterConfig::default().stage_table(Some(stages));
     POLICY_STAGES.scope(stages, test).await
 }
 

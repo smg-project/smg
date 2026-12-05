@@ -96,14 +96,29 @@ pub struct RouterConfig {
     /// to select its control protocol; other HTTP/gRPC workers auto-detect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_worker_runtime_type: Option<RuntimeType>,
-    /// DP engines per startup ZMQ worker: each `--worker-urls` ZMQ worker
-    /// given a count above one registers as one worker per engine, which
-    /// share one socket set whose handshake awaits that many engines
-    /// (`dp_size` on the worker spec). `None`/1 keeps one worker per URL: a
-    /// one-engine worker, or a grouped worker where its engines declare
-    /// several at the handshake. HTTP/gRPC workers ignore this field.
+    /// DP engines per registered endpoint unless its worker spec sets `dp_size`.
+    /// A reported HTTP or gRPC width takes precedence.
+    /// For ZMQ this is the number of engines to await on the shared sockets.
+    /// With no count, the handshake awaits the declared group size (one when
+    /// omitted). A DP-aware role exposes the group's individually routable ranks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_count: Option<usize>,
+    /// DP engines per registered prefill endpoint, overriding the shared count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_engine_count: Option<usize>,
+    /// DP engines per registered decode endpoint, overriding the shared count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_engine_count: Option<usize>,
+    /// DP engines per registered encode endpoint, overriding the shared count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_engine_count: Option<usize>,
+    // Legacy counts apply only to ZMQ endpoints in a mixed fleet.
+    #[doc(hidden)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zmq_engine_count: Option<usize>,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_zmq_engine_count: Option<usize>,
     pub policy: PolicyConfig,
     /// Token positions at which serving engines retain reusable prefix state;
     /// cache-affinity policies hash request heads at the deepest applicable
@@ -340,6 +355,9 @@ pub struct RouterConfig {
     /// that report no running window.
     #[serde(default = "default_pd_admission_wait_secs")]
     pub pd_admission_wait_secs: u64,
+    /// Leave PD admission to the decode engine even when it reports a running window.
+    #[serde(default)]
+    pub disable_pd_admission: bool,
     /// Restore the conditional load-monitor poll gate: only poll worker groups
     /// when a load-aware routing policy, `engine_metrics`, or overload
     /// protection needs the data. Default `false` — the monitor polls every
@@ -452,6 +470,20 @@ pub struct RouterConfig {
     /// `SMG_MM_FETCH_TIMEOUT_MS`, then 10000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mm_fetch_timeout_ms: Option<u64>,
+    /// Maximum retries for transient media URL fetch failures (`0` disables
+    /// retries). Falls back to `SMG_MM_FETCH_MAX_RETRIES`, then 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm_fetch_max_retries: Option<u32>,
+    /// Initial exponential backoff delay before the first media URL fetch
+    /// retry, in milliseconds; positive. Falls back to
+    /// `SMG_MM_FETCH_INITIAL_BACKOFF_MS`, then 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm_fetch_initial_backoff_ms: Option<u64>,
+    /// Maximum exponential backoff delay between media URL fetch retries, in
+    /// milliseconds; positive and >= initial backoff. Falls back to
+    /// `SMG_MM_FETCH_MAX_BACKOFF_MS`, then 5000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm_fetch_max_backoff_ms: Option<u64>,
     /// Listener IP for the RDMA metadata exchange, a plain IPv4 or IPv6 address
     /// (the workers connect to it as written, so `ConfigValidator` refuses
     /// anything else); when unset, falls back to `SMG_RDMA_LISTEN_IP`, and
@@ -466,11 +498,18 @@ pub struct RouterConfig {
     /// `SMG_LOG_MM_TIMING`.
     #[serde(default)]
     pub log_mm_timing: bool,
-    /// Deprecated, accepted and ignored: every registration reads an
-    /// engine's data-parallel size and registers one worker per rank, with
-    /// this set or not. Start-up warns when it is set.
+    /// Deprecated global switch, accepted and ignored. Start-up warns when it is set.
     #[serde(default)]
     pub dp_aware: bool,
+    /// Register one worker per routable data-parallel rank for the prefill pool.
+    #[serde(default = "default_role_dp_aware")]
+    pub prefill_dp_aware: bool,
+    /// Register one worker per routable data-parallel rank for the decode pool.
+    #[serde(default = "default_role_dp_aware")]
+    pub decode_dp_aware: bool,
+    /// Register one worker per routable data-parallel rank for the encode pool.
+    #[serde(default = "default_role_dp_aware")]
+    pub encode_dp_aware: bool,
     #[serde(default)]
     pub dp_minimum_tokens_scheduler: bool,
     pub api_key: Option<String>,
@@ -609,6 +648,9 @@ pub struct RouterConfig {
     /// Path of the chat template file: must exist, be readable and not be
     /// empty at configuration validation.
     pub chat_template: Option<String>,
+    /// Allow Python chat rendering from tokenizer_path or, if unset, model_path.
+    #[serde(default)]
+    pub trust_remote_code: bool,
     /// Alias → canonical model ID map. At worker creation, every alias whose
     /// canonical ID equals the worker's model ID is added to that model's
     /// `ModelCard.aliases`. This is the configuration entry for deployments
@@ -707,6 +749,12 @@ pub struct RouterConfig {
     /// Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grand_central_address: Option<String>,
+    /// The PEM file of the root that proves that controller's certificate.
+    /// With it the gateway dials its controller under TLS and trusts that
+    /// root alone. With none the dial is plain. Requires
+    /// `grand_central_address`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grand_central_ca_cert_path: Option<String>,
 }
 
 /// Capacity threshold for one PD role.
@@ -913,6 +961,10 @@ pub struct TokenizerCacheConfig {
 
 fn default_load_monitor_interval_secs() -> u64 {
     10
+}
+
+fn default_role_dp_aware() -> bool {
+    true
 }
 
 fn default_worker_overload_protection() -> bool {
@@ -1349,11 +1401,8 @@ impl Default for RoutingKeyOverrideConfig {
 }
 
 /// How a request with a sticky key is placed on the engines (data-parallel
-/// ranks) of a grouped worker: one worker URL whose socket set several
-/// engines dial, as many as they declare at the handshake. A group given a
-/// count (`--zmq-engine-count` above one, or `dp_size` on its spec) is
-/// registered as one worker per engine and is not a grouped worker: there
-/// the routing policy's pick is the rank, and this setting does nothing.
+/// ranks) of a grouped worker. An endpoint exposed as rank workers is already
+/// pinned by the routing policy's choice.
 /// Routing policies see the group as one worker, and its
 /// connection otherwise sends each request to its least-loaded engine,
 /// which scatters one conversation's turns over the engines' separate
@@ -2046,6 +2095,7 @@ impl Default for RouterConfig {
             worker_warmup_thin_ratio: default_worker_warmup_thin_ratio(),
             worker_warmup_divert_every: default_worker_warmup_divert_every(),
             pd_admission_wait_secs: default_pd_admission_wait_secs(),
+            disable_pd_admission: false,
             disable_load_monitoring: false,
             worker_overload_protection: default_worker_overload_protection(),
             worker_overload_waiting_requests: default_worker_overload_waiting_requests(),
@@ -2064,10 +2114,16 @@ impl Default for RouterConfig {
             mm_turbojpeg: None,
             mm_video_fetch_timeout_ms: None,
             mm_fetch_timeout_ms: None,
+            mm_fetch_max_retries: None,
+            mm_fetch_initial_backoff_ms: None,
+            mm_fetch_max_backoff_ms: None,
             rdma_listen_ip: None,
             rdma_slot_ttl_s: None,
             log_mm_timing: false,
             dp_aware: false,
+            prefill_dp_aware: default_role_dp_aware(),
+            decode_dp_aware: default_role_dp_aware(),
+            encode_dp_aware: default_role_dp_aware(),
             dp_minimum_tokens_scheduler: false,
             api_key: None,
             tenant_api_keys: Vec::new(),
@@ -2109,9 +2165,15 @@ impl Default for RouterConfig {
             connection_mode: ConnectionMode::Http,
             startup_worker_runtime_type: None,
             zmq_engine_count: None,
+            decode_zmq_engine_count: None,
+            engine_count: None,
+            prefill_engine_count: None,
+            decode_engine_count: None,
+            encode_engine_count: None,
             model_path: None,
             tokenizer_path: None,
             chat_template: None,
+            trust_remote_code: false,
             disable_tokenizer_autoload: false,
             parser: ParserChoice::default(),
             model_aliases: HashMap::new(),
@@ -2133,6 +2195,7 @@ impl Default for RouterConfig {
             policy_spec_path: None,
             policy_spec: None,
             grand_central_address: None,
+            grand_central_ca_cert_path: None,
             server_cert: None,
             server_key: None,
             server_key_path: None,
@@ -2480,6 +2543,17 @@ mod tests {
     }
 
     #[test]
+    fn role_dp_awareness_defaults_to_true_in_existing_configs() {
+        let mut old = serde_json::to_value(RouterConfig::default()).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        for role in ["prefill_dp_aware", "decode_dp_aware", "encode_dp_aware"] {
+            assert_eq!(fields.remove(role), Some(serde_json::Value::Bool(true)));
+        }
+        let restored: RouterConfig = serde_json::from_value(old).unwrap();
+        assert!(restored.prefill_dp_aware && restored.decode_dp_aware && restored.encode_dp_aware);
+    }
+
+    #[test]
     fn test_health_check_port_serde_roundtrip_and_backward_compat() {
         // Default: dedicated probe listener off, and `skip_serializing_if`
         // keeps the key out of serialized output entirely.
@@ -2583,6 +2657,9 @@ mod tests {
             "mm_turbojpeg",
             "mm_fetch_timeout_ms",
             "mm_video_fetch_timeout_ms",
+            "mm_fetch_max_retries",
+            "mm_fetch_initial_backoff_ms",
+            "mm_fetch_max_backoff_ms",
             "rdma_listen_ip",
             "rdma_slot_ttl_s",
         ] {
@@ -2604,6 +2681,9 @@ mod tests {
         assert_eq!(without.mm_turbojpeg, None);
         assert_eq!(without.mm_fetch_timeout_ms, None);
         assert_eq!(without.mm_video_fetch_timeout_ms, None);
+        assert_eq!(without.mm_fetch_max_retries, None);
+        assert_eq!(without.mm_fetch_initial_backoff_ms, None);
+        assert_eq!(without.mm_fetch_max_backoff_ms, None);
         assert_eq!(without.rdma_listen_ip, None);
         assert_eq!(without.rdma_slot_ttl_s, None);
         assert!(!without.log_mm_timing);
@@ -2619,6 +2699,9 @@ mod tests {
             .mm_turbojpeg(Some(TurboJpegPolicy::Require))
             .mm_fetch_timeout_ms(Some(60000))
             .mm_video_fetch_timeout_ms(Some(120000))
+            .mm_fetch_max_retries(Some(3))
+            .mm_fetch_initial_backoff_ms(Some(100))
+            .mm_fetch_max_backoff_ms(Some(2000))
             .rdma_listen_ip(Some("10.0.0.7"))
             .rdma_slot_ttl_s(Some(600))
             .log_mm_timing(true)
@@ -2638,6 +2721,9 @@ mod tests {
         assert_eq!(with.mm_turbojpeg, Some(TurboJpegPolicy::Require));
         assert_eq!(with.mm_fetch_timeout_ms, Some(60000));
         assert_eq!(with.mm_video_fetch_timeout_ms, Some(120000));
+        assert_eq!(with.mm_fetch_max_retries, Some(3));
+        assert_eq!(with.mm_fetch_initial_backoff_ms, Some(100));
+        assert_eq!(with.mm_fetch_max_backoff_ms, Some(2000));
         assert_eq!(with.rdma_listen_ip.as_deref(), Some("10.0.0.7"));
         assert_eq!(with.rdma_slot_ttl_s, Some(600));
         assert!(with.log_mm_timing);

@@ -74,6 +74,7 @@ pub const UNKNOWN_MODEL_ID: &str = "unknown";
 pub mod connection;
 pub mod health;
 pub mod identity;
+pub mod inference_pool;
 #[cfg(feature = "runtime")]
 pub mod jobs;
 pub mod kv_events;

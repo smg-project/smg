@@ -476,6 +476,9 @@ def test_smg_media_options_follow_the_engine_config(tmp_path, monkeypatch):
         "max_item_bytes": 10,
         "fetch_timeout_ms": 10000,
         "video_fetch_timeout_ms": 30000,
+        "fetch_max_retries": 0,
+        "fetch_initial_backoff_ms": 50,
+        "fetch_max_backoff_ms": 5000,
         "video_frame_budget": None,
         "video_loader_rule": None,
         "turbojpeg": None,
@@ -663,6 +666,9 @@ def test_smg_media_options_carry_the_processor_kwargs_from_where_the_engine_keep
         "max_item_bytes": 10,
         "fetch_timeout_ms": 10000,
         "video_fetch_timeout_ms": 30000,
+        "fetch_max_retries": 0,
+        "fetch_initial_backoff_ms": 50,
+        "fetch_max_backoff_ms": 5000,
         "video_frame_budget": None,
         "video_loader_rule": None,
         "turbojpeg": None,
@@ -2475,6 +2481,38 @@ def test_smg_media_options_forward_download_timeouts(source, monkeypatch):
     )
     assert options["fetch_timeout_ms"] == 60000
     assert options["video_fetch_timeout_ms"] == 120000
+
+
+@pytest.mark.parametrize("source", ["flag", "env"])
+def test_smg_media_options_forward_fetch_retry_settings(source, monkeypatch):
+    """Pass resolved media fetch retry settings through launcher-to-Rust options."""
+    from smg_grpc_servicer.vllm import mm_processor
+
+    monkeypatch.setattr(mm_processor, "vllm_default_video_frames", lambda: None)
+    parser = argparse.ArgumentParser()
+    mm_processor.add_mm_arguments(parser)
+    flags = [
+        "--mm-fetch-max-retries",
+        "3",
+        "--mm-fetch-initial-backoff-ms",
+        "100",
+        "--mm-fetch-max-backoff-ms",
+        "2000",
+    ]
+    env = {
+        "SMG_VLLM_MM_FETCH_MAX_RETRIES": "3",
+        "SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS": "100",
+        "SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS": "2000",
+    }
+    settings = mm_processor.MmSettings.from_args(
+        parser.parse_args(flags if source == "flag" else [])
+    ).resolve(env=env)
+    options = rust.smg_media_options(
+        _config(is_multimodal_model=True), settings, None, encoder_budget=0
+    )
+    assert options["fetch_max_retries"] == 3
+    assert options["fetch_initial_backoff_ms"] == 100
+    assert options["fetch_max_backoff_ms"] == 2000
 
 
 @pytest.mark.parametrize("policy", [None, "requested", "always"])

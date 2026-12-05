@@ -45,26 +45,20 @@ use smg_worker::{
     settings::{
         RegistrationSettings, RetryConfig, UnhealthyRemovalScope, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
-    worker::HealthCheckConfig,
+    worker::{ConnectionMode, HealthCheckConfig, WorkerSpec},
     workflow::{
         find_workers_by_url, RegistrationGates, WorkerKind, WorkerRegistrationWorkflowData,
         WorkerRemovalRequest, WorkerRemovalWorkflowData, WorkflowHost,
         WORKER_REGISTRATION_WORKFLOW, WORKER_REMOVAL_WORKFLOW,
     },
 };
-use wfaas::{ValidationError, WorkflowEngine, WorkflowId};
+use wfaas::{ValidationError, WorkflowDefinition, WorkflowEngine, WorkflowId};
 
-use super::flags::ClientTls;
+use super::flags::{ClientTls, StartTiming};
 use crate::worker_host::{
     registrant_of, registration_into_store, removal_from_store, Members, MembershipWriter, Objects,
 };
 
-/// How long a starting worker is polled before its registration fails, in
-/// seconds: a gateway's default.
-const STARTUP_TIMEOUT_SECS: u64 = 1800;
-/// The pause between two probes of a starting worker, in seconds: a
-/// gateway's default.
-const STARTUP_CHECK_INTERVAL_SECS: u64 = 30;
 /// The timeout of a request a registration sends its worker, in seconds.
 const REQUEST_TIMEOUT_SECS: u64 = 30;
 /// What a job's wait adds to its run's own bound.
@@ -78,23 +72,31 @@ const ENDED_RUN_SWEEP: Duration = Duration::from_secs(60);
 type Registration = WorkerRegistrationWorkflowData<Jobs>;
 type Removal = WorkerRemovalWorkflowData<Jobs>;
 
-/// What a controller fixes for every registration it runs, beside
-/// `overload`: the default overload thresholds its start states. The
-/// object a registration builds states them, as the row's standing object
-/// does while the document's overload switch is on. That object is
-/// dropped, and no row reads them.
-/// No flag sets another yet. A worker is polled for
-/// [`STARTUP_TIMEOUT_SECS`] every [`STARTUP_CHECK_INTERVAL_SECS`] from the
-/// job's start, over HTTP/1.1 where it speaks HTTP. Its row states the
-/// worker crate's default health checks where its registration states none.
-fn settings(overload: OverloadThresholds) -> RegistrationSettings {
+/// What a controller states for every registration it runs. Two things
+/// are its start's. One is `overload`, the default overload thresholds.
+/// The object a registration builds states them, as the row's standing
+/// object does while the document's overload switch is on. That object is
+/// dropped, and no row reads them. The other is `timing`: a found worker
+/// is left alone for its delay, and is then polled every check interval
+/// until its timeout.
+/// The rest is fixed here. A worker's row states the worker crate's
+/// default health checks where its registration states none.
+///
+/// A registration finds the HTTP version of a worker whose address states
+/// `http://`, as a gateway's does under its HTTP/2 switch: it probes
+/// HTTP/2 by prior knowledge beside HTTP/1.1, and the row states what the
+/// worker answered. An address that states no scheme is probed over
+/// HTTP/1.1 alone ([`probed`]). The controller has no such switch of its
+/// own. Each host that follows the row dials by it under its own.
+fn settings(overload: OverloadThresholds, timing: StartTiming) -> RegistrationSettings {
     let health = HealthCheckConfig::default();
     RegistrationSettings {
-        upstream_http2: false,
+        dp_awareness: Default::default(),
+        upstream_http2: true,
         health_check_timeout_secs: health.timeout_secs,
-        startup_timeout_secs: STARTUP_TIMEOUT_SECS,
-        startup_delay_secs: 0,
-        startup_check_interval_secs: STARTUP_CHECK_INTERVAL_SECS,
+        startup_timeout_secs: timing.timeout_secs,
+        startup_delay_secs: timing.delay_secs,
+        startup_check_interval_secs: timing.check_interval_secs,
         model_path: None,
         model_aliases: HashMap::new(),
         // The controller sends a worker no request of a client: the object a
@@ -111,9 +113,28 @@ fn settings(overload: OverloadThresholds) -> RegistrationSettings {
     }
 }
 
+/// `spec` as a controller's registration probes it. An address that states
+/// no scheme is probed for HTTP and for gRPC together, and HTTP takes the
+/// worker where its probe is answered. A gRPC server answers the probe of
+/// HTTP/2 by prior knowledge with a status of success, so that probe would
+/// take a gRPC worker for an HTTP one. Such an address is probed over
+/// HTTP/1.1 alone, as it was before a registration found the version: its
+/// spec declares that version, and its row states HTTP/1.1 where the worker
+/// speaks HTTP. A spec that declares a version keeps its own.
+fn probed(mut spec: WorkerSpec) -> WorkerSpec {
+    if spec.http_pool.http2.is_none() && ConnectionMode::from_url(&spec.url).is_none() {
+        spec.http_pool.http2 = Some(false);
+    }
+    spec
+}
+
 /// The HTTP clients a controller dials a found worker with, at its
-/// registration and behind it: over HTTP/1.1, with the client identity and
-/// the private CAs of `dial` where the start gave any.
+/// registration and behind it, with the client identity and the private
+/// CAs of `dial` where the start gave any. They are not built for HTTP/2
+/// upstreams. A registration whose probe was answered over HTTP/2 keeps
+/// the prior-knowledge client, and its own reads of that worker go over
+/// it. The object that stands for the worker's row is dialed over
+/// HTTP/1.1.
 pub(super) fn clients(dial: &ClientTls) -> WorkerHttpClientCache {
     WorkerHttpClientCache::new(WorkerHttpClientSettings {
         client_identity: dial.identity().map(<[u8]>::to_vec),
@@ -144,16 +165,17 @@ pub(crate) struct Jobs {
 impl Jobs {
     /// The host of a queue whose jobs write at `door`, over the worker
     /// objects of `objects`, each registration under the start's default
-    /// thresholds `overload` and dialing its worker with `dial`. A
-    /// definition that does not validate is a fault of this file and is
-    /// answered as it is.
+    /// thresholds `overload`, waiting for a starting worker as `timing`
+    /// says and dialing its worker with `dial`. A definition that does not
+    /// validate is a fault of this file and is answered as it is.
     pub(crate) fn new(
         objects: &Arc<Objects<Members>>,
         door: Arc<dyn MembershipWriter>,
         overload: OverloadThresholds,
+        timing: StartTiming,
         dial: &ClientTls,
     ) -> Result<Arc<Self>, ValidationError> {
-        Self::swept(objects, door, overload, dial, ENDED_RUN_KEPT)
+        Self::swept(objects, door, overload, timing, dial, ENDED_RUN_KEPT)
     }
 
     /// [`Self::new`] with `kept`, how long an ended run's state stands
@@ -169,18 +191,14 @@ impl Jobs {
         objects: &Arc<Objects<Members>>,
         door: Arc<dyn MembershipWriter>,
         overload: OverloadThresholds,
+        timing: StartTiming,
         dial: &ClientTls,
         kept: Duration,
     ) -> Result<Arc<Self>, ValidationError> {
-        let settings = settings(overload);
+        let settings = settings(overload, timing);
         let registration = WorkflowEngine::new();
-        registration.register_workflow(registration_into_store::<Self>(
-            &settings,
-            RegistrationGates::default(),
-            Arc::clone(&door),
-            Arc::clone(objects),
-            &[],
-        ))?;
+        let line = Self::registration_line(&settings, Arc::clone(&door), objects);
+        registration.register_workflow(line)?;
         registration.start_cleanup_task(Some(kept), Some(ENDED_RUN_SWEEP));
         // A probe removes no row here, so no removal is the health loop's.
         let scope = UnhealthyRemovalScope::Disabled;
@@ -203,6 +221,20 @@ impl Jobs {
             removal_wait,
             objects: Arc::clone(objects),
         }))
+    }
+
+    /// The registration this host runs under `settings`: the worker crate's
+    /// line, with the write of the created workers' rows at `door` behind
+    /// it. No step of the host stands ahead of the line's first, the dial
+    /// that reads how the worker speaks. So that step opens the run, and is
+    /// left for the settings' startup delay.
+    fn registration_line(
+        settings: &RegistrationSettings,
+        door: Arc<dyn MembershipWriter>,
+        objects: &Arc<Objects<Members>>,
+    ) -> WorkflowDefinition<Registration> {
+        let gates = RegistrationGates::default();
+        registration_into_store::<Self>(settings, gates, door, Arc::clone(objects), &[])
     }
 
     /// The worker crate's queue over this host. The queue holds its host
@@ -241,10 +273,14 @@ impl Jobs {
     }
 
     /// How long a registration's job waits for its run: the worker's whole
-    /// start, as a gateway's job waits.
+    /// start, as a gateway's job waits. The start states the two numbers,
+    /// so their sum stops at the most a wait holds.
     fn registration_wait(&self) -> Duration {
-        Duration::from_secs(self.settings.startup_timeout_secs + self.settings.startup_delay_secs)
-            + MARGIN
+        let start = self
+            .settings
+            .startup_timeout_secs
+            .saturating_add(self.settings.startup_delay_secs);
+        Duration::from_secs(start).saturating_add(MARGIN)
     }
 }
 
@@ -286,7 +322,7 @@ impl JobHost for Jobs {
                     return Err(format!("the registration ended ahead of its dial: {why}"));
                 }
                 let mut data = Registration::new(
-                    (**spec).clone(),
+                    probed((**spec).clone()),
                     mode.clone(),
                     Arc::clone(self),
                     asker.clone(),

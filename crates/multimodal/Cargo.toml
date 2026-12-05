@@ -38,12 +38,14 @@ fast_image_resize = { version = "6.0.0", features = ["image"] }
 # The image containers the crate decodes. AVIF is not among them: its decoder
 # is a native library, and such a file is refused with a typed error that
 # names the format. Neither is TGA: its files carry no signature, so the
-# reader that guesses the format never names one. `rayon` keeps the threads
-# of the OpenEXR decoder.
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "tiff", "webp", "dds", "exr", "ff", "hdr", "pnm", "qoi", "rayon"] }
+# reader that guesses the format never names one. Nor are OpenEXR, Radiance
+# HDR and farbfeld, which the reference image loader does not read: such a
+# file is refused the same way.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "tiff", "webp", "dds", "pnm", "qoi"] }
 libloading = "0.8"
 ndarray = "0.17"
 once_cell = "1.21.4"
+rand.workspace = true
 rayon = "1.12"
 rustfft = "6.4"
 symphonia = { version = "0.6", default-features = false, features = ["all-formats", "all-meta", "adpcm", "alac", "flac", "mp1", "mp2", "mp3", "pcm", "vorbis"] }

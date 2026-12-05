@@ -525,6 +525,7 @@ async fn media_the_gateway_resolves_to_process_is_refused_before_the_fetch() {
     fn hinted_video() -> MediaPlan {
         MediaPlan::new([MediaContentPart::VideoUrl {
             url: "data:video/mp4;base64,AAAA".to_string().into(),
+            detail: None,
             uuid: None,
             fps: Some(1.0),
             max_long_side_pixel: None,

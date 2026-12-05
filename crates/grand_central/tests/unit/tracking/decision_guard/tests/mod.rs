@@ -180,6 +180,7 @@ fn outcome(served: WorkerId, class: TransportClass) -> Outcome {
         tokens_in: 12,
         tokens_out: 34,
         duration_micros: 5_000,
+        tokens_cached: 0,
     }
 }
 
@@ -734,6 +735,7 @@ mod linked {
                     tokens_in: 12,
                     tokens_out: 34,
                     duration_micros: 5_000,
+                    tokens_cached: 0,
                 }),
             ],
         )
@@ -774,6 +776,7 @@ mod linked {
                     tokens_in: 12,
                     tokens_out: 34,
                     duration_micros: 5_000,
+                    tokens_cached: 0,
                 }),
             ],
         )
@@ -840,6 +843,7 @@ mod linked {
                         tokens_in: 0,
                         tokens_out: 0,
                         duration_micros: if release { 7_000 } else { 0 },
+                        tokens_cached: 0,
                     }),
                 ],
             )
@@ -874,6 +878,7 @@ mod linked {
                     tokens_in: 12,
                     tokens_out: 34,
                     duration_micros: 5_000,
+                    tokens_cached: 0,
                 }),
             ],
         )
@@ -964,6 +969,7 @@ mod linked {
             tokens_in: 12,
             tokens_out: 34,
             duration_micros: 5_000,
+            tokens_cached: 0,
         })
     }
 
@@ -1444,6 +1450,7 @@ mod linked {
                 input_window: 4_096,
                 output_window: 512,
                 decoding: 3,
+                realtime: true,
             };
             peer.read_hello().await;
             let link = peer.link.clone();
@@ -1474,6 +1481,7 @@ mod linked {
                     input_window: 4_096,
                     output_window: 512,
                     decoding: 3,
+                    realtime: true,
                 }),
                 "{phase:?} {named:?}"
             );
@@ -1538,6 +1546,7 @@ mod linked {
                 input_window: 4_096,
                 output_window: 0,
                 decoding: 0,
+                realtime: false,
             })
         );
     }

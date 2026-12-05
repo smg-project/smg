@@ -12,11 +12,21 @@ use smg_worker::{
     workflow::build_model_card,
 };
 
-use super::found::{KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL};
 use crate::{
     engine::view::{Role, WireModes},
-    store::{HealthPolicy, Overload, WorkerFacts, WorkerRow, WorkerStatus},
+    store::{HealthPolicy, HttpVersion, Overload, WorkerFacts, WorkerRow, WorkerStatus},
 };
+
+/// The label a worker's KV connector is read from where its spec names
+/// none. A row holds its worker's connector under it
+/// ([`facts`](super::facts)), and a row's object takes it back into its own
+/// field ([`builder`]).
+pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
+
+/// The label a row holds its worker's KV transfer engine id under: the id
+/// a handoff to the worker is minted for. A row's object takes it back into
+/// its own field, as it takes the connector.
+pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
 /// The worker object of `row`: every fact of the row a collector or the
 /// connector reads, each in the field the module's table names, and the
@@ -58,6 +68,9 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
         overload: _,
         drain_settle_secs,
         demand_facts: _,
+        // The holder hands the object its HTTP client by it.
+        http_version: _,
+        wire_number: _,
     } = &row.facts;
     let mut spec = WorkerSpec::new(key.clone());
     spec.labels = labels
@@ -254,10 +267,69 @@ fn wire(modes: WireModes) -> ConnectionMode {
     }
 }
 
+/// The least number a controller gives a row's runtime over its transport
+/// ([`wire_number`]). A registering party numbers its runtimes below it
+/// ([`DemandFacts::runtime`](crate::engine::DemandFacts::runtime)), so no
+/// number of a party's own is ever a controller's.
+#[cfg(feature = "in-process")]
+pub(crate) const WIRE_NUMBERS_FROM: u32 = 1 << 24;
+
+/// The number a controller gives the runtime and transport of a row that
+/// names `engine_kind` and holds the wires `modes`: the runtime as the
+/// row's object states it ([`builder`]), over the one wire that object
+/// speaks ([`wire`]). Two rows have one number exactly where their objects
+/// are one runtime over one transport, so a request held to a runtime and
+/// transport is held to the rows of one number. Nothing reads more of the
+/// number than whether two are equal. It is never under
+/// [`WIRE_NUMBERS_FROM`], and so never zero, which states none.
+///
+/// A controller tells the number with each row, and takes it for the
+/// runtime of a row whose registration stated none
+/// ([`Objects::numbering_wires`](super::Objects::numbering_wires)).
+#[cfg(feature = "in-process")]
+pub(crate) fn wire_number(engine_kind: &str, modes: WireModes) -> u32 {
+    use smg_worker::worker::RuntimeType;
+
+    // The runtime as the row's object reads the name, and a name the
+    // worker crate does not read as none of them. Every runtime by its
+    // name and no rest: one added later does not build until it has a
+    // number of its own, and no number a controller told moves with the
+    // order of that crate's list.
+    let runtime = match engine_kind.parse::<RuntimeType>().unwrap_or_default() {
+        RuntimeType::Unspecified => 0,
+        RuntimeType::Sglang => 1,
+        RuntimeType::Vllm => 2,
+        RuntimeType::Trtllm => 3,
+        RuntimeType::Mlx => 4,
+        RuntimeType::TokenSpeed => 5,
+        RuntimeType::Generic => 6,
+        RuntimeType::External => 7,
+    };
+    // Every transport by its name and no rest: one added later does not
+    // build until it has a number of its own.
+    let transport = match wire(modes) {
+        ConnectionMode::Http => 1,
+        ConnectionMode::Grpc => 2,
+        ConnectionMode::Zmq => 3,
+    };
+    // The transport stands in the low byte: no two pairs share a number.
+    WIRE_NUMBERS_FROM | (runtime << 8) | transport
+}
+
 /// Whether `row`'s object dials its worker over HTTP: the one wire it
 /// speaks is HTTP ([`wire`]).
 pub(super) fn dials_http(row: &WorkerRow) -> bool {
     wire(row.facts.wire_modes) == ConnectionMode::Http
+}
+
+/// Whether `row` states that its worker answered HTTP/2 by prior knowledge
+/// on a clear-text URL its object dials over HTTP. A host whose own clients
+/// are built for HTTP/2 upstreams dials such a worker so. Under `https://`
+/// the handshake picks the version, whatever the row states.
+pub(super) fn answers_http2(row: &WorkerRow) -> bool {
+    row.facts.http_version == HttpVersion::Http2
+        && dials_http(row)
+        && !row.facts.key.starts_with("https://")
 }
 
 /// The object's health checks under the row's policy, with the row's drain

@@ -29,8 +29,8 @@ use smg_grpc_client::{
 use tonic::{Request, Response, Status};
 
 use super::{
-    constraint, media_id, media_identity, Frame, GenerateInput, LogProbs, MediaSpan, MockScheduler,
-    Rendezvous, Shaping, TokenizerStream,
+    constraint, media_id, media_identity, Frame, GenerateInput, LogProbs, Media, MediaSpan,
+    MockScheduler, Rendezvous, Shaping, TokenizerStream,
 };
 use crate::{
     config::Role,
@@ -433,6 +433,8 @@ impl SglangScheduler for MockScheduler {
                     .return_logprob
                     .then(|| usize::try_from(req.top_logprobs_num).unwrap_or(0)),
                 score_ids: req.token_ids_logprob.clone(),
+                named_logprobs: req.return_logprob.then(|| i64::from(req.top_logprobs_num)),
+                named_score_ids: req.token_ids_logprob.clone(),
                 pin: req.data_parallel_rank,
                 rendezvous,
                 media: Box::new(media),
@@ -986,7 +988,7 @@ impl SglangEncoder for MockScheduler {
         // prefill role, and the request counts in flight until its answer; an
         // armed `finish=error` is the engine refusing the request.
         let _in_flight = InFlight::enter_on(&self.in_flight);
-        let finish_error = self.admit_without_tokens(&req.req_id, None).await?;
+        let (finish_error, rank) = self.admit_without_tokens(&req.req_id, None).await?;
         self.ops.record_encode();
         tracing::info!(
             "mock-worker {}: encode request {} of {} {} reference(s), part {} of {} {}",
@@ -1007,6 +1009,13 @@ impl SglangEncoder for MockScheduler {
                 "mock-worker: the armed fault refused the encode request",
             ));
         }
+        let media = if modality == "video" {
+            Media::Video
+        } else {
+            Media::Image
+        };
+        self.encode_media(rank, &[(media, req.mm_items.len())])
+            .await;
         Ok(Response::new(enc::EncodeResponse::default()))
     }
 
@@ -1220,6 +1229,48 @@ mod tests {
             })
             .collect();
         assert_eq!(completions, vec![(0, vec![11]), (1, vec![12, 13])]);
+    }
+
+    /// A call that takes a scripted answer leaves what it asked under its
+    /// worker ([`script::asked`]): the request id, the prompt ids, the
+    /// choices as the request names them (none here: 0), the token limit,
+    /// the stream flag, the top logprobs as the request names them (-1
+    /// here, where the worker serves no alternative) and the ids to score.
+    #[tokio::test]
+    async fn a_scripted_call_leaves_what_it_asked() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_473);
+        assert_eq!(script::asked(&service.name), Some(Vec::new()));
+        script::enqueue(
+            &service.name,
+            vec![
+                Answer::parse(&json!({"output_text": "", "token_id_logprobs": [-0.1, -2.3]}))
+                    .expect("an answer"),
+            ],
+        )
+        .expect("a registered worker");
+        let mut req = request("sw-asked", &[1, 2, 3, 4], false);
+        req.sampling_params = Some(sg::SamplingParams {
+            max_new_tokens: Some(0),
+            ..Default::default()
+        });
+        req.return_logprob = true;
+        req.top_logprobs_num = -1;
+        req.token_ids_logprob = vec![42, 5];
+        let frames = read_frames(&service, req).await;
+        assert_eq!(frames.len(), 1, "{frames:?}");
+
+        assert_eq!(
+            script::asked(&service.name),
+            Some(vec![json!({
+                "request_id": "sw-asked",
+                "prompt_ids": [1, 2, 3, 4],
+                "n": 0,
+                "max_new_tokens": 0,
+                "stream": false,
+                "logprobs": -1,
+                "score_ids": [42, 5],
+            })])
+        );
     }
 
     /// A prefill-only scoring request (no new tokens, `token_ids_logprob` set)
@@ -2979,5 +3030,77 @@ mod tests {
             .await
             .expect_err("not served");
         assert_eq!(send.code(), Code::Unimplemented, "{send:?}");
+    }
+
+    /// The encode role's `Encode` counts the references of its part under
+    /// its modality in the admin answer and, under `encode_ms_per_item`,
+    /// waits for them before it answers: still pending at its first poll,
+    /// the references counted, its wait the cost of each times the
+    /// references counted, then answered. At the default 0 it answers at its
+    /// first poll.
+    #[tokio::test]
+    async fn an_encode_worker_takes_its_references_at_the_cost_per_item() {
+        use std::time::Duration;
+
+        use futures::FutureExt;
+        use serde_json::json;
+
+        use crate::grpc::encode_wait;
+
+        let part = |modality: &str, references: usize| {
+            Request::new(enc::EncodeRequest {
+                mm_items: vec!["https://example.com/a.png".to_string(); references],
+                req_id: "sw-e3-p_local_part_0".to_string(),
+                num_parts: 1,
+                part_idx: 0,
+                prefill_host: "127.0.0.1".to_string(),
+                modality: modality.to_string(),
+                ..Default::default()
+            })
+        };
+        let worker = |encode_ms_per_item, port| {
+            MockScheduler::for_tests(
+                Config {
+                    role: Some(Role::Encode),
+                    grpc_wire: SchedulerWire::Sglang,
+                    encode_ms_per_item,
+                    ..Config::default()
+                },
+                port,
+            )
+        };
+        let (free, _stop) = worker(0, 65_413);
+        for (modality, references) in [("image", 1), ("", 3), ("video", 2)] {
+            SglangEncoder::encode(&free, part(modality, references))
+                .now_or_never()
+                .expect("no cost per item: answered at the first poll")
+                .expect("accepted");
+        }
+        let status = free.ops.status();
+        assert_eq!(status["encodes"], 3);
+        assert_eq!(
+            status["encode_references"],
+            json!({"image": 4, "video": 2, "audio": 0})
+        );
+
+        let (priced, _stop) = worker(20, 65_414);
+        let call = SglangEncoder::encode(&priced, part("video", 3));
+        tokio::pin!(call);
+        assert!(
+            call.as_mut().now_or_never().is_none(),
+            "the answer waits for its references"
+        );
+        let status = priced.ops.status();
+        assert_eq!(status["encodes"], 1);
+        assert_eq!(status["encode_references"]["video"], 3);
+        assert_eq!(
+            encode_wait(20, 3),
+            Duration::from_millis(60),
+            "the wait: 20 ms for each of the three counted"
+        );
+        tokio::time::timeout(Duration::from_secs(60), call)
+            .await
+            .expect("the priced answer comes")
+            .expect("accepted");
     }
 }

@@ -1771,11 +1771,68 @@ async fn a_store_under_a_new_id_reads_no_listed_id() {
 }
 
 /// A record stored again under its id with another safety identifier leaves
-/// its id in the list of the old one, also when the record is deleted. A new
-/// record under that id with the old identifier is then listed once, and a
-/// record stored again with its own identifier stays listed once.
+/// the list of the first: the list by the first identifier answers nothing
+/// and its delete removes nothing, the record stays listed once under the
+/// identifier it carries, and the stores behind it read no listed id.
 #[tokio::test]
-async fn an_id_left_in_the_list_of_an_old_identifier_is_listed_once_when_it_returns() {
+async fn a_record_stored_again_with_another_identifier_leaves_the_list_of_the_first() {
+    let store = MemoryResponseStorage::new();
+    let mut first = StoredResponse::new(None);
+    first.safety_identifier = Some("first".to_string());
+    let id = first.id.clone();
+    store.store_response(first).await.unwrap();
+    let mut again = StoredResponse::new(None);
+    again.id = id.clone();
+    again.safety_identifier = Some("second".to_string());
+    store.store_response(again).await.unwrap();
+
+    let by_first = store
+        .list_identifier_responses("first", None, None)
+        .await
+        .unwrap();
+    assert_eq!(by_first.len(), 0, "responses the first identifier lists");
+    assert_eq!(
+        store.stats().identifier_count,
+        1,
+        "the emptied list of the first leaves the index"
+    );
+    assert_eq!(
+        store
+            .delete_identifier_responses("first", None)
+            .await
+            .unwrap(),
+        0,
+        "responses the delete by the first identifier removed"
+    );
+    let by_second = store
+        .list_identifier_responses("second", None, None)
+        .await
+        .unwrap();
+    assert_eq!(by_second.len(), 1, "responses the second identifier lists");
+    assert!(
+        by_second.iter().all(|response| response.id == id),
+        "the record in the list of the identifier it carries"
+    );
+
+    let before = listed_ids_read();
+    for _ in 0..50 {
+        let mut response = StoredResponse::new(None);
+        response.safety_identifier = Some("second".to_string());
+        store.store_response(response).await.unwrap();
+    }
+    assert_eq!(
+        listed_ids_read() - before,
+        0,
+        "listed ids read by 50 stores behind a record that changed its identifier"
+    );
+}
+
+/// A record stored again under its id with another safety identifier and then
+/// deleted leaves no id behind: a new record under that id with the first
+/// identifier is listed once, and a record stored again with its own
+/// identifier stays listed once.
+#[tokio::test]
+async fn an_id_that_returns_under_its_first_identifier_is_listed_once() {
     let store = MemoryResponseStorage::new();
     let mut first = StoredResponse::new(None);
     first.safety_identifier = Some("old".to_string());
@@ -1839,11 +1896,11 @@ async fn a_first_identifier_of_a_record_leaves_the_later_stores_without_a_walk()
     );
 }
 
-/// A record stored again under its id with no safety identifier leaves its
-/// id in the list of the one it had: stored once more with that identifier,
-/// it is listed once.
+/// A record stored again under its id with no safety identifier leaves the
+/// list of the one it had, which answers nothing then: stored once more with
+/// that identifier, the record is listed once.
 #[tokio::test]
-async fn an_id_left_by_a_record_stored_again_with_no_identifier_is_listed_once_when_it_returns() {
+async fn a_record_stored_again_with_no_identifier_leaves_the_list_of_the_one_it_had() {
     let store = MemoryResponseStorage::new();
     let mut first = StoredResponse::new(None);
     first.safety_identifier = Some("one".to_string());
@@ -1852,6 +1909,11 @@ async fn an_id_left_by_a_record_stored_again_with_no_identifier_is_listed_once_w
     let mut bare = StoredResponse::new(None);
     bare.id = id.clone();
     store.store_response(bare).await.unwrap();
+    let left = store
+        .list_identifier_responses("one", None, None)
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 0, "responses the identifier it had lists");
     let mut back = StoredResponse::new(None);
     back.id = id.clone();
     back.safety_identifier = Some("one".to_string());
@@ -2033,4 +2095,115 @@ async fn a_short_list_is_walked_a_record_and_a_longer_one_once() {
             "a list of {ids} ids"
         );
     }
+}
+
+/// A lookup copies its record behind the lock: the lock covers the lookup and
+/// one reference count, so a store does not wait for the copy of a record.
+#[tokio::test]
+async fn a_lookup_copies_its_record_behind_the_lock() {
+    let store = MemoryResponseStorage::new();
+    let response = StoredResponse::new(None);
+    let id = response.id.clone();
+    store.store_response(response).await.unwrap();
+
+    LOCK_FREE_AT_COPY.with(|free| free.set(None));
+    let found = store.get_response(&id).await.unwrap();
+    assert!(found.is_some(), "the record is answered");
+    assert_eq!(
+        LOCK_FREE_AT_COPY.with(std::cell::Cell::get),
+        Some(true),
+        "the write lock is free while the record is copied"
+    );
+}
+
+/// An item read copies its items behind the lock: the lock covers the walk and
+/// one reference count an item, so a write does not wait for the copies.
+#[tokio::test]
+async fn an_item_read_copies_its_items_behind_the_lock() {
+    let store = MemoryConversationItemStorage::new();
+    let conversation = ConversationId::from("conv_copy_behind_the_lock");
+    let created = store
+        .create_item(make_item(
+            "message",
+            Some("user"),
+            json!([{"type": "input_text", "text": "hello"}]),
+        ))
+        .await
+        .unwrap();
+    store
+        .link_item(&conversation, &created.id, Utc::now())
+        .await
+        .unwrap();
+
+    LOCK_FREE_AT_COPY.with(|free| free.set(None));
+    let listed = store
+        .list_items(
+            &conversation,
+            ListParams {
+                limit: 10,
+                order: SortOrder::Asc,
+                after: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1, "the list answers the linked item");
+    assert!(
+        listed[0].id == created.id && listed[0].content == created.content,
+        "the listed item is the stored one"
+    );
+    assert_eq!(
+        LOCK_FREE_AT_COPY.with(std::cell::Cell::get),
+        Some(true),
+        "the write lock is free while a listed item is copied"
+    );
+
+    LOCK_FREE_AT_COPY.with(|free| free.set(None));
+    let found = store.get_item(&created.id).await.unwrap();
+    assert!(
+        found.is_some_and(|item| item.content == created.content),
+        "the item is answered"
+    );
+    assert_eq!(
+        LOCK_FREE_AT_COPY.with(std::cell::Cell::get),
+        Some(true),
+        "the write lock is free while a read item is copied"
+    );
+}
+
+/// A create copies the item it answers behind the lock, for a new id and for
+/// an id the store already holds.
+#[tokio::test]
+async fn a_create_copies_its_answer_behind_the_lock() {
+    let store = MemoryConversationItemStorage::new();
+    let new_item = |text: &str| NewConversationItem {
+        id: Some(ConversationItemId::from("msg_copy_behind_the_lock")),
+        ..make_item(
+            "message",
+            Some("user"),
+            json!([{"type": "input_text", "text": text}]),
+        )
+    };
+
+    // The second create comes with other content under the same id: the
+    // store answers the item it holds, so both passes read the first content.
+    for (held, text) in [(false, "first"), (true, "second")] {
+        LOCK_FREE_AT_COPY.with(|free| free.set(None));
+        let created = store.create_item(new_item(text)).await.unwrap();
+        assert_eq!(
+            created.content,
+            new_item("first").content,
+            "the stored item is answered (held: {held})"
+        );
+        assert_eq!(
+            LOCK_FREE_AT_COPY.with(std::cell::Cell::get),
+            Some(true),
+            "the write lock is free while the answer is copied (held: {held})"
+        );
+    }
+    assert_eq!(
+        store.stored_record_count(),
+        Some(1),
+        "one item under the id"
+    );
 }

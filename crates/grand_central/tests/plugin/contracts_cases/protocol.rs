@@ -138,7 +138,6 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "model_fingerprint",
                 "signal_cells",
                 "ring",
-                "ring_positions",
                 "decode_ring_positions",
             ],
             wire_only: &["prompt_text"],
@@ -164,8 +163,9 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 ("block_size", Type::Uint32),
                 ("client_key", Type::Fixed64),
                 ("session_key_from_rid", Type::Bool),
+                ("ring_positions", Type::Fixed64),
             ],
-            repeated: &["block_hashes", "tried", "headers"],
+            repeated: &["block_hashes", "tried", "headers", "ring_positions"],
             optional: &[],
         },
         ProtoMirror {
@@ -179,6 +179,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "held",
                 "places",
                 "target_worker",
+                "counted",
             ],
             wire_only: &[],
             wire: &[
@@ -343,6 +344,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 ("tokens_in", Type::Uint32),
                 ("tokens_out", Type::Uint32),
                 ("duration_micros", Type::Uint32),
+                ("tokens_cached", Type::Uint32),
             ],
             repeated: &[],
             optional: &[],
@@ -703,6 +705,7 @@ fn the_demands_fields_are_pinned() {
         ("input_window", 4, Type::Uint32),
         ("output_window", 5, Type::Uint32),
         ("decoding", 6, Type::Uint32),
+        ("realtime", 7, Type::Bool),
     ];
     let parts: Vec<(String, i32, Type)> = parts
         .iter()

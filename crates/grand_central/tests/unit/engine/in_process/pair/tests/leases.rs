@@ -309,7 +309,7 @@ fn each_side_of_a_pair_states_its_own_session_verdict() {
         });
         let issued = issue(engine, &keyed(), &decision, LeaseId(9), true);
         let (prefill, _) = issued.expect("a pair's lease");
-        let decode = issue_decode(engine, &keyed(), &decision, &prefill, 9_900);
+        let decode = issue_decode(engine, engine, &keyed(), &decision, &prefill, 9_900);
         let decode = decode.expect("the decode side's lease");
         (prefill.session_verdict, decode.session_verdict)
     };
@@ -639,12 +639,13 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             |_| None,
             |_| true,
             SessionCountedUnder::default,
+            None,
         );
-        let outcome = super::super::decided(
+        let mut outcome = unanswered();
+        super::super::decided(
             leasing.engine.loaded(),
             &leased.1,
             &mut leased.0,
-            None,
             None,
             now,
             |_| None,
@@ -653,6 +654,8 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             SessionCountedUnder::default,
             &|_| None,
             false,
+            None,
+            &mut outcome,
         );
         assert!(outcome.lease.is_some(), "the leasing form issues its pick");
         assert_eq!(alone.picked(&decision), leasing.picked(&outcome.decision));
@@ -671,12 +674,13 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| None,
         |_| true,
         SessionCountedUnder::default,
+        None,
     );
-    let outcome = super::super::decided(
+    let mut outcome = unanswered();
+    super::super::decided(
         leasing.engine.loaded(),
         &leased.1,
         &mut leased.0,
-        None,
         None,
         now,
         |_| None,
@@ -685,6 +689,8 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         SessionCountedUnder::default,
         &|_| None,
         false,
+        None,
+        &mut outcome,
     );
     assert_eq!(alone.picked(&first), leasing.picked(&outcome.decision));
     let (ours, theirs) = (target_at(&first, 0), target_at(&outcome.decision, 0));
@@ -713,12 +719,13 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| None,
         |_| true,
         SessionCountedUnder::default,
+        None,
     );
-    let issued = super::super::decided(
+    let issued = decided_again(
         leasing.engine.loaded(),
         &leased.1,
         &mut leased.0,
-        Some(&held),
+        (&held, &held),
         None,
         call,
         |_| None,
@@ -744,6 +751,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         |_| None,
         |_| true,
         SessionCountedUnder::default,
+        None,
     ) {
         Decision::Shed(shed) => assert_eq!(
             (shed.reason, shed.emptied_by),
@@ -755,21 +763,44 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
     // behind the held decision, with no lease and no session.
     let mut refused = leasing.asks(&classes, true);
     refused.0.constraints.wire_modes = WireModes::ZMQ;
-    for behind in [None, Some(&held)] {
-        let declined = super::super::decided(
-            leasing.engine.loaded(),
-            &refused.1,
-            &mut refused.0,
-            behind,
-            None,
-            call,
-            |_| None,
-            overlap::no_list,
-            |_| true,
-            SessionCountedUnder::default,
-            &|_| None,
-            false,
-        );
+    for behind in [None, Some((&held, &held))] {
+        let own = leasing.engine.loaded();
+        let (lists, request) = (&refused.1, &mut refused.0);
+        let declined = match behind {
+            None => {
+                let mut outcome = unanswered();
+                super::super::decided(
+                    own,
+                    lists,
+                    request,
+                    None,
+                    call,
+                    |_| None,
+                    overlap::no_list,
+                    |_| true,
+                    SessionCountedUnder::default,
+                    &|_| None,
+                    false,
+                    None,
+                    &mut outcome,
+                );
+                outcome
+            }
+            Some(held) => decided_again(
+                own,
+                lists,
+                request,
+                held,
+                None,
+                call,
+                |_| None,
+                overlap::no_list,
+                |_| true,
+                SessionCountedUnder::default,
+                &|_| None,
+                false,
+            ),
+        };
         assert!(matches!(&declined.decision, Decision::Shed(shed) if shed.emptied_by == WIRES));
         assert!(declined.lease.is_none());
         assert_eq!(declined.decode_session, Session::NONE);
@@ -1647,34 +1678,51 @@ fn placed(prefill: Option<RulePlaced>, decode: Option<RulePlaced>) -> Decision {
     let prefill = side(prefill, &[1]);
     let mut targets = side(decode, &[101, 102]);
     let first = *prefill.first().expect("a prefill");
-    targets.pair_under(&first, SessionVerdict::None, prefill.placing());
+    targets.pair_under(&first, SessionVerdict::None, prefill.placing(), false);
     Decision::Pick(Pick {
         targets,
         ..Pick::default()
     })
 }
 
-/// A count of sends takes the dispatch of a side by the side's own
-/// word: of a side the stages placed, and of one the rule placed and
-/// tells its profile of, whatever the other side states, and of no
-/// side the rule keeps from the profile. The counts are read as the
-/// engine prints them. No lease here states a session, so the session
-/// table stands.
+/// A count of sends takes a side by the side's own word: the prefill at
+/// its dispatch, and the decode where the pair's issue is told. It takes
+/// a side the stages placed, and one the rule placed and tells its
+/// profile of, whatever the other side states. It takes no side the rule
+/// keeps from the profile. The dispatch of a decode counted at its issue
+/// moves no count. At a dispatch the counts are read as the engine prints
+/// them, and no lease here states a session, so the session table stands.
 ///
 /// A gateway's policy counts a request it placed, and none its sticky
 /// map placed (`model_gateway/src/policies/registry.rs:794-797`).
 #[test]
-fn a_count_of_sends_takes_a_sides_dispatch_by_the_sides_own_word() {
+fn a_count_of_sends_takes_a_side_by_the_sides_own_word() {
     let document = PolicySpec::pair_presets("least_load", "least_load");
     let document = document.expect("the pair presets");
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let engine = spec.engine();
     let counts = || format!("{engine:?}");
+    // The sends each count holds of the first decode, worker 101.
+    let decodes = || -> Vec<u32> {
+        let row = Candidate {
+            id: WorkerId(101),
+            ..Default::default()
+        };
+        let facts = RequestFacts::default();
+        let counts = engine.sent_credits.iter();
+        counts
+            .map(|count| count.read(&facts, &row).requests)
+            .collect()
+    };
     let words = [None, Some(RulePlaced::Told), Some(RulePlaced::Untold)];
     for (prefill, decode) in words.into_iter().flat_map(|p| words.map(|d| (p, d))) {
         let decision = placed(prefill, decode);
-        let sides = first_sides(&facts(), &decision, LeaseId(9));
-        let (lease, _, session) = sides.expect("a pair's lease");
+        let before = decodes();
+        let issued = issue(engine, &facts(), &decision, LeaseId(9), false);
+        let (lease, session) = issued.expect("a pair's lease");
+        let told = u32::from(decode != Some(RulePlaced::Untold));
+        let stepped: Vec<u32> = before.iter().map(|sends| sends + told).collect();
+        assert_eq!(decodes(), stepped, "{prefill:?}, {decode:?}: the issue");
         let taken = first_target(&decision);
         let held = HeldDecision {
             decision: &decision,
@@ -1693,19 +1741,144 @@ fn a_count_of_sends_takes_a_sides_dispatch_by_the_sides_own_word() {
             let before = counts();
             tell(engine, &held, dispatched(side, 0));
             let counted = counts() != before;
-            let told = kept != Some(RulePlaced::Untold);
+            // The decode's send was counted at its issue.
+            let told = side == Side::Prefill && kept != Some(RulePlaced::Untold);
             assert_eq!(counted, told, "{prefill:?}, {decode:?}: {side:?}");
         }
     }
+}
+
+/// Under a document that turns an admission on beside a sessions rule that
+/// keeps its picks from the profile, the admissions' own count takes a
+/// side by the side's own word, where no count of sends takes it: a side
+/// the rule keeps, at its dispatch, the prefill in the prefills' count and
+/// the decode in the decodes'. No issue counts a kept decode. A side the
+/// stages hear of moves neither count of the admissions' own.
+#[test]
+fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
+    let document = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = document.expect("the pair presets");
+    let lines = serde_json::json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 8 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 8 },
+    ]);
+    let written = serde_json::json!({
+        "enabled": true,
+        "lines": lines,
+        "queue_timeout_ms": 1000,
+        "queue_size": 8,
+        "retry_after_s": { "min": 1, "max": 2 },
+    });
+    let admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.generation = 1;
+    document.admissions.insert("batch".to_owned(), admission);
+    let named = serde_json::from_value(serde_json::json!("batch"));
+    document.bindings[0].admission = Some(named.expect("an admission's name"));
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    let catalog = StageRegistry::builtin().stating_priorities();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document");
+    let engine = spec.engine();
+    let admitted = engine.admitted().expect("an admission that is on");
+    // The sends the admissions' own counts hold of the prefill, worker 1,
+    // and of the first decode, worker 101.
+    let own = || {
+        let row = |id: u64| Candidate {
+            id: WorkerId(id),
+            ..Default::default()
+        };
+        [
+            admitted.untold_sent(0, &row(1)),
+            admitted.untold_sent(1, &row(101)),
+        ]
+    };
+    let kept = |word: Option<RulePlaced>| u32::from(word == Some(RulePlaced::Untold));
+    let words = [None, Some(RulePlaced::Told), Some(RulePlaced::Untold)];
+    for (prefill, decode) in words.into_iter().flat_map(|p| words.map(|d| (p, d))) {
+        let decision = placed(prefill, decode);
+        let before = own();
+        let issued = issue(engine, &facts(), &decision, LeaseId(9), false);
+        let (lease, session) = issued.expect("a pair's lease");
+        assert_eq!(own(), before, "{prefill:?}, {decode:?}: the issue");
+        let taken = first_target(&decision);
+        let held = HeldDecision {
+            decision: &decision,
+            lease: &lease,
+            index: 0,
+            target: &taken,
+            decode: HeldDecode {
+                session,
+                tokens: lease.tokens,
+                chars: lease.chars,
+                bytes: lease.bytes,
+                chosen: false,
+            },
+        };
+        tell(engine, &held, dispatched(Side::Prefill, 0));
+        let stepped = [before[0] + kept(prefill), before[1]];
+        assert_eq!(own(), stepped, "{prefill:?}, {decode:?}: the prefill");
+        tell(engine, &held, dispatched(Side::Decode, 0));
+        let stepped = [stepped[0], stepped[1] + kept(decode)];
+        assert_eq!(own(), stepped, "{prefill:?}, {decode:?}: the decode");
+    }
+}
+
+/// A host that sends its decode to another target than the pick's first
+/// says so at the decode's dispatch, and the counts take that decode
+/// there. The first target's decode was counted at the pair's issue, and
+/// stays counted until its worker's next report.
+#[test]
+fn a_decode_sent_to_another_target_is_counted_at_its_dispatch() {
+    let document = PolicySpec::pair_presets("least_load", "least_load");
+    let document = document.expect("the pair presets");
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let engine = spec.engine();
+    // The sends each count holds of a decode worker.
+    let sends = |worker: u64| -> Vec<u32> {
+        let row = Candidate {
+            id: WorkerId(worker),
+            ..Default::default()
+        };
+        let facts = RequestFacts::default();
+        let counts = engine.sent_credits.iter();
+        counts
+            .map(|count| count.read(&facts, &row).requests)
+            .collect()
+    };
+    let one = vec![1; engine.sent_credits.len().max(1)];
+    let decision = placed(None, None);
+    let issued = issue(engine, &facts(), &decision, LeaseId(9), false);
+    let (lease, session) = issued.expect("a pair's lease");
+    assert_eq!(sends(101), one, "the issue");
+    assert!(!sends(102).contains(&1), "the alternate at the issue");
+    let taken = target_at(&decision, 1);
+    let held = HeldDecision {
+        decision: &decision,
+        lease: &lease,
+        index: 1,
+        target: &taken,
+        decode: HeldDecode {
+            session,
+            tokens: lease.tokens,
+            chars: lease.chars,
+            bytes: lease.bytes,
+            chosen: false,
+        },
+    };
+    tell(engine, &held, dispatched(Side::Decode, 1));
+    assert_eq!(sends(102), one, "the decode's dispatch");
+    assert_eq!(sends(101), one, "until its worker's next report");
 }
 
 /// Under a prefill profile that writes the uncached credit, a count of
 /// sends takes a pair's prefill dispatch at what its worker has left to
 /// prefill: the tokens the lease states less the share of them the
 /// pair's decision says the worker holds. It takes the pair's decode
-/// dispatch whole, as a decode worker prefills nothing. The decode
+/// whole where the pair's issue is told, as a decode worker prefills
+/// nothing, and once: the decode's dispatch adds nothing. The decode
 /// profile writes no such word, so its count is another one, and it
-/// takes both dispatches whole.
+/// takes both sends whole.
 #[test]
 fn a_pairs_prefill_send_counts_what_is_left_to_prefill_and_its_decode_send_whole() {
     use crate::{
@@ -1739,8 +1912,8 @@ fn a_pairs_prefill_send_counts_what_is_left_to_prefill_and_its_decode_send_whole
         prompt_tokens: PROMPT,
         ..facts()
     };
-    let sides = first_sides(&stated, &decision, LeaseId(9));
-    let (lease, _, session) = sides.expect("a pair's lease");
+    let issued = issue(engine, &stated, &decision, LeaseId(9), false);
+    let (lease, session) = issued.expect("a pair's lease");
     assert_eq!(lease.tokens, PROMPT);
     let taken = first_target(&decision);
     let held = HeldDecision {
@@ -1809,4 +1982,25 @@ impl Picker for StopsAt {
     ) {
         Best.pick(facts, rows, kept, scores, band, out);
     }
+}
+
+/// The value a room holds ahead of its decision is no decision's: the
+/// check an answer's read makes in a debug build tells it from a shed a
+/// road wrote, the one that no stage named among them. A host's stage may
+/// bear the room's own word: its shed names the profile it ran under, and
+/// is told from the room's first value too.
+#[test]
+fn a_rooms_first_value_is_told_from_a_shed_a_road_wrote() {
+    use crate::engine::{decision::NO_STAGE, framework::UNWRITTEN};
+
+    assert!(!written(&undecided()));
+    assert!(!written(&unanswered().decision));
+    assert!(written(&shed(ShedReason::PolicyDeclined, NO_STAGE, 0, 0)));
+    let Decision::Shed(first) = undecided() else {
+        panic!("a room's first value is a shed");
+    };
+    assert_eq!(first.emptied_by, UNWRITTEN);
+    let mut by_a_stage = first;
+    by_a_stage.trace.profile = 0;
+    assert!(written(&Decision::Shed(by_a_stage)));
 }

@@ -17,8 +17,9 @@ use std::{
 };
 
 use clap::Parser;
-use smg_worker::health::overload::{
-    OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS,
+use smg_worker::{
+    health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS},
+    metrics::handles,
 };
 use tokio::runtime::{Builder, Runtime};
 #[cfg(unix)]
@@ -607,6 +608,13 @@ async fn bind(
 /// file. At `--help`, `--version` and a refused flag the parser ends the
 /// process itself and the call does not return.
 ///
+/// `run` installs no recorder of the process: the controller's series live
+/// on a recorder of its own. At its start it tells the worker crate that no
+/// recorder of the process follows, and a worker object keeps the handle of
+/// a gauge from there on. A `main` that installs a recorder for the worker
+/// crate's series installs it ahead of the call: a handle kept ahead of a
+/// recorder writes nowhere.
+///
 /// # Panics
 ///
 /// When a global log subscriber is already set: `run` installs its own, so
@@ -615,14 +623,26 @@ async fn bind(
 /// plain `fn main`.
 pub fn run(catalog: StageRegistry) -> ExitCode {
     let cli = Cli::parse();
-    init_logging(&cli.log_level, cli.log_json);
+    set_once(&cli);
     run_with(cli, catalog)
+}
+
+/// What a process sets once, ahead of [`run_with`]: its log, and its word
+/// to the worker crate that no recorder of the process follows. Behind the
+/// word a worker object keeps the handle of the gauge it sets at each
+/// lease's issue and end. Ahead of it every set builds the gauge's key and
+/// looks its series up again. A recorder that a later change installs for
+/// the process comes ahead of the word: a handle kept before it is the
+/// no-op recorder's, and its series reads nothing.
+fn set_once(cli: &Cli) {
+    init_logging(&cli.log_level, cli.log_json);
+    handles::recorder_installed();
 }
 
 /// [`run`] from its parsed command line on, the log set: configure, take
 /// the spec's source, then the runtime, bind and serve on it. Apart from
-/// the parse, which reads the process's own arguments, and from the log,
-/// which a process sets once.
+/// the parse, which reads the process's own arguments, and from the log
+/// and the recorder's word, which a process sets once.
 fn run_with(cli: Cli, catalog: StageRegistry) -> ExitCode {
     let config = match cli.config() {
         Ok(config) => config,

@@ -211,11 +211,16 @@ pub(crate) fn build(
     )?;
 
     let tool_constraint = match table_tag {
-        Some(table_tag) => helpers::ToolConstraintStamp::capture_table(table_tag, &proto_request),
+        Some(table_tag) => helpers::ToolConstraintStamp::capture_table(
+            table_tag,
+            require_reasoning,
+            &proto_request,
+        ),
         None => helpers::ToolConstraintStamp::capture(
             unshaped_tool_constraints,
             tool_parser.as_deref(),
             first_token_tag,
+            require_reasoning,
             &proto_request,
             own_format(&ctx.input.request_type, format_set_aside),
         ),

@@ -64,12 +64,15 @@ pub trait LentRing: fmt::Debug + Send + Sync {
     /// from the position, until it takes one or every worker was asked.
     fn walk(&self, position: u64, take: &mut dyn FnMut(&str) -> bool);
 
-    /// The walk of [`Self::walk`] with each worker named by its address's
-    /// id ([`WorkerId::from_address`]), which a decision finds the worker's
-    /// row by. As provided, the id is hashed from the address at each
+    /// The walk of [`Self::walk`] with each worker named by the id a
+    /// decision finds the worker's row by: its address's id
+    /// ([`WorkerId::from_address`]) over a list that states none of its
+    /// own. As provided, the id is hashed from the address at each
     /// worker asked about. A ring that keeps its workers' ids answers from
     /// them, the workers and the order those of [`Self::walk`], and a
-    /// decision then hashes no address.
+    /// decision then hashes no address. A lender whose lists state ids of
+    /// their own ([`FixedFacts::id`](crate::engine::FixedFacts::id))
+    /// answers with those, as a host that decides for gateways does.
     fn walk_ids(&self, position: u64, take: &mut dyn FnMut(WorkerId) -> bool) {
         self.walk(position, &mut |address| {
             take(WorkerId::from_address(address))

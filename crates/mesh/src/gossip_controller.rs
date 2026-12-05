@@ -371,14 +371,20 @@ impl GossipController {
     /// table: an `Alive` or `Leaving` status and the address it advertises
     /// go in and the entry comes back, with one info line when the status
     /// held for the member changed (the member's own word); any other
-    /// status is left to the verdict path and `None` comes back.
+    /// status is left to the verdict path and `None` comes back. An answer
+    /// under `self_name`, the name of this node, is left out as well: this
+    /// node alone writes its own entry.
     pub(crate) fn record_in_table(
         state: &ClusterState,
+        self_name: &str,
         node_update: &NodeUpdate,
     ) -> Option<NodeState> {
         if node_update.status != NodeStatus::Alive as i32
             && node_update.status != NodeStatus::Leaving as i32
         {
+            return None;
+        }
+        if node_update.name == self_name {
             return None;
         }
         let mut s = state.write();
@@ -423,12 +429,12 @@ impl GossipController {
     /// name the answer may supply. The peer's own answer goes into the table
     /// as a direct answer's does, so a member held `Suspected` after an
     /// earlier break is `Alive` again on the first relay that reaches it, as
-    /// long as it still holds itself `Alive` (a verdict that reached it
-    /// through a peer is what it answers with). No sync stream is started
+    /// long as it still holds itself `Alive`. No sync stream is started
     /// here: the direct probe has just failed on this node's link to the
     /// peer, and the stream would dial that same link.
     pub(crate) fn record_relayed_answer(
         state: &ClusterState,
+        self_name: &str,
         peer_name: &str,
         relay_address: &str,
         node_update: &NodeUpdate,
@@ -443,7 +449,7 @@ impl GossipController {
             return false;
         }
         log::debug!("Received NodeUpdate through the relay: {:?}", node_update);
-        Self::record_in_table(state, node_update);
+        Self::record_in_table(state, self_name, node_update);
         true
     }
 
@@ -452,7 +458,8 @@ impl GossipController {
     /// started at the freshest address over the link that has just answered.
     async fn record_answer(&self, node_update: NodeUpdate) {
         log::debug!("Received NodeUpdate from peer: {:?}", node_update);
-        let Some(updated_peer) = Self::record_in_table(&self.state, &node_update) else {
+        let Some(updated_peer) = Self::record_in_table(&self.state, &self.self_name, &node_update)
+        else {
             return;
         };
 
@@ -527,6 +534,7 @@ impl GossipController {
                     if let Ok(node_update) = relayed {
                         if !Self::record_relayed_answer(
                             &self.state,
+                            &self.self_name,
                             &peer_name,
                             &node.address,
                             &node_update,

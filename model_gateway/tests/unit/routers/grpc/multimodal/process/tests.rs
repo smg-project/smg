@@ -145,6 +145,94 @@ fn the_pool_queue_wait_is_recorded_on_the_pool_thread() {
     });
 }
 
+/// A request dropped while its task queues behind a busy pool withdraws its
+/// work: at the drop the closure and what it owns are freed, and once the
+/// pool has drained every task has recorded its wait and none ran its work.
+#[test]
+fn a_dropped_request_withdraws_its_queued_pool_work() {
+    use std::{
+        future::Future,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc as std_mpsc,
+        },
+        task::Poll,
+    };
+
+    use tokio::sync::oneshot;
+
+    const PAYLOAD: usize = 65_536;
+    /// Bytes a queued closure owns, taken off the count when they are freed.
+    struct Held(Vec<u8>, Arc<AtomicUsize>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.1.fetch_sub(self.0.len(), Ordering::SeqCst);
+        }
+    }
+
+    for requests in [8_usize, 64, 512] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("a runtime");
+        let ran = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(AtomicUsize::new(0));
+        runtime.block_on(async {
+            // The pool's one thread is held, so every task below queues.
+            let (taken_tx, taken_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std_mpsc::channel::<()>();
+            let hold = tokio::task::spawn_blocking(move || {
+                let _ = taken_tx.send(());
+                let _ = release_rx.recv();
+            });
+            taken_rx.await.expect("the hold took the thread");
+
+            for _ in 0..requests {
+                held.fetch_add(PAYLOAD, Ordering::SeqCst);
+                let payload = Held(vec![7_u8; PAYLOAD], Arc::clone(&held));
+                let ran = Arc::clone(&ran);
+                let recorded = Arc::clone(&recorded);
+                let mut request = Box::pin(on_pool_recording(
+                    move || {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        payload.0.len()
+                    },
+                    move |_waited| {
+                        recorded.fetch_add(1, Ordering::SeqCst);
+                    },
+                ));
+                // Polled once, so its task is queued behind the hold, then dropped.
+                std::future::poll_fn(|cx| {
+                    let _ = request.as_mut().poll(cx);
+                    Poll::Ready(())
+                })
+                .await;
+                drop(request);
+            }
+            assert_eq!(
+                held.load(Ordering::SeqCst),
+                0,
+                "{requests} dropped requests still hold their work"
+            );
+
+            release_tx.send(()).expect("the hold is waiting");
+            hold.await.expect("the hold ran");
+            // One thread and a queue in order: this task runs behind every one above.
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("the marker ran");
+        });
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "withdrawn work ran");
+        assert_eq!(
+            recorded.load(Ordering::SeqCst),
+            requests,
+            "a withdrawn task records its wait all the same"
+        );
+    }
+}
+
 /// The production wiring: `on_pool` records the wait as the `pool_queue`
 /// stage of the model's histogram. The record happens on the pool thread,
 /// so the test reads the binary's one process-wide recorder
@@ -174,9 +262,9 @@ fn the_pool_queue_stage_is_recorded_under_the_models_label() {
     );
 }
 
-/// A processor whose RGB path is refused its output; its frame path
-/// must not run.
-struct RefusedRgb;
+/// A processor whose RGB path refuses the clip with the error it holds; its
+/// frame path must not run.
+struct RefusedRgb(fn() -> TransformError);
 
 impl VisionPreProcessor for RefusedRgb {
     fn default_mean(&self) -> [f64; 3] {
@@ -209,7 +297,7 @@ impl VisionPreProcessor for RefusedRgb {
         _: &[llm_multimodal::RgbFrameRef<'_>],
         _: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        Err(TransformError::ReserveRefused("no room".to_string()))
+        Err((self.0)())
     }
 }
 
@@ -228,11 +316,71 @@ fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
         "video-hash".to_string(),
     );
 
-    let error = preprocess_clip(&RefusedRgb, &video).expect_err("refused");
+    // Its output refused, and a shape its plan refuses: both are answered
+    // from the RGB path, with no copy of the frames and no second pass.
+    for (processor, text) in [
+        (
+            RefusedRgb(|| TransformError::ReserveRefused("no room".to_string())),
+            "no room",
+        ),
+        (
+            RefusedRgb(|| TransformError::ShapeError("no plan".to_string())),
+            "no plan",
+        ),
+    ] {
+        let error = preprocess_clip(&processor, &video).expect_err("refused");
+
+        assert_eq!(
+            error.to_string(),
+            format!("Video preprocessing failed: Shape error: {text}")
+        );
+    }
+}
+
+/// A processor with neither video path of its own: both trait defaults.
+struct NoVideoPath;
+
+impl VisionPreProcessor for NoVideoPath {
+    fn default_mean(&self) -> [f64; 3] {
+        [0.0; 3]
+    }
+    fn default_std(&self) -> [f64; 3] {
+        [1.0; 3]
+    }
+    fn calculate_num_tokens(&self, _: u32, _: u32) -> Result<usize, TransformError> {
+        Ok(1)
+    }
+    fn model_name(&self) -> &'static str {
+        "no-video"
+    }
+    fn preprocess(
+        &self,
+        _: &[&image::DynamicImage],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        Err(TransformError::ShapeError("images".to_string()))
+    }
+}
+
+#[test]
+fn a_clip_for_a_processor_with_no_video_path_reads_the_frame_path_refusal() {
+    let frame = llm_multimodal::types::DecodedRgbFrame {
+        width: 1,
+        height: 1,
+        offset: 0,
+        len: 3,
+    };
+    let video = VideoClip::new_rgb(
+        llm_multimodal::types::DecodedRgbVideo::new(Bytes::from_static(&[0; 3]), vec![frame]),
+        Bytes::new(),
+        VideoSource::InlineBytes,
+        "video-hash".to_string(),
+    );
+
+    let error = preprocess_clip(&NoVideoPath, &video).expect_err("refused");
 
     assert_eq!(
         error.to_string(),
-        "Video preprocessing failed: Shape error: no room"
+        "Video preprocessing failed: Shape error: no-video does not support video preprocessing"
     );
 }
 
@@ -1276,6 +1424,7 @@ async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
         ] {
             let plan = MediaPlan::new([MediaContentPart::VideoUrl {
                 url: url.clone(),
+                detail: None,
                 uuid: None,
                 fps: None,
                 max_long_side_pixel: None,

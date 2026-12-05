@@ -488,6 +488,172 @@ async fn scheduler_stats_surface_as_load_signal() {
     assert_eq!(load.num_waiting, 5);
 }
 
+/// A load report and a transfer sample are kept under the index of an
+/// engine the client holds, never under an index no engine holds.
+#[tokio::test]
+async fn a_report_under_an_index_no_engine_holds_is_not_kept() {
+    let (client, mut engine, _ns) = connect().await;
+    client.keep_kv_transfer();
+    let mut stream = client
+        .submit(EngineCoreRequest {
+            request_id: "r".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine.recv_request().await.unwrap();
+
+    let report = |engine_index: u32, running: u64| RequestBatchOutputs {
+        engine_index,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: running,
+            ..Default::default()
+        }),
+        kv_transfer: Some(Box::new(
+            KvTransferStats::default().with_samples("transfer_duration", vec![0.1]),
+        )),
+        ..Default::default()
+    };
+    // The client holds the engine of index 0 alone. The chunk of request
+    // "r" follows the report on the same socket, so once the stream yields
+    // it the report before it was read.
+    let stray = EngineCoreOutputs::RequestBatch(report(1, 9));
+    let chunk = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        outputs: vec![EngineCoreOutput {
+            request_id: "r".into(),
+            new_token_ids: vec![7],
+            ..Default::default()
+        }],
+        ..report(0, 3)
+    });
+    for outputs in [stray, chunk] {
+        engine
+            .send_output(vec![Bytes::from(encode_msgpack(&outputs).unwrap())])
+            .await
+            .unwrap();
+    }
+    let chunk = stream.next().await.expect("mid-stream chunk").unwrap();
+    assert!(!chunk.finished());
+
+    assert_eq!(client.engine_load(0).map(|load| load.num_running), Some(3));
+    assert!(
+        client.engine_load(1).is_none(),
+        "a report under index 1 kept"
+    );
+    let taken: Vec<u32> = client
+        .take_kv_transfer()
+        .into_iter()
+        .map(|(engine_index, _)| engine_index)
+        .collect();
+    assert_eq!(taken, [0]);
+}
+
+/// A load reader that handed the client a signal is told of every write it
+/// reads: the dispatch, a stats-only step report (no output any request
+/// stream would see) and the release of a dropped request.
+#[tokio::test]
+async fn a_load_signal_is_told_of_dispatches_step_reports_and_releases() {
+    let (client, mut engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+    let told = |seen: u64| {
+        let signal = signal.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), signal.changed(seen))
+                .await
+                .expect("the signal is told");
+        }
+    };
+
+    let seen = signal.version();
+    let stream = client
+        .submit(EngineCoreRequest {
+            request_id: "r".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(signal.version() > seen, "the dispatch is told");
+    engine.recv_request().await.unwrap();
+
+    let seen = signal.version();
+    let step = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            num_waiting_reqs: 2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&step).unwrap())])
+        .await
+        .unwrap();
+    told(seen).await;
+    assert_eq!(client.engine_load(0).expect("load recorded").num_waiting, 2);
+
+    let seen = signal.version();
+    drop(stream);
+    told(seen).await;
+}
+
+/// A submit that waits for a full input still tells a load reader at once:
+/// its registration started the engine's silence count, which the reader
+/// must see before the send window passes, not after.
+#[tokio::test]
+async fn a_load_signal_hears_of_a_submit_before_its_admission() {
+    let (client, _engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+    client.set_send_timeout(SEND_WINDOW);
+    saturate_input(&client).await;
+    let seen = signal.version();
+    let submit = client.submit(request_for("req-blocked", 0));
+    tokio::pin!(submit);
+    tokio::select! {
+        biased;
+        result = &mut submit => panic!(
+            "the submit returned before the signal was told: {:?}",
+            result.err()
+        ),
+        () = signal.changed(seen) => {}
+    }
+    assert!(
+        client.output_silence().is_some(),
+        "the silence count runs from the registration"
+    );
+    let error = submit.await.err().expect("the input is still full");
+    assert!(
+        matches!(error, Error::EngineInputBlocked { .. }),
+        "{error:?}"
+    );
+}
+
+/// An engine lost with a request in flight is told to a load reader at
+/// once, though nobody reads the failed request's stream: the silence count
+/// and the prefill backlog end with the registry.
+#[tokio::test]
+async fn a_load_signal_hears_of_a_lost_engine_with_its_stream_unread() {
+    let (client, mut engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+    let _unread = client.submit(request_for("req-lost", 0)).await.unwrap();
+    assert!(matches!(
+        engine.recv().await.unwrap(),
+        EngineInbound::Add(_)
+    ));
+    assert!(client.output_silence().is_some());
+    assert!(client.prefill_pending_tokens() > 0);
+    let seen = signal.version();
+    drop(engine);
+    tokio::time::timeout(TIMEOUT, signal.changed(seen))
+        .await
+        .expect("the loss is told");
+    assert_eq!(client.output_silence(), None, "nothing is in flight now");
+    assert_eq!(client.prefill_pending_tokens(), 0);
+}
+
 #[tokio::test]
 async fn unpinned_requests_prefer_the_least_loaded_engine() {
     let (client, mut engines, _ns) = connect_ranks(2, false).await;

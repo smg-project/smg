@@ -34,11 +34,11 @@ use crate::{
         replication::{Entry, Event as Written},
     },
     store::{
-        membership::blank, EncodeHandoff, EncodeOffer, HealthPolicy, MembershipChange, Overload,
-        Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
+        membership::blank, EncodeHandoff, EncodeOffer, HealthPolicy, HttpVersion, MembershipChange,
+        Overload, Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
         WorkerStatus,
     },
-    worker_host::runtime,
+    worker_host::{runtime, wire_number},
 };
 
 /// What a new row names itself: its wire, and its role.
@@ -103,6 +103,15 @@ const fn role(role: Role) -> proto::Role {
         Role::Prefill => proto::Role::Prefill,
         Role::Decode => proto::Role::Decode,
         Role::Encode => proto::Role::Encode,
+    }
+}
+
+/// The wire's word for the HTTP version a row states.
+const fn http_version(version: HttpVersion) -> proto::HttpVersion {
+    match version {
+        HttpVersion::Unknown => proto::HttpVersion::Unspecified,
+        HttpVersion::Http11 => proto::HttpVersion::Http11,
+        HttpVersion::Http2 => proto::HttpVersion::Http2,
     }
 }
 
@@ -222,6 +231,10 @@ fn numbers(
         vision: facts.vision,
         priority: facts.priority,
         drain_settle_secs: facts.drain_settle_secs,
+        http_version: http_version(facts.http_version) as i32,
+        // The controller's own number of the row's runtime over its
+        // transport, read off the row here: no row holds it.
+        wire_number: wire_number(&facts.engine_kind, facts.wire_modes),
         ..Default::default()
     }
 }
@@ -238,14 +251,17 @@ fn stated_demand_facts(facts: DemandFacts) -> Option<proto::DemandFacts> {
         host_pipeline,
         window,
         decoding,
+        // No field of the block states it: a row's labels do.
+        realtime: _,
     } = facts;
-    (facts != DemandFacts::default()).then_some(proto::DemandFacts {
+    let block = proto::DemandFacts {
         runtime,
         references,
         host_pipeline,
         window,
         decoding: u32::from(decoding),
-    })
+    };
+    (block != proto::DemandFacts::default()).then_some(block)
 }
 
 /// The contract's block of a worker's end of the encode handoff: its

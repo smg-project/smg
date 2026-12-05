@@ -949,8 +949,19 @@ impl Metrics {
         value: f64,
         build: impl FnOnce() -> metrics::Gauge,
     ) {
-        match worker.kept() {
-            Some(kept) => slot(&kept).get_or_init(build).set(value),
+        let kept = worker.kept();
+        Self::set_kept_gauge(kept.as_deref().map(Arc::as_ref), slot, value, build);
+    }
+
+    /// [`Self::set_worker_gauge`] under handles already read.
+    fn set_kept_gauge(
+        kept: Option<&handles::Kept>,
+        slot: impl FnOnce(&handles::Kept) -> &OnceLock<metrics::Gauge>,
+        value: f64,
+        build: impl FnOnce() -> metrics::Gauge,
+    ) {
+        match kept {
+            Some(kept) => slot(kept).get_or_init(build).set(value),
             None => build().set(value),
         }
     }
@@ -1385,6 +1396,40 @@ impl Metrics {
     /// per-worker handle is), or through a key built per call when handles
     /// are not kept.
     pub fn record_worker_cb_outcome(worker: &WorkerHandles, outcome: &'static str) {
+        Self::count_worker_cb_outcome(worker.kept().as_deref().map(Arc::as_ref), worker, outcome);
+    }
+
+    /// Record a breaker outcome and set the two consecutive counts it left,
+    /// through one read of the handles `worker` keeps.
+    pub(crate) fn record_worker_cb_outcome_and_counts(
+        worker: &WorkerHandles,
+        outcome: &'static str,
+        failures: u32,
+        successes: u32,
+    ) {
+        let kept = worker.kept();
+        let kept = kept.as_deref().map(Arc::as_ref);
+        Self::count_worker_cb_outcome(kept, worker, outcome);
+        Self::set_kept_gauge(
+            kept,
+            |kept| &kept.cb_failures,
+            f64::from(failures),
+            || Self::worker_cb_failures_gauge(worker),
+        );
+        Self::set_kept_gauge(
+            kept,
+            |kept| &kept.cb_successes,
+            f64::from(successes),
+            || Self::worker_cb_successes_gauge(worker),
+        );
+    }
+
+    /// [`Self::record_worker_cb_outcome`] under handles already read.
+    fn count_worker_cb_outcome(
+        kept: Option<&handles::Kept>,
+        worker: &WorkerHandles,
+        outcome: &'static str,
+    ) {
         let build = || {
             counter!(
                 "smg_worker_cb_outcomes_total",
@@ -1392,7 +1437,7 @@ impl Metrics {
                 "outcome" => outcome
             )
         };
-        match (worker.kept(), outcome) {
+        match (kept, outcome) {
             (Some(kept), crate::metrics_labels::CB_SUCCESS) => {
                 kept.cb_outcome_success.get_or_init(build).increment(1);
             }
@@ -1431,12 +1476,7 @@ impl Metrics {
             worker,
             |kept| &kept.cb_failures,
             f64::from(count),
-            || {
-                gauge!(
-                    "smg_worker_cb_consecutive_failures",
-                    "worker" => intern_string(&worker.url)
-                )
-            },
+            || Self::worker_cb_failures_gauge(worker),
         );
     }
 
@@ -1446,13 +1486,22 @@ impl Metrics {
             worker,
             |kept| &kept.cb_successes,
             f64::from(count),
-            || {
-                gauge!(
-                    "smg_worker_cb_consecutive_successes",
-                    "worker" => intern_string(&worker.url)
-                )
-            },
+            || Self::worker_cb_successes_gauge(worker),
         );
+    }
+
+    fn worker_cb_failures_gauge(worker: &WorkerHandles) -> metrics::Gauge {
+        gauge!(
+            "smg_worker_cb_consecutive_failures",
+            "worker" => intern_string(&worker.url)
+        )
+    }
+
+    fn worker_cb_successes_gauge(worker: &WorkerHandles) -> metrics::Gauge {
+        gauge!(
+            "smg_worker_cb_consecutive_successes",
+            "worker" => intern_string(&worker.url)
+        )
     }
 
     // ========================================================================

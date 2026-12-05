@@ -13,6 +13,7 @@
 
 use crate::shape::{Layout, Message};
 
+pub mod beam;
 pub mod command;
 pub mod deepseek_v3;
 pub mod deepseek_v3_1;
@@ -20,6 +21,7 @@ pub mod deepseek_v3_2;
 pub mod deepseek_v4;
 pub mod deepseek_v4_1;
 pub mod dots3;
+pub mod ergo;
 pub mod forced;
 pub mod function_gemma;
 pub mod gemma4;
@@ -51,11 +53,15 @@ pub mod plain;
 pub mod qwen2_5;
 pub mod qwen3;
 pub mod registry;
+pub mod ripple;
 pub mod sarashina;
 pub mod seed_oss;
+pub mod step5;
 pub mod steptml;
 pub mod xlam;
+pub mod zaya;
 
+pub use beam::beam;
 pub use command::command;
 pub use deepseek_v3::deepseek_v3;
 pub use deepseek_v3_1::deepseek_v3_1;
@@ -63,6 +69,7 @@ pub use deepseek_v3_2::deepseek_v3_2;
 pub use deepseek_v4::deepseek_v4;
 pub use deepseek_v4_1::deepseek_v4_1;
 pub use dots3::dots3;
+pub use ergo::ergo;
 pub use forced::forced;
 pub use function_gemma::function_gemma;
 pub use gemma4::gemma4;
@@ -78,7 +85,7 @@ pub use json::json;
 pub use k2_horizon::k2_horizon;
 pub use kimi_k2::{kimi, kimi_k2};
 pub use kimi_k3::kimi_k3;
-pub use lfm2_5::lfm2_5;
+pub use lfm2_5::{lfm2_5, lfm2_5_quoted, lfm2_5_single_quoted};
 pub use ling::ling;
 pub use llama4::llama4;
 pub use llama_nemotron::llama_nemotron;
@@ -94,10 +101,13 @@ pub use plain::plain;
 pub use qwen2_5::qwen2_5;
 pub use qwen3::qwen3;
 pub use registry::{for_model, for_model_shared, groups, table_for, table_for_card, Table};
+pub use ripple::ripple;
 pub use sarashina::sarashina;
 pub use seed_oss::seed_oss;
+pub use step5::step5;
 pub use steptml::steptml;
 pub use xlam::xlam;
+pub use zaya::zaya;
 
 /// The parts of its chat template's layout a registry table that thinks carries: the thought
 /// closed by `close`, `after` written after the close before the content or the first call

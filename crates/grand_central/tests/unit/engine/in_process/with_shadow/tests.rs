@@ -13,6 +13,7 @@
 //! request is served is not changed by it.
 
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -44,7 +45,9 @@ use crate::{
         decision::{Decision, ShadowKind, ShedReason, Targets},
         decision_engine::{Decided, Decides, DecisionEngine, Request},
         demands::Demands,
-        explain::shadow::{ShadowCount, ShadowCounts, ShadowSide, Shadowed, SHADOW_FLOOR},
+        explain::shadow::{
+            ShadowCount, ShadowCounts, ShadowSide, Shadowed, ShadowsRead, SHADOW_FLOOR,
+        },
         framework::{DecisionScope, Filter, Picker, ShadowRows, TieBand},
         in_process::{lists::PublishedList, InProcess},
         prompt_hashes::HashSeeds,
@@ -104,6 +107,26 @@ impl InProcess {
             if (count.binding, count.side) == (binding, ShadowSide::Single) {
                 kinds[count.kind.index()] = count.count;
             }
+        });
+        kinds
+    }
+
+    /// The counts of the shadows beside the pairs of each binding that
+    /// names one, read as a host is told them ([`Self::shadow_counts`]):
+    /// the prefill's and the decode's beside a first decision, then the
+    /// decode's beside a decode decided again. Each is agreed, another
+    /// target, another outcome, skipped. A host is told no count of a
+    /// binding that names no shadow.
+    pub(crate) fn pair_shadow_kinds(&self) -> BTreeMap<u32, [[u64; 4]; 3]> {
+        let mut kinds = BTreeMap::<u32, [[u64; 4]; 3]>::new();
+        let _ = self.shadow_counts(|count| {
+            let side = match count.side {
+                ShadowSide::Prefill => 0,
+                ShadowSide::Decode => 1,
+                ShadowSide::DecodeAgain => 2,
+                other => return assert_eq!(count.count, 0, "{other:?} counts none"),
+            };
+            kinds.entry(count.binding).or_default()[side][count.kind.index()] = count.count;
         });
         kinds
     }
@@ -563,6 +586,58 @@ fn a_shadow_beside_a_decision_without_a_lease_is_counted_by_its_caller() {
     unshadowed.count_shadow(none);
     assert_eq!(seen.shadows(), 0);
     assert!(unshadowed.in_force().shadow_tables().get().is_none());
+}
+
+/// Under a document that matches by a fact of the request a shadow is its
+/// binding's, and the entry that issues no lease answers its word as the
+/// leasing entry counts it: the entry a controller's deciding thread asks.
+/// Here long prompts are the first binding's, which names no shadow, and
+/// every other request is the second's, which names one. A short prompt's
+/// decision answers the shadow's word under the second binding's position,
+/// and its caller counts it there. A long prompt's answers none. The
+/// leasing entry counts a short prompt's shadow by itself, under the same
+/// position.
+#[test]
+fn a_shadow_beside_a_request_match_is_answered_by_the_entry_that_issues_no_lease() {
+    let text = r#"{"apiVersion":"smg.policy/v1",
+        "profiles":{
+          "live":{"filter":["healthy"],"pick":"round-robin"},
+          "rest":{"filter":["healthy"],"pick":"round-robin"},
+          "twin":{"filter":["healthy"],"pick":"random"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"rest"},
+          {"match":{"model":"*"},"profile":"live","shadow":"twin"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let engine = engine_of(document, &StageRegistry::builtin());
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let sized = |seed: u64, tokens: u32| {
+        let mut request = request(seed);
+        request.facts.prompt_tokens = tokens;
+        request
+    };
+    let counted = |binding: u32| kinds_at(&engine, binding).iter().sum::<u64>();
+
+    let short = Asks::of(sized(7, 0), Some(&members));
+    let answer = engine.decide_without_lease(&short, Instant::now());
+    let (decision, said) = answer.expect("a decision");
+    assert!(decision.pick().is_some());
+    let said = said.expect("the shadow's word");
+    assert_eq!(said.binding, 1, "the request's own binding");
+    assert_eq!(counted(1), 0, "nothing counted yet");
+    engine.count_shadow(Some(said));
+    assert_eq!((counted(0), counted(1)), (0, 1));
+
+    let long = Asks::of(sized(7, 8), Some(&members));
+    let answer = engine.decide_without_lease(&long, Instant::now());
+    let (decision, said) = answer.expect("a decision");
+    assert!(decision.pick().is_some());
+    assert_eq!(said, None, "the first binding names no shadow");
+
+    // The leasing entry counts by itself.
+    let _ = placed(&engine, &list, sized(8, 0));
+    let _ = placed(&engine, &list, sized(8, 8));
+    assert_eq!((counted(0), counted(1)), (0, 2));
 }
 
 /// A shadow's word is counted in the tables of the document its decision
@@ -1342,6 +1417,7 @@ fn a_shadow_under_a_sessions_rule_moves_no_session_pin() {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
         now,
     );
@@ -1446,6 +1522,60 @@ fn a_host_is_told_each_count_of_a_binding_that_names_a_shadow_and_zeros_too() {
     let number = |engine: &InProcess| engine.shadow_counts(|_| {});
     assert_eq!(number(&engine), number(&engine));
     assert_ne!(number(&engine), number(&unshadowed));
+}
+
+/// What the counts of the first binding's single requests grew by since
+/// `last` read them, under the document in force on `engine`
+/// (`Loaded::shadow_growth`): agreed, another target, another outcome,
+/// skipped. Each kind is told once, a count of zero too.
+fn grown(engine: &InProcess, last: &mut ShadowsRead) -> [u64; 4] {
+    let (mut grown, mut told) = ([0; 4], 0);
+    let held = engine.spec();
+    held.under(engine).shadow_growth(last, |count, grew| {
+        assert_eq!((count.binding, count.side), (0, ShadowSide::Single));
+        grown[count.kind.index()] = grew;
+        told += 1;
+    });
+    assert_eq!(told, 4, "each kind is told");
+    grown
+}
+
+/// A host that shows the counts as series that only rise adds what each
+/// count grew by between two reads. Its first read tells every count of
+/// the binding with no growth. A read behind it tells what was counted
+/// since the read before, and a read with nothing counted between tells
+/// none. A document put in force later starts its counts at zero: its one
+/// count is told whole, though it reads under the three the record last
+/// kept of the document before. A record of its own reads the engine from
+/// its own start, and a count that read less would add nothing.
+#[test]
+fn a_hosts_record_of_its_reads_tells_what_each_shadow_count_grew_by() {
+    let list = pool(3);
+    let (engine, _) = bed(Rule::Place(0), Rule::Place(1));
+    let mut last = ShadowsRead::default();
+    assert_eq!(grown(&engine, &mut last), [0; 4], "nothing counted yet");
+    for seed in 0..2 {
+        let _ = placed(&engine, &list, request(seed));
+    }
+    assert_eq!(grown(&engine, &mut last), [0, 2, 0, 0]);
+    assert_eq!(grown(&engine, &mut last), [0; 4], "nothing between");
+    let _ = placed(&engine, &list, request(2));
+    assert_eq!(grown(&engine, &mut last), [0, 1, 0, 0]);
+
+    let (live, shadow) = (Rule::Place(0), Some(Rule::Place(1)));
+    let (document, stages, _) = bed_document("random", live, shadow, |_| {});
+    let applied = engine.apply(spec_at(2, document, &stages));
+    applied.expect("a number above the standing one");
+    let _ = placed(&engine, &list, request(7));
+    assert_eq!(kinds(&engine), [0, 1, 0, 0], "the new document's own");
+    assert_eq!(grown(&engine, &mut last), [0, 1, 0, 0], "added whole");
+    assert_eq!(grown(&engine, &mut last), [0; 4]);
+
+    let mut other = ShadowsRead::default();
+    assert_eq!(grown(&engine, &mut other), [0, 1, 0, 0], "its own start");
+    for fallen in counts_of(0, ShadowSide::Single, [0; 4]) {
+        assert_eq!(other.grew(fallen), 0, "a count that read less");
+    }
 }
 
 /// A pair's binding is told by the sides that name a shadow. Its prefill

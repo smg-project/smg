@@ -93,7 +93,7 @@ use smg_worker::{
 };
 
 pub use self::single::decide;
-pub(crate) use self::single::{decide_by_canary, decide_by_request};
+pub(crate) use self::single::{decide_by_canary, decide_by_request, decide_retried, pick_drawn};
 use super::{
     demands::{DemandFacts, Demands, UnmetDemand},
     framework::{Engine, Scratch, WholeRows},
@@ -839,6 +839,15 @@ pub struct PoolRecords {
     /// The claim to ask the list's workers ([`Self::ask`]): taken by one
     /// compare and exchange and never waited for, as the conversion's is.
     asking: Mutex<()>,
+    /// The process's word of published routing states under which the
+    /// pass of a pick ahead of a whole decision last kept nobody of the
+    /// list, shifted left by eight, and in the low eight bits how many
+    /// such picks may still leave their pass out under that word
+    /// ([`Self::lost_under`], [`Self::lose`]). Zero from the list's
+    /// build: the word starts at one. A word of two to the 56th or more
+    /// equals no kept value: every such pick runs its pass.
+    #[cfg(feature = "in-process")]
+    lost: AtomicU64,
     /// The instant on the decision clock, in microseconds, before which
     /// no pair over this list as its prefills is asked by its draws
     /// ([`Self::pair_drawn_now`]). Zero from the list's build: no instant
@@ -1023,6 +1032,8 @@ impl PoolRecords {
             serial: serial(),
             standing: AtomicU64::new(0),
             asking: Mutex::new(()),
+            #[cfg(feature = "in-process")]
+            lost: AtomicU64::new(0),
             no_draw_before: AtomicU64::new(0),
         }
     }
@@ -1096,6 +1107,58 @@ impl PoolRecords {
         self.standing
             .store(word << 1 | u64::from(available), Ordering::Release);
         available
+    }
+
+    /// How many picks ahead of a whole decision leave their pass out
+    /// under one kept word, before one passes over the list again
+    /// ([`Self::lose`]). Picks that take the count at the same moment
+    /// take one of it between them, so it can serve more
+    /// ([`Self::lost_under`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) const LOST_SKIPS: u64 = 0xFF;
+
+    /// Whether a pick ahead of a whole decision whose turn found its
+    /// worker refused may leave its pass over the list out: such a pass
+    /// kept nobody of the list under `word`, a value of the process's
+    /// word of published states the caller read behind that refusal
+    /// ([`published_word`]), and the count kept with the word is not
+    /// spent ([`Self::lose`]). A yes takes one of the count.
+    ///
+    /// One load where the list keeps another word or none. The take is
+    /// one store of what the load read, less one, and no exchange: two
+    /// picks that read one count leave it one lower, and the count holds
+    /// by that much. A store that lands behind a newer word's keeps the
+    /// older word, which stands for no pick: the next pass that keeps
+    /// nobody keeps the word again.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn lost_under(&self, word: u64) -> bool {
+        let lost = self.lost.load(Ordering::Acquire);
+        if lost >> 8 != word || (lost & Self::LOST_SKIPS) == 0 {
+            return false;
+        }
+        self.lost.store(lost - 1, Ordering::Release);
+        true
+    }
+
+    /// Keeps that the pass of a pick ahead of a whole decision kept
+    /// nobody of the list under `word`, a value of the process's word of
+    /// published states, with a full count ([`Self::lost_under`]). It is
+    /// the list's third kept answer of its workers' states, beside
+    /// whether every one stands available ([`Self::stands`]) and the
+    /// window behind a refused draw ([`Self::pair_drawn_now`]).
+    ///
+    /// What it keeps is a matter of speed alone: a whole decision stands
+    /// behind every pick that reads it, reads every worker and places by
+    /// the same rule. Two things end it. The word moves at every
+    /// published state that moves, and a read that moves a state itself
+    /// publishes it. The count ends it for a worker that publishes no
+    /// state: about [`Self::LOST_SKIPS`] picks, then one passes over the
+    /// list again.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn lose(&self, word: u64) {
+        self.lost
+            .store(word << 8 | Self::LOST_SKIPS, Ordering::Release);
     }
 
     /// How many workers the list holds.
@@ -1311,8 +1374,7 @@ impl PoolRecords {
         among: Option<&[u32]>,
         kept: &'a mut Vec<u32>,
     ) -> &'a [u32] {
-        let cut = self.carrying.iter().find(|cut| cut.mask == mask);
-        let cut: &[u32] = cut.map_or(&[], |cut| &cut.places);
+        let cut = self.carrying(mask);
         let Some(among) = among else {
             return cut;
         };
@@ -1320,6 +1382,15 @@ impl PoolRecords {
         let of_the_cut = |place: &u32| cut.binary_search(place).is_ok();
         kept.extend(among.iter().copied().filter(of_the_cut));
         kept
+    }
+
+    /// The list's own cut for `mask`, ascending
+    /// ([`Self::carrying_among`]): what a request held to no place yet is
+    /// held to. It is lent for as long as the records are, so a request of
+    /// the list's own time takes it where it stands: nothing is written.
+    pub(crate) fn carrying(&self, mask: u64) -> &[u32] {
+        let cut = self.carrying.iter().find(|cut| cut.mask == mask);
+        cut.map_or(&[], |cut| &cut.places)
     }
 
     /// The list's own cut at `at`, ascending: the places whose worker
@@ -1647,6 +1718,119 @@ impl PoolRecords {
                 self.fixed.is_empty()
             }
         };
+        (rows.as_mut_slice(), self.facts(live, reported))
+    }
+
+    /// The part of its list a decision held to places may name and have
+    /// the records at its places alone written ([`Self::write_held`]): one
+    /// in this many, a third. A record written on its own costs about
+    /// twice a record of the whole write's sweep of the list, so past that
+    /// share the sweep is the cheaper write.
+    const HELD_PART: usize = 3;
+
+    /// [`Self::write_over`] for a decision held to `places` of the list
+    /// ([`Constraints::places`](super::view::Constraints::places)), under a
+    /// profile whose every stage reads a row alone and whose filters the
+    /// engine folds into one test of a row, as its caller has found
+    /// ([`single::decide`]): the records at the places are written, and
+    /// no other worker is read.
+    ///
+    /// Only over rows that stand ([`Standing`]). Where `rows` holds the
+    /// rows this decision would copy, carrying the counts it reads, what
+    /// each place's worker object says and its report's age are written
+    /// over the row at the place, as the whole write writes them over
+    /// every row. A row at no place keeps what the write before left on
+    /// it: its copied half is this decision's own, and what a worker
+    /// object said and the report's age are an earlier decision's. The
+    /// pass that decides a request held to places opens its set with
+    /// them. Its two looks at every row of the list read such a row as it
+    /// was left: whether any row is over its thresholds or doubted, where
+    /// a hard filter refuses every place, and whether every report is
+    /// current, for a caller that reads the first target alone. Under the
+    /// profiles this write is asked for, an older row moves neither
+    /// answer ([`Engine::folds`]). The next write that reads such a row
+    /// writes those values over it first, as every write over rows that
+    /// stand does.
+    ///
+    /// Every other write is the whole one, which leaves its rows standing
+    /// for the decisions behind it: a thread's first over a list, the
+    /// first under a new snapshot of reports, which converts them, and
+    /// one that reads another count of sessions than the rows carry. So
+    /// is the write of a decision held to more than a third of its list
+    /// ([`Self::HELD_PART`]): there the whole write's sweep is the cheaper
+    /// one.
+    ///
+    /// The facts are the whole write's. Whether every record carries a
+    /// report is the word of the list's rows, and no row is read for it.
+    /// A place past the list's end names no row.
+    fn write_held<'a, 'f>(
+        &'f self,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'f>,
+        rows: &'a mut Vec<Candidate>,
+        stands: &mut Standing,
+        places: &[u32],
+    ) -> (&'a mut [Candidate], PoolFacts<'f>) {
+        debug_assert_eq!(
+            workers.len(),
+            self.fixed.len(),
+            "the records are those of the list they are written from"
+        );
+        if places.len().saturating_mul(Self::HELD_PART) > workers.len() {
+            return self.write_over::<true, false>(workers, live, rows, stands);
+        }
+        // The rows this decision would copy, by their number, with their
+        // word on the reports: the list's rows of its snapshot, or its
+        // fixed rows where it reads no snapshot. A list that holds no rows
+        // of the snapshot is the whole write's, which converts them.
+        let source = match live.loads {
+            Some(loads) => self
+                .reported
+                .load()
+                .as_deref()
+                .filter(|reported| reported.is_of(loads))
+                .map(|reported| (reported.serial, reported.all)),
+            None => Some((self.serial, self.fixed.is_empty())),
+        };
+        let standing = |source| Standing {
+            source: Some(source),
+            keyed: live.counted_key.is_some(),
+            sessions: live.sessions,
+        };
+        let reported = match source {
+            Some((source, reported))
+                if *stands == standing(source) && rows.len() == workers.len() =>
+            {
+                reported
+            }
+            _ => return self.write_over::<true, false>(workers, live, rows, stands),
+        };
+        // Asked once a list, ahead of every row, as the whole write asks:
+        // neither loop asks it of a row.
+        match self.counted(workers) {
+            Some(states) => {
+                for &place in places {
+                    let at = place as usize;
+                    let (Some(row), Some(worker), Some(state)) =
+                        (rows.get_mut(at), workers.get(at), states.get(at))
+                    else {
+                        continue;
+                    };
+                    live.object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
+                    live.age(row);
+                }
+            }
+            None => {
+                for &place in places {
+                    let at = place as usize;
+                    let (Some(row), Some(worker)) = (rows.get_mut(at), workers.get(at)) else {
+                        continue;
+                    };
+                    live.object_as::<false>(None, worker.as_ref(), row);
+                    live.age(row);
+                }
+            }
+        }
         (rows.as_mut_slice(), self.facts(live, reported))
     }
 

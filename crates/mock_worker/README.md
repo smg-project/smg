@@ -59,7 +59,12 @@ stated as a text (an entry of the library's `Config::server_args` is always
 one) enter the scheduler map as a list where the text is a JSON array of
 strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any other
 text stays a text there, and the gateway makes no label of it. The
-encode role (`--worker-type encode`) is the three gRPC wires'. On the
+encode role (`--worker-type encode`) is the three gRPC wires'. On each of
+them an admitted request's media count in the admin API's
+`encode_references` by modality (`image`, `video`, `audio`), and
+`--encode-ms-per-item <ms>` holds its answer that long for each media
+reference it takes (default 0: no wait), so a bench of media processing
+holds a known encode cost per item. On the
 vLLM wire the worker advertises `ec_role` ec_producer behind `ec_connector`
 ECCPUConnector (a prefill worker on that wire advertises the consumer side),
 reads as vision-capable with a worker-side media processor (`mm_processor`
@@ -374,6 +379,7 @@ experiments against it transfer to engines:
 | `--prefill-first` | false | SGLang-style prefill-only passes |
 | `--reserve-full-isl` | true | admit a waiting prompt only when the free and evictable blocks could hold all of it beyond its cached blocks, stopping at the first that does not fit (vLLM's `scheduler_reserve_full_isl`: a gate, only the pass's chunk is allocated at admission); `false` skips the gate |
 | `--context-length` | 32768 | advertised context length |
+| `--media-tokens-per-item` | 0 | prompt tokens each image, audio or video part in the content of a message of an HTTP chat or Messages request adds where the part stands among the words, in the prefill and the usage of a simulated or scripted answer (a canned answer keeps its one prompt token); set, the generate routes also take a body past 2 MiB; 0 reads the prompt by its text alone |
 | `--output-prefix-ids` | none | the token ids every output starts with, before the synthetic ids: a stream shaped for a gateway that parses the engine's tokens (a channel header, say); the canned gRPC and ZMQ workers and the realistic engine shape their output with it (the canned HTTP worker does not read it) |
 | `--loads-like` | mock | kept for starts that name it: `mock` and `vllm` report the same figures, since the vLLM servicer fills every figure the simulator knows (the queued token-work, the used-token count, the generation throughput and the cache hit rate beside running, waiting, `token_usage` and the maxima) |
 | `--supports-vision` | unset | what the gRPC workers' model info says of vision input from their start: the `supports_vision` entry of the info the admin API patches (`/admin/info/{port}`), seeded; unset, an encode worker on the vLLM wire says `true` and every other worker `false` |
@@ -506,7 +512,8 @@ but cannot drive event-driven `cache_aware`, which requires token ids.)
 All under the admin API; `{worker}` is a worker name (`grpc:<port>`,
 `http:<port>`, `zmq:<index>`) or `all`. The name of a gRPC worker with
 data-parallel ranks addresses each of its ranks (engines of their own, named
-`grpc:<port>:r<k>`), and a rank's name that rank alone. A hook applies to every KV-event
+`grpc:<port>:r<k>`), and a rank's name that rank alone (a scripted answer
+excepted: see `pause` below). A hook applies to every KV-event
 transport of the worker (gRPC `SubscribeKvEvents` and the ZMQ publisher alike)
 and answers with the worker's hook state (`drop_pending`, `dropped_total`,
 `delay_ms`, `admit_delay_ms`, `admit_per_sec`, `cold_shape_ms`, `load_lag_ms`, `load_frozen`, `paused`, `generation`,
@@ -525,7 +532,7 @@ path has no engine to hook.
 | `POST /admin/fault/{worker}/load-lag?ms=D` | every load report of the worker (`GetLoads`, `/v1/loads`, the pushed load record, a ZMQ rank's scheduler stats) states the counts the engine published D ms before the report is read (0 clears; a minute at most, a larger D is taken as 60000): an engine whose counters trail its intake. The requests are served on time, and what a servicer counts itself (the pushed record's silence and pending prefill tokens) does not trail, and `GET /admin/fleet` keeps stating the engine's own counts. The report that stood when the lag was set is stated for the first D ms; a lag set over a set one keeps its history |
 | `POST /admin/fault/{worker}/load-freeze?on=true` | every load report of the worker (`GetLoads`, `/v1/loads`, the pushed load record, a ZMQ rank's scheduler stats) states what a report read when the hook was set, until `on=false`: an engine that serves its requests while its counters stand still. The requests are served, what a servicer counts itself (the pushed record's silence and pending prefill tokens) moves on, and `GET /admin/fleet` keeps stating the engine's own counts. Set under a `load-lag`, the trailing report of that moment stands, and a `load-lag` set while the hook is on starts from the engine's own counts of that moment, which a report states once the hook is off; set again while it is set, the report that stands stays |
 | `POST /admin/fault/{worker}/restart-publisher` | the publisher restarts: gRPC sequence numbers start over at 1 and the ZMQ sequence at 0, the replay buffers are emptied, the cache is kept (no `AllBlocksCleared`); `generation` increments |
-| `POST /admin/fault/{worker}/pause` | the engine freezes after its current pass: no passes, no tokens, no events; requests queue (and count as waiting); health and `GetLoads` keep answering |
+| `POST /admin/fault/{worker}/pause` | the engine freezes after its current pass: no passes, no tokens, no events; requests queue (and count as waiting); health and `GetLoads` keep answering. On a gRPC worker that runs an engine a scripted answer waits too: it is taken from the queue when it arrives and sent at the resume, and a pause of any one rank holds every scripted answer of the worker. An HTTP or ZMQ worker sends its scripted answer as before |
 | `POST /admin/fault/{worker}/resume` | the engine runs again |
 | `POST /admin/fault/{worker}/fail?status=S[&count=N\|&secs=T][&after_tokens=K][&stall_ms=M][&finish=error]` | the worker answers status S (400-599) instead of serving: the next N requests, every request for T seconds, or every request until cleared; an HTTP worker answers the status with `{"error": {"message": "injected", "type": "fault"}}`, a gRPC worker the status code the gateway maps back to it (429 `resource_exhausted`, 500 `internal`, 502/503 `unavailable`, 504 `deadline_exceeded`). Before admission, so the request never counts as served and leaves no record. With `after_tokens=K` the request is admitted and served for K tokens, then the stream is cut with S (the gRPC trailer; an HTTP body that ends without its finish frame): the non-retryable case, for a duplication check (a non-streaming HTTP request is answered with S after K tokens instead, which the gateway may retry: the duplicated-work case). On the gRPC worker 408 reads back at the gateway as 504 and 502 as 503 (both retryable), 499 as 502 (`cancelled`, retryable), any other 4xx as 400. `finish=error` ends the stream the way an engine that failed the request does, with no status needed: a gRPC worker sends a `Complete` whose finish reason is `error` after K tokens (0 when `after_tokens` is unset), the shape the gateway turns into a stream error for the client; an HTTP worker, whose wire has no such frame, cuts with 500 instead. `stall_ms=M` holds the request M ms first; `status=0&stall_ms=M` stalls and then serves. `status=0` alone clears |
 | `POST /admin/fault/{worker}/load-fail?status=S` | every load poll of the worker is answered with status S (400-599) instead of a report, until `status=0`: `/v1/loads` answers S with the `fail` hook's body, `GetLoads` the status code the `fail` hook maps S to (501 `unimplemented`, a worker that does not implement the call; 502/503 `unavailable`; 422 the code alone, with no constraint trailer). A data-parallel rank under the hook has no row in the worker's answer, and a poll the hook leaves with no row is answered with S. The requests are served, and what the worker pushes (the load record, a ZMQ rank's scheduler stats) is no poll and keeps flowing: a worker whose load call fails or is missing, and once cleared one that reports again. A gateway's load monitor takes a `/v1/loads` answered 404, 405 or 501 as a route the worker does not have and asks it no more until the worker leaves the ready state, is replaced or is removed: 503 is the status for a poll that is to come back |
@@ -659,10 +666,17 @@ advertises (`--context-length`), and the worker's decode limit. The gateway
 sends `Generate` with no size limit of its own and decodes each response
 message up to tonic's 4 MiB default, which a streamed chunk never approaches.
 
+Where `--media-tokens-per-item` is set, an HTTP worker takes a body of any
+size on its generate routes (`/v1/chat/completions`, `/v1/completions`,
+`/generate`, `/v1/messages`): a chat with inline media passes axum's 2 MiB
+default, which the other routes that read a body keep. Unset, the generate
+routes keep it too: a larger body reads 413.
+
 ## Scripted output
 
 What the model says can be stated ahead of the request, on every wire (HTTP,
-gRPC, ZMQ), ahead of either engine mode. Two sources feed one store:
+gRPC, ZMQ), ahead of either engine mode (a paused gRPC worker holds it until
+the resume: see `pause` under the fault hooks). Two sources feed one store:
 
 - `--script PATH`: a JSONL of answers keyed by the prompt's token ids, for
   recorded corpora and bisects. One answer per line:
@@ -713,7 +727,12 @@ ones), the keyed answers under its prompt's key. Nothing found is a miss,
 counted per worker, and the request goes to the canned or realistic engine as
 if no script existed (a gRPC worker fails it instead once a recording is
 loaded: [Recording an engine](#recording-an-engine)). A scripted answer is served by the wire, not by the
-engine simulator: no load, no KV events, no request record. The prompt's text
+engine simulator: no engine load, no KV events, no request record (a canned
+worker, which runs no engine, still reports an open one as running). A gRPC worker
+keeps what its newest eight scripted calls asked (the request id, the prompt
+ids, the choices as the request names them, the token limit, the stream flag,
+the top logprobs asked and the ids to score), and a test in the same process
+reads them with `mock_worker::script::asked`. The prompt's text
 is what an HTTP worker was sent (the Messages request's top-level `system`,
 a string or text blocks, read ahead of the messages; a message's string
 content or the `text` of its parts; a prompt string or the strings of a
@@ -745,7 +764,8 @@ Messages shape has no `error` stop reason, and the gateway retries a 500 on
 another worker, so a scripted error on this route takes the next queued
 answer with it, while the completion routes pass a scripted `error` through
 as a 200 with its finish reason) and keys its prompt on its synthetic ids, one
-per whitespace word of the prompt text (`http::synth_token_ids`). An answer
+per whitespace word of the prompt text (`http::synth_token_ids`) and
+`--media-tokens-per-item` for each media part where it stands. An answer
 without `output_ids` is encoded on the token wires with the worker's
 `--tokenizer`, which must then name local tokenizer files (a directory with
 `tokenizer.json`, or the file): the mock never fetches a tokenizer, and an

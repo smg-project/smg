@@ -30,12 +30,16 @@ use tonic::{
 use tonic_prost::ProstCodec;
 
 use super::{
-    floor, judge, refusal, release, serve, spoken, Answers, Frames, GRACE_PERIOD, HELLO_DEADLINE,
-    LEADER_POLL, LISTED_MAX, OUT_QUEUE, PRESENT_MAX, RELEASE_MAX,
+    floor, handed_on, judge, refusal, release, serve, spoken, tell_turns, Answers, Frames,
+    GRACE_PERIOD, HELLO_DEADLINE, LEADER_POLL, LISTED_MAX, OUT_QUEUE, PAGES_DEADLINES, PRESENT_MAX,
+    RELEASE_MAX,
 };
 use crate::{
     document::{AppliedSpec, PolicySpec},
-    engine::view::{Role, WireModes, WorkerId},
+    engine::{
+        in_process::Turned,
+        view::{fingerprint, Role, Session, WireModes, WorkerId},
+    },
     service::{
         controller::{
             config::Scope,
@@ -47,6 +51,10 @@ use crate::{
                 Gateways, Refused, SpecAnswer, ANSWER_ERROR_MAX, KINDS_MAX,
             },
             generations::{tests::switched, Format},
+            hello_pages::{
+                tests::{keyed_document, page, pin, single},
+                LEASES_MAX,
+            },
             lifecycle::tests::{a_completed, a_dispatched, a_released, worker},
             principal::{tests::told, Layer, ENTRY},
             replication::journaled_at,
@@ -58,11 +66,17 @@ use crate::{
             self, completed::Class, controller_frame, gateway_frame::Frame,
             grand_central_client::GrandCentralClient,
         },
-        protocol::frame_ranges::VETOES_MAX,
+        protocol::{frame_ranges::VETOES_MAX, PAGE_NAMED},
     },
-    store::{LeaseState, LookOutcome, MemoryStore},
+    store::{identity, LeaseState, LookOutcome, MemoryStore},
     tracking::lease::LeaseId,
 };
+
+mod floors;
+mod generations;
+mod pages;
+mod turns;
+mod vetoes;
 
 const ID: &str = "controller-0";
 const ADDRESS: &str = "10.0.0.7:30100";
@@ -392,29 +406,40 @@ async fn a_welcome_tells_the_grace_period_of_its_sessions_table() {
 /// and a range that shares none has no version to speak. A gateway
 /// that offers the older version alone is welcomed on it, by the
 /// welcome a hello of this build's own version reads but for that
-/// number.
+/// number. The version before the older one is spoken no more: a range
+/// that ends at it shares none.
 #[tokio::test]
 async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_build() {
-    assert_eq!((PROTOCOL_FLOOR, PROTOCOL_VERSION), (1, 2));
+    assert_eq!((PROTOCOL_FLOOR, PROTOCOL_VERSION), (2, 3));
     let ranges = [
-        (1, 1, 1),
-        (1, 2, 2),
         (2, 2, 2),
-        (2, 9, 2),
-        (0, 1, 1),
-        (0, 9, 2),
+        (2, 3, 3),
+        (3, 3, 3),
+        (3, 9, 3),
+        (0, 2, 2),
+        (1, 2, 2),
+        (0, 9, 3),
     ];
     for (min, max, chosen) in ranges {
         assert_eq!(spoken(min, max), Some(chosen), "{min} to {max}");
     }
-    for (min, max) in [(0, 0), (3, 4), (3, 1), (2, 1), (u32::MAX, u32::MAX)] {
+    let none = [
+        (0, 0),
+        (1, 1),
+        (0, 1),
+        (4, 5),
+        (4, 2),
+        (3, 2),
+        (u32::MAX, u32::MAX),
+    ];
+    for (min, max) in none {
         assert_eq!(spoken(min, max), None, "{min} to {max}");
     }
 
     let mut bed = bed(PATIENT).await;
     bed.leads(1);
     let mut welcomes = Vec::new();
-    for (min, max) in [(2, 2), (1, 1), (1, 2)] {
+    for (min, max) in [(3, 3), (2, 2), (2, 3)] {
         let mut session = open(bed.addr).await;
         let mut offered = hello(GATEWAY);
         if let Some(Frame::Hello(hello)) = offered.frame.as_mut() {
@@ -430,7 +455,7 @@ async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_bu
     let [own, older, both] = &welcomes[..] else {
         panic!("three welcomes");
     };
-    assert_eq!((own.protocol, older.protocol, both.protocol), (2, 1, 2));
+    assert_eq!((own.protocol, older.protocol, both.protocol), (3, 2, 3));
     let numbered = proto::Welcome {
         protocol: own.protocol,
         ..older.clone()
@@ -485,7 +510,24 @@ async fn a_stream_begins_with_a_hello_of_its_own_gateway_in_a_version_this_build
         session.status().await,
         (
             Code::FailedPrecondition,
-            "no protocol version in common: the gateway speaks 3 to 4, this controller 1 to 2"
+            "no protocol version in common: the gateway speaks 4 to 5, this controller 2 to 3"
+                .to_owned()
+        )
+    );
+
+    // The version this build spoke two numbers ago: a gateway that offers
+    // it alone upgrades before its controller.
+    let mut session = open(bed.addr).await;
+    let mut behind = hello(GATEWAY);
+    if let Some(Frame::Hello(hello)) = behind.frame.as_mut() {
+        (hello.protocol_min, hello.protocol_max) = (1, 1);
+    }
+    session.send(behind).await;
+    assert_eq!(
+        session.status().await,
+        (
+            Code::FailedPrecondition,
+            "no protocol version in common: the gateway speaks 1 to 1, this controller 2 to 3"
                 .to_owned()
         )
     );
@@ -511,213 +553,32 @@ async fn a_replica_that_does_not_lead_answers_a_hello_with_not_leader_and_the_le
     assert!(!bed.present(Instant::now()));
 }
 
-#[tokio::test]
-async fn a_floor_above_the_term_is_refused_at_the_hello_and_at_a_frame() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let refusal = (
-        Code::FailedPrecondition,
-        "the gateway's term floor 2 is above this controller's term 1".to_owned(),
-    );
-
-    let mut session = open(bed.addr).await;
-    let mut high = hello(GATEWAY);
-    high.term_floor = 2;
-    session.send(high).await;
-    assert_eq!(session.status().await, refusal);
+/// A replica that does not lead reads no page. A Hello that counts a
+/// lease is answered `NotLeader` where its first page is owed, with no
+/// wait for that page: the case hands none and moves no clock.
+#[tokio::test(start_paused = true)]
+async fn a_replica_that_does_not_lead_answers_a_counting_hello_ahead_of_its_pages() {
+    let bed = bed(PATIENT).await;
+    bed.step("controller-1@10.0.0.8:30100", 4);
+    let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
+        panic!("a Hello");
+    };
+    let counts = proto::Hello {
+        lease_count: 1,
+        ..said
+    };
+    let mut refused = Driven::over(&bed.shared);
+    refused.begins(0);
+    refused.hand(&frame(0, Some(Frame::Hello(counts))));
+    let mut told = Vec::new();
+    for _ in 0..4 {
+        if let Poll::Ready(Some(answer)) = refused.poll() {
+            told.push(answer.map_err(|ended| ended.code()));
+        }
+    }
+    let sent_on = not_leader(1, 4, "10.0.0.8:30100");
+    assert_eq!(told, [Ok(sent_on), Err(Code::FailedPrecondition)]);
     assert!(!bed.present(Instant::now()));
-
-    let mut session = open(bed.addr).await;
-    session.welcomed(1).await;
-    // A floor at the term is a report and nothing else: the session
-    // stands, and the frame after it is the one that is answered.
-    session.send(frame(1, None)).await;
-    session.send(frame(2, None)).await;
-    assert_eq!(session.status().await, refusal);
-}
-
-/// The floor's word. A believed floor above the term is said to the
-/// election once a rising floor, at a later frame or at a `Hello`, and
-/// the refusal reads as before. A floor at the term says nothing. One
-/// past the believed range is refused by its field's name and says
-/// nothing.
-#[tokio::test]
-async fn a_floor_above_the_term_is_said_to_the_election_once_a_rising_floor() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let (door, said) = Said::door();
-    bed.shared.floors.open(door);
-    let refused = |floor: u64| {
-        (
-            Code::FailedPrecondition,
-            format!("the gateway's term floor {floor} is above this controller's term 1"),
-        )
-    };
-    let hello_under = |floor: u64| {
-        let mut hello = hello(GATEWAY);
-        hello.term_floor = floor;
-        hello
-    };
-
-    // At a frame after the Welcome. The frame before it, at the term,
-    // says nothing.
-    let mut session = open(bed.addr).await;
-    session.welcomed(1).await;
-    session.send(frame(1, None)).await;
-    session.send(frame(3, None)).await;
-    assert_eq!(session.status().await, refused(3));
-    assert_eq!(said.terms(), [3]);
-
-    // At a Hello: the same floor is said no second time, a higher one
-    // is, and a lower one after it is refused and not said.
-    let mut session = open(bed.addr).await;
-    session.send(hello_under(3)).await;
-    assert_eq!(session.status().await, refused(3));
-    assert!(said.terms().is_empty());
-    let mut session = open(bed.addr).await;
-    session.send(hello_under(5)).await;
-    assert_eq!(session.status().await, refused(5));
-    let mut session = open(bed.addr).await;
-    session.send(hello_under(4)).await;
-    assert_eq!(session.status().await, refused(4));
-    assert_eq!(said.terms(), [5]);
-
-    // Past the believed range, at a Hello and at a later frame: the
-    // field's name, and no word.
-    let far = 2 + FLOOR_BELIEVED;
-    let unbelieved = (
-        Code::InvalidArgument,
-        format!(
-            "term_floor is {far}: a floor is believed up to {FLOOR_BELIEVED} above this controller's term 1"
-        ),
-    );
-    let mut session = open(bed.addr).await;
-    session.send(hello_under(far)).await;
-    assert_eq!(session.status().await, unbelieved);
-    let mut session = open(bed.addr).await;
-    session.welcomed(1).await;
-    session.send(frame(far, None)).await;
-    assert_eq!(session.status().await, unbelieved);
-    assert!(said.terms().is_empty());
-}
-
-/// The word's log line: one a rising floor, with the gateway, the floor
-/// and the term.
-#[tokio::test]
-async fn the_floors_word_logs_one_line_a_rising_floor() {
-    // The subscriber of the Welcome's log case, for the same reason.
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
-
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let (door, said) = Said::door();
-    bed.shared.floors.open(door);
-    for _ in 0..2 {
-        let mut session = open(bed.addr).await;
-        let mut high = hello(GATEWAY);
-        high.term_floor = 3;
-        session.send(high).await;
-        assert_eq!(session.status().await.0, Code::FailedPrecondition);
-    }
-    assert_eq!(said.terms(), [3]);
-
-    let logged = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
-    let line = "a gateway's term floor is above this controller's term";
-    assert_eq!(logged.matches(line).count(), 1, "{logged}");
-    assert!(
-        logged.contains("gateway=gateway-a floor=3 term=1"),
-        "{logged}"
-    );
-}
-
-/// The floors one process says spend a budget of terms. Fifteen of
-/// the whole believed range fit, each above the term the one before it
-/// left and each with its take's term. The sixteenth is past the
-/// budget: refused in the same words, it says nothing, and the log
-/// says so once.
-#[tokio::test]
-async fn a_floor_past_the_budget_of_terms_is_refused_as_before_and_says_nothing() {
-    // The subscriber of the Welcome's log case, for the same reason.
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
-
-    let bed = bed(PATIENT).await;
-    let (door, said) = Said::door();
-    bed.shared.floors.open(door);
-    let mut term = 1;
-    for _ in 1..FLOORS_SPENT_MAX / FLOOR_BELIEVED {
-        let high = term + FLOOR_BELIEVED;
-        let status = floor(&bed.shared, GATEWAY, high, term).expect("refused");
-        assert_eq!(status.code(), Code::FailedPrecondition);
-        assert_eq!(said.terms(), [high]);
-        term = high + 1;
-    }
-    let high = term + FLOOR_BELIEVED;
-    for _ in 0..2 {
-        let status = floor(&bed.shared, GATEWAY, high, term).expect("refused");
-        assert_eq!(status.code(), Code::FailedPrecondition);
-        assert_eq!(
-            status.message(),
-            format!("the gateway's term floor {high} is above this controller's term {term}")
-        );
-    }
-    assert!(said.terms().is_empty());
-
-    let logged = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
-    let line = "this process has too few terms left for a gateway's floor";
-    assert_eq!(logged.matches(line).count(), 1, "{logged}");
-}
-
-/// The floors of every process move the lease to the reach and no
-/// further: a floor whose take would land past it is refused in the
-/// same words, it says nothing, and the log says so once.
-#[tokio::test]
-async fn a_floor_past_the_reach_is_refused_as_before_and_says_nothing() {
-    // The subscriber of the Welcome's log case, for the same reason.
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
-
-    let bed = bed(PATIENT).await;
-    let (door, said) = Said::door();
-    bed.shared.floors.open(door);
-    // The last floor a word moves the lease for: its take is the reach.
-    let term = FLOOR_REACH - 2;
-    let status = floor(&bed.shared, GATEWAY, FLOOR_REACH - 1, term).expect("refused");
-    assert_eq!(status.code(), Code::FailedPrecondition);
-    assert_eq!(said.terms(), [FLOOR_REACH - 1]);
-    let term = FLOOR_REACH;
-    for high in [term + 1, term + 2] {
-        let status = floor(&bed.shared, GATEWAY, high, term).expect("refused");
-        assert_eq!(status.code(), Code::FailedPrecondition);
-        assert_eq!(
-            status.message(),
-            format!("the gateway's term floor {high} is above this controller's term {term}")
-        );
-    }
-    assert!(said.terms().is_empty());
-
-    let logged = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
-    let line = "a gateway's term floor is past the terms a floor may move the lease to";
-    assert_eq!(logged.matches(line).count(), 1, "{logged}");
 }
 
 #[tokio::test]
@@ -728,7 +589,7 @@ async fn a_kind_no_step_serves_yet_is_refused_by_its_name() {
         (
             Frame::HelloPage(proto::HelloPage::default()),
             Code::Unimplemented,
-            "HelloPage is not served by this build",
+            "HelloPage is not served behind a Welcome: a gateway's pages follow a Hello that counts them, on protocol 3",
         ),
         (
             Frame::Hello(proto::Hello::default()),
@@ -1370,28 +1231,6 @@ async fn a_lifecycle_frame_that_reads_wrong_ends_the_session_by_its_fields_name(
     }
 }
 
-/// A hand given back stays a hand of its gateway: the frame it hands
-/// next reaches that gateway's lease.
-#[tokio::test]
-async fn a_hand_given_back_hands_on_for_its_gateway() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let gateway = told(GATEWAY).gateway();
-    let store = Arc::clone(&bed.store);
-    store.set_term(1);
-    store
-        .issue(lease(gateway, 1, Instant::now()))
-        .expect("a lease");
-    let mut hand = bed.shared.hand(gateway);
-    hand.back();
-    hand.released(&a_released(1)).expect("the frame reads");
-    assert_eq!(
-        MemoryStore::get(&store, gateway, LeaseId(1)).map(|record| record.state),
-        None,
-        "the release reached the gateway's lease"
-    );
-}
-
 /// A session hands back as it ends: a frame its hand left at a watched
 /// file is applied before the session's status leaves, while the file's
 /// decider waits. The case keeps the file's watch itself and no decider
@@ -1611,7 +1450,6 @@ fn the_log_reads_a_peers_release_string_only_when_it_is_short_and_visible() {
     }
 }
 
-const NO_KIND: &str = "GatewayVeto names no kind: KIND_UNSPECIFIED is not a veto";
 /// A minute, in the contract's microseconds.
 const MINUTE: u32 = 60_000_000;
 
@@ -1643,251 +1481,6 @@ async fn shows(bed: &Bed, worker: WorkerId, stands: bool) {
         );
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-}
-
-/// The frame's arm: a duration sets its kind's veto, `clear` or a zero
-/// duration lifts it, and a veto of no kind ends the session by name.
-#[tokio::test]
-async fn a_veto_frame_sets_its_kinds_veto_and_a_clear_or_a_zero_duration_lifts_it() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let w = worker(&bed.store, "http://a:8000");
-    let mut session = open(bed.addr).await;
-    assert_eq!(session.welcomed(1).await.vetoes_restored, 0);
-
-    session.send(veto(w, 1, MINUTE, false)).await;
-    shows(&bed, w, true).await;
-    session.send(veto(w, 1, MINUTE, true)).await;
-    shows(&bed, w, false).await;
-    // A kind this build has no name for, lifted by a zero duration.
-    session.send(veto(w, 9, MINUTE, false)).await;
-    shows(&bed, w, true).await;
-    session.send(veto(w, 9, 0, false)).await;
-    shows(&bed, w, false).await;
-
-    session.send(veto(w, 0, MINUTE, false)).await;
-    assert_eq!(
-        session.status().await,
-        (Code::InvalidArgument, NO_KIND.to_owned())
-    );
-    assert!(!vetoed(&bed, w), "a veto of no kind is not kept");
-}
-
-/// A frame that meets a closed fence is not applied: the session ends
-/// with its `NotLeader` and the store shows no veto.
-#[tokio::test]
-async fn a_veto_that_meets_a_closed_fence_is_not_applied() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let w = worker(&bed.store, "http://a:8000");
-    let mut session = open(bed.addr).await;
-    session.welcomed(1).await;
-
-    // The lease is given up and no step is published: the frame itself
-    // meets the fence.
-    assert!(bed.elector.release().expect("the release"));
-    session.send(veto(w, 1, MINUTE, false)).await;
-    assert_eq!(session.frame().await, not_leader(2, 1, ""));
-    assert_eq!(session.status().await, (Code::Aborted, ENDED.to_owned()));
-    assert!(!vetoed(&bed, w));
-}
-
-/// A gateway's vetoes ride its `Hello` and are held before the
-/// `Welcome` leaves. A list that miscounts, or holds a veto of no kind,
-/// refuses the `Hello` whole.
-#[tokio::test]
-async fn a_hellos_vetoes_are_held_before_the_welcome_and_a_malformed_list_refuses_it() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let w = worker(&bed.store, "http://a:8000");
-    let assertion = |worker: WorkerId, kind: i32, remaining_micros: u32| proto::VetoAssertion {
-        worker_id: worker.0,
-        kind,
-        remaining_micros,
-    };
-    let listing = |veto_count: u32, vetoes: Vec<proto::VetoAssertion>| {
-        frame(
-            0,
-            Some(Frame::Hello(proto::Hello {
-                gateway_id: GATEWAY.to_owned(),
-                protocol_min: PROTOCOL_VERSION,
-                protocol_max: PROTOCOL_VERSION,
-                veto_count,
-                vetoes,
-                ..proto::Hello::default()
-            })),
-        )
-    };
-
-    // One veto more than a list holds, and one kind more than a worker
-    // holds: each is one more than a ceiling of the controller's.
-    let over = u32::try_from(LISTED_MAX + 1).expect("a small number");
-    let long = (0..u64::from(over))
-        .map(|n| assertion(WorkerId(1_000 + n), 1, MINUTE))
-        .collect();
-    let kinds = i32::try_from(KINDS_MAX + 1).expect("a small number");
-    let many = (1..=kinds).map(|kind| assertion(w, kind, MINUTE)).collect();
-    let refused = [
-        (
-            listing(2, vec![assertion(w, 1, MINUTE)]),
-            Code::InvalidArgument,
-            "Hello counts 2 vetoes and lists 1".to_owned(),
-        ),
-        (
-            listing(2, vec![assertion(w, 1, MINUTE), assertion(w, 0, MINUTE)]),
-            Code::InvalidArgument,
-            "Hello lists a veto of no kind: KIND_UNSPECIFIED is not a veto".to_owned(),
-        ),
-        (
-            listing(over, long),
-            Code::ResourceExhausted,
-            format!("Hello lists {over} vetoes: a list holds {LISTED_MAX} at most"),
-        ),
-        (
-            listing(u32::try_from(kinds).expect("a small number"), many),
-            Code::ResourceExhausted,
-            format!("Hello lists more than {KINDS_MAX} kinds of veto on one worker"),
-        ),
-    ];
-    for (hello, code, message) in refused {
-        let mut session = open(bed.addr).await;
-        session.send(hello).await;
-        assert_eq!(session.status().await, (code, message));
-        assert!(!vetoed(&bed, w), "nothing of a refused list is applied");
-        assert!(!bed.present(Instant::now()), "and no presence is made");
-    }
-
-    // One veto the controller holds, one on a worker it holds no row
-    // for, one with nothing remaining.
-    let mut session = open(bed.addr).await;
-    let list = vec![
-        assertion(w, 1, MINUTE),
-        assertion(WorkerId(77), 1, MINUTE),
-        assertion(w, 2, 0),
-    ];
-    session.send(listing(3, list)).await;
-    let welcome = match session.frame().await.frame {
-        Some(controller_frame::Frame::Welcome(welcome)) => welcome,
-        other => panic!("a Welcome answers a Hello: {other:?}"),
-    };
-    assert_eq!(welcome.vetoes_restored, 1);
-    // No wait: the veto was held before the Welcome left.
-    assert!(vetoed(&bed, w));
-}
-
-/// A `Hello` of [`GATEWAY`] that lists `vetoes`, counted right.
-fn hello_listing(vetoes: Vec<proto::VetoAssertion>) -> proto::GatewayFrame {
-    frame(
-        0,
-        Some(Frame::Hello(proto::Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: PROTOCOL_VERSION,
-            protocol_max: PROTOCOL_VERSION,
-            veto_count: u32::try_from(vetoes.len()).expect("a small number"),
-            vetoes,
-            ..proto::Hello::default()
-        })),
-    )
-}
-
-/// An entry with nothing remaining is no veto: it takes no place among
-/// a worker's kinds. A ceiling of kinds that stand and one more that
-/// ran out are a list the controller holds.
-#[tokio::test]
-async fn a_hellos_entry_with_nothing_remaining_takes_no_place_among_a_workers_kinds() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let w = worker(&bed.store, "http://a:8000");
-    let kinds = i32::try_from(KINDS_MAX).expect("a small number");
-    let mut vetoes: Vec<proto::VetoAssertion> = (1..=kinds)
-        .map(|kind| proto::VetoAssertion {
-            worker_id: w.0,
-            kind,
-            remaining_micros: MINUTE,
-        })
-        .collect();
-    vetoes.push(proto::VetoAssertion {
-        worker_id: w.0,
-        kind: kinds + 1,
-        remaining_micros: 0,
-    });
-    let mut session = open(bed.addr).await;
-    session.send(hello_listing(vetoes)).await;
-    let welcome = match session.frame().await.frame {
-        Some(controller_frame::Frame::Welcome(welcome)) => welcome,
-        other => panic!("a Welcome answers a Hello: {other:?}"),
-    };
-    assert_eq!(
-        usize::try_from(welcome.vetoes_restored).ok(),
-        Some(KINDS_MAX)
-    );
-}
-
-/// A gateway holds a ceiling of vetoes, what its `Hello` lists whole:
-/// the frame that would set one more ends the session by name, and
-/// nothing of it is written.
-#[tokio::test]
-async fn a_veto_of_one_more_than_a_gateway_holds_ends_the_session_by_name() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let kinds = i32::try_from(KINDS_MAX).expect("a small number");
-    let vetoes: Vec<proto::VetoAssertion> = (0..VETOES_MAX / KINDS_MAX)
-        .flat_map(|n| {
-            let w = worker(&bed.store, &format!("http://w{n}:8000"));
-            (1..=kinds).map(move |kind| proto::VetoAssertion {
-                worker_id: w.0,
-                kind,
-                remaining_micros: MINUTE,
-            })
-        })
-        .collect();
-    let one_more = worker(&bed.store, "http://one-more:8000");
-    let mut session = open(bed.addr).await;
-    session.send(hello_listing(vetoes)).await;
-    let welcome = match session.frame().await.frame {
-        Some(controller_frame::Frame::Welcome(welcome)) => welcome,
-        other => panic!("a Welcome answers a Hello: {other:?}"),
-    };
-    assert_eq!(
-        usize::try_from(welcome.vetoes_restored).ok(),
-        Some(VETOES_MAX)
-    );
-
-    session.send(veto(one_more, 1, MINUTE, false)).await;
-    assert_eq!(
-        session.status().await,
-        (
-            Code::ResourceExhausted,
-            format!("GatewayVeto would stand one veto more than the {VETOES_MAX} a gateway holds")
-        )
-    );
-    assert!(!vetoed(&bed, one_more), "the refused veto is not written");
-}
-
-/// A worker holds a ceiling of kinds for one gateway: the frame that
-/// would set one more ends the session by name, and what stands stays.
-#[tokio::test]
-async fn a_veto_of_one_kind_more_than_a_worker_holds_ends_the_session_by_name() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let w = worker(&bed.store, "http://a:8000");
-    let mut session = open(bed.addr).await;
-    session.welcomed(1).await;
-    let kinds = i32::try_from(KINDS_MAX).expect("a small number");
-    for kind in 1..=kinds {
-        session.send(veto(w, kind, MINUTE, false)).await;
-    }
-    session.send(veto(w, kinds + 1, MINUTE, false)).await;
-    assert_eq!(
-        session.status().await,
-        (
-            Code::ResourceExhausted,
-            format!(
-                "GatewayVeto would stand one kind more than the {KINDS_MAX} a worker holds for one gateway"
-            )
-        )
-    );
-    assert!(vetoed(&bed, w), "the kinds that stood stand");
 }
 
 /// The table's lock asks the seat's question again: a veto frame of a
@@ -1945,165 +1538,4 @@ fn applied(bed: &Bed, document: &str) {
         .generations
         .apply(document.as_bytes().to_vec(), Format::Yaml)
         .expect("the document validates");
-}
-
-/// The session's next frame is the push of `generation` over `document`,
-/// numbered `seq` under term 1.
-async fn pushed(session: &mut Opened, seq: u64, generation: u64, document: &str) {
-    let answer = session.frame().await;
-    assert_eq!((answer.seq, answer.term), (seq, 1), "{answer:?}");
-    let Some(controller_frame::Frame::Spec(push)) = answer.frame else {
-        panic!("a SpecPush is the next frame: {answer:?}");
-    };
-    assert_eq!(push.generation, generation);
-    assert_eq!(push.document, document.as_bytes());
-    assert_eq!(push.format, "yaml");
-    assert!(!push.digest.is_empty());
-    assert_eq!(push.needs, None);
-}
-
-/// The welcome states the generation the store runs, and that generation's
-/// document follows it. A hello that states the same number is pushed the
-/// document all the same: a controller that starts again counts anew, so a
-/// number names no document across two starts.
-#[tokio::test]
-async fn a_welcome_states_the_generation_in_force_and_its_document_follows() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let first = spec(false);
-    applied(&bed, &first);
-
-    let mut session = open(bed.addr).await;
-    let mut said = hello(GATEWAY);
-    if let Some(Frame::Hello(hello)) = said.frame.as_mut() {
-        hello.generation = 1;
-    }
-    session.send(said).await;
-    let answer = session.frame().await;
-    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
-        panic!("a Welcome answers a Hello: {answer:?}");
-    };
-    assert_eq!(welcome.generation, 1);
-    pushed(&mut session, 2, 1, &first).await;
-}
-
-/// A session welcomed where the store runs no document is pushed nothing
-/// behind its welcome. Each generation that enters while it stands is
-/// pushed, in the order they entered.
-#[tokio::test]
-async fn a_standing_session_is_pushed_each_generation_that_enters() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let mut session = open(bed.addr).await;
-    assert_eq!(session.welcomed(1).await.generation, 0);
-
-    // The frames are numbered in a row: the first push is the session's
-    // second frame, so nothing left between the welcome and it.
-    let (first, second) = (spec(false), spec(true));
-    applied(&bed, &first);
-    pushed(&mut session, 2, 1, &first).await;
-    applied(&bed, &second);
-    pushed(&mut session, 3, 2, &second).await;
-}
-
-/// A `SpecAck` ends nothing, taken or refused. The gateway's row keeps the
-/// last one its standing session said, its reason cut to
-/// [`ANSWER_ERROR_MAX`] bytes on a character's boundary, and the gateway's
-/// next session starts with none.
-#[tokio::test]
-async fn a_spec_ack_is_kept_with_the_seat_and_ends_nothing() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let (first, second) = (spec(false), spec(true));
-    applied(&bed, &first);
-    let mut session = open(bed.addr).await;
-    session.welcomed(1).await;
-    pushed(&mut session, 2, 1, &first).await;
-    assert_eq!(bed.shared.gateways.answers(), []);
-
-    let ack = |accepted: bool, error: &str| {
-        let ack = proto::SpecAck {
-            generation: 1,
-            accepted,
-            error: error.to_owned(),
-        };
-        frame(0, Some(Frame::SpecAck(ack)))
-    };
-    session.send(ack(true, "")).await;
-    // A reason longer than the row keeps, with a character of two bytes
-    // across the cut: the kept text ends ahead of that character.
-    let long = format!("{}\u{e9} and more", "x".repeat(ANSWER_ERROR_MAX - 1));
-    session.send(ack(false, &long)).await;
-    let kept = SpecAnswer {
-        generation: 1,
-        accepted: false,
-        error: "x".repeat(ANSWER_ERROR_MAX - 1),
-    };
-    // A session's frames are read in their order: the row shows the
-    // second answer once both were read.
-    let shown = async {
-        while bed.shared.gateways.answers() != [(GATEWAY.to_owned(), kept.clone())] {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    timeout(Duration::from_secs(20), shown)
-        .await
-        .expect("the row shows the session's last answer");
-
-    // The session stands behind both answers: the next generation is its
-    // next frame.
-    applied(&bed, &second);
-    pushed(&mut session, 3, 2, &second).await;
-
-    // The gateway's next session has answered nothing yet.
-    let mut again = open(bed.addr).await;
-    again.welcomed(1).await;
-    assert_eq!(bed.shared.gateways.answers(), []);
-}
-
-/// A generation that enters while the fence stands closed is not pushed:
-/// the wake asks the fence first, and the session ends as at an election's
-/// step, its `NotLeader` ahead of the status.
-#[tokio::test]
-async fn a_generation_that_enters_under_a_closed_fence_ends_the_session() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let mut session = open(bed.addr).await;
-    session.welcomed(1).await;
-
-    // The lease is given up and no step is published: the wake is the
-    // session's first word of it.
-    assert!(bed.elector.release().expect("the release"));
-    applied(&bed, &spec(false));
-    assert_eq!(session.frame().await, not_leader(2, 1, ""));
-    assert_eq!(session.status().await, (Code::Aborted, ENDED.to_owned()));
-}
-
-/// A session welcomed where the store runs a generation whose bytes the
-/// door does not hold is pushed nothing behind its welcome, which states
-/// the generation. When a source shows the door that document, the door
-/// keeps its bytes and the session is pushed them. Shown once more, the
-/// document tells nothing: the session's next frame is the next
-/// generation's push.
-#[tokio::test]
-async fn a_session_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_they_arrive() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
-    let (first, second) = (spec(false), spec(true));
-    // The store takes the document by its own entry, which passes no door.
-    let mut running: PolicySpec = serde_yaml::from_str(&first).expect("a document");
-    running.generation = 1;
-    let running = AppliedSpec::validate(&running).expect("a valid document");
-    bed.store.apply(running).expect("above the unbound start");
-
-    let mut session = open(bed.addr).await;
-    assert_eq!(session.welcomed(1).await.generation, 1);
-
-    // The frames are numbered in a row: the push is the session's second
-    // frame, so nothing left between the welcome and it.
-    applied(&bed, &first);
-    pushed(&mut session, 2, 1, &first).await;
-    applied(&bed, &first);
-    applied(&bed, &second);
-    pushed(&mut session, 3, 2, &second).await;
 }

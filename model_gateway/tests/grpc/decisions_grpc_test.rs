@@ -29,6 +29,7 @@ use smg_grpc_client::{
         self as sg,
         sglang_scheduler_server::{SglangScheduler, SglangSchedulerServer},
     },
+    SglangSchedulerClient,
 };
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -390,6 +391,31 @@ async fn fixture_options(
             .await
             .unwrap();
     });
+    let (app, context, registered_worker, rate_limit_config) =
+        gateway_over(address, runtime, pd, options).await;
+    Fixture {
+        app,
+        worker,
+        server,
+        context,
+        registered_worker,
+        _rate_limit_config: rate_limit_config,
+    }
+}
+
+/// The gateway side of a fixture: the production app over one gRPC worker
+/// registered at `address`, with the tokenizer of this file for its model.
+async fn gateway_over(
+    address: std::net::SocketAddr,
+    runtime: RuntimeType,
+    pd: bool,
+    options: FixtureOptions,
+) -> (
+    Router,
+    Arc<AppContext>,
+    Arc<dyn Worker>,
+    Option<tempfile::TempDir>,
+) {
     let mut config = RouterConfig::builder()
         .grpc_connection()
         .regular_mode(vec![])
@@ -459,14 +485,7 @@ async fn fixture_options(
     };
     gateway.register_router(router_id, Arc::from(router));
     let app = common::test_app::create_test_app_with_context(gateway, context.clone());
-    Fixture {
-        app,
-        worker,
-        server,
-        context,
-        registered_worker,
-        _rate_limit_config: rate_limit_config,
-    }
+    (app, context, registered_worker, rate_limit_config)
 }
 
 fn request(body: Value) -> Request<Body> {
@@ -833,4 +852,52 @@ async fn rate_limit_accounts_for_all_question_prompts_without_output_tokens() {
         "only 50 input tokens remain: {result}"
     );
     assert_eq!(fixture.worker.requests.lock().unwrap().len(), 1);
+}
+
+/// A predicate over the mock worker of the repository on the SGLang wire, the
+/// one wire a decision is scored on: the worker is scripted with the scores of
+/// the two labels and one output token, which the zero token limit of a
+/// scoring request cuts; the answer reads the share of the first score in the
+/// two as its probability, and the script of the worker reads one hit.
+#[tokio::test]
+async fn a_predicate_reads_the_scores_scripted_on_the_mock_worker() {
+    let port = super::mock_worker_on(mock_worker::config::SchedulerWire::Sglang, MODEL).await;
+    // The worker takes a script under its name once its server task has
+    // started: an answered call stands behind that start.
+    SglangSchedulerClient::connect(&format!("http://127.0.0.1:{port}"))
+        .await
+        .unwrap()
+        .get_model_info()
+        .await
+        .unwrap();
+    let name = format!("grpc:{port}");
+    // One output id beside the scores: the zero token limit of a scoring
+    // request cuts it, and the gateway refuses an answer that kept it.
+    let answer = mock_worker::script::Answer::parse(&json!({
+        "output_ids": [7],
+        "finish_reason": "stop",
+        "token_id_logprobs": [0.1_f64.ln(), 0.4_f64.ln()],
+    }))
+    .unwrap();
+    mock_worker::script::enqueue(&name, vec![answer]).unwrap();
+
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let (app, ..) = gateway_over(
+        address,
+        RuntimeType::Sglang,
+        false,
+        FixtureOptions::default(),
+    )
+    .await;
+    let body =
+        super::read(async move { app.oneshot(request(predicate_request())).await.unwrap() }).await;
+    let result: Value = serde_json::from_str(&body).unwrap();
+    assert_near(&result["answers"][0]["probability"], 0.2);
+    assert_eq!(result["usage"]["input_tokens"], 100, "{result}");
+    assert_eq!(result["usage"]["output_tokens"], 0, "{result}");
+
+    let state = mock_worker::script::status(&name).unwrap();
+    assert_eq!(state["queued"], 0, "{state}");
+    assert_eq!(state["hits"], 1, "{state}");
+    assert_eq!(state["misses"], 0, "{state}");
 }

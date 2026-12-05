@@ -315,6 +315,18 @@ struct RoutingArgs {
     #[arg(long, num_args = 0.., help_heading = "Worker Configuration")]
     worker_urls: Vec<String>,
 
+    /// Register one worker per routable prefill rank. Set false to route to the whole group.
+    #[arg(long, action = ArgAction::Set, default_value_t = true, help_heading = "Worker Configuration")]
+    prefill_dp_aware: bool,
+
+    /// Register one worker per routable decode rank. Set false to route to the whole group.
+    #[arg(long, action = ArgAction::Set, default_value_t = true, help_heading = "Worker Configuration")]
+    decode_dp_aware: bool,
+
+    /// Register one worker per routable encode rank. Set false to route to the whole group.
+    #[arg(long, action = ArgAction::Set, default_value_t = true, help_heading = "Worker Configuration")]
+    encode_dp_aware: bool,
+
     /// Max pending control-plane jobs (worker add/remove, tokenizer, MCP,
     /// WASM). Size to fleet scale so a service-discovery reconcile pass can
     /// enqueue every worker without blocking.
@@ -325,13 +337,31 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 200, value_parser = parse_job_queue_concurrency, help_heading = "Worker Configuration")]
     job_queue_concurrency: usize,
 
-    /// DP engines per startup ZMQ worker: each ipc:// or tcp:// worker given a
-    /// count above one registers as one worker per engine, which share one
-    /// socket set whose handshake awaits this many engines (default: one
-    /// worker, whose handshake awaits as many engines as the first to dial
-    /// declares, one for an engine that declares none).
+    /// DP engines per registered endpoint unless its worker spec sets dp_size.
+    /// HTTP and gRPC use the count when the engine reports no width and supports
+    /// per-rank routing. ZMQ awaits this many engines, or the group's declared
+    /// count when omitted. Each role's DP awareness controls whether its ranks
+    /// register as individual workers.
     #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    engine_count: Option<usize>,
+
+    /// DP engines per registered prefill endpoint. Overrides --engine-count for prefill.
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    prefill_engine_count: Option<usize>,
+
+    /// DP engines per registered decode endpoint. Overrides --engine-count for decode.
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    decode_engine_count: Option<usize>,
+
+    /// DP engines per registered encode endpoint. Overrides --engine-count for encode.
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    encode_engine_count: Option<usize>,
+
+    // Hidden startup options retain the transport scope of existing launch commands.
+    #[arg(long, hide = true, conflicts_with = "engine_count", value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
     zmq_engine_count: Option<usize>,
+    #[arg(long, hide = true, conflicts_with = "decode_engine_count", value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    decode_zmq_engine_count: Option<usize>,
 
     /// Seconds any one stage of a ZMQ engine's startup handshake (its HELLO,
     /// its READY, its input registration) may stay silent before the router
@@ -624,8 +654,7 @@ struct RoutingArgs {
     #[arg(long, default_value = "expected_wait", value_parser = parse_power_of_two_load_metric, help_heading = "Routing Policy")]
     power_of_two_load_metric: PowerOfTwoLoadMetric,
 
-    /// Deprecated, accepted and ignored: every registration reads an engine's
-    /// data-parallel size and registers one worker per rank (warned at start-up)
+    /// Deprecated global DP-awareness switch, accepted and ignored (warned at start-up)
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     dp_aware: bool,
 
@@ -667,14 +696,10 @@ struct RoutingArgs {
     #[arg(long, num_args = 0.., default_value = "x-smg-routing-key", value_parser = parse_routing_key_header, help_heading = "Routing Policy")]
     routing_key_headers: Vec<String>,
 
-    /// Whether, and how, a request that carries a routing key is pinned to
-    /// one engine of a grouped data-parallel worker (a ZMQ worker given no
-    /// engine count, whose socket set as many engines dial as they declare),
-    /// so a conversation keeps one engine's prefix cache. A worker given
-    /// --zmq-engine-count registers as one worker per engine, where the
-    /// routing policy picks the engine and this option does nothing. The key
-    /// is the sticky-session key: the first valid --routing-key-headers
-    /// header, or the body rid under --routing-key-override
+    /// Pin requests with a routing key to an engine of a grouped ZMQ worker,
+    /// so a conversation can reuse its prefix cache. Rank workers are already
+    /// pinned by the policy's choice. The key is the first valid
+    /// --routing-key-headers header, or the body rid under --routing-key-override.
     #[arg(
         long,
         value_enum,
@@ -687,11 +712,9 @@ struct RoutingArgs {
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     enable_igw: bool,
 
-    /// Choose a data-parallel rank per request from the ranks' reported token
-    /// loads: the HTTP prefill-decode router, for an engine registered as one
-    /// worker. An engine that reports its data-parallel size registers as one
-    /// worker per rank and the policy's pick among them is the rank choice, so
-    /// this flag chooses nothing there (warned at start-up)
+    /// Choose a data-parallel rank from its reported token load when the HTTP
+    /// prefill-decode router selects a grouped worker. Selecting a rank worker
+    /// already pins the request to that rank.
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     dp_minimum_tokens_scheduler: bool,
 
@@ -751,11 +774,23 @@ struct RoutingArgs {
     /// (crates/grand_central/docs/service.md lists them). The gateway's own
     /// engine places every other request over that list. On those routes it
     /// also decides a request when it has no session with the controller, no
-    /// answer in time or no target it can send to. Needs --grand-central on
-    /// and Linux or macOS, and is refused beside worker URLs, a discovery
+    /// answer in time or no target it can send to. A request that an
+    /// admission of the policy spec holds waits on a ticket where no answer
+    /// comes, and the gateway asks again. Needs --grand-central on and
+    /// Linux or macOS, and is refused beside worker URLs, a discovery
     /// provider or a mesh
     #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
+
+    /// Dial that controller under TLS: the PEM file of the root that proves
+    /// the controller's certificate. The gateway trusts that root alone for
+    /// the dial, holds the certificate to the address's host, and presents
+    /// no certificate of its own. With no file the dial is plain. A file
+    /// that cannot be read, that holds a block that does not decode, or
+    /// that holds no certificate, refuses the start.
+    /// Needs --grand-central-address
+    #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
+    grand_central_ca_cert_path: Option<String>,
 
     /// Run this policy document in place of the one the routing flags mean.
     /// The document replaces those flags. A policy name, a policy's own
@@ -926,6 +961,10 @@ struct WorkerArgs {
     #[arg(long, default_value_t = 30, help_heading = "Load Monitoring")]
     pd_admission_wait_secs: u64,
 
+    /// Let the decode engine admit PD requests without a gateway limit on its running window.
+    #[arg(long, help_heading = "Load Monitoring")]
+    disable_pd_admission: bool,
+
     // ==================== Multimodal ====================
     /// Multimodal tensor transport mode: `inline` (default), `shm` (same-host
     /// /dev/shm), `auto` (shm only when the worker shares /dev/shm), or `rdma`
@@ -1015,10 +1054,28 @@ struct WorkerArgs {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Multimodal")]
     mm_video_fetch_timeout_ms: Option<u64>,
 
-    /// Image/audio download timeout in milliseconds; positive.
+    /// Image/audio download timeout in milliseconds; positive (per attempt when
+    /// retries are enabled).
     /// Falls back to `SMG_MM_FETCH_TIMEOUT_MS`, then 10000.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Multimodal")]
     mm_fetch_timeout_ms: Option<u64>,
+
+    /// Maximum retries for transient media URL fetch failures (0 disables retries).
+    /// Falls back to `SMG_MM_FETCH_MAX_RETRIES`, then 0.
+    #[arg(long, help_heading = "Multimodal")]
+    mm_fetch_max_retries: Option<u32>,
+
+    /// Initial exponential backoff delay before the first media URL fetch retry,
+    /// in milliseconds; positive.
+    /// Falls back to `SMG_MM_FETCH_INITIAL_BACKOFF_MS`, then 50.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Multimodal")]
+    mm_fetch_initial_backoff_ms: Option<u64>,
+
+    /// Maximum exponential backoff delay between media URL fetch retries, in
+    /// milliseconds; positive and >= initial backoff.
+    /// Falls back to `SMG_MM_FETCH_MAX_BACKOFF_MS`, then 5000.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Multimodal")]
+    mm_fetch_max_backoff_ms: Option<u64>,
 
     /// Listener IP for the RDMA pixel lane's metadata exchange, a plain IPv4
     /// or IPv6 address (no hostname, port or brackets: the workers connect to
@@ -1271,8 +1328,8 @@ struct ServingArgs {
     #[arg(long, num_args = 0.., help_heading = "Prometheus Metrics")]
     prometheus_duration_buckets: Vec<f64>,
 
-    /// Report worker-reported token usage by authenticated tenant on HTTP
-    /// workers (`smg_tenant_tokens_total` and
+    /// Report worker-reported token usage by authenticated tenant on regular
+    /// HTTP workers (`smg_tenant_tokens_total` and
     /// `smg_tenant_token_usage_outcomes_total`). Only configured
     /// `tenant_api_keys` tenants are labelled.
     #[arg(long, default_value_t = false, help_heading = "Prometheus Metrics")]
@@ -1647,6 +1704,10 @@ struct ModelArgs {
     /// Chat template path: an existing, non-empty template file
     #[arg(long, help_heading = "Tokenizer")]
     chat_template: Option<String>,
+
+    /// Allow Python chat rendering from --tokenizer-path or, if unset, --model-path
+    #[arg(long, help_heading = "Tokenizer")]
+    trust_remote_code: bool,
 
     /// Disable automatic tokenizer loading at startup and worker registration
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]
@@ -2369,9 +2430,10 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 9] = [
+    const BESIDE_A_DOCUMENT: [&str; 10] = [
         "grand_central",
         "grand_central_address",
+        "grand_central_ca_cert_path",
         "policy_spec",
         "print_policy_spec",
         "dp_aware",
@@ -2902,6 +2964,24 @@ mod tests {
         ])
         .ignored_companions(&prefill, &[]);
         assert!(paired.is_empty(), "{paired:?}");
+    }
+
+    /// The scheduler's file with the scheduler off. With Grand Central off
+    /// the launcher's note reads as it always read, word for word, with
+    /// the option written out or left at its default. With Grand Central
+    /// on the note is not said: the engine reads the file's classes for a
+    /// request's priority band there.
+    #[test]
+    fn the_schedulers_file_is_named_ignored_with_grand_central_off_alone() {
+        let file = ["--priority-scheduler-config", "/dev/null"];
+        let noted = |option: &[&str]| {
+            let flags = [option, &file].concat();
+            cli_args_from(&flags).ignored_companions(&[], &[])
+        };
+        let note = "--priority-scheduler-config is ignored without --priority-scheduler-enabled";
+        assert_eq!(noted(&[]), [note]);
+        assert_eq!(noted(&["--grand-central", "off"]), [note]);
+        assert_eq!(noted(&["--grand-central", "on"]), [""; 0]);
     }
 
     /// The arguments of `smg launch ...`, the form a deployment uses.
@@ -3466,26 +3546,41 @@ mod tests {
         ));
     }
 
-    /// A grouped ZMQ handshake needs at least one engine, so `0` (and any
-    /// non-positive value) must be rejected at parse time rather than silently
-    /// degrading to an ungrouped worker.
     #[test]
-    fn zmq_engine_count_rejects_non_positive() {
+    fn engine_counts_reach_the_config_and_reject_zero() {
+        let flags = [
+            "--engine-count",
+            "--prefill-engine-count",
+            "--decode-engine-count",
+            "--encode-engine-count",
+        ];
+        let args = cli_args_from(&[flags[0], "2", flags[1], "3", flags[2], "4", flags[3], "5"]);
+        let config = args.to_router_config(vec![], vec![]).unwrap();
         assert_eq!(
-            cli_args_from(&["--zmq-engine-count", "2"])
-                .routing
-                .zmq_engine_count,
-            Some(2)
+            [
+                config.engine_count,
+                config.prefill_engine_count,
+                config.decode_engine_count,
+                config.encode_engine_count
+            ],
+            [Some(2), Some(3), Some(4), Some(5)]
         );
-        assert_eq!(cli_args_from(&[]).routing.zmq_engine_count, None);
-
-        for bad in ["0", "-1"] {
-            let argv = ["smg", "--zmq-engine-count", bad];
-            assert!(
-                Cli::try_parse_from(argv).is_err(),
-                "--zmq-engine-count {bad} should be rejected"
-            );
+        for flag in flags {
+            for bad in ["0", "-1"] {
+                assert!(
+                    Cli::try_parse_from(["smg", flag, bad]).is_err(),
+                    "{flag} {bad}"
+                );
+            }
         }
+        let aliases = cli_args_from(&["--zmq-engine-count", "2", "--decode-zmq-engine-count", "4"]);
+        assert_eq!(
+            (
+                aliases.routing.zmq_engine_count,
+                aliases.routing.decode_zmq_engine_count
+            ),
+            (Some(2), Some(4))
+        );
     }
 
     /// The deprecated `--kv-index`, `--kv-indexer-ttl-secs` and
@@ -3577,14 +3672,16 @@ mod tests {
     /// `RouterConfig`, where the dispatch path latches it at startup.
     #[test]
     fn pd_admission_wait_flag_flows_into_router_config() {
-        let cli = cli_args_from(&["--pd-admission-wait-secs", "5"]);
+        let cli = cli_args_from(&["--pd-admission-wait-secs", "5", "--disable-pd-admission"]);
         let router_config = cli.to_router_config(vec![], vec![]).unwrap();
         assert_eq!(router_config.pd_admission_wait_secs, 5);
         let server_config = cli.to_server_config(router_config).unwrap();
         assert_eq!(server_config.router_config.pd_admission_wait_secs, 5);
+        assert!(server_config.router_config.disable_pd_admission);
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.pd_admission_wait_secs, 30);
+        assert!(!defaults.disable_pd_admission);
     }
 
     /// The streamed-body stall timeout is a router-only setting and must
@@ -3597,6 +3694,34 @@ mod tests {
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.stream_body_stall_timeout_secs, 300);
+    }
+
+    #[test]
+    fn role_dp_awareness_flows_into_worker_registration() {
+        use smg_worker::worker::WorkerType;
+
+        for (flag, grouped) in [
+            ("--prefill-dp-aware", WorkerType::Prefill),
+            ("--decode-dp-aware", WorkerType::Decode),
+            ("--encode-dp-aware", WorkerType::Encode),
+        ] {
+            let router = cli_args_from(&[flag, "false"])
+                .to_router_config(vec![], vec![])
+                .unwrap();
+            let settings = router.registration_settings();
+            for role in [
+                WorkerType::Regular,
+                WorkerType::Prefill,
+                WorkerType::Decode,
+                WorkerType::Encode,
+            ] {
+                assert_eq!(
+                    settings.dp_aware_for(role),
+                    role != grouped,
+                    "{flag}, {role}"
+                );
+            }
+        }
     }
 
     /// The connection-level timeouts of the HTTP edge are router settings
@@ -4823,13 +4948,23 @@ mod tests {
         assert!(Cli::try_parse_from(["smg", "--cache-ttl-secs", "0"]).is_err());
     }
 
-    /// Millisecond fetch budgets accept only positive integers at the CLI boundary.
+    /// Millisecond fetch budgets and retry backoff flags accept only positive
+    /// integers, while `--mm-fetch-max-retries` accepts 0 or positive integers.
     #[test]
     fn mm_fetch_timeout_flags_reject_invalid_values() {
-        for flag in ["--mm-fetch-timeout-ms", "--mm-video-fetch-timeout-ms"] {
+        for flag in [
+            "--mm-fetch-timeout-ms",
+            "--mm-video-fetch-timeout-ms",
+            "--mm-fetch-initial-backoff-ms",
+            "--mm-fetch-max-backoff-ms",
+        ] {
             for value in ["0", "-1", "invalid", "1.5"] {
                 assert!(Cli::try_parse_from(["smg", flag, value]).is_err());
             }
+        }
+        assert!(Cli::try_parse_from(["smg", "--mm-fetch-max-retries", "0"]).is_ok());
+        for value in ["-1", "invalid", "1.5"] {
+            assert!(Cli::try_parse_from(["smg", "--mm-fetch-max-retries", value]).is_err());
         }
     }
 
@@ -4844,6 +4979,12 @@ mod tests {
             "60000",
             "--mm-video-fetch-timeout-ms",
             "120000",
+            "--mm-fetch-max-retries",
+            "3",
+            "--mm-fetch-initial-backoff-ms",
+            "100",
+            "--mm-fetch-max-backoff-ms",
+            "2000",
             "--mm-pixel-cache-mb",
             "256",
             "--mm-pixel-rdma",
@@ -4865,6 +5006,9 @@ mod tests {
         assert_eq!(router_config.mm_pixel_cache_mb, Some(256));
         assert_eq!(router_config.mm_fetch_timeout_ms, Some(60000));
         assert_eq!(router_config.mm_video_fetch_timeout_ms, Some(120000));
+        assert_eq!(router_config.mm_fetch_max_retries, Some(3));
+        assert_eq!(router_config.mm_fetch_initial_backoff_ms, Some(100));
+        assert_eq!(router_config.mm_fetch_max_backoff_ms, Some(2000));
         assert!(router_config.mm_pixel_rdma);
         assert_eq!(router_config.rdma_listen_ip.as_deref(), Some("10.0.0.7"));
         assert_eq!(router_config.rdma_slot_ttl_s, Some(600));
@@ -4879,6 +5023,9 @@ mod tests {
         assert_eq!(nested.mm_pixel_cache_mb, Some(256));
         assert_eq!(nested.mm_fetch_timeout_ms, Some(60000));
         assert_eq!(nested.mm_video_fetch_timeout_ms, Some(120000));
+        assert_eq!(nested.mm_fetch_max_retries, Some(3));
+        assert_eq!(nested.mm_fetch_initial_backoff_ms, Some(100));
+        assert_eq!(nested.mm_fetch_max_backoff_ms, Some(2000));
         assert!(nested.mm_pixel_rdma);
         assert_eq!(nested.rdma_listen_ip.as_deref(), Some("10.0.0.7"));
         assert_eq!(nested.rdma_slot_ttl_s, Some(600));
@@ -4903,6 +5050,9 @@ mod tests {
         assert_eq!(router_config.mm_turbojpeg, None);
         assert_eq!(router_config.mm_fetch_timeout_ms, None);
         assert_eq!(router_config.mm_video_fetch_timeout_ms, None);
+        assert_eq!(router_config.mm_fetch_max_retries, None);
+        assert_eq!(router_config.mm_fetch_initial_backoff_ms, None);
+        assert_eq!(router_config.mm_fetch_max_backoff_ms, None);
 
         let server_config = cli.to_server_config(router_config).unwrap();
         assert_eq!(server_config.router_config.mm_processing, None);

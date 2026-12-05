@@ -19,15 +19,19 @@ use smg_grand_central::{
         controller::{Config, Controller, Listener, Scope, State, PRINCIPAL_ENTRY},
         proto::{grand_central_client::GrandCentralClient, RegimeRequest},
     },
-    store::{MemoryStore, Registrant, WorkerFacts, WorkerRow},
+    store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts, WorkerRow},
     worker_host::{Members, Objects},
 };
+use smg_worker::metrics::handles;
 use tokio::{runtime, sync::oneshot, task::JoinSet};
 use tonic::{metadata::AsciiMetadataValue, Request};
 
-use super::{filled, model, threads::RUNTIME, Fleet, Shape};
+use super::{filled, model, threads::RUNTIME, Fleet, Road, Shape};
 
 const PRESET: &str = "least_load";
+/// The document of a row of hashed prompts: the preset that reads sent
+/// prefixes.
+const HASHED_PRESET: &str = "cache_aware";
 
 /// The pair plan of the pair count cell: the plan of the engine's own
 /// pair cells (`pair_classes`), least load on each side.
@@ -160,6 +164,19 @@ fn bands(members: u32) -> Vec<u32> {
     band_of
 }
 
+/// The health policy of a member of the bench: its probes off. A member's
+/// host resolves nowhere, so every probe of it fails, and a member that
+/// fails the policy's count of probes in a row is taken for unhealthy. A
+/// run longer than that patience found its fleet empty: the row's plan
+/// keeps healthy members alone, and a decision that found none ended the
+/// run. A member with its probes off is asked none and stays ready.
+fn unprobed() -> HealthPolicy {
+    HealthPolicy {
+        probes: false,
+        ..HealthPolicy::default()
+    }
+}
+
 /// The shape's fleet: ready members under the row's preset as generation
 /// 1, written through `objects`, the controller's holder of its worker
 /// objects. No report is written for them ([`READS_LOADS`]):
@@ -183,6 +200,9 @@ fn bands(members: u32) -> Vec<u32> {
 /// A worker's accessor panics where no client builds at all. The fill takes
 /// the first such panic and asks no further member. The monitor's read of
 /// such a worker brings no report, and the row runs on.
+///
+/// No member is probed ([`unprobed`]): each is ready by the connect signal
+/// the fill gives it, for a run of any length.
 fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
     let models: Vec<String> = (0..shape.models).map(model).collect();
     let fleets: Vec<(String, Vec<String>)> = match shape.fleet {
@@ -218,6 +238,7 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
                 models: models.clone(),
                 dp_size: 1,
                 max_running: Some(ceiling),
+                health: unprobed(),
                 ..WorkerFacts::default()
             };
             let written = objects.upsert(store, facts, Registrant::Control);
@@ -229,13 +250,16 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
     let mut document = if shape.road.pair() {
         serde_json::from_str::<PolicySpec>(PAIR_PLAN).expect("a well-formed document")
     } else {
-        PolicySpec::preset(PRESET).expect("a preset of this build")
+        let hashed = shape.road.hashed();
+        let preset = if hashed { HASHED_PRESET } else { PRESET };
+        PolicySpec::preset(preset).expect("a preset of this build")
     };
     document.generation = 1;
     if let Ok(sample) = env::var("DECIDE_STREAM_EXPLAIN_SAMPLE") {
         document.explain.sample = sample.parse().expect("an unsigned sampling rate");
     }
-    if let (false, Ok(shadow)) = (shape.road.pair(), env::var("DECIDE_STREAM_SHADOW")) {
+    let plain = shape.road == Road::Single;
+    if let (true, Ok(shadow)) = (plain, env::var("DECIDE_STREAM_SHADOW")) {
         let twin = document.profiles[PRESET].clone();
         document.profiles.insert("twin".to_owned(), twin);
         let named = Some(ShadowSpec::Profile("twin".to_owned()));
@@ -271,6 +295,11 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
 
 /// Serves a controller over the shape's fleet; returns once it leads.
 pub(super) fn serve(shape: Shape) -> Served {
+    // The stock process's word at its start: it installs no recorder of the
+    // process, and a worker object keeps the handle of its gauge. A row
+    // counted without it builds a key at each lease, which that process
+    // does not.
+    handles::recorder_installed();
     let (ready, bound) = std_mpsc::channel();
     let thread = thread::Builder::new()
         .name("controller".to_owned())

@@ -35,8 +35,8 @@ use crate::{
     worker_host::{
         tests::{
             check_event_signal, check_expectations, check_guard, check_health_scope, check_maker,
-            check_one_row, check_provider, check_rank_rows, check_window, lay_standing, FindOne,
-            Rows, StoreDoor,
+            check_one_row, check_provider, check_rank_rows, check_references, check_vision,
+            check_window, lay_standing, FindOne, Rows, StoreDoor,
         },
         MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Precondition, Remover,
         RowRevision, Stated,
@@ -275,7 +275,7 @@ fn a_doors_patch_and_removal_are_decided_over_the_worker_objects() {
     };
     door.register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
         .expect("registered");
-    let row = store.by_key(URL).expect("the row");
+    let row = door.objects.read_row_under(URL).expect("the row");
     let patch = proto::PatchWorkerRequest {
         worker_id: row.id.0,
         labels: [("lane".to_owned(), "b".to_owned())].into(),
@@ -292,7 +292,7 @@ fn a_doors_patch_and_removal_are_decided_over_the_worker_objects() {
         (vec![Relabelled { id: row.id }], true),
         "a patch call"
     );
-    let row = store.by_key(URL).expect("the row");
+    let row = door.objects.read_row_under(URL).expect("the row");
     let leave = proto::DeregisterWorkerRequest {
         worker_id: row.id.0,
         revision: row.revision,
@@ -312,7 +312,7 @@ fn a_doors_patch_and_removal_are_decided_over_the_worker_objects() {
     hosted
         .found_one(&maker, URL, &|_| found_facts())
         .expect("found");
-    let made = store.by_key(URL).expect("the found row");
+    let made = door.objects.read_row_under(URL).expect("the found row");
     let gone = decided(Some(made.id), &|| {
         hosted
             .gone(Remover::Registrant(&maker), URL, standing(&made))
@@ -463,6 +463,18 @@ impl Rows for ReplicaMembershipWriter {
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
         // Stated facts alone: no worker was built, so no row was dialed.
         ReplicaMembershipWriter::lay_rows(self, maker, expect, rows, &[])
+    }
+
+    fn read(&self, id: WorkerId) -> Option<WorkerRow> {
+        self.door.objects.told_row(&self.door.store, id)
+    }
+
+    fn read_under(&self, url: &str) -> Option<WorkerRow> {
+        self.door.objects.told_row_under(&self.door.store, url)
+    }
+
+    fn read_all(&self) -> (u64, Vec<WorkerRow>) {
+        self.door.objects.all_rows(&self.door.store)
     }
 }
 
@@ -663,7 +675,10 @@ fn a_connect_signal_whose_term_ends_at_its_telling(ends: usize) {
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
     let pending = Some(WorkerStatus::Pending);
     assert_eq!(
-        (status(store.row(id)), status(door.row(id))),
+        (
+            status(door.objects.told_row(&store, id)),
+            status(door.row(id))
+        ),
         (pending, pending),
         "{ends}"
     );
@@ -722,7 +737,10 @@ fn a_drain_whose_term_ends_at_its_telling(ends: usize) {
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
     let pending = Some(WorkerStatus::Pending);
     assert_eq!(
-        (status(store.row(id)), status(door.row(id))),
+        (
+            status(door.objects.told_row(&store, id)),
+            status(door.row(id))
+        ),
         (pending, pending),
         "{ends}"
     );
@@ -819,7 +837,7 @@ fn a_registration_whose_term_ends_at_its_telling(lays: Lays, ends: usize) {
         door.register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
             .expect("registered");
     }
-    let stood = store.by_key(URL);
+    let stood = door.objects.told_row_under(&store, URL);
     let at = (store.epoch(), journal.log.head());
     journal.armed.store(ends, Ordering::Relaxed);
     let refused = door
@@ -827,7 +845,10 @@ fn a_registration_whose_term_ends_at_its_telling(lays: Lays, ends: usize) {
         .expect_err("the term ended at the telling");
     left_at_its_telling((&store, &journal), &refused, at, &said);
     assert_eq!(
-        (store.by_key(URL), door.row_under(URL)),
+        (
+            door.objects.told_row_under(&store, URL),
+            door.row_under(URL)
+        ),
         (stood.clone(), stood.clone()),
         "{said}"
     );
@@ -836,7 +857,7 @@ fn a_registration_whose_term_ends_at_its_telling(lays: Lays, ends: usize) {
     let told = door
         .register(&operator(), under(TERM + 2), &request)
         .expect("written under the term the store leads");
-    let written = store.by_key(URL).expect("the row");
+    let written = door.objects.told_row_under(&store, URL).expect("the row");
     let told = row_of(&told);
     assert_eq!(
         (written.id.0, written.revision),
@@ -886,7 +907,7 @@ fn a_registrations_write_whose_term_a_followed_term_ends_at_its_telling_moves_no
 /// between two ranks.
 #[test]
 fn a_rank_whose_term_ends_at_its_telling_is_refused_and_the_rank_before_it_stands() {
-    let (store, door, journal) = leaving_at_a_row();
+    let (_, door, journal) = leaving_at_a_row();
     let mark = journal.log.head();
     journal.lets_by.store(1, Ordering::Relaxed);
     journal.armed.store(BY_A_RISE, Ordering::Relaxed);
@@ -899,7 +920,7 @@ fn a_rank_whose_term_ends_at_its_telling_is_refused_and_the_rank_before_it_stand
         (refused.code(), refused.message()),
         (Code::Unavailable, super::LEADS_NO_TERM)
     );
-    let written = |rank: u32| store.by_key(&format!("{URL}@{rank}"));
+    let written = |rank: u32| door.objects.read_row_under(&format!("{URL}@{rank}"));
     let first = written(0).expect("the first rank's row");
     assert_eq!((written(1), written(2)), (None, None));
     // The second rank's telling was the last: the third's never came.
@@ -933,7 +954,7 @@ fn a_rank_whose_term_ends_at_its_telling_is_refused_and_the_rank_before_it_stand
 /// the rank stands, and the ranks written before it stay.
 #[test]
 fn a_surplus_ranks_removal_whose_term_ends_at_its_telling_takes_no_row_out() {
-    let (store, door, journal) = leaving_at_a_row();
+    let (_, door, journal) = leaving_at_a_row();
     door.register(&operator(), under(TERM), &ask(wide(URL, 3), Mode::Add))
         .expect("registered");
     // The two ranks that stay are written first, each in place.
@@ -949,8 +970,8 @@ fn a_surplus_ranks_removal_whose_term_ends_at_its_telling_takes_no_row_out() {
         (Code::Unavailable, super::LEADS_NO_TERM)
     );
     let width = |rank: u32| {
-        store
-            .by_key(&format!("{URL}@{rank}"))
+        door.objects
+            .read_row_under(&format!("{URL}@{rank}"))
             .map(|row| row.facts.dp_size)
     };
     assert_eq!((width(0), width(1), width(2)), (Some(2), Some(2), Some(3)));
@@ -974,7 +995,7 @@ fn a_patch_whose_term_ends_at_its_telling(ends: usize) {
         revision: row.revision,
         ..Default::default()
     };
-    let stood = store.row(id);
+    let stood = door.objects.told_row(&store, id);
     let at = (store.epoch(), journal.log.head());
     journal.armed.store(ends, Ordering::Relaxed);
     let refused = door
@@ -982,14 +1003,18 @@ fn a_patch_whose_term_ends_at_its_telling(ends: usize) {
         .expect_err("the term ended at the telling");
     left_at_its_telling((&store, &journal), &refused, at, &ends.to_string());
     assert_eq!(
-        (store.row(id), store.by_key(URL), door.row(id)),
+        (
+            door.objects.told_row(&store, id),
+            door.objects.told_row_under(&store, URL),
+            door.row(id)
+        ),
         (stood.clone(), stood.clone(), stood),
         "{ends}"
     );
     MemoryStore::set_term(store.as_ref(), TERM + 2);
     door.patch(&operator(), under(TERM + 2), &patch)
         .expect("patched under the term the store leads");
-    let patched = store.row(id).expect("the row");
+    let patched = door.objects.told_row(&store, id).expect("the row");
     assert_eq!(
         (patched.revision, patched.facts.labels.len()),
         (row.revision + 1, 1),
@@ -1049,7 +1074,7 @@ fn a_removal_whose_term_ends_at_its_telling(ends: usize) {
         revision: row.revision,
         drain: false,
     };
-    let stood = store.row(id);
+    let stood = door.objects.told_row(&store, id);
     let kept = object_kept(&door, id);
     let at = (store.epoch(), journal.log.head());
     journal.armed.store(ends, Ordering::Relaxed);
@@ -1059,14 +1084,22 @@ fn a_removal_whose_term_ends_at_its_telling(ends: usize) {
     left_at_its_telling((&store, &journal), &refused, at, &ends.to_string());
     kept();
     assert_eq!(
-        (store.row(id), store.by_key(URL), door.row(id)),
+        (
+            door.objects.told_row(&store, id),
+            door.objects.told_row_under(&store, URL),
+            door.row(id)
+        ),
         (stood.clone(), stood.clone(), stood),
         "{ends}"
     );
     MemoryStore::set_term(store.as_ref(), TERM + 2);
     door.deregister(&operator(), under(TERM + 2), &removal)
         .expect("removed under the term the store leads");
-    assert_eq!((store.row(id), door.row(id)), (None, None), "{ends}");
+    assert_eq!(
+        (door.objects.read_row(id), door.row(id)),
+        (None, None),
+        "{ends}"
+    );
 }
 
 /// A removal whose term a later take ends, in the removal's own telling,
@@ -1140,7 +1173,10 @@ fn a_status_told_behind_a_change_in_place_goes_under_its_calls_term() {
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
     let pending = Some(WorkerStatus::Pending);
     assert_eq!(
-        (status(store.row(id)), status(door.row(id))),
+        (
+            status(door.objects.told_row(&store, id)),
+            status(door.row(id))
+        ),
         (pending, pending)
     );
     assert_eq!(store.epoch(), epoch + 1, "the patch alone");
@@ -1182,7 +1218,10 @@ fn a_status_told_behind_a_change_in_place_is_written_under_a_term_that_holds() {
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
     let ready = Some(WorkerStatus::Ready);
     assert_eq!(
-        (status(store.row(id)), status(door.row(id))),
+        (
+            status(door.objects.told_row(&store, id)),
+            status(door.row(id))
+        ),
         (ready, ready)
     );
     assert_eq!(store.epoch(), epoch + 2, "the patch, then the status");
@@ -1231,7 +1270,12 @@ fn a_removal_refused_for_its_term_leaves_its_object_as_it_stood() {
     assert_eq!(refused.code(), Code::Unavailable);
     kept();
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
-    let read = || (status(store.row(id)), status(door.row(id)));
+    let read = || {
+        (
+            status(door.objects.told_row(&store, id)),
+            status(door.row(id)),
+        )
+    };
     // The table holds the status it was told, and the object the one the
     // later verdict left it in.
     let (ready, out) = (Some(WorkerStatus::Ready), Some(WorkerStatus::NotReady));
@@ -1278,7 +1322,11 @@ fn a_replicas_own_removal_whose_term_ends_at_its_telling_is_refused_as_not_leadi
     hosted
         .found_one(&maker, URL, &|_| found_facts())
         .expect("registered");
-    let row = store.by_key(URL).expect("the registered row");
+    let row = hosted
+        .door
+        .objects
+        .read_row_under(URL)
+        .expect("the registered row");
     let (seen, epoch) = (standing(&row), store.epoch());
     journal.armed.store(BY_A_RISE, Ordering::Relaxed);
     assert_eq!(
@@ -1289,7 +1337,10 @@ fn a_replicas_own_removal_whose_term_ends_at_its_telling_is_refused_as_not_leadi
     );
     let armed = journal.armed.load(Ordering::Relaxed);
     assert_eq!(armed, 0, "the write reached its telling");
-    assert_eq!((store.by_key(URL), store.epoch()), (Some(row), epoch));
+    assert_eq!(
+        (hosted.door.objects.read_row_under(URL), store.epoch()),
+        (Some(row), epoch)
+    );
 }
 
 pub(crate) use crate::document::operator::test_support::Logged;

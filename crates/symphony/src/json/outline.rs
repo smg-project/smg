@@ -14,9 +14,11 @@
 //!
 //! The member names a call uses are the ones the old crate accepted, `name` or `tool_name` for the
 //! name and `arguments` or `parameters` for the arguments, and `args`, which Inkling's template
-//! writes; the first of each that appears counts. The outline says nothing about whether the name
-//! is a declared tool or whether the arguments are an object; those are the format's decisions,
-//! made with the span in hand.
+//! writes; the first of each that appears counts. Where the shape of an envelope names its two
+//! keys ([`Scanner::keyed`]), the name and the arguments are read at those keys alone and every
+//! other key is another member. The outline says nothing about whether the name is a declared
+//! tool or whether the arguments are an object; those are the format's decisions, made with the
+//! span in hand.
 
 use std::ops::Range;
 
@@ -48,11 +50,19 @@ impl Outline {
 
     /// Which of the call's members `key` names: the name while no name has come, the arguments
     /// while no arguments have, so the first member of each kind counts; anything else another
-    /// member.
-    fn member_named(&self, key: &str) -> Member {
-        if NAME_KEYS.contains(&key) && self.name.is_none() {
+    /// member. The name and the arguments are at the places `keys` gives in [`NAME_KEYS`] and
+    /// [`ARGUMENTS_KEYS`] where a shape names them, else at any of those keys.
+    fn member_named(&self, key: &str, keys: Option<[u8; 2]>) -> Member {
+        let (name, arguments) = match keys {
+            Some([name, arguments]) => (
+                NAME_KEYS.get(usize::from(name)) == Some(&key),
+                ARGUMENTS_KEYS.get(usize::from(arguments)) == Some(&key),
+            ),
+            None => (NAME_KEYS.contains(&key), ARGUMENTS_KEYS.contains(&key)),
+        };
+        if name && self.name.is_none() {
             Member::Name
-        } else if ARGUMENTS_KEYS.contains(&key) && self.arguments.is_none() {
+        } else if arguments && self.arguments.is_none() {
             Member::Arguments
         } else {
             Member::Other
@@ -113,6 +123,9 @@ pub struct Scanner {
     judging: bool,
     /// The judge of the value being read, while one is judged.
     judge: Option<Prefix>,
+    /// The places of the keys of the name and of the arguments in [`NAME_KEYS`] and
+    /// [`ARGUMENTS_KEYS`], where a shape names them ([`Self::keyed`]).
+    keys: Option<[u8; 2]>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -277,6 +290,22 @@ impl Scanner {
         self
     }
 
+    /// Take the name at the key `name` alone and the arguments at the key `arguments` alone, as
+    /// the shape of an envelope names them: any other key is another member. A key that is not
+    /// one of the keys a call's name or arguments can stand at, which the shape's check refuses,
+    /// leaves every one of them read.
+    #[must_use]
+    pub fn keyed(mut self, name: &str, arguments: &str) -> Self {
+        let place = |keys: &[&str], key: &str| {
+            let at = keys.iter().position(|k| *k == key)?;
+            u8::try_from(at).ok()
+        };
+        self.keys = place(&NAME_KEYS, name)
+            .zip(place(&ARGUMENTS_KEYS, arguments))
+            .map(|(name, arguments)| [name, arguments]);
+        self
+    }
+
     /// Feed the value's byte `c` at `at` to the value's judge, while the value is judged, and
     /// return where the value stopped being a JSON prefix, as an offset from its start, if it has.
     fn judged(&mut self, text: &str, at: usize, c: char) -> Option<usize> {
@@ -335,8 +364,9 @@ impl Scanner {
                     (true, _) => *escaped = false,
                     (false, '\\') => *escaped = true,
                     (false, '"') => {
-                        let key = decode_string(&text[*start..=at])
-                            .map_or(Member::Other, |key| self.found.member_named(&key));
+                        let key = decode_string(&text[*start..=at]).map_or(Member::Other, |key| {
+                            self.found.member_named(&key, self.keys)
+                        });
                         if key == Member::Arguments {
                             self.found.arguments_named = true;
                         }
@@ -603,6 +633,24 @@ mod tests {
             outline(text).arguments.expect("arguments").text(text),
             r#"{"a": 1}"#
         );
+    }
+
+    #[test]
+    fn a_keyed_scanner_reads_the_name_and_the_arguments_at_the_shapes_keys_alone() {
+        // The other keys of each kind come first, so a reading of every key would take them.
+        let text = r#"{"name": "g", "args": {"b": 2}, "tool_name": "f", "parameters": {"a": 1}}"#;
+        let mut scanner = Scanner::default().keyed("tool_name", "parameters");
+        scanner.advance(text);
+        let found = scanner.found();
+        assert_eq!(found.name.as_deref(), Some("f"));
+        assert_eq!(
+            found.arguments.as_ref().expect("arguments").text(text),
+            r#"{"a": 1}"#
+        );
+        // A key no call's name stands at leaves every key read, the first of each counting.
+        let mut scanner = Scanner::default().keyed("tool", "parameters");
+        scanner.advance(text);
+        assert_eq!(scanner.found().name.as_deref(), Some("g"));
     }
 
     #[test]

@@ -177,6 +177,44 @@ fn the_controllers_address_reaches_the_router_configuration() {
     );
 }
 
+/// `--grand-central-ca-cert-path` reaches the router configuration as it
+/// was typed, and a line without it names no root: the dial to the
+/// controller stays plain. The binary reads no file here: the gateway's
+/// start does. It refuses the root on a line that names no controller,
+/// under the root's own field.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_root_of_the_controllers_dial_reaches_the_router_configuration() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+        "--grand-central-ca-cert-path",
+        "/etc/smg/controller/ca.crt",
+    ];
+    let config = router_config(&line(&under)).expect("the binary takes the line");
+    assert_eq!(
+        config.grand_central_ca_cert_path.as_deref(),
+        Some("/etc/smg/controller/ca.crt")
+    );
+    let config = router_config(&line(&under[..4])).expect("the binary takes the line");
+    assert_eq!(config.grand_central_ca_cert_path, None);
+
+    let alone = [&under[..2], &under[4..]].concat();
+    let alone = router_config(&line(&alone)).expect_err("a root and no controller");
+    assert!(
+        alone.contains("grand_central_ca_cert_path") && alone.contains("--grand-central-address"),
+        "{alone}"
+    );
+}
+
 /// A line that states the address and none of the settings the address's
 /// warning watches is warned of nothing: the command line's own default of
 /// each watched setting is the configuration's. The warning compares with
@@ -319,11 +357,10 @@ const OTHERS: &[(&str, Verdict)] = &[
 
 /// The items whose document names a stage this build of the controller does
 /// not run yet, with the controller's word for it: the list of its own
-/// corpus test. The one item sets the uncached credit beside a hash index.
-const NOT_IN_BUILD: &[(&str, &str)] = &[(
-    "28-cli-cache-aware-hash-index-full.md",
-    "the prefix-affinity uncached credit",
-)];
+/// corpus test. The list is empty: every item's document validates. A served
+/// controller still refuses the one that writes the uncached credit, by its
+/// own pass.
+const NOT_IN_BUILD: &[(&str, &str)] = &[];
 
 fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
     let Some(argv) = argv(item) else {
@@ -626,6 +663,17 @@ const ROUTING_FLAGS: &[Row] = &[
         "it names the controller that supplies the workers and moves none of the document",
     ),
     kept(
+        "grand-central-ca-cert-path",
+        &[
+            "--grand-central",
+            "on",
+            "--grand-central-address",
+            "controller:30100",
+        ],
+        &["/etc/smg/controller/ca.crt"],
+        "it names the root that proves the controller's certificate and moves none of the document",
+    ),
+    kept(
         "print-policy-spec",
         &[],
         &[],
@@ -775,6 +823,23 @@ fn the_print_option_answers_with_the_document_a_command_line_means() {
         read_back(&answer),
         PolicySpec::preset("cache_aware").expect("a preset")
     );
+
+    // The uncached credit beside a hash index: its document prints, and
+    // this gateway's check takes it.
+    let credited = printed(&[
+        "smg",
+        "--cache-index",
+        "hash",
+        "--cache-boundaries",
+        "512,2048",
+        "--balance-uncached-credit",
+        "--print-policy-spec",
+    ]);
+    assert_eq!(credited.refusal(), None, "{credited:?}");
+    assert_ne!(
+        read_back(&credited),
+        PolicySpec::preset("cache_aware").expect("a preset")
+    );
 }
 
 /// Whether `sentence` is one line that begins with `head` and says more.
@@ -817,32 +882,6 @@ fn the_print_option_says_a_refusal_in_one_sentence() {
             .refusal()
             .is_some_and(|sentence| sentence.contains("Decode policy should not be allowed")),
         "{bucket:?}"
-    );
-
-    // A document this build's controller does not run yet, the uncached
-    // credit beside a hash index: it prints, with the controller's word
-    // for the part.
-    let credited = printed(&[
-        "smg",
-        "--cache-index",
-        "hash",
-        "--cache-boundaries",
-        "512,2048",
-        "--balance-uncached-credit",
-        "--print-policy-spec",
-    ]);
-    assert_ne!(
-        read_back(&credited),
-        PolicySpec::preset("cache_aware").expect("a preset")
-    );
-    assert!(
-        credited
-            .refusal()
-            .is_some_and(|sentence| is_one_sentence_headed(
-                sentence,
-                "profiles.cache_aware.score[1].prefix-affinity: "
-            )),
-        "{credited:?}"
     );
 }
 

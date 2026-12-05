@@ -92,7 +92,7 @@ impl ChainIndex {
             let (window, version) = root.snapshot();
             let found = self
                 .arena
-                .table_find(window.children, Self::child_key(0, first));
+                .table_find(window.children, self.child_key(0, first));
             if root.confirm(version) {
                 return found;
             }
@@ -191,7 +191,7 @@ impl ChainIndex {
                     // from this offset, at its end or at a divergence inside it.
                     self.arena.table_find(
                         window.children,
-                        Self::child_key(matched, hash_of(&content_hashes[position + matched])),
+                        self.child_key(matched, hash_of(&content_hashes[position + matched])),
                     )
                 } else {
                     None

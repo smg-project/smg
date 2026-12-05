@@ -101,8 +101,8 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
             .into_inner();
         let hello = Hello {
             gateway_id: GATEWAY.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
+            protocol_min: 2,
+            protocol_max: 2,
             ..Hello::default()
         };
         frames
@@ -276,8 +276,8 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
             .into_inner();
         let hello = Hello {
             gateway_id: GATEWAY.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
+            protocol_min: 2,
+            protocol_max: 2,
             ..Hello::default()
         };
         frames
@@ -500,8 +500,9 @@ async fn encoded(
 /// states nothing. Two prefills are added beside them, each on one of the
 /// two runtimes.
 ///
-/// A gateway that speaks protocol 1 alone reads a `Leader` range of 1 to
-/// 2 and is welcomed on 1. A demand its frame states is read all the same.
+/// A gateway that speaks protocol 2 alone reads a `Leader` range of 2 to
+/// 3 and is welcomed on 2: the older version this build speaks. A demand
+/// its frame states is read there as on the newer one.
 /// Every pick of a demand names workers that meet it and no other. A
 /// demand no worker meets is shed with no endpoint, under that demand's
 /// own stage. So is a demand for vision, until one more single worker's
@@ -559,14 +560,14 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         let mut operator = GrandCentralClient::connect(format!("http://{control}"))
             .await
             .expect("the listener accepts");
-        // What a peer that speaks protocol 1 alone sees of this build: a
+        // What a peer that speaks protocol 2 alone sees of this build: a
         // range that holds its number, and a Welcome on it.
         let leader = client
             .leader(LeaderRequest::default())
             .await
             .expect("Leader asks for no principal")
             .into_inner();
-        assert_eq!((leader.protocol_min, leader.protocol_max), (1, 2));
+        assert_eq!((leader.protocol_min, leader.protocol_max), (2, 3));
         let (frames, sent) = mpsc::channel(4);
         let mut session = client
             .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
@@ -575,8 +576,8 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
             .into_inner();
         let hello = Hello {
             gateway_id: GATEWAY.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
+            protocol_min: 2,
+            protocol_max: 2,
             ..Hello::default()
         };
         frames
@@ -598,8 +599,8 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         };
         assert_eq!(
             welcomed,
-            Some(1),
-            "a peer that offers 1 alone is welcomed on 1"
+            Some(2),
+            "a peer that offers 2 alone is welcomed on 2"
         );
         let (requests, sent) = mpsc::channel(4);
         let mut answers = client
@@ -816,6 +817,14 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
                 },
                 "vision",
             ),
+            (
+                "a realtime session none takes",
+                Demands {
+                    realtime: true,
+                    ..none
+                },
+                "realtime",
+            ),
         ];
         for (what, demands, stage) in sheds {
             asked += 1;
@@ -867,6 +876,49 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
             named.extend(answer.expect("an answer").expect("a pick"));
         }
         assert_eq!(named, BTreeSet::from([seeing.id]), "vision");
+
+        // One more single worker's registration carries the label of a
+        // worker that takes realtime sessions. No field of its block states
+        // that: the controller asks the worker's object. A frame that
+        // demands a realtime session is then answered that worker and no
+        // other. The case's six workers stand at d0 to d5.
+        let request = RegisterWorkerRequest {
+            spec: Some(WorkerSpec {
+                url: "http://d6.fleet:8000".to_owned(),
+                wire: WireMode::Grpc as i32,
+                role: proto::Role::Single as i32,
+                models: vec![MODEL.to_owned()],
+                health_policy: Some(proto::HealthPolicy {
+                    disabled: true,
+                    ..Default::default()
+                }),
+                labels: [("realtime".to_owned(), "true".to_owned())].into(),
+                ..WorkerSpec::default()
+            }),
+            mode: Mode::Add as i32,
+            wait_ready: false,
+        };
+        let added = operator
+            .register_worker(stating(Some("operator-d"), request))
+            .await
+            .expect("the add is taken")
+            .into_inner();
+        let Some(Event::Registered(live)) = added.event else {
+            panic!("a registration's answer: {:?}", added.event);
+        };
+        assert_eq!(live.demand_facts, None, "no block states the fact");
+        let realtime = Demands {
+            realtime: true,
+            ..none
+        };
+        let mut named = BTreeSet::new();
+        for _ in 0..ASKS {
+            asked += 1;
+            let of = (MODEL, proto::Phase::Single);
+            let answer = demanded(&requests, &mut answers, asked, of, Some(realtime)).await;
+            named.extend(answer.expect("an answer").expect("a pick"));
+        }
+        assert_eq!(named, BTreeSet::from([live.id]), "realtime");
 
         // A frame of the encode phase states its demand too. This one
         // states no list of items, so it has no decision: it is answered
@@ -1312,8 +1364,8 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
                     .send(GatewayFrame {
                         frame: Some(gateway_frame::Frame::Hello(Hello {
                             gateway_id: GATEWAY.to_owned(),
-                            protocol_min: 1,
-                            protocol_max: 1,
+                            protocol_min: 2,
+                            protocol_max: 2,
                             ..Hello::default()
                         })),
                         ..GatewayFrame::default()
@@ -1489,8 +1541,8 @@ async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
                     .send(GatewayFrame {
                         frame: Some(gateway_frame::Frame::Hello(Hello {
                             gateway_id: GATEWAY.to_owned(),
-                            protocol_min: 1,
-                            protocol_max: 1,
+                            protocol_min: 2,
+                            protocol_max: 2,
                             ..Hello::default()
                         })),
                         ..GatewayFrame::default()
@@ -1646,8 +1698,8 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
                 .into_inner();
             let hello = Hello {
                 gateway_id: GATEWAY.to_owned(),
-                protocol_min: 1,
-                protocol_max: 1,
+                protocol_min: 2,
+                protocol_max: 2,
                 ..Hello::default()
             };
             frames
@@ -1781,8 +1833,8 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
             .into_inner();
         let hello = Hello {
             gateway_id: GATEWAY.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
+            protocol_min: 2,
+            protocol_max: 2,
             locality: Some(Locality {
                 zone: "zone-s".to_owned(),
                 ..Locality::default()
@@ -1906,7 +1958,7 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
         };
         assert_eq!(
             (row.gateway_id.as_str(), row.zone.as_str(), row.protocol),
-            (GATEWAY, "zone-s", 1),
+            (GATEWAY, "zone-s", 2),
             "{row:?}"
         );
         assert_eq!(

@@ -12,7 +12,11 @@
 //! - `demands`: a frame that states its request's hard demands;
 //! - `encode`: an encode request's frame;
 //! - `found`: a frame over workers a provider found;
+//! - `limits`: a frame under the limits of an admission that is on;
 //! - `named`: a frame whose request names its worker;
+//! - `profiles`: a frame whose request names its profile;
+//! - `ring`: a frame that states its request's place on its gateway's
+//!   ring, and an encode request whose keys carry their text;
 //! - `vetoes`: a veto where the worker list and the world disagree on a
 //!   worker's models;
 //! - `wildcard`: a frame that states the worker crate's wildcard for its
@@ -86,10 +90,14 @@ mod decode_call;
 mod demands;
 mod encode;
 mod found;
+mod held;
 mod labelled;
 mod leaving;
+mod limits;
 mod named;
 mod pair;
+mod profiles;
+mod ring;
 mod sessions;
 mod single;
 mod vetoes;
@@ -366,6 +374,24 @@ fn stock_pair_plan() -> AppliedSpec {
     pair_plan(&StageRegistry::builtin(), r#"["healthy"]"#, draws)
 }
 
+/// The pair plan's document whose sides go by the least load, the best
+/// first, among the workers the health filter keeps.
+fn least_load_pair_plan() -> AppliedSpec {
+    let document = r#"{
+      "apiVersion": "smg.policy/v1",
+      "generation": 1,
+      "profiles": {
+        "side": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
+      },
+      "bindings": [
+        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
+          "profiles": { "prefill": "side", "decode": "side" } }
+      ]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    staged(&document, &StageRegistry::builtin())
+}
+
 /// What the leases on file book on the worker of the row `id`, as its
 /// object counts it. The holder is asked for the object, so the worker of
 /// a row the store holds no more reads too.
@@ -488,18 +514,30 @@ fn served_pair_reading(
 /// One frame of [`GATEWAY`]'s decided and its pick leased under term 1, as
 /// a deciding thread does both under one load of the world: the decision,
 /// the prefill side's lease, and the decode side's where it was issued.
+/// The load monitor published nothing.
 fn leased_pair(
     store: &MemoryStore,
     objects: &Objects<Members>,
     frame: proto::DecideRequest,
     now: Instant,
 ) -> (Decision, Lease, Option<Lease>) {
+    let unread = Arc::new(LoadSnapshot::default());
+    leased_pair_reading(store, objects, frame, now, &unread)
+}
+
+/// [`leased_pair`] under `loads`, the snapshot the load monitor published.
+fn leased_pair_reading(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    frame: proto::DecideRequest,
+    now: Instant,
+    loads: &Arc<LoadSnapshot>,
+) -> (Decision, Lease, Option<Lease>) {
     let request = Checked::new(frame).expect("a frame the record holds");
     let taken = taken_at(&request, GATEWAY, (now, now), None);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let loads = Arc::new(LoadSnapshot::default());
     store.deciding(|world| {
-        let decided = decide_pair(store, world, objects, &taken, &mut frames, &loads, &own);
+        let decided = decide_pair(store, world, objects, &taken, &mut frames, loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
         let filed = issue_pair(store, world, &taken, 1, &decision, booked);
         let (prefill, decode) = filed.expect("the store's own term").expect("a pick");
@@ -623,7 +661,8 @@ fn at_call(n: u8, lease: LeaseId, wires: WireModes, hint: Option<u32>) -> proto:
 /// published, and the decider's place at the files of leases where the
 /// case lends one.
 ///
-/// The case states the pair and no date of its lease.
+/// The case states the pair, no date of its lease and no word of its
+/// canary.
 fn served_call(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -635,7 +674,7 @@ fn served_call(
     let request = Checked::new(frame).expect("a frame the record holds");
     let taken = taken_at(&request, gateway, (now, now), place);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let held = (held.0, held.1, Default::default(), 0, false);
+    let held = (held.0, held.1, Default::default(), 0, false, false);
     let decided = store.deciding(|world| {
         decide_decode(
             store,
@@ -662,11 +701,22 @@ fn leased_call(
     frame: proto::DecideRequest,
     now: Instant,
 ) -> (Decision, Option<(Lease, DecodeIssue)>) {
+    let unread = Arc::new(LoadSnapshot::default());
+    leased_call_reading(store, objects, frame, now, &unread)
+}
+
+/// [`leased_call`] under `loads`, the snapshot the load monitor published.
+fn leased_call_reading(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    frame: proto::DecideRequest,
+    now: Instant,
+    loads: &Arc<LoadSnapshot>,
+) -> (Decision, Option<(Lease, DecodeIssue)>) {
     let request = Checked::new(frame).expect("a frame the record holds");
     let lease = request.decode_of().expect("a decode call's frame");
     let taken = taken_at(&request, GATEWAY, (now, now), None);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let loads = Arc::new(LoadSnapshot::default());
     let held = store.held_pair(GATEWAY, lease);
     let held = held.expect("the lease takes a decode side");
     store.deciding(|world| {
@@ -677,7 +727,7 @@ fn leased_call(
             &taken,
             held,
             &mut frames,
-            &loads,
+            loads,
             &own,
         );
         let (decision, booked) = decided.expect("the engine decides");
@@ -905,6 +955,7 @@ fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_
         host_pipeline: true,
         window: 16,
         decoding: 3,
+        realtime: true,
     };
     assert_eq!(answers(stated), answers(DemandFacts::default()));
 }

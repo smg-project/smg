@@ -4,6 +4,11 @@
 //! the document's pairing there too, and one a controller's pair classes.
 
 use super::*;
+use crate::{
+    document::spec::{Bounds, ShadowSpec},
+    engine::explain::shadow::{ShadowSide, ShadowsRead},
+    store::LeaseRefused,
+};
 
 /// A pair at its prefill is decided over its model's two lists, and each
 /// side's list is the asking gateway's to take by that side's own places
@@ -108,6 +113,48 @@ fn a_pairs_sides_read_the_reports_of_the_snapshot_their_request_is_given() {
     let idle = (prefills[1], decodes[0]);
     assert_eq!(firsts(&published), BTreeSet::from([idle]));
     assert!(firsts(&unread).len() > 1, "no report, and one pair alone");
+}
+
+/// Two pairs' frames decided and leased with no dispatch frame between
+/// them take two decodes. A controller's counts of sends take a pair's
+/// decode where its issue is told, under the store's turn, so the second
+/// decision reads the first one's decode a request heavier. A gateway
+/// sends a pair's decode behind its prefill's answer. The pairs decided
+/// meanwhile read that pick, as the classic policy's do: it credits its
+/// winner inside the pick
+/// (`model_gateway/src/policies/least_load.rs:1127-1160`, at main
+/// `57e5dd111`).
+///
+/// The first decode reports an empty queue and the second one token in
+/// its queue, under one snapshot sampled ahead of both frames.
+#[test]
+fn a_second_pairs_frame_ahead_of_the_firsts_decode_dispatch_takes_another_decode() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(least_load_pair_plan())
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let decodes = ["d0", "d1"].map(|name| side_member(&store, &objects, name, Role::Decode, None));
+    let reports = [("p0", 0), ("d0", 0), ("d1", 1)].map(|(name, queued)| {
+        (
+            format!("http://{name}:8000"),
+            one_rank_load(queued, 0.1, 10.0),
+        )
+    });
+    let loads = LoadSnapshot::from_loads_for_test(reports.into_iter().collect());
+    // Both frames stand behind the snapshot's sample: no report ends the
+    // first one's send.
+    let now = Instant::now() + Duration::from_millis(10);
+    let leased = |n: u8| -> (WorkerId, WorkerId) {
+        let frame = at_prefill(n, WireModes::NONE, None);
+        let (decision, ..) = leased_pair_reading(&store, &objects, frame, now, &loads);
+        *pairs_of(&decision).first().expect("a pick")
+    };
+    assert_eq!(leased(7), (prefill, decodes[0]));
+    // No dispatch frame came: the first pair's decode waits for its prefill.
+    assert_eq!(leased(8), (prefill, decodes[1]));
 }
 
 /// A hold of the asking gateway on a side's only worker sheds the pair's
@@ -349,8 +396,8 @@ fn a_pairs_side_on_no_member_meets_the_stores_word_on_its_term_first() {
         // The row leaves around the holder: the object stands, and neither
         // the standing world nor the store's table lists it.
         let gone = if prefill_gone { p } else { d };
-        let row = store.row(gone).expect("the row");
-        store.remove(gone, row.revision).expect("removed");
+        let row = objects.read_row(gone).expect("the row");
+        store.remove_handed(row).expect("removed");
         assert_eq!(by_term(), [behind, ahead], "no member's");
         assert_eq!(refused(2, false), Some(LeaseRefused::NoMember));
         assert_eq!(MemoryStore::live(&store, GATEWAY), 0, "nothing on file");
@@ -389,8 +436,8 @@ fn a_pair_under_a_world_that_lists_its_sides_is_filed_behind_a_rows_leave() {
             // The row leaves around the holder while the decision holds
             // its world.
             let gone = if prefill_gone { p } else { d };
-            let row = store.row(gone).expect("the row");
-            store.remove(gone, row.revision).expect("removed");
+            let row = objects.read_row(gone).expect("the row");
+            store.remove_handed(row).expect("removed");
             assert!(!store.lists(gone), "the store lists it");
             assert!(world.lists(p) && world.lists(d), "the decision's world");
             assert_eq!([p, d].map(|id| load_of(&objects, id)), [0, 0]);
@@ -690,4 +737,308 @@ fn a_served_pair_with_a_worker_of_unknown_runtime_goes_behind_every_other_pair()
     }
     let either = BTreeSet::from([any, same]);
     assert_eq!(calls, [BTreeSet::from([same]), either]);
+}
+
+/// The pair plan of the case of a served prefill's credit: the prefills'
+/// `least-load` reads their count of sends under a mean prefill of 64
+/// tokens, beside a `prefix-affinity` that writes `spill.uncached_credit`,
+/// and the decodes are drawn.
+fn crediting_pair_plan() -> AppliedSpec {
+    let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {
+            "prefills": {
+              "score": [
+                { "least-load": { "mean_prefill_tokens": 64 } },
+                { "prefix-affinity": { "spill": { "uncached_credit": true } } }
+              ],
+              "pick": "best"
+            },
+            "decodes": { "pick": "random" }
+          },
+          "bindings": [
+            { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
+              "profiles": { "prefill": "prefills", "decode": "decodes" } },
+            { "profile": "prefills" }
+          ]
+        }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
+/// A served pair's prefill sent to a worker that holds the request's head
+/// counts the prompt left to prefill, under a document that writes the
+/// uncached credit: a pair's pick states what its prefill holds, the
+/// prefill side's record keeps the statement, and the prefill's dispatch
+/// is lent it. The first pair meets no holder, and its prefill counts
+/// whole. The second states the same head and as much again behind it,
+/// and its prefill counts the half left. A pick states nothing of a
+/// decode: each decode's send counts whole.
+#[test]
+fn a_served_pairs_prefill_sent_to_a_holder_counts_the_prompt_left_to_prefill() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(crediting_pair_plan())
+        .expect("above the unbound start");
+    let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let decode = side_member(&store, &objects, "d0", Role::Decode, None);
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let hand = open(&store, GATEWAY);
+    // The `n`th pair, of a prompt of `blocks` blocks of sixteen tokens
+    // whose hashes count up from one: decided, leased, and each side sent
+    // on the pick's first target. The answer is what the pick states.
+    let sent_pair = |n: u8, blocks: u64| {
+        let mut frame = at_prefill(n, WireModes::NONE, None);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.block_hashes = (1..=blocks).collect();
+        facts.hash_kind = proto::HashKind::Token.into();
+        facts.prompt_tokens = (blocks * 16).try_into().expect("a prompt of thousands");
+        let (decision, lease, issued) = leased_pair(&store, &objects, frame, now);
+        assert!(issued.is_some(), "issued with its prefill");
+        for side in [proto::Side::Prefill, proto::Side::Decode] {
+            let word = sent(&lease, side, 0);
+            lifecycle::dispatched(&store, &hand, &word, now).expect("the frame reads");
+        }
+        decision.pick().expect("a pair's pick").overlap()
+    };
+    let tokens = |worker: WorkerId| {
+        let count = store.deciding(|world| Arc::clone(&world.spec().engine().sent_credits[0]));
+        let row = Candidate {
+            id: worker,
+            ..Candidate::default()
+        };
+        count.read(&RequestFacts::default(), &row).tokens
+    };
+    let first = sent_pair(1, 256);
+    assert_eq!(first.blocks, 0, "nobody holds the first prompt: {first:?}");
+    assert_eq!((tokens(prefill), tokens(decode)), (4_096, 4_096));
+    let second = sent_pair(2, 512);
+    let held = (second.blocks, second.of);
+    assert_eq!(held, (256, 512), "its prefill holds the head: {second:?}");
+    assert_eq!(tokens(prefill), 4_096 + 4_096, "the half left");
+    assert_eq!(tokens(decode), 4_096 + 8_192, "a decode counts whole");
+}
+
+/// The stock pair of the presets `live`, the prefills' then the decodes',
+/// as generation 1 with this build's own stages. A twin of the `random`
+/// preset's profile is named as each side's shadow.
+pub(super) fn shadowed_pair(live: [&str; 2]) -> AppliedSpec {
+    staged(&shadowed_document(live), &StageRegistry::builtin())
+}
+
+/// The document of [`shadowed_pair`].
+fn shadowed_document(live: [&str; 2]) -> PolicySpec {
+    let [prefill, decode] = live;
+    let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets of this build");
+    document.generation = 1;
+    let next = PolicySpec::preset("random").expect("a preset of this build");
+    let next = next.profiles.into_values().next();
+    let next = next.expect("the preset's profile");
+    document.profiles.insert("next".into(), next);
+    let sides = ["prefill", "decode"].map(|side| (side.to_owned(), "next".to_owned()));
+    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into_iter().collect()));
+    document
+}
+
+/// [`shadowed_pair`] of the `random` presets, its pair binding stated
+/// twice. A prompt of `long` token ids or more pairs under the first
+/// binding, and a prompt within `rest` under the second: with no bounds,
+/// every other request. `named` says which of the two names its sides'
+/// shadows, the first then the second.
+pub(super) fn shadowed_by_size(
+    named: [bool; 2],
+    long: u32,
+    rest: Option<Bounds<u32>>,
+) -> AppliedSpec {
+    let mut document = shadowed_document(["random", "random"]);
+    let mut first = document.bindings[0].clone();
+    first.matcher.prompt_tokens = Some(Bounds {
+        min: Some(long),
+        max: None,
+    });
+    document.bindings[0].matcher.prompt_tokens = rest;
+    document.bindings.insert(0, first);
+    for (binding, named) in document.bindings.iter_mut().zip(named) {
+        if !named {
+            binding.shadow = None;
+        }
+    }
+    staged(&document, &StageRegistry::builtin())
+}
+
+/// The counts of the shadows of the first binding's pairs as the store's
+/// scrape reads them (`MemoryStore::shadow_growth`): the prefill's and the
+/// decode's beside a pair's first decision, then the decode's beside a
+/// decode decided again. Each is agreed, another target, another outcome,
+/// skipped. The singles' table counts in no case here.
+pub(super) fn shadow_kinds(store: &MemoryStore) -> [[u64; 4]; 3] {
+    shadow_kinds_of(store, 0)
+}
+
+/// [`shadow_kinds`] of the pairs of the binding at `binding`, the one
+/// binding of the document that names a shadow: the scrape reads no count
+/// of another.
+pub(super) fn shadow_kinds_of(store: &MemoryStore, binding: u32) -> [[u64; 4]; 3] {
+    let mut kinds = [[0; 4]; 3];
+    store.shadow_growth(&mut ShadowsRead::default(), |count, _| {
+        let side = match count.side {
+            ShadowSide::Prefill => 0,
+            ShadowSide::Decode => 1,
+            ShadowSide::DecodeAgain => 2,
+            other => return assert_eq!(count.count, 0, "{other:?} counts none"),
+        };
+        assert_eq!(count.binding, binding, "the one binding's");
+        kinds[side][count.kind.index()] = count.count;
+    });
+    kinds
+}
+
+/// [`shadow_kinds`] of a pair's first decisions, the prefill's then the
+/// decode's, in a case that decides no decode again: that table counts
+/// none.
+fn side_kinds(store: &MemoryStore) -> [[u64; 4]; 2] {
+    let [prefill, decode, again] = shadow_kinds(store);
+    assert_eq!(again, [0; 4], "no decode is decided again");
+    [prefill, decode]
+}
+
+/// The store's word on the filing of a pair's answer: the prefill side's
+/// lease, then the decode side's where it was issued, and none for a shed.
+type Filed = Result<Option<(Lease, Option<Lease>)>, LeaseRefused>;
+
+/// One frame of [`GATEWAY`]'s decided and its answer filed under `term`,
+/// as a deciding thread does both under one load of the world: the
+/// decision, and the store's word on its filing. The load monitor
+/// published nothing.
+fn filed_pair(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    frame: proto::DecideRequest,
+    term: u64,
+    now: Instant,
+) -> (Decision, Filed) {
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let unread = Arc::new(LoadSnapshot::default());
+    store.deciding(|world| {
+        let decided = decide_pair(store, world, objects, &taken, &mut frames, &unread, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        let filed = issue_pair(store, world, &taken, term, &decision, booked);
+        (decision, filed)
+    })
+}
+
+/// A pair's frame decided under a document whose pair binding names a
+/// shadow for each side has each side decided once more by it, behind the
+/// live pair. What the two said is counted where a single's shadow is:
+/// behind a filing that stands, each word under its side, and behind a
+/// shed, which files none. The decision alone counts nothing, and neither
+/// does a decision whose filing the store refuses.
+///
+/// Over one worker a side each shadow agrees with its live side. Beside a
+/// pair its profiles shed no side is asked, and each is said as skipped.
+#[test]
+fn a_served_pairs_side_shadows_are_counted_behind_its_filing_and_a_shed() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(shadowed_pair(["random", "random"]))
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let decode = side_member(&store, &objects, "d0", Role::Decode, None);
+    let now = Instant::now();
+    let frame = |n| at_prefill(n, WireModes::NONE, None);
+    // The decision alone: its words wait for a filing.
+    let alone = served_pair(&store, &objects, frame(1), GATEWAY, now);
+    assert_eq!(pairs_of(&alone), [(prefill, decode)]);
+    assert_eq!(side_kinds(&store), [[0; 4]; 2]);
+    // The store stands under term 1 and refuses a filing under another.
+    let (decision, refused) = filed_pair(&store, &objects, frame(2), 2, now);
+    assert_eq!(pairs_of(&decision), [(prefill, decode)]);
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(side_kinds(&store), [[0; 4]; 2]);
+    // A filing that stands counts each side's word once.
+    let (_, filed) = filed_pair(&store, &objects, frame(3), 1, now);
+    assert!(matches!(filed, Ok(Some(_))), "{filed:?}");
+    assert_eq!(side_kinds(&store), [[1, 0, 0, 0]; 2]);
+    // The gateway vetoes the one decode, and the pair's profiles shed.
+    store.gateway_veto(GATEWAY, decode, Some(now + Duration::from_secs(60)));
+    let (shed, filed) = filed_pair(&store, &objects, frame(4), 1, now);
+    assert!(matches!(shed, Decision::Shed(_)), "{shed:?}");
+    assert!(matches!(filed, Ok(None)), "{filed:?}");
+    assert_eq!(side_kinds(&store), [[1, 0, 0, 1]; 2]);
+}
+
+/// A pair's frame that names its worker lends the same room, whichever
+/// way it goes to its answer: the engine's decision is asked its sides'
+/// shadows, and the filing counts them. Under a pair no side of which
+/// reads the number, the frame is decided as one that names no worker.
+/// Under two hash rings the decision is held to the pair the number
+/// reaches. Under a ring on the decode's side alone the number names the
+/// decode.
+#[test]
+fn a_served_pair_that_names_its_worker_has_its_side_shadows_counted_too() {
+    let ring = "consistent_hashing";
+    for live in [["random", "random"], [ring, ring], ["round_robin", ring]] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(shadowed_pair(live))
+            .expect("above the unbound start");
+        MemoryStore::set_term(&store, 1);
+        let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+        let decode = side_member(&store, &objects, "d0", Role::Decode, None);
+        let mut frame = at_prefill(1, WireModes::NONE, None);
+        frame.named_worker = Some(0);
+        let (decision, filed) = filed_pair(&store, &objects, frame, 1, Instant::now());
+        assert_eq!(pairs_of(&decision), [(prefill, decode)], "{live:?}");
+        assert!(matches!(filed, Ok(Some(_))), "{live:?}: {filed:?}");
+        assert_eq!(side_kinds(&store), [[1, 0, 0, 0]; 2], "{live:?}");
+    }
+}
+
+/// Under a document that names no shadow a pair's frame is decided and
+/// filed as before, and the store's scrape is told no count.
+#[test]
+fn a_served_pair_under_a_document_that_names_no_shadow_counts_none() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(stock_pair_plan())
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let decode = side_member(&store, &objects, "d0", Role::Decode, None);
+    let frame = at_prefill(1, WireModes::NONE, None);
+    let (decision, filed) = filed_pair(&store, &objects, frame, 1, Instant::now());
+    assert_eq!(pairs_of(&decision), [(prefill, decode)]);
+    assert!(matches!(filed, Ok(Some(_))), "{filed:?}");
+    let mut told = 0;
+    store.shadow_growth(&mut ShadowsRead::default(), |_, _| told += 1);
+    assert_eq!(told, 0, "no binding names a shadow");
+}
+
+/// A pair with a list that holds no worker is answered ahead of the pair's
+/// decision: no side's shadow is asked, and none is counted. A host's own
+/// process hands such a pair to its profiles, which shed it, and counts
+/// each named side as skipped.
+#[test]
+fn a_served_pair_with_a_list_that_holds_no_worker_counts_no_side() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(shadowed_pair(["random", "random"]))
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    side_member(&store, &objects, "p0", Role::Prefill, None);
+    let frame = at_prefill(1, WireModes::NONE, None);
+    let (shed, filed) = filed_pair(&store, &objects, frame, 1, Instant::now());
+    assert!(matches!(shed, Decision::Shed(_)), "{shed:?}");
+    assert!(matches!(filed, Ok(None)), "{filed:?}");
+    assert_eq!(side_kinds(&store), [[0; 4]; 2]);
 }

@@ -38,7 +38,12 @@ fn a_target_names_the_records_it_is_made_of() {
 
     let mut targets = Targets::new();
     targets.push(Target::of(&decode));
-    targets.pair_under(&Target::of(&prefill), SessionVerdict::None, Placing::Stages);
+    targets.pair_under(
+        &Target::of(&prefill),
+        SessionVerdict::None,
+        Placing::Stages,
+        false,
+    );
     assert_eq!(targets.first(), Some(&pair));
 }
 
@@ -279,6 +284,13 @@ fn an_entry_is_stated_by_its_larger_reading_of_the_requests_blocks() {
     let halved = stated(17_500, 50_000, OverlapSource::Tree);
     assert_eq!(in_tree(70_000, 200_000), halved);
     assert_eq!(in_tree(0, 100), stated(0, 100, OverlapSource::None));
+    // A lent placement map's head is stated in tokens of the request's
+    // ids, and halved as blocks are. A head of nothing states nothing at
+    // all, where a tree's miss states zero of the request.
+    assert_eq!(Overlap::in_map(48, 64), stated(48, 64, OverlapSource::Map));
+    let halved = stated(512, 50_000, OverlapSource::Map);
+    assert_eq!(Overlap::in_map(2_048, 200_000), halved);
+    assert_eq!(Overlap::in_map(0, 64), Overlap::NONE);
 }
 
 /// The word of who placed a pick costs the pick no byte: it sits in the
@@ -320,6 +332,30 @@ fn the_word_of_who_placed_a_pick_costs_the_pick_no_byte() {
     told.targets.by_rule(RulePlaced::Told);
     kept.targets.by_rule(RulePlaced::Untold);
     assert_ne!(told, kept);
+}
+
+/// A booked word reads as its plain word to every reader but the lines:
+/// who placed the pick, and whether its rule keeps it from the profile,
+/// stand as they did ahead of the booking. A pick kept from the profile
+/// takes the word as any other does, and a pick that bears it takes none
+/// again.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_booked_word_reads_as_its_plain_word() {
+    for kept in [None, Some(RulePlaced::Told), Some(RulePlaced::Untold)] {
+        let mut pick = Pick::default();
+        if let Some(kept) = kept {
+            pick.targets.by_rule(kept);
+        }
+        let plain = (pick.placed_by(), pick.untold());
+        assert_eq!(plain.1, kept == Some(RulePlaced::Untold));
+        assert!(!pick.targets.booked());
+        assert!(pick.targets.book(), "{kept:?}");
+        assert!(pick.targets.booked());
+        assert_eq!((pick.placed_by(), pick.untold()), plain, "{kept:?}");
+        assert!(!pick.targets.book(), "the word is written once");
+        assert!(pick.targets.booked());
+    }
 }
 
 /// Each side of a pair states its own word of who placed it, and the
@@ -379,9 +415,13 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
                 Placing::Stages => {}
                 Placing::Rule => pick.targets.by_rule(RulePlaced::Told),
                 Placing::RuleUntold => pick.targets.by_rule(RulePlaced::Untold),
+                #[cfg(feature = "in-process")]
+                Placing::StagesBooked | Placing::RuleBooked | Placing::RuleUntoldBooked => {
+                    panic!("no decision's list bears a booked word")
+                }
             }
             pick.targets
-                .pair_under(&target(2), SessionVerdict::None, prefill);
+                .pair_under(&target(2), SessionVerdict::None, prefill, false);
             let pairs: Vec<Pair> = pick.targets.iter().filter_map(|t| t.pair).collect();
             assert_eq!(pairs.len(), 2);
             assert!(pairs.iter().all(|pair| pair.decode_placing == in_pair));
@@ -397,7 +437,7 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
             again.targets.by_rule(RulePlaced::Untold);
             again
                 .targets
-                .pair_under(&target(2), SessionVerdict::None, Placing::Stages);
+                .pair_under(&target(2), SessionVerdict::None, Placing::Stages, false);
             assert_eq!(again.placed_by(), PlacedBy::Stages);
             again.targets.placed_as(&pick.targets);
             assert_eq!((again.placed_by(), again.untold()), prefill_word);
@@ -423,7 +463,7 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
             found.targets.by_rule(RulePlaced::Untold);
             found
                 .targets
-                .pair_under(&target(2), SessionVerdict::None, prefill);
+                .pair_under(&target(2), SessionVerdict::None, prefill, false);
             let held = Pair {
                 decode_id: WorkerId(4),
                 ..pairs[1]
@@ -447,6 +487,73 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
         (other.placed_by(), other.untold()),
         (PlacedBy::Stages, false)
     );
+}
+
+/// One bit of a pair's decode byte says that the binding's canary decided
+/// the pair, beside each of the three words. The word's two readers read
+/// the byte less the bit: each word reads as it does of a pair under no
+/// canary. The whole byte of such a pair equals none of the three
+/// constants. A decode asked again that keeps the word of the pair it is
+/// held by keeps its own bit, the answer of the canary at its own
+/// decision, whatever the held pair said.
+#[test]
+fn a_pairs_decode_byte_says_its_canary_beside_each_word() {
+    assert_eq!(size_of::<DecodePlacing>(), 1);
+    assert!(!Pair::default().decode_placing.under_canary());
+    // One decode's pair as a decision under `canary` makes it, its decode
+    // side placed as `decode` says.
+    let made = |decode: Placing, canary: bool| {
+        let decoded = Target {
+            position: 0,
+            id: WorkerId(1),
+            dp_rank: 0,
+            pair: None,
+        };
+        let mut pick = Pick::default();
+        pick.targets.push(decoded);
+        match decode {
+            Placing::Stages => {}
+            Placing::Rule => pick.targets.by_rule(RulePlaced::Told),
+            Placing::RuleUntold => pick.targets.by_rule(RulePlaced::Untold),
+            #[cfg(feature = "in-process")]
+            Placing::StagesBooked | Placing::RuleBooked | Placing::RuleUntoldBooked => {
+                panic!("no decision's list bears a booked word")
+            }
+        }
+        let (prefill, verdict) = (Target::default(), SessionVerdict::None);
+        pick.targets
+            .pair_under(&prefill, verdict, Placing::Stages, canary);
+        pick
+    };
+    let pair_of = |pick: &Pick| pick.targets.first().and_then(|first| first.pair);
+    let byte = |pick: &Pick| pair_of(pick).expect("a pair").decode_placing;
+    let words = [
+        (Placing::Stages, DecodePlacing::STAGES),
+        (Placing::Rule, DecodePlacing::RULE),
+        (Placing::RuleUntold, DecodePlacing::RULE_UNTOLD),
+    ];
+    for (decode, word) in words {
+        let (plain, taken) = (made(decode, false), made(decode, true));
+        assert_eq!(byte(&plain), word);
+        let said = [&plain, &taken].map(|pick| byte(pick).under_canary());
+        assert_eq!(said, [false, true], "{word:?}");
+        let taken = byte(&taken);
+        let read = (taken.placed_by(), taken.untold());
+        assert_eq!(read, (word.placed_by(), word.untold()), "{word:?}");
+        assert_eq!(made(decode, true).decode_untold(), word.untold());
+        assert!(words.iter().all(|(_, whole)| taken != *whole), "{word:?}");
+        // A decode asked again names the decode it is held by: it keeps
+        // the held pair's word, and the bit of its own decision.
+        for (held, own) in [(false, true), (true, false), (true, true)] {
+            let held_by = pair_of(&made(decode, held)).expect("a pair");
+            let mut again = made(Placing::RuleUntold, own);
+            again.targets.decode_placed_as(&held_by);
+            let kept = byte(&again);
+            let read = (kept.placed_by(), kept.untold());
+            assert_eq!(read, (word.placed_by(), word.untold()), "{word:?}");
+            assert_eq!(kept.under_canary(), own, "{word:?}, held {held}");
+        }
+    }
 }
 
 /// The decode side's verdict costs a pair no byte: it sits in one the
@@ -646,6 +753,7 @@ fn a_decodes_targets_turn_into_a_pairs_where_they_stand() {
         &prefill,
         SessionVerdict::Claimed(decode(0).id),
         Placing::Stages,
+        false,
     );
     assert_eq!(turned, pushed);
     // The first pair reads its side's whole verdict back with its decode.
@@ -669,13 +777,13 @@ fn a_decodes_targets_turn_into_a_pairs_where_they_stand() {
     ] {
         let mut list = Targets::new();
         list.push(decode(0));
-        list.pair_under(&prefill, verdict, Placing::Stages);
+        list.pair_under(&prefill, verdict, Placing::Stages, false);
         let pair = list.as_slice()[0].pair.expect("a pair");
         assert_eq!(pair.decode_verdict.on(pair.decode_id), verdict);
     }
     // An empty list stays empty.
     let mut none = Targets::new();
-    none.pair_under(&prefill, SessionVerdict::None, Placing::Stages);
+    none.pair_under(&prefill, SessionVerdict::None, Placing::Stages, false);
     assert_eq!(none, Targets::new());
 }
 
@@ -821,15 +929,20 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 /// spells such a name there: a refusal reads a constant of the list or a
 /// stage's own name. A new word written at one of those places then enters
 /// by the list. No other file of the two folders declares a constant of
-/// one bare word but eight, none a name of the engine's own: the names of
-/// the stock filter `has-capacity`, of the stock pickers `round-robin`,
+/// one bare word but ten, none a name the engine refuses under: the names
+/// of the stock filter `has-capacity`, of the stock pickers `round-robin`,
 /// `manual`, `best` and `passthrough` and of the stock scorers
-/// `consistent-hash` and `bucket`, which the stock table holds, and a
-/// header's name.
+/// `consistent-hash`, `bucket` and `least-cost`, which the stock table
+/// holds, a header's name, and the word of a room that no road wrote,
+/// which no decision leaves the engine with.
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     // Each by its file and what the guard says of it behind the line.
-    const OTHER_WORDS: [(&str, &str); 8] = [
+    const OTHER_WORDS: [(&str, &str); 10] = [
+        (
+            "src/engine/framework.rs:",
+            ": the constant UNWRITTEN spells \"unwritten\"",
+        ),
         (
             "src/engine/framework.rs:",
             ": the constant TURNS_ITS_SET spells \"round-robin\"",
@@ -853,6 +966,10 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
         (
             "src/engine/framework.rs:",
             ": the constant PICKS_THE_BEST_SCORE spells \"best\"",
+        ),
+        (
+            "src/engine/framework.rs:",
+            ": the constant ONLY_SCORES spells \"least-cost\"",
         ),
         (
             "src/engine/in_process/pair/mod.rs:",

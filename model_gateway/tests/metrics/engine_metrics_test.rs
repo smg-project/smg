@@ -12,6 +12,7 @@ use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
 use smg::{
     observability::metrics_server::start_metrics_server,
     routers::grpc::backend_client::BasicWorkerBuilder,
+    server::connection_timeouts::ConnectionTimeouts,
 };
 use smg_worker::metrics::writers::Metrics;
 
@@ -24,9 +25,15 @@ async fn engine_pd_gauge_appears_on_metrics_endpoint() {
     // The binary's recorder, installed once; port 0 binds an ephemeral port
     // with no reservation race.
     let handle = recorder();
-    let (addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0, None)
-        .await
-        .expect("metrics server binds an ephemeral port");
+    let (addr, _server) = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .expect("metrics server binds an ephemeral port");
 
     let response = WorkerLoadResponse {
         timestamp: "t".to_string(),

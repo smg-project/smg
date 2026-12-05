@@ -687,6 +687,52 @@ async fn completion_usage_is_the_same_streamed_and_not() {
     }
 }
 
+/// A clean transport EOF preserves delivered text, but without the engine's
+/// Complete it must not advertise partial counters as the request's usage.
+#[tokio::test]
+async fn completion_clean_eof_without_complete_does_not_emit_authoritative_usage() {
+    let request: CompletionRequest = serde_json::from_value(json!({
+        "model": "eof-test", "prompt": "hi", "stream": true,
+        "ignore_eos": true, "max_tokens": 16,
+        "stream_options": {"include_usage": true}
+    }))
+    .expect("completion request");
+    let counters = Counters {
+        prompt: 3,
+        cached: 0,
+        spec_accepted: 0,
+        spec_drafted: 0,
+    };
+    for completed in [true, false] {
+        let mut data = frames(&["ok"], 1, counters);
+        if !completed {
+            data.pop().expect("the Complete frame");
+        }
+        let events = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            streamed_completion_events(engine_stream(data).await, &request, None),
+        )
+        .await
+        .expect("the bounded completion stream");
+        let text: String = events
+            .iter()
+            .filter_map(|event| event["choices"][0]["text"].as_str())
+            .collect();
+        assert_eq!(text, "ok", "completed={completed}: {events:?}");
+        if completed {
+            assert_eq!(usage_chunk(&events)["completion_tokens"], 2);
+        } else {
+            assert!(
+                events.iter().all(|event| !event["usage"].is_object()),
+                "clean EOF without Complete must not advertise final usage: {events:?}"
+            );
+            assert!(events
+                .iter()
+                .all(|event| event["choices"][0]["finish_reason"].is_null()));
+        }
+    }
+}
+
 /// Under `stream_options.include_usage` every chunk before the usage chunk
 /// carries `"usage": null`, as the public API writes it and a chat stream
 /// does; without the option no chunk carries the key.
@@ -2146,23 +2192,19 @@ async fn spec_usage_regression_streamed_and_nonstreamed_formatting() {
 
 #[test]
 fn mixed_stream_snapshot_preserves_unknown_rejected() {
+    use smg_grpc_client::vllm_proto as proto;
+
     let mut usage = ChatStreamUsage::default();
-    usage.choices.insert(
-        0,
-        ChatStreamTokenCounts {
-            spec_accepted: 2,
-            spec_drafted: 0,
-            ..Default::default()
-        },
-    );
-    usage.choices.insert(
-        1,
-        ChatStreamTokenCounts {
-            spec_accepted: 1,
-            spec_drafted: 10,
-            ..Default::default()
-        },
-    );
+    for (index, accepted, drafted) in [(0, 2, 0), (1, 1, 10)] {
+        usage.record_complete(&ProtoGenerateComplete::Vllm(Box::new(
+            proto::GenerateComplete {
+                index,
+                spec_accepted_tokens: accepted,
+                spec_draft_tokens: drafted,
+                ..Default::default()
+            },
+        )));
+    }
     let json = serde_json::to_value(usage.snapshot(0, None)).unwrap();
     assert_eq!(
         json["completion_tokens_details"]["accepted_prediction_tokens"],
@@ -2174,6 +2216,134 @@ fn mixed_stream_snapshot_preserves_unknown_rejected() {
             .is_none(),
         "{json}"
     );
+}
+
+/// The usage of a tracker by a walk of every choice, the reading its kept
+/// totals must give.
+fn walked_usage(tracker: &ChatStreamUsage) -> Usage {
+    let choices = || tracker.choices.values();
+    let counts = TokenCounts {
+        prompt: choices().map(|c| c.prompt).max().unwrap_or(0),
+        completion: choices().map(|c| c.completion).sum(),
+        cached: choices().map(|c| c.cached).max().unwrap_or(0),
+        reasoning: choices().map(|c| c.reasoning).sum(),
+        spec_accepted: choices().map(|c| c.spec_accepted).sum(),
+        spec_drafted: known_spec_drafted(choices().map(|c| (c.spec_accepted, c.spec_drafted))),
+    };
+    chat_usage(
+        counts.usage(),
+        tracker
+            .reasoning_parsed
+            .then(|| choices().map(|c| c.reasoning_parsed).sum()),
+        3,
+        Some(2),
+    )
+}
+
+#[test]
+fn continuous_chat_usage_snapshot_equals_the_walk_after_every_record() {
+    use smg_grpc_client::{sglang_proto, vllm_proto};
+
+    for reasoning_parsed in [false, true] {
+        let mut tracker = ChatStreamUsage::new(3);
+        tracker.reasoning_parsed = reasoning_parsed;
+        let mut seed = 0x2545_f491_u32;
+        let mut next = |bound: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 8) % bound
+        };
+        for step in 0..600 {
+            // Three choices are expected; a fourth joins on its first frame.
+            let index = next(4);
+            match next(4) {
+                // A prompt and a cache hit move both ways, so the choice that
+                // reported the greatest one also reports less.
+                0 => tracker.record_chunk(&ProtoGenerateStreamChunk::Sglang(
+                    sglang_proto::GenerateStreamChunk {
+                        index,
+                        prompt_tokens: 8 + next(4),
+                        cached_tokens: next(6),
+                        completion_tokens: step,
+                        reasoning_tokens: next(3),
+                        ..Default::default()
+                    },
+                )),
+                1 => tracker.record_chunk(&ProtoGenerateStreamChunk::Vllm(
+                    vllm_proto::GenerateStreamChunk {
+                        index,
+                        prompt_tokens: 8 + next(4),
+                        token_ids: vec![1; next(3) as usize],
+                        ..Default::default()
+                    },
+                )),
+                2 => tracker.record_reasoning(index, next(3)),
+                // Proposals below, at and above the accepted count, and the
+                // unknown zero; a terminal frame may repeat.
+                _ => tracker.record_complete(&ProtoGenerateComplete::Vllm(Box::new(
+                    vllm_proto::GenerateComplete {
+                        index,
+                        prompt_tokens: 8 + next(4),
+                        cached_tokens: next(6),
+                        completion_tokens: step,
+                        spec_accepted_tokens: next(3),
+                        spec_draft_tokens: next(5),
+                        ..Default::default()
+                    },
+                ))),
+            }
+            assert_eq!(
+                serde_json::to_value(tracker.snapshot(3, Some(2))).unwrap(),
+                serde_json::to_value(walked_usage(&tracker)).unwrap(),
+                "step {step}, reasoning parsed {reasoning_parsed}"
+            );
+        }
+    }
+}
+
+/// A snapshot reads the kept totals: a stream walks its choices once a
+/// choice, at the terminal frame that brings its speculative counts, and not
+/// at the chunks or the snapshots between.
+#[test]
+fn continuous_chat_usage_walks_the_choices_once_a_choice() {
+    use smg_grpc_client::{sglang_proto, vllm_proto};
+
+    for choices in [1, 8, 64] {
+        let mut tracker = ChatStreamUsage::new(choices);
+        tracker.reasoning_parsed = true;
+        CHOICES_WALKED.set(0);
+        for completion_tokens in 1..=100 {
+            for index in 0..choices {
+                tracker.record_chunk(&ProtoGenerateStreamChunk::Sglang(
+                    sglang_proto::GenerateStreamChunk {
+                        index,
+                        prompt_tokens: 10,
+                        cached_tokens: 8,
+                        completion_tokens,
+                        ..Default::default()
+                    },
+                ));
+                tracker.record_reasoning(index, 1);
+                assert_eq!(tracker.snapshot(0, None).prompt_tokens, 10);
+            }
+        }
+        for index in 0..choices {
+            tracker.record_complete(&ProtoGenerateComplete::Vllm(Box::new(
+                vllm_proto::GenerateComplete {
+                    index,
+                    prompt_tokens: 10,
+                    cached_tokens: 8,
+                    completion_tokens: 100,
+                    spec_accepted_tokens: 2,
+                    spec_draft_tokens: 3,
+                    ..Default::default()
+                },
+            )));
+            assert_eq!(tracker.snapshot(0, None).prompt_tokens, 10);
+        }
+        let walked = CHOICES_WALKED.get();
+        assert_eq!(walked, (choices * choices) as usize, "{choices} choices");
+        assert_eq!(tracker.snapshot(0, None).completion_tokens, 100 * choices);
+    }
 }
 
 #[tokio::test]

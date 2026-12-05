@@ -10,6 +10,7 @@
 use std::sync::mpsc as test_mpsc;
 use std::{
     collections::{BTreeSet, HashSet},
+    num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
@@ -41,6 +42,8 @@ use crate::{
 
 pub mod event;
 mod pool;
+#[cfg(feature = "workflow")]
+mod zmq_ranks;
 
 /// Unique identifier for a worker
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -159,6 +162,21 @@ type ModelIndex<G> = Arc<DashMap<String, Arc<G>, FxBuildHasher>>;
 /// (four shards a CPU).
 const MODEL_MAP_SHARDS: usize = 16;
 
+/// Shards of the maps that no request reads (the per-model overload counts
+/// and imports, the index by connection mode and the per-worker mutation
+/// locks, origins and import records) where the process may run on
+/// `parallelism` CPUs. The library's default takes four shards a CPU,
+/// rounded up to a power of two, and allocates and writes them up front
+/// whether the map holds an entry or not; these maps follow that rule up to
+/// 16 shards, so under four CPUs they hold what the default holds.
+fn capped_shard_amount(parallelism: NonZeroUsize) -> usize {
+    parallelism
+        .get()
+        .saturating_mul(4)
+        .min(16)
+        .next_power_of_two()
+}
+
 /// Model alias to canonical model ID.
 type ModelAliasIndex = Arc<DashMap<String, Arc<str>, FxBuildHasher>>;
 
@@ -167,7 +185,7 @@ type ModelImports = Arc<DashMap<String, Vec<Arc<dyn Worker>>, FxBuildHasher>>;
 
 /// The read a conditional removal makes of the worker as it stands, under its
 /// lock ([`WorkerRegistry::remove_if`]).
-type RemovalCondition<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
+type RemovalCondition<'a> = &'a mut dyn FnMut(&Arc<dyn Worker>) -> bool;
 
 /// Pauses the next status transition after whatever its caller did outside
 /// the worker's mutation lock and before the lock is taken: the transition
@@ -368,6 +386,8 @@ impl<G: Generation> WorkerRegistry<G> {
         // cannot grow without bound in practice.
         let (connect_signal_tx, connect_signal_rx) = mpsc::unbounded_channel();
         let empty_generation = Arc::new(G::of(Arc::from(Self::EMPTY_WORKERS)));
+        let capped_shards =
+            capped_shard_amount(std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN));
         Self {
             workers: Arc::new(DashMap::new()),
             model_index: Arc::new(DashMap::with_hasher_and_shard_amount(
@@ -387,22 +407,28 @@ impl<G: Generation> WorkerRegistry<G> {
             #[cfg(any(test, feature = "test-util"))]
             transition_test_hooks: parking_lot::Mutex::new(TransitionTestHooks::default()),
             type_workers: Arc::new(DashMap::new()),
-            connection_workers: Arc::new(DashMap::new()),
+            connection_workers: Arc::new(DashMap::with_shard_amount(capped_shards)),
             url_to_id: Arc::new(DashMap::with_hasher(FxBuildHasher)),
-            worker_mutation_locks: Arc::new(DashMap::new()),
-            model_overloaded: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            worker_mutation_locks: Arc::new(DashMap::with_shard_amount(capped_shards)),
+            model_overloaded: Arc::new(DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                capped_shards,
+            )),
             pool_sizes: pool::PoolSizes::default(),
             overload_shed: Arc::new(AtomicBool::new(false)),
             overload_transitions: Arc::new(parking_lot::Mutex::new(())),
             overload_edges: Arc::new(AtomicU64::new(0)),
-            model_imports: Arc::new(DashMap::default()),
+            model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                capped_shards,
+            )),
             model_retry_configs: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 MODEL_MAP_SHARDS,
             )),
             retry_overrides_allowing: AtomicUsize::new(0),
-            worker_origins: Arc::new(DashMap::new()),
-            import_records: Arc::new(DashMap::new()),
+            worker_origins: Arc::new(DashMap::with_shard_amount(capped_shards)),
+            import_records: Arc::new(DashMap::with_shard_amount(capped_shards)),
             // Sized for fleet-scale bursts (startup registration, probe
             // storms): a lagged subscriber forces a full state resync, so
             // the capacity should comfortably exceed realistic worker
@@ -1303,7 +1329,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// `StatusChanged` events before the `Registered` event for a
     /// concurrent same-ID operation.
     pub fn register(&self, worker: Arc<dyn Worker>) -> Option<WorkerId> {
-        self.register_inner(worker, WorkerOrigin::Local)
+        self.register_inner(worker, WorkerOrigin::Local, true)
     }
 
     /// Register or replace a worker (upsert).
@@ -2291,7 +2317,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// mutation lock for the whole teardown so it cannot race a
     /// concurrent `replace()`.
     pub fn remove(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
-        self.remove_inner(worker_id, None, None)
+        self.remove_inner(worker_id, None, None, false)
     }
 
     /// Remove the worker only while `condition` reads true of the worker as
@@ -2302,11 +2328,11 @@ impl<G: Generation> WorkerRegistry<G> {
     /// rebuild nothing re-activated) and leaves a replacement that stands on
     /// its own.
     /// Returns `None` when the worker is gone or the condition reads false.
-    pub fn remove_if<F>(&self, worker_id: &WorkerId, condition: F) -> Option<Arc<dyn Worker>>
+    pub fn remove_if<F>(&self, worker_id: &WorkerId, mut condition: F) -> Option<Arc<dyn Worker>>
     where
         F: Fn(&Arc<dyn Worker>) -> bool,
     {
-        self.remove_inner(worker_id, None, Some(&condition))
+        self.remove_inner(worker_id, None, Some(&mut condition), false)
     }
 
     /// Core removal shared by [`Self::remove`], [`Self::remove_remote`] and
@@ -2322,6 +2348,7 @@ impl<G: Generation> WorkerRegistry<G> {
         worker_id: &WorkerId,
         expect_origin: Option<WorkerOrigin>,
         condition: Option<RemovalCondition<'_>>,
+        keep_reservation: bool,
     ) -> Option<Arc<dyn Worker>> {
         // Acquire the same per-worker lock used by replace() to prevent
         // remove racing with a concurrent replace that has already snapshot
@@ -2334,10 +2361,8 @@ impl<G: Generation> WorkerRegistry<G> {
         let _guard = lock.lock();
 
         if let Some(condition) = condition {
-            let holds = self
-                .workers
-                .get(worker_id)
-                .map(|entry| condition(entry.value()));
+            let held = self.get(worker_id);
+            let holds = held.as_ref().map(condition);
             if holds != Some(true) {
                 drop(_guard);
                 self.forget_lock_of_missing(worker_id, lock);
@@ -2386,9 +2411,12 @@ impl<G: Generation> WorkerRegistry<G> {
             Metrics::remove_worker_metrics(worker.url(), Arc::downgrade(&worker));
             // Its pool group gives it up in the same step.
             self.pool_sizes.left(worker.as_ref());
-            self.url_to_id.remove(worker.url());
-            // We hold _guard; drop the DashMap entry but the Mutex stays alive via Arc.
-            self.worker_mutation_locks.remove(worker_id);
+            if !keep_reservation {
+                self.url_to_id.remove(worker.url());
+                self.worker_mutation_locks.remove(worker_id);
+            }
+            #[cfg(feature = "workflow")]
+            self.release_empty_zmq_group(&worker);
             self.worker_origins.remove(worker_id);
             self.import_records.remove(worker_id);
 
@@ -2488,7 +2516,7 @@ impl<G: Generation> WorkerRegistry<G> {
     pub fn remove_remote(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
         match self.origin_of(worker_id) {
             Some(WorkerOrigin::Mesh) => {
-                self.remove_inner(worker_id, Some(WorkerOrigin::Mesh), None)
+                self.remove_inner(worker_id, Some(WorkerOrigin::Mesh), None, false)
             }
             Some(WorkerOrigin::Local) => {
                 tracing::warn!(
@@ -2599,11 +2627,17 @@ impl<G: Generation> WorkerRegistry<G> {
     /// `origin` records whether this is a local workflow registration or a
     /// mesh import; the outbound mesh sync consults it so imported workers
     /// are never re-published (which would version-bump the CRDT in a loop).
-    fn register_inner(&self, worker: Arc<dyn Worker>, origin: WorkerOrigin) -> Option<WorkerId> {
+    fn register_inner(
+        &self,
+        worker: Arc<dyn Worker>,
+        origin: WorkerOrigin,
+        use_reservation: bool,
+    ) -> Option<WorkerId> {
         // Resolve (or reserve) the worker_id from url_to_id. The entry
         // API is atomic per bucket, so concurrent callers either reuse
         // the same existing_id or serialize on vacant insertion.
         let worker_id = match self.url_to_id.entry(worker.url().to_string()) {
+            Entry::Occupied(_) if !use_reservation => return None,
             Entry::Occupied(entry) => entry.get().clone(),
             Entry::Vacant(entry) => {
                 let new_id = WorkerId::new();
@@ -2632,7 +2666,7 @@ impl<G: Generation> WorkerRegistry<G> {
         {
             drop(_guard);
             self.forget_lock_of_missing(&worker_id, lock);
-            return self.register_inner(worker, origin);
+            return self.register_inner(worker, origin, use_reservation);
         }
 
         // Under the lock, reject if the URL already has an active
@@ -3359,7 +3393,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // per-worker mutation lock so in-process subscribers
         // (WorkerManager's health scheduler, etc.) pick up mesh-imported
         // workers via the same event path as any other registration.
-        if let Some(id) = self.register_inner(worker, WorkerOrigin::Mesh) {
+        if let Some(id) = self.register_inner(worker, WorkerOrigin::Mesh, true) {
             let record = ImportRecord {
                 version: state.version,
                 from_spec: spec_applied,

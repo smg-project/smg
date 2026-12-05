@@ -363,7 +363,11 @@ fn read(bytes: &[u8]) -> HeaderRead {
 /// tag exchanges them: the answer before a JPEG's decoder was handed the part
 /// before the first scan.
 fn read_of_the_whole(bytes: &[u8]) -> HeaderRead {
-    let ((width, height), orientation) = header_of(bytes).map_err(|error| error.to_string())?;
+    let ImageHeader {
+        size: (width, height),
+        orientation,
+        ..
+    } = header_of(bytes).map_err(|error| error.to_string())?;
     Ok(if orientation_swaps_axes(orientation) {
         (height, width, orientation)
     } else {
@@ -669,7 +673,7 @@ fn a_broken_jpeg_header_is_refused_in_the_decoder_s_words() {
 /// decoder's size or refusal, and the tag the walk reads behind its parse.
 fn header_by_the_decoder(
     bytes: &[u8],
-) -> Result<((u32, u32), image::metadata::Orientation), String> {
+) -> Result<((u32, u32), image::metadata::Orientation, image::ColorType), String> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .expect("a cursor reads");
@@ -682,7 +686,7 @@ fn header_by_the_decoder(
         .map(|header| header.orientation)
         .or_else(|| decoder.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms);
-    Ok((decoder.dimensions(), orientation))
+    Ok((decoder.dimensions(), orientation, decoder.color_type()))
 }
 
 /// The walk of a JPEG's header states a size only where the decoder reads
@@ -698,7 +702,9 @@ fn the_header_walk_states_the_size_the_decoder_reads_and_none_it_refuses() {
     let size = |bytes: &[u8]| walked_jpeg_header(bytes).and_then(|header| header.size);
     let (mut walked, mut decoded) = (0_usize, 0_usize);
     let mut check = |bytes: &[u8], what: &str| {
-        let read = header_of(bytes).map_err(|error| error.to_string());
+        let read = header_of(bytes)
+            .map(|header| (header.size, header.orientation, header.color))
+            .map_err(|error| error.to_string());
         assert_eq!(read, header_by_the_decoder(bytes), "{what}");
         match size(bytes) {
             Some(_) => walked += 1,

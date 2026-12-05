@@ -168,3 +168,31 @@ class SchedulerOutputAdapter:
             if i < len(reasons) and reasons[i] is not None:
                 self.forget(rid)
         return prompts, cached
+
+
+# The server args a later release of the engine declares secret: its
+# credentials and its watermark secrets.
+_DECLARED_SECRETS = frozenset(
+    {
+        "api_key",
+        "admin_api_key",
+        "ssl_keyfile_password",
+        "hicache_storage_backend_extra_config",
+        "unified_cache_external_linker_config",
+        "watermark_key",
+        "watermark_key_b",
+        "watermark_keys",
+        "watermark_config",
+    }
+)
+
+
+def redact_engine_secrets(server_args: dict[str, Any]) -> dict[str, Any]:
+    """Replace what the engine itself declares secret among its server args,
+    on a release that declares it; an older release drops, by name, what a
+    later release declares secret."""
+    try:
+        from sglang.srt.server_args import redact_server_args_secrets
+    except ImportError:
+        return {k: v for k, v in server_args.items() if k not in _DECLARED_SECRETS}
+    return redact_server_args_secrets(server_args)

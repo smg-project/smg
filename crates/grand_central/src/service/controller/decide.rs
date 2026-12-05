@@ -105,7 +105,10 @@ use super::{
     wire::{self, Checked, Refusal},
 };
 use crate::{
-    service::proto::{self, busy::Reason},
+    service::{
+        proto::{self, busy::Reason},
+        protocol::TAKES_TICKETS,
+    },
     store::GatewayId,
     tracking::lease::ReleaseReason,
 };
@@ -263,6 +266,23 @@ impl Asked {
     fn left_pending(&mut self) {
         self.slept = has_budget_remaining();
     }
+
+    /// The side is asked now, or its poll was ready: it is not left
+    /// pending, and the next poll asks it again.
+    ///
+    /// In line, as the context below it: the stream's poll holds the lines
+    /// it held.
+    #[inline(always)]
+    fn not_pending(&mut self) {
+        self.slept = false;
+    }
+
+    /// The context the side is polled under: its own waker's, so the side
+    /// marks itself where it wakes the stream.
+    #[inline(always)]
+    fn context(&self) -> Context<'_> {
+        Context::from_waker(&self.waker)
+    }
 }
 
 /// The stream a `Decide` call answers on, and the call's reader: it is
@@ -285,7 +305,9 @@ pub(crate) struct Answers<S = Streaming<proto::DecideRequest>> {
     /// lead.
     placed: Option<u64>,
     /// The presence the stream holds, `None` while it holds none: its end
-    /// is the stream's.
+    /// is the stream's. It bears the row's word of the protocol version
+    /// the gateway's standing session speaks, which says whether the
+    /// gateway takes tickets ([`TAKES_TICKETS`]).
     presence: Option<Presence>,
     /// The listeners' close ([`Shared::stop`]): the run loop says the word
     /// once, so a change of it is the stream's end.
@@ -412,14 +434,15 @@ impl<S> Answers<S> {
     /// each under the reasons a decider gives where its own last read
     /// finds the same.
     fn fenced(&self, decided: wire::Decided) -> proto::DecideAnswer {
-        let (id, term, decision, lease, encode) = match decided {
+        let (id, term, decision, lease, encode, minted) = match decided {
             wire::Decided::Decision {
                 id,
                 term,
                 decision,
                 lease,
                 encode,
-            } => (id, term, decision, lease, encode),
+                minted,
+            } => (id, term, decision, lease, encode, minted),
             wire::Decided::Frame(frame) => return frame,
         };
         let deciders = &self.shared.deciders;
@@ -438,6 +461,10 @@ impl<S> Answers<S> {
         if let Some(leased) = lease {
             self.hand.given_up(&leased, release);
         }
+        // A ticket the answer minted goes with it: `Busy` names no number.
+        if let Some(ticket) = minted {
+            self.hand.unheard(ticket);
+        }
         deciders.busy(id, reason)
     }
 
@@ -448,7 +475,7 @@ impl<S> Answers<S> {
         let received = deciders.now();
         // A frame is checked before anything is said of it: an answer
         // carries its request's id back, and the check bounds the id.
-        let request = Checked::new(frame).map_err(refused)?;
+        let mut request = Checked::new(frame).map_err(refused)?;
         if self.credit == 0 {
             let busy = deciders.busy(request.into_id(), Reason::NoCredit);
             self.own = Some((busy, false));
@@ -472,6 +499,15 @@ impl<S> Answers<S> {
             self.presence = Some(presence);
             self.armed = None;
             self.placed = Some(term);
+        }
+        // The frame is judged by the version its gateway's standing
+        // session said by this receipt: the row's word, which the
+        // stream's place shares, by one load under no lock. A session
+        // that replaced another speaks no version until its `Hello` says
+        // one. Over a session that takes no ticket none is issued.
+        let speaks = self.presence.as_ref().map_or(0, Presence::speaks);
+        if speaks < TAKES_TICKETS {
+            request.say_no_ticket();
         }
         // A budget of 0 is gone at its receipt, and so is the one a frame
         // that states none carries: told here, it takes no place of its
@@ -526,12 +562,13 @@ impl<S> Drop for Answers<S> {
         let mut dropped = 0;
         while let Ok(decided) = self.decided.try_recv() {
             dropped += 1;
-            if let wire::Decided::Decision {
-                lease: Some(leased),
-                ..
-            } = decided
-            {
-                self.hand.given_up(&leased, abandoned);
+            if let wire::Decided::Decision { lease, minted, .. } = decided {
+                if let Some(leased) = lease {
+                    self.hand.given_up(&leased, abandoned);
+                }
+                if let Some(ticket) = minted {
+                    self.hand.unheard(ticket);
+                }
             }
         }
         if dropped != 0 {
@@ -579,14 +616,15 @@ where
         // The gateway's frames, without waiting, until one is the reader's
         // own to answer. A place one of them takes is polled for its end
         // before the stream sleeps. The side is asked where it woke the
-        // stream, or where a poll left it with a frame unread.
+        // stream, where a poll left it with a frame unread, or where the
+        // runtime's budget refused it.
         if this.inbound.is_some() && this.frames.due() {
-            this.frames.slept = false;
+            this.frames.not_pending();
             while this.own.is_none() {
                 let Some(inbound) = this.inbound.as_mut() else {
                     break;
                 };
-                let mut side = Context::from_waker(&this.frames.waker);
+                let mut side = this.frames.context();
                 match Pin::new(inbound).poll_next(&mut side) {
                     Poll::Pending => {
                         this.frames.left_pending();
@@ -608,19 +646,19 @@ where
         // own, and its budget runs: it leaves first. The reader's answer
         // waits, and no further frame is read while it does, so a run of
         // requests answered here never holds a decision back. The queue is
-        // asked where its side woke the stream, or where its last poll
-        // found an answer.
+        // asked where its side woke the stream, where its last poll found
+        // an answer, or where the runtime's budget refused it.
         if this.answers.due() {
-            let mut side = Context::from_waker(&this.answers.waker);
+            let mut side = this.answers.context();
             match this.decided.poll_recv(&mut side) {
                 Poll::Ready(Some(decided)) => {
-                    this.answers.slept = false;
+                    this.answers.not_pending();
                     this.deciding -= 1;
                     let answer = this.fenced(decided);
                     return this.leave(answer, true);
                 }
                 // The stream holds a sender of its own: the queue has no end.
-                Poll::Ready(None) => this.answers.slept = false,
+                Poll::Ready(None) => this.answers.not_pending(),
                 Poll::Pending => this.answers.left_pending(),
             }
         }

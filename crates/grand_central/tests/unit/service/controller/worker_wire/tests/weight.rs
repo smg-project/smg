@@ -2,6 +2,7 @@
 //! bounds a row and a page of rows are held to.
 
 use super::*;
+use crate::store::HttpVersion;
 
 #[test]
 fn a_row_at_its_bound_is_taken_and_one_byte_over_is_refused_whole() {
@@ -130,6 +131,7 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
             host_pipeline: true,
             window: u32::MAX,
             decoding: u8::MAX,
+            realtime: false,
         },
         ..widest.clone()
     };
@@ -220,6 +222,21 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
     assert_eq!(
         charged(&waiting) - charged(&ranked),
         WorkerFacts::DRAIN_WINDOW
+    );
+    // The same row again where its worker answered an HTTP version: the
+    // store charges the wire's number, and the measure adds it where the
+    // row states one.
+    let answered = WorkerFacts {
+        http_version: HttpVersion::Http2,
+        ..waiting.clone()
+    };
+    assert_eq!(
+        numeric(&answered) - numeric(&waiting),
+        WorkerFacts::HTTP_VERSION
+    );
+    assert_eq!(
+        charged(&answered) - charged(&waiting),
+        WorkerFacts::HTTP_VERSION
     );
 
     let makers = [

@@ -5,28 +5,13 @@
 //! The engine holds, for each such binding and each profile the binding
 //! could name, the document in force with that binding's `profile` written
 //! as that profile ([`InForce::named`]). The request is placed under that
-//! document by the road [`InProcess::place`] takes, behind what that
-//! document has a single request asked first, its own word. So every step
-//! of its decision reads one profile, and its facts are made by the named
-//! profile's word. Its sessions rule, the sources of its routing value,
-//! its overload block and its shadow are the binding's. The binding's
-//! canary is left out of that document: the named profile decides every
-//! request that names it.
+//! document by the road [`InProcess::place`] takes, so every step of its
+//! decision reads one profile. Those documents share the stage objects and
+//! the session table of the document in force.
 //!
-//! Those documents share the stage objects and the session table of the
-//! document in force. A profile decides with what its stages hold, whichever
-//! request names it, and a key keeps its pins under either.
-//!
-//! One name speaks for both sides of a pair: the document held for it
-//! writes the name on the binding's prefill side and on its decode side.
-//! A request that names the profile of one side is decided by that profile
-//! on both, and no request names one side alone. The encode side of `epd`
-//! stays the binding's: the name says nothing of a request's items.
-//!
-//! A pair is decided more than once, so its placement keeps the name, by
-//! the name's number in the process. A decode decided again
-//! ([`Placement::decode_again`]) is decided under the document that the
-//! one in force at that call holds for the name.
+//! One name speaks for both sides of a pair. A pair is decided more than
+//! once ([`Placement::decode_again`]), so its placement keeps the name, by
+//! the name's number in the process.
 //!
 //! [`InForce::named`]: crate::engine::in_process::document::InForce::named
 
@@ -35,7 +20,10 @@ use crate::{
     engine::{
         decision::PROFILE_OVERRIDE,
         decision_engine::DecisionRefused,
-        in_process::{document::InForce, lists::LentList},
+        in_process::{
+            document::{InForce, Nameable},
+            lists::LentList,
+        },
         InProcess, WorkerLists,
     },
     tracking::Placement,
@@ -59,10 +47,9 @@ impl InProcess {
     ///   request.
     /// - A request over a pair's two lists, or an encode request's three,
     ///   is decided by the named profile on its prefill side and on its
-    ///   decode side: as the document in force would decide it with both
-    ///   sides of the binding written as the named one. So is one that
-    ///   names the profile of one side. An encode request's encoders are
-    ///   picked by the binding's own encode side.
+    ///   decode side. So is one that names the profile of one side. An
+    ///   encode request's encoders are picked by the binding's own encode
+    ///   side.
     /// - Under a binding that does not say so, the name is ignored: the
     ///   request is placed as [`Self::place`] places it. `locked` is a
     ///   binding's default.
@@ -70,16 +57,11 @@ impl InProcess {
     ///   name is empty and one no binding takes. A pair's binding has an
     ///   own profile where both of its sides hold one. The binding's
     ///   canary draws its share of these, as of any request
-    ///   [`Self::place`] places.
+    ///   [`Self::place`] places. A pair that names its binding's own
+    ///   profile is placed so too, and its placement keeps the name.
     /// - Under a document a binding of which matches by a fact of the
     ///   request, the binding whose word counts is the one that takes the
-    ///   request: the first in the document's order that names its model
-    ///   and its phase and whose every field holds for it. Where no one
-    ///   binding answers for the request's model, the call finds that
-    ///   binding ahead of the decision, by what a match reads of the
-    ///   request: no request is made for it. It looks only under a
-    ///   document a binding of which says the word: under any other the
-    ///   name is ignored.
+    ///   request.
     ///
     /// The call reads the document in force once. The name is looked up in
     /// that document, and the request is decided under it. A document put
@@ -93,16 +75,13 @@ impl InProcess {
     ///
     /// A pair's placement keeps the name. Its decode decided again
     /// ([`Placement::decode_again`]) is decided by the profile of that
-    /// name too, under the document in force at that call, and the caller
-    /// hands the name no second time.
+    /// name too, under the document in force at that call. The caller
+    /// hands the name no second time. The name of the binding's own
+    /// profile is kept alike: a later document may write another profile
+    /// on that binding, and the decode decided again goes by the name.
     ///
-    /// A list has a value under each document that reads it. This call
-    /// reads each list under the document in force first, so that
-    /// document's value stays the first in the list's cell, where
-    /// [`Self::place`] finds it at one compare. A pair's decode decided
-    /// again does the same over the two lists its caller hands that call.
-    /// The named profile's document makes its own value once, at its
-    /// first request over the list, as a document put in force does.
+    /// The named profile's document makes its own value of a list once, at
+    /// its first request over the list, as a document put in force does.
     ///
     /// # Errors
     ///
@@ -115,8 +94,10 @@ impl InProcess {
     /// validator would refuse the document with the binding's `profile`
     /// written so: both sides of a pair's. The request takes the profile
     /// it names or none. So is a pair whose name the process has no number
-    /// left for: its placement keeps the name by that number, and the
-    /// process numbers 65,535 distinct names a request may name.
+    /// left for: its placement keeps the name by that number. The process
+    /// numbers 65,535 distinct names a request may name. A pair that names
+    /// its binding's own profile is placed there all the same, and keeps
+    /// no name.
     pub fn place_overriding<'a>(
         &'static self,
         request: &PlaceRequest<'a>,
@@ -136,31 +117,21 @@ impl InProcess {
             return self.place(request);
         }
         let document = self.in_force();
-        let engine = document.spec.engine();
-        let binding = match engine.binding_position(request.model, request.phase()) {
-            // No one binding answers for a model whose first binding asks a
-            // fact of the request: the request's own is found by the request.
-            // It is looked up under a document a binding of which says the
-            // word. Under any other the name is ignored, whichever binding
-            // takes the request.
-            None if engine.names_any() && engine.matches_requests() => {
-                self.taker_of(&document, request)?
-            }
-            found => found,
-        };
-        let named = match binding.map(|binding| document.named(binding, profile)) {
-            Some(Ok(named)) => named,
-            Some(Err(_)) => return Err(declined(PROFILE_OVERRIDE)),
-            None => None,
-        };
+        let named = self.named_under(&document, request, profile)?;
         let (decides, kept) = match named {
-            // No binding takes the request, its binding is locked, or it
-            // names the binding's own profile: the document read above
-            // decides it, by the road [`Self::place`] takes under that
-            // document. A second read could find another document in
-            // force, whose binding names another profile.
+            // No binding takes the request, or its binding is locked: the
+            // document read above decides it, by the road [`Self::place`]
+            // takes under that document. A second read could find another
+            // document in force, whose binding names another profile.
             None => (&*document, None),
-            Some((named, number)) => {
+            // The binding's own profile: the document read above decides
+            // it too. A pair's placement keeps the name all the same: a
+            // document put in force behind this call may write another
+            // profile on that binding, and the pair's later decision goes
+            // by the name. A name with no number is kept nowhere: that
+            // decision then goes by the document in force at its call.
+            Some((None, number)) => (&*document, number.filter(|_| pair.is_some())),
+            Some((Some(named), number)) => {
                 // A pair's later decision goes by the name its placement
                 // keeps, so a pair whose name has no number is declined.
                 // No later decision of a single request reads the name.
@@ -181,13 +152,62 @@ impl InProcess {
         Ok(placement)
     }
 
+    /// What decides `request`, which names `profile`, under `document`:
+    /// the document held for the name, beside the name's number
+    /// ([`InForce::named`]). The name of the binding's own profile answers
+    /// its number and no document: `document` itself decides. `None` where
+    /// `document` decides and the name counts for nothing: no binding
+    /// takes the request, or its binding is locked. The binding whose word
+    /// counts is the one that takes the request ([`Self::naming_binding`]).
+    ///
+    /// # Errors
+    ///
+    /// The request's decline under [`PROFILE_OVERRIDE`], where its binding
+    /// says `override: allowed` and cannot take the name. What the lookup
+    /// of the request's binding was refused for, under the engine's catch.
+    #[inline]
+    pub(super) fn named_under<'d>(
+        &'static self,
+        document: &'d InForce,
+        request: &PlaceRequest<'_>,
+        profile: &[u8],
+    ) -> Result<Option<Nameable<'d>>, Unplaced> {
+        let binding = self.naming_binding(document, request)?;
+        match binding.map(|binding| document.named(binding, profile)) {
+            Some(Ok(named)) => Ok(named),
+            Some(Err(_)) => Err(declined(PROFILE_OVERRIDE)),
+            None => Ok(None),
+        }
+    }
+
+    /// The place of the binding whose word counts for a name `request`
+    /// states under `document`: the one that takes the request
+    /// ([`Self::named_under`]). A pair its controller placed reads its
+    /// name's number under that binding too, the binding's own profile's
+    /// among them ([`InForce::named`]). Where no one binding answers for the
+    /// request's model, the binding is found by the request's facts
+    /// ([`Self::taker_of`]). That lookup is made only under a document that
+    /// matches by a fact of a request and lets one name its profile.
+    #[inline]
+    pub(super) fn naming_binding(
+        &'static self,
+        document: &InForce,
+        request: &PlaceRequest<'_>,
+    ) -> Result<Option<u32>, Unplaced> {
+        let engine = document.spec.engine();
+        match engine.binding_position(request.model, request.phase()) {
+            None if engine.names_any() && engine.matches_requests() => {
+                self.taker_of(document, request)
+            }
+            found => Ok(found),
+        }
+    }
+
     /// Reads each of `lists` under `document`, the one in force, ahead of
     /// a decision under a document it holds for a name. So the value a
     /// list's cell took first stays the document in force's, where
-    /// [`Self::place`] finds it at one compare, whichever call of a named
-    /// request is the first to ask a list: its first, or a pair's decode
-    /// decided again over lists no call has read. The fill of a list's
-    /// cell stands under the engine's catch, as a decision's does.
+    /// [`Self::place`] finds it at one compare. The fill of a list's cell
+    /// stands under the engine's catch, as a decision's does.
     #[inline]
     pub(super) fn in_force_first<'a>(
         &self,
@@ -205,15 +225,15 @@ impl InProcess {
 
     /// The place of the binding that takes `request` under `document`, by
     /// what a binding's match reads of the request
-    /// ([`Engine::binding_position_of`]): the lookup of a request whose
-    /// model's first binding asks a fact of it. Those facts are stated as
-    /// the request's making states them (`Made::matched`), under the
-    /// engine's catch: the view's headers are read off the request here.
-    /// No request is made for the lookup.
+    /// ([`Engine::binding_position_of`]). It is the lookup of a request
+    /// whose model's first binding asks a fact of it. Those facts are
+    /// stated as the request's making states them (`Made::matched`), under
+    /// the engine's catch: the view's headers are read off the request
+    /// here. No request is made for the lookup.
     ///
     /// The request's decision finds its binding again, under the document
     /// held for the name. The two findings agree: the two documents differ
-    /// in that one binding's profile alone, and a binding's match reads the
+    /// in that one binding's profile alone. A binding's match reads the
     /// prompt's size, the tenant, the band and a header of the view, none
     /// of which a profile makes.
     ///
@@ -226,10 +246,23 @@ impl InProcess {
         request: &PlaceRequest<'_>,
     ) -> Result<Option<u32>, Unplaced> {
         let maker = Made::new(self, request, &[]);
-        let found = self.caught(|| {
-            let (engine, phase) = (document.spec.engine(), request.phase());
-            Ok(engine.binding_position_of(&maker.matched(&document.spec), phase))
-        });
+        let found = self.taker_by(document, &maker);
         found.map_err(Unplaced::Refused)
+    }
+
+    /// [`Self::taker_of`] for a call that holds its request's maker: the
+    /// facts are stated off `maker`, under the engine's catch. A pair's
+    /// decode decided again finds its request's binding so
+    /// (`Self::decode_named`), as the pair's first call found it.
+    pub(super) fn taker_by(
+        &self,
+        document: &InForce,
+        maker: &Made<'_, '_>,
+    ) -> Result<Option<u32>, DecisionRefused> {
+        self.caught(|| {
+            let facts = maker.matched(&document.spec);
+            let engine = document.spec.engine();
+            Ok(engine.binding_position_of(&facts, facts.phase))
+        })
     }
 }

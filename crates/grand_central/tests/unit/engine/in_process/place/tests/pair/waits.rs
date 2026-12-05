@@ -4,7 +4,9 @@
 //! placing module's `goes_to_the_rule`), and the call's next decision is
 //! made among the workers the rule takes. A pair that names a worker has
 //! its rule asked where it is counted, and its cases stand with the named
-//! pair's.
+//! pair's. Under a picker that takes turns the rule is asked ahead of the
+//! first decision: where it takes a worker of each list that decision's
+//! wait answers the call, and no second one is made.
 //!
 //! The classic router counts a prefill only while the route's filter takes
 //! it, refuses for the prefill's role where none is left, and reads the
@@ -12,7 +14,7 @@
 //! (`model_gateway/src/routers/common/placement.rs:3469-3472`, `:3522-3540`
 //! and `:3597-3607` on main `9db3fdac9`).
 
-use super::*;
+use super::{turns::turning, *};
 
 /// A pair's host whose prefills have room or stand at their admission
 /// limit, and that counts its reads of a prefill's limit. A decision asks
@@ -75,13 +77,25 @@ const RULED: Unplaced = Unplaced::Shed {
     side: None,
 };
 
-/// What a call answers over one prefill at its admission limit beside one
-/// open decode, how often its decisions read that prefill's limit, and how
-/// often its rule was asked of a worker. The rule takes `takes`, and
-/// `None` states no rule. The request states `stated` beside it. Nothing
-/// is issued, and the engine counts no fault.
+/// [`waiting_under`] a picker that keeps no order on both sides
+/// ([`paired`]): no call is held ahead. Nothing is issued.
 fn waiting(takes: Option<Takes>, stated: Stated) -> (Option<Unplaced>, u32, u32) {
     let (engine, heard) = paired(false);
+    let answered = waiting_under(engine, takes, stated);
+    assert!(said(&heard).is_empty(), "nothing issued");
+    answered
+}
+
+/// What a call of `engine` answers over one prefill at its admission limit
+/// beside one open decode, how often its decisions read that prefill's
+/// limit, and how often its rule was asked of a worker. The rule takes
+/// `takes`, and `None` states no rule. The request states `stated` beside
+/// it. The engine counts no fault.
+fn waiting_under(
+    engine: &'static InProcess,
+    takes: Option<Takes>,
+    stated: Stated,
+) -> (Option<Unplaced>, u32, u32) {
     let mut lists = Lists::of(1, 1);
     let seeing = |list: &Arc<[Arc<dyn Worker>]>| {
         PublishedList::with_facts(Arc::clone(list), |_| FixedFacts {
@@ -117,7 +131,6 @@ fn waiting(takes: Option<Takes>, stated: Stated) -> (Option<Unplaced>, u32, u32)
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &limit)))
     };
     let answer = engine.place(&request).err();
-    assert!(said(&heard).is_empty(), "nothing issued");
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
     (answer, limit.read.get(), asks.get())
 }
@@ -155,6 +168,39 @@ fn a_pair_whose_rule_takes_its_full_prefill_waits_behind_a_second_decision() {
     let waits = Some(Unplaced::PrefillsFull);
     assert_eq!(waiting(Some(Takes::Both), Stated::Plain), (waits, 2, 2));
     assert_eq!(waiting(None, Stated::Plain), (waits, 1, 0), "no rule");
+}
+
+/// A pair held ahead to the workers its rule takes waits behind its first
+/// decision. Under round robin on both sides the rule is asked of both
+/// lists ahead of that decision, once a worker, and takes both: the
+/// decision is made among the rule's workers and says the wait, which
+/// answers the call. One decision reads the prefill's limit, where a
+/// picker that keeps no order makes two
+/// ([`a_pair_whose_rule_takes_its_full_prefill_waits_behind_a_second_decision`]),
+/// and the rule is asked no second time. A hard demand every worker meets
+/// and a retry that tried the prefill wait so too.
+///
+/// Where the rule takes no worker of a list nothing is held, and the call
+/// asks as under a picker that keeps no order, behind the rule's calls
+/// ahead: one that refuses the prefill is asked of it twice and of no
+/// decode, and one that takes no decode is asked of both workers twice.
+/// Under no rule the call makes one decision and asks none.
+#[test]
+fn a_pair_held_ahead_waits_behind_its_first_decision() {
+    let waits = Some(Unplaced::PrefillsFull);
+    let held = |takes, stated| waiting_under(turning(), takes, stated);
+    assert_eq!(held(Some(Takes::Both), Stated::Plain), (waits, 1, 2));
+    assert_eq!(held(Some(Takes::Both), Stated::Demand), (waits, 1, 2));
+    assert_eq!(held(Some(Takes::Both), Stated::Retry), (waits, 1, 2));
+    assert_eq!(
+        held(Some(Takes::Decode), Stated::Plain),
+        (Some(RULED), 1, 2)
+    );
+    assert_eq!(
+        held(Some(Takes::Prefill), Stated::Plain),
+        (Some(RULED), 2, 4)
+    );
+    assert_eq!(held(None, Stated::Plain), (waits, 1, 0), "no rule");
 }
 
 /// A rule that takes the full prefill and no decode sheds the request under

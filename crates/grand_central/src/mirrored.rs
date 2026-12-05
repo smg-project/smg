@@ -72,6 +72,7 @@ pub fn outcome() -> &'static [&'static str] {
             tokens_in,
             tokens_out,
             duration_micros,
+            tokens_cached,
         }
     )
 }
@@ -221,10 +222,10 @@ pub fn request_facts() -> &'static [&'static str] {
             model_fingerprint,
             signal_cells,
             client_key,
+            session_key_from_rid,
             ring,
             ring_positions,
             decode_ring_positions,
-            session_key_from_rid,
         }
     )
 }
@@ -266,7 +267,8 @@ pub fn constraints() -> &'static [&'static str] {
             stalled,
             held,
             places,
-            target_worker
+            target_worker,
+            counted
         }
     )
 }

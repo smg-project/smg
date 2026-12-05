@@ -267,7 +267,7 @@ impl RequestMaker for Asks<'_> {
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         self.keyed.set(self.keyed.get() + 1);
         let tokens = Cow::Borrowed(self.key?);
-        Some(TokenKey { tokens, marker: 0 })
+        Some(TokenKey::of(tokens, 0))
     }
 
     fn text_key(&self) -> Option<TextKey<'_>> {
@@ -494,7 +494,7 @@ fn a_refused_turn_falls_to_the_kept_workers_rotation_at_every_size() {
 /// of `shape`: that many ranks of one data-parallel engine in their
 /// order, or a worker that registered no rank for a `1`. Beside it,
 /// each worker's engine by its place in the list.
-fn engines(shape: &[usize]) -> (Arc<[Arc<dyn Worker>]>, Vec<usize>) {
+pub(crate) fn engines(shape: &[usize]) -> (Arc<[Arc<dyn Worker>]>, Vec<usize>) {
     let address = |engine: usize| format!("http://engine-{engine}:8000");
     let rank = |engine: usize, rank: usize, size: usize| -> Arc<dyn Worker> {
         let worker = <BasicWorkerBuilder>::new(address(engine))
@@ -692,6 +692,7 @@ fn a_pinned_key_under_round_robin_goes_back_to_its_worker() {
                 tokens_in: 0,
                 tokens_out: 0,
                 duration_micros: 0,
+                tokens_cached: 0,
             },
             now,
         );
@@ -899,6 +900,7 @@ fn the_default_policy_follows_a_sessions_pin_by_one_record() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -1016,6 +1018,7 @@ fn a_retrys_followed_pin_is_recorded_by_the_rules_word() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -1206,6 +1209,7 @@ fn a_request_its_sessions_rule_places_alone_is_recorded_by_the_rules_word() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -1746,6 +1750,97 @@ fn a_heads_holders_are_asked_the_test_of_the_requests_own_binding() {
     }
 }
 
+/// Under a host that reads holders by the profile, a head's holders are
+/// asked the test of the profile that decides the request, where that
+/// profile reads rows of its own ([`Engine::keeps_for`]). The document
+/// gives prompts of 4,096 tokens or more to the stock profile, and every
+/// other request to the profile with the room rule, later in the
+/// document: the first profile of the model has no such rule. A holder
+/// over the rule is passed for the first head's holder, which has room,
+/// as under a document of that one profile
+/// ([`a_head_a_soft_filter_alone_refuses_stands_where_the_filter_steps_aside`]).
+/// By the first profile's test the deepest head would stand, the pass
+/// would drop its holder, and the turn would go to a worker with no
+/// request in flight.
+///
+/// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
+#[test]
+fn a_heads_holders_are_asked_the_test_of_the_profile_whose_rows_they_are() {
+    let mut document = roomed_document();
+    let stock = hashed_document(None).profiles["cache_aware"].clone();
+    let roomed = document.profiles.insert("cache_aware".to_owned(), stock);
+    let roomed = roomed.expect("the profile with the room rule");
+    document.profiles.insert("roomed".to_owned(), roomed);
+    let rest = document.bindings[0].clone();
+    document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
+    assert!(document.bindings[0].matcher.prompt_tokens.is_some());
+    document.bindings.push(rest);
+    document.bindings[1].profile = Some("roomed".to_owned());
+    let sum = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
+    assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");
+    let (engine, _) = lending_map_of(spec);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let said: Vec<u32> = (0..256).collect();
+    let deep = sent_by_map(&engine, &members, &said, 0, None);
+    // Two hundred requests in flight leave the deep holder no room.
+    (0..200).for_each(|_| list[deep as usize].increment_load());
+    let other = sharing_the_first_head();
+    let shallow = sent_by_map(&engine, &members, &other, 2, None);
+    assert_ne!(shallow, deep);
+    (0..5).for_each(|_| list[shallow as usize].increment_load());
+    for seed in 0..8 {
+        let went = sent_by_map(&engine, &members, &said, seed, None);
+        assert_eq!(went, shallow, "seed {seed}: the holder that has room");
+    }
+}
+
+/// A model one of whose bindings names a shadow asks that test too. The
+/// form that runs the binding's shadow behind the request's decision says
+/// its requests are named their holders by the request, as the form
+/// without a shadow does ([`Engine::keeps_for`]). The document is that of
+/// [`a_heads_holders_are_asked_the_test_of_the_profile_whose_rows_they_are`],
+/// and its later binding names a shadow that reads no holder. The holder
+/// over the room rule is passed for the first head's holder all the same.
+///
+/// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
+#[test]
+fn a_heads_holders_are_asked_that_profiles_test_beside_a_shadow_too() {
+    let mut document = roomed_document();
+    let stock = hashed_document(None).profiles["cache_aware"].clone();
+    let roomed = document.profiles.insert("cache_aware".to_owned(), stock);
+    let roomed = roomed.expect("the profile with the room rule");
+    document.profiles.insert("roomed".to_owned(), roomed);
+    let plain = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
+    let plain = serde_json::from_str(plain).expect("a profile");
+    document.profiles.insert("plain".to_owned(), plain);
+    let rest = document.bindings[0].clone();
+    document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
+    assert!(document.bindings[0].matcher.prompt_tokens.is_some());
+    document.bindings.push(rest);
+    document.bindings[1].profile = Some("roomed".to_owned());
+    document.bindings[1].shadow = Some(ShadowSpec::Profile("plain".to_owned()));
+    let sum = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
+    assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");
+    let (engine, _) = lending_map_of(spec);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let said: Vec<u32> = (0..256).collect();
+    let deep = sent_by_map(&engine, &members, &said, 0, None);
+    // Two hundred requests in flight leave the deep holder no room.
+    (0..200).for_each(|_| list[deep as usize].increment_load());
+    let other = sharing_the_first_head();
+    let shallow = sent_by_map(&engine, &members, &other, 2, None);
+    assert_ne!(shallow, deep);
+    (0..5).for_each(|_| list[shallow as usize].increment_load());
+    for seed in 0..8 {
+        let went = sent_by_map(&engine, &members, &said, seed, None);
+        assert_eq!(went, shallow, "seed {seed}: the holder that has room");
+    }
+}
+
 /// A head whose holders a soft filter alone refuses is passed while
 /// another worker passes every filter, and stands where none does: the
 /// pass then lets the filter step aside ([`Engine::keeps_for`]). The
@@ -2269,6 +2364,67 @@ fn under_kv_pressure_a_hash_request_goes_by_load_and_is_still_written() {
     }
 }
 
+/// Between two holders of a conversation's deepest head a turn goes to the
+/// one with the least expected wait, whatever overlap decay the settings
+/// name: beside a hash index the settings write no decay, so a decay of
+/// 0.01 and of 1.0 decide as none does. The quick holder waits on 10,000
+/// tokens at 100,000 a second, a tenth of a second. The slow one waits on
+/// 2,000 at 1,000 a second, two seconds: the shorter backlog, which a
+/// decay written into the stage would rank first. The classic policy's
+/// hash decision reads no decay: it picks among the live holders of the
+/// deepest boundary by expected wait (`select_worker_hash` and
+/// `select_final_from_affinity`, model_gateway/src/policies/cache_aware.rs).
+#[test]
+fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_decay() {
+    use crate::document::routing_settings::{PolicySettings, RoutingSettings};
+    for decay in [0.0, 0.01, 1.0] {
+        let mut policy = PolicySettings::of_label("cache_aware").expect("a policy of that name");
+        if let PolicySettings::CacheAware {
+            overlap_decay,
+            cache_index,
+            cache_boundaries,
+            ..
+        } = &mut policy
+        {
+            *overlap_decay = decay;
+            *cache_index = IndexKind::Hash;
+            *cache_boundaries = vec![256];
+        }
+        let settings = RoutingSettings {
+            policy,
+            ..RoutingSettings::default()
+        };
+        let mut document = settings.policy_document().expect("the settings translate");
+        document.generation = 1;
+        let (engine, _map) = lending_under(&document);
+        let list = pool(4);
+        let members = PublishedList::new(Arc::clone(&list));
+        // Every send is decided at one instant: a holder's lifetime is
+        // counted from it, whatever the pace of the test's run.
+        let now = Instant::now();
+        let (said, holders) = holders_of_one_head(&engine, &list, 2, now);
+        let (quick, slow) = (holders[0], holders[1]);
+        let reports = || {
+            let reports = (0..4_u32).map(|at| {
+                let (queued, rate) = if at == quick {
+                    (10_000, 100_000.0)
+                } else if at == slow {
+                    (2_000, 1_000.0)
+                } else {
+                    (50_000, 1_000.0)
+                };
+                let url = format!("http://worker-{at}:8000");
+                (url, one_rank_load(queued, 0.1, rate))
+            });
+            LoadSnapshot::from_loads_for_test(reports.collect())
+        };
+        for seed in 0..8 {
+            let went = sent_by_map_at(&engine, &members, &said, seed, Some(reports()), now);
+            assert_eq!(went, quick, "a decay of {decay}, seed {seed}");
+        }
+    }
+}
+
 /// A conversation its host holds as text goes back to its worker by the
 /// host's string tree, however long it grows and whatever a turn's seed,
 /// as a tokenized one does by the token tree
@@ -2592,6 +2748,7 @@ fn served(engine: &InProcess, asks: &Asks<'_>, now: Instant) -> Target {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     guard.completed(&outcome, now);
     target

@@ -13,7 +13,10 @@
 //!
 //! [`Pattern::new`]: super::Pattern::new
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+};
 
 use super::{Escape, Look, Node, Other, Quantifier, Set};
 use crate::py;
@@ -81,6 +84,29 @@ const MEANINGFUL: [(u32, char); 9] = [
 /// tree, recurses once per level; a template from a model's
 /// `tokenizer_config.json` must not be able to overflow the stack.
 const MAX_GROUP_DEPTH: usize = 100;
+
+/// The group names a lookup finds by a walk of the list. The names behind
+/// them stand in a map, so that no lookup walks more names than these.
+pub(crate) const WALKED_NAMES: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// The steps the reader took to find group names, one a name of the list
+    /// it compared and one a search of the map: for a test to count.
+    pub(crate) static NAME_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The characters the reader passed to read group names, and one for
+    /// each place of a table it made for them: for a test to count.
+    pub(crate) static NAME_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The searches the reader made for a group number that holds no name, one
+    /// a new group name: for a test to count.
+    pub(crate) static NUMBER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One step of a name lookup, counted in tests alone.
+fn name_step() {
+    #[cfg(test)]
+    NAME_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
 
 /// The 14 POSIX class names, as `standardise_name` writes them.
 const POSIX_NAMES: [&str; 14] = [
@@ -187,8 +213,11 @@ struct Reader {
     group_count: usize,
     /// `group_index`: name to number, in the order names are first used.
     group_index: Vec<(String, usize)>,
-    /// `group_name`: number to name.
-    group_name: HashMap<usize, String>,
+    /// The pairs of `group_index` behind its first `WALKED_NAMES`, by name.
+    group_by_name: BTreeMap<String, usize>,
+    /// The group numbers that hold a name, as runs of neighbours: the first
+    /// number of a run to its last.
+    named_runs: BTreeMap<usize, usize>,
     open_groups: Vec<usize>,
     open_group_count: HashMap<usize, usize>,
     /// Names and numbers to resolve at the end. A backreference's node holds
@@ -196,6 +225,13 @@ struct Reader {
     references: Vec<(Reference, String)>,
     flags_used: String,
     depth: usize,
+    /// Per kind of name scan (plain, verbose): for each place, whether a
+    /// name that goes on there holds a character outside ASCII. Made at the
+    /// second name that is refused.
+    outside_ascii: [Option<Vec<bool>>; 2],
+    /// Per kind of name scan: whether a name was refused; the first is read
+    /// on to its closing mark.
+    name_refused: [bool; 2],
 }
 
 impl Reader {
@@ -208,12 +244,15 @@ impl Reader {
             global_flags,
             group_count: 0,
             group_index: Vec::new(),
-            group_name: HashMap::new(),
+            group_by_name: BTreeMap::new(),
+            named_runs: BTreeMap::new(),
             open_groups: Vec::new(),
             open_group_count: HashMap::new(),
             references: Vec::new(),
             flags_used: String::new(),
             depth: 0,
+            outside_ascii: [None, None],
+            name_refused: [false; 2],
         }
     }
 
@@ -786,15 +825,25 @@ impl Reader {
         let group = match known {
             Some(group) => group,
             None => {
-                loop {
-                    self.group_count += 1;
-                    if name.is_none() || !self.group_name.contains_key(&self.group_count) {
-                        break;
-                    }
-                }
+                self.group_count += 1;
                 if let Some(name) = name {
+                    #[cfg(test)]
+                    NUMBER_STEPS.with(|steps| steps.set(steps.get() + 1));
+                    // The count moves past the numbers that hold a name by
+                    // their run: a branch-reset group sets it back for every
+                    // branch, and a walk would pass each of them again.
+                    let from = self.group_count;
+                    let (first, number) = match self.named_runs.range(..=from).next_back() {
+                        Some((&first, &last)) if last + 1 >= from => (first, from.max(last + 1)),
+                        _ => (from, from),
+                    };
+                    let last = self.named_runs.remove(&(number + 1)).unwrap_or(number);
+                    self.named_runs.insert(first, last);
+                    self.group_count = number;
+                    if self.group_index.len() >= WALKED_NAMES {
+                        self.group_by_name.insert(name.to_owned(), self.group_count);
+                    }
                     self.group_index.push((name.to_owned(), self.group_count));
-                    self.group_name.insert(self.group_count, name.to_owned());
                 }
                 self.group_count
             }
@@ -812,8 +861,14 @@ impl Reader {
     fn group_number(&self, name: &str) -> Option<usize> {
         self.group_index
             .iter()
+            .take(WALKED_NAMES)
+            .inspect(|_| name_step())
             .find(|(n, _)| n == name)
             .map(|&(_, g)| g)
+            .or_else(|| {
+                name_step();
+                self.group_by_name.get(name).copied()
+            })
     }
 
     /// `Info.is_open_group` (version 0).
@@ -828,29 +883,75 @@ impl Reader {
 
     /// `parse_name`. Names outside ASCII are not read: Python's
     /// `str.isidentifier` and `str.isdigit` would need Unicode tables.
+    ///
+    /// The scan ends at the first character no name holds. Where that is not
+    /// the closing mark the name is refused whatever stands behind it: the
+    /// first such name is read on to the closing mark for its refusal and
+    /// every later one finds it in `outside_ascii`, so the refused names of a
+    /// pattern read a number of characters bound by its length.
     fn name(&mut self, allow_numeric: bool) -> Read<String> {
-        let name = self.get_while(|c| c != ')' && c != '>', false);
+        let ignore = self.ignore_space;
+        #[cfg(test)]
+        let start = self.pos;
+        let mut name = String::new();
+        let (at, stop) = loop {
+            let at = self.skip(self.pos, ignore);
+            match self.chars.get(at) {
+                Some(&c) if c.is_ascii_alphanumeric() || c == '_' => {
+                    name.push(c);
+                    self.pos = at + 1;
+                }
+                stop => break (at, stop.copied()),
+            }
+        };
+        self.pos = at;
+        #[cfg(test)]
+        NAME_CHARS.with(|passed| passed.set(passed.get() + at - start));
+        if !matches!(stop, None | Some(')' | '>')) {
+            let kind = usize::from(ignore);
+            let outside = if self.name_refused[kind] {
+                self.outside_ascii[kind]
+                    .get_or_insert_with(|| names_outside_ascii(&self.chars, ignore))[at]
+            } else {
+                self.name_refused[kind] = true;
+                self.name_outside_ascii(at, ignore)
+            };
+            return if outside {
+                Err(ReadError::NotRead("a group name outside ASCII"))
+            } else {
+                syntax("bad character in group name")
+            };
+        }
         if name.is_empty() {
             return syntax("missing group name");
-        }
-        if !name.is_ascii() {
-            return Err(ReadError::NotRead("a group name outside ASCII"));
         }
         let valid = if name.bytes().all(|b| b.is_ascii_digit()) {
             // A number names a group from 1.
             allow_numeric && name.bytes().any(|b| b != b'0')
         } else {
-            let mut bytes = name.bytes();
-            bytes
-                .next()
-                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            !name.starts_with(|c: char| c.is_ascii_digit())
         };
         if valid {
             Ok(name)
         } else {
             syntax("bad character in group name")
         }
+    }
+
+    /// Whether the scan of `parse_name` passes a character outside ASCII from
+    /// `from` before it ends at a closing mark or at the end of the pattern:
+    /// what `names_outside_ascii` answers for one place.
+    fn name_outside_ascii(&self, from: usize, ignore: bool) -> bool {
+        let mut at = self.skip(from, ignore);
+        while let Some(&c) = self.chars.get(at) {
+            if c == ')' || c == '>' || !c.is_ascii() {
+                break;
+            }
+            at = self.skip(at + 1, ignore);
+        }
+        #[cfg(test)]
+        NAME_CHARS.with(|passed| passed.set(passed.get() + at - from));
+        self.chars.get(at).is_some_and(|c| !c.is_ascii())
     }
 
     /// A name or number resolved at the end; returns its index.
@@ -1546,6 +1647,31 @@ fn mark_optional(node: &Node, optional: bool, out: &mut [bool]) {
         Node::Around { node, .. } => mark_optional(node, true, out),
         Node::One(_) | Node::Look(_) | Node::Backref(_) => {}
     }
+}
+
+/// For each place of a pattern, whether the scan of `parse_name` would pass
+/// a character outside ASCII from there before it ends at a closing mark or
+/// at the end of the pattern; `ignore` as in `Reader::skip`.
+fn names_outside_ascii(chars: &[char], ignore: bool) -> Vec<bool> {
+    let mut outside = vec![false; chars.len() + 1];
+    #[cfg(test)]
+    NAME_CHARS.with(|passed| passed.set(passed.get() + outside.len()));
+    let mut line_end = chars.len();
+    for (at, &c) in chars.iter().enumerate().rev() {
+        if c == '\n' {
+            line_end = at;
+        }
+        outside[at] = if ignore && py::is_space(c) {
+            outside[at + 1]
+        } else if ignore && c == '#' {
+            outside[line_end]
+        } else if c == ')' || c == '>' {
+            false
+        } else {
+            !c.is_ascii() || outside[at + 1]
+        };
+    }
+    outside
 }
 
 fn is_octal_digit(c: char) -> bool {

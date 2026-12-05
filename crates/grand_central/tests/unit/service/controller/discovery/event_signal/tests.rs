@@ -272,7 +272,7 @@ impl Bed {
     }
 
     fn row(&self, url: &str) -> WorkerRow {
-        self.store.by_key(url).expect("the row stands")
+        self.objects.read_row_under(url).expect("the row stands")
     }
 
     /// Whether the row under `url` asks for its engine's cache events.
@@ -485,7 +485,7 @@ fn enter(store: &MemoryStore, name: &str, generation: u64) {
 }
 
 fn relabel(objects: &Objects<Members>, store: &MemoryStore, url: &str, value: &str) {
-    let standing = store.by_key(url).expect("the row stands");
+    let standing = objects.read_row_under(url).expect("the row stands");
     let mut facts = standing.facts;
     facts.labels.insert("tier".to_owned(), value.to_owned());
     let patched = objects.upsert(store, facts, standing.maker);

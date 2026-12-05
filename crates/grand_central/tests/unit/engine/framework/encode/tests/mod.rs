@@ -25,6 +25,8 @@ use crate::{
 };
 
 mod bound_families;
+mod by_request;
+mod canary;
 mod item_placement;
 mod lent_rings;
 mod masks;

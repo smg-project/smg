@@ -60,6 +60,17 @@
         "minLength": 1
       }
     },
+    "admissions": {
+      "description": "The admissions the document's bindings name, by name: a name is\nwritten as a signal's. At most 16. One name with a line is one\nhold.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Admission"
+      },
+      "maxProperties": 16,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,62}$"
+      }
+    },
     "plans": {
       "description": "The plans' rules.",
       "$ref": "#/$defs/PlansSpec"
@@ -1304,6 +1315,239 @@
         "temperature"
       ]
     },
+    "Admission": {
+      "description": "An admission of a document's `admissions`, which its bindings name: a\nhold, a list of limits, or both. With a line it is a hold: it keeps one\ncap in a host, and one order and its lines' sums for each model. An\nadmission that is off, and one that no binding names, is checked for\nits shape and does nothing.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "The switch v1 reserved (default `false`).",
+          "type": "boolean"
+        },
+        "mode": {
+          "description": "Whether the admission holds, or judges and counts alone (default\n`log-only`). A word of the hold: an admission with no line leaves\nit at its default.",
+          "$ref": "#/$defs/AdmissionMode"
+        },
+        "priority": {
+          "description": "The bands the admission may hold: `min` and `max`, both inclusive\n(default `{ max: -1 }`, every band under 0). A word of the hold: an\nadmission with no line leaves it at its default.",
+          "$ref": "#/$defs/Bounds_for_int32"
+        },
+        "lines": {
+          "description": "The pressure lines of the hold: at most 4. An admission with no\nline holds no request, and one that is on then states a limit.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AdmissionLine"
+          },
+          "maxItems": 4
+        },
+        "queue_timeout_ms": {
+          "description": "The longest a ticket waits, from its issue, in milliseconds: from 1\nto 3599999. An admission with a line that leaves it out is refused,\nand so is one with no line that writes it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 3599999
+        },
+        "queue_size": {
+          "description": "The most tickets the admission holds in one host: from 1 to 65535.\nAn admission with a line that leaves it out is refused, and so is\none with no line that writes it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "retry_after_s": {
+          "description": "The range a refusal's retry hint is drawn from, in seconds: `min`\nand `max`, each from 1 to 65535, `min` at or under `max`. An\nadmission with a line that leaves it out is refused, and so is one\nwith no line that writes it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Bounds_for_uint16"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "share": {
+          "description": "The part of a line's room and of a limit's budget one host may\nuse, where several hosts decide alone: above 0, at most 1 (default\n1).",
+          "type": "number",
+          "format": "double",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "limits": {
+          "description": "The limits: at most 4, each a budget for a minute. A key with\nnothing under it, and an empty list, read as the key left out.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/AdmissionLimit"
+          },
+          "maxItems": 4
+        }
+      },
+      "additionalProperties": false
+    },
+    "AdmissionMode": {
+      "description": "How an admission treats a request of a band it may hold, and how one of\nits limits treats a request over its budget.",
+      "oneOf": [
+        {
+          "description": "The admission judges each request and counts what it would hold. A\nlimit judges each request and counts what it would refuse.",
+          "type": "string",
+          "const": "log-only"
+        },
+        {
+          "description": "The admission also holds. A limit also refuses.",
+          "type": "string",
+          "const": "enforce"
+        }
+      ]
+    },
+    "Bounds_for_int32": {
+      "description": "A closed range with one or both bounds.",
+      "type": "object",
+      "properties": {
+        "min": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AdmissionLine": {
+      "description": "One pressure line of an admission: what one side's pool holds against\nwhat it can hold. The line's limit is the capacity less the headroom,\nsummed over the pool's workers. A crossed line clears where the pool's\nuse is back at `reopen` of that limit.",
+      "type": "object",
+      "properties": {
+        "pool": {
+          "description": "The side whose pool the line reads: a side of the plan of each\nbinding that names the admission. Left out, it is the one side of\n`single`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "used": {
+          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double",
+            "not": {
+              "const": 0
+            }
+          },
+          "minProperties": 1
+        },
+        "capacity": {
+          "description": "One worker's capacity in the units of `used`: a number above zero,\nor a signal the document declares, written `signal.<name>`.",
+          "$ref": "#/$defs/Capacity"
+        },
+        "headroom": {
+          "description": "The share of the capacity kept free: from 0 to under 1.",
+          "type": "number",
+          "format": "double",
+          "minimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "reopen": {
+          "description": "The share of the limit at which a crossed line clears: above 0, at\nmost 1 (default 0.9).",
+          "type": "number",
+          "format": "double",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "used",
+        "capacity"
+      ]
+    },
+    "Bounds_for_uint16": {
+      "description": "A closed range with one or both bounds.",
+      "type": "object",
+      "properties": {
+        "min": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        }
+      },
+      "additionalProperties": false
+    },
+    "AdmissionLimit": {
+      "description": "One limit of an admission's `limits`: a budget for a minute, in\nrequests, in tokens or in both. The validator holds its shape. The\nengine over worker lists runs a limit of an admission that is on: it\ncounts each request, and refuses one over a budget in `enforce`.",
+      "type": "object",
+      "properties": {
+        "by": {
+          "description": "Whose budget the limit is (default `tenant`).",
+          "$ref": "#/$defs/LimitBy"
+        },
+        "requests_per_minute": {
+          "description": "The budget in requests a minute: from 1 to 4294967295. Left out,\nrequests have no budget.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "tokens_per_minute": {
+          "description": "The budget in tokens a minute: from 1 to 4294967295. Left out,\ntokens have no budget.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "mode": {
+          "description": "Whether the limit refuses a request over its budget, or judges and\ncounts alone (default `log-only`).",
+          "$ref": "#/$defs/AdmissionMode"
+        }
+      },
+      "additionalProperties": false
+    },
+    "LimitBy": {
+      "description": "Whose budget a limit of an admission is.",
+      "oneOf": [
+        {
+          "description": "Each tenant's own: one budget for each tenant a request states.",
+          "type": "string",
+          "const": "tenant"
+        },
+        {
+          "description": "The admission's: one budget for every request of the bindings that\nname the admission.",
+          "type": "string",
+          "const": "admission"
+        }
+      ]
+    },
     "PlansSpec": {
       "description": "The plans' rules, by plan name.",
       "type": "object",
@@ -1465,10 +1709,10 @@
           "$ref": "#/$defs/Override"
         },
         "admission": {
-          "description": "Fairness admission; reserved in v1.",
+          "description": "The admission the binding's requests are under, a hold, a list of\nlimits or both: the name of an admission the document lists under\n`admissions`. The block v1 reserved is still read:\n`{ enabled: false }` names no admission, and `{ enabled: true }` is\nrefused.",
           "anyOf": [
             {
-              "$ref": "#/$defs/AdmissionSpec"
+              "$ref": "#/$defs/BindingAdmission"
             },
             {
               "type": "null"
@@ -1557,27 +1801,6 @@
         "decode",
         "encode"
       ]
-    },
-    "Bounds_for_int32": {
-      "description": "A closed range with one or both bounds.",
-      "type": "object",
-      "properties": {
-        "min": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "int32"
-        },
-        "max": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "int32"
-        }
-      },
-      "additionalProperties": false
     },
     "HeaderMatch": {
       "description": "A request header among `view.headers`: present, or holding one of the\nvalues.",
@@ -1777,7 +2000,7 @@
           "default": 2
         },
         "issue_session_id": {
-          "description": "Issue a session id to a request that carries none (default false;\nnot in this build: set, it is refused by name).",
+          "description": "Whether a request that brings no key is issued a session id\n(default false). The id is the request's key. The request that\nbrings it back, in a header the binding reads its key from, follows\nthe pin. The word runs in a host that issues ids, and any other\nrefuses it. It is refused too where no header of the key takes an\nid's 32 bytes, and beside a `ttl_s` of `4294967295`: the pin of an\nid that never comes back would never leave.",
           "type": "boolean",
           "default": false
         },
@@ -1875,12 +2098,19 @@
       ]
     },
     "CanarySpec": {
-      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. This build decides\nthe canary of a binding of one profile in a host's own process, and\nrefuses every other canary by its path.",
+      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. Its profiles are\nnamed as its binding's own are: under the `single` plan by `profile`, or\nby `profiles` with the key `single`, and by side under a plan of several\nsides. This build decides the canary of a binding of one profile, and a\n`pd-pair` binding's in a host's own process, and refuses every other\ncanary by its path.",
       "type": "object",
       "properties": {
         "profile": {
-          "description": "The profile deciding the canary's share.",
+          "description": "The profile deciding the canary's share under the `single` plan,\nwhere `profiles` does not name it. Empty otherwise.",
           "type": "string"
+        },
+        "profiles": {
+          "description": "The profiles deciding the canary's share, as a binding's own\n`profiles` names them: by side under a plan of several sides, and\nby the key `single` under the `single` plan. A side left out is\ndecided by the binding's profile for that side.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         },
         "percent": {
           "description": "A share in a hundred, 1 to 100: of the binding's routing keys, and\nof its requests that carry none. A key's requests all fall on one\nside while the share stands.",
@@ -1913,10 +2143,7 @@
           ]
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "profile"
-      ]
+      "additionalProperties": false
     },
     "Override": {
       "description": "Whether a request may name the profile that decides it, in place of the\nbinding's own.",
@@ -1933,8 +2160,21 @@
         }
       ]
     },
+    "BindingAdmission": {
+      "description": "What a binding's `admission` reads: the name of an admission the\ndocument lists under `admissions`, or the block v1 reserved. The key\nwith nothing under it names none.",
+      "anyOf": [
+        {
+          "description": "The name of an admission of the document.",
+          "type": "string"
+        },
+        {
+          "description": "The block v1 reserved: a switch that stays off.",
+          "$ref": "#/$defs/AdmissionSpec"
+        }
+      ]
+    },
     "AdmissionSpec": {
-      "description": "Fairness admission on the binding; reserved in v1 and off.",
+      "description": "The block v1 reserved on a binding: a switch that stays off. A binding\nnames an admission of the document's `admissions` instead. With\n`enabled: false` the block names no admission, and `enabled: true` is\nrefused.",
       "type": "object",
       "properties": {
         "enabled": {

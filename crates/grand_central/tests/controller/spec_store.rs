@@ -118,8 +118,8 @@ async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
         .into_inner();
     let hello = Hello {
         gateway_id: "gateway-a".to_owned(),
-        protocol_min: 1,
-        protocol_max: 1,
+        protocol_min: 2,
+        protocol_max: 2,
         ..Hello::default()
     };
     frames
@@ -494,10 +494,10 @@ bindings:
 /// The stock controller takes a canary on a binding of one profile: a dry
 /// run of its spec would run, by a share and by tenants. A controller
 /// says that it states each request's tenant, as its client's frame gives
-/// it. It still refuses a canary under a pair's plan, by the canary's
-/// path.
+/// it. It takes a canary under a pair's plan too: it says that a later
+/// decode follows its pair's first decision, by its file of leases.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile() {
+async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile_and_of_a_pair() {
     let dir = tempfile::tempdir().expect("a directory");
     let replica = start("store-canary", dir.path());
     // A write is the leader's: the replica answers once it leads its lease.
@@ -513,13 +513,13 @@ async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile() {
         "  - profile: live\n",
         "  - plan: pd-pair\n    profiles: { prefill: live, decode: live }\n",
     );
-    let refused = apply(&replica, ApplyMode::DryRun, &paired).await;
-    let refused = refused.expect("a verdict");
-    assert!(!refused.accepted, "{refused:?}");
-    let [issue] = refused.issues.as_slice() else {
-        panic!("one issue: {refused:?}")
-    };
-    assert_eq!(issue.field_path, "bindings[0].canary", "{issue:?}");
+    let paired = paired.replace(
+        "      profile: next\n",
+        "      profiles: { decode: next }\n",
+    );
+    let would = apply(&replica, ApplyMode::DryRun, &paired).await;
+    let would = would.expect("a verdict");
+    assert!(would.accepted, "{would:?}");
 }
 
 /// A start that names no source of the policy spec is refused by the

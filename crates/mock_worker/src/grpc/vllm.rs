@@ -23,8 +23,8 @@ use vllm::{
 };
 
 use super::{
-    constraint, media_id, media_identity, Frame, GenerateInput, LogProbs, MediaSpan, MockScheduler,
-    Rendezvous, Shaping, TokenizerStream,
+    constraint, media_id, media_identity, media_of, Frame, GenerateInput, LogProbs, Media,
+    MediaSpan, MockScheduler, Rendezvous, Shaping, TokenizerStream,
 };
 use crate::{
     config::{Config, Role},
@@ -177,8 +177,9 @@ impl VllmEngine for MockScheduler {
             let in_flight = InFlight::enter_on(&self.in_flight);
             let request_id = std::mem::take(&mut req.request_id);
             let pin = req.data_parallel_rank;
+            let taken = media_taken(&req);
             let mut complete = encoder_completion(&self.cfg, self.port(), req)?;
-            let finish_error = self.admit_without_tokens(&request_id, pin).await?;
+            let (finish_error, rank) = self.admit_without_tokens(&request_id, pin).await?;
             if finish_error {
                 if let Some(vllm::generate_response::Response::Complete(complete)) =
                     complete.response.as_mut()
@@ -187,6 +188,9 @@ impl VllmEngine for MockScheduler {
                 }
             }
             self.ops.record_encode();
+            if !finish_error {
+                self.encode_media(rank, &taken).await;
+            }
             let stream: GenStream =
                 Box::pin(in_flight.until_done(futures::stream::once(async move { Ok(complete) })));
             return Ok(Response::new(stream));
@@ -283,6 +287,8 @@ impl VllmEngine for MockScheduler {
                 logprobs: params.logprobs.map(|top| usize::try_from(top).unwrap_or(0)),
                 // This proto carries no scores row for requested token ids.
                 score_ids: Vec::new(),
+                named_logprobs: params.logprobs.map(i64::from),
+                named_score_ids: Vec::new(),
                 pin: req.data_parallel_rank,
                 rendezvous,
                 media: Box::new(move || media),
@@ -580,6 +586,29 @@ fn logprobs(logprobs: LogProbs) -> vllm::OutputLogProbs {
             })
             .collect(),
     }
+}
+
+/// The media an encoder completion takes, by [`Media`] in its order: each
+/// media reference under its own modality, or each hash of a
+/// router-preprocessed batch under the batch's, as [`encoder_completion`]
+/// answers one hash per media item.
+fn media_taken(req: &vllm::GenerateRequest) -> [(Media, usize); 3] {
+    let mut taken = [(Media::Image, 0), (Media::Video, 0), (Media::Audio, 0)];
+    let mut take = |modality, references| taken[media_of(modality) as usize].1 += references;
+    if let Some(refs) = req
+        .media_refs
+        .as_ref()
+        .filter(|refs| !refs.items.is_empty())
+    {
+        for item in &refs.items {
+            take(item.modality(), 1);
+        }
+    } else {
+        for batch in req.mm_inputs.iter().chain(&req.extra_mm_inputs) {
+            take(batch.modality(), batch.mm_hashes.len());
+        }
+    }
+    taken
 }
 
 /// An encode worker's answer to a `Generate`: the encoder's token-less
@@ -974,6 +1003,78 @@ mod tests {
             })
             .collect();
         assert_eq!(completions, vec![(0, vec![11]), (1, vec![12, 13])]);
+    }
+
+    /// A call on this wire that takes a scripted answer leaves what it asked
+    /// under its worker ([`script::asked`]): the choices as the request names
+    /// them (`n`), its token limit (`max_tokens`), the stream flag and the
+    /// top logprobs as it names them (`logprobs`: -1 here, every
+    /// alternative); this proto has no ids to score.
+    #[tokio::test]
+    async fn a_scripted_call_leaves_what_it_asked() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_474);
+        script::enqueue(
+            &service.name,
+            vec![
+                Answer::parse(&json!({"output_ids": [11], "logprobs": [-0.1]})).expect("an answer"),
+                Answer::parse(&json!({"output_ids": [12, 13], "logprobs": [-0.2, -0.3]}))
+                    .expect("an answer"),
+            ],
+        )
+        .expect("a registered worker");
+        let mut req = request("vw-asked", &[7, 8], true);
+        req.sampling_params = Some(vllm::SamplingParams {
+            n: 2,
+            max_tokens: Some(4),
+            logprobs: Some(-1),
+            ..Default::default()
+        });
+        let frames = read_frames(&service, req).await;
+        assert!(!frames.is_empty(), "the scripted answers stream");
+
+        assert_eq!(
+            script::asked(&service.name),
+            Some(vec![json!({
+                "request_id": "vw-asked",
+                "prompt_ids": [7, 8],
+                "n": 2,
+                "max_new_tokens": 4,
+                "stream": true,
+                "logprobs": -1,
+                "score_ids": [],
+            })])
+        );
+    }
+
+    /// A call is kept as it takes its answer, beside the hit: one whose
+    /// scripted text cannot go on the wire (no tokenizer is loaded here) is
+    /// refused, and what it asked stands under its worker all the same.
+    #[tokio::test]
+    async fn a_scripted_call_refused_at_the_encoding_is_kept() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_476);
+        script::enqueue(
+            &service.name,
+            vec![Answer::parse(&json!({"output_text": "no ids"})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let refused = match service
+            .generate(Request::new(request("vw-refused", &[7, 8], false)))
+            .await
+        {
+            Ok(stream) => stream
+                .into_inner()
+                .next()
+                .await
+                .expect("an item")
+                .expect_err("refused"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+        let status = script::status(&service.name).expect("a registered worker");
+        assert_eq!(status["hits"], 1, "{status}");
+        let asked = script::asked(&service.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["request_id"], "vw-refused");
     }
 
     /// The canned ids come as they do on every wire; a text prompt is the
@@ -1920,5 +2021,91 @@ mod tests {
             Value::String(legacy),
             "a plain reference folds as before hints existed"
         );
+    }
+
+    /// An encode worker's completion counts each media reference under its
+    /// own modality in the admin answer, and each hash of a preprocessed
+    /// batch under the batch's; under `encode_ms_per_item` the completion
+    /// waits for them: still pending at its first poll, the media counted,
+    /// its wait the cost of each times the media counted, then out. At the
+    /// default 0 it is out at its first poll.
+    #[tokio::test]
+    async fn an_encode_worker_takes_its_media_at_the_cost_per_item() {
+        use std::time::Duration;
+
+        use common::Modality::{Image, Video};
+        use futures::FutureExt;
+
+        use crate::grpc::encode_wait;
+
+        let encode = |items: &[(common::Modality, &str)]| {
+            let mut req = request("vw-encode-cost", &[1, 2, 3], false);
+            req.media_refs = Some(vllm::MediaRefs {
+                items: items
+                    .iter()
+                    .map(|(modality, url)| vllm::MediaRef {
+                        modality: *modality as i32,
+                        url: (*url).to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            });
+            req.ec_transfer_params_json = Some("{}".to_string());
+            req
+        };
+        let worker = |encode_ms_per_item, port| {
+            MockScheduler::for_tests(
+                Config {
+                    role: Some(Role::Encode),
+                    grpc_wire: SchedulerWire::Vllm,
+                    encode_ms_per_item,
+                    ..Config::default()
+                },
+                port,
+            )
+        };
+        let media = [(Image, "https://x/a.png"), (Video, "https://x/v.mp4")];
+        let (free, _stop) = worker(0, 65_415);
+        VllmEngine::generate(&free, Request::new(encode(&media)))
+            .now_or_never()
+            .expect("no cost per item: out at the first poll")
+            .expect("the encoder's completion");
+        let mut batch = request("vw-encode-batch", &[1, 2], false);
+        batch.mm_inputs = Some(vllm::MultimodalInputs {
+            mm_hashes: vec!["h-a".to_string(), "h-b".to_string()],
+            modality: Video as i32,
+            ..Default::default()
+        });
+        batch.ec_transfer_params_json = Some("{}".to_string());
+        read_frames(&free, batch).await;
+        let status = free.ops.status();
+        assert_eq!(status["encodes"], 2);
+        assert_eq!(
+            status["encode_references"],
+            json!({"image": 1, "video": 3, "audio": 0})
+        );
+
+        let (priced, _stop) = worker(20, 65_416);
+        let call = VllmEngine::generate(&priced, Request::new(encode(&media)));
+        tokio::pin!(call);
+        assert!(
+            call.as_mut().now_or_never().is_none(),
+            "the completion waits for its media"
+        );
+        let status = priced.ops.status();
+        assert_eq!(status["encodes"], 1);
+        assert_eq!(
+            status["encode_references"],
+            json!({"image": 1, "video": 1, "audio": 0})
+        );
+        assert_eq!(
+            encode_wait(20, 2),
+            Duration::from_millis(40),
+            "the wait: 20 ms for each of the two counted"
+        );
+        tokio::time::timeout(Duration::from_secs(60), call)
+            .await
+            .expect("the priced completion comes")
+            .expect("the encoder's completion");
     }
 }

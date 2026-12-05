@@ -14,6 +14,10 @@
 //! asking gateway may take. A holder cuts one with each list it lends, by
 //! the pass that cuts the list ([`Objects::reach`](super::Objects::reach)).
 //!
+//! What one gateway may take of one worker is one rule, written here once
+//! (`Reach::taken_by`). A controller's places read it, and so does a
+//! gateway that asks which workers its own veto would leave it.
+//!
 //! **A list's reach is as of its generation.** The wires a worker states do
 //! not move within its life: a registration that states others starts
 //! another life (`WorkerFacts::compare_to_standing`), and a holder lays
@@ -23,6 +27,8 @@
 //! made again.
 
 use super::remainder::RowRemainder;
+#[cfg(any(test, feature = "follower", feature = "controller"))]
+use crate::store::GatewayId;
 use crate::{engine::view::WireModes, store::Reachability};
 
 /// One worker's reach: the wires it states, and who dials it.
@@ -30,6 +36,21 @@ use crate::{engine::view::WireModes, store::Reachability};
 pub(crate) struct Reach {
     pub(crate) wires: WireModes,
     pub(crate) from: Reachability,
+}
+
+/// What one gateway may take of one worker, for one frame of its own
+/// ([`Reach::taken_by`]).
+#[cfg(any(test, feature = "follower", feature = "controller"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Take {
+    /// The gateway does not dial the worker: another gateway alone holds
+    /// its host-local socket.
+    Unreached,
+    /// The gateway dials the worker, and its frame states wires of which
+    /// the worker states none.
+    Unshared,
+    /// A place of the frame.
+    Place,
 }
 
 impl Reach {
@@ -40,6 +61,54 @@ impl Reach {
             wires: row.wire_modes,
             from: row.reachable_from,
         }
+    }
+
+    /// What `gateway` may take of this worker for a frame that states
+    /// `wires`, `None` where it states none. It is the one rule of a
+    /// gateway's own view of a worker, by the two facts no request
+    /// changes. A controller's places ask it of each worker of a list. A
+    /// gateway asks it of the workers its own veto would leave it
+    /// (`stands_in_for`). So the two cannot read a worker apart.
+    ///
+    /// A worker one gateway alone dials is that gateway's. A gateway that
+    /// states wires takes the workers that state one of them, and a worker
+    /// that states none shares none. A gateway that states none is held to
+    /// none.
+    #[cfg(any(test, feature = "follower", feature = "controller"))]
+    pub(crate) fn taken_by(self, gateway: GatewayId, wires: Option<WireModes>) -> Take {
+        let dials = match self.from {
+            Reachability::Any => true,
+            Reachability::Gateway(only) => only == gateway,
+        };
+        if dials {
+            let shares = wires.is_none_or(|wires| self.wires.intersects(wires));
+            if shares {
+                Take::Place
+            } else {
+                Take::Unshared
+            }
+        } else {
+            Take::Unreached
+        }
+    }
+
+    /// Whether this worker is a place of `gateway` for every frame of it
+    /// that takes `other`: whether it stands in for `other` while the
+    /// gateway's own veto holds `other` back. A veto outlives the frame it
+    /// was said behind, so the frame at hand is not what is asked.
+    ///
+    /// A frame that states no wire takes whomever its gateway dials. One
+    /// that states wires takes `other` by a wire the two share, and the
+    /// narrowest such frame states that wire alone. So the rule
+    /// ([`Self::taken_by`]) is asked of a frame that states none, and of
+    /// one frame for each wire `other` states. In all: the gateway dials
+    /// this worker, and this worker states every wire `other` states.
+    #[cfg(any(test, feature = "follower"))]
+    pub(crate) fn stands_in_for(self, other: Self, gateway: GatewayId) -> bool {
+        let place = |wires: Option<WireModes>| self.taken_by(gateway, wires) == Take::Place;
+        let stated = |wire: &WireModes| other.wires.intersects(*wire);
+        let alone = (0..WIRE_SETS.trailing_zeros()).map(|bit| WireModes::from_bits(1 << bit));
+        place(None) && alone.filter(stated).all(|wire| place(Some(wire)))
     }
 }
 

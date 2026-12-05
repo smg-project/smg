@@ -442,13 +442,47 @@ pub struct StageRegistry {
     /// Whether the host hands the engine the profile a request names
     /// (`Self::naming_profiles`, in a build with the `in-process` feature).
     names_profiles: bool,
+    /// Whether the host issues session ids (`Self::issuing_session_ids`,
+    /// in a build with the `in-process` feature).
+    issues_session_ids: bool,
     /// Whether the host holds a labelled binding's requests to the workers
     /// that carry its labels (`Self::holding_labels`, in a build with the
     /// `in-process` feature).
     holds_labels: bool,
+    /// Whether the host holds a request on a ticket until its turn
+    /// (`Self::holding_requests`, in a build with the `in-process`
+    /// feature).
+    holds_requests: bool,
+    /// Whether the host hands a pair's decode decided again the pair's
+    /// first decision ([`Self::following_first_decisions`]).
+    follows_first_decisions: bool,
+    /// Whether the host reads who holds a prompt by each profile's own
+    /// rows (`Self::reading_holders_by_profile`, in a build with the
+    /// `in-process` feature).
+    reads_holders_by_profile: bool,
+    /// Whether the host's requests state a canary profile's own places on
+    /// a lent ring (`Self::stating_canary_places`, in a build with the
+    /// `in-process` feature).
+    states_canary_places: bool,
+    /// Whether the host's requests are made of frames, which state one
+    /// list of ring places (`Self::stating_places_by_frames`, in a build
+    /// with the `controller` feature).
+    states_places_by_frames: bool,
+    /// Whether the host reads an admission's `share`. The standalone
+    /// controller reads none: it keeps one room for every gateway, so
+    /// each hold of its engine is built at the whole share. Its count of
+    /// a limit is one counter for every gateway, charged at the ask it
+    /// decides, so each budget there is the limit's whole amount.
+    reads_share: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
     judge: Option<Judge>,
+    /// What the host says of the callers its requests have, where it said
+    /// so ([`Self::resolving_callers`]).
+    callers: Option<Box<dyn Callers>>,
+    /// Whether the host asks a lone request at the `single` phase alone
+    /// ([`Self::asking_singles_at_the_single_phase`]).
+    asks_singles_at_the_single_phase: bool,
     /// Zero while the table holds the stock stages alone. Else a number
     /// no other table of the process has, taken anew at each stage a host
     /// adds. Two tables under one number build the same stage under each
@@ -459,6 +493,36 @@ pub struct StageRegistry {
 
 /// A host's own judge of a document ([`StageRegistry::judged_by`]).
 type Judge = Box<dyn Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync>;
+
+/// What a host says of the callers its requests have
+/// ([`StageRegistry::resolving_callers`]): which tenant a request can be
+/// of, and which priority band it can be in. Each question is answered
+/// with the reason no request of the host has what is asked, as a refusal
+/// prints it behind "is not", or with `None` where one can have it.
+///
+/// Both are asked of a binding of any plan: a host that states a fact of
+/// a caller states it of every request it places, a pair's too.
+///
+/// A question the host does not write answers `None`. So a question added
+/// here later asks nothing of a host that was written before it.
+pub trait Callers: Send + Sync {
+    /// Why no request of this host is of the tenant `id`. The validator
+    /// asks it of a binding's `match.tenant` and of each entry of a
+    /// canary's `tenants`.
+    fn tenant(&self, _id: &str) -> Option<&'static str> {
+        None
+    }
+
+    /// Why no request of this host is in a priority band from `min` to
+    /// `max`, both ends counted. The validator asks it of a binding's
+    /// `match.priority`, with a bound the document leaves out at the end
+    /// of its numbers. A range whose `min` is above its `max` holds no
+    /// band, and it is still asked here: a host that answers `None` for it
+    /// leaves it to the document's own check, which refuses it by its bound.
+    fn band(&self, _min: i32, _max: i32) -> Option<&'static str> {
+        None
+    }
+}
 
 /// The number the next table that takes a stage of a host's own goes under.
 static OWN_TABLES: AtomicU64 = AtomicU64::new(1);
@@ -504,8 +568,17 @@ impl StageRegistry {
             lends_rings: false,
             keys_by_binding: false,
             names_profiles: false,
+            issues_session_ids: false,
             holds_labels: false,
+            holds_requests: false,
+            follows_first_decisions: false,
+            reads_holders_by_profile: false,
+            states_canary_places: false,
+            states_places_by_frames: false,
+            reads_share: true,
             judge: None,
+            callers: None,
+            asks_singles_at_the_single_phase: false,
             own: 0,
         }
     }
@@ -513,13 +586,19 @@ impl StageRegistry {
     /// The catalog of a host that states each request's tenant. The host
     /// owes one thing for the word: the tenant its own check of the caller
     /// resolved for a request stands in the request it hands the engine
-    /// (`PlaceRequest::tenant`, or [`RequestFacts::tenant`] where the host
-    /// makes the facts itself).
+    /// (`PlaceRequest::tenant`, or its fingerprint in
+    /// `PlaceRequest::tenant_hash`, or [`RequestFacts::tenant`] where the
+    /// host makes the facts itself).
     ///
     /// The validator takes a binding that states `match.tenant` over this
     /// catalog, and a binding's canary by `tenants`. Over any other it
     /// refuses each field as not in this build: under a host that states
     /// no tenant such a binding, or such a canary, would take no request.
+    /// Over any other it also refuses a limit by tenant of an admission
+    /// that is on, at the limit's `by`: such a limit would count nobody.
+    /// The word is said of every plan the host places: a pair's request
+    /// and an encode request state their tenant as a single request does,
+    /// and a `pd-pair` or an `epd` binding matches by it.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the tenant its
@@ -546,7 +625,9 @@ impl StageRegistry {
     /// The validator takes a binding that states `match.priority` over
     /// this catalog. Over any other it refuses the field as not in this
     /// build: under a host that states no band every request is in band
-    /// zero.
+    /// zero. The word is said of every plan the host places, a pair's
+    /// request and an encode request too: a `pd-pair` or an `epd` binding
+    /// matches by the band.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the band its
@@ -591,14 +672,24 @@ impl StageRegistry {
     /// The price of a word not kept: a request that comes with no ring is
     /// placed on the stage's own, which counts in blocks. Under a depth
     /// that holds no whole block it has no key, and the profile's next
-    /// stage places it. A controller keeps its own ring, and its catalog
-    /// does not say the word.
+    /// stage places it. A controller lends its lay of its gateways' ring
+    /// to a request whose frame states its places, a routing value's or
+    /// its heads'. A frame that states none is placed by the stage's own
+    /// ring, so a controller's catalog does not say the word.
     ///
     /// [`RequestFacts::ring`]: crate::engine::RequestFacts::ring
     /// [`RoutingSettings::policy_document_in`]: crate::document::RoutingSettings::policy_document_in
     #[must_use]
     pub fn lending_rings(mut self) -> Self {
         self.lends_rings = true;
+        self
+    }
+
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's ([`Self::lending_rings`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn lending_no_rings(mut self) -> Self {
+        self.lends_rings = false;
         self
     }
 
@@ -611,28 +702,40 @@ impl StageRegistry {
     /// The catalog of a host that judges a document itself, ahead of the
     /// validator's own checks. `judge` refuses a document for a reason of
     /// the host's own: a field no request of that host can hold, or one
-    /// its settings leave out. A later call replaces the judge.
+    /// its settings leave out. A later call replaces the judge, and
+    /// [`Self::judged_also_by`] keeps it.
     ///
     /// The validator asks the judge first, at every door that validates
     /// over this catalog, and answers a refusal as it answers its own. The
-    /// doors are a start and a relabel ([`PolicySpec::validate_in`]), the
-    /// operator door's apply, enforce, dry run and roll back, a record's
-    /// entry, the dry run of a host with no store, and a document a
-    /// controller pushes. At each one the refusal is in the judge's words
+    /// doors are a start and a later document ([`PolicySpec::validate_in`]),
+    /// the operator door's apply, enforce, dry run and roll back, a
+    /// record's entry, the dry run of a host with no store, and a document
+    /// a controller pushes. At each one the refusal is in the judge's words
     /// and the document in force stays.
     ///
+    /// Where a binding says `override: allowed`, the validator checks the
+    /// document once more for each profile a request may name, with that
+    /// binding's profile written as the named one and its canary left out.
+    /// The judge is asked of each such document too. A refusal there
+    /// leaves that profile out of those a request may name, and the
+    /// document stands.
+    ///
     /// What a judge may assume: the document is as it was read, and nothing
-    /// of it is checked yet. The judge is asked on any thread and more than
-    /// once a document: of the standing document again, of a record and of
-    /// a rollback too. It reads the document against its host's settings.
-    /// It waits for nothing and takes no lock a request holds. A judge that
-    /// panics is held where a door holds a document's fault, as a stage's
-    /// check that panics is.
+    /// of it is checked yet. At the operator door, a record's entry, a
+    /// rollback and a push, its `generation` is the number the door wrote
+    /// and not the document's own line. The judge is asked on any thread
+    /// and more than once a document: of the standing document again, of a
+    /// record and of a rollback too. It reads the document against its
+    /// host's settings. It waits for nothing and takes no lock a request
+    /// holds. A judge that panics is held where a door holds a document's
+    /// fault, as a stage's check that panics is.
     ///
     /// A judge builds no stage, so the table keeps its number: an engine
     /// keeps a profile's stages from one document to the next over a
     /// judged table as over that table with no judge. No request reads the
-    /// catalog, and a table with no judge pays one test a validation.
+    /// catalog, and a table with no judge pays one test at each pass of the
+    /// validator's entry: one a validation, and one more for each document
+    /// a named profile is checked as.
     #[must_use]
     pub fn judged_by(
         mut self,
@@ -642,11 +745,79 @@ impl StageRegistry {
         self
     }
 
+    /// [`Self::judged_by`] for a host that is handed a catalog another hand
+    /// may have judged: the judge the catalog holds stays and is asked
+    /// first, and `judge` is asked of a document that one took. A document
+    /// either refuses is refused, in the words of the one that refused it.
+    /// Over a catalog that holds no judge, `judge` alone is asked.
+    #[must_use]
+    pub fn judged_also_by(
+        mut self,
+        judge: impl Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync + 'static,
+    ) -> Self {
+        let earlier = self.judge.take().unwrap_or_else(|| Box::new(|_| Ok(())));
+        self.judged_by(move |document| earlier(document).and_then(|()| judge(document)))
+    }
+
     /// The host's own word on `document`, where the catalog holds a judge:
     /// the validator's first question. A table that was handed no judge
     /// takes every document here.
     pub(crate) fn judged(&self, document: &PolicySpec) -> Result<(), SpecError> {
         self.judge.as_ref().map_or(Ok(()), |judge| judge(document))
+    }
+
+    /// The catalog of a host that says what a caller of its requests can
+    /// be. The validator asks `callers` at every place a document names a
+    /// caller ([`Callers`]): a binding's `match.tenant`, each entry of a
+    /// canary's `tenants`, and a binding's `match.priority`. Where the host
+    /// answers a reason it refuses the document, by the field's path, its
+    /// value and that reason ([`SpecError::BadField`]).
+    ///
+    /// The questions are asked behind the host's judge
+    /// ([`Self::judged_by`]) and ahead of every check of the document's
+    /// content, binding by binding in the document's order. A binding's
+    /// tenants come first, its match's and then its canary's, and then
+    /// its priority band. So a document that holds such a caller and a
+    /// fault of its content is refused by the caller.
+    ///
+    /// The word opens no field: [`Self::stating_tenants`] and
+    /// [`Self::stating_priorities`] do. Under those two a binding that
+    /// names a caller no request of the host has would be taken and take
+    /// no request, and this word refuses it. Over a catalog that does not
+    /// say it the validator asks nothing here. A later call replaces the
+    /// answers.
+    #[must_use]
+    pub fn resolving_callers(mut self, callers: impl Callers + 'static) -> Self {
+        self.callers = Some(Box::new(callers));
+        self
+    }
+
+    /// What the host says of its requests' callers, where it said so.
+    pub(crate) fn callers(&self) -> Option<&dyn Callers> {
+        self.callers.as_deref()
+    }
+
+    /// The catalog of a host that asks a lone request at the `single`
+    /// phase alone. Under such a host a binding's shadow by one profile,
+    /// whose phase list is not empty and leaves out `single`, would load
+    /// and never run. Over this catalog the validator refuses that shadow
+    /// as not in this build, by its path ([`PolicySpec::shadows_run`]).
+    ///
+    /// The check is made behind the host's judge and its callers'
+    /// questions ([`Self::resolving_callers`]), ahead of every check of
+    /// the document's content. Over a catalog that does not say the word
+    /// the validator takes such a document: the engine asks that shadow at
+    /// whichever phase a lone request is asked in. A host says the word by
+    /// this call alone: no sum of words says it.
+    #[must_use]
+    pub fn asking_singles_at_the_single_phase(mut self) -> Self {
+        self.asks_singles_at_the_single_phase = true;
+        self
+    }
+
+    /// Whether the host asks a lone request at the `single` phase alone.
+    pub(crate) fn asks_singles_at_the_single_phase(&self) -> bool {
+        self.asks_singles_at_the_single_phase
     }
 
     /// The table with one more stage of a host's own: under a number of
@@ -667,21 +838,29 @@ impl StageRegistry {
     /// asks [`AppliedSpec::key_sources_of`] with the request's facts, and
     /// not [`AppliedSpec::key_sources_for`] with its model.
     ///
-    /// The validator takes a sessions rule in a document that matches by a
-    /// fact of the request over this catalog. Over any other it refuses
-    /// the rule as not in this build, by the rule's path. No one binding
-    /// answers there for a model whose first binding asks such a fact: a
-    /// host that reads the sources by the model states no key for that
-    /// model, and the rule would pin nothing.
+    /// Over this catalog the bindings one request can be taken by may name
+    /// different keys, in a document that matches by a fact of the
+    /// request: each request's key is read off its own binding. Over any
+    /// other the validator holds such bindings to one key. It refuses two
+    /// of them that name two keys as not in this build, by the path of
+    /// the later binding's rule and with the place of the earlier
+    /// binding. A host that reads the sources by
+    /// the model is then answered the key those bindings name alike
+    /// ([`AppliedSpec::key_sources_for`]).
+    ///
+    /// The validator takes a routing key in such a document over this
+    /// catalog too, on a binding of one profile. Over any other it refuses
+    /// the key as not in this build, by its own path.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the key its
     /// client's frame states, and the controller derives none. So the word
     /// is each client's to keep. `InProcess::place_asked` keeps it: the
     /// call reads a frame's key off the binding that takes the request. A
-    /// client that reads the sources by the model states no key for a
-    /// model whose first binding asks such a fact, and the controller pins
-    /// no request of that model.
+    /// client that reads the sources by the model states the key that the
+    /// bindings a model's requests can take name alike. Where they name
+    /// two keys it states none for a model whose first binding asks such
+    /// a fact, and the controller pins no request of that model.
     ///
     /// [`AppliedSpec::key_sources_of`]: crate::document::AppliedSpec::key_sources_of
     /// [`AppliedSpec::key_sources_for`]: crate::document::AppliedSpec::key_sources_for
@@ -697,9 +876,11 @@ impl StageRegistry {
     }
 
     /// The catalog of a host that hands the engine the profile a request
-    /// names. The host owes one thing for the word: it places a request
-    /// that names a profile with `InProcess::place_overriding`, and hands
-    /// that call the name.
+    /// names. The host owes one thing for the word: it hands the name to
+    /// the call that places the request. In its own process that call is
+    /// `InProcess::place_overriding`. Where it asks a controller, it is
+    /// `InProcess::place_asked_overriding`. A controller that serves keeps
+    /// the word by the name each frame states.
     ///
     /// The validator takes a binding that says `override: allowed` over
     /// this catalog. Over any other it refuses the word as not in this
@@ -716,6 +897,36 @@ impl StageRegistry {
     /// Whether the host hands the engine the profile a request names.
     pub(crate) fn names_profiles(&self) -> bool {
         self.names_profiles
+    }
+
+    /// The catalog of a host that issues session ids. The host owes two
+    /// things for the word. It lends each request an
+    /// `engine::IssuedSession` (`PlaceRequest::issued_session`), with the
+    /// name of the header that holds its own id of the request: the id is
+    /// derived of that id. And it hands the id to its client, which sends
+    /// it back under the header the binding names for it
+    /// (`KeySources::issues`).
+    ///
+    /// The validator takes a sessions rule that says `issue_session_id`
+    /// over this catalog. Over any other it refuses the word as not in
+    /// this build, so no host takes a word it does not keep. A build
+    /// without the `in-process` feature has no `IssuedSession`, and no
+    /// catalog that says so.
+    ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over. It issues no id: its clients owe both
+    /// things where they ask it, and a frame states the issued id as its
+    /// request's key.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn issuing_session_ids(mut self) -> Self {
+        self.issues_session_ids = true;
+        self
+    }
+
+    /// Whether the host issues session ids.
+    pub(crate) fn issues_session_ids(&self) -> bool {
+        self.issues_session_ids
     }
 
     /// The catalog of a host that holds a labelled binding's requests to
@@ -748,18 +959,51 @@ impl StageRegistry {
         self.holds_labels
     }
 
+    /// The catalog of a host that holds requests: it keeps a request an
+    /// admission holds, with its connection, until the request's turn, and
+    /// asks the engine again with its ticket.
+    ///
+    /// An admission in `enforce` is for such a host: under one that cannot
+    /// hold, a held request would be refused where the document says that
+    /// it waits. So the validator refuses an admission that is on in
+    /// `enforce` by its `mode` under a catalog that does not say this.
+    /// Under this catalog the engine over worker lists holds such an
+    /// admission's requests: it answers a held request a ticket
+    /// (`Unplaced::Held`).
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn holding_requests(mut self) -> Self {
+        self.holds_requests = true;
+        self
+    }
+
+    /// Whether the host holds a request on a ticket until its turn.
+    pub(crate) fn holds_requests(&self) -> bool {
+        self.holds_requests
+    }
+
     /// The catalog of a host that asks the engine by its placing calls
     /// alone: `InProcess::place`, `InProcess::place_by`,
-    /// `InProcess::place_overriding` and `InProcess::place_asked`, with
-    /// what their answers hand on. The host owes one thing for the word:
-    /// it asks the engine by no other road, and no maker of its own makes
-    /// a request (`RequestMaker`).
+    /// `InProcess::place_overriding`, `InProcess::place_asked` and
+    /// `InProcess::place_asked_overriding`, with what their answers hand
+    /// on. The host owes one thing for the word: it asks the engine by no
+    /// other road, and no maker of its own makes a request
+    /// (`RequestMaker`).
     ///
     /// The word is a sum. It says each word those calls keep with nothing
-    /// more asked of their host, and today that is one:
+    /// more asked of their host, and today that is four:
     ///
     /// - [`Self::keying_by_binding`]. Each call makes the request itself,
     ///   and reads its key off the binding that takes it.
+    /// - [`Self::following_first_decisions`]. A pair's decode decided again
+    ///   is asked of the placement its first call answered
+    ///   (`Placement::decode_again`), under the guard that holds the pair's
+    ///   first decision.
+    /// - `Self::reading_holders_by_profile`. Each call names a request who
+    ///   holds its prompt from the rows of the profile that decides it.
+    /// - `Self::stating_canary_places`. Each call makes the request itself,
+    ///   and states a request its binding's canary takes the canary
+    ///   profile's own places on a ring the host lends.
     ///
     /// A word joins the sum only where the placing calls keep it by
     /// themselves, and a case through `InProcess::place` shows that they
@@ -777,6 +1021,159 @@ impl StageRegistry {
     #[must_use]
     pub fn asking_by_placing_calls(self) -> Self {
         self.keying_by_binding()
+            .following_first_decisions()
+            .reading_holders_by_profile()
+            .stating_canary_places()
+    }
+
+    /// The catalog of a host that reads who holds a prompt by the rows of
+    /// the profile that decides the request. The engine over worker lists
+    /// keeps a table of holders for each set of such rows beside a list,
+    /// and the placing calls read a request's own. So their sum says the
+    /// word ([`Self::asking_by_placing_calls`]), and no host says it by
+    /// itself: a host with rows of its own names a model's rows by one
+    /// profile's words (`Engine::affinity_rows_cap`).
+    ///
+    /// The validator takes over this catalog two profiles that read who
+    /// holds a prompt by rows of their own for one model's requests, in a
+    /// document that matches by a fact of the request. Over any other it
+    /// refuses the later one as not in this build, by its path.
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn reading_holders_by_profile(mut self) -> Self {
+        self.reads_holders_by_profile = true;
+        self
+    }
+
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's ([`Self::reading_holders_by_profile`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn reading_no_holders_by_profile(mut self) -> Self {
+        self.reads_holders_by_profile = false;
+        self
+    }
+
+    /// Whether the host reads who holds a prompt by each profile's own
+    /// rows.
+    pub(crate) fn reads_holders_by_profile(&self) -> bool {
+        self.reads_holders_by_profile
+    }
+
+    /// The catalog of a host whose requests state a canary profile's own
+    /// places on a lent ring. The placing calls make each request
+    /// themselves and ask its binding's canary of the made request: one
+    /// the canary takes is stated the canary profile's places in the place
+    /// of the binding's own, where that profile reads a hash ring by a
+    /// place of its own. So their sum says the word
+    /// ([`Self::asking_by_placing_calls`]), and no host says it by itself:
+    /// a host with a maker of its own states a request one list of places,
+    /// by the word of its binding's own profile.
+    ///
+    /// The validator takes over this catalog a canary whose profile reads
+    /// a hash ring by a place of its own, on a binding of one profile. It
+    /// takes it too over a catalog that lends no ring
+    /// ([`Self::lending_rings`]), where each ring stage places by its own
+    /// ring. Over a lender that does not say this word it refuses the
+    /// canary as not in this build, by its path. So it does over the
+    /// standalone controller's catalog, which lends its ring to some
+    /// requests alone (`Self::stating_places_by_frames`, in a build with
+    /// the `controller` feature).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn stating_canary_places(mut self) -> Self {
+        self.states_canary_places = true;
+        self
+    }
+
+    /// Whether the host's requests state a canary profile's own places on
+    /// a lent ring.
+    pub(crate) fn states_canary_places(&self) -> bool {
+        self.states_canary_places
+    }
+
+    /// The catalog of a host whose requests are made of frames: the
+    /// standalone controller's, whatever catalog it was handed. A frame
+    /// states one list of ring places, by the word of its binding's own
+    /// profile, and the controller lends its ring to a request whose frame
+    /// states one. A request that the binding's canary takes is decided
+    /// over that list, and by the stage's own ring where the frame states
+    /// none. The placing calls state such a request the canary profile's
+    /// own places ([`Self::stating_canary_places`]), so a host's own
+    /// process may pick another worker for it.
+    ///
+    /// So the validator refuses over this catalog a canary whose profile
+    /// reads a hash ring by a place of its own, on a binding of one
+    /// profile, as not in this build and by its path. The call takes the
+    /// word of a canary's own places off with it: no frame states them.
+    #[cfg(feature = "controller")]
+    pub(crate) fn stating_places_by_frames(mut self) -> Self {
+        self.states_places_by_frames = true;
+        self.states_canary_places = false;
+        self
+    }
+
+    /// Whether the host's requests are made of frames, which state one
+    /// list of ring places.
+    pub(crate) fn states_places_by_frames(&self) -> bool {
+        self.states_places_by_frames
+    }
+
+    /// The catalog of a host that hands a pair's decode decided again the
+    /// pair's first decision. The host owes one thing for the word: that
+    /// decode is asked with what its first decision held. A host that
+    /// places through `InProcess::place` keeps the word there: the pair's
+    /// target says whether its canary took the pair, and the call's guard
+    /// holds that target. So does each placing call, and their sum says
+    /// the word (`StageRegistry::asking_by_placing_calls`): a named
+    /// request is decided under a document that holds no canary, both
+    /// times, and a controller's answer is decided no decode again by this
+    /// engine. So does a host that hands the pair's first target to
+    /// `PairLists::decide`. A host that decides over raw ids
+    /// hands the first decision's seed to `Engine::decide_decode_held`.
+    /// `Engine::decide_decode` alone is handed no first decision: a host
+    /// that decides a later decode by it does not say the word.
+    ///
+    /// The validator takes a `canary` on a `pd-pair` binding and on an
+    /// `epd` binding over this catalog: a pair's canary is asked once, at
+    /// the pair's first decision, and decides both of the pair's
+    /// decisions, an encode request's pair among them, so a decode
+    /// decided again follows its first decision. An `epd` canary that
+    /// names a profile for the encode side is asked by the encode pass
+    /// too, ahead of that first decision and by the same facts: the
+    /// request's items and its pair fall on one side. Over any other
+    /// catalog the validator
+    /// refuses the canary as not in this build, by its path, so no host
+    /// takes a word it does not keep. The standalone controller says the
+    /// word of itself, over whatever catalog it is handed: it decides a
+    /// decode again off a file of leases, which keeps beside a pair's
+    /// decode side whether the binding's canary decided the pair, and the
+    /// decode call's decision follows that word.
+    #[must_use]
+    pub fn following_first_decisions(mut self) -> Self {
+        self.follows_first_decisions = true;
+        self
+    }
+
+    /// Whether the host hands a pair's decode decided again the pair's
+    /// first decision.
+    pub(crate) fn follows_first_decisions(&self) -> bool {
+        self.follows_first_decisions
+    }
+
+    /// The catalog of a host that reads no admission's `share`, as the
+    /// standalone controller reads none: it keeps one room for every
+    /// gateway, and counts a limit for every gateway at once. The
+    /// validator builds each hold through it at the whole share, and each
+    /// limit's budget with the limit's whole amount, whatever the document
+    /// states.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn reading_no_share(mut self) -> Self {
+        self.reads_share = false;
+        self
+    }
+
+    /// Whether the host reads an admission's `share`.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn reads_share(&self) -> bool {
+        self.reads_share
     }
 
     /// Adds a filter under `name`: a document names it as it names a
@@ -1070,8 +1467,10 @@ fn find<'a, T: ?Sized, B, F>(
 /// the table's number. The host says whether it states a request's tenant
 /// and its priority band, whether it lends its ring, whether it keys a
 /// request by its own binding, whether it hands the engine a profile's
-/// name and whether it holds a binding's labels. A factory has nothing to
-/// print.
+/// name, whether it issues session ids, whether it holds a binding's
+/// labels, whether it finds a pair's binding by its request, whether it
+/// hands a later decode its pair's first decision and whether its load
+/// reports restate an admission's lines. A factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -1084,8 +1483,20 @@ impl fmt::Debug for StageRegistry {
             .field("lends_rings", &self.lends_rings)
             .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)
+            .field("issues_session_ids", &self.issues_session_ids)
             .field("holds_labels", &self.holds_labels)
+            .field("holds_requests", &self.holds_requests)
+            .field("follows_first_decisions", &self.follows_first_decisions)
+            .field("reads_holders_by_profile", &self.reads_holders_by_profile)
+            .field("states_canary_places", &self.states_canary_places)
+            .field("states_places_by_frames", &self.states_places_by_frames)
+            .field("reads_share", &self.reads_share)
             .field("judged", &self.judge.is_some())
+            .field("resolves_callers", &self.callers.is_some())
+            .field(
+                "asks_singles_at_the_single_phase",
+                &self.asks_singles_at_the_single_phase,
+            )
             .field("own", &self.own)
             .finish()
     }

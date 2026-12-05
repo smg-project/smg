@@ -20,7 +20,7 @@ use crate::routers::{
         context::{CompletionItem, PreparationOutput, RequestContext},
         regular::stages::token_ids::{
             decodable_ids, reject_unknown_token_id, reported_embedding_rows,
-            validate_logit_bias_token_ids,
+            validate_logit_bias_token_ids, validate_stop_token_ids,
         },
         utils,
     },
@@ -37,7 +37,8 @@ impl PipelineStage for CompletionPreparationStage {
             utils::resolve_tokenizer(ctx, "CompletionPreparationStage::execute").map_err(|e| *e)?;
 
         // The embedding table the model's workers report, read only after an id the
-        // tokenizer does not know (the bound of the `logit_bias` keys and of `token_prompt`).
+        // tokenizer does not know (the bound of the `logit_bias` keys, of `stop_token_ids`
+        // and of `token_prompt`).
         let worker_registry = &ctx.components.worker_registry;
         let model_id = ctx.input.model_id.as_str();
         let embedding_rows = || reported_embedding_rows(worker_registry, model_id);
@@ -48,6 +49,12 @@ impl PipelineStage for CompletionPreparationStage {
             embedding_rows,
         )
         .map_err(|e| error::bad_request("logit_bias_invalid_key", e))?;
+        validate_stop_token_ids(
+            request.stop_token_ids.as_deref(),
+            tokenizer.as_ref(),
+            embedding_rows,
+        )
+        .map_err(|e| error::bad_request("stop_token_ids_invalid_id", e))?;
 
         // Empty arrays are rejected at the boundary (`validate_completion_prompt`).
         let items = match &request.prompt {
@@ -56,19 +63,16 @@ impl PipelineStage for CompletionPreparationStage {
             }
             CompletionPrompt::Texts(texts) => encode_prompts(&tokenizer, texts).await?,
             CompletionPrompt::TokenIds(ids) => {
-                let fields = ["prompt".to_string()];
                 token_prompts(
                     &tokenizer,
                     std::slice::from_ref(ids),
-                    &fields,
+                    |_| PromptField::Whole,
                     embedding_rows,
                 )
                 .await?
             }
             CompletionPrompt::TokenIdBatches(batches) => {
-                let fields: Vec<String> =
-                    (0..batches.len()).map(|b| format!("prompt[{b}]")).collect();
-                token_prompts(&tokenizer, batches, &fields, embedding_rows).await?
+                token_prompts(&tokenizer, batches, PromptField::Member, embedding_rows).await?
             }
         };
 
@@ -131,6 +135,24 @@ async fn encode_prompts(
         .collect())
 }
 
+/// The name of a list of prompt token ids in a refusal: `prompt`, or
+/// `prompt[b]` for one list of a batch. It writes itself where a refusal is
+/// formatted, so a call that is not refused builds no text for it.
+#[derive(Clone, Copy)]
+enum PromptField {
+    Whole,
+    Member(usize),
+}
+
+impl std::fmt::Display for PromptField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Whole => f.write_str("prompt"),
+            Self::Member(b) => write!(f, "prompt[{b}]"),
+        }
+    }
+}
+
 /// The token prompts of a call, one item per list. A prompt given as token
 /// ids goes to the engine as given, with no encode, once every id is bound to
 /// a row of the model's embedding table ([`reject_unknown_token_id`], the rule
@@ -146,17 +168,17 @@ async fn encode_prompts(
 /// refused as the client's error. The lists are checked first, the first
 /// refusal ending the call, then decoded as one pass of the call
 /// ([`utils::decode_ids_blocking`]): in place up to the bound, on the pool
-/// past it, as a call's texts are ([`encode_prompts`]). `fields` names each
-/// list in a refusal: `prompt`, or `prompt[b]` for one list of a batch.
+/// past it, as a call's texts are ([`encode_prompts`]). `field` names the
+/// list at an index in a refusal ([`PromptField`]).
 async fn token_prompts(
     tokenizer: &Arc<dyn Tokenizer>,
     batches: &[Vec<u32>],
-    fields: &[String],
+    field: impl Fn(usize) -> PromptField,
     embedding_rows: impl FnOnce() -> Option<usize> + Copy,
 ) -> Result<Vec<CompletionItem>, Response> {
     let mut decodable = Vec::with_capacity(batches.len());
-    for (ids, field) in batches.iter().zip(fields) {
-        reject_unknown_token_id(tokenizer.as_ref(), ids, field, embedding_rows).map_err(
+    for (b, ids) in batches.iter().enumerate() {
+        reject_unknown_token_id(tokenizer.as_ref(), ids, field(b), embedding_rows).map_err(
             |message| {
                 warn!(
                     function = "CompletionPreparationStage::execute",

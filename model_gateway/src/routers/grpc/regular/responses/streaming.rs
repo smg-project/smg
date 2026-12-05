@@ -72,15 +72,14 @@ use crate::{
                     persist_response_if_needed, signal_stream_startup, stored_foreground,
                     stream_startup_channel,
                     streaming::{
-                        attach_mcp_server_label, ChatChunkParts, ResponseStreamEventEmitter,
-                        StreamStartupSender, ToolCallParts,
+                        attach_mcp_server_label, ChatChunkParts, Relayed,
+                        ResponseStreamEventEmitter, StreamStartupSender, ToolCallParts,
                     },
                     BackgroundStream, ResponsesContext,
                 },
                 stages::{iteration_charge, RateLimitCell},
             },
             proto_wrapper::ClientGone,
-            regular::symphony,
             utils,
         },
     },
@@ -137,10 +136,11 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
         return chat_response;
     }
 
-    // The chat answer's body, and the parser that read it, which this
-    // answer names as the chat route does.
-    let (parts, body) = chat_response.into_parts();
-    let parser = parts.headers.get(symphony::HEADER).cloned();
+    // The chat answer's body, and what this answer carries of it as the
+    // chat route does: the parser that read it, and the session id its
+    // request was issued.
+    let relayed = Relayed::of(&chat_response);
+    let body = chat_response.into_body();
 
     // Create channel for transformed SSE events
     let (tx, rx) = sse_channel();
@@ -200,7 +200,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
     }
 
     // Build SSE response with transformed stream
-    naming_parser(build_sse_response(rx), parser)
+    naming_parser(build_sse_response(rx), relayed)
 }
 
 /// The text of one frame of the chat stream's body: the gateway's own
@@ -844,7 +844,7 @@ async fn stream_mcp_call(
     emitter.send_event(&event, tx).await?;
 
     // Emit arguments events for mcp_call only (skip for builtin tools)
-    if matches!(response_format, ResponseFormat::Passthrough) {
+    if openai_bridge::descriptor(response_format).streams_arguments {
         // Emit mcp_call_arguments.delta (simulate streaming by sending full arguments)
         emitter
             .send_arguments_delta(
@@ -1051,6 +1051,10 @@ async fn execute_tool_loop_streaming_internal(
     // stamp has none on any turn.
     let mut turn_entered = entered;
 
+    // What the turns so far folded of the request: a turn folds the items the
+    // last one appended, not the whole input again.
+    let mut folded = conversions::FoldedInput::default();
+
     let turns = 'turns: loop {
         trace!("Streaming MCP tool loop iteration {}", state.iteration);
 
@@ -1076,9 +1080,10 @@ async fn execute_tool_loop_streaming_internal(
         }
 
         // Convert to chat request, the MCP tools in its tool list
-        let mut chat_request = match conversions::responses_to_chat_with_mcp_tools(
+        let mut chat_request = match conversions::responses_to_chat_in_tool_loop(
             &current_request,
             &mcp_chat_tools,
+            &mut folded,
         ) {
             Ok(request) => request,
             Err(e) => {

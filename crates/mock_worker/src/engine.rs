@@ -679,7 +679,7 @@ struct EngineShared {
     /// Hands a request's events to the delivery task with their release time
     /// (the per-request overhead); unused when the overhead is zero.
     deliver_tx: mpsc::UnboundedSender<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
-    kv_replay: Mutex<VecDeque<common::KvEventBatch>>,
+    kv_replay: Mutex<VecDeque<Arc<common::KvEventBatch>>>,
     prefix_cache: bool,
     block_size: u32,
     /// The engine's KV cache groups, for the prefix hit over the mirror.
@@ -699,6 +699,9 @@ struct EngineShared {
     cut_streams: watch::Sender<u64>,
     /// Wakes a paused actor.
     resume: Notify,
+    /// Wakes, at the resume, every answer the worker holds outside the actor
+    /// while the engine is paused ([`Engine::until_resumed`]).
+    resumed: Notify,
     /// The actor's last pass (or the dispatch onto an idle engine), in
     /// milliseconds on `output_clock`, and the requests it holds (running or
     /// queued): what a servicer's own bookkeeping knows about a frozen
@@ -933,7 +936,9 @@ pub(crate) struct CacheTruth {
 /// A batch as the publisher releases it to every transport.
 #[derive(Clone, Debug)]
 pub(crate) struct Published {
-    pub batch: common::KvEventBatch,
+    /// Shared with the replay buffer: a transport that needs its own copy
+    /// makes it.
+    pub batch: Arc<common::KvEventBatch>,
     /// The whole token span of each sparse cache-group store in `batch`, by
     /// event index: what the engine's `cache_full_blocks` writes as a
     /// masked group's `token_ids` (the step's full range) while the store's
@@ -1148,13 +1153,37 @@ thread_local! {
 /// Records with `seq > since`, oldest first, at most `limit`.
 pub(crate) fn records_since(since: u64, limit: usize) -> Vec<RequestRecord> {
     let guard = records().lock().unwrap_or_else(|p| p.into_inner());
-    guard
-        .1
-        .iter()
-        .filter(|r| r.seq > since)
-        .take(limit)
-        .cloned()
-        .collect()
+    page_since(&guard.1, since, limit)
+}
+
+/// [`records_since`] on `ring`, whose lock is the caller's. The ring is
+/// ascending by `seq` (`push_record` numbers a record under that lock and
+/// only the front leaves), so a search finds where the page starts: the
+/// records ahead of the cursor are not read one by one.
+fn page_since(ring: &VecDeque<RequestRecord>, since: u64, limit: usize) -> Vec<RequestRecord> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    // A cursor older than the front starts there, as a first page does; any
+    // other is found by a search.
+    let first = if ring.front().is_some_and(|record| record.seq > since) {
+        0
+    } else {
+        ring.partition_point(|record| {
+            #[cfg(test)]
+            PAGE_START_READS.set(PAGE_START_READS.get() + 1);
+            record.seq <= since
+        })
+    };
+    ring.range(first..).take(limit).cloned().collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The records the search of `page_since` read on this thread. A test
+    /// reads it to pin that a page far into the ring is found by a search,
+    /// not by a walk of the records ahead of it.
+    static PAGE_START_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn push_record(mut record: RequestRecord) {
@@ -1227,6 +1256,7 @@ impl Engine {
             faults: Faults::default(),
             cut_streams: watch::channel(0).0,
             resume: Notify::new(),
+            resumed: Notify::new(),
             output_clock: Instant::now(),
             last_output_ms: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
@@ -1469,6 +1499,22 @@ impl Engine {
     pub(crate) fn resume(&self) {
         self.shared.faults.paused.store(false, Ordering::Relaxed);
         self.shared.resume.notify_one();
+        self.shared.resumed.notify_waiters();
+    }
+
+    /// Returns once the engine is not paused: an answer the worker sends
+    /// without the actor (a scripted one) waits here, as a request queued on
+    /// the paused engine waits for its passes.
+    pub(crate) async fn until_resumed(&self) {
+        loop {
+            // Taken ahead of the read: a resume between the read and the
+            // wait still wakes it.
+            let resumed = self.shared.resumed.notified();
+            if !self.shared.faults.paused.load(Ordering::Relaxed) {
+                return;
+            }
+            resumed.await;
+        }
     }
 
     /// Answer every load poll of this engine with `status` instead of a
@@ -1793,25 +1839,30 @@ impl Engine {
     /// dedups any overlap by `sequence_number`).
     pub fn subscribe_kv(&self, start_seq: u64) -> KvEventStream {
         let live_rx = self.shared.kv_tx.subscribe();
-        let replay: Vec<common::KvEventBatch> = {
+        // Handles to the batches past `start_seq` (the buffer runs in sequence
+        // order) are taken under its lock; the stream copies a batch only
+        // while another holder keeps it.
+        let replay: Vec<Arc<common::KvEventBatch>> = {
             let buf = self
                 .shared
                 .kv_replay
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            buf.iter()
-                .filter(|b| b.sequence_number > start_seq)
-                .cloned()
-                .collect()
+            let first = buf.partition_point(|b| b.sequence_number <= start_seq);
+            buf.range(first..).cloned().collect()
         };
-        let replay_stream = stream::iter(replay.into_iter().map(Ok));
+        let replay_stream = stream::iter(
+            replay
+                .into_iter()
+                .map(|batch| Ok(Arc::unwrap_or_clone(batch))),
+        );
         let live_stream = stream::unfold(live_rx, |mut rx| async move {
             loop {
                 match rx.recv().await {
                     // A batch lost on the wire (drop hook) never reaches a live
                     // subscriber; it waits in the replay buffer.
                     Ok(item) if item.dropped => continue,
-                    Ok(item) => return Some((Ok(item.batch), rx)),
+                    Ok(item) => return Some((Ok(Arc::unwrap_or_clone(item.batch)), rx)),
                     // A lagged slow consumer leaves a gap; the gateway detects it
                     // and reconnects, replaying from the buffer. Skip and continue.
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1945,13 +1996,20 @@ async fn run(
             });
         }
         if let Some(batch) = step.batch {
-            {
+            // One batch for the replay buffer and every transport. The buffer
+            // lets go of the batch it drops at its bound after the lock, as it
+            // may hold the last handle.
+            let batch = Arc::new(batch);
+            let evicted = {
                 let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
-                buf.push_back(batch.clone());
+                buf.push_back(Arc::clone(&batch));
+                let mut evicted = None;
                 while buf.len() > params.kv_replay_capacity {
-                    buf.pop_front();
+                    evicted = buf.pop_front();
                 }
-            }
+                evicted
+            };
+            drop(evicted);
             let faults = &shared.faults;
             let dropped = faults
                 .drop_batches
@@ -3652,6 +3710,137 @@ fn ewma(prev: f64, sample: f64, alpha: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page of the request records starts at its cursor: a search finds
+    /// the first record behind it, however many the ring holds, and the page
+    /// is the one a walk from the oldest record gives.
+    #[test]
+    fn a_page_of_the_records_starts_at_its_cursor_however_many_are_held() {
+        let record = |seq: u64| RequestRecord {
+            seq,
+            request_id: String::new(),
+            worker: String::new(),
+            prompt_tokens: 1,
+            cached_tokens: 0,
+            restored_tokens: 0,
+            oracle_tokens: 0,
+            queued_ms: 0.0,
+            running_at_admit: 0,
+            waiting_at_admit: 0,
+            admitted_unix_ms: 0,
+        };
+        let mut reads = Vec::new();
+        for held in [1_000_u64, 64_000] {
+            // The ring as `push_record` leaves it once fifty records left
+            // its front: the numbers 51 to `last`.
+            let last = held + 50;
+            let mut ring = VecDeque::new();
+            for seq in 1..=last {
+                if seq > held {
+                    ring.pop_front();
+                }
+                ring.push_back(record(seq));
+            }
+            // The first page of a cursor older than the ring, the last page
+            // whole and cut short, the empty page behind the last record,
+            // and a page of none.
+            for (cursor, limit, searched) in [
+                (0, 100, false),
+                (last - 100, 100, true),
+                (last - 100, 3, true),
+                (last, 100, true),
+                (last / 2, 0, false),
+            ] {
+                PAGE_START_READS.set(0);
+                let page: Vec<u64> = page_since(&ring, cursor, limit)
+                    .iter()
+                    .map(|r| r.seq)
+                    .collect();
+                reads.push((searched, PAGE_START_READS.get()));
+                let walked: Vec<u64> = ring
+                    .iter()
+                    .map(|r| r.seq)
+                    .filter(|&seq| seq > cursor)
+                    .take(limit)
+                    .collect();
+                assert_eq!(page, walked, "the page behind {cursor} of {held} records");
+            }
+        }
+        // A cursor older than the ring and a page of none start with no
+        // search. A search by halves reads at least one record, and under
+        // 24 of a full ring (500,000).
+        assert!(
+            reads.iter().all(|&(searched, read)| if searched {
+                (1..24).contains(&read)
+            } else {
+                read == 0
+            }),
+            "the starts of the pages read {reads:?} records"
+        );
+    }
+
+    /// `page_since` finds the start of a page by a search, so it rests on
+    /// what `push_record` leaves: every record of the ring holds a number
+    /// above the one ahead of it, whichever worker admitted it, and the
+    /// newest holds the count a cursor reads. This holds both against the
+    /// writer itself. The ring is one static of the process: the case reads
+    /// the whole of it and looks for its own three records by their ids.
+    #[test]
+    fn the_writer_leaves_the_records_in_the_order_of_their_numbers() {
+        // The request id and the worker of each write: two workers, so one
+        // count numbers the records of both.
+        const WRITES: [(&str, &str); 3] = [
+            ("ring-order-0", "ring-order-worker-a"),
+            ("ring-order-1", "ring-order-worker-b"),
+            ("ring-order-2", "ring-order-worker-a"),
+        ];
+        let cursor = records().lock().unwrap_or_else(|p| p.into_inner()).0;
+        for (request_id, worker) in WRITES {
+            push_record(RequestRecord {
+                seq: 0,
+                request_id: request_id.to_string(),
+                worker: worker.to_string(),
+                prompt_tokens: 1,
+                cached_tokens: 0,
+                restored_tokens: 0,
+                oracle_tokens: 0,
+                queued_ms: 0.0,
+                running_at_admit: 0,
+                waiting_at_admit: 0,
+                admitted_unix_ms: 0,
+            });
+        }
+        // The reads under one lock of the ring; the assertions run behind it.
+        let (ascending, newest_holds_count, page) = {
+            let guard = records().lock().unwrap_or_else(|p| p.into_inner());
+            let ring = &guard.1;
+            (
+                ring.iter()
+                    .zip(ring.iter().skip(1))
+                    .all(|(ahead, behind)| ahead.seq < behind.seq),
+                ring.back().map(|newest| newest.seq) == Some(guard.0),
+                page_since(ring, cursor, usize::MAX),
+            )
+        };
+        assert!(
+            ascending,
+            "a record of the ring holds a number at or under the one ahead of it"
+        );
+        // The writer numbers and appends under one lock, so the newest record
+        // holds the count a cursor reads, whatever else writes the ring.
+        assert!(
+            newest_holds_count,
+            "the newest record of the ring does not hold the count a cursor reads"
+        );
+        // The page behind a cursor read ahead of the three holds them in the
+        // order they were written.
+        let mine: Vec<&str> = page
+            .iter()
+            .map(|r| r.request_id.as_str())
+            .filter(|id| WRITES.iter().any(|(written, _)| written == id))
+            .collect();
+        assert_eq!(mine, WRITES.map(|(request_id, _)| request_id));
+    }
 
     /// The arrival of a request reads the engines of the process for the
     /// oracle off the shared list and asks `fleet_engines` for no copy of it,
@@ -6082,6 +6271,29 @@ mod tests {
         );
         let status = engine.fault_status();
         assert_eq!((status.drop_pending, status.dropped_total), (0, 1));
+    }
+
+    /// The replay buffer holds the published batch itself, not a copy.
+    #[tokio::test]
+    async fn a_published_batch_shares_its_events_with_its_replay_entry() {
+        let engine = live();
+        let mut published = engine.subscribe_published();
+        let _rx = submit(&engine, "a", vec![1; 64]);
+        let item = tokio::time::timeout(Duration::from_secs(5), published.next())
+            .await
+            .expect("a published batch")
+            .expect("the stream stays open");
+        assert!(!item.batch.events.is_empty(), "the batch stores blocks");
+        let replay = engine
+            .shared
+            .kv_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = replay
+            .iter()
+            .find(|entry| entry.sequence_number == item.batch.sequence_number)
+            .expect("the batch waits in the replay buffer");
+        assert_eq!(entry.events.as_ptr(), item.batch.events.as_ptr());
     }
 
     #[tokio::test]

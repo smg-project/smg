@@ -1,6 +1,7 @@
 //! A request decided inside the placement map its host lends under a hash
 //! index: the requests the map is asked for, a head whose holders the pass
-//! refuses and one that ends inside a block, a pick that states no share, a
+//! refuses and one that ends inside a block, a pick that states no share
+//! and one that states its holder's head under the uncached credit, a
 //! holder's lifetime, the classic policy's key, the target a placement is
 //! written for, a request that names no entry, and a model its workers share.
 
@@ -178,7 +179,10 @@ fn a_head_that_is_no_whole_number_of_blocks_is_stated_by_its_tokens() {
 /// match-ratio series takes nothing from such a request. The classic
 /// policy's hash decision observes none: `select_worker_hash` calls
 /// `Metrics::record_cache_aware_match_ratio` nowhere
-/// (model_gateway/src/policies/cache_aware.rs).
+/// (model_gateway/src/policies/cache_aware.rs). The document writes no
+/// uncached credit: under one a holder's pick states its head, for the
+/// count of sends alone
+/// ([`under_the_uncached_credit_a_pick_of_a_heads_holder_states_the_head`]).
 #[test]
 fn a_pick_made_inside_a_lent_placement_map_states_no_share() {
     let (affinity, _, placed) = lending_placed(false);
@@ -188,6 +192,76 @@ fn a_pick_made_inside_a_lent_placement_map_states_no_share() {
     assert_eq!(placed.len(), 1, "the miss is written");
     assert_eq!(bed.stated_in_map(&asked, 1, now), Overlap::NONE, "a hit");
     assert_eq!(bed.stated_in_map(&asked, 2, now), Overlap::NONE, "a spill");
+}
+
+/// Under a profile that writes the uncached credit, a pick of a worker the
+/// request's head names states the head ([`OverlapSource::Map`]): the
+/// head's tokens of the request's token ids. The profile's count of sends
+/// reads it and counts the send at what is left to prefill. The classic
+/// policy books a holder it picks the prompt less the boundary the holder
+/// holds (`select_worker_hash` hands `select_final_from_affinity` the
+/// boundary, and `select_expected_wait_on_holders` credits the winner,
+/// model_gateway/src/policies/cache_aware.rs).
+///
+/// A pick where nobody was named states nothing, and so does a pick of a
+/// worker the head does not name: the classic policy books each the whole
+/// prompt. The head stated is the deepest one the map keeps a holder of,
+/// so a prompt that shares the first head alone states that head of its
+/// own length. A partition's two marker ids are counted in neither
+/// number. Where the decision's pass refuses the deepest head's holders,
+/// the statement is the next head's.
+#[test]
+fn under_the_uncached_credit_a_pick_of_a_heads_holder_states_the_head() {
+    let (affinity, _, placed) = lending_placed(false);
+    let spec = hashed_under(&[BLOCK, 3 * BLOCK], 60, true);
+    let bed = Bed::new(affinity, spec, 4);
+    let (asked, now) = (tokens(1_000, 4), Instant::now());
+    let head = |tokens: u16, of: u16| Overlap {
+        blocks: tokens,
+        of,
+        source: OverlapSource::Map,
+        margin_held: false,
+    };
+    assert_eq!(bed.stated_in_map(&asked, 1, now), Overlap::NONE, "a miss");
+    assert_eq!(placed.len(), 2, "the miss is written at both boundaries");
+    assert_eq!(bed.stated_in_map(&asked, 1, now), head(48, 64), "a hit");
+    // A pick of another worker is written beside the holder: the head
+    // names both from then on.
+    assert_eq!(bed.stated_in_map(&asked, 2, now), Overlap::NONE, "a spill");
+    assert_eq!(bed.stated_in_map(&asked, 2, now), head(48, 64), "its next");
+    // The same first head, and another second one.
+    let mut other = asked.clone();
+    other[20] += 9_000;
+    assert_eq!(bed.stated_in_map(&other, 3, now), Overlap::NONE);
+    assert_eq!(bed.stated_in_map(&asked[..40], 1, now), head(16, 40));
+
+    // Under a partition the prompt keys apart, and its marker's two ids
+    // are counted in neither number.
+    let keyed: Vec<u32> = [7_000_001, 7_000_002]
+        .iter()
+        .chain(&asked)
+        .copied()
+        .collect();
+    let stated_keyed = |target: u32| {
+        let (_, decision) = bed.placed_decided(MODEL, &keyed, 2, Some(target), now, |_| None);
+        decision.pick().expect("a pick").overlap()
+    };
+    assert_eq!(stated_keyed(3), Overlap::NONE, "nobody under the partition");
+    assert_eq!(stated_keyed(3), head(48, 64));
+
+    // The deep head of `other` names the worker at 3 alone, and its first
+    // head names three workers. A pass that keeps every row but the first
+    // worker's keeps the deep head. A pass that keeps every row but the
+    // worker's at 3 passes it, and a pick of the first worker states the
+    // first head.
+    let stated_kept = |target: u32, kept: &dyn Fn(&[AffinityHolder]) -> Option<bool>| {
+        let (_, decision) = bed.placed_decided(MODEL, &other, 0, Some(target), now, kept);
+        decision.pick().expect("a pick").overlap()
+    };
+    let but_first = |holders: &[AffinityHolder]| Some(holders.iter().any(|holder| holder.row != 1));
+    assert_eq!(stated_kept(3, &but_first), head(48, 64));
+    let but_last = |holders: &[AffinityHolder]| Some(holders.iter().any(|holder| holder.row != 3));
+    assert_eq!(stated_kept(1, &but_last), head(16, 64));
 }
 
 /// A holder of the placement map lives by the decision's own instant. A
@@ -291,10 +365,7 @@ fn a_placement_map_is_written_for_the_first_target_its_caller_sends_to() {
     let place = |key: &[u32], marker: usize, sent: &[u32]| {
         let hashes = hashed(key.get(marker..).unwrap_or_default());
         let asked = RefCell::new(Vec::new());
-        let entry = TokenKey {
-            tokens: Cow::Borrowed(key),
-            marker,
-        };
+        let entry = TokenKey::of(Cow::Borrowed(key), marker);
         decide(
             &bed.affinity,
             &bed.pool,
@@ -355,6 +426,33 @@ fn a_request_that_names_no_entry_in_a_lent_placement_map_is_named_nobody() {
         assert_eq!((named.holders.as_slice(), named.tree), (nobody, None));
     }
     assert!(placed.is_empty());
+}
+
+/// A placement map is keyed by token ids, at boundaries counted in tokens.
+/// So an entry whose key states a unit for its pages
+/// ([`TokenKey::page_tokens`]) names nobody there and writes nothing,
+/// though its ids reach a boundary. The same ids with no unit are written
+/// for the worker picked, and named it.
+#[test]
+fn an_entry_that_states_a_unit_names_nobody_in_a_lent_placement_map() {
+    let asked = tokens(1_000, 4);
+    let (affinity, _, placed) = lending_placed(false);
+    let bed = Bed::new(affinity, hashed_at(&[BLOCK], 60), 4);
+    let named = |unit: u32, target: Option<u32>| {
+        let mut key = TokenKey::of(Cow::Borrowed(&asked[..]), 0);
+        key.page_tokens = unit;
+        let named = bed.decide_keyed(&request(&hashed(&asked), 7, NOW), Some(key), target);
+        named.expect("rows named")
+    };
+    for _ in 0..2 {
+        let paged = named(BLOCK, Some(1));
+        assert!(paged.holders.is_empty());
+        assert_eq!(paged.tree, None);
+    }
+    assert!(placed.is_empty());
+    assert!(named(0, Some(1)).holders.is_empty());
+    assert_eq!(named(0, None).holders, [(1, 0, 1)]);
+    assert_eq!(placed.len(), 1);
 }
 
 /// Under a hash index the table asks its host for the map only where the

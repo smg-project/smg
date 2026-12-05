@@ -239,7 +239,14 @@ fn lending_everywhere() -> (Affinity, Arc<Host>, Arc<PlacementMap>) {
 /// The cache-aware preset under a hash index for every model: a holder
 /// lives `ttl_s` seconds, and a prompt's heads end at `boundaries` tokens.
 fn hashed_at(boundaries: &[u32], ttl_s: u32) -> AppliedSpec {
-    use crate::document::spec::IndexSpec;
+    hashed_under(boundaries, ttl_s, false)
+}
+
+/// [`hashed_at`], and where `credits` the profile's `prefix-affinity`
+/// writes the uncached credit: its count of sends then credits a send's
+/// remainder.
+fn hashed_under(boundaries: &[u32], ttl_s: u32, credits: bool) -> AppliedSpec {
+    use crate::document::spec::{IndexSpec, ScoreSpec};
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
     document.view.boundaries = boundaries.to_vec();
@@ -249,6 +256,13 @@ fn hashed_at(boundaries: &[u32], ttl_s: u32) -> AppliedSpec {
         ..IndexSpec::default()
     };
     document.index.insert("*".into(), index);
+    let profile = document.profiles.get_mut("cache_aware");
+    for stage in &mut profile.expect("the preset's profile").score {
+        if let (true, ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix))) = (credits, stage) {
+            let spill = prefix.spill.get_or_insert_with(Default::default);
+            spill.uncached_credit = Some(true);
+        }
+    }
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
@@ -739,10 +753,7 @@ impl Bed {
         kept: impl Fn(&[AffinityHolder]) -> Option<bool>,
     ) -> (Named, Decision) {
         let hashes = hashed(&key[marker..]);
-        let entry = TokenKey {
-            tokens: Cow::Borrowed(key),
-            marker,
-        };
+        let entry = TokenKey::of(Cow::Borrowed(key), marker);
         let mut named = None;
         let decision = decide_hashed(
             &self.affinity,
@@ -839,10 +850,7 @@ impl Bed {
     /// holders.
     fn keyed_whole(&self, key: &[u32], marker: usize, target: Option<u32>) -> Named {
         let hashes = hashed(&key[marker..]);
-        let key = TokenKey {
-            tokens: Cow::Borrowed(key),
-            marker,
-        };
+        let key = TokenKey::of(Cow::Borrowed(key), marker);
         let named = self.decide_keyed(&request(&hashes, 7, NOW), Some(key), target);
         named.expect("rows named")
     }
@@ -1040,10 +1048,7 @@ fn a_held_request_is_named_a_trees_workers_among_its_places() {
         bed.keyed(&asked, 0, Some(at));
     }
     let hashes = hashed(&asked);
-    let key = || TokenKey {
-        tokens: Cow::Borrowed(&asked),
-        marker: 0,
-    };
+    let key = || TokenKey::of(Cow::Borrowed(&asked), 0);
     for seed in 0..32 {
         let facts = request(&hashes, seed, NOW);
         let named = bed.decide_among(&facts, Some(&[2, 5]), Some(key()), None);
@@ -1236,10 +1241,7 @@ fn a_shared_model_of_its_workers_reads_the_trees_lent_for_it() {
         model: SHARED,
         ..request(&hashes, 7, NOW)
     };
-    let key = || TokenKey {
-        tokens: Cow::Borrowed(&ids[..]),
-        marker: 0,
-    };
+    let key = || TokenKey::of(Cow::Borrowed(&ids[..]), 0);
     bed.decide_keyed(&asked, Some(key()), Some(1));
     let named = bed.decide_keyed(&asked, Some(key()), None);
     assert_eq!(named.expect("rows named").holders, [(1, 0, 4)]);
@@ -1578,11 +1580,11 @@ fn a_pick_the_sessions_rule_placed_is_recorded_by_the_rules_word_at_both_writes(
 /// engine formats carries a client's tokens.
 #[test]
 fn an_entrys_debug_form_holds_no_token() {
-    let key = TokenKey {
-        tokens: Cow::Owned(vec![4_242_424, 5_353_535]),
-        marker: 1,
-    };
-    assert_eq!(format!("{key:?}"), "TokenKey { tokens: 2, marker: 1 }");
+    let key = TokenKey::of(Cow::Owned(vec![4_242_424, 5_353_535]), 1);
+    assert_eq!(
+        format!("{key:?}"),
+        "TokenKey { tokens: 2, marker: 1, page_tokens: 0 }"
+    );
     let key = TextKey {
         text: Cow::Borrowed("a client's words"),
         marker: 2,
@@ -1690,10 +1692,7 @@ fn a_tree_stores_a_prompt_for_the_first_target_its_caller_sends_to() {
     let place = |key: &[u32], sent: &[u32]| {
         let hashes = hashed(key);
         let asked = RefCell::new(Vec::new());
-        let entry = TokenKey {
-            tokens: Cow::Borrowed(key),
-            marker: 0,
-        };
+        let entry = TokenKey::of(Cow::Borrowed(key), 0);
         decide(
             &bed.affinity,
             &bed.pool,
@@ -1841,10 +1840,7 @@ fn a_request_of_text_is_decided_in_the_string_tree_beside_an_index() {
             None,
             |_| {
                 keyed.set(keyed.get() + 1);
-                key.map(|tokens| TokenKey {
-                    tokens: Cow::Borrowed(tokens),
-                    marker: 0,
-                })
+                key.map(|tokens| TokenKey::of(Cow::Borrowed(tokens), 0))
             },
             || {
                 worded.set(worded.get() + 1);
@@ -2895,10 +2891,7 @@ fn a_reader_of_a_tree_alone_is_named_no_warming_row() {
     // The row the profile's own stages pick for the request, its entry
     // named in the lent tree.
     let placed = |bed: &Bed| {
-        let key = TokenKey {
-            tokens: Cow::Borrowed(&asked[..]),
-            marker: 0,
-        };
+        let key = TokenKey::of(Cow::Borrowed(&asked[..]), 0);
         let mut scratch = Scratch::new();
         let decision = decide(
             &bed.affinity,
@@ -3675,10 +3668,7 @@ fn a_pick_states_its_workers_entry_of_the_column_the_engine_filled() {
 /// The lookup returns the answer it was handed but for that statement.
 fn answered_in_tree(bed: &Bed, key: &[u32], answer: Decision) -> Overlap {
     let hashes = hashed(key);
-    let entry = TokenKey {
-        tokens: Cow::Borrowed(key),
-        marker: 0,
-    };
+    let entry = TokenKey::of(Cow::Borrowed(key), 0);
     bed.stated(&request(&hashes, 7, NOW), Some(entry), answer)
 }
 

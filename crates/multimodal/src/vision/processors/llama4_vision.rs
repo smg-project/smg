@@ -1414,6 +1414,21 @@ mod tests {
         Llama4VisionProcessor::from_preprocessor_config(&config)
     }
 
+    /// The normalization takes the mean and std of a set config, each channel
+    /// its own value; a config without them keeps the defaults.
+    #[test]
+    fn the_normalization_follows_the_config_mean_and_std() {
+        let set = processor_of(serde_json::json!({
+            "image_mean": [0.25, 0.5, 0.75],
+            "image_std": [0.125, 0.25, 0.375]
+        }));
+        assert_eq!(set.mean, [0.25, 0.5, 0.75]);
+        assert_eq!(set.std, [0.125, 0.25, 0.375]);
+
+        let unset = processor_of(serde_json::json!({}));
+        assert_eq!((unset.mean, unset.std), (LLAMA4_MEAN, LLAMA4_STD));
+    }
+
     /// A set config's canvas keys are read as the model's processor reads
     /// them (canvases and tile counts from a run of that processor):
     /// `max_patches` bounds the canvas, ahead of `max_image_tiles`, and

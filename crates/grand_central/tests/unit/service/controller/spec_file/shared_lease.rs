@@ -438,7 +438,7 @@ fn a_look_whose_lead_changed_under_its_read_applies_nothing_and_reads_again() {
 /// A replica under a shared lease that follows, over a file that holds
 /// `document`: its bed, built under the fence of its election, its
 /// watch and that election, the take's step wired.
-fn standby(document: &[u8]) -> (Bed, SpecFile, Elector) {
+pub(super) fn standby(document: &[u8]) -> (Bed, SpecFile, Elector) {
     standby_validating(document, AppliedSpec::validate_digested)
 }
 
@@ -456,7 +456,7 @@ fn standby_validating(document: &[u8], validate: Validate) -> (Bed, SpecFile, El
 /// The file moves to `document`, and the watch of a replica that
 /// follows shows it to the door: two looks, nothing applied and nothing
 /// said.
-fn shown(bed: &Bed, file: &mut SpecFile, document: &[u8]) {
+pub(super) fn shown(bed: &Bed, file: &mut SpecFile, document: &[u8]) {
     let before = (bed.generation(), bed.rejected());
     replace(&bed.path, document);
     assert_eq!(file.poll(), Look::Settling);

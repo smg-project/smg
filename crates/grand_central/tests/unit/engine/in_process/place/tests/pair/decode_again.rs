@@ -26,6 +26,7 @@ const SERVED: Outcome = Outcome {
     tokens_in: 0,
     tokens_out: 0,
     duration_micros: 0,
+    tokens_cached: 0,
 };
 
 /// One word a stage heard of a lease, as [`InOrder`] writes it.
@@ -390,6 +391,102 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_session_stated() {
         of_the_decode(from),
         [("issued", second), ("released", second), ("issued", first)]
     );
+}
+
+/// What a decode call names of the key it read
+/// ([`Placement::decode_again_keyed`]), row by row. The document's one pair
+/// binding reads a request's key from the header `x-hid`, which its view
+/// does not list, and then from the request's own id:
+///
+/// - the first call's key: none;
+/// - another key that leaves in the clear: that key, as the very text of
+///   the request the call is handed;
+/// - a key where the first call read none: that key;
+/// - another key that does not leave in the clear, the header's: none.
+///
+/// [`Placement::decode_again`] is that call with the key dropped. On each
+/// row's order it answers as the keyed call does, and the placement names
+/// the same decode behind both: the one that holds the fewest requests at
+/// the call. Ahead of the prefill's send both are refused alike, and the
+/// placement stands.
+#[test]
+fn a_decode_call_names_its_key_row_by_row_and_places_as_the_call_that_names_none() {
+    /// The first call's id, the later call's id, and whether the later
+    /// call states the header.
+    type Row = (Option<&'static str>, Option<&'static str>, bool);
+    let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let hidden = KeySourceSpec {
+        header: Some("x-hid".to_owned()),
+        ..KeySourceSpec::default()
+    };
+    let rid = KeySourceSpec {
+        rid: true,
+        ..KeySourceSpec::default()
+    };
+    document.bindings[0].routing_key = Some(RoutingKeySpec {
+        sources: vec![hidden, rid],
+        strip_lineage: false,
+    });
+    let hid = [("x-hid", "h-2")];
+    // One row's order under an engine of its own, by the keyed call or by
+    // the other: the call's answer, with the key it named, and the places
+    // the placement names behind it. `sent` says the prefill's send ahead
+    // of the call: without it the call is out of turn.
+    let order = |(first, again, by_header): Row, keyed: bool, sent: bool| {
+        let engine = hosted(engine_of(&document));
+        let lists = Lists::of(1, 2);
+        let classes = lists.every();
+        let (held, other) = (&lists.decodes[0], &lists.decodes[1]);
+        // At the first call the second decode holds a request. Behind the
+        // prefill's send the two change places.
+        other.increment_load();
+        let asked = PlaceRequest {
+            request_id: first,
+            ..later(lists.under(&classes, &Open))
+        };
+        let mut placement = engine.place(&asked).expect("a placement");
+        assert_eq!(lists.places(&placement), (0, 0));
+        if sent {
+            placement.sent(Side::Prefill);
+        }
+        other.decrement_load();
+        held.increment_load();
+        let mut called = PlaceRequest {
+            request_id: again,
+            ..later(lists.under(&classes, &Open))
+        };
+        if by_header {
+            called.headers = &hid;
+        }
+        let answer = if keyed {
+            let named = placement.decode_again_keyed(&called);
+            if let (Ok(Some(key)), Some(id)) = (&named, again) {
+                assert!(ptr::eq(*key, id), "the request's own text");
+            }
+            named.map(|key| key.map(str::to_owned))
+        } else {
+            placement.decode_again(&called).map(|()| None)
+        };
+        (answer, lists.places(&placement))
+    };
+    let rows: [(Row, Option<&str>); 4] = [
+        ((Some("one"), Some("one"), false), None),
+        ((Some("one"), Some("two"), false), Some("two")),
+        ((None, Some("two"), false), Some("two")),
+        ((Some("one"), Some("two"), true), None),
+    ];
+    for (row, named) in rows {
+        let keyed = order(row, true, true);
+        assert_eq!(keyed, (Ok(named.map(str::to_owned)), (0, 1)), "{row:?}");
+        let plain = order(row, false, true);
+        assert_eq!(plain, (Ok(None), (0, 1)), "{row:?}, with no key named");
+        let out_of_turn = DecisionRefused::Decode(DecodeRefused::PrefillNotHeld);
+        let refused = (Err(Unplaced::Refused(out_of_turn)), (0, 0));
+        assert_eq!(order(row, true, false), refused, "{row:?}");
+        assert_eq!(order(row, false, false), refused, "{row:?}");
+    }
 }
 
 /// A route's rule that panics as a decode decided again asks it of a

@@ -169,7 +169,10 @@ async fn a_local_stop_ends_the_chat_read_and_the_engine_request() {
 /// A stop the gateway hits with the engine streaming on leaves a whole
 /// answer. The reader lets the engine go there, and Grand Central hears
 /// one good end, the worker's 200, though the stream is dropped before its
-/// own end.
+/// own end. That end states this reader's two counts: the output of the
+/// usage its client is told, and the prompt whole, which is that usage's
+/// own where its provider bills every prompt token. The tail chunk that
+/// passed ahead of the abort is in neither.
 #[tokio::test]
 async fn a_local_stop_is_heard_as_the_workers_good_end() {
     let (heard, guard, end) = heard_request();
@@ -196,16 +199,21 @@ async fn a_local_stop_is_heard_as_the_workers_good_end() {
     drop(gate_tx);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(finish_reasons(&events), [(0, "stop".to_string())]);
+    let usage = usage(&events);
+    let (prompt, output) = (&usage["prompt_tokens"], &usage["completion_tokens"]);
+    let told = format!("completed Ok 200 in {prompt} out {output}");
+    assert_eq!(told, "completed Ok 200 in 7 out 8");
 
     drop(guard);
     assert_eq!(
         *heard.lock().expect("the stage heard"),
-        ["issued", "dispatched Single", "completed Ok 200"]
+        ["issued", "dispatched Single", told.as_str()]
     );
 }
 
 /// The completion read lets the engine go at the gateway's stop as the chat
-/// read does, and Grand Central hears the same good end.
+/// read does, and Grand Central hears the same good end, behind the two
+/// counts of the unit's outcome.
 #[tokio::test]
 async fn a_completions_local_stop_is_heard_as_the_workers_good_end() {
     let request: openai_protocol::completion::CompletionRequest = serde_json::from_value(json!({
@@ -240,16 +248,21 @@ async fn a_completions_local_stop_is_heard_as_the_workers_good_end() {
     server.abort();
     drop(gate_tx);
     assert!(outcome.saw_complete);
+    let (prompt, output) = (outcome.prompt_tokens, outcome.completion_tokens);
+    let told = format!("completed Ok 200 in {prompt} out {output}");
+    assert_eq!(told, "completed Ok 200 in 7 out 8");
 
     drop(guard);
     assert_eq!(
         *heard.lock().expect("the stage heard"),
-        ["issued", "dispatched Single", "completed Ok 200"]
+        ["issued", "dispatched Single", told.as_str()]
     );
 }
 
 /// The messages read lets the engine go at the gateway's stop too, and
-/// Grand Central hears the same good end.
+/// Grand Central hears the same good end, behind this reader's two
+/// counts: the output of the message's final usage, and the prompt whole,
+/// which that usage states as its input tokens with its cache hit apart.
 #[tokio::test]
 async fn a_messages_local_stop_is_heard_as_the_workers_good_end() {
     let (heard, guard, end) = heard_request();
@@ -273,15 +286,25 @@ async fn a_messages_local_stop_is_heard_as_the_workers_good_end() {
     .await
     .expect("the message ends at the stop, without the engine's tail");
     drop(tx);
-    collect_events(rx).await;
+    let events = collect_events(rx).await;
     server.abort();
     drop(gate_tx);
     assert!(result.is_ok(), "{result:?}");
+    let final_delta = events
+        .iter()
+        .find(|event| event["type"] == "message_delta")
+        .expect("message_delta");
+    let usage = &final_delta["usage"];
+    let hit = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let prompt = usage["input_tokens"].as_u64().expect("input tokens") + hit;
+    let output = &usage["output_tokens"];
+    let told = format!("completed Ok 200 in {prompt} out {output}");
+    assert_eq!(told, "completed Ok 200 in 7 out 8");
 
     drop(guard);
     assert_eq!(
         *heard.lock().expect("the stage heard"),
-        ["issued", "dispatched Single", "completed Ok 200"]
+        ["issued", "dispatched Single", told.as_str()]
     );
 }
 
@@ -1022,9 +1045,10 @@ async fn the_zmq_link_sends_no_abort_for_a_stop_the_engine_ends_the_request_on()
 }
 
 /// A long stream over the ZMQ link reaches the client whole and in order: the
-/// engine sends one token a step for 512 steps and then its finishing step;
-/// every token's text stands in the content in the order the engine sent it,
-/// the choice ends once, and the usage counts every token of the stream.
+/// engine sends one token a step for 512 steps, each a different character,
+/// and then its finishing step; every token's text stands in the content in
+/// the order the engine sent it, the choice ends once, and the usage counts
+/// every token of the stream.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -1054,10 +1078,11 @@ async fn a_long_stream_over_the_zmq_link_arrives_whole_and_in_order() {
         .await
         .expect("generation");
 
-    // The engine: the alphabet over and over, one letter a step, then the
+    // The engine: one character a step and no character twice, so that a
+    // step out of its place shows in the text wherever it lands; then the
     // stop id as its finishing step; it keeps the link up until the reader
     // has the whole stream.
-    let script: String = ('a'..='z').cycle().take(STEPS).collect();
+    let script: String = (0x100..).filter_map(char::from_u32).take(STEPS).collect();
     let sent = script.clone();
     let (read_tx, read_rx) = oneshot::channel::<()>();
     let engine_task = tokio::spawn(async move {

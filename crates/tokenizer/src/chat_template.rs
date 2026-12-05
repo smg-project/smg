@@ -35,7 +35,9 @@ use rustc_hash::FxHashSet;
 use serde::Serialize;
 use serde_json::{self, ser::Formatter, Value as JsonValue};
 
-use crate::{encoders::marks, native::AddedTokens, traits::SpecialTokens};
+use crate::{
+    encoders::marks, native::AddedTokens, python_chat::PythonChatRenderer, traits::SpecialTokens,
+};
 
 /// Chat template content format
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1729,6 +1731,10 @@ impl std::error::Error for TemplateRefusal {}
 pub struct TemplateFailure(String);
 
 impl TemplateFailure {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
     /// Whether `error` is this failure, at any depth of its chain.
     pub fn is(error: &anyhow::Error) -> bool {
         error.chain().any(|cause| cause.is::<Self>())
@@ -3032,7 +3038,7 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
 
     // Register the template with owned storage (no lifetime dependency on caller)
     env.add_template_owned("chat".to_owned(), template)
-        .map_err(|e| anyhow!("Failed to add template: {e}"))?;
+        .map_err(|e| ChatTemplateLoadError::new(format!("Failed to add template: {e}")))?;
 
     // Enable Python method compatibility (e.g., str.startswith, str.endswith)
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
@@ -4361,15 +4367,28 @@ impl ChatTemplateProcessor {
     }
 }
 
+/// A discovered or configured template could not be loaded.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ChatTemplateLoadError(String);
+
+impl ChatTemplateLoadError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
 /// Load chat template from a file (.jinja or .json containing Jinja).
 /// Shared between all tokenizer backends.
 pub fn load_chat_template_from_file(template_path: &str) -> Result<Option<String>> {
-    let content = fs::read_to_string(template_path)
-        .map_err(|e| anyhow!("Failed to read chat template file: {e}"))?;
+    let content = fs::read_to_string(template_path).map_err(|e| {
+        ChatTemplateLoadError::new(format!("Failed to read chat template file: {e}"))
+    })?;
 
     if template_path.ends_with(".json") {
-        let json_value: serde_json::Value = serde_json::from_str(&content)
-            .map_err(|e| anyhow!("Failed to parse chat_template.json: {e}"))?;
+        let json_value: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+            ChatTemplateLoadError::new(format!("Failed to parse chat_template.json: {e}"))
+        })?;
 
         if let Some(template_str) = json_value.as_str() {
             return Ok(Some(template_str.to_string()));
@@ -4381,9 +4400,10 @@ pub fn load_chat_template_from_file(template_path: &str) -> Result<Option<String
             }
         }
 
-        return Err(anyhow!(
+        return Err(ChatTemplateLoadError::new(
             "chat_template.json does not contain a valid template",
-        ));
+        )
+        .into());
     }
 
     // A plain .jinja file is the template as written: transformers' tokenizer
@@ -4497,6 +4517,14 @@ impl ConfigChatTemplates {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PythonChatFailure {
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Startup(String),
+}
+
 /// Chat template state that can be embedded in any tokenizer struct.
 /// Eliminates duplicated apply/set/format methods across tokenizer backends.
 ///
@@ -4510,6 +4538,8 @@ impl ConfigChatTemplates {
 pub struct ChatTemplateState {
     /// Cached, fully-configured environment. `None` when no template is set.
     env: Option<Environment<'static>>,
+    /// Set during gateway registration when a checkpoint has no Rust renderer.
+    python_fallback: OnceLock<Result<PythonChatRenderer, PythonChatFailure>>,
     content_format: ChatTemplateContentFormat,
     /// The template's thinking switch and its default: what the template
     /// renders with the switch absent, or the text matcher's answer where
@@ -4596,6 +4626,7 @@ impl ChatTemplateState {
         let env = template.map(build_environment).transpose()?;
         let mut state = Self {
             env,
+            python_fallback: OnceLock::new(),
             content_format,
             thinking_toggle,
             thinking_key_name,
@@ -4734,6 +4765,7 @@ impl ChatTemplateState {
     pub fn empty() -> Self {
         Self {
             env: None,
+            python_fallback: OnceLock::new(),
             content_format: ChatTemplateContentFormat::default(),
             thinking_toggle: ThinkingToggle::None,
             thinking_key_name: None,
@@ -4749,6 +4781,28 @@ impl ChatTemplateState {
             names_read: None,
             writes_built_constants: false,
         }
+    }
+
+    pub(crate) fn has_jinja(&self) -> bool {
+        self.env.is_some() || self.tool_use.is_some() || self.processor.is_some()
+    }
+
+    pub(crate) fn set_python_fallback(
+        &self,
+        result: Result<PythonChatRenderer, PythonChatFailure>,
+    ) {
+        let _ = self.python_fallback.set(result);
+    }
+
+    pub(crate) fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
+        self.python_fallback.get()?.as_ref().ok()
+    }
+
+    pub(crate) fn python_chat_startup_failed(&self) -> bool {
+        matches!(
+            self.python_fallback.get(),
+            Some(Err(PythonChatFailure::Startup(_)))
+        )
     }
 
     pub fn apply(
@@ -4842,6 +4896,16 @@ impl ChatTemplateState {
         // what holds for every caller: the model has none, and only its
         // configuration can bring one.
         let env = self.env.as_ref().ok_or_else(|| {
+            if let Some(fallback) = self.python_fallback.get() {
+                return match fallback {
+                    Ok(_) => {
+                        anyhow!("Python chat rendering is available through /v1/chat/completions")
+                    }
+                    Err(error) => anyhow!(
+                        "The model has no chat template or usable Python chat renderer: {error}"
+                    ),
+                };
+            }
             anyhow!(
                 "The model has no chat template. One must be configured for the model; \
                  a request cannot supply it.",
@@ -5089,6 +5153,7 @@ impl ChatTemplateState {
     fn twin(&self, env: Environment<'static>) -> Self {
         Self {
             env: Some(env),
+            python_fallback: OnceLock::new(),
             content_format: self.content_format,
             thinking_toggle: self.thinking_toggle,
             thinking_key_name: self.thinking_key_name,
@@ -5470,6 +5535,7 @@ impl ChatTemplateState {
         self.names_read = names_read;
         self.writes_built_constants = writes_built_constants;
         self.env = Some(env);
+        self.python_fallback = OnceLock::new();
         // A replacement template stands alone, as a template file does.
         self.tool_use = None;
         self.processor = None;

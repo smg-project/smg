@@ -74,7 +74,7 @@ fn rest(leader: &MemoryStore) {
 
 #[test]
 fn a_standby_fed_the_leaders_log_holds_its_tables_and_its_log() {
-    let ((leader, led), follower, (standby, followed)) = pair();
+    let ((leader, led), follower, (_, followed)) = pair();
     // It applied nothing: it names no place of any run, and its log
     // stands where its own run drew.
     assert_eq!(follower.place(), Position::default());
@@ -85,7 +85,7 @@ fn a_standby_fed_the_leaders_log_holds_its_tables_and_its_log() {
     // The join told the store its leader's term: under the first term
     // the standby holds what its leader holds, the term with it.
     assert_eq!(
-        format!("{:?}", held(&standby)),
+        format!("{:?}", held_by(&follower)),
         format!("{:?}", held(&leader))
     );
     rest(&leader);
@@ -94,7 +94,7 @@ fn a_standby_fed_the_leaders_log_holds_its_tables_and_its_log() {
     // applied nothing from there when it leads.
     assert_eq!(start(&followed), start(&led));
     assert_eq!(
-        format!("{:?}", held(&standby)),
+        format!("{:?}", held_by(&follower)),
         format!("{:?}", held(&leader))
     );
     assert_eq!(told(&followed), told(&led));
@@ -103,41 +103,46 @@ fn a_standby_fed_the_leaders_log_holds_its_tables_and_its_log() {
 }
 
 /// The holder of `follower`'s worker objects has the object of every
-/// row `store` holds and of no other, each stating its row.
+/// row its leader's `store` holds and of no other, each stating its
+/// row. The standby's store keeps no row to read: the leader's is
+/// written through its own entries, which keep each. A row crosses
+/// with its age, so the instant is left out.
 fn each_row_has_its_object(follower: &Follower, store: &MemoryStore) {
     let (_, rows) = store.all_rows();
     assert!(!rows.is_empty());
+    let plain = |row: &WorkerRow| (row.id, row.facts.clone(), row.status, row.revision);
     for row in &rows {
         let object = follower.objects.object(row.id);
         let object = object.expect("the row's object");
-        assert_eq!(follower.objects.row_of(&object).as_ref(), Some(row));
+        let stated = follower.objects.row_of(&object);
+        assert_eq!(stated.as_ref().map(plain), Some(plain(row)));
     }
     assert_eq!(follower.objects.len(), rows.len(), "an object a row");
 }
 
 /// The applier lays what it applies. Behind each batch the holder of
-/// the standby's worker objects has the object of every row its table
-/// holds and of no other, each stating its row, with no follow.
+/// the standby's worker objects has the object of every row its
+/// leader holds and of no other, each stating its row, with no follow.
 #[test]
 fn a_standby_fed_the_leaders_log_holds_each_rows_object() {
-    let ((leader, led), follower, (standby, _)) = pair();
+    let ((leader, led), follower, _) = pair();
     let at = Instant::now();
     first(&leader);
     follow(&follower, &led, at);
-    each_row_has_its_object(&follower, &standby);
+    each_row_has_its_object(&follower, &leader);
     rest(&leader);
     follow(&follower, &led, at);
-    each_row_has_its_object(&follower, &standby);
+    each_row_has_its_object(&follower, &leader);
 }
 
 /// A restore lays what it restores: the cut's rows have their objects
 /// when it returns, with no follow.
 #[test]
 fn a_standby_restored_from_the_snapshot_holds_each_rows_object() {
-    let ((leader, _), follower, (standby, _)) = pair();
+    let ((leader, _), follower, _) = pair();
     first(&leader);
     assert_eq!(follower.restore(leader.checkpoint(), None), Ok(true));
-    each_row_has_its_object(&follower, &standby);
+    each_row_has_its_object(&follower, &leader);
 }
 
 /// The pair classes `objects` derives of the model's two lists under
@@ -288,7 +293,7 @@ fn a_load_row_an_older_leader_tells_takes_its_place_and_writes_nothing() {
     assert_eq!(follower.apply(&older, at), Ok(()));
     // The standby went on with the next watched event: it holds both
     // rows.
-    assert_eq!(standby.all_rows().1.len(), 2);
+    assert_eq!(standby.members().len(), 2);
     // The load row's place is journaled alone, so the next event
     // followed it and the standby stands at the batch's last place.
     let last = Position {
@@ -333,16 +338,16 @@ fn a_standby_restored_from_the_snapshot_continues_from_its_place() {
     let first = snapshot(&leader, at);
     assert_eq!(follower.restore(staged(&first, at), None), Ok(true));
     assert_eq!(follower.place(), leader.1.head());
-    assert_eq!(held(&standby), held(&leader.0));
+    assert_eq!(held_by(&follower), held(&leader.0));
     rest(&leader.0);
     follow(&follower, &leader.1, at);
-    assert_eq!(held(&standby), held(&leader.0));
+    assert_eq!(held_by(&follower), held(&leader.0));
     // A snapshot of the term it followed before is a history it left:
     // refused, the store as it was.
     let place = follower.place();
     assert_eq!(follower.restore(staged(&first, at), None), Ok(false));
     assert_eq!(follower.place(), place);
-    assert_eq!(held(&standby), held(&leader.0));
+    assert_eq!(held_by(&follower), held(&leader.0));
 }
 
 #[test]
@@ -427,11 +432,11 @@ fn a_batch_that_is_not_its_snapshots_next_part_is_refused_by_its_path() {
 /// the place and the tables as they were.
 #[test]
 fn a_part_the_leader_did_not_announce_is_refused_by_its_path() {
-    let (leader, follower, (standby, _followed)) = pair();
+    let (leader, follower, _) = pair();
     let at = Instant::now();
     first(&leader.0);
     let parts = snapshot(&leader, at);
-    let (place, before) = (follower.place(), held(&standby));
+    let (place, before) = (follower.place(), held_by(&follower));
     let why = "a part of a snapshot the leader did not announce";
     for part in &parts {
         let Err(Halt::Unread(refused)) = follower.apply(part, at) else {
@@ -439,7 +444,7 @@ fn a_part_the_leader_did_not_announce_is_refused_by_its_path() {
         };
         assert_eq!((refused.path, refused.why), ("batch.snapshot", why));
     }
-    assert_eq!((follower.place(), held(&standby)), (place, before));
+    assert_eq!((follower.place(), held_by(&follower)), (place, before));
 }
 
 #[test]
@@ -640,7 +645,7 @@ fn a_standby_applies_its_leaders_generations_through_its_own_door() {
         assert_eq!(follower.apply(&batch, at), Ok(()), "{entry:?}");
     }
     assert_eq!(told(&standby.1), told(&leader.1), "one history");
-    assert_eq!(held(&standby.0), held(&leader.0));
+    assert_eq!(held_by(&follower), held(&leader.0));
     assert_eq!(
         spec_document(following.document(0).expect("held")),
         spec_document(leading.document(0).expect("held"))
@@ -704,7 +709,7 @@ fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
     // The generation lands behind the restore, at no place of its own.
     assert_eq!(follower.restore(stage().0, stated.as_ref()), Ok(true));
     assert_eq!(follower.place(), leader.1.head());
-    assert_eq!(held(&standby.0), held(&leader.0));
+    assert_eq!(held_by(&follower), held(&leader.0));
     assert_eq!(
         spec_document(following.document(0).expect("held")),
         spec_document(leading.document(0).expect("held"))

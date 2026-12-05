@@ -40,7 +40,7 @@ fn reached(ring: &Lent, key: &str) -> Vec<u32> {
 /// missed no worker.
 fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -> Vec<u32> {
     let call = Call {
-        spent,
+        spent: Cell::new(spent),
         ..Call::default()
     };
     named_by(engine, request, &call)
@@ -198,7 +198,7 @@ fn a_first_worker_the_call_cannot_send_to_costs_one_decision_more() {
 
         let first = rows_read(|| assert_eq!(named(engine, &request, 0), five[..1], "{key}"));
         let behind = Call {
-            spent: 1,
+            spent: Cell::new(1),
             missed: vec![worker_id(at(0).as_ref())],
             ..Call::default()
         };

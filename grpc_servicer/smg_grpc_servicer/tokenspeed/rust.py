@@ -69,6 +69,7 @@ from smg_grpc_servicer.constrained_decoding import (
 )
 from smg_grpc_servicer.metrics_flag import add_metrics_arguments as _add_metrics_arguments
 from smg_grpc_servicer.pd_pairing import pairing_protocol_from_env
+from smg_grpc_servicer.redact import redact_secrets
 
 # The lifecycle's defaults and the switch's flag and choices, re-exported:
 # this launcher's own documented values.
@@ -106,7 +107,6 @@ from smg_grpc_servicer.tokenspeed import (
 from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
 from smg_grpc_servicer.tokenspeed.kv_events import resolve_kv_events_config
 from smg_grpc_servicer.tokenspeed.loads import running_window
-from smg_grpc_servicer.tokenspeed.redact import redact_secrets
 from smg_grpc_servicer.tokenspeed.warmup import (
     DEFAULT_BUDGET_SECS,
     DEFAULT_REMAINDERS,

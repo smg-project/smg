@@ -65,8 +65,8 @@ use crate::{
         },
         utils::tonic_ext::TonicStatusExt,
         zmq_client::{
-            self, fold_tokenizer_eos_backstop, EncodeRendezvous, SglangProfileStart, ZmqDialect,
-            ZmqEngineClient,
+            self, fold_tokenizer_eos_backstop, CacheSessionHeaders, EncodeRendezvous,
+            SglangProfileStart, ZmqDialect, ZmqEngineClient,
         },
         MultimodalData,
     },
@@ -247,6 +247,14 @@ impl BackendClient {
         &mut self,
         req: ProtoGenerateRequest,
     ) -> Result<ProtoStream, tonic::Status> {
+        self.generate_with_cache_session(req, None).await
+    }
+
+    pub(crate) async fn generate_with_cache_session(
+        &mut self,
+        req: ProtoGenerateRequest,
+        session_headers: Option<&CacheSessionHeaders<'_>>,
+    ) -> Result<ProtoStream, tonic::Status> {
         match self {
             Self::Grpc(client) => client.generate(req).await,
             // The ZMQ submit future is boxed so that its state (the per-dialect
@@ -256,7 +264,7 @@ impl BackendClient {
             // backends, which never take this arm, were paying one jemalloc size
             // class (10,240 -> 12,288 B per request) for the ZMQ arm's growth.
             Self::Zmq(client) => Ok(ProtoStream::Zmq(
-                Box::pin(zmq_client::generate(client, req)).await?,
+                Box::pin(zmq_client::generate(client, req, session_headers)).await?,
             )),
         }
     }
@@ -389,6 +397,11 @@ impl BackendClient {
 /// the call cannot resolve to itself.
 #[async_trait]
 impl EngineConnection for BackendClient {
+    fn routable_zmq_ranks(&self) -> Option<usize> {
+        self.connected_engines()
+            .filter(|n| *n > 1 && self.pinnable_ranks() == Some(*n))
+    }
+
     /// Whether the backend answers the admin RPCs (cache flush, profiling):
     /// a gRPC servicer does, a ZMQ engine when its wire carries control calls
     /// (an SGLang scheduler, or a TokenSpeed one that declares them).
@@ -547,6 +560,9 @@ impl EngineConnector for BackendConnector {
     }
 
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        if link.runtime == RuntimeType::TokenSpeed {
+            zmq_client::validate_cache_session_config()?;
+        }
         let client = zmq_client::connect_for_worker(
             &link.base_url,
             link.model_id,
@@ -1038,27 +1054,53 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
     Ok(())
 }
 
+/// Why an EPD encode dispatch failed.
+///
+/// `Status` preserves the gRPC error returned by an encoder worker (code,
+/// message, and metadata trailers such as `smg-media-fault` / `smg-media-code`)
+/// so the gateway can surface client and media errors accurately instead of
+/// collapsing them into a generic 502. `Transport` covers connection, protocol,
+/// and rendezvous-dispatch failures without a worker gRPC status.
+#[derive(Clone, Debug)]
+pub(crate) enum EncodeDispatchFailure {
+    Status(Box<tonic::Status>),
+    Transport(String),
+}
+
+impl std::fmt::Display for EncodeDispatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(status) => std::fmt::Display::fmt(status, f),
+            Self::Transport(message) => f.write_str(message),
+        }
+    }
+}
+
 /// Hand one encode request of a prepared request to an SGLang gRPC encode
 /// worker over its worker's own connection, under `timeout`. A worker
 /// without a connection, or on another wire, fails the send before the
-/// request leaves; a request the worker refuses fails it with the worker's
-/// own words.
+/// request leaves; a request the worker refuses preserves its `tonic::Status`
+/// (including media trailers) for the gateway to classify.
 pub(crate) async fn send_sglang_encode_rpc(
     worker: &dyn Worker,
     request: sglang_encoder::EncodeRequest,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<(), EncodeDispatchFailure> {
     let backend = get_backend_client(worker)
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or("encoder connection unavailable")?;
+        .map_err(|e| EncodeDispatchFailure::Transport(e.to_string()))?
+        .ok_or_else(|| {
+            EncodeDispatchFailure::Transport("encoder connection unavailable".to_string())
+        })?;
     let BackendClient::Grpc(GrpcClient::Sglang(client)) = backend.as_ref() else {
-        return Err("encoder requires SGLang gRPC".into());
+        return Err(EncodeDispatchFailure::Transport(
+            "encoder requires SGLang gRPC".into(),
+        ));
     };
     client
         .encode_native(request, timeout)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|status| EncodeDispatchFailure::Status(Box::new(status)))
 }
 
 /// Build a multimodal-carrying request (chat, messages) for a ZMQ backend: one
@@ -1095,7 +1137,10 @@ fn build_zmq_request<B>(
                     },
                 )
             })?;
-            request.set_grammar_from_first_token(options.first_token_grammar);
+            request.set_grammar_from_first_token(
+                options.first_token_grammar,
+                options.require_reasoning,
+            );
             Ok(request)
         }
         ZmqDialect::TokenSpeed => {

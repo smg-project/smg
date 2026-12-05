@@ -119,10 +119,8 @@ pub(crate) use refs::{MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
 pub(crate) use resolve::{resolve_media, MediaContext, ResolvedMedia};
 pub(crate) use serialize::WireMismatch;
 pub(crate) use settings::{init_mm_settings, mm_settings, MultimodalSettings};
-pub(crate) use transparency::engine_transparency_policy;
 pub(crate) use transport::{
-    init_mm_transport_defaults, mm_image_wire_cap_over, mm_rdma_exporter,
-    mm_shared_image_wire_dtype_over,
+    init_mm_transport_defaults, mm_image_wire_facts_over, mm_rdma_exporter,
 };
 
 /// The response for an error of assembling or planning a request's
@@ -261,8 +259,10 @@ pub(crate) fn is_request_media_fault(error: &anyhow::Error) -> bool {
 /// chain names the hub's address. The response is left retryable: nothing of
 /// the model is kept from the failed attempt, so the next request resolves
 /// the checkpoint again (unlike a media host's transient fault, which the
-/// same host would repeat). The cause (the file, the hub's answer) is for the
-/// log at the call site. `None` for any other failure.
+/// same host would repeat); a passing fault of the hub may clear by then, but
+/// a file the hub announces above the fetch ceiling is refused the same way on
+/// every try. The cause (the file, the hub's answer) is for the log at the
+/// call site. `None` for any other failure.
 pub(crate) fn config_unavailable_response(error: &anyhow::Error) -> Option<Response> {
     HubFetchError::is(error).then(|| {
         error::bad_gateway(

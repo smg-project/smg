@@ -669,6 +669,11 @@ impl ReadsLoad for ResidentWork {
 
 /// The sum of a row's named fields times their coefficients. Rows within
 /// the cost margin of the least cost share the top score.
+///
+/// It stands on the engine's list of the scorers that only score
+/// (`ONLY_SCORES`): its score writes nothing that is read later, it hears
+/// no lease, refuses no row by a report, states no scope and owns no
+/// request.
 #[derive(Debug)]
 pub struct LeastCost {
     terms: Coefficients,

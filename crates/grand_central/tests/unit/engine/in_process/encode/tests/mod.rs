@@ -41,8 +41,12 @@ use crate::{
     tracking::lease::{EventSet, Lease, LeaseId, Side},
 };
 
+mod admitted;
+mod by_request;
+mod labels;
 mod prepared_input;
 mod rested;
+mod side_shadows;
 mod signals;
 mod trees;
 
@@ -350,6 +354,7 @@ impl Host {
                     true
                 };
                 let sides = lists.asked(own);
+                let mut decision = undecided();
                 lists.decide_over::<false>(
                     own,
                     sides,
@@ -363,7 +368,10 @@ impl Host {
                     |_| true,
                     noted,
                     SessionCountedUnder::default,
-                )
+                    None,
+                    &mut decision,
+                );
+                decision
             }
         };
         assert_eq!(request.facts.now_micros, engine.clock().micros(now));
@@ -3162,7 +3170,12 @@ fn a_decision_that_panics_behind_a_placed_key_leaves_no_key_placed() {
 /// The decode of `first`, a pair's first decision whose decode is sent
 /// later, asked again of `host`'s engine over the lists `asks` hands, a
 /// millisecond behind `now`.
-fn decode_again(host: &Host, asks: &Asks<'_>, first: DecideOutcome, now: Instant) -> DecideOutcome {
+fn decode_again(
+    host: &Host,
+    asks: &impl LendsLists,
+    first: DecideOutcome,
+    now: Instant,
+) -> DecideOutcome {
     let lease = first.lease.expect("the pair's lease").lease;
     let picked = first.decision.pick().expect("a pick");
     let target = *picked.targets.first().expect("a target");
@@ -3223,11 +3236,11 @@ fn an_encode_requests_decode_is_asked_again_over_its_three_lists() {
 }
 
 /// An encode request under a binding that names a decode shadow. Its first
-/// decision asks no side's shadow and counts none: the encode entry lends
-/// no room for one. Its decode decided again goes through a pair's own
-/// entry, which asks the decode's shadow and counts it apart. So a host
-/// reads one count under `decode-again` for such a request, with none
-/// under `decode` beside it.
+/// decision asks that shadow beside its pair's decision, as a pair's first
+/// decision does, and counts it under `decode`. Its decode decided again
+/// goes through a pair's own entry, which asks the decode's shadow once
+/// more and counts it apart. So a host reads one count under `decode` and
+/// one under `decode-again` for such a request.
 ///
 /// Classic picks a pair's decode once, with its prefill
 /// (`model_gateway/src/routers/common/placement.rs:3054`, on main
@@ -3273,10 +3286,10 @@ fn an_encode_requests_decode_decided_again_counts_its_decode_shadow() {
     let first = (host.engine).decide_encode_at(&asks, items, &mut placed, || now);
     let (first, later) = first.expect("a decision");
     assert!(later && first.lease.is_some(), "the prefill is issued");
-    assert_eq!(by_side(&host), [0; 4], "the first decision asks none");
+    assert_eq!(by_side(&host), [0, 0, 1, 0], "beside the pair's decision");
     let decode = decode_again(&host, &asks, first, now);
     assert!(decode.lease.is_some(), "the decode is issued");
-    assert_eq!(by_side(&host), [0, 0, 0, 1], "counted apart");
+    assert_eq!(by_side(&host), [0, 0, 1, 1], "counted apart");
 }
 
 /// What a decode takes is its host's word alone: a request that asks images

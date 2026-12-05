@@ -36,14 +36,14 @@ const SIDE_PICKERS: [(&str, &str); 2] = [
 /// side's shadow picker, the prefill's then the decode's, and the lease
 /// issues every picker heard.
 #[derive(Default)]
-struct Seen {
+pub(super) struct Seen {
     asked: [Arc<AtomicU64>; 2],
     heard: Heard,
 }
 
 impl Seen {
     /// How many decisions asked each side's shadow.
-    fn asks(&self) -> [u64; 2] {
+    pub(super) fn asks(&self) -> [u64; 2] {
         self.asked
             .each_ref()
             .map(|asked| asked.load(Ordering::Relaxed))
@@ -56,7 +56,7 @@ impl Seen {
 /// Each side `next` names is shadowed by a profile of the same stages
 /// under that side's own picker. `edit` has the document before it is
 /// applied.
-fn shadowing(
+pub(super) fn shadowing(
     (prefills, decodes): (usize, usize),
     live: [Rule; 2],
     next: [Option<Rule>; 2],
@@ -138,7 +138,7 @@ fn stock(live: [&str; 2], next: [Option<&str>; 2], (prefills, decodes): (usize, 
 /// ([`InProcess::shadow_counts`]), where a side that names no shadow has
 /// no count. A decode decided again counts apart ([`again_kinds`]), and
 /// the singles' table counts in no case here.
-fn side_kinds(host: &Host) -> [[u64; 4]; 2] {
+pub(super) fn side_kinds(host: &Host) -> [[u64; 4]; 2] {
     side_kinds_of(host, 0)
 }
 
@@ -163,7 +163,7 @@ fn side_kinds_of(host: &Host, binding: u32) -> [[u64; 4]; 2] {
 /// The engine's counts of the decode's shadow beside the first binding's
 /// decodes decided again, as a host is told them: agreed, another target,
 /// another outcome, skipped.
-fn again_kinds(host: &Host) -> [u64; 4] {
+pub(super) fn again_kinds(host: &Host) -> [u64; 4] {
     again_kinds_of(host, 0)
 }
 
@@ -183,7 +183,7 @@ fn again_kinds_of(host: &Host, binding: u32) -> [u64; 4] {
 /// millisecond behind `now`: `first` is the pair `asks` leased at `now`
 /// for a request that sends its decode later, and `held` the target the
 /// pair holds.
-fn decode_again(
+pub(super) fn decode_again(
     host: &Host,
     asks: &Asks<'_>,
     (first, held): (&DecideOutcome, &Target),
@@ -250,19 +250,21 @@ fn said_behind(
     let (mut said, now): (SidesSaid, _) = ([None; 2], Instant::now());
     let lends: Lends<'_> = &|_| None;
     let (counted, room) = (SessionCountedUnder::default, Some((&mut said, lends)));
-    let decision = lists.decide_sides::<false>(
+    let mut decision = undecided();
+    lists.decide_sides::<false>(
         own,
         sides,
         None,
         now,
         &mut request,
-        held,
+        (held, None),
         |_| None,
         overlap::no_list,
         |_| true,
         counted,
         room,
         false,
+        &mut decision,
     );
     (decision, said)
 }
@@ -652,6 +654,63 @@ fn an_entry_that_lends_no_room_asks_no_sides_shadow() {
     assert_eq!(again_kinds(&host), [0, 1, 0, 0]);
 }
 
+/// The entry that issues no lease asks a pair's sides where it is lent
+/// room for their words, and counts none itself: its caller counts the two
+/// behind its own filing of the pick's leases. A caller that holds no word
+/// counts none.
+#[test]
+fn the_entry_that_issues_no_lease_asks_its_sides_shadows_where_it_is_lent_room() {
+    let (host, seen) = bed([Rule::Place(0); 2], [Some(Rule::Place(1)); 2]);
+    let classes = every(2, 2);
+    let (asks, now) = (host.asks(&classes, true), Instant::now());
+    let mut said = [None; 2];
+    let room = Some(&mut said);
+    let lent = host.engine.decide_without_lease_beside(&asks, now, room);
+    let (decision, single) = lent.expect("a decision");
+    assert!(decision.pick().is_some());
+    assert_eq!(single, None);
+    assert_eq!(seen.asks(), [1, 1]);
+    let kinds = said.map(|said| said.map(|said| said.kind));
+    assert_eq!(kinds, [Some(ShadowKind::OtherTarget); 2]);
+    assert_eq!(side_kinds(&host), [[0; 4]; 2], "none counted yet");
+
+    host.engine.count_sides(said, false);
+    assert_eq!(side_kinds(&host), [[0, 1, 0, 0]; 2]);
+    host.engine.count_sides([None; 2], false);
+    assert_eq!(side_kinds(&host), [[0, 1, 0, 0]; 2]);
+    assert_eq!(again_kinds(&host), [0; 4]);
+}
+
+/// The entry that decides a decode again with no lease asks the decode
+/// side's shadow where it is lent room for the word, and counts none
+/// itself: its caller counts the word behind its own issue of the side,
+/// apart from a pair's first decision's. Lent no room it asks none.
+#[test]
+fn the_entry_that_decides_a_decode_again_asks_its_shadow_where_it_is_lent_room() {
+    let (host, seen) = bed([Rule::Place(0); 2], [Some(Rule::Place(1)); 2]);
+    let classes = every(2, 2);
+    let (asks, now) = (host.asks(&classes, true), Instant::now());
+    let first = host.engine.decide_without_lease(&asks, now);
+    let held = target_at(&first.expect("a decision").0, 0);
+    let unlent = host.engine.decide_decode_without_lease(&asks, &held, now);
+    assert!(unlent.expect("a decision").pick().is_some());
+    assert_eq!(seen.asks(), [0, 0]);
+
+    let mut said = [None; 2];
+    let room = Some(&mut said);
+    let engine = &host.engine;
+    let lent = engine.decide_decode_without_lease_beside(&asks, &held, now, room);
+    assert!(lent.expect("a decision").pick().is_some());
+    assert_eq!(seen.asks(), [0, 1]);
+    let kinds = said.map(|said| said.map(|said| said.kind));
+    assert_eq!(kinds, [None, Some(ShadowKind::OtherTarget)]);
+    assert_eq!(again_kinds(&host), [0; 4], "none counted yet");
+
+    engine.count_sides(said, true);
+    assert_eq!(again_kinds(&host), [0, 1, 0, 0]);
+    assert_eq!(side_kinds(&host), [[0; 4]; 2]);
+}
+
 /// A side's shadow profile that would be handed another column than its
 /// live side's pool carries is not asked: a shadow that reads cached
 /// blocks, beside a side that reads none, is counted as skipped. The other
@@ -743,7 +802,7 @@ fn a_sides_shadow_beside_the_pairs_default_is_compared() {
 
 /// A sessions rule on the pair's binding, with no cap, that leaves a new
 /// session to each side's profile.
-fn sticky(document: &mut PolicySpec) {
+pub(super) fn sticky(document: &mut PolicySpec) {
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
     let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
@@ -752,21 +811,25 @@ fn sticky(document: &mut PolicySpec) {
 }
 
 /// Beside a side its binding's sessions rule placed, the side's shadow is
-/// not asked: a shadow's run is put to no sessions rule and to no picker's
-/// assignment, and its bare profile beside a key's pin would say nothing
-/// true of the profile. So a keyed pair under a rule counts each named
-/// side as skipped: the key's first pair, and the next behind it. The
-/// host's request states a key. Its decode decided again is the rule's
-/// too, and counts its shadow as skipped.
+/// put to the rule too, from what its live side read of the key: its
+/// bare profile beside a key's pin would say nothing true of the profile.
+/// The key's first pair finds no pin, and each side's shadow places by
+/// its own stages, another worker than its live side's. The next pair of
+/// the key follows the pins the first one claimed, and each shadow
+/// follows them as its live side does. The host's request states a key.
+/// Its decode decided again is the rule's too: the call follows the key's
+/// pin, and so does its shadow. A shadow that follows a pin asks its
+/// picker nothing, as its live side asks none.
 #[test]
-fn a_keyed_pair_under_a_sessions_rule_counts_each_side_as_skipped() {
+fn a_keyed_pair_under_a_sessions_rule_counts_each_side_by_its_shadows_word() {
     let next = [Some(Rule::Place(1)); 2];
     let (host, seen) = shadowing((2, 2), [Rule::Place(0); 2], next, sticky);
-    for pairs in 1..=2 {
-        assert_eq!(host.picked(&paired(&host).decision), (0, 0));
-        assert_eq!(side_kinds(&host), [[0, 0, 0, pairs]; 2]);
-    }
-    assert_eq!(seen.asks(), [0, 0]);
+    assert_eq!(host.picked(&paired(&host).decision), (0, 0));
+    assert_eq!(side_kinds(&host), [[0, 1, 0, 0]; 2], "no pin to follow");
+    assert_eq!(seen.asks(), [1, 1], "each shadow's own picker places");
+    assert_eq!(host.picked(&paired(&host).decision), (0, 0));
+    assert_eq!(side_kinds(&host), [[1, 1, 0, 0]; 2], "the key's pins");
+    assert_eq!(seen.asks(), [1, 1], "a pin is followed with no picker");
 
     let classes = every(2, 2);
     let (asks, now) = (host.asks(&classes, true), Instant::now());
@@ -774,7 +837,7 @@ fn a_keyed_pair_under_a_sessions_rule_counts_each_side_as_skipped() {
     let held = target_at(&first.decision, 0);
     let again = decode_again(&host, &asks, (&first, &held), now);
     assert!(again.lease.is_some(), "the call issues the decode");
-    assert_eq!((again_kinds(&host), seen.asks()), ([0, 0, 0, 1], [0, 0]));
+    assert_eq!((again_kinds(&host), seen.asks()), ([1, 0, 0, 0], [1, 1]));
 }
 
 /// A request with no key under a sessions rule is placed by its sides'
@@ -836,6 +899,28 @@ fn a_later_decodes_shadow_is_held_to_the_places_of_its_side() {
     let again = decode_again(&host, &asks, (&first, &held), now);
     assert_eq!(host.picked(&again.decision), (0, 2));
     assert_eq!((again_kinds(&host), seen.asks()), ([1, 0, 0, 0], [0, 2]));
+}
+
+/// A side that states no place and no mask is stated no constraints of its
+/// own by the pass, and its shadow then reads the request's with no place
+/// and no mask ([`Beside::unstated`]). They are what the side's own
+/// statement turns the request's into ([`Beside::of`]): the side's places
+/// and mask stand in the place of the request's, and what the request
+/// states else stands.
+#[test]
+fn a_side_that_states_nothing_is_shadowed_under_no_place_and_no_mask() {
+    let cx = Constraints {
+        places: Some(&[1]),
+        stalled: &[0],
+        held: &[0],
+        counted_on_decode: true,
+        ..Constraints::default()
+    };
+    let none: &[u32] = &[];
+    for read in [Beside::unstated(&cx), unvetoed(None).of(&cx)] {
+        assert_eq!((read.places, read.stalled, read.held), (None, none, none));
+        assert!(read.counted_on_decode, "what the request states else");
+    }
 }
 
 /// A side's shadow writes nothing to the records of sent prefixes. Under
@@ -1092,19 +1177,21 @@ fn taken_by_the_call(host: &Host) -> Vec<(usize, Option<WorkerId>)> {
         let (mut said, now): (SidesSaid, _) = ([None; 2], Instant::now());
         let lends: Lends<'_> = &|_| None;
         let (counted, room) = (SessionCountedUnder::default, Some((&mut said, lends)));
-        let decision = lists.decide_sides::<false>(
+        let mut decision = undecided();
+        lists.decide_sides::<false>(
             own,
             sides,
             None,
             now,
             &mut request,
-            None,
+            (None, None),
             |_| None,
             overlap::no_list,
             |_| true,
             counted,
             room,
             false,
+            &mut decision,
         );
         let shadow = said[PairSide::Decode.index()].expect("the decode's shadow");
         assert_ne!(shadow.kind, ShadowKind::Skipped, "the shadow ran");
@@ -1569,10 +1656,14 @@ fn a_veto_beside_a_side_whose_shadow_shows_its_rows_is_written_into_them() {
             asked[0] + asked[1],
             "{preset}: {said:?}"
         );
-        // Under `manual` the picker's assignment places each side, and a
-        // side so placed has no shadow decision yet: none is asked.
-        let none_asked = asked[0] + asked[1] == 0;
-        assert_eq!(none_asked, preset == "manual", "{preset}: {said:?}");
+        // No preset leaves both sides unasked. Under `manual` the
+        // picker's assignment places each side, and each side's shadow
+        // is placed by it too, under its own scope: every decision asks
+        // both.
+        assert!(asked[0] + asked[1] > 0, "{preset}: {said:?}");
+        if preset == "manual" {
+            assert_eq!(asked, [16, 16], "{preset}: {said:?}");
+        }
         for (rows, _, stalled) in &handed {
             assert!([2, 3].contains(rows), "{preset}");
             assert_eq!(stalled, &[0], "{preset}: the veto is in the rows");

@@ -8,8 +8,8 @@ use std::{collections::BTreeSet, fs, path::Path};
 use serde_json::Value;
 use smg_grand_central::{
     document::{
-        PolicySpec, SpecError, API_VERSION, MAX_BLOCK_HASHES, MAX_ENGINES, MAX_HEADERS, MAX_LABELS,
-        MAX_SIGNALS, MAX_ZONES,
+        PolicySpec, SpecError, API_VERSION, MAX_ADMISSIONS, MAX_BLOCK_HASHES, MAX_ENGINES,
+        MAX_HEADERS, MAX_LABELS, MAX_SIGNALS, MAX_ZONES,
     },
     stages::StageRegistry,
 };
@@ -27,7 +27,12 @@ fn the_committed_schema_matches_the_spec_types() {
     let generated = PolicySpec::schema_json().expect("the schema serializes");
     let path = schema_path();
     if std::env::var_os("SMG_POLICY_SCHEMA_WRITE").is_some() {
-        fs::write(&path, &generated).expect("the schema file is writable");
+        // Written whole beside the file, then moved over it: the cases of
+        // this program that read the committed file take the old file or
+        // the new one, never one half written.
+        let whole = path.with_extension("json.tmp");
+        fs::write(&whole, &generated).expect("the schema's folder is writable");
+        fs::rename(&whole, &path).expect("the schema file is replaced whole");
         return;
     }
     let committed = fs::read_to_string(&path).unwrap_or_default();
@@ -256,6 +261,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "signals",
         "plugins",
         "profiles",
+        "admissions",
         "plans",
         "bindings",
         "explain",
@@ -292,6 +298,11 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "SessionsSpec",
         "CanarySpec",
         "NamedPlugin",
+        "Admission",
+        "AdmissionLine",
+        "AdmissionLimit",
+        "LimitBy",
+        "BindingAdmission",
     ] {
         assert!(defs.contains_key(name), "{name} missing from $defs");
     }
@@ -396,6 +407,39 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     let profiles = &root["properties"]["profiles"];
     assert_eq!(profiles["minProperties"], 1);
     assert_eq!(profiles["maxProperties"], u16::MAX);
+    // An admission's name and the count of admissions: a name is written
+    // as a signal's.
+    let admissions = &root["properties"]["admissions"];
+    assert_eq!(admissions["maxProperties"], MAX_ADMISSIONS);
+    assert_eq!(
+        admissions["propertyNames"]["pattern"],
+        "^[a-z][a-z0-9_]{0,62}$"
+    );
+    // The ranges of an admission's fields, of a line's and of a limit's. No
+    // field of an admission is required where it is read: the validator
+    // refuses one with a line that states no longest wait, no cap or no
+    // retry range, and a limit that states no amount.
+    assert_eq!(defs["Admission"].get("required"), None);
+    assert_eq!(defs["AdmissionLimit"].get("required"), None);
+    assert_eq!(field("Admission", "lines")["maxItems"], 4);
+    assert_eq!(field("Admission", "limits")["maxItems"], 4);
+    assert_eq!(field("AdmissionLimit", "requests_per_minute")["minimum"], 1);
+    assert_eq!(field("AdmissionLimit", "tokens_per_minute")["minimum"], 1);
+    assert_eq!(field("Admission", "queue_timeout_ms")["minimum"], 1);
+    assert_eq!(field("Admission", "queue_timeout_ms")["maximum"], 3_599_999);
+    assert_eq!(field("Admission", "queue_size")["minimum"], 1);
+    assert_eq!(field("Admission", "share")["exclusiveMinimum"], 0);
+    assert_eq!(field("Admission", "share")["maximum"], 1);
+    assert_eq!(field("AdmissionLine", "used")["minProperties"], 1);
+    assert_eq!(field("AdmissionLine", "headroom")["minimum"], 0);
+    assert_eq!(field("AdmissionLine", "headroom")["exclusiveMaximum"], 1);
+    assert_eq!(field("AdmissionLine", "reopen")["exclusiveMinimum"], 0);
+    assert_eq!(field("AdmissionLine", "reopen")["maximum"], 1);
+    // A binding names an admission, or writes the block v1 reserved.
+    let forms = defs["BindingAdmission"]["anyOf"].as_array();
+    let forms = forms.expect("the two forms");
+    assert_eq!(forms[0]["type"], "string");
+    assert_eq!(forms[1]["$ref"], "#/$defs/AdmissionSpec");
 }
 
 /// A property of one of the schema's definitions.

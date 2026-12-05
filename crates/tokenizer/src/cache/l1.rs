@@ -47,10 +47,11 @@ use crate::{
 type Blake3Hash = [u8; 32];
 
 /// A boundary of an input: the byte offset right after a special token, the
-/// blake3 digest of `add_special_tokens || input[..end]`, and which special
-/// token ends there (an index into [`SpecialTokenBoundaries`]). Computed once
-/// per lookup and reused by the insert side, so a miss neither re-scans for
-/// boundaries nor re-hashes prefixes.
+/// key of `add_special_tokens` and `input[..end]` (a chain of blake3 digests,
+/// see `L1Cache::boundary_seeds`), and which special token ends there (an
+/// index into [`SpecialTokenBoundaries`]). Computed once per lookup and
+/// reused by the insert side, so a miss neither re-scans for boundaries nor
+/// re-hashes prefixes.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Seed {
     pub(super) end: usize,
@@ -443,7 +444,7 @@ impl SpecialTokenFrame {
 /// L1 cache implementation with special-token-boundary prefix matching
 pub struct L1Cache {
     /// Sharded maps for concurrent access
-    /// Key: Blake3 hash of bytes[0..boundary]
+    /// Key: the chained blake3 key of a boundary (see `Self::boundary_seeds`)
     /// Value: Cached token IDs for that prefix
     shards: Vec<Arc<DashMap<Blake3Hash, CachedPrefix>>>,
     /// The key of every entry, for uniform eviction sampling. Also the lock
@@ -486,9 +487,17 @@ impl L1Cache {
         }
     }
 
-    /// Compute the seed list for `input`: the blake3 digest of
-    /// `add_special_tokens || input[..boundary]` at every special token boundary,
-    /// built with one incremental O(N) hashing pass.
+    /// Compute the seed list for `input`: a key at every special token
+    /// boundary, in one O(N) pass. The text between two boundaries is hashed
+    /// once: the key of a boundary is the keyed blake3 digest of its own
+    /// segment under the key before it; the first key is the digest of
+    /// `add_special_tokens`. So a key names the flag and every segment up to
+    /// its boundary: two inputs share a key where they share that prefix and
+    /// its boundaries (every chunk and every parent node of the segment's
+    /// digest starts from the key before, the plain digest from a constant).
+    /// One running digest ended at every boundary names the same prefix, and
+    /// each end merges the tree hashed so far: its cost grows with the
+    /// logarithm of that length.
     ///
     /// The two values of `add_special_tokens` seed distinct keys; the entries
     /// hold the text's own ids either way (the frame the flag adds is applied
@@ -499,23 +508,67 @@ impl L1Cache {
         add_special_tokens: bool,
     ) -> PrefixSeeds {
         let boundaries = special_tokens.find(input);
+        if boundaries.is_empty() {
+            return Vec::new();
+        }
 
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&[add_special_tokens as u8]);
+        let mut key = *blake3::hash(&[add_special_tokens as u8]).as_bytes();
         let mut seeds = Vec::with_capacity(boundaries.len());
         let mut last_pos = 0;
         let bytes = input.as_bytes();
         for &(boundary_pos, special) in &boundaries {
-            hasher.update(&bytes[last_pos..boundary_pos]);
-            // `finalize(&self)` borrows — no need to clone the hasher to keep updating it.
+            key = *blake3::keyed_hash(&key, &bytes[last_pos..boundary_pos]).as_bytes();
             seeds.push(Seed {
                 end: boundary_pos,
-                digest: *hasher.finalize().as_bytes(),
+                digest: key,
                 special,
             });
             last_pos = boundary_pos;
         }
         seeds
+    }
+
+    /// The matcher of an entry point that encodes, with the seeds it stores
+    /// under. The matcher splits where the encoder splices exactly
+    /// ([`SpecialTokenBoundaries::for_encoder`]), while
+    /// [`Self::longest_prefix_match`] has no encoder and walks every special
+    /// token. A key names every boundary before its own, so where the encoder
+    /// drops a token the keys are chained over the boundaries the lookup
+    /// walks, and a seed stays at each one the encoder splices at: the lookup
+    /// finds what these entry points stored.
+    fn seeds_for_encoder<E: Encoder + ?Sized>(
+        input: &str,
+        tokenizer: &E,
+        special_tokens: &[&str],
+        add_special_tokens: bool,
+    ) -> (SpecialTokenBoundaries, PrefixSeeds) {
+        let splices =
+            SpecialTokenBoundaries::for_encoder::<_, &str, _>(special_tokens, &[], tokenizer);
+        if SpecialTokenBoundaries::distinct(special_tokens).len() == splices.strings.len() {
+            // No token dropped: the lookup's matcher finds the same boundaries.
+            let seeds = Self::boundary_seeds(input, &splices, add_special_tokens);
+            return (splices, seeds);
+        }
+        let mut exact = splices.find(input).into_iter().peekable();
+        if exact.peek().is_none() {
+            return (splices, Vec::new());
+        }
+        // Each boundary of `splices` is one of `lookup` too: a dropped token
+        // that can take a kept token's place in a match is a pattern of both
+        // matchers, and one that cannot changes no match of the kept tokens.
+        let lookup = SpecialTokenBoundaries::new(special_tokens);
+        let seeds: PrefixSeeds = Self::boundary_seeds(input, &lookup, add_special_tokens)
+            .into_iter()
+            .filter_map(|walked| {
+                let (_, special) = exact.next_if(|&(end, _)| end == walked.end)?;
+                Some(Seed { special, ..walked })
+            })
+            .collect();
+        debug_assert!(
+            exact.peek().is_none(),
+            "a boundary the lookup does not walk"
+        );
+        (splices, seeds)
     }
 
     /// Try to find the longest prefix match at special token boundaries
@@ -524,6 +577,10 @@ impl L1Cache {
     /// Uses pre-computed tokens cached during insertion.
     /// Returns the shared `Arc<[TokenIdType]>` directly — the caller splices suffix
     /// tokens into an exact-capacity buffer instead of cloning the cached prefix.
+    ///
+    /// A key names the boundaries before its own: a prefix is found under the
+    /// `special_tokens` it was stored with, and under another list only where
+    /// both give the same boundaries up to its end.
     pub fn longest_prefix_match(
         &self,
         input: &str,
@@ -594,9 +651,8 @@ impl L1Cache {
         special_tokens: &[&str],
         add_special_tokens: bool,
     ) -> anyhow::Result<()> {
-        let special_tokens =
-            SpecialTokenBoundaries::for_encoder::<_, &str, _>(special_tokens, &[], tokenizer);
-        let seeds = Self::boundary_seeds(input, &special_tokens, add_special_tokens);
+        let (special_tokens, seeds) =
+            Self::seeds_for_encoder(input, tokenizer, special_tokens, add_special_tokens);
 
         if seeds.is_empty() {
             return Ok(());
@@ -627,9 +683,8 @@ impl L1Cache {
         } else {
             None
         };
-        let special_tokens =
-            SpecialTokenBoundaries::for_encoder::<_, &str, _>(special_tokens, &[], tokenizer);
-        let seeds = Self::boundary_seeds(input, &special_tokens, add_special_tokens);
+        let (special_tokens, seeds) =
+            Self::seeds_for_encoder(input, tokenizer, special_tokens, add_special_tokens);
         self.populate_with_seeds(
             input,
             &seeds,
@@ -1421,6 +1476,70 @@ mod tests {
         );
     }
 
+    /// The keys of `input` under `flag`, in the order of its boundaries.
+    fn keys_of(input: &str, flag: bool) -> Vec<(usize, super::Blake3Hash)> {
+        let boundaries = SpecialTokenBoundaries::new(&["<|im_start|>", "<|im_end|>"]);
+        L1Cache::boundary_seeds(input, &boundaries, flag)
+            .iter()
+            .map(|seed| (seed.end, seed.digest))
+            .collect()
+    }
+
+    /// The key of a boundary is the keyed digest of its own segment under
+    /// the key before it, the first from the digest of the flag: a boundary
+    /// hashes its own segment and never the prefix again.
+    #[test]
+    fn a_boundary_key_is_the_digest_of_its_segment_keyed_by_the_key_before() {
+        let input = "<|im_start|>system\nhi<|im_end|><|im_start|>user\nq<|im_end|>tail";
+        for flag in [false, true] {
+            let keys = keys_of(input, flag);
+            let ends: Vec<usize> = keys.iter().map(|&(end, _)| end).collect();
+            assert_eq!(ends, [12, 31, 43, 59]);
+            let mut expected = *blake3::hash(&[flag as u8]).as_bytes();
+            let mut last = 0;
+            for (end, key) in keys {
+                let mut keyed = blake3::Hasher::new_keyed(&expected);
+                keyed.update(&input.as_bytes()[last..end]);
+                expected = *keyed.finalize().as_bytes();
+                assert_eq!(key, expected, "the key of the boundary at {end}");
+                last = end;
+            }
+        }
+    }
+
+    /// A key names every segment up to its boundary, not its own segment
+    /// alone: behind two heads that differ, a segment both inputs hold
+    /// gets two keys, and so do two segments in the other order.
+    #[test]
+    fn a_key_names_the_whole_prefix_of_its_boundary() {
+        let same = "<|im_start|>same<|im_end|>";
+        let one = keys_of(&format!("<|im_start|>a<|im_end|>{same}tail"), false);
+        let other = keys_of(&format!("<|im_start|>b<|im_end|>{same}tail"), false);
+        assert_eq!((one.len(), other.len()), (4, 4));
+        // The first boundary ends the same text in both; every later one
+        // ends a prefix that differs, the two that end the shared segment too.
+        assert_eq!(one[0], other[0]);
+        for (at, (ours, theirs)) in one.iter().zip(&other).enumerate().skip(1) {
+            assert_eq!(ours.0, theirs.0);
+            assert_ne!(ours.1, theirs.1, "the key of boundary {at}");
+        }
+
+        let turned = keys_of(&format!("{same}<|im_start|>a<|im_end|>tail"), false);
+        assert_eq!(
+            turned.last().map(|&(end, _)| end),
+            one.last().map(|&(end, _)| end)
+        );
+        assert_ne!(turned.last(), one.last());
+
+        // The flag separates every key of one input.
+        let flagged = keys_of(&format!("<|im_start|>a<|im_end|>{same}tail"), true);
+        assert_eq!(flagged.len(), 4);
+        assert!(one
+            .iter()
+            .zip(&flagged)
+            .all(|(plain, marked)| plain.1 != marked.1));
+    }
+
     #[test]
     fn test_add_special_tokens_separates_keys() {
         let cache = L1Cache::new(1024 * 1024);
@@ -1665,6 +1784,92 @@ mod tests {
         // either: the dropped token still consumes the text it matches (one
         // boundary fewer where the tokenizer would split, never a wrong one).
         assert_eq!(ends(matcher.find("a</think>b /think c")), vec![17]);
+    }
+
+    /// The entry points that encode split where the encoder splices exactly;
+    /// the lookup has no encoder and walks every special token. A key names
+    /// every boundary before its own, so a prefix stored behind a token the
+    /// encoder dropped is found only where both sides chain over the same
+    /// boundaries: behind `<w>`, which is plain text to the encoder's matcher,
+    /// and behind `</think>`, which it matches to hide the `/think` inside.
+    #[test]
+    fn a_lookup_finds_a_prefix_stored_behind_a_token_the_encoder_dropped() {
+        let rows: [(&dyn Encoder, &[&str], &str, usize); 2] = [
+            (
+                &WholeWordSpecial,
+                &["<w>", "<|im_end|>"],
+                "ab<w>cd<|im_end|>ef",
+                17,
+            ),
+            (
+                &ThinkTokensEndOnly,
+                &["/think", "</think>"],
+                "a</think>b /think c",
+                17,
+            ),
+        ];
+        for (encoder, specials, input, end) in rows {
+            let prefix = encoder.encode(&input[..end], false).unwrap();
+            let whole = encoder.encode(input, false).unwrap();
+
+            let inserted = L1Cache::new(1 << 20);
+            inserted
+                .insert_at_boundaries(input, encoder, specials, false)
+                .unwrap();
+            let populated = L1Cache::new(1 << 20);
+            let encoding = populated
+                .populate_and_encode(input, encoder, specials, false)
+                .unwrap();
+            assert_eq!(encoding.token_ids(), whole.token_ids(), "{input:?}");
+
+            for (stored_by, cache) in [
+                ("insert_at_boundaries", inserted),
+                ("populate_and_encode", populated),
+            ] {
+                assert_eq!(cache.len(), 1, "{stored_by} of {input:?}");
+                let (tokens, offset) = cache
+                    .longest_prefix_match(input, specials, false)
+                    .unwrap_or_else(|| panic!("{stored_by} of {input:?}: the prefix is found"));
+                assert_eq!(offset, end, "{stored_by} of {input:?}");
+                assert_eq!(&tokens[..], prefix.token_ids(), "{stored_by} of {input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_encoder_that_splices_at_no_listed_token_stores_nothing() {
+        let cache = L1Cache::new(1 << 20);
+        cache
+            .insert_at_boundaries("ab<w>cd", &WholeWordSpecial, &["<w>"], false)
+            .unwrap();
+        assert!(cache.is_empty());
+        assert!(cache
+            .longest_prefix_match("ab<w>cd", &["<w>"], false)
+            .is_none());
+    }
+
+    /// A key names the boundaries before its own, so it names the special
+    /// tokens that made them: a lookup that lists one more token finds a
+    /// stored prefix up to the first place that token occurs, not behind it.
+    #[test]
+    fn a_lookup_listing_another_special_token_matches_up_to_its_first_occurrence() {
+        let cache = L1Cache::new(1 << 20);
+        let stored_with = ["<|im_end|>"];
+        let first = "a<|im_end|>b";
+        let both = "a<|im_end|>b|c<|im_end|>d";
+        for input in [first, both] {
+            cache
+                .insert_at_boundaries(input, &WholeWordSpecial, &stored_with, false)
+                .unwrap();
+        }
+        let offset_under = |specials: &[&str]| {
+            cache
+                .longest_prefix_match(both, specials, false)
+                .map(|(_, offset)| offset)
+        };
+        assert_eq!(offset_under(&stored_with), Some(24));
+        // `|` occurs once on its own, between the two stored boundaries.
+        assert_eq!(offset_under(&["<|im_end|>", "|"]), Some(11));
     }
 
     #[test]

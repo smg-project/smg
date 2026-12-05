@@ -8,9 +8,14 @@
 //! and by the gateway's own engine where the controller is gone or hangs: a
 //! request that names its model, one that names none, one the router
 //! streams through, and a multipart transcription. A request whose named
-//! worker cannot take it is refused under a controller as in process. And
-//! the name the gateway states to its controller. A followed HTTP worker is
-//! dialed with the gateway's client settings, less its client certificate.
+//! worker cannot take it is refused under a controller as in process. A
+//! session keeps its worker under a sessions rule beside a match on the
+//! request. A request that runs keeps its lease at the controller that
+//! leads next. And the name the gateway states to its controller, and the
+//! veto it says of a worker its own circuit breaker refuses. A followed
+//! HTTP worker is dialed with the gateway's client settings, less its
+//! client certificate, and a followed worker's breaker takes the gateway's
+//! settings.
 //!
 //! The cases stand on the two targets that build the follower.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -18,6 +23,7 @@
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
+    path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -29,10 +35,11 @@ use axum::{
     body::Body,
     http::{
         header::{CONTENT_LENGTH, CONTENT_TYPE},
-        HeaderMap, HeaderValue, Method, Request, StatusCode,
+        HeaderMap, HeaderValue, Method, Request, StatusCode, Version,
     },
 };
 use bytes::Bytes;
+use futures::future::{select, Either};
 use openai_protocol::{
     generate::GenerateRequest,
     model_card::ModelCard,
@@ -41,40 +48,53 @@ use openai_protocol::{
     UNKNOWN_MODEL_ID,
 };
 use smg_grand_central::{
-    engine::Role,
+    document::{BindingSpec, SpecError},
+    engine::{fingerprint, Role, WireModes},
     service::{
         client::Link,
-        controller::{Config, Controller, Listener, Scope, State},
-        proto::GatewayAckRow,
+        controller::{Config, Controller, LeasePlace, Listener, Scope, State},
+        proto::{GatewayAckRow, LeaseRow},
         worker_follower::WorkerFollowerSettings,
     },
-    store::{token, HealthPolicy, MemoryStore, Registrant, WorkerFacts},
+    store::{
+        token, GatewayId, HealthPolicy, HttpVersion, MemoryStore, Reachability, Registrant,
+        WorkerFacts,
+    },
     worker_host::{self, Objects},
 };
 use smg_worker::{
-    identity::basic::{ConnectionMode, Worker, WorkerType},
+    health::{
+        circuit_breaker::{CircuitBreaker, CircuitBreakerConfig as WorkerBreaker, CircuitState},
+        resilience::resolve_resilience,
+    },
+    identity::basic::{BasicWorker, ConnectionMode, Worker, WorkerType},
     test_support::no_health_check,
+    worker::ResilienceUpdate,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch, Notify};
 
 use super::*;
 use crate::{
     config::PdPairingMode,
-    middleware::TenantRequestMeta,
+    middleware::{scheduler::PRIORITY_HEADER, TenantRequestMeta},
     routers::{
         common::{
             pair_index::PdWire,
-            placement::{self, select_pair, PlacementFailure, PlacementInputs, Stated},
+            placement::{
+                self,
+                hold::{holding_spec, holding_spec_by},
+                select_pair, PlacementFailure, PlacementInputs, Stated,
+            },
             snapshot::{RoutingPool, WorkerRegistryExt},
         },
         grpc::backend_client::BasicWorkerBuilder,
         http::router::Router,
         RouterTrait,
     },
-    tenant::TenantKey,
+    tenant::{RouteRequestMeta, TenantKey},
 };
 
-const MODEL: &str = "sample-model";
+pub(crate) const MODEL: &str = "sample-model";
 /// The path a worker answers a transcription on.
 const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
 /// How long a step of another task may take: far more than a busy machine
@@ -134,17 +154,42 @@ async fn counting_worker() -> (String, Arc<AtomicUsize>) {
     (format!("http://{address}"), count)
 }
 
-/// Waits until `reached` holds, or panics with `what` once [`WITHIN`] has
-/// passed: the follower's task is a task of its own.
-async fn until(what: &str, mut reached: impl FnMut() -> bool) {
-    let waited = tokio::time::timeout(WITHIN, async {
-        while !reached() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+/// Waits until `reached` holds, or panics with `what`: the follower's task
+/// is a task of its own. The wait is the one that the cases of every
+/// target read ([`placement::hold::until`]).
+pub(crate) async fn until(what: &str, reached: impl FnMut() -> bool) {
+    placement::hold::until(what, reached).await;
+}
+
+/// How long [`until_one_waits`] watches a request before it says that the
+/// request waits.
+const HELD: Duration = Duration::from_millis(300);
+
+/// Starts requests by `start` until one waits, [`WITHIN`] at most, and
+/// answers that one with the answers of the requests ahead of it. A case
+/// of a controller that holds requests asks so. Its admission holds a
+/// request behind one send, and a case keeps the answers ahead: each that
+/// keeps a placement keeps its send. A request the hold's one ticket had
+/// no room for is refused: it does not wait, and the case asks again. An
+/// ask that got no answer in time ends one of two ways. Where the
+/// gateway's own spec holds the request's band, the request waits on a
+/// ticket of the gateway's own and asks again by itself: it is the one
+/// that waits, as one on the controller's ticket is. Else the gateway's
+/// own engine places it, and the case asks again.
+pub(crate) async fn until_one_waits<F>(mut start: impl FnMut() -> F) -> (Vec<F::Output>, F)
+where
+    F: std::future::Future + Unpin,
+{
+    let mut ahead = Vec::new();
+    let began = Instant::now();
+    loop {
+        assert!(began.elapsed() < WITHIN, "a request waits behind the send");
+        let mut asked = start();
+        match tokio::time::timeout(HELD, &mut asked).await {
+            Ok(answer) => ahead.push(answer),
+            Err(_) => break (ahead, asked),
         }
-    });
-    waited
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
 }
 
 /// The status of one `/generate` request of [`MODEL`] through the gateway's
@@ -155,11 +200,25 @@ async fn generate(router: &Router) -> StatusCode {
 
 /// [`generate`], for a request that names `model`.
 async fn generate_of(router: &Router, model: &str) -> StatusCode {
+    generate_by(router, None, model).await
+}
+
+/// [`generate`] for a request of `caller`.
+async fn generate_as(router: &Router, caller: Option<&RouteRequestMeta>) -> StatusCode {
+    generate_by(router, caller, MODEL).await
+}
+
+/// One `/generate` request of `caller` that names `model`.
+async fn generate_by(
+    router: &Router,
+    caller: Option<&RouteRequestMeta>,
+    model: &str,
+) -> StatusCode {
     let request: GenerateRequest =
         serde_json::from_value(serde_json::json!({ "text": "hello", "model": model }))
             .expect("a generate request");
     router
-        .route_typed_request(None, None, request, "/generate", model)
+        .route_typed_request(None, caller, request, "/generate", model)
         .await
         .status()
 }
@@ -167,6 +226,11 @@ async fn generate_of(router: &Router, model: &str) -> StatusCode {
 /// The status of one multipart transcription of [`MODEL`] through the
 /// gateway's regular HTTP router.
 async fn transcribe(router: &Router) -> StatusCode {
+    transcribe_as(router, "test-tenant").await
+}
+
+/// [`transcribe`] for a request of the caller `tenant`.
+async fn transcribe_as(router: &Router, tenant: &str) -> StatusCode {
     let body = TranscriptionRequest {
         model: MODEL.to_string(),
         ..Default::default()
@@ -176,7 +240,7 @@ async fn transcribe(router: &Router) -> StatusCode {
         file_name: "clip.wav".to_string(),
         content_type: Some("audio/wav".to_string()),
     };
-    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let tenant = TenantRequestMeta::new(TenantKey::new(tenant));
     router
         .route_audio_transcriptions(None, &tenant, &body, audio, MODEL)
         .await
@@ -404,7 +468,7 @@ async fn a_served_controller_takes_the_longest_name_the_gateway_makes() {
 
 /// The policy spec a controller's file holds first, and the one it holds
 /// next.
-const PUSHED: [&str; 2] = [
+pub(crate) const PUSHED: [&str; 2] = [
     "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n",
     "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n",
 ];
@@ -585,14 +649,14 @@ async fn a_pushed_spec_takes_the_three_steps_a_labels_spec_takes() {
 ///
 /// It can write a model's `index` entry anew. The store of trees its
 /// document names no more is let go with its timer, so a model whose entry
-/// reads its first numbers again starts from a tree made anew. And a spec
-/// that reads the trees can have another block size than they were made
-/// with. The trees keep their page and one warning says so. A push of the
-/// trees' own size says nothing. Neither does a push that reads no sent
-/// prefixes, whatever its block size: no tree is read under it.
+/// reads its first numbers again starts from a tree made anew. And it can
+/// state another block size. The lent trees take it: their page moves with
+/// the push, the model's next tree has the pushed page and holds no
+/// prompt, and no warning is said. A push that reads no sent prefixes
+/// moves the page as any other does: no tree is read under it.
 #[tracing_test::traced_test]
 #[tokio::test]
-async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_says_a_page_it_cannot_take() {
+async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_moves_their_page() {
     use std::collections::BTreeMap;
 
     use crate::config::types::PolicyConfig;
@@ -637,25 +701,38 @@ async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_says_a_page_it_
     push(start + 1, cached(4096, 32));
     let trees = policies.lent_trees().expect("the pushed spec lent them");
     let first = trees.token_tree(MODEL);
+    assert_eq!(first.page_size(), 32, "the first push's block size");
     // The next push sizes the model's trees anew, and the one behind it
     // writes the first numbers again.
     push(start + 2, cached(8192, 32));
     push(start + 3, cached(4096, 32));
+    let again = trees.token_tree(MODEL);
     assert!(
-        !Arc::ptr_eq(&first, &trees.token_tree(MODEL)),
+        !Arc::ptr_eq(&first, &again),
         "the store the second document named no more was let go"
     );
-    let said = "block size is not the one the lent trees were made with";
-    assert!(!logs_contain(said), "the trees' own page");
+    assert_eq!(again.page_size(), 32, "the trees' own page");
 
     // The settings' spec for `round_robin` reads no sent prefixes, and its
-    // block size is not the trees' page.
+    // block size is not the trees' page: the page moves all the same.
     push(start + 4, PolicyConfig::RoundRobin);
-    assert!(!trees.pages_by(engine.spec().block_size()));
-    assert!(!logs_contain(said), "no tree is read under it");
+    assert_eq!(engine.spec().block_size(), 16);
+    assert!(trees.pages_by(16), "a push that reads none moves the page");
 
-    push(start + 5, cached(4096, 16));
-    assert!(logs_contain(said));
+    // A push of one size and one cadence, and then of another block size
+    // alone: the model's tree is one of the pushed page, with no prompt.
+    push(start + 5, cached(4096, 32));
+    let held = trees.token_tree(MODEL);
+    let prompt: Vec<u32> = (0..64).collect();
+    held.insert_tokens(&prompt, "http://holder:8000");
+    assert_eq!((held.page_size(), held.total_token_size()), (32, 64));
+    push(start + 6, cached(4096, 16));
+    assert!(trees.pages_by(engine.spec().block_size()));
+    let moved = trees.token_tree(MODEL);
+    assert!(!Arc::ptr_eq(&held, &moved), "the store of the page before");
+    assert_eq!((moved.page_size(), moved.total_token_size()), (16, 0));
+    let said = "block size is not the one the lent trees were made with";
+    assert!(!logs_contain(said), "no push is warned of its block size");
 }
 
 /// The retirement of the lent trees is the last step of a pushed spec's
@@ -990,6 +1067,168 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
     served.expect("the controller stops clean");
 }
 
+/// A spec whose first binding matches by `tenant`, with a binding behind it
+/// that takes every other request.
+fn matching_the_tenant(tenant: &str) -> String {
+    format!(
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nbindings:\n- match: {{tenant: \"{tenant}\"}}\n  profile: default\n- match: {{model: \"*\"}}\n  profile: default\n"
+    )
+}
+
+/// A spec whose first binding is scoped to the decode phase and names a
+/// shadow by one profile, with a binding behind it that takes every
+/// request. A gateway asks a single request at the `single` phase alone, so
+/// it would load that shadow and never run it.
+const SHADOW_OUTSIDE_THE_SINGLE_PHASE: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n  beside:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {model: \"*\", phase: [decode]}\n  profile: default\n  shadow: beside\n- match: {model: \"*\"}\n  profile: default\n";
+
+/// A pushed spec is checked over the table the start checks its own spec
+/// over (`RouterConfig::stage_table`). So a spec that matches by a tenant
+/// is taken from a push as a start takes it: this gateway states every
+/// request's tenant, and its registry reads the tenant of a request from
+/// then on. A spec that matches by a tenant key no request of this gateway
+/// resolves to is refused as a start refuses it, by what the table says of
+/// a caller. The controller holds the gateway's words, and the spec before
+/// stands. The answer is one over the stock table and over a host's own.
+///
+/// A spec whose shadow by one profile stands outside the `single` phase is
+/// refused the same, in the words a start refuses it by: the check over the
+/// table says them at a push too.
+///
+/// A judge the host's table brought stays ahead of what the gateway's table
+/// says: a pushed spec it refuses is refused in the host's words, and the
+/// gateway's own refusal stands behind it.
+///
+/// The controller here is the stock one: it takes such a spec from its
+/// file and pushes it.
+#[tokio::test]
+async fn a_pushed_spec_that_matches_by_a_caller_meets_the_starts_check() {
+    for own in [None, Some(StageRegistry::builtin())] {
+        a_push_meets_the_starts_check(own, false).await;
+    }
+    let judged = StageRegistry::builtin().judged_by(hosts_judge);
+    a_push_meets_the_starts_check(Some(judged), true).await;
+}
+
+/// A host's own judge: it refuses a spec that matches by the tenant
+/// `auth:held`, in words of its own.
+fn hosts_judge(spec: &PolicySpec) -> Result<(), SpecError> {
+    let held = |binding: &BindingSpec| binding.matcher.tenant.as_deref() == Some("auth:held");
+    match spec.bindings.iter().position(held) {
+        None => Ok(()),
+        Some(index) => Err(SpecError::BadField {
+            path: format!("bindings[{index}].match.tenant"),
+            value: "auth:held".to_owned(),
+            reason: "a tenant this host serves",
+        }),
+    }
+}
+
+/// The steps of the case above for a gateway started over `own`, the table
+/// a host handed it, or over the stock one. `judged` says that table holds
+/// [`hosts_judge`].
+async fn a_push_meets_the_starts_check(own: Option<StageRegistry>, judged: bool) {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), matching_the_tenant("auth:acme")).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let addresses = controller.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let control = addresses
+        .of(Scope::Control)
+        .expect("the control scope is mounted");
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            ..RouterConfig::default()
+        };
+        let start = AppContext::from_config_with_extensions(config, 60, None, None, None, own);
+        let app = Box::pin(start).await.expect("the gateway starts");
+        // What the registry states of a request of that tenant: nothing
+        // under the spec this gateway's flags mean, and the key's
+        // fingerprint once the pushed spec is read behind its apply.
+        let stated = || {
+            let meta = RouteRequestMeta::new(TenantKey::new("auth:acme"));
+            let callers = app.policy_registry.callers();
+            callers.states(Stated::nothing(), None, Some(&meta)).tenant
+        };
+        until("the spec that matches by a tenant", || stated() != 0).await;
+        assert_eq!(stated(), fingerprint(b"auth:acme"));
+        let standing = in_force(&app);
+
+        // The tenant header is not trusted here, so no request resolves to
+        // a `header:` key: the check over the gateway's table refuses the
+        // spec, and the controller holds its words.
+        std::fs::write(file.path(), matching_the_tenant("header:acme"))
+            .expect("the next spec is written");
+        let refusal = refusal_the_controller_holds(control).await;
+        assert_eq!(
+            refusal,
+            "bindings[0].match.tenant = header:acme is not a key any request resolves to while tenant_resolution.trust_tenant_header is off: trust the header, or name an `auth:` key, an `ip:` key or `anonymous`"
+        );
+        assert_eq!(in_force(&app), standing);
+
+        // A shadow by one profile outside the `single` phase: this gateway
+        // would load it and never run it. Its start refuses such a spec,
+        // and the check over its table refuses the push in the same words.
+        std::fs::write(file.path(), SHADOW_OUTSIDE_THE_SINGLE_PHASE)
+            .expect("the spec with the shadow is written");
+        let shadows = |acks: &[GatewayAckRow]| match acks {
+            [row] if !row.accepted && row.error.contains("shadow") => Some(row.error.clone()),
+            _ => None,
+        };
+        let refusal = acks_the_controller_holds(control, "the shadow's refusal", shadows).await;
+        assert_eq!(
+            refusal,
+            "bindings[0].shadow: a shadow outside the single phase is not in this build"
+        );
+        assert_eq!(in_force(&app), standing);
+
+        // A judge the host's table brought is asked ahead of what the
+        // gateway's table says, at a push too: the controller holds the
+        // host's words.
+        if judged {
+            std::fs::write(file.path(), matching_the_tenant("auth:held"))
+                .expect("the spec the host refuses is written");
+            let hosts = |acks: &[GatewayAckRow]| match acks {
+                [row] if !row.accepted && row.error.contains("auth:held") => {
+                    Some(row.error.clone())
+                }
+                _ => None,
+            };
+            let refusal = acks_the_controller_holds(control, "the host's refusal", hosts).await;
+            assert_eq!(
+                refusal,
+                "bindings[0].match.tenant = auth:held is not a tenant this host serves"
+            );
+            assert_eq!(in_force(&app), standing);
+        }
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
 /// A gateway that leaves its controller ends its session there. The
 /// controller lists the gateway's answer to its pushed spec while the
 /// gateway's session stands. The step the start's exit takes behind the
@@ -1043,9 +1282,9 @@ async fn a_gateway_that_leaves_its_controller_ends_its_session_there() {
 
         // The leave, under a context that still stands: the session ends.
         // The leave waits with no bound of its own, so each is held to the
-        // file's. The registry lets go of its side first, so a request
-        // behind the leave asks no controller, and no clone of the link is
-        // kept there.
+        // file's. The keeper's stop empties the registry's cell first, so a
+        // request behind the leave asks no controller, and no clone of the
+        // link is kept there.
         let leave = || tokio::time::timeout(WITHIN, crate::server::leave_the_controller(&app));
         assert!(app.policy_registry.controller().is_some());
         leave().await.expect("the leave ends");
@@ -1228,6 +1467,39 @@ fn tell(
     role: Role,
     model: &str,
 ) {
+    tell_over(store, holder, url, role, model, WireModes::default());
+}
+
+/// [`tell`] for a worker that states the wires `wire_modes`: a case of
+/// another route tells a worker of its own wire so.
+pub(crate) fn tell_over(
+    store: &MemoryStore,
+    holder: &Objects<worker_host::Members>,
+    url: &str,
+    role: Role,
+    model: &str,
+    wire_modes: WireModes,
+) {
+    tell_reached(
+        store,
+        holder,
+        url,
+        role,
+        model,
+        (wire_modes, Reachability::Any),
+    );
+}
+
+/// [`tell_over`] for a worker that states who dials it too: every gateway,
+/// or the one gateway whose host-local worker it is.
+fn tell_reached(
+    store: &MemoryStore,
+    holder: &Objects<worker_host::Members>,
+    url: &str,
+    role: Role,
+    model: &str,
+    (wire_modes, reachable_from): (WireModes, Reachability),
+) {
     let stated = WorkerFacts {
         key: url.to_owned(),
         engine: url.to_owned(),
@@ -1235,6 +1507,8 @@ fn tell(
         role,
         models: vec![model.to_owned()],
         dp_size: 1,
+        wire_modes,
+        reachable_from,
         health: HealthPolicy {
             probes: false,
             ..HealthPolicy::default()
@@ -1411,7 +1685,7 @@ async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
 
 /// A gateway under the controller at `address`, started and following the
 /// one worker the controller was told at `url`, with its session standing.
-async fn gateway_following(address: SocketAddr, url: &str) -> Arc<AppContext> {
+pub(crate) async fn gateway_following(address: SocketAddr, url: &str) -> Arc<AppContext> {
     gateway_of(RouterConfig::default(), address, url).await
 }
 
@@ -1437,7 +1711,7 @@ async fn gateway_of(settings: RouterConfig, address: SocketAddr, url: &str) -> A
 }
 
 /// The gateway's one link to its controller.
-fn link(app: &AppContext) -> Link {
+pub(crate) fn link(app: &AppContext) -> Link {
     let under = app.policy_registry.controller();
     under.expect("the registry's cell is set").link.clone()
 }
@@ -1455,37 +1729,59 @@ struct Placing {
     /// controller its end. With no session the gateway's own tells nothing,
     /// under a spec whose stages keep nothing of a request.
     tells_end: bool,
+    /// The address of the worker the request was placed on.
+    url: String,
 }
 
 /// Places one request of [`MODEL`] as the regular HTTP router places it,
 /// by the gateway's own placer or by the two halves around the route's
 /// wait, and says what the placement says of itself.
 async fn placing(app: &AppContext) -> Placing {
+    let placing = placing_stating(app, Stated::nothing()).await;
+    placing.expect("a worker for the model")
+}
+
+/// [`placing`] for a request that states `stated`: `None` where nobody
+/// places it.
+async fn placing_stating(app: &AppContext, stated: Stated) -> Option<Placing> {
+    let (placed, by_controller) = placed_stating(app, stated).await?;
+    Some(Placing {
+        by_controller,
+        tells_end: placed.tells_end(),
+        url: placed.worker().url().to_owned(),
+    })
+}
+
+/// The placement behind [`placing_stating`], kept, and whether the
+/// controller's answer made it. A placement that is kept keeps its lease.
+async fn placed_stating(app: &AppContext, stated: Stated) -> Option<(placement::Placed, bool)> {
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let (pool, inputs) = (RoutingPool::HttpRegular, PlacementInputs::default());
-    let stated = Stated::nothing;
-    let own = placement::OwnPlacer(policies.engine());
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let placed = match own.decider(policies) {
+    let placed = match placement::OwnPlacer(policies.engine()).decider(policies) {
         placement::Decider::Here(own) => metrics::with_local_recorder(&recorder, || {
-            own.select_single(workers, policies, MODEL, pool, None, inputs, stated)
+            own.select_single(workers, policies, MODEL, pool, None, inputs, move || stated)
         }),
         placement::Decider::Controller(asking) => {
-            let ask = asking.ask(workers, MODEL, pool, None, &inputs, stated());
-            let asked = ask.await;
-            let place = || asked.place(workers, policies, MODEL, inputs);
+            let ask = asking.ask(workers, MODEL, pool, None, &inputs, stated);
+            let answer = Some(ask.await);
+            let snapshot = workers.get_routing_snapshot(MODEL);
+            let stated = move || stated;
+            let place = || {
+                asking.placer().select_single_of(
+                    workers, policies, MODEL, &snapshot, pool, None, inputs, stated, answer,
+                )
+            };
             metrics::with_local_recorder(&recorder, place)
         }
     };
-    let tells_end = placed.expect("a worker for the model").tells_end();
+    let placed = placed.ok()?;
     let counted = recorder.handle().render();
     let mut selections = counted
         .lines()
         .filter(|line| line.starts_with("smg_worker_selection_total{"));
-    Placing {
-        by_controller: selections.any(|line| line.contains("policy=\"controller\"")),
-        tells_end,
-    }
+    let by_controller = selections.any(|line| line.contains("policy=\"controller\""));
+    Some((placed, by_controller))
 }
 
 /// Whether the controller's answer places one request of [`MODEL`]
@@ -1565,6 +1861,259 @@ async fn a_gateway_under_a_controller_asks_it_for_a_single_requests_worker() {
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
+}
+
+/// A controller of the stock shape ([`controller_config`]) whose lease is
+/// the file `lease`, which another replica can take, on the spec file
+/// `spec`. Its gateway and control listeners take a caller's name as told.
+async fn replica_over(lease: &Path, spec: &Path) -> Controller {
+    let mut config = controller_config();
+    config.election.lease = LeasePlace::File(lease.to_owned());
+    let mut controller = Controller::bind(config)
+        .await
+        .expect("the controller binds");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(spec)
+        .await
+        .expect("the controller takes the file's spec");
+    controller
+}
+
+/// One address ahead of a controller's replicas, as a service's stands
+/// ahead of them. Each connection it takes is carried, byte for byte, to
+/// the gateway listener the case named last, `first` until it names
+/// another, and ends with it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn front_address(first: SocketAddr) -> (SocketAddr, watch::Sender<SocketAddr>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the port's address");
+    let (behind, named) = watch::channel(first);
+    tokio::spawn(async move {
+        while let Ok((mut taken, _)) = listener.accept().await {
+            let replica = *named.borrow();
+            tokio::spawn(async move {
+                if let Ok(mut dialed) = tokio::net::TcpStream::connect(replica).await {
+                    let _ = tokio::io::copy_bidirectional(&mut taken, &mut dialed).await;
+                }
+            });
+        }
+    });
+    (address, behind)
+}
+
+/// A loopback worker that takes every `/generate` and holds its answer
+/// until the case lets one request go ([`Notify::notify_one`]), with the
+/// count of the requests it took.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
+    let (taken, let_go) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+    let (seen, gate) = (Arc::clone(&taken), Arc::clone(&let_go));
+    let answer = move || {
+        let (seen, gate) = (Arc::clone(&seen), Arc::clone(&gate));
+        async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            gate.notified().await;
+            ([(CONTENT_TYPE, "application/json")], r#"{"text":"ok"}"#)
+        }
+    };
+    let answers = axum::Router::new().route("/generate", axum::routing::post(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the port's address");
+    tokio::spawn(async move {
+        axum::serve(listener, answers)
+            .await
+            .expect("the stub serves");
+    });
+    (format!("http://{address}"), taken, let_go)
+}
+
+/// What `wanted` reads of the single leases a controller holds, as its
+/// operator reads them on `control`, the controller's control listener.
+/// The call is asked until `wanted` answers, and `what` names the wait.
+async fn leases_the_controller_holds<T>(
+    control: SocketAddr,
+    what: &str,
+    wanted: impl Fn(&[LeaseRow]) -> Option<T>,
+) -> T {
+    use smg_grand_central::service::proto::{
+        grand_central_client::GrandCentralClient, snapshot_request::Slice, SnapshotRequest,
+    };
+    use tonic::{metadata::AsciiMetadataValue, Request};
+
+    let mut client = GrandCentralClient::connect(format!("http://{control}"))
+        .await
+        .expect("the control listener accepts");
+    let listed = async {
+        loop {
+            let mut read = Request::new(SnapshotRequest {
+                slices: vec![Slice::Leases.into()],
+                ..SnapshotRequest::default()
+            });
+            let operator = AsciiMetadataValue::from_static("operator");
+            read.metadata_mut().insert("x-smg-principal", operator);
+            let answer = client.get_snapshot(read).await;
+            let leases = answer.expect("the snapshot call").into_inner().leases;
+            match wanted(&leases) {
+                Some(read) => break read,
+                None => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    tokio::time::timeout(WITHIN, listed)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+/// A request that runs crosses a change of leader. The gateway dials one
+/// address, which stands ahead of its controller's replicas as a service's
+/// does ([`front_address`]). The first controller's answer places a request
+/// through the regular HTTP router, and the request's worker holds its
+/// answer: the controller's operator reads the request's lease, dispatched.
+///
+/// The first controller stops and lets go of the lease it led under. A
+/// second one, started over the same lease file, takes it and leads under a
+/// later term. It follows no log, so the case tells it the worker once it
+/// leads, as the first was told, and only then names it behind the
+/// gateway's address. The gateway's keeper dials again, and the pages
+/// behind its hello list the lease of the request that still runs. The new
+/// leader's welcome counts one restored lease. Its operator reads that
+/// lease as the first controller held it: under its id, for that request,
+/// dispatched on that worker for that gateway.
+///
+/// The worker then answers. The request ends in the worker's answer, and
+/// its report ends the lease at the new leader.
+///
+/// A request whose answer came behind the route's wait is decided by the
+/// gateway's own engine. The selection series tells which request the
+/// controller's answer placed ([`counted_for_the_controller`]): the case
+/// lets every other one end and asks again.
+#[tokio::test]
+async fn a_new_leader_holds_the_lease_of_a_request_that_runs() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
+    std::fs::write(&spec, PUSHED[1]).expect("the spec is written");
+    let first = replica_over(&lease, &spec).await;
+    let addresses = first.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let control = addresses
+        .of(Scope::Control)
+        .expect("the control scope is mounted");
+    let mut readiness = first.readiness();
+    let (store, holder) = (first.store(), first.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = first.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, taken, let_go) = holding_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let (front, behind) = front_address(address).await;
+        let app = gateway_following(front, &url).await;
+        let router = Router::new(&app).await.expect("the HTTP router");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let series = recorder.handle();
+
+        // A request the controller's answer placed runs: its worker holds
+        // its answer. One decided here, behind the wait, is let go.
+        let began = Instant::now();
+        let mut sent = 0;
+        let running = loop {
+            assert!(began.elapsed() < WITHIN, "the controller places a request");
+            let placed = counted_for_the_controller(&series);
+            let mut request = Box::pin(generate(&router));
+            let at_its_worker = until("the request at its worker", || {
+                taken.load(Ordering::SeqCst) > sent
+            });
+            let Either::Right(_) = select(request.as_mut(), Box::pin(at_its_worker)).await else {
+                panic!("the worker holds its answer");
+            };
+            sent += 1;
+            if counted_for_the_controller(&series) > placed {
+                break request;
+            }
+            let_go.notify_one();
+            assert_eq!(request.await, StatusCode::OK);
+        };
+        let one = |rows: &[LeaseRow]| match rows {
+            [row] if row.dispatched => Some(row.clone()),
+            _ => None,
+        };
+        let held = leases_the_controller_holds(control, "the request's lease", one).await;
+        let led = link(&app).term_floor();
+
+        // The first controller stops and lets its lease go: the session
+        // ends, and nobody stands behind the gateway's address.
+        stop.send(()).expect("the first controller still serves");
+        until("the session's end", || !link(&app).stands()).await;
+
+        // The second controller takes the lease, and leads with no lease
+        // of a request on file. It is told the worker, and then stands
+        // behind the gateway's address.
+        let second = replica_over(&lease, &spec).await;
+        let addresses = second.addresses();
+        let address = addresses
+            .of(Scope::Gateway)
+            .expect("the gateway scope is mounted");
+        let control = addresses
+            .of(Scope::Control)
+            .expect("the control scope is mounted");
+        let mut readiness = second.readiness();
+        let (store, holder) = (second.store(), second.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let served = second.serve(async {
+            let _ = stopped.await;
+        });
+        let under_it = async {
+            let leads = tokio::time::timeout(WITHIN, readiness.wait_for(State::Leader)).await;
+            assert_eq!(leads, Ok(Some(State::Leader)), "it takes the lease");
+            tell(&store, &holder, &url, Role::Single, MODEL);
+            behind.send_replace(address);
+            until("the session with the new leader", || link(&app).stands()).await;
+            let link = link(&app);
+            assert!(link.term_floor() > led, "a take above term {led}");
+            assert_eq!(link.welcome().leases_restored, 1);
+
+            // The new leader holds the lease as the first one held it.
+            let kept = leases_the_controller_holds(control, "the restored lease", one).await;
+            let of = |row: &LeaseRow| {
+                let id = row.lease.as_ref().map(|lease| lease.id);
+                let request = row.request_id.clone();
+                (id, request, row.worker_id, row.gateway_id.clone())
+            };
+            assert_eq!(of(&kept), of(&held));
+
+            // The worker answers: the request ends, and so does its lease.
+            let_go.notify_one();
+            assert_eq!(running.await, StatusCode::OK);
+            let none = |rows: &[LeaseRow]| rows.is_empty().then_some(());
+            leases_the_controller_holds(control, "the lease's end", none).await;
+            stop.send(()).expect("the second controller still serves");
+        };
+        let (served, ()) = tokio::join!(served, under_it);
+        served.expect("the second controller stops clean");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the first controller stops clean");
 }
 
 /// A gateway under a controller names a followed worker's model by its own
@@ -1820,6 +2369,16 @@ async fn a_streamed_request_is_asked_under_the_one_model_its_fleet_serves() {
     .await;
 }
 
+/// A typed request that names no model is asked under the one model the
+/// gateway's workers name, as a request the router streams through is. The
+/// spec binds that model alone. Stated under the wildcard, the request
+/// found no binding at the controller, nor at the gateway's own engine, and
+/// was refused.
+#[tokio::test]
+async fn a_request_that_names_no_model_is_asked_under_the_one_model_its_fleet_serves() {
+    Box::pin(the_controllers_worker_leads(Sent::Unnamed, BINDS_THE_MODEL)).await;
+}
+
 #[tokio::test]
 async fn a_transcription_goes_where_the_controller_decides() {
     Box::pin(the_controllers_worker_leads(Sent::Transcription, PUSHED[1])).await;
@@ -1832,6 +2391,771 @@ async fn a_transcription_whose_audio_is_held_goes_where_the_controller_decides()
         PUSHED[1],
     ))
     .await;
+}
+
+/// A gateway under a controller's address that nobody serves, with `spec`
+/// in force as a spec its controller pushed. No controller pushes one
+/// under an address nobody serves, so the case puts the spec in force by
+/// hand: checked over the table of the same settings with no address, and
+/// handed to the registry's own door for a push
+/// ([`PolicyRegistry::put_pushed`]) under the engine's next number. The
+/// keeper dials and waits, so every ask of the controller finds no answer
+/// and the gateway's own engine decides the request.
+pub(crate) async fn gateway_no_controller_answers(
+    settings: RouterConfig,
+    spec: PolicySpec,
+) -> Arc<AppContext> {
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some("127.0.0.1:1".to_owned()),
+        ..settings.clone()
+    };
+    let app = AppContext::from_config(config, 60, None, None).await;
+    let app = Arc::new(app.expect("the gateway starts"));
+    put_as_pushed(&app, &settings, spec);
+    app
+}
+
+/// Puts `spec` in force at `app`, a gateway of `settings` under a
+/// controller's address, as a spec its controller pushed: the second
+/// half of [`gateway_no_controller_answers`].
+fn put_as_pushed(app: &AppContext, settings: &RouterConfig, mut spec: PolicySpec) {
+    let (policies, workers) = (&app.policy_registry, &app.worker_registry);
+    let engine = policies.engine().expect("the gateway's own engine");
+    spec.generation = in_force(app).0 + 1;
+    let checked = settings.hosted_policy(&spec, &settings.stage_table(None));
+    let checked = checked.expect("a gateway under no controller takes the spec");
+    let put = policies.put_pushed(engine, workers, spec, checked);
+    assert!(put.is_ok(), "the engine's next number");
+}
+
+/// With no answer of its controller, a gateway places no request of a held
+/// band: only the controller places one, and the gateway reads no line for
+/// it. The line of this spec reads a load report. The request of `kind`
+/// takes a ticket of the gateway's own, whose turn no controller tells: it
+/// waits its whole wait in its route, is answered the hold's 429, and its
+/// worker is sent nothing.
+async fn a_request_no_controller_answers_waits_its_whole_wait(kind: Sent) {
+    // No body is kept for a retry, so a request with a length streams.
+    let settings = RouterConfig {
+        max_buffered_request_bytes: 0,
+        ..RouterConfig::default()
+    };
+    let spec = holding_spec_by(true, 300, false);
+    let app = gateway_no_controller_answers(settings, spec).await;
+    let (url, sent) = counting_worker().await;
+    hold_here(&app, &url);
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let asked = Instant::now();
+    let answered = kind.through(&router).await;
+    assert_eq!(answered, StatusCode::TOO_MANY_REQUESTS);
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_millis(300), "{waited:?}");
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a held request is sent nowhere");
+}
+
+#[tokio::test]
+async fn a_typed_request_no_controller_answers_waits_its_whole_wait() {
+    let kind = Sent::Named;
+    Box::pin(a_request_no_controller_answers_waits_its_whole_wait(kind)).await;
+}
+
+#[tokio::test]
+async fn a_streamed_request_no_controller_answers_waits_its_whole_wait() {
+    let kind = Sent::Streamed;
+    Box::pin(a_request_no_controller_answers_waits_its_whole_wait(kind)).await;
+}
+
+#[tokio::test]
+async fn a_transcription_no_controller_answers_waits_its_whole_wait() {
+    let kind = Sent::Transcription;
+    Box::pin(a_request_no_controller_answers_waits_its_whole_wait(kind)).await;
+}
+
+/// Under a line of sends alone the line has room, and still the gateway
+/// places no request where its controller gives no answer: only the
+/// controller places a request of a held band, whatever a line reads. The
+/// request takes a ticket of the gateway's own, whose turn no controller
+/// tells. It waits its whole wait in its route, is answered the hold's
+/// 429, and no byte of it reaches the worker.
+#[tokio::test]
+async fn a_request_no_controller_answers_waits_though_its_line_has_room() {
+    let spec = holding_spec(300, false);
+    let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
+    let (url, sent) = counting_worker().await;
+    hold_here(&app, &url);
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let asked = Instant::now();
+    let answered = generate(&router).await;
+    assert_eq!(answered, StatusCode::TOO_MANY_REQUESTS);
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_millis(300), "{waited:?}");
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a held request is sent nowhere");
+}
+
+/// A spec that holds comes into force between a route's making of its
+/// hold and its placing. A route makes its hold for every request, ahead
+/// of its first ask: here under a spec with no admission. The push that
+/// turns an admission on comes next, and a placement ahead keeps the
+/// worker's one send. That placement states a band above the ones the
+/// admission holds, so the gateway's own engine makes it whatever answer
+/// its controller gives. The request is then placed with the hold made
+/// ahead of the push: the hold keeps the ticket, and the request waits for
+/// its turn. A ticket that met no hold would be given up at once.
+#[tokio::test]
+async fn a_hold_made_ahead_of_a_push_that_holds_keeps_the_requests_ticket() {
+    let plain = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#;
+    let plain: PolicySpec = serde_json::from_str(plain).expect("a policy spec");
+    let settings = RouterConfig::default();
+    let app = gateway_no_controller_answers(settings.clone(), plain).await;
+    let (url, _sent) = counting_worker().await;
+    hold_here(&app, &url);
+    let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+    let hold = placement::RequestHold::default();
+    put_as_pushed(&app, &settings, holding_spec(60_000, false));
+    let ahead = placed_stating(&app, Stated::nothing().of_caller(0, 1)).await;
+    let (_ahead, by_controller) = ahead.expect("the line has room");
+    assert!(!by_controller, "nobody answers the ask");
+    let placer = placement::OwnPlacer(policies.engine());
+    let placement::Decider::Controller(asking) = placer.decider(policies) else {
+        panic!("a gateway under a controller's address asks it");
+    };
+    let (pool, stated) = (RoutingPool::HttpRegular, Stated::nothing());
+    let inputs = PlacementInputs {
+        hold: Some(&hold),
+        ..PlacementInputs::default()
+    };
+    let ask = asking.ask(workers, MODEL, pool, None, &inputs, stated);
+    let answer = Some(ask.await);
+    let snapshot = workers.get_routing_snapshot(MODEL);
+    let again = move || stated;
+    let held = asking.placer().select_single_of(
+        workers, policies, MODEL, &snapshot, pool, None, inputs, again, answer,
+    );
+    assert!(held.is_err(), "the pushed spec holds the request");
+    let waits = placement::turn(hold, policies);
+    assert!(waits.is_some(), "the hold keeps the ticket");
+}
+
+/// A placement of the controller's for one request of [`MODEL`], kept: its
+/// lease keeps the request's send at the controller. Asked until the
+/// controller's answer places one, as [`the_controller_places`] asks.
+pub(crate) async fn kept_by_the_controller(app: &AppContext) -> placement::Placed {
+    let asked = async {
+        loop {
+            if let Some((placed, true)) = placed_stating(app, Stated::nothing()).await {
+                break placed;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(WITHIN, asked)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for a placement of the controller's"))
+}
+
+/// `spec` with one binding more, ahead of its own: the requests of one
+/// tenant that a `header:` key names, to the same profile and admission. A
+/// controller takes it. A gateway that does not trust the tenant header
+/// resolves no request to such a key, and refuses the spec by that binding.
+fn bound_by_a_header_key(spec: PolicySpec) -> PolicySpec {
+    let mut text = serde_json::to_value(spec).expect("the spec's text");
+    let bindings = text["bindings"].as_array_mut();
+    let bindings = bindings.expect("the spec's bindings");
+    let mut first = bindings[0].clone();
+    first["match"]["tenant"] = "header:team-a".into();
+    bindings.insert(0, first);
+    serde_json::from_value(text).expect("a policy spec")
+}
+
+/// A request its controller's admission holds waits in its route of the
+/// regular HTTP router, and is asked of the controller again at the turn
+/// the controller tells. The controller's catalog says that it holds
+/// requests, and its spec holds a request behind one send on a worker
+/// ([`holding_spec`]). The gateway takes that spec: its own table says the
+/// word under a controller's address too. A placement ahead keeps the
+/// worker's one send. The request of `kind` is answered the controller's
+/// ticket and waits on it, and no byte of it reaches the worker. Once the
+/// placement ahead is let go the controller tells the turn, and the worker
+/// answers the request.
+///
+/// Where `takes` says no, the controller's spec binds one tenant by a
+/// `header:` key too ([`bound_by_a_header_key`]). This gateway does not
+/// trust the tenant header, so it refuses the pushed spec and keeps its
+/// start's, which holds nothing.
+async fn a_request_its_controller_holds_waits_for_its_turn(kind: Sent, takes: bool) {
+    let spec = holding_spec(60_000, false);
+    let spec = if takes {
+        spec
+    } else {
+        bound_by_a_header_key(spec)
+    };
+    let pushed = spec.digest().expect("the spec's digest");
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    // The file's reader takes JSON as it takes YAML.
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    std::fs::write(file.path(), written).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, sent) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        // No body is kept for a retry, so a request with a length streams.
+        let settings = RouterConfig {
+            max_buffered_request_bytes: 0,
+            ..RouterConfig::default()
+        };
+        let app = gateway_of(settings, address, &url).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        let taken = || engine.spec().digest() == Some(pushed);
+        if takes {
+            until("the controller's spec in force", taken).await;
+        }
+        let router = Router::new(&app).await.expect("the HTTP router");
+        let ahead = kept_by_the_controller(&app).await;
+        // A streamed request that the router hands back was refused a
+        // ticket: its buffered route would answer it 429.
+        let through = || {
+            Box::pin(async {
+                match kind {
+                    Sent::Streamed => {
+                        let streamed = streamed_as(&router, "test-tenant").await;
+                        streamed.unwrap_or(StatusCode::TOO_MANY_REQUESTS)
+                    }
+                    kind => kind.through(&router).await,
+                }
+            })
+        };
+        let (_, held) = until_one_waits(through).await;
+        let before = sent.load(Ordering::SeqCst);
+        drop(ahead);
+        let answered = tokio::time::timeout(WITHIN, held).await;
+        let answered = answered.expect("the controller tells the turn");
+        assert_eq!(answered, StatusCode::OK);
+        let at_its_turn = sent.load(Ordering::SeqCst) - before;
+        assert_eq!(at_its_turn, 1, "the worker is sent the request at its turn");
+        assert_eq!(taken(), takes, "the spec in force at the gateway");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+#[tokio::test]
+async fn a_typed_request_its_controller_holds_waits_for_its_turn() {
+    Box::pin(a_request_its_controller_holds_waits_for_its_turn(
+        Sent::Named,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_streamed_request_its_controller_holds_waits_for_its_turn() {
+    Box::pin(a_request_its_controller_holds_waits_for_its_turn(
+        Sent::Streamed,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_transcription_its_controller_holds_waits_for_its_turn() {
+    Box::pin(a_request_its_controller_holds_waits_for_its_turn(
+        Sent::Transcription,
+        true,
+    ))
+    .await;
+}
+
+/// A request its controller holds waits for its turn where this gateway's
+/// own spec holds nothing. The gateway refuses the pushed spec and keeps
+/// its start's, so its own word says that nothing holds, as in the time
+/// before a push reaches it. Its controller holds the request by its own
+/// spec all the same, and the gateway says on each ask that it holds
+/// requests. So its route makes the hold and keeps the controller's
+/// ticket, and the request is placed at its turn.
+#[tokio::test]
+async fn a_request_its_controller_holds_waits_where_this_gateways_spec_holds_nothing() {
+    Box::pin(a_request_its_controller_holds_waits_for_its_turn(
+        Sent::Named,
+        false,
+    ))
+    .await;
+}
+
+/// The spec of a fleet's controller: [`holding_spec`] with a ticket's
+/// longest wait at two seconds and a queue of 512 tickets, the cap of the
+/// whole fleet's held requests.
+fn fleet_spec() -> PolicySpec {
+    let mut text = serde_json::to_value(holding_spec(2_000, false)).expect("the spec's text");
+    let size = &mut text["admissions"]["batch"]["queue_size"];
+    assert_eq!(*size, 1, "the queue the helper writes");
+    *size = 512.into();
+    serde_json::from_value(text).expect("a policy spec")
+}
+
+/// The status of one `/generate` request of [`MODEL`] that asks the class
+/// `interactive`, through the gateway's regular HTTP router.
+async fn generate_in_a_higher_band(router: &Router) -> StatusCode {
+    let mut headers = HeaderMap::new();
+    let class = HeaderValue::from_static("interactive");
+    headers.insert(PRIORITY_HEADER, class);
+    let caller = RouteRequestMeta::new(TenantKey::new("auth:fleet"));
+    let request: GenerateRequest =
+        serde_json::from_value(serde_json::json!({ "text": "hello", "model": MODEL }))
+            .expect("a generate request");
+    router
+        .route_typed_request(Some(&headers), Some(&caller), request, "/generate", MODEL)
+        .await
+        .status()
+}
+
+/// A fleet of four gateways under one controller, each bounded at 256
+/// requests in flight. The controller's spec holds the bands up to zero on
+/// a queue of 512 tickets ([`fleet_spec`]): the fleet's cap, which no
+/// gateway's own bound reads. So each gateway takes that spec and states
+/// its requests' bands, and a request of the band 100 is held by nothing:
+/// its worker answers it while a send ahead keeps the admission's line
+/// crossed. Each gateway sends eight, since an ask of that band with no
+/// answer in time is the gateway's own engine's and says nothing of the
+/// controller's.
+#[tokio::test]
+async fn a_fleets_queue_over_each_gateways_bound_holds_no_request_of_a_higher_band() {
+    let spec = fleet_spec();
+    let pushed = spec.digest().expect("the spec's digest");
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    std::fs::write(file.path(), written).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, _) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let mut fleet = Vec::new();
+        for _ in 0..4 {
+            // Under port 0 each gateway states a name of its own.
+            let settings = RouterConfig {
+                port: 0,
+                max_concurrent_requests: 256,
+                priority_scheduler_default_max_class: "interactive".to_owned(),
+                ..RouterConfig::default()
+            };
+            fleet.push(gateway_of(settings, address, &url).await);
+        }
+        let all_took = || {
+            fleet.iter().all(|app| {
+                let engine = app.policy_registry.engine().expect("the engine runs");
+                engine.spec().digest() == Some(pushed)
+            })
+        };
+        let took = tokio::time::timeout(WITHIN, async {
+            while !all_took() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let took = took.await.is_ok();
+        let ahead = kept_by_the_controller(&fleet[0]).await;
+        let mut answered = Vec::new();
+        for app in &fleet {
+            let router = Router::new(app).await.expect("the HTTP router");
+            for _ in 0..8 {
+                let status = generate_in_a_higher_band(&router).await;
+                answered.push(status);
+                if status != StatusCode::OK {
+                    break;
+                }
+            }
+        }
+        drop(ahead);
+        let held = answered.iter().filter(|&&status| status != StatusCode::OK);
+        assert_eq!(held.count(), 0, "held in the band 100: {answered:?}");
+        assert!(took, "each gateway takes the fleet's spec");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// The application the gateway of `context` serves, with bodies up to
+/// `size`: its front door bounds the requests in flight, with no queue
+/// behind the bound.
+async fn front_door(context: &Arc<AppContext>, size: usize) -> axum::Router {
+    use crate::{
+        middleware::AuthConfig,
+        server::{build_app, health::ProbeState, AppState},
+    };
+
+    let router: Arc<dyn RouterTrait> =
+        Arc::new(Router::new(context).await.expect("the HTTP router"));
+    let state = Arc::new(AppState {
+        router,
+        probe_state: ProbeState::new(context.inflight_tracker.clone()),
+        context: Arc::clone(context),
+        admission_queue: None,
+        gateway: None,
+        mesh_handler: None,
+        mesh_adapters: None,
+        secret_sources: Default::default(),
+        secrets: None,
+    });
+    let (serving, admin) = (AuthConfig::new(None), AuthConfig::new(None));
+    let ids = vec!["x-request-id".to_owned()];
+    build_app(state, serving, admin, None, size, ids, Vec::new()).expect("the application")
+}
+
+/// The status of one `/generate` request of [`MODEL`] through the
+/// application `app`, of `class` where it asks one.
+async fn generate_at_the_front_door(app: &axum::Router, class: Option<&'static str>) -> StatusCode {
+    use tower::ServiceExt;
+
+    let body = serde_json::json!({ "text": "hello", "model": MODEL }).to_string();
+    let mut request = Request::post("/generate").header(CONTENT_TYPE, "application/json");
+    if let Some(class) = class {
+        request = request.header(PRIORITY_HEADER, class);
+    }
+    let request = request.body(Body::from(body)).expect("a request");
+    let answered = app.clone().oneshot(request).await;
+    answered.expect("an answer").status()
+}
+
+/// A gateway bounded at two requests in flight keeps one of the two places
+/// for a request no admission holds. Its controller's spec holds the bands
+/// up to zero behind one send ([`holding_spec`]), and a send ahead keeps
+/// that line crossed. A request of band zero comes through the front
+/// door, the bound's own layer, and waits: the gateway keeps one held
+/// request. The next request, of the band 100, finds the other place at
+/// the front door, reaches its route and is answered by its worker.
+#[tokio::test]
+async fn a_held_request_leaves_the_front_door_a_place_for_a_higher_band() {
+    let spec = holding_spec(60_000, false);
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    std::fs::write(file.path(), written).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, _) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let settings = RouterConfig {
+            max_concurrent_requests: 2,
+            priority_scheduler_default_max_class: "interactive".to_owned(),
+            ..RouterConfig::default()
+        };
+        let size = settings.max_payload_size;
+        let context = gateway_of(settings, address, &url).await;
+        let app = front_door(&context, size).await;
+        let through = |class| Box::pin(generate_at_the_front_door(&app, class));
+        let ahead = kept_by_the_controller(&context).await;
+        let began = Instant::now();
+        let held = loop {
+            assert!(began.elapsed() < WITHIN, "band zero is held or refused");
+            let mut asked = through(None);
+            match tokio::time::timeout(HELD, &mut asked).await {
+                // A request that is placed all the same is asked again:
+                // the case reads one that is held or refused.
+                Ok(StatusCode::OK) => {}
+                Ok(_) => break None,
+                Err(_) => break Some(asked),
+            }
+        };
+        assert!(held.is_some(), "band zero waits: the gateway keeps one");
+        let higher = tokio::time::timeout(WITHIN, through(Some("interactive"))).await;
+        let higher = higher.expect("the front door answers the band 100");
+        assert_eq!(higher, StatusCode::OK, "the band 100 reaches its route");
+        drop(held);
+        drop(ahead);
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A controller served on a thread of its own, leading: what a case holds
+/// of it. The case can hold that thread still, so that the controller's
+/// session stands and no ask is answered.
+struct Apart {
+    /// The address of the controller's gateway listener.
+    address: SocketAddr,
+    /// The controller's store.
+    store: Arc<MemoryStore>,
+    /// The holder of the controller's worker objects.
+    holder: Arc<Objects<worker_host::Members>>,
+    /// The runtime of the controller's one thread.
+    its_thread: tokio::runtime::Handle,
+    /// The word that stops the controller.
+    stop: oneshot::Sender<()>,
+    /// The controller's thread.
+    serving: std::thread::JoinHandle<()>,
+    /// The file of the controller's spec, kept as long as it serves.
+    _spec: tempfile::NamedTempFile,
+}
+
+impl Apart {
+    /// Serves a controller on a thread of its own over the spec `written`,
+    /// and waits until it leads.
+    async fn serving(written: Vec<u8>) -> Self {
+        let spec = tempfile::NamedTempFile::new().expect("a spec file");
+        std::fs::write(spec.path(), written).expect("the spec is written");
+        let path = spec.path().to_owned();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the controller's runtime");
+        let its_thread = runtime.handle().clone();
+        let (bound, told) = oneshot::channel();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let serving = std::thread::spawn(move || {
+            runtime.block_on(async {
+                let mut controller = Controller::bind(controller_config())
+                    .await
+                    .expect("the controller binds");
+                controller
+                    .identity_as_told("gateway")
+                    .expect("a listener of the configuration");
+                controller
+                    .spec_file(path)
+                    .await
+                    .expect("the controller takes the file's spec");
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let parts = (
+                    address,
+                    controller.readiness(),
+                    controller.store(),
+                    controller.workers(),
+                );
+                assert!(
+                    bound.send(parts).is_ok(),
+                    "the case waits for the controller"
+                );
+                let served = controller.serve(async {
+                    let _ = stopped.await;
+                });
+                served.await.expect("the controller stops clean");
+            });
+        });
+        let (address, mut readiness, store, holder) = told.await.expect("the controller is bound");
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        Self {
+            address,
+            store,
+            holder,
+            its_thread,
+            stop,
+            serving,
+            _spec: spec,
+        }
+    }
+
+    /// Holds the controller's one thread still: its session stands, and it
+    /// answers nothing until the case uses the sender this answers.
+    async fn held(&self) -> mpsc::Sender<()> {
+        let (held, holding) = oneshot::channel::<()>();
+        let (let_go, gone) = mpsc::channel::<()>();
+        drop(self.its_thread.spawn(async move {
+            assert!(held.send(()).is_ok(), "the case waits for the hold");
+            let _ = gone.recv();
+        }));
+        holding.await.expect("the controller's thread is held");
+        let_go
+    }
+
+    /// Stops the controller and waits for its thread's end. Joined off this
+    /// thread: the gateway's side of the session's end runs here.
+    async fn stopped(self) {
+        let Self { stop, serving, .. } = self;
+        stop.send(()).expect("the controller still serves");
+        let joined = tokio::task::spawn_blocking(move || serving.join());
+        let ended = joined.await.expect("the join is waited for");
+        ended.expect("the controller's thread ends");
+    }
+}
+
+/// Under a controller that answers nothing a gateway's held requests never
+/// pass its room, round after round. The gateway is bounded at two
+/// requests in flight, so it keeps one held request. Its controller's
+/// thread is held still: the session stands, and no ask is answered. A
+/// request of band zero takes a ticket of the gateway's own, waits its
+/// pause and asks again with the ticket, for as long as the ticket has
+/// left. It keeps its place all that time. So the next request of band
+/// zero is one too many and reads the full hold's 429 at once, and the
+/// front door keeps a place: a request of the band 100, which the
+/// gateway's own engine places, is answered by its worker.
+#[tokio::test]
+async fn a_controller_that_answers_nothing_holds_no_request_past_the_gateways_room() {
+    let mut spec = holding_spec(60_000, false);
+    let batch = spec.admissions.get_mut("batch");
+    batch.expect("the spec's admission").queue_size = Some(8);
+    let pushed = spec.digest().expect("the spec's digest");
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    let apart = Apart::serving(written).await;
+    let (url, sent) = counting_worker().await;
+    tell(&apart.store, &apart.holder, &url, Role::Single, MODEL);
+    let settings = RouterConfig {
+        max_concurrent_requests: 2,
+        priority_scheduler_default_max_class: "interactive".to_owned(),
+        ..RouterConfig::default()
+    };
+    let size = settings.max_payload_size;
+    let context = gateway_of(settings, apart.address, &url).await;
+    let engine = context.policy_registry.engine().expect("the engine runs");
+    let taken = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", taken).await;
+    let app = front_door(&context, size).await;
+    let let_go = apart.held().await;
+
+    // Band zero: a ticket of the gateway's own, its pause, the ask again.
+    let mut first = Box::pin(generate_at_the_front_door(&app, None));
+    let past_its_pause = Duration::from_millis(1_300);
+    let waits = tokio::time::timeout(past_its_pause, &mut first).await;
+    assert!(waits.is_err(), "the first request is held");
+    // One too many, while the first one asks again.
+    let next = tokio::time::timeout(HELD, generate_at_the_front_door(&app, None)).await;
+    let full = Some(StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(next.ok(), full, "the first request keeps the one place");
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    let higher = generate_at_the_front_door(&app, Some("interactive"));
+    let higher = tokio::time::timeout(WITHIN, higher).await;
+    let higher = higher.expect("the front door answers the band 100");
+    assert_eq!(higher, StatusCode::OK, "the band 100 reaches its route");
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    drop(first);
+    let_go.send(()).expect("the controller's thread waits");
+    apart.stopped().await;
+}
+
+/// A spec whose admission holds every band up to zero behind a line that
+/// reads a worker's queue beside its sends. A ticket waits three tenths of
+/// a second at the longest.
+const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+    "view":{"max_report_age_ms":15000},
+    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+    "admissions":{"batch":{"enabled":true,"mode":"enforce","priority":{"max":0},
+        "lines":[{"used":{"load.queued":1,"sent.requests":1},"capacity":4}],
+        "queue_timeout_ms":300,"queue_size":1,
+        "retry_after_s":{"min":3,"max":3}}},
+    "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
+
+/// With no answer of its controller, a gateway places no request of a
+/// band that its own spec holds. The request takes a ticket of the
+/// gateway's own, whatever the admission's lines read, and no controller
+/// tells its turn: it waits its whole wait in its route and is answered
+/// the hold's 429, and its worker is sent nothing. The controller is
+/// stopped here, so the ask finds no answer.
+#[tokio::test]
+async fn a_held_request_no_controller_answers_waits_its_whole_wait() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), HOLDS_BY_A_REPORT).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, sent) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let app = gateway_following(address, &url).await;
+        let spec: PolicySpec = serde_json::from_str(HOLDS_BY_A_REPORT).expect("a policy spec");
+        let pushed = spec.digest().expect("the spec's digest");
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        let taken = || engine.spec().digest() == Some(pushed);
+        until("the controller's spec in force", taken).await;
+        let router = Router::new(&app).await.expect("the HTTP router");
+        stop.send(()).expect("the controller still serves");
+        until("the session's end", || !link(&app).stands()).await;
+        let asked = Instant::now();
+        assert_eq!(generate(&router).await, StatusCode::TOO_MANY_REQUESTS);
+        let waited = asked.elapsed();
+        assert!(waited >= Duration::from_millis(300), "{waited:?}");
+        let reached = sent.load(Ordering::SeqCst);
+        assert_eq!(reached, 0, "a held request is sent nowhere");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
 }
 
 /// A controller's shed is the request's answer. The controller holds a
@@ -2013,6 +3337,339 @@ async fn a_request_whose_named_worker_cannot_take_it_is_answered_as_in_process()
         let refusal = (StatusCode::SERVICE_UNAVAILABLE, Some(shed.to_owned()));
         assert_eq!(in_process, refusal);
         assert_eq!(by_controller, in_process);
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A spec that states a sessions rule beside a match on a fact of the
+/// request, the prompt's size. A long prompt's rule reads `x-talk`, and
+/// every other request's reads `x-chat`. Neither rule has a cap, and the
+/// one profile takes turns.
+const KEYS_BY_BINDING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk, x-chat]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  sessions: {sticky_header: x-talk, inflight_cap: 65535}\n- profile: default\n  sessions: {sticky_header: x-chat, inflight_cap: 65535}\n";
+
+/// The regular HTTP router of a gateway under a controller, beside the two
+/// workers its controller was told and the selection series as the case's
+/// thread records it: what a case reads of each request it sends.
+struct Watched<'a> {
+    router: &'a Router,
+    sent: [&'a AtomicUsize; 2],
+    series: metrics_exporter_prometheus::PrometheusHandle,
+}
+
+/// How many requests the controller's answers placed so far, as `series`
+/// counted them. The selection series counts each under the policy value
+/// `controller` ([`Placing`]).
+fn counted_for_the_controller(series: &metrics_exporter_prometheus::PrometheusHandle) -> u64 {
+    let counted = series.render();
+    let rows = counted.lines().filter(|line| {
+        line.starts_with("smg_worker_selection_total{") && line.contains("policy=\"controller\"")
+    });
+    rows.filter_map(|row| row.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+impl Watched<'_> {
+    /// How many requests the controller's answers placed so far
+    /// ([`counted_for_the_controller`]).
+    fn by_controller(&self) -> u64 {
+        counted_for_the_controller(&self.series)
+    }
+
+    /// Sends one `/generate` request of [`MODEL`] with `text` under
+    /// `headers` through the router. It answers which of the two workers
+    /// took the request, and whether the controller's answer placed it.
+    async fn one(&self, text: &str, headers: &HeaderMap) -> (usize, bool) {
+        let counts = || self.sent.map(|sent| sent.load(Ordering::SeqCst));
+        let (before, placed) = (counts(), self.by_controller());
+        let request: GenerateRequest =
+            serde_json::from_value(serde_json::json!({ "text": text, "model": MODEL }))
+                .expect("a generate request");
+        let route =
+            self.router
+                .route_typed_request(Some(headers), None, request, "/generate", MODEL);
+        assert_eq!(route.await.status(), StatusCode::OK);
+        let after = counts();
+        let took = usize::from(after[1] > before[1]);
+        assert_eq!(after[took], before[took] + 1, "one worker took it");
+        assert_eq!(after[1 - took], before[1 - took], "and the other none");
+        (took, self.by_controller() > placed)
+    }
+
+    /// Sends such requests until the controller's answers placed `wanted`
+    /// of them, [`WITHIN`] at most, and answers the workers those went to.
+    /// A request whose answer came behind the wait is decided here, by the
+    /// gateway's own pin: it is sent, and nothing is read of it.
+    async fn placed_by_the_controller(
+        &self,
+        wanted: usize,
+        text: &str,
+        headers: &HeaderMap,
+    ) -> Vec<usize> {
+        let mut took = Vec::new();
+        let asked = async {
+            while took.len() < wanted {
+                if let (worker, true) = self.one(text, headers).await {
+                    took.push(worker);
+                }
+            }
+        };
+        tokio::time::timeout(WITHIN, asked)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("timed out waiting for {wanted} placements of the controller's")
+            });
+        took
+    }
+}
+
+/// The headers `stated` names, each with its value.
+fn headers_of(stated: &[(&'static str, &'static str)]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in stated {
+        headers.insert(*name, HeaderValue::from_static(value));
+    }
+    headers
+}
+
+/// A session keeps its worker through a gateway under a controller, under
+/// a sessions rule beside a match on a fact of the request. The controller
+/// takes such a spec and pushes it, and the gateway's check takes the push.
+/// The controller is told two workers, and its one profile takes turns
+/// over them.
+///
+/// Each ask states the key of the binding that takes its request, and the
+/// controller pins by that key. So every long prompt of one session that
+/// the controller's answer placed went to one worker. A short prompt's
+/// binding reads another header. With the two headers' values swapped it
+/// states the same key, and goes to that worker too. A short prompt that
+/// carries the long binding's header alone states no key: the controller's
+/// turns send such a request to the other worker, and the session's pin
+/// stands behind it.
+///
+/// The selection series tells which requests the controller's answers
+/// placed. A request whose answer came behind the wait is decided here, by
+/// the gateway's own pin, and the case reads nothing of it. Neither rule
+/// has a cap: a lease whose answer came late counts for its key until the
+/// controller hears its release.
+///
+/// Once the controller is gone the gateway's own engine decides under the
+/// pushed spec, by its own pin: the session's long and short prompts all
+/// reach one worker.
+#[tokio::test]
+async fn a_session_keeps_its_worker_under_a_rule_beside_a_match_on_the_request() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), KEYS_BY_BINDING).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes a rule beside a match");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        // The number of the spec this gateway's own flags mean: the pushed
+        // spec runs under the next, where the gateway's check took it.
+        let flags = RouterConfig {
+            grand_central: true,
+            ..RouterConfig::default()
+        };
+        let alone = AppContext::from_config(flags, 60, None, None)
+            .await
+            .expect("a gateway of its own flags starts");
+        let own_number = in_force(&alone).0;
+
+        let (one_url, one) = counting_worker().await;
+        tell(&store, &holder, &one_url, Role::Single, MODEL);
+        let app = gateway_following(address, &one_url).await;
+        let (two_url, two) = counting_worker().await;
+        tell(&store, &holder, &two_url, Role::Single, MODEL);
+        until("the second worker the controller told", || {
+            let workers = app.worker_registry.get_all();
+            workers.len() == 2 && workers.iter().all(|worker| worker.is_healthy())
+        })
+        .await;
+        until("the controller's spec in force", || {
+            in_force(&app).0 == own_number + 1
+        })
+        .await;
+        let router = Router::new(&app).await.expect("the HTTP router");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let watched = Watched {
+            router: &router,
+            sent: [&one, &two],
+            series: recorder.handle(),
+        };
+
+        let session = headers_of(&[("x-talk", "s-1"), ("x-chat", "s-2")]);
+        let swapped = headers_of(&[("x-talk", "s-2"), ("x-chat", "s-1")]);
+        let no_key = headers_of(&[("x-talk", "s-1")]);
+        // A prompt of text alone is sized by its bytes over four.
+        let (long, short) = ("a prompt of some length ".repeat(8), "hello");
+
+        let of_long = watched.placed_by_the_controller(6, &long, &session).await;
+        let pinned = of_long[0];
+        assert_eq!(of_long, [pinned; 6], "the session's long prompts");
+        let of_short = watched.placed_by_the_controller(4, short, &swapped).await;
+        assert_eq!(of_short, [pinned; 4], "keyed by their own binding's header");
+
+        // With no key the controller's turns place the request: one of
+        // them goes to the other worker.
+        let elsewhere = async { while watched.one(short, &no_key).await != (1 - pinned, true) {} };
+        tokio::time::timeout(WITHIN, elsewhere)
+            .await
+            .unwrap_or_else(|_| panic!("no request with no key left the session's worker"));
+        let behind = watched.placed_by_the_controller(1, &long, &session).await;
+        assert_eq!(behind, [pinned], "the pin stands behind them");
+
+        // The controller stops: the session ends, and the gateway's own
+        // engine decides under the pushed spec, by its own pin.
+        stop.send(()).expect("the controller still serves");
+        until("the session's end", || !link(&app).stands()).await;
+        let placed = watched.by_controller();
+        let mut here = Vec::new();
+        for (text, headers) in [(long.as_str(), &session), (short, &swapped)] {
+            for _ in 0..4 {
+                here.push(watched.one(text, headers).await.0);
+            }
+        }
+        assert_eq!(here, [here[0]; 8], "the gateway's own pin");
+        assert_eq!(watched.by_controller(), placed, "nobody was asked");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A spec whose one profile is the plain hash ring. A request's routing
+/// key is the value of its `x-smg-routing-key` header, and the ring places
+/// the request by where that text stands on it.
+const KEYED_BY_THE_RING: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    score: [consistent-hash]\n    pick: best\nbindings:\n- match: {model: sample-model}\n  profile: default\n  routing_key: {sources: [{header: x-smg-routing-key}]}\n";
+
+/// A routing key has one worker in a gateway's own process and under its
+/// controller. The controller's spec places a request by the plain hash
+/// ring, keyed by a header, and the controller is told two workers. Each
+/// ask states where its key's text stands on the gateway's ring, and the
+/// controller walks its own ring over the two workers from that place.
+/// Keys are sent until each worker took one that the controller's answer
+/// placed.
+///
+/// Once the controller is gone the gateway's own engine decides under the
+/// pushed spec, on the gateway's own ring. Every key reaches the worker
+/// the controller's answer gave it, and nobody is asked.
+#[tokio::test]
+async fn a_routing_key_has_one_worker_under_a_controller_and_in_the_gateways_own_process() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), KEYED_BY_THE_RING).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes a spec that places by the ring");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        // The number of the spec this gateway's own flags mean: the pushed
+        // spec runs under the next, where the gateway's check took it.
+        let flags = RouterConfig {
+            grand_central: true,
+            ..RouterConfig::default()
+        };
+        let alone = AppContext::from_config(flags, 60, None, None)
+            .await
+            .expect("a gateway of its own flags starts");
+        let own_number = in_force(&alone).0;
+
+        let (one_url, one) = counting_worker().await;
+        tell(&store, &holder, &one_url, Role::Single, MODEL);
+        let app = gateway_following(address, &one_url).await;
+        let (two_url, two) = counting_worker().await;
+        tell(&store, &holder, &two_url, Role::Single, MODEL);
+        until("the second worker the controller told", || {
+            let workers = app.worker_registry.get_all();
+            workers.len() == 2 && workers.iter().all(|worker| worker.is_healthy())
+        })
+        .await;
+        until("the controller's spec in force", || {
+            in_force(&app).0 == own_number + 1
+        })
+        .await;
+        until("the gateway's ring of the two workers", || {
+            app.policy_registry
+                .hash_rings_are_current(&app.worker_registry)
+        })
+        .await;
+        let router = Router::new(&app).await.expect("the HTTP router");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let watched = Watched {
+            router: &router,
+            sent: [&one, &two],
+            series: recorder.handle(),
+        };
+        let keyed = |key: &str| {
+            let mut headers = HeaderMap::new();
+            let value = HeaderValue::from_str(key).expect("a header's value");
+            headers.insert("x-smg-routing-key", value);
+            headers
+        };
+
+        // Under the controller: its answer places each key.
+        let mut placed = Vec::new();
+        for n in 0..32 {
+            let key = format!("conversation-{n}");
+            let took = watched
+                .placed_by_the_controller(1, "hello", &keyed(&key))
+                .await;
+            placed.push((key, took[0]));
+            let reached = |worker| placed.iter().any(|(_, took)| *took == worker);
+            if placed.len() >= 8 && reached(0) && reached(1) {
+                break;
+            }
+        }
+        let reached = |worker| placed.iter().any(|(_, took)| *took == worker);
+        assert!(reached(0) && reached(1), "the ring gives each worker a key");
+
+        // The controller stops: the session ends, and the gateway's own
+        // engine places each key on its own ring.
+        stop.send(()).expect("the controller still serves");
+        until("the session's end", || !link(&app).stands()).await;
+        let asked = watched.by_controller();
+        for (key, took) in &placed {
+            let here = watched.one("hello", &keyed(key)).await.0;
+            assert_eq!(here, *took, "{key}");
+        }
+        assert_eq!(watched.by_controller(), asked, "nobody was asked");
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
@@ -2251,6 +3908,104 @@ fn the_followers_client_settings_hold_no_client_certificate() {
     assert_eq!(followed.pool_idle_timeout_secs, 22);
 }
 
+/// A loopback worker that answers every `/generate` over HTTP/1.1, and
+/// over HTTP/2 by prior knowledge. Beside its address: the HTTP version of
+/// each request it was sent, in the order they came.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn version_worker() -> (String, mpsc::Receiver<Version>) {
+    let (seen, versions) = mpsc::channel();
+    let answer = move |request: Request<Body>| {
+        let _ = seen.send(request.version());
+        async { ([(CONTENT_TYPE, "application/json")], r#"{"text":"ok"}"#) }
+    };
+    let answers = axum::Router::new().route("/generate", axum::routing::post(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the port's address");
+    tokio::spawn(async move {
+        axum::serve(listener, answers)
+            .await
+            .expect("the stub serves");
+    });
+    (format!("http://{address}"), versions)
+}
+
+/// A gateway under `--upstream-http2` speaks HTTP/2 to a followed worker on
+/// a clear-text URL whose row states that the worker answered it. A gateway
+/// without the switch speaks HTTP/1.1 to the same worker. The controller is
+/// told the worker and the version, as its own registration states one,
+/// and two gateways follow it, the second under the switch. Each sends the
+/// worker one request. The first gateway's own object says HTTP/1.1, and
+/// the worker reads its request so. The second's says HTTP/2, and the
+/// worker reads that request over HTTP/2.
+#[tokio::test]
+async fn a_followed_worker_whose_row_states_http2_is_dialed_so_under_the_switch_alone() {
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateways = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, versions) = version_worker().await;
+        let stated = WorkerFacts {
+            key: url.clone(),
+            engine: url.clone(),
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            health: HealthPolicy {
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            http_version: HttpVersion::Http2,
+            ..WorkerFacts::default()
+        };
+        let id = holder
+            .upsert(&store, stated, Registrant::Control)
+            .expect("the controller's store takes the row")
+            .id();
+        let revision = holder.read_row(id).expect("the row stands").revision;
+        holder.connect_row(&store, id, revision);
+
+        for (switch, read) in [(false, Version::HTTP_11), (true, Version::HTTP_2)] {
+            // Each gateway under a port of its own, and so under its own name.
+            let settings = RouterConfig {
+                upstream_http2: switch,
+                port: RouterConfig::default().port + u16::from(switch),
+                ..RouterConfig::default()
+            };
+            let app = gateway_of(settings, address, &url).await;
+            let object = &app.worker_registry.get_all()[0];
+            assert_eq!(object.http2(), switch, "the gateway's own object");
+            let router = Router::new(&app).await.expect("the HTTP router");
+            assert_eq!(generate(&router).await, StatusCode::OK);
+            assert_eq!(versions.try_recv(), Ok(read), "what the worker read");
+        }
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateways);
+    served.expect("the controller stops clean");
+}
+
 /// A followed HTTP worker is dialed with the gateway's own request timeout,
 /// as a worker the gateway registers is. The controller tells a worker that
 /// takes a request and never answers it, and the gateway's request timeout
@@ -2299,6 +4054,810 @@ async fn a_followed_worker_that_never_answers_ends_its_request_in_504() {
             "the request ends inside {bound:?}"
         );
         assert!(began.elapsed() >= Duration::from_secs(1));
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// The breaker of the one worker a gateway started with `settings` follows
+/// from a controller of its own: its settings, and how many failed ends in
+/// a row opened it. None where it stood closed behind twelve.
+async fn followed_breaker(settings: RouterConfig) -> (WorkerBreaker, Option<u32>) {
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, _) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let app = gateway_of(settings, address, &url).await;
+        let followed = app.worker_registry.get_all().swap_remove(0);
+        let object = followed.as_any().downcast_ref::<BasicWorker>();
+        let breaker = object.expect("a holder's object").circuit_breaker_config();
+        let closed = || followed.circuit_breaker_state() == CircuitState::Closed;
+        let mut failures = 0;
+        while closed() && failures < 12 {
+            followed.record_outcome(502);
+            failures += 1;
+        }
+        let opened = (!closed()).then_some(failures);
+        stop.send(()).expect("the controller still serves");
+        (breaker, opened)
+    };
+    let (served, read) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+    read
+}
+
+/// How many failed ends in a row open the breaker of the worker a gateway
+/// started with `settings` follows. Its settings are those a registration
+/// with no words of its own resolves from `settings`: the breaker of a
+/// worker the gateway registers.
+async fn opens_as_a_registered_workers(settings: RouterConfig) -> Option<u32> {
+    let registration = settings.registration_settings();
+    let (_, registered) = resolve_resilience(
+        &registration.retry,
+        &registration.circuit_breaker,
+        registration.retries_enabled,
+        registration.circuit_breaker_enabled,
+        &ResilienceUpdate::default(),
+    );
+    let (followed, opened) = Box::pin(followed_breaker(settings)).await;
+    assert_eq!(followed, registered, "a registered worker's settings");
+    opened
+}
+
+/// A followed worker's breaker takes its gateway's settings, as the breaker
+/// of a worker the gateway registers does. With no flag that is the
+/// gateway's default: ten failures in a row open it.
+#[tokio::test]
+async fn a_followed_workers_breaker_takes_the_gateways_default_with_no_flag() {
+    let opened = Box::pin(opens_as_a_registered_workers(RouterConfig::default())).await;
+    assert_eq!(opened, Some(10));
+}
+
+/// A stated threshold opens a followed worker's breaker there, and the
+/// other three stated settings reach it with it.
+#[tokio::test]
+async fn a_followed_workers_breaker_takes_the_gateways_stated_settings() {
+    let mut stated = RouterConfig::default();
+    stated.circuit_breaker.failure_threshold = 2;
+    stated.circuit_breaker.success_threshold = 1;
+    stated.circuit_breaker.timeout_duration_secs = 7;
+    stated.circuit_breaker.window_duration_secs = 9;
+    let opened = Box::pin(opens_as_a_registered_workers(stated)).await;
+    assert_eq!(opened, Some(2));
+}
+
+/// The gateway's off switch reaches a followed worker's breaker: no count
+/// of failures opens it, as none opens a registered worker's.
+#[tokio::test]
+async fn the_gateways_off_switch_reaches_a_followed_workers_breaker() {
+    let off = RouterConfig {
+        disable_circuit_breaker: true,
+        ..RouterConfig::default()
+    };
+    let opened = Box::pin(opens_as_a_registered_workers(off)).await;
+    assert_eq!(opened, None);
+}
+
+/// A spec whose one binding takes the requests of `tenant`: a request of
+/// any other caller is bound to nothing.
+pub(crate) fn binding_the_tenant_alone(tenant: &str) -> String {
+    format!(
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nbindings:\n- match: {{tenant: \"{tenant}\"}}\n  profile: default\n"
+    )
+}
+
+/// A request the router streams through for the caller `tenant`, with the
+/// meta its tenant resolution leaves on a request: its status, or the
+/// request handed back for the buffered route.
+async fn streamed_as(router: &Router, tenant: &str) -> Result<StatusCode, Request<Body>> {
+    let body = r#"{"text":"hello"}"#;
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/generate")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, body.len())
+        .body(Body::from(body))
+        .expect("a request");
+    let meta = RouteRequestMeta::new(TenantKey::new(tenant));
+    request.extensions_mut().insert(meta);
+    let streamed = router.route_streaming_request(request, "/generate", false);
+    streamed.await.map(|response| response.status())
+}
+
+/// A request the gateway asks its controller about states its caller, as
+/// one its own placer decides does. The controller's spec binds the tenant
+/// `auth:acme` alone, so a request is sent to the worker where that binding
+/// is found, and a request no binding takes is answered 501 or, streamed,
+/// handed back.
+///
+/// `answered` says who decides. A controller that serves finds the binding
+/// by the tenant the ask's frame states: its own answer places that
+/// tenant's request, and no other caller's. With the controller gone the
+/// ask finds no answer, and the gateway's own engine decides behind it by
+/// what the ask stated.
+async fn an_asked_request_states_its_caller(answered: bool) {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), binding_the_tenant_alone("auth:acme"))
+        .expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let mut stop = Some(stop);
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, sent) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        // No body is kept for a retry, so a request with a length streams.
+        let settings = RouterConfig {
+            max_buffered_request_bytes: 0,
+            ..RouterConfig::default()
+        };
+        let app = gateway_of(settings, address, &url).await;
+        let router = Router::new(&app).await.expect("the HTTP router");
+        let acme = RouteRequestMeta::new(TenantKey::new("auth:acme"));
+        let other = RouteRequestMeta::new(TenantKey::new("auth:other"));
+        let states = |caller: &RouteRequestMeta| {
+            let callers = app.policy_registry.callers();
+            callers.states(Stated::nothing(), None, Some(caller))
+        };
+        until("the spec that binds the tenant", || {
+            states(&acme).tenant != 0
+        })
+        .await;
+
+        if answered {
+            // The controller's own answer places the tenant's request, and
+            // no other caller's.
+            let theirs = async {
+                loop {
+                    let placing = placing_stating(&app, states(&acme)).await;
+                    if placing.is_some_and(|placing| placing.by_controller) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(WITHIN, theirs)
+                .await
+                .unwrap_or_else(|_| panic!("the controller never placed the tenant's request"));
+            assert!(placing_stating(&app, states(&other)).await.is_none());
+        } else if let Some(stop) = stop.take() {
+            stop.send(()).expect("the controller still serves");
+            until("the session's end", || !link(&app).stands()).await;
+        }
+        // Whoever decided, the binding takes its tenant's request alone.
+        assert!(placing_stating(&app, states(&acme)).await.is_some());
+        assert!(placing_stating(&app, states(&other)).await.is_none());
+
+        // The router's three requests that ask state their caller.
+        assert_eq!(generate_as(&router, Some(&acme)).await, StatusCode::OK);
+        for unbound in [Some(&other), None] {
+            let status = generate_as(&router, unbound).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        }
+        assert_eq!(
+            streamed_as(&router, "auth:acme").await.ok(),
+            Some(StatusCode::OK)
+        );
+        assert!(streamed_as(&router, "auth:other").await.is_err());
+        assert_eq!(transcribe_as(&router, "auth:acme").await, StatusCode::OK);
+        let unbound = transcribe_as(&router, "auth:other").await;
+        assert_eq!(unbound, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(sent.load(Ordering::SeqCst), 3);
+
+        if let Some(stop) = stop.take() {
+            stop.send(()).expect("the controller still serves");
+        }
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+#[tokio::test]
+async fn a_request_asked_of_a_controller_is_taken_by_the_binding_its_caller_names() {
+    Box::pin(an_asked_request_states_its_caller(true)).await;
+}
+
+#[tokio::test]
+async fn a_request_decided_behind_no_answer_is_taken_by_the_binding_its_caller_names() {
+    Box::pin(an_asked_request_states_its_caller(false)).await;
+}
+
+/// How many vetoes of gateways stand at the controller, summed over its
+/// workers. Its snapshot counts them in each worker's health row, read on
+/// `control`, the controller's control listener.
+async fn vetoes_the_controller_holds(control: SocketAddr) -> u32 {
+    use smg_grand_central::service::proto::{
+        grand_central_client::GrandCentralClient, snapshot_request::Slice, SnapshotRequest,
+    };
+    use tonic::{metadata::AsciiMetadataValue, Request};
+
+    let mut client = GrandCentralClient::connect(format!("http://{control}"))
+        .await
+        .expect("the control listener accepts");
+    let mut read = Request::new(SnapshotRequest {
+        slices: vec![Slice::Health.into()],
+        ..SnapshotRequest::default()
+    });
+    let operator = AsciiMetadataValue::from_static("operator");
+    read.metadata_mut().insert("x-smg-principal", operator);
+    let snapshot = client.get_snapshot(read).await;
+    let rows = snapshot.expect("the snapshot call").into_inner().health;
+    rows.iter().map(|row| row.vetoing_gateways).sum()
+}
+
+/// The workers the controller's answers place `count` requests of [`MODEL`]
+/// on at `app` ([`placing`]), [`WITHIN`] at most. A request whose answer
+/// came behind the wait is decided here and counts for nothing, so no
+/// count of a case depends on an answer inside the wait.
+async fn workers_the_controller_names(app: &AppContext, count: usize) -> Vec<String> {
+    let mut named = Vec::new();
+    let asked = async {
+        while named.len() < count {
+            let placed = placing(app).await;
+            if placed.by_controller {
+                named.push(placed.url);
+            }
+        }
+    };
+    tokio::time::timeout(WITHIN, asked)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for the controller's placements"));
+    named
+}
+
+/// Asks at `app` until the controller's answer places a request of
+/// [`MODEL`] on the worker at `url` ([`workers_the_controller_names`]).
+async fn the_controller_names(app: &AppContext, url: &str) {
+    let asked = async { while workers_the_controller_names(app, 1).await[0] != url {} };
+    tokio::time::timeout(WITHIN, asked)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for an answer that names {url}"));
+}
+
+/// The open window the case gives a breaker: far longer than the case
+/// runs, so a veto that ends inside it ended by the gateway's lift.
+const WINDOW: Duration = Duration::from_secs(60);
+
+/// Fails `object`, a gateway's own object of a worker, until its circuit
+/// breaker opens.
+fn fails_until_its_breaker_opens(object: &Arc<dyn Worker>) {
+    for _ in 0..64 {
+        if !object.circuit_breaker_can_execute() {
+            break;
+        }
+        object.record_circuit_breaker_outcome(false);
+    }
+    assert!(!object.circuit_breaker_can_execute(), "the breaker is open");
+}
+
+/// A gateway under a controller says the veto of its own circuit breaker.
+/// The controller is told two workers, and two gateways follow both. One
+/// worker fails the first gateway until the breaker of that gateway's own
+/// object opens. The next answer that names the worker is passed over, and
+/// the gateway says its veto: the controller's snapshot counts one. Inside
+/// the breaker's window the controller answers that worker to this gateway
+/// no more, though the gateway's own breaker would let it through again,
+/// and it answers the worker to the other gateway. The controller then
+/// writes the worker's row again. The gateway lays it, and behind that lay
+/// it lifts the veto of a worker its breaker lets through: far inside the
+/// window the snapshot counts none, and the controller answers the worker
+/// to the first gateway again.
+#[tokio::test]
+async fn a_gateway_says_its_breakers_veto_and_is_answered_that_worker_no_more() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), PUSHED[1]).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let addresses = controller.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let control = addresses
+        .of(Scope::Control)
+        .expect("the control scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateways = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (refused, _) = counting_worker().await;
+        tell(&store, &holder, &refused, Role::Single, MODEL);
+        let app = gateway_following(address, &refused).await;
+        let (other, _) = counting_worker().await;
+        tell(&store, &holder, &other, Role::Single, MODEL);
+        // A second gateway, under another port and so under another name.
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            port: RouterConfig::default().port + 1,
+            ..RouterConfig::default()
+        };
+        let elsewhere = AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("a second gateway starts");
+        for gateway in [&*app, &elsewhere] {
+            let follows_both = || {
+                let workers = gateway.worker_registry.get_all();
+                workers.len() == 2 && workers.iter().all(|worker| worker.is_healthy())
+            };
+            until("the two workers the controller told", follows_both).await;
+            the_controller_places(gateway).await;
+        }
+
+        // The worker fails the first gateway until its breaker opens: the
+        // breaker of that gateway's own object, here with the case's window.
+        let workers = app.worker_registry.get_all();
+        let object = workers.iter().find(|worker| worker.url() == refused);
+        let object = object.expect("the gateway's own object of the worker");
+        let basic = object.as_any().downcast_ref::<BasicWorker>();
+        let basic = basic.expect("a followed object is the worker crate's own");
+        let settings = WorkerBreaker {
+            timeout_duration: WINDOW,
+            ..basic.circuit_breaker_config()
+        };
+        let breaker = CircuitBreaker::with_config_and_label(settings, refused.clone());
+        basic.circuit_breaker.store(Arc::new(breaker));
+        let opened = Instant::now();
+        fails_until_its_breaker_opens(object);
+
+        // The next answer that names the worker is passed over, and the
+        // gateway says its veto: the controller counts it. The wait ends
+        // inside the window, while the breaker still refuses the worker.
+        let said = async {
+            while vetoes_the_controller_holds(control).await == 0 {
+                let placed = placing(&app).await;
+                assert_eq!(placed.url, other, "the breaker refuses the worker");
+            }
+        };
+        tokio::time::timeout(WINDOW / 2, said)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the gateway's veto"));
+
+        // Inside the window the controller answers the worker to this
+        // gateway no more, though the gateway's own breaker would let it
+        // through again, and it answers the worker to the other gateway.
+        object.reset_circuit_breaker();
+        let here = workers_the_controller_names(&app, 6).await;
+        the_controller_names(&elsewhere, &refused).await;
+        let standing = vetoes_the_controller_holds(control).await;
+        assert_eq!(standing, 1, "the counts were read inside the window");
+        assert!(here.iter().all(|url| *url == other), "{here:?}");
+
+        // The controller writes the worker's row again, and the gateway's
+        // follower lays it. The gateway's breaker lets the worker through,
+        // so behind that lay it lifts its veto: far inside the window the
+        // controller counts none, and it answers the worker to the first
+        // gateway again.
+        let row = holder.read_row_under(&refused).expect("the row stands");
+        let again = holder.patch(
+            &store,
+            row.id,
+            smg_grand_central::store::WorkerPatch::default(),
+            row.revision,
+        );
+        again.expect("the controller's store takes the row");
+        let lifted = async {
+            while vetoes_the_controller_holds(control).await != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(WITHIN, lifted)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the gateway's lift"));
+        assert!(opened.elapsed() < WINDOW / 2, "far inside the window");
+        the_controller_names(&app, &refused).await;
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateways);
+    served.expect("the controller stops clean");
+}
+
+/// A gateway says no veto of a worker that the veto would leave alone. The
+/// controller is told one worker of the model, and a gateway follows it.
+/// The worker fails the gateway until the breaker of the gateway's own
+/// object opens, under the gateway's own settings. Each answer that names
+/// the worker is passed over with nothing said, and the gateway's own
+/// engine refuses the request, as with no controller: the controller's
+/// snapshot counts no veto. The worker's status then turns away and back,
+/// by the registry's write that a followed status takes, and the open
+/// breaker goes on trial ahead of its window. The next answer places its
+/// request on the worker, inside that window. A veto would have stood to
+/// the window's end, and the controller's shed would have been the
+/// request's answer.
+#[tokio::test]
+async fn a_gateway_says_no_veto_of_the_one_worker_of_its_model() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), PUSHED[1]).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let addresses = controller.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let control = addresses
+        .of(Scope::Control)
+        .expect("the control scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (alone, _) = counting_worker().await;
+        tell(&store, &holder, &alone, Role::Single, MODEL);
+        let app = gateway_following(address, &alone).await;
+        the_controller_places(&app).await;
+
+        // The breaker of the gateway's own object opens, with the window
+        // the gateway's settings give it.
+        let workers = app.worker_registry.get_all();
+        let object = &workers[0];
+        let basic = object.as_any().downcast_ref::<BasicWorker>();
+        let basic = basic.expect("a followed object is the worker crate's own");
+        let window = basic.circuit_breaker_config().timeout_duration;
+        let opened = Instant::now();
+        fails_until_its_breaker_opens(object);
+
+        // Each answer that names the worker is passed over, and nothing is
+        // said: the gateway's own engine refuses the request, and the
+        // controller counts no veto.
+        for _ in 0..16 {
+            let refused = placing_stating(&app, Stated::nothing()).await;
+            assert!(refused.is_none(), "the breaker refuses the one worker");
+        }
+        let said = vetoes_the_controller_holds(control).await;
+        assert_eq!(said, 0, "a veto would leave the gateway no worker");
+
+        // The worker's status turns away and back, and the registry puts
+        // the open breaker on trial at the return, ahead of its window.
+        let registry = &app.worker_registry;
+        let id = registry.get_id_by_url(&alone).expect("the worker's id");
+        let away = registry.transition_status(&id, WorkerStatus::NotReady);
+        away.expect("the worker stands, and its status turns away");
+        // Back by this write, or by the follower's own copy of the row.
+        let _ = registry.transition_status(&id, WorkerStatus::Ready);
+        let on_trial = || object.circuit_breaker_state() == CircuitState::HalfOpen;
+        until("the breaker on trial", on_trial).await;
+
+        // The trial request is placed on the worker by the controller's
+        // answer, inside the window a veto would have stood for.
+        the_controller_names(&app, &alone).await;
+        assert!(opened.elapsed() < window, "inside the breaker's window");
+        assert_eq!(vetoes_the_controller_holds(control).await, 0);
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A gateway says no veto of the one worker it dials where the model's
+/// other worker is another gateway's own. The controller is told two
+/// workers of the model: one every gateway dials, and a host-local one
+/// that another gateway alone dials. The gateway follows both rows. Its
+/// holder was told the gateway's own name where its watch opened, so it
+/// keeps the second row and puts no object of it in the registry: the
+/// gateway's lists hold the first worker alone. That worker fails the
+/// gateway until the breaker of the gateway's own object opens. Each
+/// answer that names it is passed over with nothing said: the
+/// controller's snapshot counts no veto. A veto would have left this
+/// gateway none, and the controller's shed would have been each request's
+/// answer to the window's end. The worker's status then turns away and
+/// back, the open breaker goes on trial ahead of its window, and the next
+/// answer places its request on the worker.
+///
+/// The crate's own cases hold the guard's test of who dials a worker: a
+/// host whose holder was told no name holds such a worker's object.
+#[tokio::test]
+async fn a_gateway_holds_no_object_of_another_gateways_worker_and_says_no_veto_of_its_own() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), PUSHED[1]).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let addresses = controller.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let control = addresses
+        .of(Scope::Control)
+        .expect("the control scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (dialed, _) = counting_worker().await;
+        let (theirs, _) = counting_worker().await;
+        tell(&store, &holder, &dialed, Role::Single, MODEL);
+        let app = gateway_following(address, &dialed).await;
+        // The other worker is told behind the gateway's start, which waits
+        // for one row. Its key is of a gateway that is not this one: no
+        // name's key is it.
+        let another = Reachability::Gateway(GatewayId(u64::MAX));
+        let reached = (WireModes::default(), another);
+        tell_reached(&store, &holder, &theirs, Role::Single, MODEL, reached);
+        let registry = &app.worker_registry;
+        // The gateway's holder keeps the row and lays no object of it: the
+        // registry reserves the row's address, and lists the dialed worker
+        // alone.
+        let kept = || registry.get_id_by_url_or_reservation(&theirs).is_some();
+        until("both rows followed", kept).await;
+        assert_eq!(registry.get_all().len(), 1, "no object of another's worker");
+        the_controller_places(&app).await;
+
+        // The breaker of the gateway's own object of the worker it dials
+        // opens, with the window the gateway's settings give it.
+        let workers = registry.get_all();
+        let dials = |worker: &&Arc<dyn Worker>| worker.url() == dialed;
+        let object = workers.iter().find(dials).expect("the dialed worker");
+        let basic = object.as_any().downcast_ref::<BasicWorker>();
+        let basic = basic.expect("a followed object is the worker crate's own");
+        let window = basic.circuit_breaker_config().timeout_duration;
+        let opened = Instant::now();
+        fails_until_its_breaker_opens(object);
+
+        // Each answer names the dialed worker and is passed over, and
+        // nothing is said: the controller counts no veto. What the
+        // gateway's own engine makes of the request is not this case's.
+        for _ in 0..16 {
+            let _ = placing_stating(&app, Stated::nothing()).await;
+        }
+        let said = vetoes_the_controller_holds(control).await;
+        assert_eq!(said, 0, "a veto would leave the gateway no worker");
+
+        // The worker's status turns away and back, and the registry puts
+        // the open breaker on trial at the return, ahead of its window.
+        let id = registry.get_id_by_url(&dialed).expect("the worker's id");
+        let away = registry.transition_status(&id, WorkerStatus::NotReady);
+        away.expect("the worker stands, and its status turns away");
+        // Back by this write, or by the follower's own copy of the row.
+        let _ = registry.transition_status(&id, WorkerStatus::Ready);
+        let on_trial = || object.circuit_breaker_state() == CircuitState::HalfOpen;
+        until("the breaker on trial", on_trial).await;
+
+        // The trial request is placed on the worker by the controller's
+        // answer, inside the window a veto would have stood for.
+        the_controller_names(&app, &dialed).await;
+        assert!(opened.elapsed() < window, "inside the breaker's window");
+        assert_eq!(vetoes_the_controller_holds(control).await, 0);
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// The stock single spec under one limit of its one admission
+/// ([`placement::hold::limited_spec`]): `amount` of `unit` a minute by
+/// admission, in `enforce`.
+pub(crate) fn limited_to(unit: &str, amount: u32) -> PolicySpec {
+    let document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let limits = serde_json::json!([{ "by": "admission", unit: amount, "mode": "enforce" }]);
+    placement::hold::limited_spec(document, limits)
+}
+
+/// What the gateway's own engine counted of the one limit of the admission
+/// `batch` under `result`, as that engine's page of series says it. `None`
+/// while the spec in force states no such limit. A request its controller
+/// judges is counted at the controller, and adds nothing here.
+pub(crate) fn counted_here(app: &AppContext, result: &str) -> Option<u64> {
+    let mut page = String::new();
+    let engine = app.policy_registry.engine();
+    let engine = engine.expect("the gateway's own engine");
+    engine.render_series(&mut page);
+    let row = format!(
+        r#"smg_policy_admission_limit_requests_total{{admission="batch",limit="0",result="{result}"}} "#
+    );
+    let count = page.lines().find_map(|line| line.strip_prefix(&row))?;
+    Some(count.parse().expect("a count"))
+}
+
+/// What one `/generate` request of [`MODEL`] through the gateway's regular
+/// HTTP router is answered: its status, the code of a refusal, and its
+/// `Retry-After`.
+async fn generate_read(router: &Router) -> (StatusCode, String, Option<String>) {
+    use crate::routers::error::extract_error_code_from_response;
+
+    let request: GenerateRequest =
+        serde_json::from_value(serde_json::json!({ "text": "hello", "model": MODEL }))
+            .expect("a generate request");
+    let route = router.route_typed_request(None, None, request, "/generate", MODEL);
+    let answer = route.await;
+    let code = extract_error_code_from_response(&answer).to_owned();
+    let hint = answer.headers().get(http::header::RETRY_AFTER);
+    let hint = hint.map(|sent| sent.to_str().expect("a number").to_owned());
+    (answer.status(), code, hint)
+}
+
+/// A limit its controller counts refuses a single request of the regular
+/// HTTP router. The controller's spec takes three requests a minute by
+/// admission, in `enforce`, and the controller charges every ask of the
+/// gateway. So its answers place three requests at the most, and an ask
+/// behind its budget is refused: the request is answered the limit's 429
+/// under the limit's own code, with the seconds until the limit has room as
+/// its `Retry-After`, and it is sent to nobody.
+///
+/// The gateway's own engine counts what it decides alone, a request whose
+/// answer came behind the wait, against a budget of its own. That is no
+/// fault. The worker answers such a request, or that engine refuses it and
+/// counts the refusal ([`counted_here`]): the case passes it over, waits a
+/// moment and asks on, since a request that asks nobody never waits. So the
+/// refusal the case reads moved no count of the gateway's own engine: it is
+/// the controller's. A wait that runs out says its counts.
+#[tokio::test]
+async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_hint() {
+    const BUDGET: u32 = 3;
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    // The file's reader takes JSON as it takes YAML.
+    let spec = limited_to("requests_per_minute", BUDGET);
+    let spec = serde_json::to_vec(&spec).expect("the spec's text");
+    std::fs::write(file.path(), spec).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes a limit in enforce");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        // The number of the spec this gateway's own flags mean: the pushed
+        // spec runs under the next, where the gateway's check took it.
+        let flags = RouterConfig {
+            grand_central: true,
+            ..RouterConfig::default()
+        };
+        let alone = AppContext::from_config(flags, 60, None, None)
+            .await
+            .expect("a gateway of its own flags starts");
+        let own_number = in_force(&alone).0;
+
+        let (url, sent) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let app = gateway_following(address, &url).await;
+        until("the controller's spec in force", || {
+            in_force(&app).0 == own_number + 1
+        })
+        .await;
+        let router = Router::new(&app).await.expect("the HTTP router");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let series = recorder.handle();
+
+        let (mut answered, mut passed_over): (u64, u32) = (0, 0);
+        let asked = async {
+            loop {
+                let refused_here = counted_here(&app, "refused");
+                match generate_read(&router).await {
+                    (StatusCode::OK, ..) => answered += 1,
+                    // Decided here behind the wait, and refused by this
+                    // engine's own budget.
+                    _ if counted_here(&app, "refused") != refused_here => {
+                        passed_over += 1;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    refusal => break refusal,
+                }
+            }
+        };
+        let refusal = tokio::time::timeout(WITHIN, asked).await;
+        let (status, code, hint) = refusal.unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for the limit's refusal: {answered} answered, \
+                 {passed_over} refused here"
+            )
+        });
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(code, placement::POLICY_RATE_LIMIT_CODE);
+        let secs = hint.expect("a hint").parse::<u16>();
+        let secs = secs.expect("whole seconds");
+        assert!((1..=60).contains(&secs), "{secs}");
+
+        // The controller passed its budget and no ask more, and the worker
+        // was sent the requests that were answered and no other.
+        let budget = u64::from(BUDGET);
+        assert!(
+            answered >= budget,
+            "the controller passed its budget: {answered}"
+        );
+        let by_controller = counted_for_the_controller(&series);
+        assert!(by_controller <= budget, "and no ask more: {by_controller}");
+        let reached = u64::try_from(sent.load(Ordering::SeqCst)).ok();
+        assert_eq!(reached, Some(answered), "a refused request is sent nowhere");
+
         stop.send(()).expect("the controller still serves");
     };
     let (served, ()) = tokio::join!(served, gateway);

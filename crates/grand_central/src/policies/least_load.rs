@@ -106,7 +106,10 @@ impl Waits {
 }
 
 impl LeastLoad {
-    /// The stage over a count of its own, which its hooks feed.
+    /// The stage over a count of its own, which its hooks feed. A stage
+    /// hears a send at its dispatch, so this count takes a pair's decode at
+    /// the decode's dispatch. A profile's count takes it earlier, where the
+    /// side's issue is told ([`DispatchCredit`]).
     pub fn new(kv_pressure_weight: f32, mean_prefill_tokens: u32, default_throughput: f32) -> Self {
         Self {
             feeds: true,

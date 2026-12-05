@@ -167,7 +167,7 @@ const NO_TABLE: &str = "none";
 /// (`MalformedReason`, in its order, each under the crate's own spelling of it), so a dashboard
 /// tells a stray tag from a call written in the wrong syntax without the sampled line, and
 /// `other` for a reason this build does not know (the crate's enum is non-exhaustive).
-const REASONS: [&str; 31] = [
+const REASONS: [&str; 33] = [
     "unterminated_region",
     "invalid_arguments",
     "unknown_tool",
@@ -198,6 +198,8 @@ const REASONS: [&str; 31] = [
     "marker_out_of_place",
     "open_at_the_stop",
     "open_at_the_marker",
+    "open_at_a_siblings_tag",
+    "stray_closing_tag",
     "other",
 ];
 /// The place of `other` in [`REASONS`]: a reason the match below does not know.
@@ -281,6 +283,8 @@ fn reason_index(why: MalformedReason) -> usize {
         MalformedReason::MarkerOutOfPlace => 27,
         MalformedReason::OpenAtTheStop => 28,
         MalformedReason::OpenAtTheMarker => 29,
+        MalformedReason::OpenAtASiblingsTag => 30,
+        MalformedReason::StrayClosingTag => 31,
         _ => OTHER_REASON,
     }
 }
@@ -1124,7 +1128,37 @@ impl Series {
 
 /// Every table's series: the registry's tables in their order, then the template's format,
 /// then the rest ([`OTHER_TABLE`]), then the series of a request no table reads ([`NO_TABLE`]).
-static SERIES: OnceLock<Vec<Series>> = OnceLock::new();
+static SERIES: SeriesSlots = SeriesSlots::new();
+
+/// One series per label [`build_series`] names.
+const SERIES_COUNT: usize = Table::ALL.len() + 3;
+
+/// One slot per series, each built at its first read: a gateway reads the tables of the models
+/// it serves, and the start publishes the series of [`NO_TABLE`] alone.
+struct SeriesSlots([OnceLock<Box<Series>>; SERIES_COUNT]);
+
+impl SeriesSlots {
+    const fn new() -> Self {
+        Self([const { OnceLock::new() }; SERIES_COUNT])
+    }
+
+    /// The series at `index`, where [`series_index`] places its label, built on the first read.
+    fn get(&self, index: usize) -> &Series {
+        self.0[index].get_or_init(|| Box::new(build_series(index)))
+    }
+}
+
+/// The series of the label at `index`: the registry's tables, then the template's format, the
+/// rest and the request no table reads, as [`series_index`] places them.
+fn build_series(index: usize) -> Series {
+    let label = match Table::ALL.get(index) {
+        Some(table) => table.name(),
+        None if index == Table::ALL.len() => TEMPLATE,
+        None if index == Table::ALL.len() + 1 => OTHER_TABLE,
+        None => NO_TABLE,
+    };
+    Series::new(label)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -1134,15 +1168,6 @@ thread_local! {
     /// process's life as the shared ones are (a key's address names its kept counter).
     static OWN_SERIES: RefCell<Option<FxHashMap<usize, &'static Series>>> =
         const { RefCell::new(None) };
-}
-
-/// The label of every series, in the order of [`SERIES`]: the registry's tables, then the
-/// template's format, the rest ([`OTHER_TABLE`]) and the request no table reads ([`NO_TABLE`]).
-fn series_labels() -> impl Iterator<Item = &'static str> {
-    Table::ALL
-        .iter()
-        .map(|table| table.name())
-        .chain([TEMPLATE, OTHER_TABLE, NO_TABLE])
 }
 
 /// Where the series of the table labelled `table` stands in [`SERIES`]: a name that is no
@@ -1165,16 +1190,13 @@ fn series(table: &'static str) -> &'static Series {
     #[cfg(test)]
     if let Some(own) = OWN_SERIES.with_borrow_mut(|own| {
         own.as_mut().map(|own| {
-            *own.entry(index).or_insert_with(|| {
-                let label = series_labels().nth(index).expect("a label per series");
-                Box::leak(Box::new(Series::new(label)))
-            })
+            *own.entry(index)
+                .or_insert_with(|| Box::leak(Box::new(build_series(index))))
         })
     }) {
         return own;
     }
-    let all = SERIES.get_or_init(|| series_labels().map(Series::new).collect());
-    &all[index]
+    SERIES.get(index)
 }
 
 /// For tests: the series this thread reads are its own until the guard drops, so the lines a
