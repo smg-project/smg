@@ -218,21 +218,46 @@ fn check_batch(processor: &Qwen3AudioProcessor, case: &Case) {
     let values = encoder_f32
         .as_slice_memory_order()
         .unwrap_or_else(|| panic!("{}: encoder_input must be contiguous", case.name));
-    let (diff, at) = max_abs_diff(values, &case.mel);
+    // The reference pads the batch ahead of the transform, so a shorter clip's
+    // last frame and the masked columns past it read that padding; the processor
+    // reads each clip alone, as the engines feed the model. The two readings
+    // share the longest clip whole and a shorter clip's frames ahead of its last.
+    let shared: Vec<usize> = case
+        .audio_feature_lengths
+        .iter()
+        .enumerate()
+        .flat_map(|(clip, &length)| {
+            let length = usize::try_from(length).expect("feature lengths are non-negative");
+            let frames = if length == max_frames {
+                length
+            } else {
+                length.saturating_sub(1)
+            };
+            (0..n_mels).flat_map(move |mel| {
+                let row = (clip * n_mels + mel) * max_frames;
+                row..row + frames
+            })
+        })
+        .collect();
+    let actual: Vec<f32> = shared.iter().map(|&index| values[index]).collect();
+    let expected: Vec<f32> = shared.iter().map(|&index| case.mel[index]).collect();
+    let (diff, at) = max_abs_diff(&actual, &expected);
     let tol = tolerance_for(case);
-    let actual_sum: f64 = values.iter().map(|&v| f64::from(v)).sum();
+    let actual_sum: f64 = actual.iter().map(|&v| f64::from(v)).sum();
+    let golden_sum: f64 = expected.iter().map(|&v| f64::from(v)).sum();
 
     // Flat index -> (clip, mel, frame) for a [B, n_mels, max_frames] tensor.
+    let at = shared[at];
     let clip = at / (n_mels * max_frames);
     let within = at % (n_mels * max_frames);
     println!(
-        "audio mel parity [{:<15}]: shape={:?} max_abs_diff={diff:.3e} at (clip={clip}, mel={}, \
-         frame={}) tol={tol:.1e} rust_sum={actual_sum:.4} golden_sum={:.4}",
+        "audio mel parity [{:<15}]: shape={:?} shared={} max_abs_diff={diff:.3e} at (clip={clip}, \
+         mel={}, frame={}) tol={tol:.1e} rust_sum={actual_sum:.4} golden_sum={golden_sum:.4}",
         case.name,
         case.encoder_shape,
+        shared.len(),
         within / max_frames,
         within % max_frames,
-        case.mel_sum,
     );
 
     assert!(
@@ -241,10 +266,9 @@ fn check_batch(processor: &Qwen3AudioProcessor, case: &Case) {
         case.name,
     );
     assert!(
-        (actual_sum - case.mel_sum).abs() < case.mel.len() as f64 * 1e-4,
-        "{}: batch log-mel sum {actual_sum:.4} differs from golden {:.4}",
+        (actual_sum - golden_sum).abs() < shared.len() as f64 * 1e-4,
+        "{}: batch log-mel sum {actual_sum:.4} differs from golden {golden_sum:.4}",
         case.name,
-        case.mel_sum,
     );
 
     // Batched metadata must match Rust's per-clip semantics exactly.
