@@ -125,8 +125,26 @@ impl PoolMembers {
     /// The list's two words for a decision of `phase` for `model`:
     /// [`Self::reads_signal`], then [`Self::asks_ahead`]. The list's cell
     /// keeps both for the model and the phase it was first asked for.
+    ///
+    /// The cell is read first, with nothing made for a first asking
+    /// ([`Self::ahead_first`]). Made ahead of the read, the closures of
+    /// that asking were written to the stack at every call: 7 to 14
+    /// instructions a single request asked ahead, counted with Callgrind.
     #[inline]
     fn ahead_of(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
+        match self.ahead.get() {
+            Some((named, asked, words)) if **named == *model && *asked == phase => *words,
+            Some(_) => ahead_found(spec, model, phase),
+            None => self.ahead_first(spec, model, phase),
+        }
+    }
+
+    /// [`Self::ahead_of`] at a list's first asking: the cell takes the
+    /// words of this model and phase. Cold and out of line: a list comes
+    /// here once, and a second caller that meets it at its first asking.
+    #[cold]
+    #[inline(never)]
+    fn ahead_first(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
         let find = || ahead_found(spec, model, phase);
         let (named, asked, words) = self.ahead.get_or_init(|| (model.into(), phase, find()));
         if **named == *model && *asked == phase {
