@@ -272,9 +272,9 @@ impl Engine {
         decision
     }
 
-    /// [`Self::decide_pair`] into a room its caller lends: each road
-    /// writes `room` once, whatever it held, and the caller reads the
-    /// decision where it was written. The prefill side's decision stands
+    /// [`Self::decide_pair`] into a room its caller lends: the call
+    /// writes `room` on every road, whatever it held, and the caller reads
+    /// the decision where it was written. The prefill side's decision stands
     /// in a room of this call, and the decode side's is made in `room`,
     /// where its pick becomes the pair's. Answered as a value, the pair's
     /// decision was copied out of this call, and each side's targets were

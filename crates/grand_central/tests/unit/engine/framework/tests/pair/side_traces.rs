@@ -90,9 +90,11 @@ fn a_joined_sides_pick_names_no_best_row_and_its_shed_names_them() {
 
 /// A side under the front's word that the decision's picks take no turn of
 /// a list ends in the side's home for a name ([`side_emptied`]), which
-/// writes the scoring half's end again. That end follows the half's word:
-/// the joined side's pick names no best row there either, and it is the
-/// prefill side's own pick in every other field and in its targets.
+/// writes the pick itself. The joined side's pick names no best row there
+/// either, and it is the prefill side's own pick in every other field and
+/// in its targets. So it holds a trace of its own, where the scoring
+/// half's joined pick holds none (the case above): the home still writes
+/// one, and the pair writes the prefill side's trace over either.
 #[test]
 fn a_joined_sides_pick_under_the_fronts_word_names_no_best_row_either() {
     let pool = [
