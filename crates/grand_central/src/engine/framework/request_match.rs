@@ -1329,6 +1329,18 @@ impl Engine {
         }
     }
 
+    /// Whether the request of `facts` resolves to a binding of the plan
+    /// `epd`, by its prefill's lookup ([`Self::entry_of`]). An encode
+    /// request's decision makes that lookup, and declines a request of
+    /// any other binding under the binding's name. No word that a pass
+    /// lent is read: the ask that calls here stands ahead of its
+    /// request's pass.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn binds_epd(&self, facts: &RequestFacts<'_>) -> bool {
+        let entry = self.entry_of(facts, Phase::Prefill);
+        entry.is_some_and(|entry| matches!(entry.binding.plan, Plan::Epd { .. }))
+    }
+
     /// The first binding a request of `model` can take at `phase`: the
     /// model's own binding where one takes its every request
     /// ([`Self::entry`]), and else the first that names the model and the

@@ -429,6 +429,7 @@ At `queue_size` tickets the next request is shed under `admission`.
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
 Such a gateway asks the controller again at the turn the controller tells, with the ticket.
+On an `epd` binding the service still refuses a line under `enforce`: no frame with an item takes a ticket there.
 
 A request that passes books its part on the lines until its send is counted.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
@@ -504,13 +505,13 @@ A limit is a budget for a minute:
 - Every request of the bands the admission holds reads it, with an item or with none.
 
 - It counts the encoders that a request's host lends with its pair's lists.
-  Until a request lends them it counts no worker, and stands crossed.
+  Until a request lends them it counts no worker, and closes nothing.
 
 - An SMG gateway and the standalone service lend the encoders only with a request that states an item.
-  Behind each new list of the encoders the line stands crossed again, until the next such request.
+  Behind each new list of the encoders the line closes nothing again, until the next such request.
 
-- A model with no encoder keeps such a line crossed.
-  Its requests with no item then count `would-hold`.
+- Under a model with no encoder such a line closes nothing.
+  Its requests with no item are judged by their pair's lines alone.
   One with an item passes, and its decision finds it no encoder.
 
 - Where the bindings that name it list `match.labels`, a line counts the workers of its side that carry the labels.
@@ -542,8 +543,8 @@ An admission that is on is refused as not in this build in these cases:
 
 - A limit's `mode: enforce`, where an amount times the `share` is under 1.
 
-- A binding of the `epd` plan that names it, where it has a line under `mode: enforce`.
-  No admission holds an encode request yet.
+- Through the standalone service, a binding of the `epd` plan that names it, where it has a line under `mode: enforce`.
+  No frame with an item takes a ticket there yet.
 
 - A line of the `encode` pool whose `used` names a `sent.` term.
   No count takes an encoder's send.

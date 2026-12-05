@@ -56,7 +56,7 @@ const WAIT: Family = Family {
 const LINE_USE: Family = Family {
     name: "smg_policy_admission_line_use_ratio",
     kind: "gauge",
-    help: "A line's use over its limit. At 1 the line is crossed.",
+    help: "A line's use over its limit. At 1 the line is crossed. An encoders' line with no list that holds a worker reads 0.",
 };
 /// The workers a line counts in that pool.
 const LINE_WORKERS: Family = Family {
@@ -125,9 +125,15 @@ impl Engine {
             text.tickets(&tickets, held.map_or(0, |(_, waiting)| *waiting));
         });
         let mut lines = Vec::new();
-        admitted.uses(|line| {
+        admitted.uses_told(|line, idle| {
             let names = (line.admission.to_owned(), line.model.to_owned());
-            lines.push((names, line.line, ratio(line.used, line.limit), line.workers));
+            // A line of the encoders that closes nothing reads 0.
+            let ratio = if idle {
+                0.0
+            } else {
+                ratio(line.used, line.limit)
+            };
+            lines.push((names, line.line, ratio, line.workers));
         });
         for ((admission, model), line, ratio, workers) in &lines {
             text.line((admission, model, *line), *ratio, *workers);
@@ -140,7 +146,9 @@ impl Engine {
 }
 
 /// A line's use over its limit. A line that counts no worker has no limit
-/// to stand under: it reads 1, the ratio a crossed line begins at.
+/// to stand under: it reads 1, the ratio a crossed line begins at. A line
+/// of the encoders that closes nothing is not read here: its caller
+/// writes 0 for it ([`Engine::render_series`]).
 fn ratio(used: f64, limit: f64) -> f64 {
     if limit > 0.0 {
         used / limit

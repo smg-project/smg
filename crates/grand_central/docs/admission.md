@@ -280,7 +280,8 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 - **Under `epd`.**
   A line names `prefill` or `decode` and reads that pool, as a pair's line does.
   A line may name `encode` too, and reads the encoders' pool.
-  No admission holds a request there yet: the validator refuses `enforce` beside a line.
+  An admission holds requests there as under a pair's plan, in a host's own process.
+  The standalone service still refuses `enforce` there.
 
 - **An encode request.**
   It is judged as its pair is: once, at its call's first decision, with an item or with none.
@@ -292,6 +293,15 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   Its binding's admission is asked first: limits charge it, `log-only` lines count it, and no hold takes it.
   A limit under `enforce` with no room sheds it under `admission-limit` instead.
 
+- **An encode request under a hold.**
+  A held request has no decision: no encoder works ahead of its turn.
+  One that passes books its part as its pair does.
+  The booking stands while its encoders work: no clock ends it, only its prefill's send or its host's release.
+
+- **Given up at an encoder.**
+  The request's booking ends, and the ask that its call makes again books no part.
+  So its part stands on no line until its prefill's send.
+
 - **The encoders' line.**
   A line of the `encode` side reads what the encoders report, and only gates.
   Its sum names no `sent.` term, and no request books a part on it.
@@ -299,14 +309,14 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 
 - **Who staffs it.**
   It counts the encoders that a request's host lends with its pair's lists.
-  Until a request lends them it counts no worker, and stands crossed.
+  Until a request lends them it counts no worker, and closes nothing.
   An SMG gateway and the standalone service lend them only with a request that states an item.
 
-- **Behind each new list of the encoders it stands crossed again**, until the next such request.
-  Every request of the held bands counts `would-hold` through those stretches.
+- **Between two lists of the encoders it closes nothing either**, until the next such request.
+  A request with no item passes by its pair's lines alone through those stretches: the line guards nothing there.
 
-- **A model with no encoder keeps it crossed.**
-  A request with no item then counts `would-hold`: it needs no encoder, so no decision sheds it.
+- **Under a model with no encoder it closes nothing.**
+  A request with no item is judged by its pair's lines: it needs no encoder.
   One with an item passes, and its decision finds it no encoder.
 
 - **The sums.**
@@ -480,7 +490,8 @@ It also refuses these:
 | `admissions.NAME.limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a line reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
-| `bindings[N].admission` | A line's side that the binding's plan does not have, a pair's line that names none, and an admission under `enforce` on an `epd` binding. |
+| `bindings[N].admission` | A line's side that the binding's plan does not have, and a pair's line that names none. |
+| `bindings[N].admission` | Under the standalone service, an admission with a line under `enforce` on an `epd` binding: no frame with an item takes a ticket there. |
 | `admissions.NAME.lines[N].used` | A `sent.` term in a line of the `encode` side, in an admission that is on: no tally takes an encoder's send. |
 | `bindings[N].admission`, the later binding's | A word of the three below that two bindings state apart. |
 
@@ -648,6 +659,13 @@ This section is a host's own process.
   The pool then counts no worker.
   One ticket's turn comes with nothing booked, each time the engine finds no list there.
   Its request has the next list asked, and the others wait.
+
+- **The encoders' pool is the exception**, where a line reads it.
+  With no list, or a list with no worker, the line closes nothing, and no ticket takes its turn by it.
+  A request with no item needs no encoder: its pair's lines judge it.
+
+- **A request with an item** is shed there with no endpoint, as at any pool with no worker.
+  One that waits on a ticket is shed so at its turn: its pair's lines give that turn, or its longest wait ends it.
 
 - **Across a pushed spec.**
   A ticket that keeps its place stands on the later spec's lines.
@@ -1087,6 +1105,9 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - The longest wait runs on the gateway's clock, from the request's first decision.
   Requests outside the held bands are placed by the gateway's own engine, as today.
 
+- **Not built yet: a hold under `epd` at the standalone service.**
+  A frame with an item takes no ticket there, so the service refuses a spec that holds requests on an `epd` binding.
+
 **With no controller, each gateway holds alone.**
 A fleet of several gateways that each run the spec pays three things:
 
@@ -1146,6 +1167,7 @@ Under `--grand-central on`, a spec that holds meets them so:
 
 - An encode request states its caller as every request does.
   So an `epd` binding's admission judges it by its band, and a limit charges its tenant.
+  The gateway keeps a held one on a ticket as it keeps a pair, with an item or with none.
 
 **The HTTP answer.**
 A full hold and a wait that ran out answer 429 with `Retry-After`, each under a code of its own.
@@ -1226,9 +1248,6 @@ The engine judges each request of a held band as under `enforce`, counts what it
   That call issues no lease, and only a lease's words end a pair's booking.
   So `would-hold` reads low under a burst of such pairs.
 
-- An encode request with an item is counted so too, at a `share` under 1: none of its leases ends a booking yet.
-  One with no item is placed as its pair, and books as a pair does.
-
 - A controller judges at the whole `share`, whatever the spec states.
   So no request books its part there under `log-only`, and `would-hold` reads low under a burst.
 
@@ -1241,6 +1260,8 @@ The engine judges each request of a held band as under `enforce`, counts what it
 - The count overstates a hold.
   Work that `enforce` would have held stays in the pool here, and keeps the lines crossed for longer.
   At a pool with no worker it says `passed`, as `enforce` does: every request there is shed with no endpoint.
+
+- An encoders' pool with no worker is the exception: a request with no item is counted by its pair's lines, and is not shed.
 
 ## Where a rate limit fits
 
@@ -1277,8 +1298,8 @@ A spec lists at most 16, so no label is folded.
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets by their end: `turn`, `waited`, `closed`, `client` or `abandoned`. |
 | `smg_policy_admission_held{admission}` | The tickets held now. |
 | `smg_policy_admission_wait_seconds{admission}` | How long a ticket waited, as a histogram. |
-| `smg_policy_admission_line_use_ratio{admission,model,line}` | A line's use over its limit, in one model's pool. At 1 the line is crossed. |
-| `smg_policy_admission_line_workers{admission,model,line}` | The workers the line counts in that pool. Zero says its reports are stale. |
+| `smg_policy_admission_line_use_ratio{admission,model,line}` | A line's use over its limit, in one model's pool. At 1 the line is crossed. An encoders' line that closes nothing reads 0. |
+| `smg_policy_admission_line_workers{admission,model,line}` | The workers the line counts in that pool. Zero says its reports are stale, or that the encoders' pool has no list with a worker. |
 
 - `band` is one of the contract's four bands, or `other`.
   A controller shows the same families on its own metrics page.
@@ -1317,6 +1338,7 @@ Log lines come at an edge, and none at a request:
 - INFO where a line crosses and where it clears, with the admission, the model, the line, its use and its limit.
 
 - WARN where a line's pool counts no worker, as where it loses its last fresh report, and INFO where it counts one again.
+  An encoders' line with no list that holds a worker gets a WARN of its own: it closes nothing.
 
 - INFO at the close, with the count of requests refused.
 
@@ -1746,7 +1768,7 @@ Pieces 8 to 14 are proposed with their sections, and piece 11 is built in part.
    Built so far: the order, the lines' feed from a controller's load monitor, and the library's hold on a controller's ticket.
    So are the library's ask again with that ticket, and its own ticket for a first ask with no answer.
    So are the gateway's hold and its ask again.
-   The standalone service takes `enforce`.
+   The standalone service takes `enforce`, but not on an `epd` binding.
 
 7. **A cluster proof.**
    A batch flood beside interactive traffic on a prefill-decode fleet, with the hold and without.
@@ -1796,4 +1818,3 @@ Pieces 8 to 14 are proposed with their sections, and piece 11 is built in part.
   They are the gateway's.
 
 - `Engine::decide`, the call of a host that writes its own rows: it issues no ticket.
-  And a hold under the `epd` plan.

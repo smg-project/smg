@@ -3760,9 +3760,11 @@ request ──> route (HTTP or gRPC, any family)
   The ask states the wait left to the first ticket, so a request that is held again waits no longer than that.
   The crate's `RequestHold` keeps the ticket and that wait for the route.
   Every route that asks for a new arrival waits so: a single request's, a transcription's, a realtime session's set-up, a pair's and the pair route's token count.
-  An encode request with an item meets no ticket: no admission holds a request under the plan `epd`.
+  An encode request with an item waits so too, under an admission of an `epd` binding.
+  The engine is asked for it once ahead of its turn: no classic line and no second ask follow the miss.
   One with no item is a pair's, and waits as a pair does.
   A gateway under a controller holds a request too: its route asks the controller again with the ticket, at the turn the controller tells.
+  The standalone service still refuses `enforce` on an `epd` binding: no frame with an item takes a ticket there.
   With no answer in time a gateway places no request of a band that its own spec holds, and the request gets the gateway's own ticket.
   A request that has a ticket keeps it, and the gateway asks again.
   An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
@@ -5383,7 +5385,8 @@ The CPU and the bytes are a request's, with the controller's idle use taken off;
   the gateway's metrics page and the service's show the counts;
   `enforce` runs in a host that says it holds requests: a host that links the library, and an SMG gateway whose priority scheduler is off, under a controller or under none, whose routes keep a held request until its turn;
   a gateway beside its priority scheduler refuses `enforce` at its `mode`;
-  the standalone service says that it holds requests, for the gateways that say they do: an ask that says so takes a ticket there, and any other ask is shed where it would be held
+  the standalone service says that it holds requests, for the gateways that say they do: an ask that says so takes a ticket there, and any other ask is shed where it would be held;
+  on an `epd` binding the service still refuses `enforce`, where no frame with an item takes a ticket
 
 - A request that names its profile (`override: allowed`): built under every plan, in a document that matches on a fact of the request too, on a binding of either pair plan there, beside a pair's canary too, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
   one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept;
@@ -5707,6 +5710,7 @@ A document that writes any other `canary` is refused: no engine runs it.
 An `admission` switched on runs under `mode: log-only` in an SMG gateway, in the standalone service and in a host that links the library.
 Under `enforce` it runs in a host that says it holds requests: such a host that links the library, and an SMG gateway whose priority scheduler is off.
 The standalone service takes that mode: an ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
+On an `epd` binding it still refuses that mode: no frame with an item takes a ticket there.
 
 A `pd-pair` binding names its canary's profiles by side (`canary.profiles`), as it names its own, and a side left out keeps the binding's profile.
 An `epd` binding names its canary the same way, for the two sides of its pair and for its encode side.

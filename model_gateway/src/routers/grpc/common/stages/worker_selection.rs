@@ -934,9 +934,9 @@ impl WorkerSelectionStage {
                 // A request of this mode that carries no item is a pair's,
                 // and an admission of a pair's plan may hold it. It waits
                 // for its turn here as the pair mode's does, and is asked
-                // again with its ticket. A request with an item meets no
-                // ticket: no admission holds a request under the plan
-                // `epd`. Each ask reads the request, its key and who lends
+                // again with its ticket. An admission of an `epd` binding
+                // holds a request the same way, with an item or with none.
+                // Each ask reads the request, its key and who lends
                 // the hold anew: the stage's future keeps none of them
                 // across a wait.
                 let mut hold = placement::RequestHold::default();
@@ -3774,6 +3774,11 @@ impl WorkerSelectionStage {
     /// can stand in the way of a pair the classic lines place, and behind
     /// it the engine places that pair.
     ///
+    /// The miss of a request that an admission holds is the request's
+    /// answer too ([`placement::RequestHold::waits`]): the stage reads the
+    /// hold and waits for the turn. No classic line names a gap behind
+    /// it, and nobody is asked once more.
+    ///
     /// `answer` is the gateway's controller's, where the route waited for
     /// one ahead of its admission ([`Self::ask_encode`]). It answers the
     /// first ask in the engine's place: the controller's pair and encoders
@@ -3891,6 +3896,12 @@ impl WorkerSelectionStage {
             // The placement's own four answers are the request's, and so is
             // its controller's refusal.
             Err(failure) if refused || placement_answers(&failure) => {
+                Err(EpdSelectionFailure::Placement(failure))
+            }
+            // So is the miss of a request that an admission holds: the stage
+            // reads the hold and waits for the turn. No classic line names a
+            // gap behind it, and nobody is asked once more.
+            Err(failure) if inputs.hold.is_some_and(placement::RequestHold::waits) => {
                 Err(EpdSelectionFailure::Placement(failure))
             }
             Err(_) => self.encode_selection_over(
