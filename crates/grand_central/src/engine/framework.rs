@@ -7462,13 +7462,16 @@ struct ByModel {
     /// lookup's miss asks the bindings by this list. Empty under every
     /// other document.
     asked: Box<[RequestMatch]>,
-    /// Whether a pair's decode profile reads a ring, under a document
-    /// that states a request field ([`Engine::match_requests`]). What
-    /// answers for a model's place on a lent ring reads a pair's decode
-    /// profile only then ([`Engine::asked_ring`]): under any other such
-    /// document its walk asks each binding's own profile alone, behind
-    /// this one word.
-    decode_rings: bool,
+    /// The decode profile of each pair binding where that profile reads
+    /// a ring, in the document's order, under a document that states a
+    /// request field ([`Engine::match_requests`]): `None` at every other
+    /// binding's place. Empty where no pair's decode profile reads a
+    /// ring. What answers for a model's place on a lent ring
+    /// ([`Engine::asked_ring`]) reads a pair's decode profile by this
+    /// list, one test a binding. Under any other such document its walk
+    /// asks each binding's own profile alone, behind one test of the
+    /// list's length.
+    decode_rings: Box<[Option<u16>]>,
     /// Whether a miss answers the question of a model's decode profile by
     /// the first binding that names the model ([`Self::first_decoding`]):
     /// under a document that states a request field, until the engine is
@@ -7520,7 +7523,7 @@ impl ByModel {
             places: ids.iter().map(|&(_, at)| at).collect(),
             patterns: patterns.into_iter().map(|(at, _)| at).collect(),
             asked: Box::default(),
-            decode_rings: false,
+            decode_rings: Box::default(),
             #[cfg(feature = "in-process")]
             decode_by_first: false,
             #[cfg(feature = "in-process")]
