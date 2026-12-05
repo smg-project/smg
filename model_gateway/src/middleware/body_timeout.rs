@@ -90,6 +90,17 @@ impl RequestBodyTimeouts {
             total: Duration::from_secs(config.request_timeout_secs),
         }
     }
+
+    /// The stall clock alone, with no bound on the read overall: for a body
+    /// that may be long and still live (an upload), where only a client that
+    /// stops sending is ended. A total no instant can hold is a deadline that
+    /// never comes ([`deadline_from_now`]).
+    pub(crate) fn stall_only(self) -> Self {
+        Self {
+            total: Duration::MAX,
+            ..self
+        }
+    }
 }
 
 /// `request` with its body under the two clocks, and the flag the read's end
@@ -295,7 +306,7 @@ impl Drop for UploadWait {
 
 /// `body` under the upload wait this layer's body measures, for a reader
 /// outside the layer: the WASM request hook, which reads the body ahead of
-/// it, and the multipart routes, which stand under no body deadline.
+/// it.
 pub(crate) fn upload_measured(body: Body) -> Body {
     Body::new(UploadMeasured {
         inner: body,
