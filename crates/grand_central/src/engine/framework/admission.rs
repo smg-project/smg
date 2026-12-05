@@ -161,7 +161,7 @@
 //!   leave and a return or a resize, is counted on the row that stands
 //!   again, and its end takes nothing there: the use reads one part
 //!   high, to the worker's next report or its next membership change.
-//! - *A push whose count reads its sends as ended.* Five pushes lay a
+//! - *A push whose count reads its sends as ended.* Six pushes lay a
 //!   line's count so. One that turns the first line on, and one that
 //!   states a line again behind a document with none: no end reached
 //!   the count meanwhile, and which of its sends ended is known to
@@ -170,13 +170,18 @@
 //!   of a line's count where another line's count of the next document
 //!   keeps the settings before: that line reads the standing count
 //!   on, and two counts of a document share no rows under two delays.
-//!   And one that lays two lines' counts anew where one standing count
-//!   is left: the second finds none. In the last three the count's
-//!   rows are a copy: a word told to the engine that stood behind the
-//!   copy's read reaches none of them. A line's count holds whole
-//!   sends under its time limit and its report delay alone: the least
-//!   a send to a holder counts is a setting of a profile's own count,
-//!   and a push that turns it moves no line's.
+//!   One that states a line anew beside lines that stood, under a
+//!   report delay that no standing count is read under: that line
+//!   read no count ahead of the push. Each of these three lays the
+//!   count so only where the push leaves no whole count under no time
+//!   limit behind: a line's count goes on with one that is left
+//!   ([`Engine::keep_from`]). And one that lays two lines' counts anew
+//!   where one standing count is left: the second finds none. In the
+//!   last four the count's rows are a copy: a word told to the engine
+//!   that stood behind the copy's read reaches none of them. A line's
+//!   count holds whole sends under its time limit and its report delay
+//!   alone: the least a send to a holder counts is a setting of a
+//!   profile's own count, and a push that turns it moves no line's.
 //!   The count reads each send as ended, and takes the ends of the next
 //!   document's leases alone ([`DispatchCredit::ends_from`]). A send
 //!   under a lease that was decided ahead of the push and sent behind
@@ -1218,6 +1223,28 @@ impl Admitted {
         let mut rules = self.admissions.iter().flat_map(|of| &*of.rules);
         let reads = |sent: &Arc<DispatchCredit>| Arc::ptr_eq(sent, count);
         rules.any(|rule| rule.sent.as_ref().is_some_and(reads))
+    }
+
+    /// The count that `standing`'s line read in the place of a line of
+    /// this document that reads `count`: the line under the admission
+    /// of the same name, on the same pool. `None` where `standing`
+    /// states no such line that reads a count: the line is new at this
+    /// push, and read none before it.
+    pub(crate) fn read_before<'a>(
+        &self,
+        standing: &'a Self,
+        count: &Arc<DispatchCredit>,
+    ) -> Option<&'a DispatchCredit> {
+        let reads = |sent: &Arc<DispatchCredit>| Arc::ptr_eq(sent, count);
+        let read = |rule: &&LineRule| rule.sent.as_ref().is_some_and(reads);
+        self.admissions.iter().find_map(|own| {
+            let mut stood = standing.admissions.iter();
+            let stood = stood.find(|stood| stood.name == own.name)?;
+            own.rules.iter().filter(read).find_map(|rule| {
+                let mut before = stood.rules.iter().filter(|before| before.pool == rule.pool);
+                before.find_map(|before| before.sent.as_deref())
+            })
+        })
     }
 
     /// Whether an admission states a limit: a request is then charged

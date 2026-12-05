@@ -8913,8 +8913,7 @@ impl Engine {
         // A line's count first: the standing count its line read stays
         // with it, and the readers kept of the count that gives it up
         // are built anew.
-        let named = |at: usize| places.get(self.profiles[at].name.as_str()).copied();
-        let (takes, gives) = self.lines_first(standing, &mut kept, named);
+        let (takes, gives) = self.lines_first(standing, &mut kept);
         // A count's readers, by their places. Where one of them is kept,
         // the engine goes on with the standing count that reader holds, and
         // the count the build made follows it: a reader built new reads
@@ -8978,21 +8977,31 @@ impl Engine {
     ///
     /// The line's count and the standing one count each send whole
     /// under no time limit, as [`Self::keep_left`] asks of a pair. The
-    /// standing count is the one the line read: that of the profile of
-    /// its reader's name, which `named` answers by the reader's place.
-    /// A count that a line reads gives nothing up: of two lines on one
-    /// count, the line whose delay changed takes a copy.
+    /// standing count is the one the line read: that of the standing
+    /// document's line under the same admission's name, on the same
+    /// pool (`Admitted::read_before`). No profile's name is asked: a
+    /// line's count is whole, and no profile reads it where the line's
+    /// own profile credits a send's remainder. A line that the standing
+    /// document did not state read none, and takes none here. A count
+    /// that a line reads gives nothing up: of two lines on one count,
+    /// the line whose delay changed takes a copy.
     #[cfg(feature = "in-process")]
     fn lines_first(
         &self,
         standing: &Engine,
         kept: &mut [Option<usize>],
-        named: impl Fn(usize) -> Option<usize>,
     ) -> (Vec<Option<usize>>, Vec<bool>) {
         let counts = self.sent_credits.len();
         let (mut takes, mut gives) = (vec![None; counts], vec![false; counts]);
-        let (Some(admitted), true) = (self.admitted.as_ref(), standing.ends_sends()) else {
+        let before = standing.admitted.as_ref().filter(|_| standing.ends_sends());
+        let (Some(admitted), Some(before)) = (self.admitted.as_ref(), before) else {
             return (takes, gives);
+        };
+        // The place of the standing count whose rows `read` reads: that
+        // count itself, or the one it follows.
+        let place = |read: &DispatchCredit| {
+            let rows = |count: &Arc<DispatchCredit>| std::ptr::eq(count.credits(), read.credits());
+            standing.sent_credits.iter().position(rows)
         };
         let free = |count: &DispatchCredit| count.takes_ends() && !count.credits_remainder();
         let read = |of: &Self, at: usize| of.sent_of.get(at).copied().flatten();
@@ -9013,7 +9022,7 @@ impl Engine {
             if !free(own) || !lined(&line) || finds(line, kept).is_some() {
                 continue;
             }
-            let stood = readers(line).find_map(|at| read(standing, named(at)?));
+            let stood = admitted.read_before(before, own).and_then(place);
             // One count goes on with one: a second line's count that
             // read the same standing count takes a copy.
             let whole = |at: &usize| free(&standing.sent_credits[*at]);
@@ -9063,10 +9072,11 @@ impl Engine {
     ///
     /// A count under a time limit took no end, so a push that lifts the
     /// limit leaves nothing to go on with: its count takes a copy and
-    /// reads it as ended ([`Self::succeed_counts`]). So does a line's
-    /// count where another line's count keeps the settings before
-    /// ([`Self::lines_first`]), and the second of two where one count
-    /// is left. A document held beside
+    /// reads it as ended ([`Self::succeed_counts`]). So does every
+    /// line's count that finds none here: where another line's count
+    /// keeps the settings before ([`Self::lines_first`]), where the
+    /// standing document did not state its line, and the second of two
+    /// where one count is left. A document held beside
     /// its generation's whole one, for a profile a request names, keeps
     /// from that one too. Its lines are that one's from its next step on
     /// ([`Self::share_admitted`]), and the engine in force alone is told
