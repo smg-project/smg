@@ -206,8 +206,8 @@ pub struct BindingSpec {
     pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
     pub profile_override: Override,          // whether a request may name its profile (`override`)
     // an admission switched on runs in an SMG gateway, in the standalone service and in a host
-    // that links the library, under `enforce` where the host holds requests, as a gateway that
-    // follows no controller does; a canary this build does not decide is refused: section 14
+    // that links the library, under `enforce` where the host holds requests, as a gateway whose
+    // priority scheduler is off does; a canary this build does not decide is refused: section 14
 }
 
 pub struct Match {
@@ -3735,8 +3735,13 @@ request ──> route (HTTP or gRPC, any family)
   Every route that asks for a new arrival waits so: a single request's, a transcription's, a realtime session's set-up, a pair's and the pair route's token count.
   An encode request with an item meets no ticket: no admission holds a request under the plan `epd`.
   One with no item is a pair's, and waits as a pair does.
-  A gateway under a controller holds no request: no load report reaches it, so its table does not say that it holds requests, and every check of a spec there refuses `enforce` at its `mode`.
-  A held band under a controller is **[planned]**.
+  A gateway under a controller holds a request too: its route asks the controller again with the ticket, at the turn the controller tells.
+  With no answer in time a gateway places no request of a band that its own spec holds, and the request gets the gateway's own ticket.
+  A request that has a ticket keeps it, and the gateway asks again.
+  An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
+  A gateway beside its priority scheduler holds no request: its table does not say that it holds requests, and every check of a spec there refuses `enforce` at its `mode`.
+  When a session stands, the gateway asks once for each ticket it holds.
+  A new leader that keeps an older leader's order is **[planned]**: it judges a request that asks with a ticket as a new arrival.
 
   The hold's refusals carry `Retry-After`, the hint the engine drew for the request.
   A hold at its cap answers 429 under the code `policy_hold_full`.
@@ -3748,7 +3753,9 @@ request ──> route (HTTP or gRPC, any family)
   A full hold and a closed step are the engine's typed word of a refusal (`Unplaced::refusal`), read where a limit's refusal is: every route answers them, behind a pool nobody is in, which keeps its own.
 
   The start refuses an admission under `enforce` beside the priority scheduler, at its `mode`: a request waits for its class in one hold alone.
-  It also refuses the admission at which the caps of such admissions reach `max_concurrent_requests`, at its `queue_size`: a held request keeps its place in flight.
+  With no controller it also refuses the admission at which the caps of such admissions reach `max_concurrent_requests`, at its `queue_size`: a held request keeps its place in flight.
+  Under a controller `queue_size` is the fleet's, so the gateway refuses no spec by it.
+  It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
   A pair that had its turn takes its prefill slot like any pair.
   Where the slot comes later than the turn's five seconds, the pair asks again as a new arrival, inside its first ticket's wait.
@@ -5266,8 +5273,9 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 
 - An `admission` switched on: `mode: log-only` runs in an SMG gateway, in the standalone service and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
   the gateway's metrics page and the service's show the counts;
-  `enforce` runs in a host that says it holds requests: a host that links the library, and an SMG gateway that follows no controller, whose routes keep a held request until its turn;
-  a gateway under a controller refuses `enforce` at its `mode`, and the standalone service refuses it
+  `enforce` runs in a host that says it holds requests: a host that links the library, and an SMG gateway whose priority scheduler is off, under a controller or under none, whose routes keep a held request until its turn;
+  a gateway beside its priority scheduler refuses `enforce` at its `mode`;
+  the standalone service says that it holds requests, for the gateways that say they do: an ask that says so takes a ticket there, and any other ask is shed where it would be held
 
 - A request that names its profile (`override: allowed`): built under every plan, in a document that matches on a fact of the request too, on a binding of either pair plan there, beside a pair's canary too, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
   one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept;
@@ -5588,8 +5596,8 @@ Nothing is drawn then.
 A session whose requests differ in the header falls on both sides, and a pinned key keeps its worker whichever profile decides.
 A document that writes any other `canary` is refused: no engine runs it.
 An `admission` switched on runs under `mode: log-only` in an SMG gateway, in the standalone service and in a host that links the library.
-Under `enforce` it runs in a host that says it holds requests: such a host that links the library, and an SMG gateway that follows no controller.
-The standalone service refuses that mode.
+Under `enforce` it runs in a host that says it holds requests: such a host that links the library, and an SMG gateway whose priority scheduler is off.
+The standalone service takes that mode: an ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
 
 A `pd-pair` binding names its canary's profiles by side (`canary.profiles`), as it names its own, and a side left out keeps the binding's profile.
 An `epd` binding names its canary the same way, for the two sides of its pair and for its encode side.

@@ -25,6 +25,7 @@ use smg_worker::{
     },
     load::{monitor::LoadConsumer, state::LoadReceiver},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::{debug, info, warn};
 
 /// Policy Registry for managing model-to-policy mappings
@@ -437,6 +438,12 @@ pub struct PolicyRegistry {
     /// decides ([`Callers`]): its two flags are stored with the engine's
     /// spec ([`Self::read_spec_again`]). A classic registry never reads it.
     callers: Arc<Callers>,
+    /// The room of the requests this gateway holds on a ticket under a
+    /// controller's address ([`Self::wait_place`]): fewer than its bound
+    /// on requests in flight (`RouterConfig::hold_room`). `None` where
+    /// nothing bounds them here: with that bound off, and with no
+    /// controller, where the spec's own check holds its caps under it.
+    hold_room: Option<Arc<Semaphore>>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -601,6 +608,10 @@ impl PolicyRegistry {
         // it there. A pair under no address reads the field it always
         // read.
         registry.under_controller = under_controller;
+        // Under a controller the gateway keeps its bound on requests in
+        // flight by its own count of the requests it holds on a ticket.
+        let room = |room| Arc::new(Semaphore::new(room));
+        registry.hold_room = config.hold_room().map(room);
         registry.with_pd_pairing_mode(config.pd_pairing_in_force())
     }
 
@@ -660,6 +671,7 @@ impl PolicyRegistry {
             rings: Arc::new(KeptRings::default()),
             labels: Arc::default(),
             callers: Arc::default(),
+            hold_room: None,
         }
     }
 
@@ -1073,6 +1085,16 @@ impl PolicyRegistry {
     #[inline]
     pub(crate) fn callers(&self) -> &Callers {
         &self.callers
+    }
+
+    /// A place among the requests this gateway holds on a ticket, for one
+    /// that starts its first wait: its hold keeps it to the request's
+    /// placement or end, and frees it there. `Ok(None)` where nothing
+    /// bounds them here. `Err` where one more would reach the gateway's
+    /// bound on requests in flight: that request does not wait.
+    pub(crate) fn wait_place(&self) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
+        let room = self.hold_room.clone();
+        room.map(Semaphore::try_acquire_owned).transpose()
     }
 
     /// The gateway's side of its controller, where the start set one and

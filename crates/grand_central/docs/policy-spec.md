@@ -422,9 +422,13 @@ The standalone service judges at the whole `share`, whatever the spec states: a 
 
 Under `enforce` the engine holds a request of a held band that finds no room.
 A line is crossed, its part does not fit, or a ticket of its model waits ahead.
-The engine does so where it runs in a host that says it holds requests, as an SMG gateway that follows no controller does, and any other host refuses `enforce`.
+The engine does so in a host that says it holds requests, as an SMG gateway whose priority scheduler is off does, and any other host refuses `enforce`.
 A held request waits on a ticket for `queue_timeout_ms` at most, the higher band first and then the earlier arrival.
 At `queue_size` tickets the next request is shed under `admission`.
+
+The standalone service takes `enforce` too.
+It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
+Such a gateway asks the controller again at the turn the controller tells, with the ticket.
 
 A request that passes books its part on the lines until its send is counted.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
@@ -434,8 +438,11 @@ The counts are `passed`, `held`, `full` and `closed`.
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
 A full hold answers 429 under `policy_hold_full`, and a wait that ran out 429 under `policy_hold_timeout`, each with `Retry-After`.
 A shutdown answers each held request 503 under `server_shutting_down`.
-The gateway's start refuses `enforce` beside its priority scheduler, and under a controller, where it refuses a pushed spec that states it too.
-It also refuses the admission at which the `queue_size` of the admissions under `enforce` sum to `--max-concurrent-requests` or more.
+
+The gateway's start refuses `enforce` beside its priority scheduler, where it refuses a pushed spec that states it too.
+With no controller it also refuses the admission at which the `queue_size` of the admissions under `enforce` sum to `--max-concurrent-requests` or more.
+Under a controller `queue_size` is the fleet's, so the gateway refuses no spec by it.
+It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
 | Field | What it holds | Default |
 |---|---|---|

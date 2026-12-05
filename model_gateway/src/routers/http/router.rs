@@ -503,7 +503,7 @@ impl Router {
         loop {
             let placing = self.place_realtime_session(model_id, headers, &caller, &hold);
             let placed = placing.await;
-            let Some(turn) = placement::turn(hold) else {
+            let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                 if let Some(placed) = placed {
                     return placed;
                 }
@@ -557,8 +557,11 @@ impl Router {
     /// of whose targets advertises it is given up: the controller hears
     /// one release, and the gateway's own engine decides among the workers
     /// that advertise the label. That engine decides a set-up whose answer
-    /// came behind the wait too. A controller's shed or its queue is the
-    /// set-up's answer: the gateway's own engine is not asked.
+    /// came behind the wait too. One that waits on a ticket is not decided
+    /// so: it keeps its ticket, or takes one of the gateway's own (the
+    /// placement's `CONTROLLER_WAIT`). A controller's shed is the set-up's
+    /// answer: the gateway's own engine is not asked. Its queue holds the
+    /// set-up: the route waits on the ticket and asks again.
     ///
     /// The placement writes no row of the selection metric, whoever
     /// decides it, as the set-up writes none with no engine
@@ -1056,7 +1059,7 @@ impl Router {
                         asked.await
                     }
                 };
-                let Some(turn) = placement::turn(hold) else {
+                let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                     break selected;
                 };
                 // Nothing of the ask waits with the request.
@@ -1158,9 +1161,10 @@ impl Router {
     /// again where the answer is placed. The ask and the placing of its
     /// answer go under `model_id`, the model the placement is asked under
     /// ([`Self::select_worker_for_attempt`]). Both halves are lent `hold`,
-    /// the route's hold: where the gateway's own engine decides the
-    /// request, for want of the controller's answer, its ticket is kept
-    /// there.
+    /// the route's hold. It keeps the ticket of whoever holds the request:
+    /// the controller's queue, the gateway's own engine where it decides
+    /// for want of the controller's answer, and the ticket a request keeps
+    /// or takes where no answer comes (the placement's `CONTROLLER_WAIT`).
     async fn ask_worker_for_attempt<T: TenantCharge>(
         &self,
         attempt: &TypedAttempt<'_, T>,
@@ -1752,7 +1756,7 @@ impl Router {
                         asked.await
                     }
                 };
-                let Some(turn) = placement::turn(hold) else {
+                let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                     break selected;
                 };
                 drop(selected);
@@ -3539,7 +3543,7 @@ impl Router {
                         self.select_asked_worker_for_model(asking, asked, served, inputs, stated)
                     }
                 };
-                let Some(turn) = placement::turn(hold) else {
+                let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                     break selected;
                 };
                 drop(selected);
