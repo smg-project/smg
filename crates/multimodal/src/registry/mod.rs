@@ -7,6 +7,7 @@ mod inkling2;
 mod kimi_k25;
 mod kimi_k3;
 mod layouts;
+mod lfm2_vl;
 mod llama4;
 mod llava;
 mod minimax_m3;
@@ -31,6 +32,7 @@ use inkling::InklingSpec;
 use inkling2::Inkling2Spec;
 use kimi_k25::KimiK25VisionSpec;
 use kimi_k3::KimiK3VisionSpec;
+use lfm2_vl::Lfm2VlSpec;
 use llama4::Llama4Spec;
 use llava::{LlavaNextSpec, LlavaSpec};
 use minimax_m3::MiniMaxM3VisionSpec;
@@ -90,6 +92,8 @@ impl ModelRegistry {
                 LazySpec::new(|| Box::new(Phi3VisionSpec)),
                 // Step3-VL matches its own model types only.
                 LazySpec::new(|| Box::new(Step3VLVisionSpec)),
+                // lfm2_vl matches its own model_type only.
+                LazySpec::new(|| Box::new(Lfm2VlSpec)),
             ],
         }
     }
@@ -397,6 +401,7 @@ mod tests {
                 "qwen3-vl",
                 Some("qwen3-vl"),
             ),
+            ("/models/checkpoint", "lfm2_vl", "lfm2_vl", "lfm2_vl", None),
         ] {
             let config = json!({ "model_type": model_type });
             let metadata = ModelMetadata {
