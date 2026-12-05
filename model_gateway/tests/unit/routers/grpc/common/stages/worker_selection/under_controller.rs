@@ -1979,3 +1979,186 @@ async fn a_pair_of_the_encode_mode_its_controller_holds_waits_past_the_queue_bou
     let mode = WorkerSelectionMode::EncodePrefillDecode;
     Box::pin(a_request_its_controller_holds_waits_past_the_bound(mode)).await;
 }
+
+/// A gateway under the controller `served`, which is told one regular gRPC
+/// worker of [`MODEL`] at `url`: the gateway follows that worker, its
+/// session stands, and its own engine runs the controller's spec, whose
+/// limit that engine's page shows (`worker_follower_tests::counted_here`).
+/// With it a stage of the single mode over the gateway's own registries.
+async fn single_under(served: &Served, url: &str) -> (Arc<AppContext>, WorkerSelectionStage) {
+    use smg_grand_central::engine::{Role, WireModes};
+
+    use crate::app_context::worker_follower_tests::{counted_here, gateway_following, tell_over};
+
+    let (store, holder) = (&served.store, &served.holder);
+    tell_over(store, holder, url, Role::Single, MODEL, WireModes::GRPC);
+    let app = gateway_following(served.address, url).await;
+    until("the controller's spec in force", || {
+        counted_here(&app, "passed").is_some()
+    })
+    .await;
+    let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+    let mode = WorkerSelectionMode::Regular;
+    let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
+    (app, stage)
+}
+
+/// What a stage's refusal says: its status, its code and its `Retry-After`.
+type Refusal = (StatusCode, String, Option<String>);
+
+/// One turn of the single stage for a generate request of [`MODEL`], a
+/// tenant's request of three token ids ([`accepted_now`]). A request that
+/// is `sized` carries the tenant limiter's cell, so its ask states its
+/// body's size under a limit of tokens: the count of those ids. For a
+/// request the stage placed the answer is whether its controller's answer
+/// placed it, as the selection series counts it. For one the stage refused
+/// it is the refusal, and the request holds no worker.
+async fn single_turn(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    sized: bool,
+) -> Result<bool, Refusal> {
+    use crate::routers::common::rate_limit_cell::RateLimitCell;
+
+    let mut ctx = accepted_now(app);
+    if sized {
+        ctx.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
+    }
+    // The stage counts where it selects, behind its wait: each poll runs
+    // under the turn's own recorder.
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let executed = {
+        let executed = stage.execute(&mut ctx);
+        let mut executed = std::pin::pin!(executed);
+        let polled = std::future::poll_fn(|context| {
+            metrics::with_local_recorder(&recorder, || executed.as_mut().poll(context))
+        });
+        polled.await
+    };
+    if let Err(refusal) = executed {
+        assert!(ctx.state.workers.is_none(), "a refusal takes no worker");
+        let code = error::extract_error_code_from_response(&refusal).to_owned();
+        let hint = refusal.headers().get(RETRY_AFTER);
+        let hint = hint.map(|sent| sent.to_str().expect("a number").to_owned());
+        return Err((refusal.status(), code, hint));
+    }
+    let placed = ctx.state.workers.take();
+    let single = matches!(placed, Some(WorkerSelection::Single { .. }));
+    assert!(single, "a single worker");
+    let counted = recorder.handle().render();
+    let mut selections = counted
+        .lines()
+        .filter(|line| line.starts_with("smg_worker_selection_total{"));
+    Ok(selections.any(|line| line.contains("policy=\"controller\"")))
+}
+
+/// Asks turns of the single stage ([`single_turn`]) until its controller
+/// refuses one, [`WITHIN`] at most, each request `sized` or stating no
+/// size. Answers that refusal, how many requests were placed ahead of it,
+/// and how many of those the controller's answer placed.
+///
+/// A request whose answer came behind the wait is decided by the gateway's
+/// own engine, against that engine's own budget, which is no fault. Its
+/// placement is counted with the others. Its refusal moves that engine's
+/// own count (`worker_follower_tests::counted_here`), and is passed over:
+/// the case waits a moment and asks on, since a turn that asks nobody never
+/// waits. So the refusal this answers moved no count of the gateway's own
+/// engine: it is the controller's. A wait that runs out says its counts.
+async fn asked_until_refused(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    sized: bool,
+) -> (Refusal, u32, u32) {
+    use crate::app_context::worker_follower_tests::counted_here;
+
+    let (mut placed, mut by_controller, mut passed_over): (u32, u32, u32) = (0, 0, 0);
+    let asked = async {
+        loop {
+            let refused_here = counted_here(app, "refused");
+            match single_turn(stage, app, sized).await {
+                Ok(controllers) => {
+                    placed += 1;
+                    by_controller += u32::from(controllers);
+                }
+                // Decided here behind the wait, and refused by this
+                // engine's own budget.
+                Err(_) if counted_here(app, "refused") != refused_here => {
+                    passed_over += 1;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(refusal) => break refusal,
+            }
+        }
+    };
+    let refusal = tokio::time::timeout(WITHIN, asked).await;
+    let refusal = refusal.unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for the limit's refusal: {placed} placed, \
+             {by_controller} by the controller, {passed_over} refused here"
+        )
+    });
+    (refusal, placed, by_controller)
+}
+
+/// The 429 of a limit's refusal, read for its code and its hint: the
+/// seconds until the limit has room, a minute at the most.
+fn limits_refusal((status, code, hint): Refusal) {
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(code, placement::POLICY_RATE_LIMIT_CODE);
+    let secs = hint.expect("a hint").parse::<u16>();
+    let secs = secs.expect("whole seconds");
+    assert!((1..=60).contains(&secs), "{secs}");
+}
+
+/// A limit its controller counts refuses a gRPC single request. The
+/// controller's spec takes three requests a minute by admission, in
+/// `enforce`, and the controller charges every ask of the gateway. So its
+/// answers place three requests at the most, and an ask behind its budget
+/// is refused: the stage answers the limit's 429 under the limit's own
+/// code, with the seconds until the limit has room as its `Retry-After`,
+/// and the request takes no worker. That refusal moved no count of the
+/// gateway's own engine ([`asked_until_refused`]): it is the controller's.
+#[tokio::test]
+async fn a_grpc_single_request_over_a_limit_its_controller_counts_is_answered_429() {
+    use crate::app_context::worker_follower_tests::limited_to;
+
+    const BUDGET: u32 = 3;
+    let served = served_under(limited_to("requests_per_minute", BUDGET)).await;
+    let (app, stage) = single_under(&served, "grpc://127.0.0.1:8441").await;
+
+    let (refusal, placed, by_controller) = asked_until_refused(&stage, &app, false).await;
+    limits_refusal(refusal);
+    assert!(
+        placed >= BUDGET,
+        "the controller passed its budget: {placed}"
+    );
+    assert!(by_controller <= BUDGET, "and no ask more: {by_controller}");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// A limit of tokens its controller counts charges a gRPC request the size
+/// its frame states. A request the tenant limiter charges states its
+/// body's size, the count of its token ids: three for the request of these
+/// cases. The controller's spec takes seven tokens a minute, in `enforce`,
+/// so its answers place two such requests at the most, and an ask behind
+/// them is over the budget. A frame that stated no size would be charged
+/// no token, and its controller would refuse no ask.
+#[tokio::test]
+async fn a_limit_of_tokens_its_controller_counts_charges_the_size_a_grpc_frame_states() {
+    use crate::app_context::worker_follower_tests::limited_to;
+
+    const SIZE: u32 = 3;
+    const FIT: u32 = 2;
+    let served = served_under(limited_to("tokens_per_minute", FIT * SIZE + 1)).await;
+    let (app, stage) = single_under(&served, "grpc://127.0.0.1:8442").await;
+
+    let (refusal, placed, by_controller) = asked_until_refused(&stage, &app, true).await;
+    limits_refusal(refusal);
+    assert!(placed >= FIT, "the controller passed two sizes: {placed}");
+    assert!(by_controller <= FIT, "and no ask more: {by_controller}");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
