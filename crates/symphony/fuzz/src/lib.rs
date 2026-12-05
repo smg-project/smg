@@ -897,10 +897,16 @@ fn check_well_formed(case: &Case, which: &str, replayed: &Replayed) {
                 ) && text.text.is_empty();
                 after_the_stops_word = stops_word;
                 // A word of a reading that costs the call nothing (a closing tag that names
-                // nothing open, ignored): the call stays whole, and its end checks its arguments
-                // as for a call no word was said about. No quote with nothing behind it follows.
-                let costs_nothing =
-                    matches!(why, MalformedReason::StrayClosingTag) && text.text.is_empty();
+                // nothing open, ignored; an element left open, or closed by a closing tag of
+                // another name, closed with what it holds): the call stays whole unless a refusal
+                // says otherwise, and its end checks its arguments as for a call no word was said
+                // about. No quote with nothing behind it follows.
+                let costs_nothing = matches!(
+                    why,
+                    MalformedReason::StrayClosingTag
+                        | MalformedReason::OpenAtTheParentsClose
+                        | MalformedReason::MisnamedClosingTag
+                ) && text.text.is_empty();
                 for index in &started {
                     if !ended.contains(index)
                         && !malformed_inside.contains(index)
