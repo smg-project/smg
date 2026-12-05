@@ -35,7 +35,7 @@ The answer is the *decision record*:
 | `decision.pick.targets[0].url` | The worker the request went to. |
 | `decision.shed.reason` | Why a refused request was refused. |
 | `decision.trace.top` | Up to three scored workers, with their scores. |
-| `profile_name`, `picker_name`, `scorer_names` | The profile that decided, and its stages, in the spec's own names. |
+| `profile_name`, `filter_names`, `scorer_names`, `picker_name` | The profile that decided, and its stages, in the spec's own names. |
 
 - A [canary](policy-spec.md#a-canary-profile) is a second profile that decides a share of a binding's requests.
   For a request the canary decided, `profile_name` names the canary's profile.
@@ -55,10 +55,15 @@ The answer is the *decision record*:
 A gateway's `/policy/explain/{id}` shows only the decisions the gateway made by itself.
 For a request the controller decided, ask the controller that leads, through its `Explain` call.
 `Explain` is the gRPC call `smg.policy.v1.GrandCentral/Explain` on the control listener (`--control-listen`), and it takes a `gateway_id` and a `request_id`.
+
 The `gateway_id` is the gateway's name: `<HOSTNAME>-<port>`, with its own listen port.
+With no `HOSTNAME`, under port 0, or where the controller would not take that name, the gateway takes a random `smg-<uuid>` at each start.
+The gateway logs its name once at its start, in the line `Grand Central: gateway <name> follows the workers of the controller at <address>`.
 The gateway's 404 for such an id ends with that name.
 
 [The service's page](service.md#the-calls) lists the controller's calls; no command-line tool for them is bundled.
+The controller serves no reflection, so a client needs the contract file, [`grand_central.proto`](../contracts/grand_central.proto).
+The `request_id` is a `bytes` field: a JSON client sends it in base64.
 
 The controller decides on a number of *shards* (`--decide-shards`), and each model's requests all go to one of them.
 Each shard keeps a ring of 1,024 records of its own.
@@ -90,7 +95,7 @@ The series to watch first:
 |---|---|
 | `smg_grand_central_state{state}` | 1 for the current state: `starting`, `leader`, `syncing`, `follower` or `draining`. |
 | `smg_grand_central_replication_synced` | 1 on a standby that is in sync with its leader. On a leader it is 0. |
-| `smg_grand_central_replication_lag_seconds` | Seconds since a standby was last in sync with its leader. On a leader it is 0. |
+| `smg_grand_central_replication_lag_seconds` | Seconds since a standby was last in sync with its leader. It is 0 on a leader, and on a standby that has not been in sync yet. |
 | `smg_grand_central_decide_busy_total{reason}` | `Busy` answers, by reason. The gateway then decides the request by itself, or keeps it waiting and asks again. |
 | `smg_grand_central_decide_no_decision_total{cause}` | `Busy` answers with no reason, by cause; `document_awaited` means the controller has no spec. |
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions dropped at the last check, because too little time was left to decide or to send the request. |
@@ -113,12 +118,12 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 | Alert | Why |
 |---|---|
 | `smg_policy_faults_total` rises. | Grand Central caught a panic: a decision, an event or its upkeep failed. |
-| No controller shows `leader` in `smg_grand_central_state`. | No controller decides; every gateway decides by itself. |
+| No controller shows `leader` in `smg_grand_central_state`. | No controller decides. Each gateway decides by itself, except for the low-priority requests an admission holds under `enforce`: those wait, and get a 429 at their longest wait. |
 | `smg_grand_central_replication_synced` is 0 on a standby. | That standby cannot serve gateways their worker list, and a planned hand-over waits for a standby in sync. |
-| `smg_grand_central_decide_busy_total` rises fast. | Gateways are deciding by themselves, without the controller's fleet-wide counts. |
+| `smg_grand_central_decide_busy_total` rises fast. | Gateways are deciding by themselves, without the controller's fleet-wide counts, or keeping held requests waiting and asking again. |
 | `smg_grand_central_decide_no_decision_total{cause="document_awaited"}` rises. | The controller has no spec. |
 | `smg_policy_spec_apply_total{result="rejected"}` rises. | A spec change was refused, and the old spec still runs. |
-| `smg_grand_central_load_poll_failures_total` rises. | Load reports stop arriving: [the section below](#when-load-reports-stop) says what follows. |
+| `smg_grand_central_load_poll_failures_total` or `smg_grand_central_load_scrape_failures_total` rises. | Load reports stop arriving: [the section below](#when-load-reports-stop) says what follows. |
 | `smg_policy_admission_line_workers` is 0. | A *pressure line*, one check of an admission's `lines`, counts no worker, so it reads as over its limit: under `enforce`, the admission holds its low-priority requests. |
 | `smg_policy_admission_limit_requests_total{result="refused"}` rises. | A rate limit refuses requests. |
 
@@ -132,15 +137,15 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 ## Log entries
 
 - The controller warns once in a gateway's session when the failed requests that gateway decided by itself reach their cap for one worker.
-  The cap is one failure fewer than the worker's circuit breaker needs to open: four in a row by default.
-  The warning names both.
+  The warning names the gateway and the worker.
+- That cap is one failure fewer than the controller's own circuit breaker for the worker needs to open: four in a row by default.
 - Two gateways that give the controller the same name end each other's session in turn.
   Each then warns, at every reconnect, that another gateway uses its name, and shows the name as `gateway_id`.
 - A gateway that refuses a spec its controller pushed warns with the reason, and keeps the spec it ran before.
 
 ## What is not counted yet
 
-- No metric counts a canary's decisions yet.
+- No series has a label for a canary: a canary's selections count under its profile's name.
 - The controller's own circuit breakers publish no metrics.
 - Four planned names have no writer yet: `smg_policy_lease_expired_total`, `smg_policy_leases`, `smg_policy_fallback_total` and `smg_policy_deadline_misses_total`.
 - The controller alone writes `smg_policy_spec_generation` and `smg_policy_spec_apply_total`: no gateway writes either yet, in process or under a controller.
