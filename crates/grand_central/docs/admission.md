@@ -1281,8 +1281,31 @@ A spec lists at most 16, so no label is folded.
 - `model` names one pool where an admission holds many models.
   The two line gauges are the first series on the crate's metrics page with a model label, by decision 17.
 
-- A gateway under a controller counts no request that it holds on a ticket of its own, in any of these families.
-  Such a request's first ask got no answer, and a shed of it names the admission.
+- A gateway under a controller counts a request that waits on a ticket of its own, as its engine counts its own tickets.
+  The request reads `held` where that ticket is issued, and `full` or `closed` where it is shed there.
+
+- Such a ticket has one end, with its wait from its issue.
+  It is `turn` where its controller's answer takes its place: a pick, a ticket or a shed.
+
+- It is `turn` too where an ask cannot leave, now or later, and the gateway's own engine decides.
+  Under `enforce` that answer counts nothing more among the requests.
+  A ticket that the engine then issues counts as a ticket alone: its end, its wait and the gauge.
+
+- Else it ends as `waited`, `closed` or `client`, and never as `abandoned`: no turn of the engine's own is its.
+  The gauge counts it while it waits, beside the engine's own tickets.
+  `queue_size` bounds each of the two counts, so the gauge can read up to twice that.
+
+- Its controller counts the request again, as the new arrival it is there.
+  So one request can show on two metrics pages.
+
+- A spec that turns the admission to `log-only` while such a ticket waits counts its request by its own mode, where the gateway's own engine decides it.
+  It counts a request on the engine's own ticket so.
+
+- A controller's ticket that takes the own ticket's place keeps the request counted.
+  Under `enforce` the gateway's own engine counts nothing more among the requests where it later decides that request, behind that ticket or one that follows it.
+
+- A controller's ticket that takes the place of a ticket that the gateway's own engine issued keeps nothing.
+  The engine counts that request again where it later decides it.
 
 Log lines come at an edge, and none at a request:
 

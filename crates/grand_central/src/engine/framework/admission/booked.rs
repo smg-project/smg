@@ -374,6 +374,13 @@ impl Admitted {
         self.held_bands().is_some()
     }
 
+    /// Whether an admission of the document holds requests
+    /// ([`Hold::enforce`]).
+    #[cfg(feature = "follower")]
+    pub(crate) fn enforces(&self) -> bool {
+        self.admissions.iter().any(|of| of.hold.enforce)
+    }
+
     /// The bands that the document's admissions which keep a booking hold
     /// ([`Hold::keeps`]), as one range over each one's, both ends
     /// inclusive: `None` where no admission keeps one. A request of a band
