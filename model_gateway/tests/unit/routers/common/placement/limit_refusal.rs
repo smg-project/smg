@@ -3,14 +3,15 @@
 //! `admission-limit`, with a retry hint. Each case of an answer hands a
 //! judge the engine's answer as given and reads what the judge makes of
 //! it. The cases behind them run an engine under a limit of a spec. They
-//! read what a pair that waits for a prefill's slot is charged, and what a
-//! request over a limit in `enforce` is answered.
+//! read what a pair that waits for a prefill's slot is charged, what a
+//! request over a limit in `enforce` is answered, and that a limit leaves
+//! a plain request to one pick.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::StatusCode;
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
+    document::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec},
     engine::ADMISSION_LIMIT,
 };
 
@@ -383,6 +384,14 @@ fn turns_under(limits: Option<serde_json::Value>) -> (WorkerRegistry, PolicyRegi
     (registry, policies)
 }
 
+/// Asserts that the four placements whose workers `urls` names, in their
+/// order, took the rotation's turns over the two workers.
+fn took_turns<'a>(urls: impl Iterator<Item = &'a str>) {
+    let turns: Vec<_> = urls.collect();
+    assert_ne!(turns[0], turns[1], "{turns:?}");
+    assert_eq!(turns[..2], turns[2..], "the rotation's turns: {turns:?}");
+}
+
 /// A limit beside a pick leaves a plain single request to the pick. The
 /// stock document's one profile takes turns, and its binding's admission
 /// states a limit in `enforce` and no line: four tokens a minute. The
@@ -424,15 +433,145 @@ fn a_limit_beside_a_pick_leaves_a_request_to_the_rotations_turn() {
         }
     }
     for placed in [&here, &there] {
-        let turns: Vec<_> = placed.iter().map(|(url, _)| url.as_str()).collect();
-        assert_ne!(turns[0], turns[1], "{turns:?}");
-        assert_eq!(turns[..2], turns[2..], "the rotation's turns: {turns:?}");
+        took_turns(placed.iter().map(|(url, _)| url.as_str()));
     }
     let ends = |placed: &[(String, bool)]| placed.iter().map(|(_, end)| *end).collect::<Vec<_>>();
     let told = (ends(&here), ends(&there));
     assert_eq!(told, (vec![true; 4], vec![false; 4]), "a limit of tokens");
     let counted = counted_as(&limited.1, "refused");
     assert_eq!(counted, [4, 2], "one count a request passed and a refusal");
+}
+
+/// The key a route counts a request under where its placement names no
+/// routing value.
+const ROUTES_KEY: &str = "the route's own key";
+
+/// The id each request of [`turns_beside`] states.
+const OWN_ID: &str = "conversation-1";
+
+/// A gateway of two regular workers whose engine runs the stock single
+/// document beside another model's place: under `limits`, the limits of
+/// its one admission, or under no admission. The stock profile takes
+/// turns, and its binding reads a request's own id as its routing key.
+/// Ahead of it stands another model's binding under the stock profile
+/// `beside`, which names no admission and reads no routing key.
+fn turns_beside(
+    beside: &str,
+    limits: Option<serde_json::Value>,
+) -> (WorkerRegistry, PolicyRegistry) {
+    let registry = pd_registry(&[
+        ("http://w:1", WorkerType::Regular, None),
+        ("http://w:2", WorkerType::Regular, None),
+    ]);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let mut source = KeySourceSpec::default();
+    source.rid = true;
+    document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+    if let Some(limits) = limits {
+        document = limited_spec(document, limits);
+    }
+    let other = PolicySpec::preset(beside).expect("a stock preset");
+    document.profiles.extend(other.profiles);
+    let mut ahead = document.bindings[0].clone();
+    ahead.matcher.model = "another-model".into();
+    ahead.profile = Some(beside.into());
+    ahead.admission = None;
+    ahead.routing_key = None;
+    document.bindings.insert(0, ahead);
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    engine_on(&policies, spec);
+    (registry, policies)
+}
+
+/// What the two cases below read of the gateways of [`turns_beside`] whose
+/// other place stands under the stock profile `beside`. The model's own
+/// binding states a limit in `enforce` and no line: four requests a minute.
+/// A limit of requests owes a request's end nothing, so its charge stands
+/// ahead of a pick. The four requests the limit passes take the rotation's
+/// turns over the two workers, as four requests do under no admission.
+/// Each placement keeps the engine's side of its request, under the limit
+/// as under none.
+///
+/// One pick reads no fact of a request, so its placement names no routing
+/// value: the route's guard counts each request under the route's own key,
+/// not under the id the binding's routing key reads. A whole decision
+/// names that id.
+///
+/// The two requests behind the four are over the budget, and each is
+/// refused with a hint. The limit counts each request it passed once, and
+/// each refusal once.
+fn picked_beside(beside: &str) {
+    let limited = turns_beside(beside, Some(enforced("requests_per_minute", 4)));
+    let free = turns_beside(beside, None);
+    // A placement's worker, whether it keeps the engine's side, and what
+    // its guard counts under the request's own id and the route's own key.
+    let asked = |gateway: &(WorkerRegistry, PolicyRegistry)| {
+        let (registry, policies) = gateway;
+        let pool = RoutingPool::GrpcPipelineRegular;
+        let inputs = PlacementInputs {
+            rid: Some(OWN_ID),
+            ..Default::default()
+        };
+        select_single(
+            registry,
+            policies,
+            MODEL,
+            pool,
+            None,
+            inputs,
+            Stated::nothing,
+        )
+        .map(|placed| {
+            let guard = placed.guard(Some(ROUTES_KEY));
+            let under = |key: &str| placed.worker().routing_key_inflight(key);
+            let counts = (under(OWN_ID), under(ROUTES_KEY));
+            drop(guard);
+            (placed.worker().url().to_owned(), placed.tells_end(), counts)
+        })
+        .map_err(|miss| Box::new(single_failure(registry, MODEL, pool, None, miss)))
+    };
+    for gateway in [&limited, &free] {
+        let placed = (0..4).map(|_| asked(gateway).expect("room for four requests"));
+        let placed: Vec<_> = placed.collect();
+        took_turns(placed.iter().map(|(url, ..)| url.as_str()));
+        for (_, keeps_side, counts) in &placed {
+            assert!(*keeps_side, "the engine is owed a word of the request");
+            assert_eq!(*counts, (0, 1), "a pick names no routing value");
+        }
+    }
+    for _ in 0..2 {
+        let Err(verdict) = asked(&limited) else {
+            panic!("the budget is spent");
+        };
+        let answer = refusal(*verdict);
+        assert!(
+            hint(&answer).is_some(),
+            "the seconds until the limit has room"
+        );
+    }
+    let counted = counted_as(&limited.1, "refused");
+    assert_eq!(counted, [4, 2], "one count a request passed and a refusal");
+}
+
+/// A limit beside a stage that hears leases leaves a plain single request
+/// to one pick too. Another model's place stands under the stock `bucket`,
+/// whose stage hears each lease's issue and its dispatch. So the engine
+/// notes each pick with a lease, and the pick's placement keeps that lease
+/// ([`picked_beside`]).
+#[test]
+fn a_limit_beside_a_stage_that_hears_leases_places_a_request_by_one_pick() {
+    picked_beside("bucket");
+}
+
+/// And so does a limit beside a count of sends. Another model's place
+/// stands under the stock `least_load`, whose count of sends the engine
+/// feeds at each dispatch, and no stage of the spec hears a lease. A pick
+/// then holds no lease: its placement owes the engine its send, which the
+/// count takes ([`picked_beside`]).
+#[test]
+fn a_limit_beside_a_count_of_sends_places_a_request_by_one_pick() {
+    picked_beside("least_load");
 }
 
 /// Under a limit in `enforce` a pair that waits for a prefill's slot is
