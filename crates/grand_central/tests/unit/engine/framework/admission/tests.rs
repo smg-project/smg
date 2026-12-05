@@ -61,6 +61,8 @@ fn line(terms: &[(CostTerm, f64)], capacity: f64, sent: Option<&Arc<DispatchCred
         reopen: 0.5,
         sent: sent.cloned(),
         untold: None,
+        uncached: 0.0,
+        left: None,
         signals: Box::default(),
         capacity: None,
     }
@@ -163,8 +165,8 @@ impl Room {
         };
         tally.dispatched(&lease, &target, Side::Single, 0, || true);
         let part = Part {
-            requests: 1,
             tokens,
+            uncached: 0,
         };
         self.admitted.sent(self.ids[worker], 0, part);
     }
@@ -186,8 +188,8 @@ impl Room {
         self.admitted
             .dispatched_untold(&lease, &target, Side::Single, 0, &|| true);
         let part = Part {
-            requests: 1,
             tokens,
+            uncached: 0,
         };
         self.admitted.sent(self.ids[worker], 0, part);
     }
@@ -359,8 +361,8 @@ fn a_part_over_a_lines_whole_limit_fits_at_its_reopen_mark() {
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 0)], start), start);
     let large = |tokens| Part {
-        requests: 1,
         tokens,
+        uncached: 0,
     };
     assert!(fits(&room.lines, large(5000)), "a quiet line takes it");
     room.send(&tally, 0, 500, start);
@@ -400,8 +402,8 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
                 room.send(&tally, 0, sent, start);
             }
             let part = Part {
-                requests: 1,
                 tokens,
+                uncached: 0,
             };
             let answer = if booking {
                 let booked = room.lines.book(part, FIRST);
@@ -543,8 +545,8 @@ fn a_worker_object_is_known_by_its_address_and_its_first_rank() {
         };
         tally.dispatched(&lease, &target, Side::Single, 0, || true);
         let part = Part {
-            requests: 1,
             tokens: 0,
+            uncached: 0,
         };
         room.admitted.sent(room.ids[worker], dp_rank, part);
     };
@@ -842,8 +844,8 @@ fn a_members_sends_stay_in_its_pools_sum_until_they_are_given_back() {
     let read = |sums: &Sums| (sums.requests.load(Relaxed), sums.tokens.load(Relaxed));
     let (member, pool) = (Sums::default(), Sums::default());
     let part = Part {
-        requests: 1,
         tokens: 7,
+        uncached: 0,
     };
     member.add(part);
     pool.add(part);
@@ -966,8 +968,8 @@ fn a_send_that_lands_behind_its_members_leaving_leaves_the_pools_sum() {
         }
     });
     let part = Part {
-        requests: 1,
         tokens: 100,
+        uncached: 0,
     };
     room.admitted.sent(second, 0, part);
     drop(BETWEEN.with(RefCell::take));
@@ -1087,8 +1089,8 @@ fn a_pass_stores_a_lines_flag_over_no_mark_that_a_request_set_inside_it() {
         steps += 1;
         if steps == 2 {
             let send = Part {
-                requests: 1,
                 tokens: 0,
+                uncached: 0,
             };
             inside.lines.since[0].add(send);
             assert_eq!(judge(&inside.lines, &request(-100)), held, "20 of 20");
@@ -1138,8 +1140,8 @@ fn a_pass_opens_the_latch_over_no_mark_that_a_request_set_inside_it() {
         steps += 1;
         if steps == 4 {
             let send = Part {
-                requests: 1,
                 tokens: 0,
+                uncached: 0,
             };
             inside.lines.since[0].add(send);
             assert_eq!(judge(&inside.lines, &request(-100)), held, "20 of 20");

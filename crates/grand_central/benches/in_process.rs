@@ -77,6 +77,10 @@
 //! an encode request's.
 //! `--admission elsewhere-encoders` is that run with a line of the other
 //! model's encoders.
+//! `--line tokens` has each line of that admission read the tokens of its
+//! side's sends in the place of their number, and `--line uncached` the
+//! tokens left to prefill: a held request is then sized by its estimate,
+//! inside its decision's naming (a single request's cell).
 //! `--limit admission` has the cell's binding name an admission that is on
 //! and states one limit by admission, of amounts no run reaches: each
 //! request is charged in its one counter and placed. `--limit tenant`
@@ -1844,6 +1848,9 @@ struct Run {
     /// limit refuses the run's requests: the bench's `admitted` file reads
     /// it.
     limit_mode: admitted::Mode,
+    /// The term that each line of the cell's admission reads of its side's
+    /// sends: the bench's `admitted` file reads it.
+    line: admitted::Term,
     /// How many lists of the cell's workers a caller asks by turns: one, or
     /// two.
     lists: u64,
@@ -1899,6 +1906,7 @@ fn run() -> Run {
         labels_at: None,
         limit: None,
         limit_mode: admitted::Mode::Counted,
+        line: admitted::Term::Requests,
         lists: 1,
         live_gates: false,
         no_room: 0,
@@ -1955,6 +1963,7 @@ fn run() -> Run {
             "--labels-at" => run.labels_at = Some(number() as usize),
             "--limit" => run.limit = Some(admitted::Limit::named(&value)),
             "--limit-mode" => run.limit_mode = admitted::Mode::named(&value),
+            "--line" => run.line = admitted::Term::named(&value),
             "--lists" => run.lists = number(),
             "--live-gates" => run.live_gates = number() != 0,
             "--no-room" => run.no_room = number() as usize,

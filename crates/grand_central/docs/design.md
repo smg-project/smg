@@ -303,7 +303,7 @@ The engine then reads those bindings and the patterns' alone, in document order,
 A binding may also state a fact of the request: the prompt's size (`prompt_tokens`), its estimated uncached tokens (`uncached_tokens`), the tenant, the priority band or a header.
 It then takes a request where every field it states holds, and the first binding that takes a request decides it.
 The estimate is matched under a host whose engine takes it: the placing calls do, and their sum says so (`StageRegistry::asking_by_placing_calls`).
-The call that places a request takes one estimate, where the request's facts are first stated (`Made::held_blocks`).
+The call that places a request takes one estimate for the match, where the request's facts are first stated (`Made::held_blocks`).
 It is the prompt's size less the deepest prefix that a worker of the request's list holds by the model's index of cache events (`overlap::deepest_held`).
 The facts state that prefix as a count of blocks, in the two bytes they had spare, and the match reads the estimate off it (`RequestFacts::uncached_tokens`).
 The count is kept with the call's hashes of the prompt, so a match that found its binding by it finds that binding at every later statement of the request.
@@ -2272,7 +2272,7 @@ For a single request it exists only where the document takes a lease event.
 Where a stage takes one, every pick has a lease.
 Where a count of sends is all that takes one and the document keeps no sample, a single request the one call decides has none, with no request made (section 5.6) or with the request the call built: its placement owes its send.
 `sent` counts that send in every count of sends in force, by the function a lease's dispatch counts it by, with the same worker, rank, instant and size.
-A count that credits a send's remainder (`spill.uncached_credit`) reads one thing more of a dispatch, what the decision says the worker holds.
+A count that credits a send's remainder (`spill.uncached_credit`, or an admission's line of `sent.uncached_tokens`) reads one thing more of a dispatch, what the decision says the worker holds.
 A send owed under no lease states that share too, so a request the call built holds no lease under such a count either, and a count of a later document that credits a remainder counts what is left of it.
 Under an admission whose lines take the sends, the counts and those lines may be all that take a lease event, in a document that keeps no sample.
 There the place one pick decides for a single request the one call places has none either, and neither has a decision of that call with no request made.
@@ -3688,7 +3688,7 @@ request ──> route (HTTP or gRPC, any family)
   Classic observes a `cache_aware` selection that it decides by events or in a tree, so both sides of a pair where both make such a selection.
 
   Under a hash index a single request decided inside the placement map the gateway lends states no share, so the gateway observes nothing for it, as classic's hash decision observes none.
-  Under the uncached credit its pick of a holder states the head the map names, for the count of sends, and the gateway observes nothing from it.
+  Under the uncached credit, or an admission's line of `sent.uncached_tokens`, its pick of a holder states the head the map names, for the count of sends, and the gateway observes nothing from it.
   A pair there is lent no map.
   Where its pick states a share, it states it by what its prefill's column holds: the engine's record of sent prefixes or the model's index of cache events.
   Classic's hash sides observe none.

@@ -71,7 +71,7 @@ use super::{document::InForce, place::Turn, InProcess};
 use crate::tracking::lease::ReleaseReason;
 use crate::{
     engine::{
-        framework::admission::{Lines, Part, TicketEnd, DECODES},
+        framework::admission::{booked::Left, Lines, Part, TicketEnd, DECODES},
         view::Phase,
     },
     store::GatewayId,
@@ -154,6 +154,12 @@ impl Room for Lines {
     }
 
     fn book(&self, part: Part, pools: u8) -> bool {
+        // The lines say which kind of part a ticket's is. One that lines
+        // of another term issued, kept across a pushed document, states
+        // no tokens left to prefill: such lines count it whole.
+        if self.sized() {
+            return Self::book(self, Left(part), pools);
+        }
         Self::book(self, part, pools)
     }
 

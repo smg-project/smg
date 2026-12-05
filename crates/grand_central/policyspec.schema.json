@@ -1439,7 +1439,7 @@
           ]
         },
         "used": {
-          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term.",
+          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term. A line of the `single` side takes one name more,\n`sent.uncached_tokens`: a send counts there at the prompt left to\nprefill, and a request at its estimate of that.",
           "type": "object",
           "additionalProperties": {
             "type": "number",

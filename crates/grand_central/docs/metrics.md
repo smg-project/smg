@@ -289,7 +289,7 @@ Under the engine `smg_cache_aware_match_ratio` is observed from the overlap a pi
 - Under a hash index a single request decided inside the placement map the gateway lends states no share.
   So the gateway observes nothing for it, as a classic hash decision observes none.
 
-- Under `spill.uncached_credit` such a request's pick of a holder states the head the map names, for the tally of sends (`OverlapSource::Map`).
+- Under `spill.uncached_credit`, or an admission's line of `sent.uncached_tokens`, such a request's pick of a holder states the head the map names, for the tally of sends (`OverlapSource::Map`).
   The gateway observes nothing from that source.
 
 - A pair under a hash index is lent no map.

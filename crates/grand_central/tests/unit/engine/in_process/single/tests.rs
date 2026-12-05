@@ -795,7 +795,7 @@ pub(crate) fn keyed_under_sessions(kept: RulePlaced) -> AppliedSpec {
 /// lookup is named. The lookup names the deepest holders alone, so a
 /// shorter copy at another worker reads as none. The read's own answer
 /// picks nobody, so it writes nothing.
-fn recorded(engine: &InProcess, list: &[Arc<dyn Worker>], tokens: &[u32]) -> Vec<u32> {
+pub(crate) fn recorded(engine: &InProcess, list: &[Arc<dyn Worker>], tokens: &[u32]) -> Vec<u32> {
     let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
     let mut asked = request();
     asked.facts.now_micros = engine.clock.micros(Instant::now());

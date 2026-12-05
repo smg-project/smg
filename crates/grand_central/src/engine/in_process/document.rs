@@ -599,30 +599,44 @@ pub(super) const fn holds_of(words: u8) -> bool {
 }
 
 /// The read depth, in block hashes, at or under which a document that
-/// matches by a request's estimated uncached tokens is warned of at its
-/// start ([`InForce::warn_of_estimate_depth`]): the default of
+/// reads a request's estimated uncached tokens is warned of at its start
+/// ([`InForce::warn_of_estimate_depth`]): the default of
 /// `view.max_block_hashes`.
 const ESTIMATE_DEPTH_WARNED: usize = 256;
 
 impl InForce {
-    /// One warning at the document's start, where a binding of it matches
-    /// by a request's estimated uncached tokens and its view reads 256
-    /// block hashes of a prompt or fewer (`view.max_block_hashes`, written
-    /// or left to the default). No source of the estimate matches deeper,
-    /// so what a worker holds of a longer prompt past that depth counts as
-    /// uncached, and nothing else says so. The line says the depth in
-    /// blocks: a block's size in tokens may be learned only as the engine
-    /// runs.
+    /// One warning at the document's start, where it reads a request's
+    /// estimated uncached tokens and its view reads 256 block hashes of a
+    /// prompt or fewer (`view.max_block_hashes`, written or left to the
+    /// default). Two readers take that estimate: a binding that matches
+    /// by it, and an admission's line that sizes a held request by the
+    /// tokens left to prefill (`sent.uncached_tokens`). The warning names
+    /// which of the two the document holds. No hashed source of the
+    /// estimate matches deeper, so what a worker holds of a longer prompt
+    /// past that depth counts as uncached there, and nothing else says
+    /// so. The warning says the depth in blocks: a block's size in tokens
+    /// may be learned only as the engine runs.
+    ///
+    /// The words name the hashed sources alone. A match reads no other.
+    /// A line's estimate may come off a tree that its host lends, which
+    /// reads by its own bound, or stand at the whole prompt under a
+    /// profile that reads no holders: the document does not say which
+    /// road its host has, so the warning is said for every such line.
     ///
     /// The engine calls it where it takes a document, once for it: the
     /// documents held for its named profiles say nothing.
     pub(super) fn warn_of_estimate_depth(&self) {
         let depth_blocks = self.spec.max_block_hashes();
-        if self.spec.engine().matches_by_estimate() && depth_blocks <= ESTIMATE_DEPTH_WARNED {
+        let engine = self.spec.engine();
+        let by_match = engine.matches_by_estimate();
+        let by_line = engine.admitted().is_some_and(|admitted| admitted.sized());
+        if (by_match || by_line) && depth_blocks <= ESTIMATE_DEPTH_WARNED {
             warn!(
                 generation = self.spec.generation(),
                 depth_blocks,
-                "a binding matches by a request's estimated uncached tokens, read no deeper than `view.max_block_hashes` blocks of a prompt: what a worker holds past that depth counts as uncached"
+                by_match,
+                by_line,
+                "a binding's match or an admission's line reads a request's estimated uncached tokens, and a hashed source of that estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: what a worker holds past that depth counts as uncached there"
             );
         }
     }

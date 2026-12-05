@@ -27,12 +27,14 @@ use std::sync::Arc;
 
 use super::{
     admission::{keep_one_tally, profile_of},
-    named_term, At, Deferred, Named,
+    named_term,
+    profile::mean_prefill,
+    At, Deferred, Named,
 };
 use crate::{
     document::spec::{
-        AdmissionLimit, AdmissionMode, BindingAdmission, BindingSpec, PlanName, PolicySpec,
-        SpecError,
+        AdmissionLimit, AdmissionLine, AdmissionMode, BindingAdmission, BindingSpec, PlanName,
+        PolicySpec, SpecError,
     },
     engine::framework::{
         admission::{Admitted, Hold, LineRule},
@@ -124,7 +126,15 @@ pub(super) fn admitted_of(
             let at = At::new(format!("{}.lines[{index}]", at.0));
             let mut terms = Vec::with_capacity(line.used.len());
             let mut signal_terms = Vec::new();
+            // The coefficient of the line's own term, which the names'
+            // one resolver does not know: the shape's check took the name
+            // for this line, or refused it.
+            let mut uncached = 0.0;
             for (written, &coefficient) in &line.used {
+                if written == AdmissionLine::UNCACHED_TOKENS {
+                    uncached = coefficient;
+                    continue;
+                }
                 match named_term(signals, &at, "used", written)? {
                     Named::Field(term) => terms.push((term, coefficient)),
                     Named::Signal(signal) => signal_terms.push((signal, coefficient)),
@@ -150,13 +160,23 @@ pub(super) fn admitted_of(
             });
             let pool = LineRule::pool_of(side);
             let tally = settings.filter(|_| counts).map(&mut sent);
+            // The side's count for the line's own term: the same two
+            // settings, under the floor of that profile's mean prefill.
+            // A send stands there at the tokens left to prefill.
+            let left = profile.filter(|_| uncached != 0.0).map(|profile| {
+                sent(SentSettings {
+                    ttl_ms: profile.sent_ttl_ms,
+                    report_delay_ms: profile.sent_report_delay_ms,
+                    uncached_floor: Some(mean_prefill(profile)),
+                })
+            });
             // The admissions' own count beside the side's, under the same
             // two settings: it takes the send of a pick that a sessions
             // rule keeps from the profile, which the side's count does not.
             // It stands whatever the bindings say of such a rule. So a spec
             // that drops the rule keeps the sends counted under it, and a
             // pick kept under an earlier spec is counted at its send.
-            let beside = tally.as_ref();
+            let beside = tally.as_ref().or(left.as_ref());
             rules.push(LineRule {
                 pool,
                 loads: terms.iter().any(|(term, _)| term.reads_load()),
@@ -165,6 +185,8 @@ pub(super) fn admitted_of(
                 reopen: line.reopen,
                 untold: beside.map(|count| admitted.untold_count(pool, count)),
                 sent: tally,
+                uncached,
+                left,
                 signals: signal_terms.into(),
                 capacity: by_signal,
             });

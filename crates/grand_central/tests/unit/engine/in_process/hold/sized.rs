@@ -1,0 +1,910 @@
+//! The cases of an admission's line that reads the tokens left to prefill
+//! (`sent.uncached_tokens`), in a host's own process. A send counts on such
+//! a line at its prompt's tokens less what its worker holds of them, never
+//! under the floor of the count that the term reads. A held request books
+//! its estimate of that number: its prompt's tokens less what the deepest
+//! holder its decision is named holds. The step is taken inside the
+//! decision's naming, so a request that takes a ticket leaves its ticket
+//! and its count, and nothing else.
+
+use std::{borrow::Cow, collections::HashMap, thread, time::Duration};
+
+use kv_index::{ChainBlockMap, ChainIndex, ContentHash, StoredBlock};
+use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
+
+use super::{
+    super::{once, Step},
+    *,
+};
+use crate::{
+    document::{spec::RulePlaced, MANUAL_SESSION_HEADER},
+    engine::{
+        decision::{Queue, Trace},
+        in_process::{
+            single::tests::{
+                handed_whole_of, hashed_document, keyed_by_block, lending, lending_map_of,
+                recorded, under_sessions,
+            },
+            task::tests::{monitor, settle, spawned},
+        },
+        view::Identity,
+        CacheIndex, CacheIndexes, Demands, HashSeeds, HeaderRead, PromptEntry, TokenKey,
+    },
+    tracking::Placement,
+};
+
+/// A prompt's tokens in these cases: 256 blocks, as many as a request
+/// carries hashes for.
+const PROMPT: u32 = 4_096;
+
+/// What a send counts on the line where its worker holds its prompt whole:
+/// the floor of the count that the term reads, the mean prefill that the
+/// profile's load stage states by default.
+const FLOOR: f64 = 1_024.0;
+
+/// One line of the tokens left to prefill over two workers of 6,144 each:
+/// its limit is three whole prompts.
+fn lines() -> Value {
+    json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 6144 }])
+}
+
+/// A prompt of [`PROMPT`] tokens from `first` on: two that start 4,096
+/// apart share no token.
+fn prompt(first: u32) -> Vec<u32> {
+    (first..first + PROMPT).collect()
+}
+
+/// A caller's entry for its prompt in a tree or a placement map it lends:
+/// the prompt's token ids under no cache partition.
+struct Entry<'a>(&'a [u32]);
+
+impl PromptEntry for Entry<'_> {
+    fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        Some(TokenKey::of(Cow::Borrowed(self.0), 0))
+    }
+}
+
+/// One request of the band `priority` over `members` for the prompt
+/// `entry` names, with the ticket it waited on and its `headers`.
+fn stating<'a>(
+    priority: i32,
+    ticket: Option<Ticket>,
+    members: &'a PublishedList,
+    entry: &'a Entry<'a>,
+    headers: &'a dyn HeaderRead,
+) -> PlaceRequest<'a> {
+    PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(entry.0),
+            entry: Some(entry),
+            ..Prompt::NONE
+        },
+        headers,
+        ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+    }
+}
+
+/// `engine` as its host holds it: for the life of the process.
+fn kept(engine: InProcess) -> &'static InProcess {
+    Box::leak(Box::new(engine))
+}
+
+/// What a road keeps of where prompts went, over a list and for a prompt:
+/// a number that a write moves.
+type Keeps = Box<dyn Fn(&[Arc<dyn Worker>], &[u32]) -> usize>;
+
+/// The cache events of a worker that was sent a prompt, where a road reads
+/// an index of them.
+type Cached = Box<dyn Fn(&dyn Worker, &[u32])>;
+
+/// One road by which a decision is named who holds its prompt, as the
+/// story of these cases reads it ([`told`]).
+struct Road {
+    engine: &'static InProcess,
+    /// What a send counts where it goes to the worker that the road names
+    /// as the holder of its prompt.
+    left: f64,
+    keeps: Keeps,
+    cached: Cached,
+}
+
+impl Road {
+    /// A road whose own decisions store where a prompt went: no worker's
+    /// event is read.
+    fn storing(
+        engine: &'static InProcess,
+        left: f64,
+        keeps: impl Fn(&[Arc<dyn Worker>], &[u32]) -> usize + 'static,
+    ) -> Self {
+        Self {
+            engine,
+            left,
+            keeps: Box::new(keeps),
+            cached: Box::new(|_, _| {}),
+        }
+    }
+}
+
+/// The story each road is held to, over two workers and a line of three
+/// whole prompts.
+///
+/// A send of a prompt nobody holds counts whole. A held request of that
+/// prompt then books its estimate, `left` on this road, and one of a
+/// prompt nobody holds books its whole prompt. The next request of a held
+/// band has no room. It takes a ticket and is counted, and the road keeps
+/// nothing of it: its step answered inside its decision's naming, ahead of
+/// every stage, and a decision with no pick stores nothing.
+///
+/// The request that booked its estimate goes to the holder, so its send
+/// counts what it booked. Room opens where a booked request is given up:
+/// the turn books the part the ticket was issued for. The request is named
+/// again at its turn, and its pick states that nobody held its prompt: a
+/// ticket that had stored the prompt would be its holder. Its send counts
+/// whole, and the road keeps the prompt from then on.
+async fn told(road: Road) {
+    let Road {
+        engine,
+        left,
+        keeps,
+        cached,
+    } = road;
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>, tokens: &[u32]| {
+        let entry = Entry(tokens);
+        let placed = engine.place(&stating(priority, ticket, &members, &entry, &()));
+        placed.map(Placement::kept)
+    };
+    let whole = f64::from(PROMPT);
+    let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
+
+    let mut first = place(0, None, &seen).expect("a placement");
+    first.sent(Side::Single);
+    cached(first.worker.as_ref(), &seen);
+    assert_eq!(held(engine), (vec![whole], 0), "a miss counts whole");
+
+    let mut again = place(-100, None, &seen).expect("room");
+    assert!(Arc::ptr_eq(&again.worker, &first.worker), "its holder");
+    assert_eq!(held(engine), (vec![whole + left], 1), "its estimate");
+    let booked = place(-100, None, &other).expect("room");
+    let full = 2.0 * whole + left;
+    assert_eq!(held(engine), (vec![full], 2), "nobody holds this one");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
+
+    let before = keeps(&list, &unseen);
+    let waits = place(-100, None, &unseen).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the line has no room for it: {waits:?}");
+    };
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
+    assert_eq!(keeps(&list, &unseen), before, "a ticket stores nothing");
+    assert_eq!(held(engine), (vec![full], 2), "and books nothing");
+
+    again.sent(Side::Single);
+    assert_eq!(held(engine), (vec![full], 1), "the send counts its part");
+
+    drop(booked);
+    assert_eq!(held(engine), (vec![whole + left], 0));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    assert_eq!(held(engine).0, [full], "the turn books the ticket's part");
+    let mut turned = place(-100, Some(ticket), &unseen).expect("its turn came");
+    assert_eq!(turned.overlap.blocks, 0, "nobody held its prompt");
+    assert_eq!(held(engine), (vec![full], 1));
+    turned.sent(Side::Single);
+    cached(turned.worker.as_ref(), &unseen);
+    assert_eq!(held(engine), (vec![full], 0), "a miss counts whole");
+    assert_ne!(keeps(&list, &unseen), before, "a placed request is kept");
+    assert_eq!(
+        counted(engine, AdmissionResult::Passed),
+        2,
+        "a turn is the ticket's"
+    );
+}
+
+/// The document of a preset whose first binding names the admission of
+/// these cases ([`lines`]), as a host that holds requests validates it.
+fn sized(document: PolicySpec) -> AppliedSpec {
+    validated(&holding(document, 1, lines(), 8))
+}
+
+/// Inside the match of a token tree its host lends, a held request is
+/// sized by the match: the tree holds the whole prompt for its worker, so
+/// the request books the floor. A ticketed request leaves the tree as it
+/// stood but for the mark of use that every match leaves on its path.
+#[tokio::test]
+async fn a_request_decided_inside_a_lent_tree_books_what_its_match_leaves() {
+    let (engine, tree) = lending(sized(stock("cache_aware")));
+    let stored = move |_: &[Arc<dyn Worker>], tokens: &[u32]| {
+        tree.match_prefix_with_counts(tokens).matched_token_count
+    };
+    told(Road::storing(kept(engine), FLOOR, stored)).await;
+}
+
+/// Inside a placement map its host lends under a hash index, a held
+/// request is sized by its deepest head: the map's heads end at 64 and 256
+/// tokens, so the request books its prompt less 256 tokens. A ticketed
+/// request leaves the map as it stood.
+#[tokio::test]
+async fn a_request_decided_inside_a_lent_map_books_what_its_head_leaves() {
+    let (engine, map) = lending_map_of(sized(hashed_document(None)));
+    let stored = move |_: &[Arc<dyn Worker>], _: &[u32]| map.len();
+    let left = f64::from(PROMPT - 256);
+    told(Road::storing(kept(engine), left, stored)).await;
+}
+
+/// Under a hash index with a boundary at every block, where no map is
+/// lent, a held request is sized by the engine's record of sent prefixes:
+/// the record holds the whole prompt for its worker, so the request books
+/// the floor. A ticketed request leaves no entry in the record.
+#[tokio::test]
+async fn a_request_named_by_the_record_books_what_its_holder_leaves() {
+    let engine = kept(InProcess::new(sized(keyed_by_block(stock("cache_aware")))));
+    let stored = move |list: &[Arc<dyn Worker>], tokens: &[u32]| {
+        recorded(engine, list, tokens).iter().sum::<u32>() as usize
+    };
+    told(Road::storing(engine, FLOOR, stored)).await;
+}
+
+/// A profile that is handed its column whole is sized by the column's
+/// deepest entry: the record holds the whole prompt for its worker, so
+/// the request books the floor. A ticketed request leaves no entry in the
+/// record.
+#[tokio::test]
+async fn a_request_handed_its_column_books_what_its_deepest_entry_leaves() {
+    let engine = kept(InProcess::new(sized(handed_whole_of(stock("cache_aware")))));
+    let stored = move |list: &[Arc<dyn Worker>], tokens: &[u32]| {
+        recorded(engine, list, tokens).iter().sum::<u32>() as usize
+    };
+    told(Road::storing(engine, FLOOR, stored)).await;
+}
+
+/// A host that hands its index of cache events and lends no tree.
+struct Hands(Arc<ChainIndex>);
+
+impl CacheIndexes for Hands {
+    fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+        Some(Arc::clone(&self.0) as Arc<dyn CacheIndex>)
+    }
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        None
+    }
+}
+
+/// Under an index of cache events a held request is sized by the index's
+/// rows: once its worker's events store the prompt whole, the request
+/// books the floor. The engine writes no index, so what a ticketed request
+/// could leave is its count alone: the index holds what the workers'
+/// events stored, and the record of sent prefixes holds nothing.
+#[tokio::test]
+async fn a_request_named_by_an_index_of_cache_events_books_what_its_holder_leaves() {
+    let engine = kept(InProcess::new(sized(stock("cache_aware"))));
+    let index = Arc::new(ChainIndex::new());
+    let host = Hands(Arc::clone(&index));
+    engine.affinity().set_indexes(Arc::new(host));
+    let events = Arc::clone(&index);
+    let cached = move |holder: &dyn Worker, tokens: &[u32]| {
+        let number = events.intern_worker(holder.url());
+        let number = number.expect("a worker number");
+        let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
+        let mut stated = RequestFacts::default();
+        hashes.write_to(&mut stated);
+        let block = |&hash: &u64| StoredBlock {
+            seq_hash: hash.into(),
+            content_hash: ContentHash(hash),
+        };
+        let blocks: Vec<StoredBlock> = stated.block_hashes.iter().map(block).collect();
+        let stored = events.apply_stored(number, &blocks, None, &mut ChainBlockMap::new());
+        stored.expect("the stored blocks");
+    };
+    let stored = move |list: &[Arc<dyn Worker>], tokens: &[u32]| {
+        let numbers = list
+            .iter()
+            .filter_map(|worker| index.worker_number(worker.url()));
+        let events: usize = numbers.map(|number| index.worker_blocks(number)).sum();
+        assert_eq!(recorded(engine, list, tokens), [0, 0], "no record");
+        events
+    };
+    let road = Road {
+        cached: Box::new(cached),
+        ..Road::storing(engine, FLOOR, stored)
+    };
+    told(road).await;
+}
+
+/// A request of a pinned key that takes a ticket renews no pin: its key's
+/// entry in the session table stands as its last send left it, under
+/// either word of the rule. The step answers ahead of the read that
+/// follows a pin, since no key's rows answer ahead of a step. At its turn
+/// the request follows its pin, and that read renews it.
+#[tokio::test]
+async fn a_ticketed_request_of_a_pinned_key_renews_no_pin() {
+    for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
+        let engine = kept(InProcess::new(sized(under_sessions(rule_placed))));
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let talks = [(MANUAL_SESSION_HEADER, "talk-1")];
+        let place =
+            |priority: i32, headers: &dyn HeaderRead, ticket: Option<Ticket>, first: u32| {
+                let tokens = prompt(first);
+                let entry = Entry(&tokens);
+                let placed = engine.place(&stating(priority, ticket, &members, &entry, headers));
+                placed.map(Placement::kept)
+            };
+        let key = RequestFacts {
+            model: MODEL,
+            session_key: Identity::plain("talk-1"),
+            ..RequestFacts::default()
+        };
+        // How long ago a decision last read the key, as of one instant
+        // behind every decision of this case: a later read shortens it.
+        let from = engine
+            .clock
+            .micros(Instant::now() + Duration::from_secs(60));
+        let idle = || {
+            let document = engine.in_force();
+            let sessions = document.spec.engine().sessions();
+            let told = sessions.told_at(key.session(), from);
+            told.expect("the key's pin").1
+        };
+
+        // The key's first request is its profile's, and its dispatch
+        // makes the pin. Two held requests of no key then fill the line.
+        let mut first = place(0, &talks, None, 0).expect("a placement");
+        first.sent(Side::Single);
+        let made = idle();
+        let booked = [1_000_000, 2_000_000].map(|other| place(-100, &(), None, other));
+        assert_eq!(held(engine).1, 2, "{rule_placed:?}: {booked:?}");
+        thread::sleep(Duration::from_millis(2));
+
+        let waits = place(-100, &talks, None, 0).map(|_| ());
+        let Err(Unplaced::Held(ticket)) = waits else {
+            panic!("{rule_placed:?}: the line is full: {waits:?}");
+        };
+        assert_eq!(counted(engine, AdmissionResult::Held), 1);
+        assert_eq!(idle(), made, "{rule_placed:?}: no pin is renewed");
+
+        drop(booked);
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+        let mut turned = place(-100, &talks, Some(ticket), 0).expect("its turn came");
+        assert!(Arc::ptr_eq(&turned.worker, &first.worker), "the pin");
+        assert!(idle() < made, "{rule_placed:?}: followed and renewed");
+
+        // Its send counts whole under either word: a pick the rule keeps
+        // from the profile states no holding, and here no road names one.
+        // The upkeep's pass reads each send in its own count, once.
+        turned.sent(Side::Single);
+        let sends = 2.0 * f64::from(PROMPT);
+        assert_eq!(held(engine), (vec![sends], 0), "{rule_placed:?}");
+        engine.sweep(Instant::now());
+        assert_eq!(held(engine), (vec![sends], 0), "{rule_placed:?}: once");
+    }
+}
+
+/// A ticket keeps the part it was issued for, whoever holds its prompt at
+/// its turn. The request takes its ticket while nobody holds its prompt,
+/// so its part is the whole prompt. A send of that prompt then stores it:
+/// at its turn the request's own estimate would be the floor. The turn
+/// books the ticket's part all the same, and that part is what ends at
+/// the request's send, which counts what its holder leaves.
+#[tokio::test]
+async fn a_ticket_keeps_the_part_it_was_issued_for() {
+    let (engine, _tree) = lending(sized(stock("cache_aware")));
+    let engine = kept(engine);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>, first: u32| {
+        let tokens = prompt(first);
+        let entry = Entry(&tokens);
+        let placed = engine.place(&stating(priority, ticket, &members, &entry, &()));
+        placed.map(Placement::kept)
+    };
+    let whole = f64::from(PROMPT);
+    let booked = [1_000_000, 2_000_000, 3_000_000].map(|other| place(-100, None, other));
+    assert_eq!(held(engine), (vec![3.0 * whole], 3), "{booked:?}");
+    let waits = place(-100, None, 0).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the line is full: {waits:?}");
+    };
+
+    // A send of the same prompt, of a band that is not held: its worker
+    // holds the prompt from here on.
+    let mut sent = place(0, None, 0).expect("a placement");
+    sent.sent(Side::Single);
+    assert_eq!(held(engine), (vec![4.0 * whole], 3), "a miss");
+    drop(booked);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    assert_eq!(held(engine).0, [2.0 * whole], "the part of its issue");
+
+    let mut turned = place(-100, Some(ticket), 0).expect("its turn came");
+    assert!(Arc::ptr_eq(&turned.worker, &sent.worker), "its holder");
+    assert_eq!(turned.overlap.blocks, turned.overlap.of, "held whole");
+    assert_eq!(held(engine), (vec![2.0 * whole], 1), "booked as issued");
+    turned.sent(Side::Single);
+    assert_eq!(
+        held(engine),
+        (vec![whole + FLOOR], 0),
+        "the booking ended whole, and the send counts what is left"
+    );
+}
+
+/// A ticket that waits across a pushed spec keeps the part it was issued
+/// for. One that a line of `sent.tokens` issued states no tokens left to
+/// prefill. Where the later spec's line reads them, its turn books its
+/// whole prompt, as a request with no estimate does, and the booking's end
+/// takes the same tokens out again: at its request's send, and where its
+/// request is given up.
+#[tokio::test]
+async fn a_ticket_of_a_line_of_whole_tokens_books_its_whole_prompt_under_the_term() {
+    // Two workers of 6,144 tokens each: the limit is three whole prompts.
+    let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity": 6144 }]);
+    let engine = hosted(&holding(stock("round_robin"), 1, whole_tokens, 8));
+    let members = PublishedList::new(pool(2));
+    let tokens = prompt(0);
+    let place = |ticket: Option<Ticket>| {
+        let entry = Entry(&tokens);
+        let placed = engine.place(&stating(-100, ticket, &members, &entry, &()));
+        placed.map(Placement::kept)
+    };
+    let fitted = [(); 3].map(|()| place(None).expect("room"));
+    let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("the line is full: {other:?}"),
+    };
+    let [first, second, third] = [(); 3].map(|()| waits(place(None)));
+
+    // The later spec keeps the admission, and its line reads the tokens
+    // left to prefill. One ticket's turn has the list asked, with nothing
+    // booked: the two others book by the later line.
+    let next = validated(&holding(stock("round_robin"), 2, lines(), 8));
+    engine.apply(next).expect("a number above the standing");
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(first).await, Turn::Now);
+    let asked = place(Some(first)).expect("its turn came");
+    drop((fitted, asked));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(second).await, Turn::Now, "by the later line");
+    assert_eq!(engine.turn(third).await, Turn::Now, "by the later line");
+    let whole = f64::from(PROMPT);
+    assert_eq!(held(engine), (vec![2.0 * whole], 0), "two whole prompts");
+
+    let mut sent = place(Some(second)).expect("its turn came");
+    assert_eq!(held(engine), (vec![2.0 * whole], 1), "booked as its turn");
+    sent.sent(Side::Single);
+    assert_eq!(
+        held(engine),
+        (vec![2.0 * whole], 0),
+        "the send counts whole, and the booking's end took its size out"
+    );
+    let given_up = place(Some(third)).expect("its turn came");
+    drop(given_up);
+    assert_eq!(held(engine), (vec![whole], 0), "the send alone is left");
+}
+
+/// A spec whose line reads the tokens left to prefill is warned of once
+/// at its start, where its view reads 256 block hashes of a prompt or
+/// fewer: the estimate that sizes its held requests reads no deeper. The
+/// line says which reader of the estimate the spec holds, and a pushed
+/// spec is warned of as the first is. A deeper view gets no line, and
+/// neither does a spec whose line reads `sent.tokens`.
+#[test]
+fn a_spec_whose_line_reads_the_term_is_warned_of_its_read_depth() {
+    let warned = |said: &str| {
+        let of_depth = |line: &&str| line.contains("estimated uncached tokens");
+        said.lines().filter(of_depth).count()
+    };
+    let mut engine = None;
+    let said = logged(|| engine = Some(hosted(&holding(stock("round_robin"), 1, lines(), 8))));
+    assert_eq!(warned(&said), 1, "once: {said}");
+    for stated in ["WARN", "depth_blocks=256", "by_match=false", "by_line=true"] {
+        assert!(said.contains(stated), "{stated}: {said}");
+    }
+    let engine = engine.expect("the engine started");
+    let again = validated(&holding(stock("round_robin"), 2, lines(), 8));
+    let said = logged(|| engine.apply(again).expect("a number above the standing"));
+    assert_eq!(warned(&said), 1, "a pushed spec: {said}");
+
+    let mut deep = holding(stock("round_robin"), 1, lines(), 8);
+    deep.view.max_block_hashes = 257;
+    let said = logged(|| _ = hosted(&deep));
+    assert_eq!(warned(&said), 0, "a deeper view: {said}");
+    let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity": 6144 }]);
+    let plain = holding(stock("round_robin"), 1, whole_tokens, 8);
+    let said = logged(|| _ = hosted(&plain));
+    assert_eq!(warned(&said), 0, "a line of whole tokens: {said}");
+}
+
+/// A spec may hold both readers of the estimate: a binding that matches
+/// by a request's estimated uncached tokens, and an admission under
+/// `log-only` whose line reads the tokens left to prefill. Each takes a
+/// number of its own: the match over the model's workers, ahead of the
+/// binding, and the line by the binding's own naming. A request finds
+/// its binding once: the binding its estimate names decides it, the
+/// admission judges it once, and its send counts on the line.
+#[test]
+fn a_match_by_the_estimate_stands_beside_a_line_of_the_term() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
+        "profiles":{
+          "cold":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
+          "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "admissions":{"batch":{"enabled":true,
+          "lines":[{"used":{"sent.uncached_tokens":1},"capacity":6144}],
+          "queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{"min":1,"max":2}}},
+        "bindings":[
+          {"match":{"model":"*","uncached_tokens":{"min":4096}},"profile":"cold",
+           "admission":"batch"},
+          {"match":{"model":"*"},"profile":"warm","admission":"batch"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let catalog = StageRegistry::builtin()
+        .stating_priorities()
+        .asking_by_placing_calls();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = kept(InProcess::new(applied.expect("the document validates")));
+    let members = PublishedList::new(pool(2));
+    let placed_by = |tokens: &[u32], id: &str| {
+        let entry = Entry(tokens);
+        let request = PlaceRequest {
+            request_id: Some(id),
+            ..stating(-100, None, &members, &entry, &())
+        };
+        let placed = engine.place(&request).expect("a placement");
+        let profile = placed.profile;
+        placed.kept().sent(Side::Single);
+        let record = engine.explained(id.as_bytes());
+        (profile, record.expect("the decision is kept").binding)
+    };
+    let whole = prompt(0);
+    assert_eq!(placed_by(&whole, "at-the-bound"), ("cold", Some(0)));
+    assert_eq!(counted(engine, AdmissionResult::Passed), 1, "judged once");
+    let sent = f64::from(PROMPT);
+    assert_eq!(held(engine).0, [sent], "its send counts whole");
+    assert_eq!(placed_by(&whole[1..], "under-the-bound"), ("warm", Some(1)));
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2, "judged once");
+}
+
+/// A request that states no prompt asks nothing of such a line, and is
+/// judged against what the others left all the same: the judgment goes by
+/// the lines' own word, not by the size of the part. An open line passes
+/// it, booked at no token, and at a full line it takes a ticket.
+#[test]
+fn a_request_of_no_prompt_is_judged_against_what_the_others_left() {
+    let (engine, _tree) = lending(sized(stock("cache_aware")));
+    let engine = kept(engine);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let bare = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    let fits = engine.place(&bare).expect("an open line passes it");
+    assert_eq!(held(engine), (vec![0.0], 1), "booked at no token");
+    drop(fits);
+    let booked = [0, 1_000_000, 2_000_000].map(|first| {
+        let tokens = prompt(first);
+        let entry = Entry(&tokens);
+        let placed = engine.place(&stating(-100, None, &members, &entry, &()));
+        placed.map(Placement::kept)
+    });
+    let full = 3.0 * f64::from(PROMPT);
+    assert_eq!(held(engine), (vec![full], 3), "at its limit: {booked:?}");
+    let waits = engine.place(&bare).map(|_| ());
+    assert!(
+        matches!(waits, Err(Unplaced::Held(_))),
+        "a full line holds it: {waits:?}"
+    );
+    assert_eq!(held(engine), (vec![full], 3));
+    drop(booked);
+    assert_eq!(held(engine), (vec![0.0], 0));
+}
+
+/// A retry and a decision that a placing call makes again take no step
+/// under such lines, as under any. The call's first decision takes the
+/// step inside its naming and books the request's part. The call can send
+/// to none of that decision's targets and gives it up, which ends the
+/// booking: the request is counted once, and placed by a later decision
+/// with nothing booked. A retry is neither judged nor counted. The send
+/// of each counts on the line.
+#[test]
+fn a_retry_and_a_decision_made_again_take_no_step() {
+    let engine = in_order(holding(stock("cache_aware"), 1, lines(), 8));
+    let list = pool(14);
+    for worker in &list[..8] {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry(&tokens);
+    let whole = f64::from(PROMPT);
+    let request = stating(-100, None, &members, &entry, &());
+    let mut placement = engine.place(&request).expect("a placement");
+    assert!(
+        Arc::ptr_eq(&placement.worker, &list[8]),
+        "the third decision's first target"
+    );
+    assert_eq!(counted(engine, AdmissionResult::Passed), 1);
+    assert_eq!(held(engine), (vec![0.0], 0), "the pick given up ended it");
+    placement.sent(Side::Single);
+    assert_eq!(held(engine), (vec![whole], 0));
+
+    let retry = PlaceRequest {
+        attempt: 1,
+        ..stating(-100, None, &members, &entry, &())
+    };
+    let mut again = engine.place(&retry).expect("a placement");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 1, "not judged");
+    assert_eq!(held(engine), (vec![whole], 0), "and nothing booked");
+    again.sent(Side::Single);
+    assert_eq!(held(engine).1, 0);
+}
+
+/// A request that books its part and whose decision unwinds, places it
+/// nowhere or declines it ahead of its rows leaves no part on the lines.
+/// The step is taken inside the naming, and its booking stands outside
+/// it: the booking ends where the panic passes it, and where the call
+/// gives up a pick it can send to no target of. A decision that reaches
+/// no naming takes the step behind it, at the whole prompt. Each of these
+/// requests is counted once, and none is held behind a part that another
+/// left: each line's limit is three such parts, and each form runs six in
+/// a row.
+#[test]
+fn a_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
+    let tokens = prompt(0);
+    let entry = Entry(&tokens);
+    let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));
+    let engine = panicking(holding(stock("cache_aware"), 1, lines(), 8));
+    let members = PublishedList::new(pool(2));
+    for _ in 0..6 {
+        let placed = engine.place(&stating(-100, None, &members, &entry, &()));
+        assert_eq!(placed.err(), faulted);
+    }
+    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
+    assert_eq!(held(engine), (vec![0.0], 0), "behind six panics");
+
+    // The line counts the two workers that are ready, and the three
+    // decisions of a call name the twelve that are not.
+    let engine = in_order(holding(stock("cache_aware"), 1, lines(), 8));
+    let list = pool(14);
+    for worker in &list[..12] {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    for _ in 0..6 {
+        let placed = engine.place(&stating(-100, None, &members, &entry, &()));
+        assert_eq!(placed.err(), Some(Unplaced::NoWorkers));
+    }
+    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
+    assert_eq!(held(engine), (vec![0.0], 0), "behind six empty calls");
+
+    // A demand no worker meets declines the request ahead of its rows.
+    let engine = kept(InProcess::new(sized(stock("cache_aware"))));
+    let members = PublishedList::new(pool(2));
+    let demands = Demands {
+        vision: true,
+        ..Demands::default()
+    };
+    for _ in 0..6 {
+        let request = PlaceRequest {
+            demands,
+            ..stating(-100, None, &members, &entry, &())
+        };
+        let declined = engine.place(&request).map(|_| ());
+        assert!(declined.is_err(), "no worker takes images: {declined:?}");
+    }
+    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
+    assert_eq!(held(engine), (vec![0.0], 0), "behind six declines");
+}
+
+/// One trace of requests under `enforce` and under `log-only` at the whole
+/// `share`: each admission judges a request by the same part, its
+/// estimate, so the two pass the same requests and the count
+/// `would-hold` says what `enforce` holds. A request that passes is sent
+/// at once. Three passes of the trace stand on the estimate: a judgment
+/// by the whole prompt would not pass them. The trace ends at its first
+/// hold: behind a waiting ticket `enforce` keeps the order, which
+/// `log-only` does not count.
+#[test]
+fn log_only_counts_by_the_part_that_enforce_books() {
+    // What an engine answers the trace: its passes, the requests it held
+    // or would hold, and its line's use at the end.
+    let traced = |engine: &'static InProcess| {
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        // A miss, then its prompt again, a prompt nobody holds, and the
+        // first prompt four times more: the line's limit is reached at
+        // the last but one.
+        let trace = [0, 0, 1_000_000, 0, 0, 0, 0];
+        let mut sent = Vec::new();
+        for (at, first) in trace.into_iter().enumerate() {
+            let tokens = prompt(first);
+            let entry = Entry(&tokens);
+            let priority = if at == 0 { 0 } else { -100 };
+            let passed = counted(engine, AdmissionResult::Passed);
+            let placed = engine.place(&stating(priority, None, &members, &entry, &()));
+            let Ok(mut placement) = placed.map(Placement::kept) else {
+                continue;
+            };
+            // A request that `log-only` would hold is given up unsent, as
+            // the one `enforce` holds is not sent.
+            if at != 0 && counted(engine, AdmissionResult::Passed) == passed {
+                continue;
+            }
+            placement.sent(Side::Single);
+            sent.push(placement);
+        }
+        let held_back =
+            counted(engine, AdmissionResult::Held) + counted(engine, AdmissionResult::WouldHold);
+        let passed = counted(engine, AdmissionResult::Passed);
+        (passed, held_back, held(engine).0)
+    };
+    let (enforcing, _tree) = lending(sized(stock("cache_aware")));
+    let catalog = StageRegistry::builtin().stating_priorities();
+    let logged = logging(stock("cache_aware"), 1, lines(), 1.0);
+    let logged = AppliedSpec::validate_in(&logged, &catalog, &[]);
+    let (logging, _tree) = lending(logged.expect("the document validates"));
+    let enforced = traced(kept(enforcing));
+    let limit = 3.0 * f64::from(PROMPT);
+    assert_eq!(enforced, (5, 1, vec![limit]), "five passes fill the line");
+    assert_eq!(traced(kept(logging)), enforced);
+}
+
+/// Under `log-only` at a `share` under 1 a pass books its estimate, as
+/// under `enforce`: this host's half of the line is a prompt and a half,
+/// so behind one whole send two requests of the held prompt pass and the
+/// third is counted `would-hold`. Sized whole, none would pass.
+#[test]
+fn a_share_under_one_books_a_pass_at_its_estimate() {
+    let catalog = StageRegistry::builtin().stating_priorities();
+    let logged = logging(stock("cache_aware"), 1, lines(), 0.5);
+    let logged = AppliedSpec::validate_in(&logged, &catalog, &[]);
+    let (engine, _tree) = lending(logged.expect("the document validates"));
+    let engine = kept(engine);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry(&tokens);
+    let place = |priority: i32| {
+        let placed = engine.place(&stating(priority, None, &members, &entry, &()));
+        placed.expect("a placement")
+    };
+    let mut first = place(0);
+    first.sent(Side::Single);
+    let booked = [place(-100), place(-100)];
+    let half = 1.5 * f64::from(PROMPT);
+    assert_eq!(held(engine), (vec![half], 2), "each at the floor");
+    let over = place(-100);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
+    assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
+    assert_eq!(held(engine), (vec![half], 2), "placed with no part");
+    drop((booked, over));
+    assert_eq!(held(engine), (vec![f64::from(PROMPT)], 0), "the send");
+}
+
+/// One report a worker of the list, each idle and sampled at its instant
+/// of `sampled`.
+fn idle(sampled: &[Instant]) -> HashMap<String, WorkerLoadResponse> {
+    let report = |&at: &Instant| WorkerLoadResponse {
+        sampled_at: Some(at),
+        ..one_rank_load_reqs_only(0, 0.0, 0.0)
+    };
+    let stated = sampled.iter().map(report).enumerate();
+    stated.map(|(at, report)| (url(at), report)).collect()
+}
+
+/// The sums of the tokens left to prefill stand at zero behind passes,
+/// a ticket, a refusal and the reports that end the sends, with parts of
+/// three sizes among them: a whole prompt, the floor and no token. Each
+/// worker's report ends its own sends and no other's. A request of the
+/// line's whole limit then passes, which holds only where no sum keeps a
+/// token: not the booked ones, the sent ones or those of a request that
+/// tries to book.
+#[tokio::test(start_paused = true)]
+async fn the_sums_stand_at_zero_behind_passes_a_ticket_a_refusal_and_the_reports() {
+    let document = holding(stock("cache_aware"), 1, lines(), 1);
+    let (engine, _tree) = lending(validated(&document));
+    let engine = kept(engine);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let start = tokio::time::Instant::now().into_std();
+    let (feed, channel) = monitor(&idle(&[start, start]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    let place = |priority: i32, ticket: Option<Ticket>, first: u32| {
+        let tokens = prompt(first);
+        let entry = Entry(&tokens);
+        let placed = engine.place(&stating(priority, ticket, &members, &entry, &()));
+        placed.map(Placement::kept)
+    };
+    let whole = f64::from(PROMPT);
+    // What the sends to each worker of the list count.
+    let mut sent = [0.0; 2];
+    let mut send = |mut placement: Placement<'static>, counts: f64| {
+        placement.sent(Side::Single);
+        let to = list
+            .iter()
+            .position(|worker| Arc::ptr_eq(worker, &placement.worker));
+        sent[to.expect("a worker of the list")] += counts;
+        placement
+    };
+
+    let first = send(place(0, None, 0).expect("a placement"), whole);
+    let again = send(place(-100, None, 0).expect("room"), FLOOR);
+    let bare = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    let unsized_one = engine.place(&bare).expect("room");
+    let booked = place(-100, None, 1_000_000).expect("room");
+    assert_eq!(held(engine), (vec![2.0 * whole + FLOOR], 2));
+    let waits = place(-100, None, 2_000_000).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the line has no room for it: {waits:?}");
+    };
+    let refused = place(-100, None, 3_000_000).map(|_| ());
+    assert!(
+        matches!(
+            refused,
+            Err(Unplaced::Shed {
+                reason: ShedReason::FlowLimit,
+                emptied_by: ADMISSION,
+                ..
+            })
+        ),
+        "the admission holds one ticket: {refused:?}"
+    );
+    assert_eq!(counted(engine, AdmissionResult::Full), 1);
+    drop((booked, unsized_one));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let turned = send(
+        place(-100, Some(ticket), 2_000_000).expect("its turn"),
+        whole,
+    );
+    assert_eq!(held(engine), (vec![sent[0] + sent[1]], 0), "the sends");
+    assert_eq!(sent[0] + sent[1], 2.0 * whole + FLOOR);
+
+    // The first worker's report, sampled behind the sends, ends its own.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let later = tokio::time::Instant::now().into_std();
+    feed.publish(&idle(&[later, start]));
+    settle().await;
+    assert_eq!(held(engine), (vec![sent[1]], 0), "the second's stand");
+    feed.publish(&idle(&[later, later]));
+    settle().await;
+    assert_eq!(held(engine), (vec![0.0], 0), "each sum at zero");
+    drop((first, again, turned));
+
+    let limit: Vec<u32> = (5_000_000..5_000_000 + 3 * PROMPT).collect();
+    let entry = Entry(&limit);
+    let fits = engine.place(&stating(-100, None, &members, &entry, &()));
+    let fits = fits.expect("a part of the whole limit passes an empty line");
+    assert_eq!(held(engine), (vec![3.0 * whole], 1));
+    drop(fits);
+    task.abort();
+}
+
+/// A form that asks its step again reads the first answer: the step is
+/// taken once a decision, so nothing is judged or counted a second time.
+/// A step that lets its request go on answers nothing at either ask.
+#[test]
+fn a_form_asked_again_reads_its_first_step() {
+    let ticket = Decision::Queue(Queue {
+        ticket: 7,
+        max_wait_micros: 1,
+        trace: Trace::default(),
+    });
+    let (mut taken, mut asks) = (None, 0);
+    let mut ask = |answer: fn(Decision) -> Step<'static>| {
+        once(&mut taken, || {
+            asks += 1;
+            answer(ticket)
+        })
+    };
+    assert_eq!(ask(Step::Answer), Some(ticket));
+    assert_eq!(ask(|_| Step::Go), Some(ticket), "the first answer");
+    assert_eq!(asks, 1, "the step was taken once");
+
+    let mut taken = None;
+    assert_eq!(once(&mut taken, || Step::Go), None);
+    assert_eq!(
+        once(&mut taken, || Step::Answer(ticket)),
+        None,
+        "as at first"
+    );
+}
