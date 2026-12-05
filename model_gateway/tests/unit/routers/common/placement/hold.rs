@@ -5,6 +5,10 @@
 //! Every ticket here is the engine's own: its spec holds the bands up to
 //! zero behind one line of one send a worker.
 //!
+//! A pair's case asks its decode again behind its prefill, behind a line
+//! on its decodes: a call that takes no decode leaves the pair's part on
+//! that line.
+//!
 //! One case is of an admission under `log-only` at a share. The gateway's
 //! table takes its spec, no request waits, and a request that passes is
 //! booked until its send.
@@ -20,7 +24,7 @@
 
 use axum::http::StatusCode;
 use smg_grand_central::{
-    document::{BindingAdmission, PolicySpec},
+    document::{BindingAdmission, DecodePick, PolicySpec},
     engine::{Members, WorkerData, ADMISSION, ADMISSION_CLOSED},
 };
 
@@ -161,6 +165,23 @@ fn ask(
     ask_with(registry, policies, None, hold)
 }
 
+/// One ask of the gateway's engine for a pair of that band, with `hold`
+/// lent.
+fn ask_pair(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    pairs: &PdPairIndex,
+    hold: Option<&RequestHold>,
+) -> Result<PlacedPair, Box<PairFailure>> {
+    let inputs = PlacementInputs {
+        hold,
+        ..PlacementInputs::default()
+    };
+    select_pair(
+        registry, policies, MODEL, pairs, None, None, inputs, bulk, None,
+    )
+}
+
 /// The wait of a request the engine holds behind the worker's one send:
 /// the placement that took the send, and the wait the route awaits.
 fn held_behind(registry: &WorkerRegistry, policies: &PolicyRegistry) -> (Placed, Turning) {
@@ -218,15 +239,7 @@ async fn a_held_pair_waits_for_its_turn_and_is_placed_with_its_ticket() {
     let registry = Arc::new(one_pair());
     let policies = holding(&registry, 60_000, true);
     let pairs = pairs_of(&registry, &policies);
-    let ask = |hold: Option<&RequestHold>| {
-        let inputs = PlacementInputs {
-            hold,
-            ..PlacementInputs::default()
-        };
-        select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, bulk, None,
-        )
-    };
+    let ask = |hold: Option<&RequestHold>| ask_pair(&registry, &policies, &pairs, hold);
     let first = ask(None).expect("the line has room");
     let hold = RequestHold::default();
     let failure = ask(Some(&hold)).err().expect("the line is full");
@@ -412,15 +425,7 @@ async fn a_pair_that_is_placed_holds_no_place() {
     let registry = Arc::new(one_pair());
     let policies = bounded_at_two(&registry, true);
     let pairs = pairs_of(&registry, &policies);
-    let ask = |hold: Option<&RequestHold>| {
-        let inputs = PlacementInputs {
-            hold,
-            ..PlacementInputs::default()
-        };
-        select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, bulk, None,
-        )
-    };
+    let ask = |hold: Option<&RequestHold>| ask_pair(&registry, &policies, &pairs, hold);
     let first = ask(None).expect("the line has room");
     let hold = RequestHold::default();
     assert!(ask(Some(&hold)).is_err(), "the line is full");
@@ -472,6 +477,70 @@ fn a_pair_the_hold_refused_is_answered_for_no_side() {
         };
         assert_eq!(read(&answer), (status, code, Some("5")));
     }
+}
+
+/// [`holding_spec`] for a pair whose decode is asked again behind its
+/// prefill (`decode: after-prefill`), with its one line on the decodes.
+fn later_spec() -> PolicySpec {
+    let mut document = holding_spec(60_000, true);
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let batch = document.admissions.get_mut("batch");
+    batch.expect("the spec's admission").lines[0].pool = Some("decode".to_owned());
+    document
+}
+
+/// A decode call that takes no decode leaves the pair's part on the
+/// decodes' line. The gateway's table takes the spec, and the one decode's
+/// line takes one send. The first pair books its part there. Its prefill
+/// is sent, and its route asks the decode again under a rule that refuses
+/// every decode: the call takes none, and the first decision's decode
+/// stands. The call's issue was counted as a send, and the call gave that
+/// side up: the send has ended, and the line lets it go. The pair's part
+/// stands on the line again, so the next pair finds no room and takes a
+/// ticket. It waits on while the engine reads the line again: the part
+/// holds its place, and no count of the call does. The first pair is
+/// given up, and the next pair is placed at its turn.
+#[tokio::test(start_paused = true)]
+async fn a_decode_call_that_takes_no_decode_keeps_the_pairs_part_on_its_line() {
+    let registry = Arc::new(one_pair());
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_engine(engine_under(&registry, &later_spec()));
+    let pairs = pairs_of(&registry, &policies);
+    let ask = |hold: Option<&RequestHold>| ask_pair(&registry, &policies, &pairs, hold);
+    let first = ask(None).expect("the line has room");
+    drop(first.prefill.guard(None));
+    let ahead = first.decode.ahead(None);
+    let nobody = |_: &dyn Worker| false;
+    let inputs = PlacementInputs {
+        candidate_filter: Some(&nobody),
+        ..PlacementInputs::default()
+    };
+    let again = || pairs_of(&registry, &policies);
+    let (moved, ahead) = decode_again(
+        &registry,
+        &policies,
+        MODEL,
+        &again,
+        None,
+        inputs,
+        &first.decode,
+        ahead,
+        false,
+    );
+    assert!(moved.is_none(), "the first decision's decode stands");
+
+    let hold = RequestHold::default();
+    assert!(ask(Some(&hold)).is_err(), "the pair's part fills the line");
+    assert!(hold.waits(), "the next pair takes a ticket");
+    let mut wait = turn(hold, &policies).expect("the next pair waits");
+    // The engine's upkeep reads the line again, with the call's send ended.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let waits = futures::poll!(&mut wait).is_pending();
+    assert!(waits, "the pair's part holds the line");
+    drop((ahead, first));
+    let hold = wait.await.expect("the turn comes");
+    let placed = ask(Some(&hold));
+    assert!(placed.is_ok(), "the next pair is placed at its turn");
 }
 
 /// The policies of a gateway over `registry` whose engine holds nothing
