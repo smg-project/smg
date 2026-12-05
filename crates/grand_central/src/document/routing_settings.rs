@@ -88,7 +88,8 @@ use crate::{
 /// # What is left out
 ///
 /// A document of two families plans one where the other has no document,
-/// and a plan of three sides gives way where it has none
+/// or where the controller's check refuses the document of both. A plan of
+/// three sides gives way on the same two causes
 /// ([`RoutingSettings::policy_document`]). A request of the family left
 /// out is refused. [`RoutingSettings::left_out`] names the families and
 /// each one's cause.

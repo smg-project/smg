@@ -12,7 +12,9 @@
 //! prompt's holders and the demands' door.
 //!
 //! One place is decided ahead of a request's making, for a request the
-//! engine's own call states (`single::labelled`).
+//! engine's own call states (`single::labelled`). It is the place of a
+//! binding that asks nothing but its labels, under one of the crate's own
+//! pickers that pick among a part of a list.
 //!
 //! Where none of the workers the request may take carries the labels, the
 //! request is shed with no endpoint under the engine's own name for it
@@ -72,7 +74,10 @@ thread_local! {
 /// the road lends the decision the binding it found
 /// ([`Engine::lend_binding`](crate::engine::Engine::lend_binding),
 /// [`Engine::lend_on`](crate::engine::Engine::lend_on)), and the
-/// decision's own lookup looks nothing up.
+/// decision's own lookup looks nothing up. The draw's question over the
+/// same facts looks nothing up either. A keyed read, a draw that claims,
+/// the placement map's test and the decision over a copy that names the
+/// holders' rows each run their own lookup.
 ///
 /// Out of line, behind the signals' road's first test
 /// ([`signals::decide`]). A document none of whose bindings lists a label
