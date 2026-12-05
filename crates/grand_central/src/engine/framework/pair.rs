@@ -1124,22 +1124,15 @@ impl Engine {
         } = drawn;
         scratch.shed_over = None;
         scratch.single.lifted = LiftedVeto::None;
-        let prefill_facts = RequestFacts {
-            phase: Phase::Prefill,
-            named: None,
-            signal_cells: None,
-            decode_ring_positions: None,
-            ..*facts
-        };
-        let decode_facts = RequestFacts {
-            phase: Phase::Decode,
-            seed: Draw::new(facts.seed).next_u64(),
-            named: None,
-            signal_cells: None,
-            ring_positions: facts.decode_ring_positions.unwrap_or(facts.ring_positions),
-            decode_ring_positions: None,
-            ..*facts
-        };
+        // One copy of the request's facts serves both sides, each behind
+        // the other: the prefill side's fields are written over it here,
+        // and the decode side's behind the prefills' run. A copy for each
+        // side cost this decision a second copy of the whole record.
+        let mut side_facts = *facts;
+        side_facts.phase = Phase::Prefill;
+        side_facts.named = None;
+        side_facts.signal_cells = None;
+        side_facts.decode_ring_positions = None;
         // One copy of the side's function a kind of side: the prefills'
         // hand out one target where their draw is their pass's.
         let (fixed, rows, write) = prefills;
@@ -1147,7 +1140,7 @@ impl Engine {
         let prefill = run_side_drawn_written::<PASS, PASS>(
             self,
             prefill_index,
-            &prefill_facts,
+            &side_facts,
             pool,
             fixed,
             rows,
@@ -1157,11 +1150,17 @@ impl Engine {
         );
         let prefill_pick = prefill?;
         let prefill_target = prefill_pick.targets.iter().next()?;
+        // The decode side's facts: its phase, its own draw sequence, and
+        // its own places on a lent ring where the request states them
+        // apart. No other field differs between the sides.
+        side_facts.phase = Phase::Decode;
+        side_facts.seed = Draw::new(facts.seed).next_u64();
+        side_facts.ring_positions = facts.decode_ring_positions.unwrap_or(facts.ring_positions);
         let (fixed, rows, write) = decodes;
         let mut decision = Decision::Pick(run_side_drawn_written::<PASS, false>(
             self,
             decode_index,
-            &decode_facts,
+            &side_facts,
             pool,
             fixed,
             rows,
