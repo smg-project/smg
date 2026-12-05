@@ -895,7 +895,8 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 
 | The spec writes | A request pays |
 |---|---|
-| Neither the match nor a line that reads the new term | A single request or a pair 11 instructions at the most, an encode request 10 with no lookup by a request's field. [Cost](#cost) names the two causes. |
+| Neither the match nor a line that reads the new term, and no other match on the request | A single request 3 instructions at the most, a pair 8, an encode request 18: each copy of the request's facts moves the field. |
+| Neither of the two, and a match by the prompt's size | A single request or a pair 15 at the most, an encode request 17: each lookup of a request's binding pays 4. |
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
 | The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
@@ -1447,9 +1448,11 @@ Log lines come at an edge, and none at a request:
   A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.
   [One fact, three readers](#one-fact-three-readers) counts what that costs.
 
-- **A spec without the field** pays for the fact's room alone.
-  Each copy of a request's facts moves it, and a lookup by a request's field pays 4.
-  By count a single request or a pair pays 11 instructions at the most, an encode request 10 with no such lookup.
+- **A spec without the field** pays for each copy of a request's facts, which moves the field.
+  By the count of every cell of the crate's bench at 8 workers, a single request pays 3 instructions at the most, a pair 8, an encode request 18.
+
+- **Where such a spec matches by the prompt's size**, each lookup of a request's binding pays 4, and a decision makes one to three.
+  A single request or a pair then pays 15 at the most, an encode request 17.
 
 - **The price of depth.**
   A prompt's block hashes cost about five instructions a token, by the parts of one run of the crate's bench.
