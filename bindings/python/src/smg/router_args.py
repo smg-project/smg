@@ -1642,6 +1642,7 @@ class RouterArgs:
                 " for one resend after a pre-response connection failure and"
                 " for the retries that take a failed transcription to another"
                 " worker; 0 disables both kinds of buffering"
+                f". Allow up to --{prefix}max-payload-size bytes per concurrent chat upload of plain or gzip JSON."
             ),
         )
         routing_group.add_argument(
