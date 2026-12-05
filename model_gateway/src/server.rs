@@ -252,8 +252,8 @@ fn generate(
     cancel: middleware::scheduler::PreemptionGuard,
     ValidatedJson(body): ValidatedJson<GenerateRequest>,
 ) -> impl Future<Output = Response> {
-    // Read before the future is made: an async fn would keep the request
-    // and its binding in the future axum boxes for every call.
+    // A plain fn, not an async fn: an async fn would keep the request
+    // argument and its binding both in the future axum boxes for every call.
     let model = body.model.clone();
     async move {
         cancel
@@ -297,7 +297,7 @@ fn v1_completions(
     cancel: middleware::scheduler::PreemptionGuard,
     ValidatedJson(body): ValidatedJson<CompletionRequest>,
 ) -> impl Future<Output = Response> {
-    // Read before the future is made, as in generate.
+    // A plain fn, not an async fn, as in generate.
     let model = body.model.clone();
     async move {
         cancel
@@ -363,7 +363,7 @@ fn v1_responses(
     cancel: middleware::scheduler::PreemptionGuard,
     ValidatedJson(body): ValidatedJson<ResponsesRequest>,
 ) -> impl Future<Output = Response> {
-    // Read before the future is made, as in generate.
+    // A plain fn, not an async fn, as in generate.
     let model = body.model.clone();
     async move {
         cancel
@@ -383,7 +383,7 @@ fn v1_interactions(
     cancel: middleware::scheduler::PreemptionGuard,
     ValidatedJson(body): ValidatedJson<InteractionsRequest>,
 ) -> impl Future<Output = Response> {
-    // Read before the future is made, as in generate.
+    // A plain fn, not an async fn, as in generate.
     let model_id = body.model.clone().or_else(|| body.agent.clone());
     async move {
         cancel
@@ -4313,8 +4313,8 @@ mod tests {
 
     /// The bytes of the future a handler returns, read from its type: axum
     /// keeps that future in the box it makes of every call. A handler that
-    /// reads what it routes by before it builds its future holds its request
-    /// there once; an async fn holds the request and its binding.
+    /// is a plain fn returning its async block holds its request there once;
+    /// an async fn holds the request argument and its binding.
     fn future_size<F, A, B, C, D, E, R>(_: &F) -> usize
     where
         F: FnOnce(A, B, C, D, E) -> R,
