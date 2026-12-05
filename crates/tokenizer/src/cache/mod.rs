@@ -990,7 +990,10 @@ mod tests {
         // id of `<|im_end|>` into the text of an answer, ahead of the
         // `<|im_end|>` that ends the next boundary behind the match: the count
         // of that id refuses the cut, and the rest is encoded segment by
-        // segment after its one call. Each entry holds its prefix as a plain
+        // segment after its one call. The last two roads end the input with
+        // the token of the next boundary and with that of the deepest one, so
+        // that id stands once more as the last id of the rest and the deepest
+        // boundary is the one before it. Each entry holds its prefix as a plain
         // encode gives it, on every road.
         let plain = SplittingTokenizer::bos();
         let turn_one =
@@ -1001,18 +1004,20 @@ mod tests {
             .build()
             .unwrap();
         pool.install(|| {
-            for (answer, calls) in [
-                ("an answer".to_owned(), 3),
-                (long.clone(), 1),
-                (format!("an \u{280} {long}"), 4),
+            let assistant = "<|im_end|><|im_start|>assistant\n";
+            for (answer, ending, calls) in [
+                ("an answer".to_owned(), assistant, 3),
+                (long.clone(), assistant, 1),
+                (format!("an \u{280} {long}"), assistant, 4),
+                (long.clone(), "<|im_end|>", 1),
+                (long.clone(), "<|im_start|>", 1),
             ] {
-                let road = format!("{} bytes, calls {calls}", answer.len());
+                let road = format!("{} bytes, ending {ending:?}, calls {calls}", answer.len());
                 let counting = Arc::new(CountingTokenizer::new());
                 let cached = CachedTokenizer::new(counting.clone(), l1_only_config());
                 cached.encode(turn_one, true).unwrap();
-                let turn_two = format!(
-                    "{turn_one}{answer}<|im_end|><|im_start|>user\nmore<|im_end|><|im_start|>assistant\n"
-                );
+                let turn_two =
+                    format!("{turn_one}{answer}<|im_end|><|im_start|>user\nmore{ending}");
                 counting.reset();
                 let encoded = cached.encode(&turn_two, true).unwrap();
                 assert_eq!(counting.encode_calls(), calls, "{road}");
@@ -1022,7 +1027,18 @@ mod tests {
                     "{road}"
                 );
                 let next = turn_one.len() + answer.len() + "<|im_end|>".len();
-                let deepest = turn_two.rfind("<|im_start|>").unwrap() + "<|im_start|>".len();
+                // The deepest boundary ends the last special token short of the
+                // end of the input.
+                let deepest = ["<|im_start|>", "<|im_end|>"]
+                    .into_iter()
+                    .flat_map(|token| {
+                        turn_two
+                            .match_indices(token)
+                            .map(move |(at, _)| at + token.len())
+                    })
+                    .filter(|&end| end < turn_two.len())
+                    .max()
+                    .unwrap();
                 let l1 = cached.l1.as_ref().unwrap();
                 for end in [next, deepest] {
                     let probe = format!("{}x", &turn_two[..end]);
