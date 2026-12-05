@@ -5410,7 +5410,7 @@ pub(crate) fn pad_to_size_pil_rgb(
 /// Stack multiple [C, H, W] tensors into [B, C, H, W].
 ///
 /// All tensors must have the same shape.
-pub(crate) fn stack_batch(tensors: &[Array3<f32>]) -> Result<Array4<f32>> {
+pub fn stack_batch(tensors: &[Array3<f32>]) -> Result<Array4<f32>> {
     TransformError::if_empty(tensors)?;
 
     let shape = tensors[0].shape();
