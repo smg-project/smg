@@ -2104,8 +2104,10 @@ impl Loaded<'_, '_> {
     /// two lists the host lends. It is asked under a document one of
     /// whose admissions keeps a booking, and answers for a band one of
     /// them may hold. Every other request goes on, and so does one that
-    /// hands an encode request's three lists: no admission holds a
-    /// request under that plan.
+    /// hands an encode request's three lists: its own entry asks it of
+    /// its admission. A host whose asks state who asks is one whose
+    /// requests are frames, and it takes no spec that would hold such a
+    /// request there.
     ///
     /// Out of line and cold: a pair under a document that keeps no
     /// booking pays one test of the document's byte for it.

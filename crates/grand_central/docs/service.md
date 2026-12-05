@@ -562,8 +562,9 @@ The `client` feature turns on `follower` and `controller` together.
   The stage asks the service for it as the gRPC pair route asks for a pair, and the answer names no encoder.
   A pair the stage's own rules refuse is passed over.
 
+- An encode request with no item that names its worker is asked as its pair too.
+
 - Such a pair states its later decode as a gRPC pair does, and the stage asks for that decode again behind the prefill's answer.
-  A request with no item that names its worker is asked so too.
 
 - An encode request's ask states the caller as a pair's does, by the same call.
   Under a spec that matches on the request the service finds an encode request's binding by it, as it finds a pair's.

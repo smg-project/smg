@@ -1523,3 +1523,80 @@ fn a_worker_that_leaves_takes_its_sends_out_of_the_admissions_own_count() {
         .swept(&room.clock, sent + Duration::from_millis(100));
     assert_eq!(room.first().0, 1.0, "the leaver's send left with its row");
 }
+
+/// A line of the encoders closes nothing while its pool holds no list
+/// with a worker: no list of it was asked, the list that stands is empty,
+/// or none stands between two. Beside a prefills' line with room the
+/// latch is open and a part fits, and that pool says neither word of the
+/// file of tickets. Over a list that holds a worker the line gates. Its
+/// flag clears with its list: at its next list the line is open while
+/// its use is under its limit, above its reopen mark too.
+#[test]
+fn a_line_of_the_encoders_closes_nothing_while_its_pool_holds_no_worker() {
+    let encoders = LineRule {
+        pool: Lines::ENCODERS,
+        ..line(&[(QUEUED, 1.0)], 4.0, None)
+    };
+    let room = room(vec![line(&[(QUEUED, 1.0)], 4.0, None), encoders], 2);
+    let start = Instant::now();
+    let part = Part::of(&request(-100));
+    // A snapshot: each prefill reports one request, and each encoder of
+    // `encoders` what is stated beside it.
+    let reports = |encoders: &[(&Arc<dyn Worker>, i32)]| {
+        let stated = |url: &str, queued: i32| {
+            let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
+            report.sampled_at = Some(start);
+            (url.to_owned(), report)
+        };
+        let prefills = room.workers.iter().map(|worker| stated(worker.url(), 1));
+        let encoders = encoders.iter();
+        let encoders = encoders.map(|(worker, queued)| stated(worker.url(), *queued));
+        LoadSnapshot::from_loads_for_test(prefills.chain(encoders).collect())
+    };
+    // A list of the encoders is asked first, under `loads`.
+    let asked = |list: &Arc<[Arc<dyn Worker>]>, loads: &LoadSnapshot| {
+        let ids: Vec<WorkerId> = list.iter().map(|worker| worker_id(&**worker)).collect();
+        let (admitted, clock, pool) = (&room.admitted, &room.clock, Lines::ENCODERS);
+        admitted.staffed(
+            &room.lines,
+            pool,
+            (list, &ids, None),
+            Some(loads),
+            clock,
+            start,
+        );
+    };
+    let closes_nothing = |why: &str| {
+        assert!(room.lines.open() && fits(&room.lines, part), "{why}");
+        let (unstaffed, unlisted) = (room.lines.unstaffed(), room.lines.unlisted());
+        assert!(!unstaffed && !unlisted, "{why}: no word for a ticket");
+    };
+
+    room.staffed(&reports(&[]), start);
+    closes_nothing("no list of the encoders was asked");
+
+    let empty = list(10, 0);
+    asked(&empty, &reports(&[]));
+    closes_nothing("the encoders' list stands empty");
+
+    // A list with one encoder: the line gates, and is crossed at its limit.
+    let one = list(10, 1);
+    asked(&one, &reports(&[(&one[0], 4)]));
+    assert!(!room.lines.open(), "four wait where four fit");
+
+    // No list of the encoders stands: the flag clears with the list.
+    drop((empty, one));
+    room.admitted.swept(&room.clock, start);
+    closes_nothing("between two lists of the encoders");
+    room.admitted.swept(&room.clock, start);
+    closes_nothing("and at each later pass");
+
+    // The next list's encoder reports three: over the reopen mark of two,
+    // and under the limit of four.
+    let next = list(20, 1);
+    asked(&next, &reports(&[(&next[0], 3)]));
+    assert!(
+        room.lines.open() && fits(&room.lines, part),
+        "under its limit the line is open at its next list"
+    );
+}

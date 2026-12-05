@@ -51,6 +51,7 @@ A *match on the request* is a binding's match on a prompt size, a header, a tena
 | A canary profile whose hash ring differs from its binding's profile: in its form, in `prefix_tokens`, or in having one at all | Yes, on a `single` binding in a spec with no match on the request | No | No | Yes, on a `single` binding in a spec with no match on the request, unless the program hands the engine its own ring and builds its requests itself |
 | An [admission](policy-spec.md#admissions) under `log-only` | Yes | Yes | Yes | Yes |
 | An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
+| An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | No: the controller refuses the spec | No: it refuses the spec | `holding_requests` |
 | A rate limit, `log-only` or `enforce` | Yes | Yes under `enforce`. Not yet proved under `log-only` | Yes | Yes |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
 | An [audit](guarantees.md#an-audit) of a whole spec | No | The controller runs it | Yes | No |
@@ -76,7 +77,6 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 
 - A canary on an `epd` binding, in a spec with a match on the request.
 - A routing key on a `pd-pair` or `epd` binding, in such a spec.
-- Under the `epd` plan, an admission's hold.
 - Under the `epd` plan, a pressure line of the encode pool that reads the tally of sends: a `sent.` name.
 - A plugin without code of your own: neither the gateway nor the controller loads one from a list.
 - A prefill-decode gateway with the `manual` policy on one side, where `--routing-key-override` places the other side.

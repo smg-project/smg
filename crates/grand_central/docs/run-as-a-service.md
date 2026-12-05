@@ -249,6 +249,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 
 | What | Today |
 |---|---|
+| Hold an encode request | The controller refuses a spec whose `epd` binding names an admission that holds requests in `enforce`. A gateway that runs with no controller holds one. |
 | Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
 | Count a response's tokens in a rate limit | The controller charges a request its prompt alone. A gateway also counts the answer's tokens where its route reports them, but only for a request that it decides by itself. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |

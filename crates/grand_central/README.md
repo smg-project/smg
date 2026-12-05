@@ -285,7 +285,7 @@ It still calls the policy spec "the policy document".
 
 - A `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
 
-- Under the `epd` plan, an admission that holds requests, and a `sent.` term on a line of the encoders' pool.
+- Under the `epd` plan, an admission that holds requests through the standalone service, and a `sent.` term on a line of the encoders' pool.
 
 - Under a controller, a limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 

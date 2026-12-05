@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 
-use super::{ON_UNDER_EPD, SECOND_TALLY};
+use super::SECOND_TALLY;
 use crate::{
     document::spec::{
         AcrossRanks, Admission, AdmissionMode, AppliedSpec, BindingAdmission, PolicySpec,
@@ -126,11 +126,11 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
 /// An admission on a binding of the plan `epd` is taken under `log-only`.
 /// Its lines read the pool of the binding's prefills and of its decodes,
 /// as a pair's do, and the engine keeps them. One that holds requests is
-/// refused there by the binding's path, as a thing that is not in this
-/// build, under a host that holds requests too: an encode request's road
-/// issues no ticket.
+/// taken under a host that holds requests, and the engine keeps the words
+/// of its hold. A host that holds none is refused `enforce` by the
+/// admission's `mode`, as under any plan.
 #[test]
-fn an_epd_bindings_admission_is_taken_unless_it_holds_requests() {
+fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let sides = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
@@ -149,16 +149,20 @@ fn an_epd_bindings_admission_is_taken_unless_it_holds_requests() {
     let holds = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();
-    let Err(refused) = AppliedSpec::validate_in(&enforce, &holds, &[]) else {
-        panic!("an admission that holds requests is taken under `epd`");
+    let held = AppliedSpec::validate_in(&enforce, &holds, &[]);
+    let held = held.expect("a host that holds requests");
+    let admitted = held.engine().admitted().expect("an admission is on");
+    assert!(admitted.has_lines() && admitted.holds());
+
+    // A host that holds no request is refused `enforce` by the
+    // admission's `mode`, as under any plan.
+    let Err(refused) = validated(&enforce) else {
+        panic!("a host that holds no request takes `enforce`");
     };
-    let SpecError::NotInBuild { path, what } = refused else {
+    let SpecError::NotInBuild { path, .. } = refused else {
         panic!("another refusal: {refused}");
     };
-    assert_eq!(
-        (path.as_str(), what),
-        ("bindings[0].admission", ON_UNDER_EPD)
-    );
+    assert_eq!(path, "admissions.batch.mode");
 }
 
 /// A line of the `encode` side is taken on a binding of the plan `epd`
