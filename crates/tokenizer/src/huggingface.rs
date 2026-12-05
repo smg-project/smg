@@ -2772,8 +2772,8 @@ impl HuggingFaceTokenizer {
     /// `Some` with the prefix mismatch where the step has text (a rewrite's
     /// may be empty), `None` where it holds. The windows render into the
     /// buffers of the thread's [`WindowScratch`], the new prefix into the
-    /// stream's own. Out of line: inlined into [`Self::stepped`], its
-    /// buffers and renders cost the plain-piece path of every step there.
+    /// stream's own. Out of line, like its caller [`Self::full_step_into`]:
+    /// inlined, its buffers would cost the held and lost-run arms there.
     #[expect(clippy::too_many_arguments)]
     #[inline(never)]
     fn step_decode_lenient_into(

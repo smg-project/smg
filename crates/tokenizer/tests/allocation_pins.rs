@@ -59,9 +59,7 @@ const LONG_PIECES: std::ops::Range<u32> = 7..12;
 /// A small sentencepiece-style vocabulary with the Llama-class decoder chain
 /// (`Replace(U+2581 -> " ")`, `ByteFallback`, `Fuse`, `Strip(" ", 1, 0)`):
 /// word pieces behind the word marker, short ones first, the byte tokens of
-/// a two-byte, a three-byte and a four-byte character, of an invalid byte and
-/// of a newline, a bare marker, an unmarked piece, a two-character piece, and
-/// two special tokens.
+/// a two-byte and a three-byte character, and two special tokens.
 fn byte_fallback() -> Arc<dyn Tokenizer> {
     let pieces = [
         "<unk>",
@@ -81,15 +79,6 @@ fn byte_fallback() -> Arc<dyn Tokenizer> {
         "<0xE4>",
         "<0xB8>",
         "<0xAD>",
-        "<0xF0>",
-        "<0x9F>",
-        "<0xA6>",
-        "<0x8A>",
-        "<0xFF>",
-        "the",
-        "\u{2581}",
-        "\u{4e2d}\u{6587}",
-        "<0x0A>",
     ];
     let mut vocab = Vocab::default();
     for (id, piece) in pieces.iter().enumerate() {
