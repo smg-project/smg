@@ -264,7 +264,9 @@ It still calls the policy spec "the policy document".
 
 - A match on a prompt size, estimated uncached tokens, a header, a tenant or a priority beside a target source in a routing key.
 
-- Such a match beside a second `consistent-hash` profile of another rule for one model's requests.
+- Such a match beside a second `consistent-hash` profile of another rule for one model's requests, in a host that lends its ring and makes its own requests.
+
+- Such a match beside two sides of one `pd-pair` or `epd` binding with `consistent-hash` of two rules.
 
 - Such a match beside a second `consistent-hash` profile that no binding names, in a spec where no binding says `override: allowed`.
 
