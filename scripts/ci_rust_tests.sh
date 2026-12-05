@@ -214,6 +214,8 @@ lint() {
     case "$1" in
         all-features)
             (set -x; cargo clippy --all-targets --all-features -- -D warnings)
+            # Grand Central's docs with its private items: a link in a private item's page is read here alone.
+            (set -x; RUSTDOCFLAGS='-D warnings' cargo doc -p smg-grand-central --no-deps --all-features --document-private-items)
             # The workspace's public documentation, every feature on, builds without a warning,
             # so a moved or renamed item cannot leave a dangling or private link behind.
             (set -x; RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features) ;;
