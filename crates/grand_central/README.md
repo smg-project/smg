@@ -180,6 +180,8 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 - An SMG gateway under the service places its pair router's token count itself.
   [The service page](docs/service.md#a-gateway-that-calls-the-service) says why.
 
+[Run Grand Central as a service](docs/run-as-a-service.md) has the operator's steps, what a gateway under the service still decides by itself, and what the service cannot do yet.
+
 [The controller's wire test](tests/controller_cases/decisions.rs) shows registration and the decision stream end to end.
 The service page lists every [flag](docs/service.md#start-the-service) and every [call](docs/service.md#a-gateway-that-calls-the-service).
 
