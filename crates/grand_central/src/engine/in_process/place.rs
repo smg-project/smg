@@ -1893,7 +1893,8 @@ const HEADS_INLINE: usize = 8;
 #[derive(Default)]
 struct Places {
     inline: [u64; HEADS_INLINE],
-    /// How many places `inline` holds, while `spilled` holds none.
+    /// How many places `inline` holds. `spilled` holds none before they
+    /// are eight: it takes those eight with each place behind them.
     len: usize,
     spilled: Vec<u64>,
     /// The lender places no head: this list states no place, and a
@@ -1921,12 +1922,16 @@ impl Places {
     ) -> Self {
         let mut places = Self::default();
         match key_at {
-            Some(answer) => places.state(answer),
+            Some(answer) => places.state(answer, 1),
             None => {
+                // A prompt has a head at each boundary it reaches, and one
+                // head where it reaches none: a prompt of more than one
+                // head has no more heads than the rule holds boundaries.
+                let most = rule.boundaries.len();
                 rule.heads(tokens, text, |head| {
                     // A lender that places no head is asked nothing more.
                     if !places.unplaced {
-                        places.state(ring.head_position(head));
+                        places.state(ring.head_position(head), most);
                     }
                 });
                 places.turn();
@@ -1935,21 +1940,41 @@ impl Places {
         places
     }
 
-    /// The lender's answer for one head, behind those stated so far.
-    fn state(&mut self, answer: Option<u64>) {
+    /// The lender's answer for one head, behind those stated so far, of a
+    /// list that holds `most` places at the most once it holds a second.
+    ///
+    /// Built into its caller, where a place the list holds itself is one
+    /// test and one write: `len` alone says the list holds it there.
+    #[inline(always)]
+    fn state(&mut self, answer: Option<u64>, most: usize) {
         let Some(place) = answer else {
             self.unplaced = true;
             return;
         };
-        if self.spilled.is_empty() && self.len < HEADS_INLINE {
+        if self.len < HEADS_INLINE {
             self.inline[self.len] = place;
             self.len += 1;
             return;
         }
         if self.spilled.is_empty() {
-            self.spilled.extend_from_slice(&self.inline);
+            self.leave(most);
         }
         self.spilled.push(place);
+    }
+
+    /// The list leaves for the heap with the eight places it holds itself:
+    /// once, at the size of the `most` places it can come to hold. One
+    /// that left at the size of those eight would grow again at each
+    /// doubling: three times more for a prompt of 64 heads.
+    ///
+    /// Out of line and cold: a prompt of eight heads and fewer runs none of
+    /// it.
+    #[cold]
+    #[inline(never)]
+    fn leave(&mut self, most: usize) {
+        debug_assert!(most > HEADS_INLINE, "a ninth place of {most}");
+        self.spilled.reserve_exact(most);
+        self.spilled.extend_from_slice(&self.inline);
     }
 
     /// The list turned round: its heads were stated the shallowest first.

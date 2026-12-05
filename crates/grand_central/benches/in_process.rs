@@ -1146,6 +1146,15 @@ const CELLS: &[Cell] = &[
         document: || preset("prefix_hash"),
         ..Cell::PLAIN
     },
+    // The `prefix_hash_prompt` cell under a view of 64 boundaries, each of
+    // which the turn's prompt reaches. By the one call the turn is stated
+    // 64 heads' places on the ring its host lends: more than its list of
+    // places holds in itself, so the list stands on the heap.
+    Cell {
+        name: "prefix_hash_prompt_64_heads",
+        document: many_heads,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "random",
         document: || preset("random"),
@@ -1266,6 +1275,15 @@ fn keyed_by_block(name: &str) -> PolicySpec {
     let (block, deepest) = (applied.block_size(), document.view.max_block_hashes);
     document.view.boundaries = (1..=deepest).map(|blocks| blocks * block).collect();
     document.index.entry("*".into()).or_default().kind = IndexKind::Hash;
+    document
+}
+
+/// The `prefix_hash_prompt_64_heads` cell's document: the `prefix_hash`
+/// preset under a view of 64 boundaries, sixteen tokens apart. A turn's
+/// prompt of 1,024 tokens reaches each, and has a head at each.
+fn many_heads() -> PolicySpec {
+    let mut document = preset("prefix_hash");
+    document.view.boundaries = (1..=64).map(|at| at * 16).collect();
     document
 }
 
