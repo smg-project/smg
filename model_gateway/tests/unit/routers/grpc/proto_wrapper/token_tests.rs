@@ -1,29 +1,45 @@
 //! The cases of the tokens a worker's stream states to Grand Central
 //! ahead of its end: the report layer reads them off the frames it
 //! passes, by the rules a request's usage is made by, and adds them
-//! through the handle on its request's end.
+//! through the handle on its request's end. A limit of tokens settles by
+//! the counts that end states: the file's last cases hold it for a
+//! request that a single route's own placement step placed.
 
 use std::sync::Arc;
 
+use axum::http::{header::RETRY_AFTER, StatusCode};
+use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_grpc_client::{
     mlx_proto as mlx, sglang_proto as sglang, tokenspeed_proto as tokenspeed,
     trtllm_proto as trtllm, vllm_proto as vllm,
 };
-use smg_worker::identity::basic::Worker;
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
 
 use super::{
     FirstItem, PrefillCachedTokens, ProtoGenerateComplete, ProtoGenerateResponse,
     ProtoResponseVariant, ProtoStream,
 };
-use crate::routers::{
-    common::placement::{
-        tests::{heard_pair, heard_request, Heard},
-        RequestEnd, SharedEnd,
-    },
-    grpc::{
-        backend_client::BasicWorkerBuilder,
-        common::response_formatting::TokenCounts,
-        regular::streaming::tests::eof::{chunk, scripted_stream},
+use crate::{
+    config::types::PolicyConfig,
+    policies::PolicyRegistry,
+    routers::{
+        common::{
+            placement::{
+                hold::limited_spec,
+                select_single, single_failure,
+                tests::{engine_on, heard_pair, heard_request, Heard, MODEL},
+                Placed, PlacementFailure, PlacementInputs, RequestEnd, SharedEnd, Stated,
+                POLICY_RATE_LIMIT_CODE,
+            },
+            snapshot::{RoutingPool, WorkerRegistry},
+        },
+        error,
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            common::response_formatting::TokenCounts,
+            regular::streaming::tests::eof::{chunk, scripted_stream},
+        },
     },
 };
 
@@ -517,4 +533,123 @@ async fn a_classic_stream_takes_no_layer_and_its_handle_adds_nothing() {
     let shared = SharedEnd::among(RequestEnd::default());
     shared.reader().add_tokens(7, 5);
     assert!(shared.take(false).is_empty());
+}
+
+/// A gateway of one regular worker whose engine runs the stock single
+/// document under one limit of its one admission, in `enforce`: `budget`
+/// tokens a minute.
+fn limited(budget: u32) -> (WorkerRegistry, PolicyRegistry) {
+    let worker = BasicWorkerBuilder::new("grpc://w:30000")
+        .model(ModelCard::new(MODEL))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    let registry = WorkerRegistry::new();
+    registry
+        .register(Arc::new(worker))
+        .expect("worker registers");
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let limits = serde_json::json!([
+        { "by": "admission", "tokens_per_minute": budget, "mode": "enforce" }
+    ]);
+    let spec = AppliedSpec::validate(&limited_spec(document, limits));
+    engine_on(&policies, spec.expect("a valid document"));
+    (registry, policies)
+}
+
+/// What a single route's placement step makes of one request of `gateway`
+/// whose body states `tokens`: its placement, or the seconds that the
+/// limit's own 429 sends as its `Retry-After`.
+fn asked(gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32) -> Result<Placed, u16> {
+    let (registry, policies) = gateway;
+    let pool = RoutingPool::GrpcPipelineRegular;
+    let inputs = PlacementInputs::default();
+    let stated = || Stated::nothing().sized(tokens);
+    match select_single(registry, policies, MODEL, pool, None, inputs, stated) {
+        Ok(placed) => Ok(placed),
+        Err(miss) => {
+            let verdict = single_failure(registry, MODEL, pool, None, miss);
+            let PlacementFailure::Refused(answer) = verdict else {
+                panic!("{verdict:?}");
+            };
+            assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+            let code = error::extract_error_code_from_response(&answer);
+            assert_eq!(code, POLICY_RATE_LIMIT_CODE);
+            let hint = answer.headers().get(RETRY_AFTER).expect("a hint");
+            let secs = hint.to_str().expect("a number").parse::<u16>();
+            Err(secs.expect("whole seconds"))
+        }
+    }
+}
+
+/// The answer of `placed` as its route reads it. The worker's stream
+/// carries one `Complete` that states a prompt of `counts.0` tokens and an
+/// output of `counts.1`, and ends with `grpc_status`. It tells its end
+/// through the handle on the request's guard, as the execution stage hands
+/// that handle to a request that tells its end.
+async fn answered(placed: Placed, counts: (u32, u32), grpc_status: &'static str) {
+    assert!(placed.tells_end(), "a limit of tokens takes the end");
+    let guard = placed.guard(None);
+    let frames = vec![frame(&completed(0, counts.0, counts.1))];
+    read_through(RequestEnd::of(&guard), frames, grpc_status).await;
+    drop(guard);
+}
+
+/// An answer that ran over its request's stated size is charged at the
+/// end its route tells, and the next request is refused. The limit takes
+/// eight tokens a minute, and a request that states four is charged four.
+/// Its answer states a prompt of four and an output of six: ten in all.
+/// The stream's clean end states both counts, and the limit takes the six
+/// more: ten are spent. A request of one token is answered the limit's
+/// 429, and its `Retry-After` holds the ten. The request lacks three
+/// tokens, and a token fills again in seven and a half seconds: the hint
+/// reads 23 seconds at the most, and 16 at the least while the case runs
+/// for under seven seconds. Nine spent would read 15 at the most, and
+/// eleven 24 at the least.
+///
+/// The same answer on a stream that fails states no count
+/// (`a_failed_stream_states_no_tokens`): the limit keeps the four it
+/// charged and takes nothing more. A request of four passes, and a
+/// request of one is then refused: eight are spent.
+#[tokio::test]
+async fn an_answer_over_its_stated_size_refuses_the_next_request() {
+    let gateway = limited(8);
+    let first = asked(&gateway, 4).expect("the budget has room for four");
+    answered(first, (4, 6), "0").await;
+    let Err(secs) = asked(&gateway, 1) else {
+        panic!("ten of eight are spent");
+    };
+    assert!((16..=23).contains(&secs), "{secs}");
+
+    let gateway = limited(8);
+    let first = asked(&gateway, 4).expect("the budget has room for four");
+    answered(first, (4, 6), "13").await;
+    assert!(asked(&gateway, 4).is_ok(), "a failed end takes no more");
+    assert!(asked(&gateway, 1).is_err(), "and keeps the four");
+}
+
+/// An answer that ran under its request's stated size gives the rest
+/// back at the end its route tells, and a request passes where it was
+/// refused. The limit takes eight tokens a minute, and a request that
+/// states eight takes them all: a request of four is answered the limit's
+/// 429, and charges nothing. The first request's answer states a prompt
+/// of two and an output of one. The stream's clean end states both
+/// counts, and the limit gives five back: three are spent. So the request
+/// of four passes, a request of one passes behind it, and a second
+/// request of one is refused: eight are spent again.
+#[tokio::test]
+async fn an_answer_under_its_stated_size_passes_a_request_that_was_refused() {
+    let gateway = limited(8);
+    let first = asked(&gateway, 8).expect("the budget has room for eight");
+    assert!(asked(&gateway, 4).is_err(), "the budget is spent");
+    answered(first, (2, 1), "0").await;
+    assert!(asked(&gateway, 4).is_ok(), "three of eight are spent");
+    assert!(asked(&gateway, 1).is_ok(), "seven of eight are spent");
+    assert!(asked(&gateway, 1).is_err(), "eight of eight are spent");
 }
