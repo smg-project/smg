@@ -2684,7 +2684,7 @@ impl SchedulerState {
     ) {
         let prompt_tokens = req.prompt_token_ids.len() as u32;
         let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
-        let (keys, rolling_hash, _) = prompt_blocks(ids, p.block_size as usize);
+        let (keys, rolling_hash) = prompt_blocks(ids, p.block_size as usize);
         let cached_blocks = if p.prefix_cache {
             self.pool.match_prefix(&keys, p)
         } else {
@@ -3217,7 +3217,7 @@ impl SchedulerState {
             ids.extend_from_slice(output);
             ids
         });
-        let (keys, rolling_hash, _) = prompt_blocks(
+        let (keys, rolling_hash) = prompt_blocks(
             seq_key.as_deref().unwrap_or(&seq),
             p.block_size.max(1) as usize,
         );
@@ -3636,22 +3636,23 @@ fn hit_over_groups(
 }
 
 /// Chunk `ids` into `block_size`-token blocks, returning each full block's
-/// cumulative-prefix content key, the rolling hash after all tokens, and the
-/// trailing partial block. The partial (< block_size) tail is never a block —
-/// matching real engines, which only cache full pages.
-fn prompt_blocks(ids: &[u32], block_size: usize) -> (Vec<u64>, u64, Vec<u32>) {
-    let mut h = FNV_OFFSET;
-    let mut keys = Vec::new();
-    let mut pending = Vec::new();
-    for &t in ids {
-        h = fnv_step(h, t);
-        pending.push(t);
-        if block_size > 0 && pending.len() == block_size {
-            keys.push(h);
-            pending.clear();
-        }
+/// cumulative-prefix content key and the rolling hash after all tokens. The
+/// partial (< block_size) tail is never a block — matching real engines,
+/// which only cache full pages.
+fn prompt_blocks(ids: &[u32], block_size: usize) -> (Vec<u64>, u64) {
+    let hash = |h: u64, tokens: &[u32]| tokens.iter().fold(h, |h, &t| fnv_step(h, t));
+    if block_size == 0 {
+        return (Vec::new(), hash(FNV_OFFSET, ids));
     }
-    (keys, h, pending)
+    let blocks = ids.chunks_exact(block_size);
+    let tail = blocks.remainder();
+    let mut keys = Vec::with_capacity(ids.len() / block_size);
+    let mut h = FNV_OFFSET;
+    for block in blocks {
+        h = hash(h, block);
+        keys.push(h);
+    }
+    (keys, hash(h, tail))
 }
 
 /// The synthetic output ids: the draw takes one of `OUTPUT_ID_COUNT` ids
@@ -5073,7 +5074,7 @@ mod tests {
             admitted_later.is_empty(),
             "a queued request whose client left is never admitted: {admitted_later:?}"
         );
-        let (keys, _, _) = prompt_blocks(&second_prompt, p.block_size as usize);
+        let (keys, _) = prompt_blocks(&second_prompt, p.block_size as usize);
         assert_eq!(
             st.pool.match_prefix(&keys, &p),
             0,
@@ -5730,6 +5731,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prompt_blocks_key_each_full_block_and_hash_the_partial_tail() {
+        let after = |tokens: &[u32]| tokens.iter().fold(FNV_OFFSET, |h, &t| fnv_step(h, t));
+        let ids = [7, 8, 9, 10, 11];
+        let keys = vec![after(&ids[..2]), after(&ids[..4])];
+        assert_eq!(prompt_blocks(&ids, 2), (keys.clone(), after(&ids)));
+        assert_eq!(prompt_blocks(&ids[..4], 2), (keys, after(&ids[..4])));
+        assert_eq!(prompt_blocks(&ids, 0), (vec![], after(&ids)));
+        assert_eq!(prompt_blocks(&[], 4), (vec![], FNV_OFFSET));
     }
 
     #[test]
