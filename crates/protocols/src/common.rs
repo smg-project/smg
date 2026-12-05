@@ -365,7 +365,8 @@ pub(crate) fn invalid(
 /// prompts. Each prompt of a batch is one more prompt the workers serve (on
 /// the gRPC router its own request to a worker), so the bound settles how
 /// many prompts one batch can ask of the workers. The public API states the
-/// same bound for an embedding's input.
+/// same bound for an embedding's input. The questions of a decisions request
+/// are held to it too: each is scored as a prompt of its own.
 pub(crate) const MAX_BATCH_PROMPTS: usize = 2048;
 
 /// Refuses a batch of more than [`MAX_BATCH_PROMPTS`] prompts; `field` is the
