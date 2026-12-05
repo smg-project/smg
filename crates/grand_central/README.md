@@ -137,6 +137,7 @@ A request can name the profile that decides it in the header `x-smg-policy-profi
 [The policy spec](docs/policy-spec.md#a-request-that-names-its-profile) has the rules.
 
 [Rate limit tenants](docs/rate-limit-tenants.md) gives each tenant a budget of requests and tokens for a minute, with a worked spec.
+[Hold low-priority requests](docs/hold-low-priority-requests.md) shows how an admission holds a pool's low-priority requests while the pool is busy, with a worked spec.
 
 ### In a host process
 

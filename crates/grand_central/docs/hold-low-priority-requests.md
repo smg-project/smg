@@ -1,0 +1,335 @@
+# Hold low-priority requests under pressure
+
+This page is for an operator whose batch work and interactive work share the same workers.
+Batch requests can fill those workers, and interactive requests then wait behind them.
+A *hold* makes low-priority requests wait while the workers are busy, and sends them on once there is room.
+
+In a policy spec, a hold is written in an *admission*: a named block that a binding points to.
+A *binding* is the spec's rule that says which requests use which *profile*, and a profile is one way to choose a worker.
+Read [How a decision works](how-a-decision-works.md) first, and [Write a policy spec](write-a-spec.md) for the shape of a spec.
+An admission can also set rate limits: [Rate limit tenants](rate-limit-tenants.md) covers those.
+
+## What a hold does
+
+1. A spec lists its admissions by name, and a binding points to one.
+2. Each request has a *priority band*, a number for how urgent it is, and the admission lists the bands that may wait.
+3. A request in any other band is never held: it is *placed*, which means that a worker is chosen for it, as before.
+4. The admission measures how busy the workers are, with one to four *pressure lines*.
+5. A request in a band that may wait is placed at once while every line has room for it, and no request for its model waits ahead of it.
+6. Otherwise the gateway holds the request, and sends its client nothing yet.
+7. Held requests wait in order: the higher band first, then the earlier arrival.
+8. When there is room again, the first held request is placed like any other.
+9. A request that waits past its longest wait is refused, and so is a new one that finds the hold full.
+10. At a shutdown, the gateway refuses every request that it still holds.
+
+## A worked example
+
+This spec holds the bands below 0 while the workers have four requests each on average, queued or just sent:
+
+<!-- a host that holds requests -->
+```yaml
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 15000
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  batch:
+    enabled: true
+    mode: enforce
+    lines:
+      - used: { load.queued: 1, sent.requests: 1 }
+        capacity: 4
+    queue_timeout_ms: 60000
+    queue_size: 500
+    retry_after_s: { min: 10, max: 30 }
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: batch
+```
+
+| Field | Here | What it does |
+|---|---|---|
+| `enabled` | `true` | Switches the admission on; it is `false` by default. |
+| `mode` | `enforce` | Holds requests; `log-only`, the default, only checks and counts. |
+| `lines` | one line | The pressure lines, four at most: [Pressure lines](#pressure-lines) explains them. |
+| `queue_timeout_ms` | 60000 | The longest a request waits, from 1 to 3599999 milliseconds. |
+| `queue_size` | 500 | The most requests the admission holds at once, from 1 to 65535. |
+| `retry_after_s` | 10 to 30 | The range of seconds that a refusal's `Retry-After` is drawn from; each end is from 1 to 65535. |
+
+The line adds two values for each worker: its queued requests, `load.queued`, and the requests sent to it since its last load report, `sent.requests`.
+`view.max_report_age_ms` is the longest age at which a load report still counts.
+A client marks a request as batch work with the header `x-smg-priority: bulk`, which puts it in band -100.
+
+With two workers, the line's limit is 8: a capacity of 4 for each worker.
+Say the workers' last load reports show 3 and 4 queued requests, so the line's use is 7.
+One `bulk` request is then placed at once: with it the use is 8, which fits, and the line is then crossed.
+The next `bulk` request waits, because the line is crossed.
+
+A request with no such header is placed as before, whatever the line shows.
+When later reports bring the use down to 7 or less, the line clears and the waiting request is placed.
+By default a line clears at nine tenths of its limit, here 7.2: [Pressure lines](#pressure-lines) explains `reopen`.
+
+An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`, and leave `--priority-scheduler-enabled` off.
+[Run Grand Central inside the gateway](run-in-the-gateway.md) has the flags, and [Try it in five minutes](try-it.md) shows a start over two mock workers.
+
+## Where it runs
+
+An admission has two modes.
+Under `log-only`, the default, it checks each request and counts what it would hold, and holds nothing.
+Under `enforce` it holds.
+
+| Program | `log-only` | `enforce` |
+|---|---|---|
+| An SMG gateway alone | Yes. | Yes, with the gateway's priority scheduler off. |
+| SMG gateways that ask a controller | Yes. | Yes, with each gateway's priority scheduler off. |
+
+The *controller* is the standalone Grand Central service that several gateways ask: [Run the service](service.md) covers it.
+Under a controller, the controller keeps the hold: one order and one `queue_size` for all its gateways.
+Each gateway keeps its held requests open, and asks the controller again when the controller says that a request's turn has come.
+
+A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) refuses `enforce`: that scheduler already makes requests wait by class.
+It refuses at its start, and it refuses a spec with `enforce` that a controller pushes.
+
+## Which requests it holds
+
+A request's priority band is its *class* as a number.
+The gateway reads the class from the request's `x-smg-priority` header, and caps it at the highest class that the caller's *tenant* may use.
+A tenant is one caller, as the gateway knows it.
+
+| Class | Band |
+|---|---|
+| `system` | 200 |
+| `interactive` | 100 |
+| `default` | 0 |
+| `bulk` | -100 |
+
+A request with no such header, or with a value that is not a class, is `default`.
+`--priority-scheduler-default-max-class` sets the highest class for every tenant, and its default is `default`.
+With that default, a header of `interactive` or `system` counts as `default`.
+The file that `--priority-scheduler-config` points to can set another class for one tenant.
+The gateway reads both with its priority scheduler off too.
+
+An admission's `priority` sets the bands it may hold, from `min` to `max`.
+The default is `{ max: -1 }`, every band below 0.
+So by default it holds `bulk` requests, and never a request with no class.
+A range that includes band 0 holds unmarked requests too.
+
+## Pressure lines
+
+A *pressure line* compares how busy a *pool* is with a capacity that you write.
+A pool is the workers that serve one model, or one side of them under a prefill-decode plan.
+A hold lists one to four lines, under its admission's `lines`.
+
+| Field | What it sets | Default |
+|---|---|---|
+| `pool` | The side whose workers the line reads: `single`, `prefill` or `decode`. An `encode` line only counts, under `log-only`: see [Not built yet](#not-built-yet). | `single`, for a binding that picks one worker |
+| `used` | Named values of each worker, each with a coefficient. | Required |
+| `capacity` | One worker's capacity: a number above zero, or `signal.<name>`. | Required |
+| `headroom` | The share of the capacity kept free, from 0 to under 1. | `0` |
+| `reopen` | The share of the limit at which a crossed line clears, above 0 and at most 1. | `0.9` |
+
+A line's *use* is `used`, added up over the workers that the line counts.
+Its *limit* is `(1 - headroom) × capacity`, added up the same way.
+A line is *crossed* once its use reaches its limit, and it clears once its use falls to `reopen` times the limit.
+A line has room for a request while it is not crossed, and the request does not take its use past its limit.
+While a line is crossed, a new request of a band that may wait is held, and no held request is placed.
+
+`used` takes three kinds of name, and [Route by load](route-by-load.md#where-the-numbers-come-from) lists them:
+
+- A `load.` name is a figure from each worker's load report, such as `load.queued`.
+- `sent.requests` and `sent.tokens` count what this gateway sent a worker since that worker's last report.
+  A controller counts the sends that it decided, for all its gateways.
+- A `signal.<name>` is a value that the spec declares under `signals`.
+
+Some rules of a line:
+
+- Where an admission has lines, at least one reads `sent.requests` or `sent.tokens`.
+  Such a line counts a request from the moment it is sent, ahead of the next report.
+- A line that reads a `load.` name needs `view.max_report_age_ms`, the longest age of a report that still counts.
+  A report no older than that is *fresh*.
+  A line that reads a signal needs that signal's `max_age_ms`.
+- A line counts only the workers of its pool that a decision could pick.
+  A worker that is unhealthy, stalled, draining or behind an open circuit breaker is in no sum, and an overloaded worker still counts.
+- A line that reads a `load.` name counts a worker only under a fresh report, and one that reads a signal only under a fresh value of that signal.
+- A line that reads `sent.` terms alone counts every such worker, with or without a report.
+- Where the admission's bindings list worker labels in `match.labels`, a line counts only the workers of its side that carry them.
+- A line that counts no worker has no room: this happens under stale reports, and where no worker can be picked.
+  The exception: where no worker is registered for the line to count, healthy or not, no request is held, and each is refused at once.
+
+So when the load reports stop, a line that reads a `load.` name has no room.
+Under `enforce` no request of a band that may wait is then placed: each waits, up to its longest wait.
+No request of another band is held, but each held request keeps its place under `--max-concurrent-requests`: a hold that fills leaves fewer places for every other request.
+
+## A prefill-decode pair
+
+Under the `pd-pair` plan, each line says which side it reads, with `pool`.
+[Prefill-decode and encode](prefill-decode-and-encode.md) explains the plan.
+
+<!-- a host that holds requests -->
+```yaml
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 15000
+profiles:
+  prefill:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+  decode:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  low_band:
+    enabled: true
+    mode: enforce
+    lines:
+      - pool: prefill
+        used: { load.waiting_uncached_tokens: 1, sent.tokens: 1 }
+        capacity: 200000
+      - pool: decode
+        used: { load.active_kv_permille: 1 }
+        capacity: 750
+        reopen: 0.95
+    queue_timeout_ms: 120000
+    queue_size: 1000
+    retry_after_s: { min: 20, max: 60 }
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profiles: { prefill: prefill, decode: decode }
+    admission: low_band
+```
+
+The first line holds the bands below 0 while the prefill workers each have 200,000 prompt tokens on average, waiting to be computed or just sent.
+The second holds them while the decode workers' active cache use, `load.active_kv_permille`, averages 750 in a thousand.
+Both lines must have room for a request, or it is held.
+
+## Try it in `log-only` first
+
+1. Write the admission with `enabled: true`, and leave `mode` out: it defaults to `log-only`.
+2. Each request in a band that may wait is then checked, counted as `passed` or `would-hold`, and placed at once.
+3. Watch `would-hold`, and each line's use against its limit: [What to watch](#what-to-watch) has the series.
+4. Change `capacity` or `headroom` until `would-hold` counts the requests that you mean to hold.
+5. Then write `mode: enforce`.
+
+Three things skew the `log-only` counts:
+
+- At a `share` of 1, the default, requests that arrive together are checked against the same room, so `would-hold` reads low under a burst.
+  [Several gateways](#several-gateways) explains `share`.
+- No request waits under `log-only`, so a request that fits counts as `passed`.
+  Under `enforce` it would wait behind a request already held for its model.
+- Work that `enforce` would have held stays on the workers, and keeps the lines crossed for longer.
+
+## What the client sees
+
+| Event | Answer |
+|---|---|
+| The hold is full. | 429, code `policy_hold_full`, with `Retry-After`. |
+| The request waited past `queue_timeout_ms`. | 429, code `policy_hold_timeout`, with `Retry-After`. |
+| The gateway shuts down. | 503, code `server_shutting_down`, with `Retry-After`. |
+
+A held request has had no byte sent, even one that will stream its answer, so the gateway can still answer any status.
+A client that leaves gives up its place.
+Some requests differ where the gateway reaches its workers over gRPC.
+For example, a `/v1/responses` request sent with `background: true` and without `stream: true` is answered `queued` before it can be held, unless `--max-background-responses` is 0.
+A refusal ends its stored response as `failed`, and it keeps its place after its client leaves.
+
+A refusal draws its `Retry-After` from `retry_after_s`, so refused requests do not all retry at once.
+One refusal under a controller has a fixed `Retry-After` of 1 second: see [With the gateway's own waits](#with-the-gateways-own-waits).
+The gateway does not retry these answers on another worker.
+
+## With the gateway's own waits
+
+The gateway has waits of its own.
+Under `enforce` they work with a hold like this:
+
+| The gateway's mechanism | With a hold |
+|---|---|
+| The priority scheduler, `--priority-scheduler-enabled` | The gateway refuses the two together. |
+| The request queue, `--queue-size` and `--queue-timeout-secs` | It stays, ahead of the hold; the time a request is held does not count toward its timeout. |
+| The tenant rate limiter, `--tenant-rate-limit-enabled` | It stays, ahead of the hold: a request is charged, then held. |
+| The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | It stays, after the hold: a request whose turn has come waits for a prefill slot like any other. |
+
+A gateway alone refuses a spec whose `enforce` admissions' `queue_size` values add up to `--max-concurrent-requests` or more, where that bound is on.
+Under a controller `queue_size` counts for all the gateways, so no gateway refuses a spec by it.
+Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
+It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 second.
+
+Write a prefill line that is crossed before that limit of prefill requests is reached, so a held request does not wait twice.
+
+## Several gateways
+
+With no controller, each gateway keeps its own hold and its own view of the workers.
+`share` is the part of a line's room that one gateway may use, above 0 and at most 1, and its default is 1.
+Set it to one over the number of gateways, or together they can pass that many times the room.
+`queue_size` then bounds each gateway, not all of them together.
+
+Under a controller, the controller counts the room once for every gateway, and reads no `share`.
+
+## What to watch
+
+A *ticket* is a held request's place in the order.
+The gateway's metrics endpoint shows these series, and a controller shows the same ones on its own:
+
+| Series | What it shows |
+|---|---|
+| `smg_policy_admission_requests_total{admission,band,result}` | Requests in a held band, by their first answer. |
+| `smg_policy_admission_line_use_ratio{admission,model,line}` | A line's use over its limit; at 1 the line is crossed. |
+| `smg_policy_admission_line_workers{admission,model,line}` | The workers a line counts; 0 means that it counts none, as when every report is stale. |
+| `smg_policy_admission_held{admission}` | The tickets that wait now. |
+| `smg_policy_admission_wait_seconds{admission}` | How long each held request waited. |
+| `smg_policy_admission_tickets_total{admission,band,end}` | Tickets that ended, by how the wait ended. |
+
+The values of `result`:
+
+| `result` | The request's first answer |
+|---|---|
+| `passed` | It fit, and did not wait. |
+| `held` | It got a ticket, and waited. |
+| `full` | It was refused, because the hold was full. |
+| `closed` | It was refused, because the gateway was shutting down. |
+| `would-hold` | Under `log-only`: it would have waited, and was placed. |
+
+The values of `end`:
+
+| `end` | How the wait ended |
+|---|---|
+| `turn` | The request's turn came, and the gateway asked again for a worker. |
+| `waited` | The request waited past its longest wait. |
+| `closed` | The request was still held at the gateway's shutdown. |
+| `client` | The gateway gave the ticket up, as when the client left. |
+| `abandoned` | The turn came, and the gateway did not ask again in time. |
+
+`line` is the line's place in its list, from 0.
+The gateway also writes a log entry where a line crosses or clears, and a warning where a line's pool counts no worker.
+[Admissions](metrics.md#admissions) has every rule of the series.
+
+## What can go wrong
+
+| What | What happens, and what to do |
+|---|---|
+| The load reports stop. | A line that reads a `load.` name then has no room, and under `enforce` each request of a band that may wait waits. Alert on `smg_policy_admission_line_workers` at 0. |
+| Requests end sooner than reports come. | A line counts each send until the next report, so it reads high; read loads more often with `--load-monitor-interval`. |
+| Higher bands keep arriving, and the lowest never gets its turn. | `queue_timeout_ms` bounds the wait; the counts by band show it. |
+| A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep `queue_timeout_ms` under that proxy's idle time. |
+| One request is larger than a line's whole limit. | By an exception, the line has room for it while its use is at most `reopen` times the limit. Until then it waits, with the requests behind it. |
+| Work that nobody marked floods the workers. | The default range does not hold band 0; widen `priority`, or mark the batch work `bulk`. |
+| A controller gives no answer. | The gateway holds a request of a held band and asks again, up to the longest wait. [Under a controller](admission.md#under-a-controller) has the few exceptions. |
+| The controller's leader changes. | Gateways ask the new leader again for their held requests. Once asked, an old leader's ticket keeps its place: by band, then by number, ahead of the new leader's own. |
+| A gateway has not asked the new leader yet. | Until it asks, another request can go ahead of its held one. New arrivals can also fill the hold: a held request that would still wait then gets 429 `policy_hold_full`. |
+
+[The leader changes](what-breaks-when-a-part-fails.md#the-leader-changes) says what else a new leader keeps, and what it does not keep.
+
+## Not built yet
+
+- A hold under the `epd` plan: a spec with one is refused.
+  So a line of the `encode` pool runs under `log-only` alone, and it names no `sent.` value.
+- [Admissions](policy-spec.md#admissions) lists the other specs that this build refuses, such as two admissions with lines for one model's requests under one plan.
+
+[Admissions](policy-spec.md#admissions) has every field and rule, and [the admission step](admission.md) is the design.

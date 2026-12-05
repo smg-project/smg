@@ -26,7 +26,11 @@
 //!   text). A block under the mark `<!-- a host that states tenants -->`
 //!   turns on a limit by tenant: it runs over a catalog that states each
 //!   request's tenant, as an SMG gateway's does, and the stock catalog
-//!   refuses it at the limit's `by`;
+//!   refuses it at the limit's `by`. A block under the mark
+//!   `<!-- a host that holds requests -->` turns on a hold: it runs over a
+//!   catalog that states each request's priority band and holds requests,
+//!   as an SMG gateway's does with its priority scheduler off, and the
+//!   stock catalog refuses it at the admission's `enabled`;
 //! - a `yaml` block of any page under the mark `<!-- refused -->` is a
 //!   document the validator refuses, and the fenced text after it ends with
 //!   the validator's words: the guarantees page shows two, and the policy
@@ -224,6 +228,16 @@ const TENANTS: &str = "<!-- a host that states tenants -->";
 /// The documents the pages show under that mark: the worked example of the
 /// page of a rate limit by tenant.
 const TENANT_DOCUMENTS: usize = 1;
+
+/// The mark on the line before a document that turns on a hold. It runs
+/// under a host that states each request's priority band and says that it
+/// holds requests, as an SMG gateway does with its priority scheduler off,
+/// and the stock catalog refuses it at the admission's `enabled`.
+const HOLDS: &str = "<!-- a host that holds requests -->";
+
+/// The documents the pages show under that mark: the two worked examples of
+/// the page of a hold.
+const HOLD_DOCUMENTS: usize = 2;
 
 /// The commands the README shows, counted as its documents are.
 const README_COMMANDS: usize = 4;
@@ -506,7 +520,7 @@ fn every_document_of_the_page_runs_over_the_stock_catalog() {
         let documents: Vec<&Block<'_>> = blocks
             .iter()
             .filter(|block| {
-                block.language == "yaml" && block.before != REFUSED && block.before != TENANTS
+                block.language == "yaml" && ![REFUSED, TENANTS, HOLDS].contains(&block.before)
             })
             .collect();
         let refused: Vec<String> = documents
@@ -595,6 +609,63 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
     assert_eq!(
         shown, TENANT_DOCUMENTS,
         "the pages show {TENANT_DOCUMENTS} document by tenant: a mark was lost, or a new one raises the count"
+    );
+}
+
+#[test]
+fn a_document_that_holds_runs_under_a_host_that_holds_requests() {
+    // A catalog that states each request's priority band and says that it
+    // holds requests, as an SMG gateway's does with its priority scheduler
+    // off. Only a build with the engine over worker lists holds a request,
+    // so only there can a catalog say that word.
+    #[cfg(feature = "in-process")]
+    let holding = StageRegistry::builtin()
+        .stating_priorities()
+        .holding_requests();
+    #[cfg(not(feature = "in-process"))]
+    let holding = StageRegistry::builtin().stating_priorities();
+    let mut shown = 0;
+    for (name, path, _) in pages() {
+        let page = fs::read_to_string(path).expect("the page is readable");
+        for block in blocks(&page) {
+            if block.language != "yaml" || block.before != HOLDS {
+                continue;
+            }
+            shown += 1;
+            // The stock catalog states no priority band: it refuses the
+            // admission at its switch.
+            let words = refusal(&block.body);
+            assert!(
+                words.as_deref().is_some_and(|words| words.ends_with(
+                    ".enabled: an admission that is on, under a host that states no priority band is not in this build"
+                )),
+                "the stock catalog on a document that holds of the {name} says {words:?}"
+            );
+            let spec: PolicySpec =
+                serde_yaml::from_str(&block.body).expect("a document that holds parses");
+            let refused = spec
+                .validate_in(&holding, &[])
+                .err()
+                .map(|error| error.to_string());
+            #[cfg(feature = "in-process")]
+            assert_eq!(
+                refused, None,
+                "a document that holds of the {name}, under a host that holds requests"
+            );
+            // A build without that engine holds no request, and refuses the
+            // admission at its `mode`.
+            #[cfg(not(feature = "in-process"))]
+            assert!(
+                refused.as_deref().is_some_and(|words| words.ends_with(
+                    ".mode: an admission in `enforce`, under a host that holds no request is not in this build"
+                )),
+                "a document that holds of the {name}, in a build without the engine over worker lists, says {refused:?}"
+            );
+        }
+    }
+    assert_eq!(
+        shown, HOLD_DOCUMENTS,
+        "the pages show {HOLD_DOCUMENTS} documents that hold: a mark was lost, or a new one raises the count"
     );
 }
 
