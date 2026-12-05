@@ -326,6 +326,23 @@ enum Layout {
     Reference,
 }
 
+/// An image at the size a resize asks for, interleaved RGB on the byte
+/// scale: its bytes themselves where the size does not change.
+enum Resized<'a> {
+    Bytes(&'a [u8]),
+    Floats(Vec<f32>),
+}
+
+impl Resized<'_> {
+    /// The float storage, for the next resize to reuse.
+    fn into_floats(self) -> Vec<f32> {
+        match self {
+            Self::Bytes(_) => Vec::new(),
+            Self::Floats(floats) => floats,
+        }
+    }
+}
+
 /// C-RADIO image and video preprocessor for the Nemotron VL / Omni family.
 #[derive(Debug, Clone)]
 pub struct NemotronOmniProcessor {
@@ -732,25 +749,25 @@ impl NemotronOmniProcessor {
     /// `_bicubic_resize_and_normalize` resizes it: interleaved floats on the
     /// byte scale, the bytes themselves when the size does not change.
     /// `weights`, where given, are the weights of that resize.
-    fn resized(
-        raw: &[u8],
+    fn resized<'a>(
+        raw: &'a [u8],
         (width, height): (usize, usize),
         (out_w, out_h): (usize, usize),
         weights: Option<&TorchAaBicubicWeights>,
-    ) -> Result<Vec<f32>, TransformError> {
+    ) -> Result<Resized<'a>, TransformError> {
         Self::resized_into(raw, (width, height), (out_w, out_h), weights, Vec::new())
     }
 
     /// [`Self::resized`] into the storage of `buf`: its values are dropped and
     /// its capacity kept. The fallback with no weights allocates its own
-    /// output and drops `buf`.
-    fn resized_into(
-        raw: &[u8],
+    /// output and drops `buf`, as does a size that does not change.
+    fn resized_into<'a>(
+        raw: &'a [u8],
         (width, height): (usize, usize),
         (out_w, out_h): (usize, usize),
         weights: Option<&TorchAaBicubicWeights>,
-        mut buf: Vec<f32>,
-    ) -> Result<Vec<f32>, TransformError> {
+        buf: Vec<f32>,
+    ) -> Result<Resized<'a>, TransformError> {
         if width.checked_mul(height).and_then(|n| n.checked_mul(3)) != Some(raw.len()) {
             return Err(TransformError::ShapeError(format!(
                 "a {width}x{height} RGB frame needs {width}*{height}*3 bytes, got {}",
@@ -758,15 +775,13 @@ impl NemotronOmniProcessor {
             )));
         }
         if (width, height) == (out_w, out_h) {
-            buf.clear();
-            buf.extend(raw.iter().copied().map(f32::from));
-            return Ok(buf);
+            return Ok(Resized::Bytes(raw));
         }
         if let Some(weights) = weights {
-            return weights.resize_into(raw, buf);
+            return weights.resize_into(raw, buf).map(Resized::Floats);
         }
         let (w, h, ow, oh) = (width as u32, height as u32, out_w as u32, out_h as u32);
-        resize_bicubic_torch_aa_f32(raw, w, h, ow, oh)
+        resize_bicubic_torch_aa_f32(raw, w, h, ow, oh).map(Resized::Floats)
     }
 
     /// Reference: append the `(x, y, w, h)` window of a resized image
@@ -774,7 +789,23 @@ impl NemotronOmniProcessor {
     fn push_window(
         &self,
         out: &mut Vec<f32>,
-        resized: &[f32],
+        resized: &Resized<'_>,
+        stride: usize,
+        window: (usize, usize, usize, usize),
+    ) {
+        match resized {
+            Resized::Bytes(bytes) => self.push_window_of(out, bytes, stride, window),
+            Resized::Floats(floats) => self.push_window_of(out, floats, stride, window),
+        }
+    }
+
+    /// [`Self::push_window`] over pixels of one sample type: a byte widens to
+    /// `f32` exactly, so the bytes of an image and their floats append the
+    /// same values.
+    fn push_window_of<T: Copy + Into<f32>>(
+        &self,
+        out: &mut Vec<f32>,
+        resized: &[T],
         stride: usize,
         (x0, y0, w, h): (usize, usize, usize, usize),
     ) {
@@ -795,14 +826,14 @@ impl NemotronOmniProcessor {
                 for block in blocks {
                     let mut values = [0.0_f32; BLOCK];
                     for (value, pixel) in values.iter_mut().zip(block) {
-                        *value = pixel[c];
+                        *value = pixel[c].into();
                     }
                     for value in &mut values {
                         *value = normalize(*value);
                     }
                     out.extend_from_slice(&values);
                 }
-                out.extend(rest.iter().map(|pixel| normalize(pixel[c])));
+                out.extend(rest.iter().map(|pixel| normalize(pixel[c].into())));
             }
         }
     }
@@ -964,7 +995,7 @@ impl NemotronOmniProcessor {
         };
         // One frame buffer for the clip: each frame is resized into the
         // storage of the frame before it.
-        let mut resized = Vec::new();
+        let mut buf = Vec::new();
         for frame in frames {
             if (frame.width, frame.height) != (first.width, first.height) {
                 return Err(TransformError::ShapeError(format!(
@@ -974,8 +1005,9 @@ impl NemotronOmniProcessor {
             }
             let size = (frame.width as usize, frame.height as usize);
             let to = (out_w, out_h);
-            resized = Self::resized_into(frame.data, size, to, weights.as_ref(), resized)?;
+            let resized = Self::resized_into(frame.data, size, to, weights.as_ref(), buf)?;
             self.push_window(&mut pixels, &resized, out_w, (0, 0, out_w, out_h));
+            buf = resized.into_floats();
         }
         let p = self.geometry.patch_size;
         let tokens =
@@ -1356,7 +1388,7 @@ mod tests {
             .collect();
         let (x0, y0, w, h) = (3, 2, 37, 5);
         let mut window = Vec::new();
-        processor.push_window(&mut window, &resized, stride, (x0, y0, w, h));
+        processor.push_window_of(&mut window, &resized, stride, (x0, y0, w, h));
 
         let geometry = &processor.geometry;
         let mut expected = Vec::with_capacity(3 * w * h);
@@ -1370,6 +1402,28 @@ mod tests {
         }
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&window), bits(&expected));
+    }
+
+    /// An image already at the size it is resized to is read from its bytes:
+    /// no float copy of it is made, and its windows hold the values of its
+    /// bytes widened to `f32`, bit for bit.
+    #[test]
+    fn an_image_at_its_resized_size_is_read_from_its_bytes() {
+        let processor = NemotronOmniProcessor::new();
+        let (width, height) = (41_usize, 9_usize);
+        let raw: Vec<u8> = (0..width * height * 3)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let resized =
+            NemotronOmniProcessor::resized(&raw, (width, height), (width, height), None).unwrap();
+        assert!(matches!(resized, Resized::Bytes(bytes) if std::ptr::eq(bytes, raw.as_slice())));
+
+        let widened: Vec<f32> = raw.iter().copied().map(f32::from).collect();
+        let (mut from_bytes, mut from_floats) = (Vec::new(), Vec::new());
+        processor.push_window(&mut from_bytes, &resized, width, (3, 2, 37, 5));
+        processor.push_window_of(&mut from_floats, &widened, width, (3, 2, 37, 5));
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&from_bytes), bits(&from_floats));
     }
 
     /// Frame grids the engine's `_compute_aspect_preserving_size` gives these sizes.
