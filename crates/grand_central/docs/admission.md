@@ -895,8 +895,8 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 
 | The spec writes | A request pays |
 |---|---|
-| Neither the match nor a line that reads the new term, and no other match on the request | A single request 3 instructions at the most, a pair 8, an encode request 18: each copy of the request's facts moves the field. |
-| Neither of the two, and a match by the prompt's size | A single request or a pair 15 at the most, an encode request 17: each lookup of a request's binding pays 4. |
+| Neither the match nor a line that reads the new term, and no other match on the request | Copies of its facts alone: in the crate's bench a single request 3 instructions at the most, a pair 8, an encode request 10, or 18 under a lent ring. |
+| Neither of the two, and a match by a request's size, priority band, tenant or header | Those copies, and 4 instructions at each lookup of the request's binding, counted by size alone. The bench's specs make one to three lookups a decision. |
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
 | The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
@@ -1449,10 +1449,13 @@ Log lines come at an edge, and none at a request:
   [One fact, three readers](#one-fact-three-readers) counts what that costs.
 
 - **A spec without the field** pays for each copy of a request's facts, which moves the field.
-  By the count of every cell of the crate's bench at 8 workers, a single request pays 3 instructions at the most, a pair 8, an encode request 18.
+  In the crate's bench at 8 workers a single request pays 3 instructions at the most, a pair 8, an encode request 10, or 18 under a lent ring.
 
-- **Where such a spec matches by the prompt's size**, each lookup of a request's binding pays 4, and a decision makes one to three.
-  A single request or a pair then pays 15 at the most, an encode request 17.
+- **Under a lent ring an encode request copies its facts once for each item** whose key it places there.
+  The bench's request holds four items, and one that holds more pays more.
+
+- **A match on the request adds to each lookup of its binding**: by its size, its priority band, its tenant or a header.
+  Counted by size alone, a lookup pays 4 instructions; the bench's specs make one to three a decision, and a spec can make more.
 
 - **The price of depth.**
   A prompt's block hashes cost about five instructions a token, by the parts of one run of the crate's bench.
