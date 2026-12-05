@@ -211,10 +211,7 @@ fn a_ring_laid_over_another_is_the_ring_laid_whole() {
         ("an empty ring", &all[..], &all[..0]),
         ("the same workers", &all[..], &all[..]),
     ];
-    let named = |ring: &MembersRing| -> Vec<(String, WorkerId)> {
-        let named = |(worker, id): &(Arc<dyn Worker>, WorkerId)| (worker.url().to_owned(), *id);
-        ring.workers.iter().map(named).collect()
-    };
+    let named = |ring: &MembersRing| ring.workers.clone();
     for (what, before, after) in cases {
         let whole = ring_over(after);
         let carried = laid_over(after, Some(&ring_over(before)));
@@ -250,4 +247,18 @@ fn kept_and_joined_points_stand_in_one_order() {
     assert_eq!(*merged(joined.clone(), kept.clone()), both);
     assert_eq!(*merged(Vec::new(), joined.clone()), joined[..]);
     assert_eq!(*merged(kept.clone(), Vec::new()), kept[..]);
+}
+
+/// A ring names its workers by their addresses and holds no worker's
+/// object: a worker ends with the last list that holds it, though its
+/// ring stays.
+#[test]
+fn a_ring_holds_no_worker_object() {
+    let worker = ready_worker(WORKERS[0], MODEL);
+    let held = Arc::downgrade(&worker);
+    let list = PublishedList::new([worker].into());
+    let ring = MembersRing::over([list.lent()].into_iter(), None);
+    drop(list);
+    assert!(held.upgrade().is_none(), "the worker ended with its list");
+    assert_eq!(walk(&ring, SESSION_A), [WORKERS[0]]);
 }

@@ -507,9 +507,10 @@ pub struct Objects<G> {
     unstated: AtomicU64,
     /// The ring the holder laid last for each of a few models
     /// ([`Self::ring`]), the latest lay first: a model's next generation
-    /// lays its ring over the one kept here. Behind a lock that is a leaf
-    /// of the holder's order: it is held for a read or a write of this
-    /// list alone, and under it nothing is taken.
+    /// lays its ring over the one kept here. A ring names its workers by
+    /// address alone, so no worker stays alive by a kept ring. Behind a
+    /// lock that is a leaf of the holder's order: it is held for a read or
+    /// a write of this list alone, and under it nothing is taken.
     #[cfg(feature = "in-process")]
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
 }

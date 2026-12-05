@@ -24,12 +24,11 @@
 //! ring laid over the one its host kept of an earlier generation hashes
 //! the workers that joined alone and copies the points of the rest
 //! ([`MembersRing::over`]).
-
-use std::sync::Arc;
+//!
+//! [`Worker::url`]: smg_worker::identity::basic::Worker::url
 
 use blake3::Hasher;
 use rustc_hash::{FxHashMap, FxHashSet};
-use smg_worker::identity::basic::Worker;
 
 use crate::{
     engine::{LentList, WorkerId},
@@ -140,9 +139,11 @@ pub(crate) struct MembersRing {
     /// The points in the ring's order: a place, and its worker's place
     /// among [`Self::workers`].
     points: Box<[(u64, u32)]>,
-    /// The ring's workers, each once: the object whose address the points
-    /// were hashed from, and the id a walk names it by.
-    workers: Box<[(Arc<dyn Worker>, WorkerId)]>,
+    /// The ring's workers, each once: the address the points were hashed
+    /// from, and the id a walk names it by. No worker's object: the host
+    /// keeps a ring past its generation, and a worker that left must not
+    /// stay alive by it.
+    workers: Box<[(Box<str>, WorkerId)]>,
 }
 
 impl MembersRing {
@@ -160,7 +161,7 @@ impl MembersRing {
         lists: impl Iterator<Item = LentList<'a>>,
         before: Option<&Self>,
     ) -> Self {
-        let mut workers: Vec<(Arc<dyn Worker>, WorkerId)> = Vec::new();
+        let mut workers: Vec<(Box<str>, WorkerId)> = Vec::new();
         let mut laid = FxHashSet::default();
         for list in lists {
             for (at, worker) in list.workers.iter().enumerate() {
@@ -169,18 +170,17 @@ impl MembersRing {
                 }
                 let stated = list.facts.and_then(|facts| facts.get(at)?.id);
                 let id = stated.unwrap_or_else(|| WorkerId::from_address(worker.url()));
-                workers.push((Arc::clone(worker), id));
+                workers.push((worker.url().into(), id));
             }
         }
         let mut stays = vec![false; workers.len()];
         let kept = before.map_or_else(Vec::new, |before| before.kept_for(&workers, &mut stays));
         let joiners = stays.iter().filter(|stays| !**stays).count();
         let mut joined = Vec::with_capacity(joiners * usize::from(POINTS));
-        for (at, (worker, _)) in (0_u32..).zip(&workers) {
+        for (at, (address, _)) in (0_u32..).zip(&workers) {
             if stays[at as usize] {
                 continue;
             }
-            let address = worker.url();
             joined.extend((0..POINTS).map(|number| (point_of(address, number), at)));
         }
         // By the place, and at one place by the worker's own: the order
@@ -196,21 +196,17 @@ impl MembersRing {
     /// `workers`, the workers of a ring laid over it: each under its
     /// worker's place there, in the ring's order. `stays` is told which of
     /// `workers` they are, place for place.
-    fn kept_for(
-        &self,
-        workers: &[(Arc<dyn Worker>, WorkerId)],
-        stays: &mut [bool],
-    ) -> Vec<(u64, u32)> {
+    fn kept_for(&self, workers: &[(Box<str>, WorkerId)], stays: &mut [bool]) -> Vec<(u64, u32)> {
         let places: FxHashMap<&str, u32> = (0_u32..)
             .zip(workers)
-            .map(|(at, (worker, _))| (worker.url(), at))
+            .map(|(at, (address, _))| (&**address, at))
             .collect();
         // Where each worker of this ring stands among them.
-        let place_of = |worker: &Arc<dyn Worker>| places.get(worker.url()).copied();
+        let place_of = |address: &str| places.get(address).copied();
         let moved: Vec<u32> = self
             .workers
             .iter()
-            .map(|(worker, _)| place_of(worker).unwrap_or(GONE))
+            .map(|(address, _)| place_of(address).unwrap_or(GONE))
             .collect();
         for &at in &moved {
             if let Some(stays) = stays.get_mut(at as usize) {
@@ -261,7 +257,7 @@ impl LentRing for MembersRing {
     }
 
     fn walk(&self, position: u64, take: &mut dyn FnMut(&str) -> bool) {
-        self.walk_from(position, |worker| take(self.workers[worker].0.url()));
+        self.walk_from(position, |worker| take(&self.workers[worker].0));
     }
 
     fn walk_ids(&self, position: u64, take: &mut dyn FnMut(WorkerId) -> bool) {
