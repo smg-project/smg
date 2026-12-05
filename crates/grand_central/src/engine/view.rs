@@ -607,17 +607,16 @@ pub struct AffinityRows<'a> {
 /// workers its match found, and the request's size. Both are counted in the
 /// tree's own unit, a host's marker in neither. A reader tells the unit by
 /// the request ([`RequestFacts::hash_kind`]): tokens for a request hashed
-/// by its token ids, which its host's token tree matched, and characters
+/// by its token ids, which its host's token tree matched, and UTF-8 bytes
 /// for a request hashed by its text, which its string tree matched. No
 /// count is rounded to a block: a match that ends inside a block is larger
 /// than its whole blocks say.
 ///
 /// A host that holds no text names a request hashed by its text in its
 /// token tree, by the hashes of its windows, as a controller does. That
-/// match states bytes, and a reader cannot tell them from characters by
-/// the request alone. Under such a host both counts are of the hashed
-/// head its entry names: whole windows, and no more of the request than
-/// its host hashed.
+/// match states UTF-8 bytes as well. Under such a host both counts are of
+/// the hashed head its entry names: whole windows, and no more of the
+/// request than its host hashed.
 ///
 /// A placement map a host lends names its rows by the same record: the
 /// head of the request whose live holders are named, and the request's
@@ -629,7 +628,7 @@ pub struct AffinityRows<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TreeMatch {
-    /// The request's leading tokens, characters or bytes the tree holds.
+    /// The request's leading tokens, or UTF-8 bytes, the tree holds.
     pub matched: u32,
     /// The request's size, in the same unit.
     pub of: u32,

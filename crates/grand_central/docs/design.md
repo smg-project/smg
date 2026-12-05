@@ -1291,7 +1291,7 @@ A prompt is matched by its hashed head alone, 256 blocks by default: two prompts
 A frame can state a block so long that its blocks' tokens together pass 4,294,967,295: its match and its size are each read as that most.
 A frame that states another block size than the spec's is counted at the spec's by the size's pass.
 A frame of text whose window is no whole number of four bytes names no entry, and is named no holder.
-A served text request's match is whole windows in bytes, where a gateway's string tree counts characters.
+A served text request's match is whole windows in bytes, where a gateway's string tree counts exact UTF-8 bytes.
 Beside an index of cache events that holds a block the tree is not asked for, so a frame of text is named no holder there.
 A frame that names its worker writes no entry.
 An entry is written at the decision, for the answer's first target: an answer that does not leave has written it, and a gateway that sends to a later target leaves the tree naming the first.
