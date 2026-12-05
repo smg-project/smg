@@ -495,11 +495,18 @@ impl RouterConfig {
     /// the reason. It refuses such a shadow too. So a document that holds
     /// that shadow and a fault of the document's own check is refused there
     /// by its shadow.
+    ///
+    /// A profile under the prefix an audit keeps is refused first, by its
+    /// name ([`PolicySpec::writes_no_audit_profile`]): a start's document
+    /// is an operator's own, and a controller's door refuses the same
+    /// document in the same words. A spec a controller pushes does not
+    /// pass here.
     pub fn hosted_policy(
         &self,
         document: &PolicySpec,
         stages: &StageRegistry,
     ) -> Result<AppliedSpec, SpecError> {
+        document.writes_no_audit_profile()?;
         let applied = AppliedSpec::validate_in(document, stages, &self.denied_view_headers())?;
         document.shadows_run()?;
         Ok(applied)
@@ -837,6 +844,10 @@ mod shadows;
 #[cfg(test)]
 #[path = "../../tests/unit/config/policy_document/holds.rs"]
 mod holds;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/policy_document/audit_names.rs"]
+mod audit_names;
 
 #[cfg(test)]
 mod tests {
