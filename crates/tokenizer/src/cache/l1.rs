@@ -74,7 +74,7 @@ pub(super) struct Deeper {
 }
 
 impl Deeper {
-    fn of(deeper: &[Seed]) -> Self {
+    pub(super) fn of(deeper: &[Seed]) -> Self {
         match deeper {
             [] => Self::default(),
             [deepest] => Self {
@@ -91,14 +91,15 @@ impl Deeper {
 
 /// Outcome of [`L1Cache::lookup_with_seeds`].
 pub(super) enum PrefixLookup {
-    /// Longest cached prefix: the shared token allocation plus the boundary
-    /// it ends at (its byte length and the special token there). The tokens
-    /// are returned as `Arc<[TokenIdType]>` so a hit does not copy the (large)
+    /// Longest cached prefix: the shared token allocation, the input's
+    /// boundaries and the place among them of the one the prefix ends at
+    /// (its byte length and the special token there). The tokens are
+    /// returned as `Arc<[TokenIdType]>` so a hit does not copy the (large)
     /// cached prefix; the caller splices the suffix into an exact-capacity
-    /// buffer. The last field names the boundaries deeper than the match that
-    /// the caller caches on its way to the tail: the next one and the input's
-    /// deepest one (see [`Deeper`]).
-    Hit(Arc<[TokenIdType]>, Seed, Deeper),
+    /// buffer. The boundaries deeper than the match are the segments the
+    /// caller encodes on its way to the tail; it caches the next one and the
+    /// input's deepest one (see [`Deeper`]).
+    Hit(Arc<[TokenIdType]>, PrefixSeeds, usize),
     /// No cached prefix. Carries the seeds the failed search computed (empty
     /// when the input has no special-token boundaries) so the miss path can
     /// seed entries without recomputing them.
@@ -293,25 +294,57 @@ impl SpecialTokenBoundaries {
 
     /// `text` starts with the special token `id`: encode it as a whole, so a
     /// pre-tokenizer that treats the first piece of an input specially sees
-    /// what follows the token as a later piece, and append everything after
-    /// that first id to `out`. An error when the token does not come back as
-    /// that one id in front: the splice is not exact for this input.
+    /// what follows the token as a later piece. The token's id leads the
+    /// ids returned. An error when the token does not come back as that one
+    /// id in front: the splice is not exact for this input.
+    fn behind_token<E: Encoder + ?Sized>(
+        id: TokenIdType,
+        text: &str,
+        encoder: &E,
+    ) -> anyhow::Result<Encoding> {
+        let encoding = encoder.encode(text, false)?;
+        if encoding.token_ids().first() == Some(&id) {
+            Ok(encoding)
+        } else {
+            Err(anyhow!(
+                "the special token at the boundary does not encode as itself in front of the segment"
+            ))
+        }
+    }
+
+    /// [`Self::behind_token`], with everything after the token's id appended
+    /// to `out`.
     fn after_token_into<E: Encoder + ?Sized>(
         id: TokenIdType,
         text: &str,
         encoder: &E,
         out: &mut Vec<TokenIdType>,
     ) -> anyhow::Result<()> {
-        let encoding = encoder.encode(text, false)?;
-        match encoding.token_ids() {
-            [first, rest @ ..] if *first == id => {
-                out.extend_from_slice(rest);
-                Ok(())
-            }
-            _ => Err(anyhow!(
-                "the special token at the boundary does not encode as itself in front of the segment"
-            )),
-        }
+        let encoding = Self::behind_token(id, text, encoder)?;
+        out.extend_from_slice(&encoding.token_ids()[1..]);
+        Ok(())
+    }
+
+    /// The id of the special token that ends at `from` and the text
+    /// `input[..to]` from that token on (it sits right there in `input`, so
+    /// nothing is copied): what [`Self::behind_token`] encodes for the segment
+    /// `input[from.end..to]`.
+    fn led_by_token<'a>(
+        &self,
+        from: &Seed,
+        input: &'a str,
+        to: usize,
+    ) -> anyhow::Result<(TokenIdType, &'a str)> {
+        let (Some(token), Some(&id)) = (self.strings.get(from.special), self.ids.get(from.special))
+        else {
+            return Err(anyhow!("a boundary without an encodable special token"));
+        };
+        let start = from
+            .end
+            .checked_sub(token.len())
+            .filter(|&start| input.get(start..from.end) == Some(token.as_str()))
+            .ok_or_else(|| anyhow!("the boundary does not end its special token"))?;
+        Ok((id, &input[start..to]))
     }
 
     /// Append to `out` the ids of `input[from.end..to]` as the tokenizer
@@ -328,16 +361,61 @@ impl SpecialTokenBoundaries {
         encoder: &E,
         out: &mut Vec<TokenIdType>,
     ) -> anyhow::Result<()> {
-        let (Some(token), Some(&id)) = (self.strings.get(from.special), self.ids.get(from.special))
-        else {
-            return Err(anyhow!("a boundary without an encodable special token"));
-        };
-        let start = from
-            .end
-            .checked_sub(token.len())
-            .filter(|&start| input.get(start..from.end) == Some(token.as_str()))
-            .ok_or_else(|| anyhow!("the boundary does not end its special token"))?;
-        Self::after_token_into(id, &input[start..to], encoder, out)
+        let (id, text) = self.led_by_token(from, input, to)?;
+        Self::after_token_into(id, text, encoder, out)
+    }
+
+    /// Append to `out` the ids of every segment of `input` that ends at one
+    /// of `seeds`, encoded on the pool and joined in order, and return the
+    /// length of `out` behind each of them. The first segment starts at
+    /// `before` (at the start of the input when `None`), every later one at
+    /// the seed before it; each is encoded after the special token that ends
+    /// its start, as it is in the whole text ([`Self::encode_segment_into`]),
+    /// so the order they are encoded in changes no id. The ids of a segment
+    /// are taken out of its encoding on the worker that encoded it: a move
+    /// where the encoder returns its ids as a vector, so each id is copied
+    /// once, into `out`; a result of the tokenizers library is copied out
+    /// and dropped on that worker. Gathered in order first, so
+    /// that the first segment that fails is the error returned, as in a loop
+    /// over them, with `out` as it was. Every segment is encoded before an
+    /// error is looked at: unlike a loop, a failure saves none of the work on
+    /// the segments behind it.
+    pub(super) fn segments_on_pool_into<E: Encoder + ?Sized>(
+        &self,
+        before: Option<&Seed>,
+        seeds: &[Seed],
+        input: &str,
+        encoder: &E,
+        out: &mut Vec<TokenIdType>,
+    ) -> anyhow::Result<Vec<usize>> {
+        // Each segment's ids with the count of ids in front of them that are
+        // not its own: the id of the token it is encoded after.
+        let segments = seeds
+            .par_iter()
+            .enumerate()
+            .map(
+                |(at, seed)| match at.checked_sub(1).map_or(before, |before| seeds.get(before)) {
+                    None => encoder
+                        .encode(&input[..seed.end], false)
+                        .map(|segment| (segment.into_token_ids(), 0)),
+                    Some(from) => {
+                        let (id, text) = self.led_by_token(from, input, seed.end)?;
+                        Self::behind_token(id, text, encoder)
+                            .map(|segment| (segment.into_token_ids(), 1))
+                    }
+                },
+            )
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        out.reserve(segments.iter().map(|(ids, token)| ids.len() - token).sum());
+        Ok(segments
+            .iter()
+            .map(|(ids, token)| {
+                out.extend_from_slice(&ids[*token..]);
+                out.len()
+            })
+            .collect())
     }
 
     /// The positions right after each special token in `text`, in order,
@@ -589,7 +667,7 @@ impl L1Cache {
     ) -> Option<(Arc<[TokenIdType]>, usize)> {
         let special_tokens = SpecialTokenBoundaries::new(special_tokens);
         match self.lookup_with_seeds(input, &special_tokens, add_special_tokens) {
-            PrefixLookup::Hit(tokens, boundary, _) => Some((tokens, boundary.end)),
+            PrefixLookup::Hit(tokens, seeds, at) => Some((tokens, seeds[at].end)),
             PrefixLookup::Miss(_) => None,
         }
     }
@@ -626,12 +704,9 @@ impl L1Cache {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 L1.hit(seed.end);
                 // Share the cached allocation instead of copying it on every hit;
-                // the boundaries beyond the match go with it, for the caller to cache.
-                return PrefixLookup::Hit(
-                    Arc::clone(&entry.tokens),
-                    seed,
-                    Deeper::of(&seeds[at + 1..]),
-                );
+                // the boundaries go with it, for the caller to encode and cache
+                // the ones beyond the match.
+                return PrefixLookup::Hit(Arc::clone(&entry.tokens), seeds, at);
             }
         }
 
@@ -731,6 +806,45 @@ impl L1Cache {
         Ok(Encoding::Plain(running))
     }
 
+    /// Whether the segments of `input[from..]` that end at `seeds` are
+    /// encoded on the pool ([`SpecialTokenBoundaries::segments_on_pool_into`]):
+    /// more than one of them, and a text up to the last that the plain
+    /// encoder would take the pool for (its rule: the size, and a pool of
+    /// more than one thread). The rule of a miss, from the start of the
+    /// input; a hit, from its match, asks more
+    /// ([`Self::segments_behind_a_match_take_the_pool`]).
+    pub(super) fn segments_take_the_pool(input: &str, from: usize, seeds: &[Seed]) -> bool {
+        seeds.len() > 1
+            && seeds
+                .last()
+                .is_some_and(|last| NativeEncoder::worth_the_pool(&input[from..last.end]))
+    }
+
+    /// Whether a hit encodes the segments of `input[from..]` that end at
+    /// `seeds` on the pool: the rule of a miss
+    /// ([`Self::segments_take_the_pool`]) and, beside the largest of those
+    /// segments, still a text the plain encoder would take the pool for. A
+    /// hit has the calls of one thread to fall back on, and they hand the
+    /// text behind the next boundary to the plain encoder whole: where one
+    /// segment holds nearly all of the text (a next turn that adds one long
+    /// message), the pool has nothing to spread beside it and its hand-over
+    /// costs more than those calls (measured). The walk over the segments
+    /// runs only where the rule of a miss said yes.
+    pub(super) fn segments_behind_a_match_take_the_pool(
+        input: &str,
+        from: usize,
+        seeds: &[Seed],
+    ) -> bool {
+        Self::segments_take_the_pool(input, from, seeds) && {
+            let (mut start, mut largest) = (from, 0);
+            for seed in seeds {
+                largest = largest.max(seed.end - start);
+                start = seed.end;
+            }
+            NativeEncoder::worth_the_pool_len(start - from - largest)
+        }
+    }
+
     /// Shared core of the insert and fused-miss paths: walk the precomputed
     /// `seeds`, encoding each segment once without the flag (the first as the
     /// start of the input, each later one after the special token that ends
@@ -750,59 +864,41 @@ impl L1Cache {
         let mut running_tokens: Vec<TokenIdType> =
             frame.map_or_else(Vec::new, |frame| frame.prepended().to_vec());
         let head = running_tokens.len();
-        let mut prefix_lengths = Vec::with_capacity(seeds.len());
-        // The first segment is the start of the input; every later segment
-        // is encoded after the special token that ends the boundary before
-        // it, as it is in the whole text.
-        let segment_into =
-            |at: usize, seed: &Seed, out: &mut Vec<TokenIdType>| -> anyhow::Result<()> {
+        // Each segment is encoded by itself, so the order they are encoded in
+        // changes no id: under the pool's rule the segments are encoded on
+        // the pool and joined in order. One after the other a miss encodes a
+        // long conversation on one thread, whatever the pool.
+        let prefix_lengths = if Self::segments_take_the_pool(input, 0, seeds) {
+            special_tokens.segments_on_pool_into(
+                None,
+                seeds,
+                input,
+                tokenizer,
+                &mut running_tokens,
+            )?
+        } else {
+            let mut lengths = Vec::with_capacity(seeds.len());
+            for (at, seed) in seeds.iter().enumerate() {
+                // The first segment is the start of the input; every later
+                // segment is encoded after the special token that ends the
+                // boundary before it, as it is in the whole text.
                 match at.checked_sub(1).and_then(|before| seeds.get(before)) {
                     None => {
                         let segment = tokenizer.encode(&input[..seed.end], false)?;
-                        out.extend_from_slice(segment.token_ids());
-                        Ok(())
+                        running_tokens.extend_from_slice(segment.token_ids());
                     }
-                    Some(before) => {
-                        special_tokens.encode_segment_into(before, input, seed.end, tokenizer, out)
-                    }
+                    Some(before) => special_tokens.encode_segment_into(
+                        before,
+                        input,
+                        seed.end,
+                        tokenizer,
+                        &mut running_tokens,
+                    )?,
                 }
-            };
-        // Each segment is encoded by itself, so the order they are encoded in
-        // changes no id: where the plain encoder would take the pool for the
-        // text (its rule: the size, and a pool of more than one thread) the
-        // segments are encoded on the pool and joined in order. One after
-        // the other a miss encodes a long conversation on one thread,
-        // whatever the pool.
-        let on_pool = seeds.len() > 1
-            && seeds
-                .last()
-                .is_some_and(|last| NativeEncoder::worth_the_pool(&input[..last.end]));
-        if on_pool {
-            // Gathered in order first, so that the first segment that fails
-            // is the error returned, as in the loop. Every segment is encoded
-            // before an error is looked at: unlike the loop, a failure saves
-            // none of the work on the segments behind it.
-            let segments = seeds
-                .par_iter()
-                .enumerate()
-                .map(|(at, seed)| {
-                    let mut ids = Vec::new();
-                    segment_into(at, seed, &mut ids).map(|()| ids)
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            running_tokens.reserve(segments.iter().map(Vec::len).sum());
-            for ids in &segments {
-                running_tokens.extend_from_slice(ids);
-                prefix_lengths.push(running_tokens.len());
+                lengths.push(running_tokens.len());
             }
-        } else {
-            for (at, seed) in seeds.iter().enumerate() {
-                segment_into(at, seed, &mut running_tokens)?;
-                prefix_lengths.push(running_tokens.len());
-            }
-        }
+            lengths
+        };
 
         // Wait for exact segment splicing before admitting any prefix. Copying
         // every cumulative prefix is quadratic for many-turn conversations.
