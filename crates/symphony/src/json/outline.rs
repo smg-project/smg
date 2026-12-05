@@ -321,11 +321,43 @@ impl Scanner {
             if matches!(self.stage, Stage::Done) {
                 return;
             }
-            let c = text[self.at..].chars().next().unwrap_or('\0');
+            self.at += self.quiet_run(&text.as_bytes()[self.at..]);
+            let Some(c) = text[self.at..].chars().next() else {
+                return;
+            };
             let consumed = self.step(text, c);
             if consumed {
                 self.at += c.len_utf8();
             }
+        }
+    }
+
+    /// How many of the bytes at the start of `rest` the stage takes without a change of any
+    /// state, so they go in one pass instead of a step each: whitespace around the parts of a
+    /// member and the commas between members, the body of a key, and inside a value no judge
+    /// reads every byte but a quote, a backslash and, outside a string, a bracket. Every byte
+    /// that ends a run is ASCII, so the run ends on a character boundary.
+    fn quiet_run(&self, rest: &[u8]) -> usize {
+        let string_body = |b: u8| b == b'"' || b == b'\\';
+        match &self.stage {
+            Stage::Start | Stage::Colon { .. } | Stage::ValueStart { .. } => {
+                bytes_before(rest, |b| !b.is_ascii_whitespace())
+            }
+            Stage::Member => bytes_before(rest, |b| !b.is_ascii_whitespace() && b != b','),
+            Stage::Key { escaped: false, .. } => bytes_before(rest, string_body),
+            Stage::Value { shape, .. } if self.judge.is_none() => match shape {
+                Shape::String { escaped: false }
+                | Shape::Container {
+                    in_string: true,
+                    escaped: false,
+                    ..
+                } => bytes_before(rest, string_body),
+                Shape::Container {
+                    in_string: false, ..
+                } => bytes_before(rest, |b| matches!(b, b'"' | b'{' | b'[' | b'}' | b']')),
+                _ => 0,
+            },
+            _ => 0,
         }
     }
 
@@ -470,6 +502,11 @@ fn decode_string(quoted: &str) -> Option<String> {
     serde_json::from_str(quoted).ok()
 }
 
+/// How many bytes of `rest` come before the first one `stop` takes: all of them where none does.
+fn bytes_before(rest: &[u8], stop: impl Fn(u8) -> bool) -> usize {
+    rest.iter().position(|&b| stop(b)).unwrap_or(rest.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +525,26 @@ mod tests {
         );
         assert_eq!(arguments.end, Some(CALL.len() - 1));
         assert_eq!(found.close, Some(CALL.len()));
+    }
+
+    #[test]
+    fn whitespace_of_every_kind_and_brackets_inside_strings_leave_the_outline_as_written() {
+        let text = "{ \t\u{b}\u{a0}\"name\" \u{c}: \"f\" , \"arguments\" :\r\n\
+                    {\"a\": [1, \"\\\"]}\"], \"b\": \"\u{e9}\"}}  after";
+        let found = outline(text);
+        assert_eq!(found.name.as_deref(), Some("f"));
+        let arguments = found.arguments.clone().expect("arguments");
+        assert_eq!(
+            arguments.text(text),
+            "{\"a\": [1, \"\\\"]}\"], \"b\": \"\u{e9}\"}"
+        );
+        assert_eq!(found.close, Some(text.len() - "  after".len()));
+        for cut in (0..=text.len()).filter(|&cut| text.is_char_boundary(cut)) {
+            let mut pieces = Scanner::default();
+            pieces.advance(&text[..cut]);
+            pieces.advance(text);
+            assert_eq!(pieces.found(), &found, "cut at {cut}");
+        }
     }
 
     #[test]
