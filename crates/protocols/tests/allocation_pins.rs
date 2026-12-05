@@ -449,7 +449,7 @@ fn reading_the_text_of_message_evidence_allocates_once() {
 
 /// A part the transcription form does not read (here a file under another
 /// name) is drained one chunk at a time: while the body arrives frame by
-/// frame, a part sixteen times larger holds no more memory at the peak.
+/// frame, a part sixteen times larger holds at most one frame more at the peak.
 #[cfg(feature = "axum")]
 #[test]
 fn draining_an_ignored_part_holds_a_chunk_not_the_part() {
