@@ -223,14 +223,17 @@
 //!   on with the first of the two: two counts of a document share no
 //!   rows under two delays. The other line's count takes a copy of
 //!   that count with its ended sends, and the count hands it each word
-//!   that an older engine tells it from the copy's read on
+//!   that the standing engine tells it from the copy's read on
 //!   ([`DispatchCredit::copy_told`]). A row is read and marked under
 //!   one hold of its locks: a word is in the copy or is handed on, and
 //!   never both. So the line reads each earlier send until its end, by
 //!   the next delay, and a raised delay reads low as above. A pick
 //!   that a sessions rule keeps from its profile stands outside: the
 //!   admissions' own count takes a copy under a changed delay, and no
-//!   word is handed on to it.
+//!   word is handed on to it. One entry that spans two pushes can miss
+//!   the copy with a word: an entry of a document with no line, whose
+//!   roads name no teller, and, of three lines on one count, an entry
+//!   whose word would pass by a copy that the later push dropped.
 //! - *A word that races the store of a push.* A thread may enter under
 //!   the document that stood until the push's document and its number
 //!   both stand, and an entry that read that document speaks to its

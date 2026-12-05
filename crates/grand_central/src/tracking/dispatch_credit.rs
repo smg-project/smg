@@ -550,14 +550,17 @@ impl DispatchCredit {
 
     /// Takes `copy`, a count of the engine of `generation`, a copy of
     /// what this count holds, and tells it each word that an older
-    /// engine tells this count from here on ([`Credits::copy_told`],
-    /// [`Self::forward`]). A thread that entered under the document
-    /// that stood speaks to that document's engine to its entry's end,
-    /// and that engine holds no count of the next. So the copy misses
-    /// no send and no end of such a thread, and its line reads the
-    /// sends in flight across the push. A push asks this twice
-    /// (`Engine::succeed_counts`): a copy told once is told on, and
-    /// lays nothing again.
+    /// engine tells this count from here on by a road that names its
+    /// teller ([`Credits::copy_told`], [`Self::forward`]). A thread
+    /// that entered under the document that stood speaks to that
+    /// document's engine to its entry's end, and that engine holds no
+    /// count of the next. So the copy misses no send and no end of
+    /// such a thread, and its line reads the sends in flight across
+    /// the push. The roads of a document with no line name no teller
+    /// and hand nothing on, and a copy that is dropped hands on no
+    /// more: one entry that spans two pushes can so tell this count
+    /// alone. A push asks this twice (`Engine::succeed_counts`): a
+    /// copy told once is told on, and lays nothing again.
     #[cfg(feature = "in-process")]
     pub(crate) fn copy_told(&self, copy: &Arc<Self>, generation: u64) {
         debug_assert!(self.follows.get().is_none(), "an engine's own count");

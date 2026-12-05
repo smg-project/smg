@@ -991,7 +991,7 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
   That tally then takes a copy, and each profile that reads it is built anew though nothing of its own changed.
 
 - Where a second line's tally holds the one its line read, the line's tally takes a copy of it.
-  The standing tally hands that copy each later send and end that an older engine tells it, so the line reads on.
+  The standing tally hands that copy each later send and end that a request decided under the spec before tells it, so the line reads on.
 
 - A send that every standing tally has released is in no copy.
   A tally starts empty where no tally stands.

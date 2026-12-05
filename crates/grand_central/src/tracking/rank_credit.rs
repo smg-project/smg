@@ -2060,8 +2060,8 @@ impl Credits {
 
     /// Holds on `copy` a copy of what this tally holds, and marks each
     /// row it read for `generation`, the copy's engine's: the count that
-    /// holds this tally hands each later word of an older engine on to
-    /// the copy
+    /// holds this tally hands on to the copy each later word whose road
+    /// names an older engine
     /// ([`DispatchCredit::copy_told`](super::dispatch_credit::DispatchCredit::copy_told)).
     /// A row is read and marked under one hold of its locks
     /// ([`RankCredit::copy_marked`]): a word is in the copy or finds the

@@ -8860,8 +8860,8 @@ impl Engine {
     /// behind that step. One copy is taken once: a line's count takes
     /// a copy of the count its line read where a second line's count
     /// holds that one, with its ended sends. That count hands the copy
-    /// each word an older engine tells it from the copy's read on, a
-    /// rank's first send too (`DispatchCredit::copy_told`).
+    /// each word the standing engine tells it from the copy's read on,
+    /// a rank's first send too (`DispatchCredit::copy_told`).
     pub fn succeed(&self, standing: &Engine) {
         self.succeed_counts(standing);
         #[cfg(feature = "in-process")]
@@ -8923,7 +8923,7 @@ impl Engine {
     ///
     /// A line's count whose line read a standing count under no time
     /// limit that counts each send whole takes a copy of that one, and
-    /// is told each word that an older engine tells it from here on
+    /// is told each word that the standing engine tells it from here on
     /// ([`DispatchCredit::copy_told`]). That count stays with a second
     /// line, whose settings stand or which went on with it
     /// ([`Self::lines_first`], [`Self::keep_left`]). So of two lines on
