@@ -6623,10 +6623,13 @@ fn clip_sixteen_bit_grey(image: image::DynamicImage, bytes: &[u8]) -> image::Dyn
 /// to its stored colour, or kept. The composite is the compositing loader's:
 /// per channel `out = (src * a + 255 * (255 - a) + 127) / 255`, the integer
 /// paste-through-mask blend (exact rounding of the real blend, checked
-/// against the reference for every value and alpha), and a truecolour PNG
-/// whose `tRNS` chunk names a colour key keeps its stored RGB, as that loader
-/// returns such an image (its mode is already RGB, the key never becomes
-/// alpha) while the decoder here expands the key into an alpha channel.
+/// against the reference for every value and alpha). A truecolour PNG whose
+/// `tRNS` chunk names a colour key is composited too: that loader takes an
+/// image with a transparency key to RGBA first. At 16 bits a sample the
+/// stored RGB is kept: that loader compares each narrowed sample with the
+/// low byte of the key's, a test the key's own pixels need not meet, while
+/// the decoder here keys the whole sample; a picture whose high bytes equal
+/// the key's low bytes is not matched (as with a 16-bit greyscale key).
 /// `bytes` is the encoded image the pixels came from.
 pub(crate) fn apply_transparency(
     image: image::DynamicImage,
@@ -6640,7 +6643,9 @@ pub(crate) fn apply_transparency(
         TransparencyPolicy::KeepAlpha => return image,
         TransparencyPolicy::DropAlpha => image.to_rgb8(),
         TransparencyPolicy::CompositeOverWhite => {
-            if png_colour_type(bytes) == Some(PNG_COLOUR_TYPE_TRUECOLOUR) {
+            if png_colour_type(bytes) == Some(PNG_COLOUR_TYPE_TRUECOLOUR)
+                && png_is_sixteen_bit(bytes)
+            {
                 image.to_rgb8()
             } else {
                 match &image {
@@ -6662,6 +6667,12 @@ const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const PNG_COLOUR_TYPE_GREYSCALE: u8 = 0;
 /// PNG colour type 2: truecolour without an alpha channel.
 const PNG_COLOUR_TYPE_TRUECOLOUR: u8 = 2;
+
+/// Whether a PNG's IHDR chunk declares 16 bits a sample; `false` for any
+/// other container.
+fn png_is_sixteen_bit(bytes: &[u8]) -> bool {
+    png_colour_type(bytes).is_some() && bytes.get(24) == Some(&16)
+}
 
 /// The colour type from a PNG's IHDR chunk; `None` for any other container.
 fn png_colour_type(bytes: &[u8]) -> Option<u8> {
