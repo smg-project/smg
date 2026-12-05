@@ -546,47 +546,131 @@ fn heif_feature_reserves_padded_libheif_planes_and_conversion_peak() {
         4096 * (4096 * 3 + 64) + 15
     );
 
-    // Pre-crop rotation/crop transform peaks for subsampled YCbCr:
-    // - 10-bit 1281x961 4:2:0 rotated before a 64x64 `clap` retains the coded 4:2:0 source plus
-    //   two pre-crop 16-bit 4:4:4 copies (taking the wider-stride orientation: 961x1281).
+    // Pre-crop rotation/crop transform and auxiliary-alpha peaks:
+    // - 10-bit 1281x961 4:2:0 rotated before a 64x64 `clap` retains `decodingResult` (coded
+    //   4:2:0), any subsampled crop, and two pre-crop 16-bit 4:4:4 copies (wider 961x1281 stride).
     let hdr_rotated_cropped_peak =
         heif::estimate_peak_decode_bytes_for_layout(heif::HeifPeakLayout {
-            coded_dims: (1281, 961),
+            primary: heif::HeifItemLayout {
+                coded_dims: (1281, 961),
+                out_dims: (64, 64),
+                color_space: ColorSpace::YCbCr(Chroma::C420),
+                luma_bpp: 2,
+                chroma_bpp: 2,
+            },
+            color_type: image::ColorType::Rgb8,
+            has_alpha: false,
+            alpha: None,
+        });
+    assert_eq!(hdr_rotated_cropped_peak, 22_354_484);
+
+    // - 1024x1024 8-bit monochrome rotated 90 degrees then cropped to 512x1024 keeps
+    //   `decodingResult` (coded), rotated `img`, and cropped output live together.
+    let mono_rot_crop_peak = heif::estimate_peak_decode_bytes_for_layout(heif::HeifPeakLayout {
+        primary: heif::HeifItemLayout {
+            coded_dims: (1024, 1024),
+            out_dims: (512, 1024),
+            color_space: ColorSpace::Monochrome,
+            luma_bpp: 1,
+            chroma_bpp: 1,
+        },
+        color_type: image::ColorType::L8,
+        has_alpha: false,
+        alpha: None,
+    });
+    assert_eq!(mono_rot_crop_peak, 3_342_381);
+
+    // - 514x1024 8-bit monochrome cropped to 512x1024 (+64 stride bump = 589_839 B) before a
+    //   90-degree rotation to 1024x512 bounds both orientations of the output geometry.
+    let mono_crop_rot_peak = heif::estimate_peak_decode_bytes_for_layout(heif::HeifPeakLayout {
+        primary: heif::HeifItemLayout {
+            coded_dims: (514, 1024),
+            out_dims: (1024, 512),
+            color_space: ColorSpace::Monochrome,
+            luma_bpp: 1,
+            chroma_bpp: 1,
+        },
+        color_type: image::ColorType::L8,
+        has_alpha: false,
+        alpha: None,
+    });
+    assert_eq!(mono_crop_rot_peak, 1_720_365);
+
+    // - 64x64 8-bit 4:2:0 primary paired with an oversized 16384x16384 monochrome alpha auxiliary
+    //   item sizes the alpha decode from the auxiliary handle's own dimensions.
+    let oversized_alpha_peak = heif::estimate_peak_decode_bytes_for_layout(heif::HeifPeakLayout {
+        primary: heif::HeifItemLayout {
+            coded_dims: (64, 64),
             out_dims: (64, 64),
             color_space: ColorSpace::YCbCr(Chroma::C420),
-            color_type: image::ColorType::Rgb8,
+            luma_bpp: 1,
+            chroma_bpp: 1,
+        },
+        color_type: image::ColorType::Rgba8,
+        has_alpha: true,
+        alpha: Some(heif::HeifItemLayout {
+            coded_dims: (16_384, 16_384),
+            out_dims: (16_384, 16_384),
+            color_space: ColorSpace::Monochrome,
+            luma_bpp: 1,
+            chroma_bpp: 1,
+        }),
+    });
+    assert_eq!(oversized_alpha_peak, 808_476_807);
+
+    // - 64x64 8-bit 4:2:0 primary paired with a 10-bit monochrome alpha item charges 2-byte
+    //   alpha planes in both the alpha and color-conversion phases.
+    let deep_alpha_peak = heif::estimate_peak_decode_bytes_for_layout(heif::HeifPeakLayout {
+        primary: heif::HeifItemLayout {
+            coded_dims: (64, 64),
+            out_dims: (64, 64),
+            color_space: ColorSpace::YCbCr(Chroma::C420),
+            luma_bpp: 1,
+            chroma_bpp: 1,
+        },
+        color_type: image::ColorType::Rgba8,
+        has_alpha: true,
+        alpha: Some(heif::HeifItemLayout {
+            coded_dims: (64, 64),
+            out_dims: (64, 64),
+            color_space: ColorSpace::Monochrome,
             luma_bpp: 2,
             chroma_bpp: 2,
-            has_alpha: false,
-        });
-    assert_eq!(hdr_rotated_cropped_peak, 18_607_783);
+        }),
+    });
+    assert_eq!(deep_alpha_peak, 86_196);
 
     // - 8-bit 1280x960 4:2:0 with an odd-origin `clap` crop (even coded dimensions) converts to
-    //   4:4:4 (9_216_135 B transform peak) and then enters color conversion as 4:4:4
-    //   (11_059_335 B conversion peak).
+    //   4:4:4 during transform and enters color conversion as 4:4:4.
     let odd_origin_crop_peak = heif::estimate_peak_decode_bytes_for_layout(heif::HeifPeakLayout {
-        coded_dims: (1280, 960),
-        out_dims: (1279, 960),
-        color_space: ColorSpace::YCbCr(Chroma::C420),
+        primary: heif::HeifItemLayout {
+            coded_dims: (1280, 960),
+            out_dims: (1279, 960),
+            color_space: ColorSpace::YCbCr(Chroma::C420),
+            luma_bpp: 1,
+            chroma_bpp: 1,
+        },
         color_type: image::ColorType::Rgb8,
-        luma_bpp: 1,
-        chroma_bpp: 1,
         has_alpha: false,
+        alpha: None,
     });
-    assert_eq!(odd_origin_crop_peak, 11_059_335);
+    assert_eq!(odd_origin_crop_peak, 11_059_380);
 
     // - 8-bit 1280x960 4:2:2 rotated 90 degrees before a 64x64 `clap` also converts to 4:4:4.
     let c422_rotated_cropped_peak =
         heif::estimate_peak_decode_bytes_for_layout(heif::HeifPeakLayout {
-            coded_dims: (1280, 960),
-            out_dims: (64, 64),
-            color_space: ColorSpace::YCbCr(Chroma::C422),
+            primary: heif::HeifItemLayout {
+                coded_dims: (1280, 960),
+                out_dims: (64, 64),
+                color_space: ColorSpace::YCbCr(Chroma::C422),
+                luma_bpp: 1,
+                chroma_bpp: 1,
+            },
             color_type: image::ColorType::Rgb8,
-            luma_bpp: 1,
-            chroma_bpp: 1,
             has_alpha: false,
+            alpha: None,
         });
-    assert_eq!(c422_rotated_cropped_peak, 9_830_535);
+    assert_eq!(c422_rotated_cropped_peak, 12_288_180);
 
     let dest_rgb_bytes = 8 * 8 * 3;
     let padded_rgb_plane_bytes = heif::libheif_plane_alloc_bytes(8, 8, 3);
