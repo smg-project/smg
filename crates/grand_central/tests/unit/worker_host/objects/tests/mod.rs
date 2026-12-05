@@ -693,6 +693,33 @@ fn the_holder_keeps_the_last_ring_of_a_few_models() {
     assert_eq!(kept.iter().filter(|(name, _)| name == last).count(), 1);
 }
 
+/// An alias and its model keep one ring: the holder keeps a ring under the
+/// name the registry finds the generation by, whichever name a request
+/// states.
+#[cfg(feature = "in-process")]
+#[test]
+fn an_alias_and_its_model_keep_one_ring() {
+    use smg_worker::{test_support::worker_with_model_aliases, worker::WorkerType};
+
+    let replica = Replica::new();
+    let registry = replica.objects.registry();
+    let kept = || -> Vec<String> {
+        let rings = replica.objects.rings.lock();
+        rings.iter().map(|(name, _)| name.to_string()).collect()
+    };
+    let lay = |stated: &str| {
+        let generation = registry.model_generation(stated);
+        let generation = generation.expect("the model's generation");
+        replica.objects.ring(&generation, stated);
+    };
+    for (url, stated) in [("http://w0:8000", "alias"), ("http://w1:8000", "m")] {
+        let worker = worker_with_model_aliases(url, "m", &["alias"], WorkerType::Regular);
+        registry.register(worker);
+        lay(stated);
+        assert_eq!(kept(), ["m"], "{stated}: one ring, under the model's name");
+    }
+}
+
 /// One batch of `sequence` that stores a chain of blocks from the root,
 /// one for each of `contents`, written through `row`'s lane at rank 0
 /// as the body of an admitted batch writes it. A block is named by its

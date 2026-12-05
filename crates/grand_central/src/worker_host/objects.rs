@@ -1984,8 +1984,9 @@ impl Objects<Members> {
     /// another generation, whose ring is laid anew.
     ///
     /// `model` is the name the asking request states. The holder keeps
-    /// the ring it laid last under that name, for [`RINGS_KEPT`] names,
-    /// and lays the name's next ring over it: the workers both generations
+    /// the ring it laid last under the name the registry finds the
+    /// generation by, so an alias and its model keep one ring. It keeps
+    /// [`RINGS_KEPT`] names, and lays the name's next ring over its kept one: the workers both generations
     /// hold keep their points, and only the ones that joined are hashed
     /// ([`MembersRing`]). So the first keyed decision behind a membership
     /// change pays one copy of the ring's points. A name's first ring is
@@ -1995,18 +1996,23 @@ impl Objects<Members> {
         expect(dead_code, reason = "a controller's deciding thread asks it")
     )]
     pub(crate) fn ring<'a>(&self, generation: &'a Members, model: &str) -> &'a MembersRing {
-        let mut laid = false;
+        // The name of a ring this ask lays. Only a lay reads the registry
+        // for it: an ask that finds the ring laid reads nothing.
+        let mut laid: Option<Box<str>> = None;
         let before = || {
-            laid = true;
+            let name = self.registry.resolve_model_alias(model);
+            let name: Box<str> = name.as_deref().unwrap_or(model).into();
             let rings = self.rings.lock();
-            let kept = rings.iter().find(|(name, _)| **name == *model);
-            kept.map(|(_, ring)| Arc::clone(ring))
+            let kept = rings.iter().find(|(kept, _)| *kept == name);
+            let kept = kept.map(|(_, ring)| Arc::clone(ring));
+            laid = Some(name);
+            kept
         };
         let ring = generation.ring(|members| self.fixed_facts(members), before);
-        if laid {
+        if let Some(name) = laid {
             let mut rings = self.rings.lock();
-            rings.retain(|(name, _)| **name != *model);
-            rings.insert(0, (model.into(), Arc::clone(ring)));
+            rings.retain(|(kept, _)| *kept != name);
+            rings.insert(0, (name, Arc::clone(ring)));
             rings.truncate(RINGS_KEPT);
         }
         ring
