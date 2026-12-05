@@ -132,6 +132,13 @@ const PROFILE: u8 = 1 << 5;
 const TICKET: u8 = 1 << 6;
 
 /// A `DecideRequest` the engine's record holds whole.
+///
+/// It is made on the heap, where its frame is checked ([`Self::new`]). Its
+/// stream hands it to its decider as one pointer: through the job, the
+/// decider's queue and the decider's own hands. The decider frees it where
+/// it answers, or the stream does where it refuses the frame itself. The
+/// record is some hundreds of bytes wide, and a hand that took it by value
+/// copied it whole.
 #[derive(Debug)]
 pub(crate) struct Checked {
     id: Vec<u8>,
@@ -200,14 +207,18 @@ impl Checked {
     /// [`MAX_FRAME`] as received, and a frame reads to no more than that.
     /// A frame with no facts, or with no constraints, reads as one that
     /// leaves every field of them unset.
-    pub(crate) fn new(request: proto::DecideRequest) -> Result<Self, Refusal> {
+    ///
+    /// The record is made on the heap, once. The frame's facts are read
+    /// where the frame holds them and move into it from there: a local
+    /// that took them first would copy them twice.
+    pub(crate) fn new(mut request: proto::DecideRequest) -> Result<Box<Self>, Refusal> {
         if !(1..=MAX_REQUEST_ID).contains(&request.request_id.len()) {
             return Err(Refusal::OutOfRange("request_id"));
         }
-        let mut facts = request.facts.unwrap_or_default();
+        let facts = request.facts.get_or_insert_default();
         // The prompt as text is said and not kept: no step reads it yet.
         let text = !mem::take(&mut facts.prompt_text).is_empty();
-        let (phase, hash_kind, session_key) = ranges(&facts)?;
+        let (phase, hash_kind, session_key) = ranges(facts)?;
         let decode_of = asked_decode(request.decode_of)?;
         // A frame that asks a lease's decode side is read at the decode
         // phase, whatever its facts say, and is no pair's first request:
@@ -254,9 +265,9 @@ impl Checked {
             | (u8::from(items.is_some()) * ITEMS)
             | (u8::from(!named_profile.is_empty()) * PROFILE)
             | (u8::from(ticket != 0 && holds) * TICKET);
-        Ok(Self {
+        Ok(Box::new(Self {
             id: request.request_id,
-            facts,
+            facts: request.facts.unwrap_or_default(),
             constraints: request.constraints.unwrap_or_default(),
             phase,
             hash_kind,
@@ -275,7 +286,7 @@ impl Checked {
             ticket,
             items,
             named_profile,
-        })
+        }))
     }
 
     /// Says that the frame's gateway takes no ticket: its stream says so
@@ -449,20 +460,21 @@ impl Checked {
     /// items. `placed` is what the frame's decider holds of that decision
     /// ([`EncodePlaced`]): each key's encoder is written onto the room the
     /// frame brought, so its deciding thread makes no list. `None` beside
-    /// any other answer, which places no item.
+    /// any other answer, which places no item. Both are taken out of the
+    /// record where it lies, and the record is freed here.
     pub(crate) fn into_answer(
-        self,
+        mut self: Box<Self>,
         decision: &Decision,
         placed: &EncodePlaced,
     ) -> (Vec<u8>, Option<ItemsPlaced>) {
         let picked = decision.pick().is_some();
-        let encode = self.items.filter(|_| picked).map(|mut items| {
+        let encode = self.items.take().filter(|_| picked).map(|mut items| {
             let room = &mut items.placed;
             room.encoders.extend(placed.encoders().iter().map(target));
             room.one = placed.one();
             ItemsPlaced(items)
         });
-        (self.id, encode)
+        (mem::take(&mut self.id), encode)
     }
 
     /// How many block hashes the frame carries: a read hands the engine
@@ -569,9 +581,10 @@ impl Checked {
         &self.id
     }
 
-    /// The request's id, for its answer.
-    pub(crate) fn into_id(self) -> Vec<u8> {
-        self.id
+    /// The request's id, for its answer: taken out of the record where it
+    /// lies, and the record is freed here.
+    pub(crate) fn into_id(mut self: Box<Self>) -> Vec<u8> {
+        mem::take(&mut self.id)
     }
 
     /// The wires the request's gateway states it speaks: `None` where it

@@ -6602,6 +6602,10 @@ pub struct Engine {
     /// Per profile, how its scorers place a request by its heads on a lent
     /// ring ([`HeadPlaces`]).
     head_places: Vec<HeadPlaces>,
+    /// Whether a single binding names a shadow profile that reads a ring
+    /// ([`Self::names_a_shadow_on_a_ring`]).
+    #[cfg(feature = "in-process")]
+    shadow_rings: bool,
     /// Per profile, what its stages ask of a host ([`Profile::needs`]),
     /// asked of them once at the build: a decision reads its answer here.
     profile_needs: Vec<Needs>,
@@ -8731,6 +8735,12 @@ impl Engine {
             })
             .collect::<Vec<Entry>>();
         let by_model = ByModel::of(&bindings);
+        #[cfg(feature = "in-process")]
+        let shadow_rings = bindings.iter().any(|entry| {
+            let shadow = entry.binding.single_shadow().map(usize::from);
+            let needs = shadow.and_then(|shadow| profile_needs.get(shadow));
+            needs.is_some_and(|needs| needs.ring)
+        });
         Self {
             #[cfg(feature = "in-process")]
             born: vec![generation; profiles.len()],
@@ -8749,6 +8759,8 @@ impl Engine {
             assignment: AssignmentStages::default(),
             marks,
             head_places,
+            #[cfg(feature = "in-process")]
+            shadow_rings,
             rows_word: profile_needs
                 .iter()
                 .map(|own| own.affinity.into())
@@ -10173,6 +10185,18 @@ impl Engine {
         (Some(usize::from(own)), decode.map(usize::from))
     }
 
+    /// Whether a single binding of the document names a shadow profile
+    /// that reads a ring, said once where the engine is built. Under any
+    /// other document no shadow is stated a place of its own:
+    /// [`Self::shadow_ring_profile`] answers `None` for every binding. A
+    /// shadow's run asks this one word ahead of that lookup, so a shadow
+    /// of such a document looks up no binding to learn it.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn names_a_shadow_on_a_ring(&self) -> bool {
+        self.shadow_rings
+    }
+
     /// The shadow profile of the single binding at `at` that is stated a
     /// place of its own on a lent ring, for the request of `facts` over
     /// `candidates`: one that reads a ring where no stage of the profile
@@ -10186,6 +10210,10 @@ impl Engine {
     /// ([`Self::shadow`]). And `None` where [`Self::shadow`] sheds ahead
     /// of its profile, over no row or an affinity column that does not
     /// fit them: nothing is asked for a place no row takes.
+    ///
+    /// A shadow's run asks the engine's word first
+    /// ([`Self::names_a_shadow_on_a_ring`]), and looks a binding up here
+    /// under a document that names such a shadow alone.
     #[cfg(feature = "in-process")]
     pub(crate) fn shadow_ring_profile(
         &self,

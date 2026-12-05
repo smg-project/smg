@@ -587,7 +587,7 @@ fn phased(mut frame: proto::DecideRequest, phase: proto::Phase) -> proto::Decide
     frame
 }
 
-fn checked(frame: proto::DecideRequest) -> Checked {
+fn checked(frame: proto::DecideRequest) -> Box<Checked> {
     Checked::new(frame).expect("a frame the record holds")
 }
 
@@ -1423,6 +1423,15 @@ fn a_request_for_a_decider_whose_thread_ended_comes_back_as_gone() {
         .submit(job)
         .map(|(refused, job)| (refused, job.request.into_id()));
     assert_eq!(back, Some((Refused::Gone, vec![1])));
+}
+
+/// A job is a few words, within one cache line: its frame's record lies
+/// on the heap and goes by its pointer. A queue's slot then holds no
+/// frame, and a hand that takes the job copies none.
+#[test]
+fn a_job_holds_its_frame_by_one_pointer() {
+    let (job, frame) = (size_of::<Job>(), size_of::<Checked>());
+    assert!(job <= 64, "a job of {job} bytes beside a frame of {frame}");
 }
 
 #[tokio::test]

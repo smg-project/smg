@@ -525,9 +525,11 @@ impl Reads {
     }
 }
 
-/// One request on its way to its decider.
+/// One request on its way to its decider. The job is a few words: its
+/// frame's record goes by its pointer, so a queue's slot holds no frame and
+/// no hand on the way copies one.
 pub(crate) struct Job {
-    pub(crate) request: Checked,
+    pub(crate) request: Box<Checked>,
     /// The gateway the request's stream is: the view is built as that
     /// gateway reaches the pool, under its own vetoes.
     pub(crate) gateway: GatewayId,
@@ -955,8 +957,14 @@ impl Deciding {
         leave(term);
     }
 
-    /// One request's answer: its decision, or `Busy`.
-    fn answer(&mut self, request: Checked, gateway: GatewayId, received: Instant) -> wire::Decided {
+    /// One request's answer: its decision, or `Busy`. The frame's record
+    /// is freed here, where its id leaves for the answer.
+    fn answer(
+        &mut self,
+        request: Box<Checked>,
+        gateway: GatewayId,
+        received: Instant,
+    ) -> wire::Decided {
         // What the claim rests on: a decision does not write the fence, and
         // writes the store at its lease's issue and, where its last read
         // fails, at that lease's release, each whole or not at all under a

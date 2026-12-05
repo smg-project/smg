@@ -866,10 +866,11 @@ fn named_places<'m>(
     made: &'m [u64],
 ) -> &'m [u64] {
     // A request that is lent no ring has no place under any document's
-    // word: neither document is asked.
-    if request.ring.is_none() {
+    // word: neither document is asked. `again` is made of the request,
+    // and states another document's places by the ring it is lent.
+    let Some(ring) = again.request.ring else {
         return &[];
-    }
+    };
     let base = document.spec.engine();
     let (model, phase) = (request.model, request.phase());
     let profiles = base.ring_profiles_of(model, phase, || again.matched(&document.spec));
@@ -881,7 +882,7 @@ fn named_places<'m>(
         Ok(Some((Some(deciding), _))) => {
             // A pair whose sides read the ring by two words has no one
             // list, as under the document in force.
-            let (_, _, places, apart) = again.stated(&deciding.spec);
+            let (_, _, places, apart) = again.stated(&deciding.spec, ring);
             if apart.is_some() {
                 &[]
             } else {
