@@ -1008,6 +1008,15 @@ fn of_two_lines_on_one_count_the_line_whose_delay_changes_reads_its_sends_on() {
         [(1.0, 100.0, 1), (1.0, 100.0, 1)],
         "each line reads its side's send in flight"
     );
+    // The line whose delay changed reads a count of its own: the
+    // standing count stays with the line whose settings stand.
+    let now = engine.document.load_full();
+    let counts = &now.spec.engine().sent_credits;
+    let delayed = |delay_ms| delay_ms == Some(60_000);
+    let own = counts
+        .iter()
+        .any(|count| delayed(count.settings.report_delay_ms));
+    assert!(own, "the changed line's count is no standing one");
     // The next engine tells each of its counts itself: the standing
     // count hands none of its words on.
     let mut later = engine.place(&request).expect("a placement");
