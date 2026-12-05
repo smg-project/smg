@@ -15,6 +15,8 @@
 //! streamed success is not parsed and keeps its estimate, as do a buffered
 //! success whose usage cannot be read and every failure.
 
+use std::{borrow::Cow, fmt};
+
 use axum::{
     body::{to_bytes, Body},
     response::Response,
@@ -39,7 +41,10 @@ use openai_protocol::{
     },
     systemone::SystemOneRequest,
 };
-use serde::Deserialize;
+use serde::{
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer,
+};
 use serde_json::{value::RawValue, Value};
 
 #[cfg(test)]
@@ -340,12 +345,162 @@ fn json_words(value: &Value) -> usize {
 /// between spaces and JSON punctuation, so a cut-off compact object still
 /// counts its keys and values.
 fn argument_words(arguments: &str) -> usize {
-    match serde_json::from_str::<Value>(arguments) {
-        Ok(value) => json_words(&value),
-        Err(_) => arguments
+    json_text_words(arguments).unwrap_or_else(|_| {
+        arguments
             .split(|c: char| c.is_whitespace() || "{}[]:,\"".contains(c))
             .filter(|word| !word.is_empty())
-            .count(),
+            .count()
+    })
+}
+
+/// The [`json_words`] of a JSON text, counted as the parser reads it: no
+/// value is built, and a string or key with no escape in it is lent by the
+/// text.
+fn json_text_words(text: &str) -> serde_json::Result<usize> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let words = JsonWords {
+        keys: &mut Vec::new(),
+    }
+    .deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(words)
+}
+
+/// The key `serde_json` (its `raw_value` feature) reads an object by as the
+/// JSON text of its one value: a `Value` parses
+/// `{"$serde_json::private::RawValue": "[1, 2]"}` as `[1, 2]`.
+const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+/// The words of the value the parser reads next. `keys` holds the keys of
+/// the objects the parser is inside, each with the words of its value, the
+/// innermost object's last.
+struct JsonWords<'a, 'de> {
+    keys: &'a mut Vec<(Cow<'de, str>, usize)>,
+}
+
+impl<'de> DeserializeSeed<'de> for JsonWords<'_, 'de> {
+    type Value = usize;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for JsonWords<'_, 'de> {
+    type Value = usize;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<usize, E> {
+        Ok(word_count(text))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<usize, A::Error> {
+        let mut words = 0;
+        while let Some(item) = items.next_element_seed(JsonWords {
+            keys: &mut *self.keys,
+        })? {
+            words += item;
+        }
+        Ok(words)
+    }
+
+    /// A key the object repeats counts once, with its last value, as a
+    /// parsed map keeps it.
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<usize, A::Error> {
+        let start = self.keys.len();
+        while let Some(key) = map.next_key_seed(Key)? {
+            if self.keys.len() == start && key == RAW_VALUE_TOKEN {
+                return map.next_value_seed(RawText);
+            }
+            let words = map.next_value_seed(JsonWords {
+                keys: &mut *self.keys,
+            })?;
+            self.keys.push((key, words));
+        }
+        let fields = &mut self.keys[start..];
+        // A stable sort: of a repeated key, the last value stays last.
+        fields.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let words = fields
+            .chunk_by(|(a, _), (b, _)| a == b)
+            .filter_map(<[_]>::last)
+            .map(|(key, words)| word_count(key) + words)
+            .sum();
+        self.keys.truncate(start);
+        Ok(words)
+    }
+}
+
+/// An object's key, lent by the text where it holds no escape.
+struct Key;
+
+impl<'de> DeserializeSeed<'de> for Key {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Key {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("an object key")
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<Self::Value, E> {
+        Ok(Cow::Borrowed(key))
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(key.to_owned()))
+    }
+}
+
+/// The value of an object keyed by [`RAW_VALUE_TOKEN`]: a string whose JSON
+/// text counts as the object.
+struct RawText;
+
+impl<'de> DeserializeSeed<'de> for RawText {
+    type Value = usize;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for RawText {
+    type Value = usize;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON text")
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<usize, E> {
+        json_text_words(text).map_err(E::custom)
     }
 }
 
