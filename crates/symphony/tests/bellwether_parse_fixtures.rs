@@ -2103,6 +2103,8 @@ const REFUSED_PROBES: &[(&str, &str)] = &[
     ("glm-5", "parse/reasoning-with-marker-text"),
     ("glm-5.1", "parse/reasoning-with-marker-text"),
     ("glm-5.2", "parse/reasoning-with-marker-text"),
+    // The template of glm-4.5v: its recorded set holds the fence probe and not the reasoning probe.
+    ("glyph", "parse/reasoning-with-marker-text"),
     // Its template renders no `reasoning_content`, so bellwether refused the reasoning probe's
     // request (the recorded common set holds the fence probe and ten more, not it).
     (
