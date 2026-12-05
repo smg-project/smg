@@ -2730,8 +2730,10 @@ where
             chunks.push(chunk);
         } else {
             // The buffer a join from the first chunk on holds by now, made
-            // at once: the length of the first two (at least 8 bytes),
-            // doubled at each later chunk that did not fit, so the held
+            // at once by the growth rule of the standard buffer, which the
+            // standard library does not promise: the length of the first two
+            // (at least 8 bytes), then at each later chunk that did not fit
+            // the larger of the filled length and twice the room. So the held
             // chunks are copied once and each later chunk grows it as it
             // would have grown.
             let mut room = (chunks[0].len() + chunks[1].len()).max(8);
@@ -6230,8 +6232,8 @@ mod tests {
     /// A body of many small chunks holds a bounded count of them however many
     /// come: each chunk below counts itself while it lives, and the most that
     /// live at once is the bound of held chunks and the chunk in hand. Past
-    /// the bound the body ends in the buffer a join of each chunk as it comes
-    /// builds.
+    /// the bound the body ends in no more room than a join of each chunk as
+    /// it comes builds.
     #[tokio::test]
     async fn a_body_of_many_small_chunks_holds_a_bounded_count_of_them() {
         struct Counted(Arc<AtomicUsize>);
@@ -6268,7 +6270,20 @@ mod tests {
         let Ok(held) = body.try_into_mut() else {
             panic!("the body has one owner");
         };
-        assert_eq!(held.capacity(), grown.capacity());
+        assert!(held.capacity() <= grown.capacity());
+    }
+
+    /// A body past the held chunks, of a distinct byte a chunk and uneven
+    /// lengths, is read whole in the order its chunks came.
+    #[tokio::test]
+    async fn a_body_past_the_held_chunks_reads_in_the_order_it_came() {
+        let piece = |at: u8| vec![at; usize::from(at % 3) + 1];
+        let chunks = stream::iter((0..40_u8).map(move |at| Ok(Bytes::from(piece(at)))));
+        let Ok(body) = read_body_capped(chunks, usize::MAX).await else {
+            panic!("a body under the limit is read whole");
+        };
+        let want: Vec<u8> = (0..40_u8).flat_map(piece).collect();
+        assert_eq!(body.as_ref(), want.as_slice());
     }
 
     fn least_load_policy() -> PolicyConfig {
