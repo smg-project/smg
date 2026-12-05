@@ -641,7 +641,8 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             SessionCountedUnder::default,
             None,
         );
-        let outcome = super::super::decided(
+        let mut outcome = unanswered();
+        super::super::decided(
             leasing.engine.loaded(),
             &leased.1,
             &mut leased.0,
@@ -654,8 +655,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             &|_| None,
             false,
             None,
-            (),
-            &|(), outcome| outcome,
+            &mut outcome,
         );
         assert!(outcome.lease.is_some(), "the leasing form issues its pick");
         assert_eq!(alone.picked(&decision), leasing.picked(&outcome.decision));
@@ -676,7 +676,8 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         SessionCountedUnder::default,
         None,
     );
-    let outcome = super::super::decided(
+    let mut outcome = unanswered();
+    super::super::decided(
         leasing.engine.loaded(),
         &leased.1,
         &mut leased.0,
@@ -689,8 +690,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         &|_| None,
         false,
         None,
-        (),
-        &|(), outcome| outcome,
+        &mut outcome,
     );
     assert_eq!(alone.picked(&first), leasing.picked(&outcome.decision));
     let (ours, theirs) = (target_at(&first, 0), target_at(&outcome.decision, 0));
@@ -767,22 +767,25 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         let own = leasing.engine.loaded();
         let (lists, request) = (&refused.1, &mut refused.0);
         let declined = match behind {
-            None => super::super::decided(
-                own,
-                lists,
-                request,
-                None,
-                call,
-                |_| None,
-                overlap::no_list,
-                |_| true,
-                SessionCountedUnder::default,
-                &|_| None,
-                false,
-                None,
-                (),
-                &|(), outcome| outcome,
-            ),
+            None => {
+                let mut outcome = unanswered();
+                super::super::decided(
+                    own,
+                    lists,
+                    request,
+                    None,
+                    call,
+                    |_| None,
+                    overlap::no_list,
+                    |_| true,
+                    SessionCountedUnder::default,
+                    &|_| None,
+                    false,
+                    None,
+                    &mut outcome,
+                );
+                outcome
+            }
             Some(held) => decided_again(
                 own,
                 lists,

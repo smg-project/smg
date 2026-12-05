@@ -1271,6 +1271,10 @@ A pair's side is lent no tree: the controller's engine can read its hash table t
 Under a hash index no tree is asked for, and the hash table can name a single request's holders.
 One page leads an entry: the request's cache partition, as the two halves of its seed.
 A frame's block hashes leave a partition's extra key out, so that page parts two partitions that carry the same hashes, and the engine takes it off a match's length.
+A frame hashed by windows of text names its entry the same way, a page a window.
+Its key states the tokens one window stands for: the window's bytes over four.
+Its leading page is the partition's seed with every bit turned, so the two kinds share no entry in the one tree.
+The engine states such a request's match in bytes again, and it ends where a window ends.
 
 The controller keeps the tree as a host must.
 It holds each model's tree to that model's `index` entry: `max_size`, in tokens summed over the workers, met every `sweep_s` seconds.
@@ -1286,7 +1290,9 @@ What it does not do.
 A prompt is matched by its hashed head alone, 256 blocks by default: two prompts alike that far tie.
 A frame can state a block so long that its blocks' tokens together pass 4,294,967,295: its match and its size are each read as that most.
 A frame that states another block size than the spec's is counted at the spec's by the size's pass.
-A frame hashed by windows of text names no entry, with or without an index, and is named no holder: the engine reads a text request's match in characters, and a gateway decides such a request in its string tree.
+A frame of text whose window is no whole number of four bytes names no entry, and is named no holder.
+A served text request's match is whole windows in bytes, where a gateway's string tree counts characters.
+Beside an index of cache events that holds a block the tree is not asked for, so a frame of text is named no holder there.
 A frame that names its worker writes no entry.
 An entry is written at the decision, for the answer's first target: an answer that does not leave has written it, and a gateway that sends to a later target leaves the tree naming the first.
 A replica's trees are its own: one that takes the lead holds nothing of what the leader before it sent.
@@ -1966,6 +1972,10 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Where the session table alone takes a lease's events, no sample is kept and one pick decides every single place for a request that states no key, the call asks first whether its request states one, by the sources its binding names.
    A request that states none is picked there.
    One that states a key is made with the key that word derived, and its rule decides it: no source is read twice.
+   Where the counts of sends, with an admission's lines, are all that take a lease's events and no sample is kept, the call asks that pick ahead of its maker too, and the placement owes its send (section 6).
+   It does so where one pick decides a single place for every request and the request of every other single place is built.
+   So no single place asks a key or is decided with no request built, and no binding matches by a fact of the request.
+   A request of another place has no pick by its list's word, and is asked its decision behind that word.
    Under any other document the call reads a named target, asks a draw of two (step 3) or asks a decision first, and that decision asks the pick, as every other entry's does.
    A request that names its profile (`InProcess::place_overriding`) is asked what the document that decides it asks.
 
@@ -2256,7 +2266,8 @@ Where a count of sends is all that takes one and the document keeps no sample, a
 A count that credits a send's remainder (`spill.uncached_credit`) reads one thing more of a dispatch, what the decision says the worker holds.
 A send owed under no lease states that share too, so a request the call built holds no lease under such a count either, and a count of a later document that credits a remainder counts what is left of it.
 Under an admission whose lines take the sends, the counts and those lines may be all that take a lease event, in a document that keeps no sample.
-There the place one pick decides for a single request the one call places has none either: no binding that names an admission has such a place, and its placement owes its send, which the lines take by its worker.
+There the place one pick decides for a single request the one call places has none either, and neither has a decision of that call with no request made.
+No binding that names an admission has such a place, and the placement owes its send, which the lines take by its worker.
 A request the call built keeps its lease there, as a request whose binding names an admission does.
 Every other pick of a document whose counts alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and the pick of a host that takes its own decisions.
 Where the session table alone takes one, a pick the table is told nothing of has none, a request with no session key among them.
@@ -2389,7 +2400,7 @@ What an event does:
 | Event | What the stages do with it |
 |---|---|
 | Dispatched | the session's pin follows the worker the request went to, unless the dispatch is dated before the oldest date a decision read the key's current life under; every count of sends takes it, whichever profile placed the request, but a pair's decode the counts took at its issue (below); scorers and pickers that asked hear it. A pick a sessions rule keeps from the profile moves the pin alone. A pin at its rule's cap moved already, to the worker under the cap that the request which met the cap was placed on: where that request was decided, or for a pair's prefill side where the pair formed (decision 13). The dispatch finds the pin there, or fronts the later target the request went to. A request placed on another worker at the cap moves no pin, and neither does a request whose key a full table gave no room. A decode call's claim may stand beside the claim its pair's first decision made for the key, with neither confirmed by a dispatch: the two are one lease's, and the lease goes to one of them. A claim a later request of the key made on the first decision's worker is that request's own, and the call's claim stands beside it as beside any pin. The lease's dispatch on the call's worker takes back the first decision's claim, and the key holds the worker the request went to, alone; a request that followed the first decision's claim ahead of that dispatch and is sent there behind it puts the pin back where it stood, while no write moved the pin that stayed. The table knows the lease by the call's worker and the claim's date: another request's dispatch on that worker reads as the lease's own where it states no instant or is dated alike. The lease's dispatch on the first decision's worker by its first pick's own word, behind a call that was taken back, takes back the call's claim. Any other dispatch leaves the two as it leaves any pin and claim, and a move at the cap onto the worker that leads the key's pins, made ahead of the lease's dispatch, ends what ties the two: that dispatch then takes back neither |
-| Completed | scorers and pickers that asked hear the outcome (status, time to first token, tokens in and out, duration) |
+| Completed | scorers and pickers that asked hear the outcome (status, time to first token, tokens in and out, the cached part of the tokens in, duration). A plugin's record of it carries no cached part yet |
 | Released | scorers and pickers that asked for it hear the reason. Under a sessions rule a commit that refused every target takes back the pin its decision claimed, and so does a release that says a late decision. Each does so on each side of a pair, and takes no pin a later decision claimed on the same worker. A pair's later decode, issued no lease, gives its claim back with its prefill, or with a release that names it alone: a controller's file tells that word, and a request's guard says none for a later decode its host gives up by name. On a controller's file a side a decode call issued stands in that later decode's place, and the release that ends the issued side gives the first decision's claim back as well where the call went to the decode that decision claimed |
 
 A count of sends takes a send at its dispatch.
@@ -4674,7 +4685,7 @@ gateway                                           controller (leader)
   The contract's own form is still open: it may yet hold token ids, or a word for a shorter key of a block.
   The controller's own design settles which.
 
-- The gateway tells the controller what became of each request, on `Session`: its dispatch, then its completion with the outcome (status, time to first token, tokens in and out, duration), or its release with a reason.
+- The gateway tells the controller what became of each request, on `Session`: its dispatch, then its completion with the outcome (status, time to first token, tokens in and out, the cached part of the tokens in, duration), or its release with a reason.
   For a request the controller placed, a completion or a release ends its lease, or the side of a pair's lease that it names.
   The leases on file are the controller's count of each worker's requests in flight, which every decision by load reads.
   A controller's stages also learn of the requests they placed from these reports (section 6).

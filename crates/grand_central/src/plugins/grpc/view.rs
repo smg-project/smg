@@ -434,8 +434,16 @@ pub(crate) fn dispatched(
     })
 }
 
+/// A lease's completion as a plugin's event carries it: the session's
+/// frame with the cached count left unset. A plugin's record of a completed
+/// lease does not carry that count yet. A module's record takes no field
+/// without a new minor of its contract, and a plugin of either kind reads
+/// one record.
 pub(crate) fn completed(l: &Lease, o: &Outcome) -> proto::lifecycle_event::Event {
-    proto::lifecycle_event::Event::Completed(wire::completed(l.id, o))
+    proto::lifecycle_event::Event::Completed(proto::Completed {
+        tokens_cached: 0,
+        ..wire::completed(l.id, o)
+    })
 }
 
 pub(crate) fn released(l: &Lease, r: ReleaseReason) -> proto::lifecycle_event::Event {

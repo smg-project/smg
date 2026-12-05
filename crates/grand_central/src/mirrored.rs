@@ -72,6 +72,7 @@ pub fn outcome() -> &'static [&'static str] {
             tokens_in,
             tokens_out,
             duration_micros,
+            tokens_cached,
         }
     )
 }

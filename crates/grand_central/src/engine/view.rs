@@ -612,6 +612,13 @@ pub struct AffinityRows<'a> {
 /// count is rounded to a block: a match that ends inside a block is larger
 /// than its whole blocks say.
 ///
+/// A host that holds no text names a request hashed by its text in its
+/// token tree, by the hashes of its windows, as a controller does. That
+/// match states bytes, and a reader cannot tell them from characters by
+/// the request alone. Under such a host both counts are of the hashed
+/// head its entry names: whole windows, and no more of the request than
+/// its host hashed.
+///
 /// A placement map a host lends names its rows by the same record: the
 /// head of the request whose live holders are named, and the request's
 /// size, both in tokens. Such a head is priced by its whole count
@@ -622,7 +629,7 @@ pub struct AffinityRows<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TreeMatch {
-    /// The request's leading tokens, or characters, the tree holds.
+    /// The request's leading tokens, characters or bytes the tree holds.
     pub matched: u32,
     /// The request's size, in the same unit.
     pub of: u32,

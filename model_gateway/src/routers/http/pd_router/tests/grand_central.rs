@@ -766,6 +766,31 @@ async fn a_pairs_canary_beside_two_decode_profiles_is_the_canarys_at_both_decisi
     assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
 }
 
+/// A canary's pair is asked for its decode again by the canary of its own
+/// binding, where a fact of the request chooses the canary's decode
+/// profile. A binding of the long prompts stands ahead of the chat's own,
+/// and each names a canary of every pair. The long prompts' canary names a
+/// twin of the stock decode profile, and the chat's own names the profile
+/// the case's scorer ranks. The chat's pair is its own binding's canary's
+/// at both of its decisions: the scorer is asked at the pair's first
+/// decision, and again behind the prefill's answer.
+#[tokio::test]
+async fn a_canarys_pair_is_asked_again_by_the_canary_of_its_own_binding() {
+    let started = |stages: StageRegistry| {
+        let stages = RouterConfig::hosted_stages(Some(stages));
+        let every = json!({"percent": 100});
+        let canary = Some((NEXT, every));
+        let mut document = pair_document(DecodePick::AfterPrefill, canary, true);
+        let twin = document.profiles["decode"].clone();
+        document.profiles.insert("long-next".into(), twin);
+        let long = document.bindings[0].canary.as_mut();
+        let long = &mut long.expect("the long prompts' canary").profiles;
+        long.insert("decode".to_owned(), "long-next".to_owned());
+        pair_router_started(&pair_config(document, false), &stages)
+    };
+    assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
+}
+
 // ---- the ask keeps the shape the two sides were built for ----------------------------------
 
 /// A pair goes out prefill first under a document that picks its decode

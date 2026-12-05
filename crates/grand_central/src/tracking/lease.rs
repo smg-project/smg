@@ -206,6 +206,13 @@ pub struct Outcome {
     pub tokens_out: u32,
     /// Microseconds the dispatch took, saturating at `u32::MAX`, never wrapping.
     pub duration_micros: u32,
+    /// The part of [`Self::tokens_in`] that the worker took from a cache,
+    /// stated as that count is (`RequestEnd::add_cached_tokens`, with the
+    /// feature `in-process`, or the field written). It is a part of the
+    /// input, never a number beside it. Zero where none was stated: the
+    /// input then counts as uncached, whole. Nothing holds it to the input:
+    /// a reader takes the smaller of the two.
+    pub tokens_cached: u32,
 }
 
 impl Outcome {
@@ -235,6 +242,7 @@ impl Outcome {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         }
     }
 

@@ -22,6 +22,7 @@ fn a_pairs_record_stands_until_its_decode_side_completes() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     assert!(leases.completed(gateway, LeaseId(5), &outcome));
     assert!(

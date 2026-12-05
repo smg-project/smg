@@ -45,6 +45,9 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
   The outcome a stage hears carries the sums.
   A zero says that none was stated.
 
+- Where its answer states the part of the request's tokens that came from a cache, the host states that part too: `RequestEnd::add_cached_tokens`, or `SharedEnd::add_cached_tokens`.
+  It is a part of the request's tokens, and a zero says that the whole counts as uncached.
+
 - Of a pick with no lease the host owes the engine no word.
   It reads the target from the decision (`DecisionGuard::decision`), since `DecisionGuard::take` answers `None` for such a pick.
 
@@ -815,10 +818,12 @@ The lists below take the rows in that order.
 
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 
-- Under the kind `tree` the stock controller's engine can decide a single request of token blocks in the controller's own token tree, while the model's KV tables hold no block.
+- Under the kind `tree` the stock controller's engine can decide a single request in the controller's own token tree, while the model's KV tables hold no block.
 
 - A frame names its entry in that tree by its block hashes, behind one page of its cache partition.
-  One hashed by its text names none, and neither does one that holds no whole block.
+  One hashed by its text names its windows the same way, and its match is stated in bytes.
+
+- A frame that holds no whole block names none, and neither does a text frame whose window is no whole number of four bytes.
 
 - The controller holds the tree to the index's `max_size` every `sweep_s` seconds, and takes a worker that left out of it.
   [The cache records](design.md#45-the-cache-records) has the rules and what the tree does not do.

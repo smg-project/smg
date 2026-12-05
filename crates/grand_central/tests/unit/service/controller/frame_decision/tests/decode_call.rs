@@ -696,6 +696,7 @@ fn a_dispatched_frame_at_an_index_its_pick_does_not_hold_leaves_a_chosen_side_as
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     lifecycle::tests::completed(&store, &hand, &ended).expect("the frame reads");
     assert!(heard().is_empty(), "a side no stage heard issued");
@@ -785,6 +786,7 @@ fn a_calls_decode_taken_up_again_is_told_to_its_end_in_balance() {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         };
 
         let (_, pair) = held_pair_at(&store, &objects, (1, 0), now);

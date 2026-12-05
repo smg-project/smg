@@ -1417,6 +1417,7 @@ fn a_shadow_under_a_sessions_rule_moves_no_session_pin() {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
         now,
     );

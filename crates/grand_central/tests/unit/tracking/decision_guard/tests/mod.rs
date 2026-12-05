@@ -180,6 +180,7 @@ fn outcome(served: WorkerId, class: TransportClass) -> Outcome {
         tokens_in: 12,
         tokens_out: 34,
         duration_micros: 5_000,
+        tokens_cached: 0,
     }
 }
 
@@ -734,6 +735,7 @@ mod linked {
                     tokens_in: 12,
                     tokens_out: 34,
                     duration_micros: 5_000,
+                    tokens_cached: 0,
                 }),
             ],
         )
@@ -774,6 +776,7 @@ mod linked {
                     tokens_in: 12,
                     tokens_out: 34,
                     duration_micros: 5_000,
+                    tokens_cached: 0,
                 }),
             ],
         )
@@ -840,6 +843,7 @@ mod linked {
                         tokens_in: 0,
                         tokens_out: 0,
                         duration_micros: if release { 7_000 } else { 0 },
+                        tokens_cached: 0,
                     }),
                 ],
             )
@@ -874,6 +878,7 @@ mod linked {
                     tokens_in: 12,
                     tokens_out: 34,
                     duration_micros: 5_000,
+                    tokens_cached: 0,
                 }),
             ],
         )
@@ -964,6 +969,7 @@ mod linked {
             tokens_in: 12,
             tokens_out: 34,
             duration_micros: 5_000,
+            tokens_cached: 0,
         })
     }
 

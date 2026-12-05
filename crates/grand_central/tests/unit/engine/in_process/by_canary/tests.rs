@@ -306,6 +306,7 @@ fn served(engine: &InProcess, members: &PublishedList, request: Request<'_>) -> 
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
         now,
     );

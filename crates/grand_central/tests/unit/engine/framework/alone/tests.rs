@@ -275,6 +275,54 @@ fn a_document_says_whether_one_pick_decides_each_single_place() {
     assert!(engine.singles_alone(), "no single place");
 }
 
+/// One pick decides a single place of a document for every request, and
+/// the request of every other single place is made: the word a document
+/// that counts its sends is asked before its placing call picks a place
+/// that owes its send first. Each preset one pick decides answers yes,
+/// alone and beside a place whose request is made, here one under a
+/// scorer that reads the request's prompt. A document that names no place
+/// one pick decides answers no. So does one that names a place whose
+/// request the decision's pass answers by its list's word: a sessions
+/// rule asks a key there, and a draw of two rows runs over a request's
+/// bare facts. So does one a binding of which matches by a fact of the
+/// request: no list has a word for its model.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_document_says_whether_one_pick_decides_a_single_place_and_the_others_are_made() {
+    for profile in ["round_robin", "random", "passthrough"] {
+        let engine = engine_of(&preset(profile));
+        assert!(engine.singles_alone_or_made(), "{profile}");
+        let under_rule = engine_of(&ruled(profile));
+        assert!(!under_rule.singles_alone_or_made(), "{profile}: a key");
+    }
+    for profile in ["power_of_two", "cache_aware"] {
+        let engine = engine_of(&preset(profile));
+        assert!(!engine.singles_alone_or_made(), "{profile}: no pick");
+    }
+
+    // Two bindings: one pick decides the named model's place, and the
+    // second names every other model's.
+    let beside = |others: &str| {
+        let mut document = preset(others);
+        let turns = profile_of("round_robin");
+        document.profiles.insert("named".into(), turns);
+        let mut first = document.bindings[0].clone();
+        first.matcher.model = "alpha-*".to_owned();
+        first.profile = Some("named".into());
+        document.bindings.insert(0, first);
+        document
+    };
+    for (others, fits) in [("cache_aware", true), ("power_of_two", false)] {
+        let engine = engine_of(&beside(others));
+        assert_eq!(engine.singles_alone_or_made(), fits, "beside {others}");
+    }
+    let mut by_size = beside("cache_aware");
+    by_size.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
+    assert!(by_size.bindings[0].matcher.prompt_tokens.is_some());
+    let engine = engine_of(&by_size);
+    assert!(!engine.singles_alone_or_made(), "a match by the request");
+}
+
 /// A place decided whole runs the shadow its binding names in the same
 /// pass, over the same records. So a host has such a document decided
 /// whole only where it feeds what the shadow profile's stages declare

@@ -1557,6 +1557,7 @@ impl Harness {
             tokens_in: 8,
             tokens_out: frames,
             duration_micros: u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX),
+            tokens_cached: 0,
         };
         bounded(
             "the client reports a completion",

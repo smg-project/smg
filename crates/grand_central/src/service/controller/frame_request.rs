@@ -367,7 +367,9 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> LendsLists
 /// frame's cache partition, stated as the key's marker: a frame's hashes
 /// leave a partition's extra key out, and the page parts two partitions
 /// that carry the same hashes. Each page behind it is one block, and the
-/// key states the block's size as the tokens a page stands for.
+/// key states the block's size as the tokens a page stands for. A frame
+/// of text is named so too, a page a window: its key states the tokens
+/// one window stands for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EntryRequest<'a> {
     request: FrameRequest<'a>,
@@ -401,6 +403,10 @@ impl RequestMaker for EntryRequest<'_> {
     // hashes whatever the page asked. Its first page is the partition's,
     // which the engine takes off a match's length. Each page behind it is
     // one block, whose size the key states as its unit.
+    //
+    // In line where a decision asks it: as a function of its own it cost a
+    // token frame's decision 32 instructions, counted with Callgrind.
+    #[inline(always)]
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         let (ids, block) = self.request.frame.entry_ids(self.depth, self.block)?;
         let mut key = TokenKey::of(Cow::Owned(ids), super::wire::ENTRY_MARKER_IDS);

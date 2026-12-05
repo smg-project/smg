@@ -1006,6 +1006,7 @@ fn a_kept_decode_that_a_call_issues_books_on_to_its_send() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     kept.ended(Side::Prefill, end);
     assert_eq!(
@@ -1085,6 +1086,7 @@ fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_end() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     kept.ended(Side::Prefill, end);
     assert_eq!(
@@ -1167,6 +1169,7 @@ fn a_kept_side_books_on_to_its_send_under_log_only_at_a_share_under_one() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     kept.ended(Side::Prefill, end);
     assert_eq!(

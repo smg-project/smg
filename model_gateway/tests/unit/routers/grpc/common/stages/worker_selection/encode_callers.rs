@@ -10,15 +10,16 @@
 //! under a pair's binding that encoders register beside.
 //!
 //! The last cases hold the shapes an `epd` binding takes beside a match: a
-//! decode profile for each binding with a profile a request names, and an
-//! encode profile for each binding. Each spec is checked as the first two
-//! are, and one request is placed under it.
+//! decode profile for each binding with a profile a request names, an
+//! encode profile for each binding, a shadow for each side of a binding's
+//! pair, and labels of a binding's own. Each spec is checked as the first
+//! two are, and requests are placed under it.
 
 use axum::http::StatusCode;
 use smg_grand_central::{document::PolicySpec, engine::Scorer, stages::StageRegistry};
 
 use super::{
-    pair_callers::{said_since, SaysProfile},
+    pair_callers::{said_since, side_shadows, SaysProfile},
     tests::{ec_registry, image_intermediate, prepared_ctx, retained_plan},
     *,
 };
@@ -31,12 +32,15 @@ use crate::{
         scheduler::{Class, StaticTenantPolicyResolver},
         TenantRequestMeta,
     },
-    routers::common::{
-        place_request::{
-            callers::{asking, Said, OWN_TENANT},
-            PROFILE_HEADER,
+    routers::{
+        common::{
+            place_request::{
+                callers::{asking, Said, OWN_TENANT},
+                PROFILE_HEADER,
+            },
+            placement::tests::engine_on,
         },
-        placement::tests::engine_on,
+        grpc::backend_client::BasicWorkerBuilder,
     },
     tenant::TenantKey,
 };
@@ -66,6 +70,19 @@ fn stage_under(
             (9162, WorkerType::Decode, "ECCPUConnector"),
         ],
     );
+    stage_over(registry, "", says, turns, bindings)
+}
+
+/// [`stage_under`] over the workers of `registry`, under a spec that states
+/// `view` ahead of its profiles: a `view` field with the comma behind it,
+/// or nothing.
+fn stage_over(
+    registry: Arc<WorkerRegistry>,
+    view: &str,
+    says: &[&'static str],
+    turns: &[&str],
+    bindings: &str,
+) -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let said = Said::default();
     let mut stages = StageRegistry::builtin();
     let mut profiles = Vec::new();
@@ -82,7 +99,7 @@ fn stage_under(
     }
     let profiles = profiles.join(",");
     let text = format!(
-        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
             "profiles":{{{profiles}}},
             "bindings":[{bindings}]}}"#
     );
@@ -431,5 +448,150 @@ async fn an_encode_requests_item_is_placed_by_the_encode_profile_of_the_binding_
         stage.execute(&mut bare).await.expect("a placement");
         assert!(said_since(&said).is_empty(), "{tenant:?}, no image");
         assert_eq!(encoders_of(&bare), 0, "{tenant:?}, no image");
+    }
+}
+
+/// [`stage_under`] a spec whose two `epd` bindings split a model's requests
+/// by their caller: the requests of [`OWN_TENANT`] take the first, and
+/// every other request the second. `named` says which of the two names a
+/// shadow for each side of its pair, the first then the second. Every
+/// profile takes turns.
+fn shadowed_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let sides = |named: bool| {
+        let shadow = r#","shadow":{"prefill":"twin","decode":"twin"}"#;
+        let shadow = if named { shadow } else { "" };
+        let profiles = r#"{"encode":"items","prefill":"first","decode":"later"}"#;
+        format!(r#""plan":"epd","profiles":{profiles}{shadow}"#)
+    };
+    let bindings = format!(
+        r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
+           {{"match":{{"model":"*"}},{rest}}}"#,
+        own = sides(named[0]),
+        rest = sides(named[1]),
+    );
+    let turns = ["items", "first", "later", "twin"];
+    let (stage, registry, _) = stage_under(&[], &turns, &bindings);
+    (stage, registry)
+}
+
+/// Beside a match, the pair of an encode request asks the shadows of the
+/// binding its request takes, through the stage, with an image and with
+/// none. Each word is counted under that binding's place: where both
+/// bindings name a shadow for each side, the two count apart. A request of
+/// a binding that names none asks none, whichever of the two names them.
+/// No side's shadow is counted as skipped.
+#[tokio::test]
+async fn an_encode_requests_shadows_beside_a_match_are_counted_under_its_own_binding() {
+    let rows = [
+        ([true, true], Some(OWN_TENANT), [1, 0]),
+        ([true, true], Some("auth:other"), [0, 1]),
+        ([true, false], Some(OWN_TENANT), [1, 0]),
+        ([true, false], None, [0, 0]),
+        ([false, true], Some(OWN_TENANT), [0, 0]),
+        ([false, true], None, [0, 1]),
+    ];
+    for pictured in [true, false] {
+        for (named, tenant, asked) in rows {
+            let (stage, registry) = shadowed_stage(named);
+            let mut ctx = encode_ctx(&registry, tenant, None, pictured);
+            stage.execute(&mut ctx).await.expect("a placement");
+            let row = format!("{named:?}, {tenant:?}, an image: {pictured}");
+            assert_eq!(encoders_of(&ctx), usize::from(pictured), "{row}");
+            for (place, asked) in (0..).zip(asked) {
+                for [agreed, other, rest] in side_shadows(&stage, place) {
+                    let read = (agreed + other, rest);
+                    assert_eq!(read, (asked, 0), "{row}, binding {place}");
+                }
+            }
+        }
+    }
+}
+
+/// The encoder, the prefill and the decode of [`gold_stage`] that carry
+/// the label `tier=gold`, by their addresses.
+const GOLD: [&str; 3] = [
+    "grpc://127.0.0.1:9171",
+    "grpc://127.0.0.1:9173",
+    "grpc://127.0.0.1:9174",
+];
+
+/// [`stage_over`] two encoders, two prefills and two decodes of [`MODEL`],
+/// each fit for an EPD set, where the workers of [`GOLD`] carry the label
+/// `tier=gold`. The spec's two `epd` bindings list labels of their own: a
+/// request of [`OWN_TENANT`] is held to the workers that carry the label,
+/// and every other request to none. Every profile takes turns.
+fn gold_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let registry = ec_registry(
+        MODEL,
+        &[
+            (9170, WorkerType::Encode, "ECCPUConnector"),
+            (9171, WorkerType::Encode, "ECCPUConnector"),
+            (9172, WorkerType::Prefill, "ECCPUConnector"),
+            (9173, WorkerType::Prefill, "ECCPUConnector"),
+            (9174, WorkerType::Decode, "ECCPUConnector"),
+            (9175, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    for url in GOLD {
+        let plain = registry.get_by_url(url).expect("a worker of the fleet");
+        let gold = BasicWorkerBuilder::carrying(&plain).label("tier", "gold");
+        registry.register_or_replace(Arc::new(gold.build()));
+    }
+    let sides = r#""plan":"epd","profiles":{"encode":"items","prefill":"first","decode":"later"}"#;
+    let bindings = format!(
+        r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}","labels":["tier=gold"]}},{sides}}},
+           {{"match":{{"model":"*"}},{sides}}}"#
+    );
+    let view = r#""view":{"labels":["tier=gold"]},"#;
+    let turns = ["items", "first", "later"];
+    let (stage, registry, _) = stage_over(registry, view, &[], &turns, &bindings);
+    (stage, registry)
+}
+
+/// The encoder, the prefill and the decode that the selection of `ctx`
+/// names for a request of one item, by their addresses.
+fn placed_of(ctx: &RequestContext) -> [String; 3] {
+    let WorkerSelection::Disaggregated {
+        encode_assignments: Some(encoders),
+        prefill,
+        decode,
+        ..
+    } = ctx.state.workers.as_ref().expect("a selection")
+    else {
+        panic!("an encode request's selection");
+    };
+    let [encoder] = encoders.as_slice() else {
+        panic!("one item's encoder");
+    };
+    let (prefill, decode) = (prefill.url(), decode.worker().url());
+    [encoder.worker.url(), prefill, decode].map(str::to_owned)
+}
+
+/// Under `epd` a fact of the request chooses the labels an encode request
+/// is held to: those of the binding its caller names. A request of the
+/// tenant is placed on the encoder, the prefill and the decode that carry
+/// the label at every turn, though the other worker of each role is as
+/// free. Another request's binding lists no label: its items, its prefills
+/// and its decodes take both workers of their role in turn.
+#[tokio::test]
+async fn an_encode_request_is_held_to_the_labels_of_its_own_binding() {
+    let (stage, registry) = gold_stage();
+    for turn in 0..4 {
+        let mut ctx = encode_ctx(&registry, Some(OWN_TENANT), None, true);
+        stage.execute(&mut ctx).await.expect("a placement");
+        assert_eq!(placed_of(&ctx), GOLD, "the tenant's request, turn {turn}");
+    }
+    let mut roles: [Vec<String>; 3] = Default::default();
+    for _ in 0..4 {
+        let mut ctx = encode_ctx(&registry, Some("auth:other"), None, true);
+        stage.execute(&mut ctx).await.expect("a placement");
+        for (role, url) in roles.iter_mut().zip(placed_of(&ctx)) {
+            role.push(url);
+        }
+    }
+    for mut role in roles {
+        role.sort_unstable();
+        role.dedup();
+        assert_eq!(role.len(), 2, "another request takes both in turn");
     }
 }

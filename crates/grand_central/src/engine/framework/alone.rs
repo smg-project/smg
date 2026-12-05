@@ -581,6 +581,56 @@ impl Engine {
         picked && by_match
     }
 
+    /// Whether one pick of its profile's picker decides a single place a
+    /// binding of the document names for every request
+    /// ([`OnePick::Every`]), and the request of every other single place
+    /// is made. A document that names no place of the first kind answers
+    /// no: none of its requests has a pick to be asked.
+    ///
+    /// The engine of a gateway's own process asks it once, where a
+    /// document is put in force whose counts of sends are all that take a
+    /// word of a lease. Under such a document it asks a plain single
+    /// request's place ahead of the request's maker, and the placement
+    /// owes its send. A request of another place is told so by its list's
+    /// word, and its decision asks that word no second time. So a place
+    /// whose request the decision's pass answers by that word counts
+    /// against the document: one that asks a key ([`OnePick::NoKey`],
+    /// [`OnePick::NoKeyByPicker`], [`OnePick::NoRingKey`]), and one whose
+    /// decision runs over a request's bare facts ([`OnePick::Unread`]).
+    ///
+    /// A labelled place and a charged one count as made: a pick leaves no
+    /// record, and such a document takes a word on a lease
+    /// ([`Self::picks_labelled`], [`Self::picks_charged`]).
+    ///
+    /// A document a binding of which states a fact of the request in its
+    /// `match` answers no ([`Self::matches_requests`]): a model whose
+    /// requests find their bindings by their own facts has no word of its
+    /// list, so a place one pick decides behind such a binding is no
+    /// list's to name.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn singles_alone_or_made(&self) -> bool {
+        if self.matches_requests() {
+            return false;
+        }
+        let mut alone = false;
+        let mut singles = self.places().filter(|place| place.phase == Phase::Single);
+        let fits = singles.all(|place| match self.one_pick(place) {
+            OnePick::Every => {
+                alone = true;
+                true
+            }
+            OnePick::Labelled(_)
+            | OnePick::UnreadCharged(_)
+            | OnePick::Charged(_)
+            | OnePick::No(_) => true,
+            OnePick::NoKey(_)
+            | OnePick::NoKeyByPicker(_)
+            | OnePick::NoRingKey(_)
+            | OnePick::Unread(_) => false,
+        });
+        fits && alone
+    }
+
     /// Whether one pick decides a single place the document names among
     /// the workers that carry its binding's labels: nothing but the labels
     /// stands in the way, under one of the crate's own pickers that pick

@@ -91,19 +91,47 @@ async fn a_served_request_of_another_partition_follows_no_entry_of_the_first() {
     assert_eq!(trees.token_tree(MODEL).total_token_size(), 2 * ENTRY);
 }
 
-/// A frame hashed by windows of text names no entry in the replica's tree:
-/// the engine reads the match of a text request in characters, which a
-/// tree of ids does not count. Its request is named no holder, as on a
-/// replica that lends no tree, and the next request of its prefix goes by
-/// load, to another worker than the one a lease books. The tree takes
-/// nothing.
+/// A frame hashed by windows of text names its entry in the replica's tree
+/// as a frame of token blocks does, a page a window. The next requests of
+/// its prefix land where the first was sent, though each lease on file
+/// books that worker. Its eight windows stand in the tree as one page
+/// each, behind the one page of its partition.
+///
+/// The page that leads a text frame's entry says its kind. So a frame of
+/// token blocks that carries the same hashes under the same partition
+/// follows no entry of the text frame's: it goes by load, to another
+/// worker, and the tree holds the two entries.
 #[tokio::test]
-async fn a_served_request_of_text_names_no_entry_and_goes_by_load() {
+async fn a_served_request_of_text_lands_where_its_prefix_was_sent() {
     let (mut bed, trees) = tree_bed();
     let text = |id, seed| {
         hashed_as(id, seed, |facts| {
             facts.hash_kind = proto::HashKind::Text.into();
             facts.block_size = 64;
+        })
+    };
+    let sent = picked(&bed.ask(text(1, 100)).await);
+    for (id, seed) in (2..=4).zip(101..) {
+        let returned = picked(&bed.ask(text(id, seed)).await);
+        assert_eq!(returned, sent, "request {id}");
+    }
+    assert_eq!(trees.token_tree(MODEL).total_token_size(), ENTRY);
+    let apart = picked(&bed.ask(hashed(5, 104)).await);
+    assert_ne!(apart, sent, "the leases on file book the first worker");
+    assert_eq!(trees.token_tree(MODEL).total_token_size(), 2 * ENTRY);
+}
+
+/// A frame of text whose window is no whole number of tokens names no
+/// entry: its request is named no holder, and the next request of its
+/// prefix goes by load, to another worker than the one a lease books. The
+/// tree takes nothing.
+#[tokio::test]
+async fn a_served_request_of_text_in_windows_of_no_whole_tokens_goes_by_load() {
+    let (mut bed, trees) = tree_bed();
+    let text = |id, seed| {
+        hashed_as(id, seed, |facts| {
+            facts.hash_kind = proto::HashKind::Text.into();
+            facts.block_size = 62;
         })
     };
     let sent = picked(&bed.ask(text(1, 100)).await);

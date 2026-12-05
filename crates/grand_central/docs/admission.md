@@ -1381,9 +1381,15 @@ Log lines come at an edge, and none at a request:
 
 - **Beside a line that counts sends**, a single request of a model with no admission holds no lease where one pick decides its place and the placing call asked.
   Its placement states its send itself, and each count of sends and the lines take it by its worker.
-  `round_robin` then reads 1684.0 to 1686.3 instructions a decision, where a lease read 2472.0 to 2473.1.
-  With no admission in the spec it reads 500.0: the send's count and a longer road to the place stand, and a later change takes them.
-  A request whose place takes a whole decision keeps its lease, as do a pair, an encode request and a request of a host that asks `decide_at`.
+  The call picks that place ahead of the request's maker where the request of every other single place of the spec is built.
+  `round_robin` then reads 1471.9 to 1474.2 instructions a decision, where the pick inside a decision read 1684.9 to 1687.3 and a lease 2472.0 to 2473.1.
+  With no admission in the spec it reads 500.0: the send's count stands, and a later change takes it.
+
+- **A decision made with no request built** holds no lease there either: `power_of_two` reads 3916.4 to 3949.3, where a lease read 4398.5 to 4430.4.
+  A request the call builds keeps its lease, as do a pair, an encode request and a request of a host that asks `decide_at`.
+
+- **A request of the admission's own model** reads 20.4 to 30.0 fewer beside such a place.
+  Its list keeps the word that no pick decides its place, and the call asks its decision behind that word: the decision asks no pick again.
 
 - **A request of a held band** reads its model's latched flag.
   With the gate open it also reads each line's room and books its part.
@@ -1474,6 +1480,9 @@ The single cells `least_load` and `round_robin` read 5.0 less there.
 The piece that leases no place beside another model's admission moved two cells with no admission on, by the placing call.
 `bucket` reads 3.4 to 5.0 more, 0.22 percent at most: its pick keeps its lease, behind one test more of the spec's word.
 `least_load` reads 0.8 to 2.0 more, 0.04 percent at most: the compiler lays the pass anew around that test.
+
+The piece that picks such a place ahead of its maker moved one cell with no admission on, by the placing call.
+`power_of_two` reads 0.7 to 5.2 more, 0.18 percent at most: the call tells a draw from the new word by one comparison more.
 
 A pair that asks its decode in a later call keeps its booking's record across that call's issue, where the spec keeps a booking.
 `pair_round_robin_later` and `pair_sessions_later` then pay 46.0 to 47.1 instructions more a decision by `decide_at`, 0.34 percent at most, and 5.9 to 6.0 by the placing call.

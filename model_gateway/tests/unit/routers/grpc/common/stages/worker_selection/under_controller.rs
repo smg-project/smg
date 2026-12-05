@@ -17,6 +17,10 @@
 //! A request that an admission holds waits in the stage under a
 //! controller's address too, in each of the stage's modes.
 //!
+//! A retry states its attempt to the controller, off the engines it tried.
+//! The controller steps it aside from the pair it names, and judges a
+//! request for an admission at its first attempt alone.
+//!
 //! The cases stand on the two targets that build the controller's client.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -57,6 +61,7 @@ use crate::{
         },
         grpc::{backend_client::get_backend_client, context::LoadGuards},
     },
+    server::http_client_builder,
 };
 
 const MODEL: &str = "sample-model";
@@ -81,6 +86,9 @@ async fn until(what: &str, mut reached: impl FnMut() -> bool) {
 /// holds its thread still to make it hang.
 struct Served {
     address: SocketAddr,
+    /// The admin listener, whose page tells the series the controller's
+    /// engine keeps.
+    admin: SocketAddr,
     store: Arc<MemoryStore>,
     holder: Arc<Objects<Members>>,
     its_thread: tokio::runtime::Handle,
@@ -137,12 +145,11 @@ async fn served_under(document: PolicySpec) -> Served {
                 .spec_file(path)
                 .await
                 .expect("the controller takes the file's spec");
-            let address = controller
-                .addresses()
-                .of(Scope::Gateway)
-                .expect("the gateway scope is mounted");
+            let addresses = controller.addresses();
+            let address = addresses.of(Scope::Gateway);
+            let address = address.expect("the gateway scope is mounted");
             let parts = (
-                address,
+                (address, addresses.admin),
                 controller.readiness(),
                 controller.store(),
                 controller.workers(),
@@ -157,10 +164,12 @@ async fn served_under(document: PolicySpec) -> Served {
             served.await.expect("the controller stops clean");
         });
     });
-    let (address, mut readiness, store, holder) = told.await.expect("the controller is bound");
+    let (listeners, mut readiness, store, holder) = told.await.expect("the controller is bound");
+    let (address, admin) = listeners;
     assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
     Served {
         address,
+        admin,
         store,
         holder,
         its_thread,
@@ -206,6 +215,26 @@ impl Served {
         let object = object.expect("the controller holds the row's object");
         let worker = self.holder.registry().get(&object);
         worker.expect("the object stands").load()
+    }
+
+    /// The requests the controller's admissions judged, as its admin page
+    /// tells the series its engine keeps of them: the sum of that family's
+    /// rows. An admission judges a request once, at its first attempt.
+    async fn judged(&self) -> u64 {
+        let client = http_client_builder().no_proxy().build();
+        let page = client
+            .expect("a client")
+            .get(format!("http://{}/metrics", self.admin));
+        let page = page.send().await.expect("the admin listener answers");
+        let page = page.text().await.expect("the page's text");
+        let rows = page
+            .lines()
+            .filter(|row| row.starts_with("smg_policy_admission_requests_total{"));
+        let count = |row: &str| -> u64 {
+            let count = row.rsplit(' ').next().and_then(|count| count.parse().ok());
+            count.expect("a series row ends in its count")
+        };
+        rows.map(count).sum()
     }
 
     /// Holds the controller's one thread still: its session stands, and it
@@ -527,9 +556,25 @@ async fn the_controller_places_of(
     demand: EpdDemands,
     headers: Option<&HeaderMap>,
 ) -> (Selected, Held) {
+    let inputs = PlacementInputs {
+        headers,
+        ..PlacementInputs::default()
+    };
+    the_controller_places_by(stage, inputs, items, demand).await
+}
+
+/// [`the_controller_places_held`] for a request the stage reads `inputs` of
+/// ([`select_held_of`]). The one loop of the cases that select until the
+/// controller's answer places a request.
+async fn the_controller_places_by(
+    stage: &WorkerSelectionStage,
+    inputs: PlacementInputs<'_>,
+    items: &[Vec<u8>],
+    demand: EpdDemands,
+) -> (Selected, Held) {
     let asked = async {
         loop {
-            match select_held(stage, items, demand, headers).await {
+            match select_held_of(stage, inputs, items, demand).await {
                 Ok((selected, held)) if selected.placed.0 > 0 => break (selected, held),
                 _ => tokio::time::sleep(Duration::from_millis(5)).await,
             }
@@ -789,29 +834,20 @@ fn naming_two_decode_profiles() -> PolicySpec {
 }
 
 /// Asks until the controller's answer places a request of one image whose
-/// prompt is `tokens` ([`the_controller_places_of`]), and answers that
+/// prompt is `tokens` ([`the_controller_places_by`]), and answers that
 /// selection. The stage states the prompt's size and `headers` in its ask.
 async fn the_controller_places_sized(
     stage: &WorkerSelectionStage,
     tokens: &[u32],
     headers: Option<&HeaderMap>,
 ) -> Selected {
-    let asked = async {
-        loop {
-            let inputs = PlacementInputs {
-                tokens: Some(tokens),
-                headers,
-                ..PlacementInputs::default()
-            };
-            match select_held_of(stage, inputs, &[vec![7]], one_image(None)).await {
-                Ok((selected, _let_go)) if selected.placed.0 > 0 => break selected,
-                _ => tokio::time::sleep(Duration::from_millis(5)).await,
-            }
-        }
+    let inputs = PlacementInputs {
+        tokens: Some(tokens),
+        headers,
+        ..PlacementInputs::default()
     };
-    tokio::time::timeout(WITHIN, asked)
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for a placement of the controller's"))
+    let placed = the_controller_places_by(stage, inputs, &[vec![7]], one_image(None)).await;
+    placed.0
 }
 
 /// Under a controller whose spec names a decode profile for each of two
@@ -896,10 +932,31 @@ async fn a_retry_of_an_encode_request_is_asked_of_its_controller() {
     following(&app, 3).await;
     let [_, _, decode] = told.map(|worker| worker.url().to_owned());
 
+    let on_the_one_pair = |placed: &Placed| assert_eq!(placed.url(), decode);
+    the_controller_places_a_retry(&stage, &[], on_the_one_pair).await;
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// Retries a request of [`MODEL`] whose failed attempts went to the engines
+/// `tried`, until the controller's answer places a retry, [`WITHIN`] at
+/// most, and answers that retry's pair. A retry is pinned to its retained
+/// plan's wire. Each one waits for its answer, its decode tells the
+/// controller its end, and `lands` judges that decode. A retry is the
+/// controller's where the selection series counts it under the policy value
+/// `controller`. An answer that comes behind the wait leaves its retry to
+/// the gateway's own engine, which is no fault: the case retries.
+async fn the_controller_places_a_retry(
+    stage: &WorkerSelectionStage,
+    tried: &[String],
+    lands: impl Fn(&Placed),
+) -> WorkerSelection {
     let plan = retained_plan(&[1, 2, 3]);
     let asked = async {
         loop {
             let mut ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Vllm));
+            ctx.tried = tried.to_vec();
             // The stage counts where it selects, behind its wait: each
             // poll runs under the retry's own recorder.
             let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -913,9 +970,9 @@ async fn a_retry_of_an_encode_request_is_asked_of_its_controller() {
                 polled.await.expect("a pair for the retry");
             }
             assert!(polls > 1, "the retry waited for its answer");
-            let placed = ctx.workers.as_ref().and_then(WorkerSelection::decode);
-            let placed = placed.expect("the retry's pair");
-            assert_eq!(placed.url(), decode);
+            let workers = ctx.workers.take().expect("the retry's pair");
+            let placed = workers.decode().expect("the retry's decode");
+            lands(placed);
             assert!(placed.tells_end(), "placed behind an ask");
             let counted = recorder.handle().render();
             let by_the_controller = counted.lines().any(|line| {
@@ -923,14 +980,101 @@ async fn a_retry_of_an_encode_request_is_asked_of_its_controller() {
                     && line.contains("policy=\"controller\"")
             });
             if by_the_controller {
-                break;
+                break workers;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
     tokio::time::timeout(WITHIN, asked)
         .await
-        .unwrap_or_else(|_| panic!("timed out waiting for a placement of the controller's"));
+        .unwrap_or_else(|_| panic!("timed out waiting for a placement of the controller's"))
+}
+
+/// One profile for an encode request's three sides, and an admission on
+/// the `epd` binding. The profile keeps the first worker that stands among
+/// those the request did not try. The admission writes no mode, so it is
+/// under `log-only`: the engine holds no request, and counts each request
+/// it judges. Its one line has room for far more sends on a prefill than a
+/// case makes.
+fn judging_each_request() -> PolicySpec {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy","not-tried"],"pick":"passthrough"}},
+        "admissions":{"batch":{"enabled":true,"priority":{"max":0},
+            "lines":[{"pool":"prefill","used":{"sent.requests":1},"capacity":64}],
+            "queue_timeout_ms":60000,"queue_size":8,
+            "retry_after_s":{"min":3,"max":3}}},
+        "bindings":[{"match":{"model":"*"},"plan":"epd",
+            "profiles":{"encode":"p","prefill":"p","decode":"p"},
+            "admission":"batch"}]}"#;
+    serde_json::from_str(text).expect("a policy spec")
+}
+
+/// A retry states its attempt to its controller: the number of the
+/// request's failed attempts, read off the engines it tried. The
+/// controller's spec names an admission under `log-only`, which judges a
+/// request at its first attempt alone, and the controller's admin page
+/// counts each request it judged. A first attempt is counted there. Its
+/// retry names the pair that attempt took. The spec's profile keeps the
+/// first worker that stands, so a retry that named no engine would take
+/// that pair again. The controller places every such retry on the pair it
+/// did not try and judges none of them, however many the case asks until an
+/// answer places one. A new request is judged again.
+#[tokio::test]
+async fn a_retry_states_its_attempt_to_its_controller() {
+    let document = judging_each_request();
+    let pushed = document.digest().expect("the spec's digest");
+    let served = served_under(document).await;
+    let encoder = fit(9160, WorkerType::Encode);
+    let prefills = [9161, 9162].map(|port| fit(port, WorkerType::Prefill));
+    let decodes = [9163, 9164].map(|port| fit(port, WorkerType::Decode));
+    served.tell(encoder.as_ref());
+    for worker in prefills.iter().chain(&decodes) {
+        served.tell(worker.as_ref());
+    }
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    joined(&app, 5).await;
+    let engine = app.policy_registry.engine();
+    let engine = engine.expect("the gateway's own engine");
+    let held = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", held).await;
+
+    // A first attempt: the controller judges it.
+    let first = the_controller_places(&stage).await;
+    let judged = served.judged().await;
+    assert!(judged > 0, "the controller judged the first attempt");
+
+    // Its retry names the engines of the pair that attempt took.
+    let engine_of = |url: &str| {
+        let mut told = prefills.iter().chain(&decodes);
+        let took = told.find(|worker| worker.url() == url);
+        took.expect("a worker the case told").base_url().to_owned()
+    };
+    let tried = [engine_of(&first.pair.0), engine_of(&first.pair.1)];
+    let untried = |placed: &Placed| {
+        assert_ne!(
+            placed.url(),
+            first.pair.1,
+            "the retry leaves the decode it tried"
+        );
+    };
+    let retried = the_controller_places_a_retry(&stage, &tried, untried).await;
+    let WorkerSelection::Disaggregated { prefill, .. } = &retried else {
+        panic!("a retry's selection is a pair");
+    };
+    assert_ne!(
+        prefill.url(),
+        first.pair.0,
+        "the retry leaves the prefill it tried"
+    );
+    assert_eq!(
+        served.judged().await,
+        judged,
+        "a retry is judged no second time"
+    );
+
+    // A new request is a first attempt again.
+    the_controller_places(&stage).await;
+    assert!(served.judged().await > judged, "a first attempt is judged");
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
