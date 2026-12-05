@@ -1032,7 +1032,7 @@ A `pd-pair` or an `epd` binding of such a spec can name a `shadow` for each side
 
 ### A pair beside a match on the request
 
-A binding under `pd-pair` or `epd` can state any of the four request fields.
+A binding under `pd-pair` or `epd` can state any request field but `match.uncached_tokens`.
 A host takes it where the engine runs in its own process, and the standalone service takes it too.
 `match.tenant` and `match.priority` need a host that states the fact, as under `single`.
 
@@ -1099,7 +1099,7 @@ Both pick their decode by `decode`.
   Where no binding takes that request, it asks the shadow of the first binding that names the model.
 
 - An SMG gateway states an encode request's prompt size, its headers and its caller.
-  So a binding under `epd` matches on any of the four fields there.
+  So a binding under `epd` matches on any request field but `match.uncached_tokens` there.
 
 - In the standalone service a pair's kept record and its later decode's each name the binding their own frame's facts resolve to.
   A call that states its request again names the pair's own binding.

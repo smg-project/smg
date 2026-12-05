@@ -191,7 +191,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A `pd-pair` binding in such a document, on the HTTP pair router of an SMG gateway under a controller.
   No case checks that road yet: the gateway's cases of either plan beside such a match run on its gRPC routes.
-  The stock controller takes either plan beside any of the four request fields, as a host does where the engine runs in its own process.
+  The stock controller takes either plan beside any request field but `match.uncached_tokens`, as a host does where the engine runs in its own process.
   It keeps each of a pair's two records under the binding its own frame's facts resolve to.
   `match.tenant` and `match.priority` need a host that states the fact, as on a binding of one profile.
   The stock controller states both.
