@@ -384,11 +384,11 @@ const PINS: &[Pin] = &[
         },
         copy: (1, 1),
         preprocess_calls: Calls {
-            scalar: 6038,
-            neon: 6037,
-            portable: 6037,
-            avx2: 6037,
-            avx512: 6037,
+            scalar: 23,
+            neon: 22,
+            portable: 22,
+            avx2: 22,
+            avx512: 22,
         },
         preprocess_large: 2,
         serialize_calls: 0,
@@ -401,11 +401,11 @@ const PINS: &[Pin] = &[
         },
         copy: (1, 0),
         preprocess_calls: Calls {
-            scalar: 1050,
-            neon: 1051,
-            portable: 1048,
-            avx2: 1052,
-            avx512: 1051,
+            scalar: 28,
+            neon: 29,
+            portable: 26,
+            avx2: 30,
+            avx512: 29,
         },
         preprocess_large: 0,
         serialize_calls: 0,
@@ -418,11 +418,11 @@ const PINS: &[Pin] = &[
         },
         copy: (1, 1),
         preprocess_calls: Calls {
-            scalar: 1370,
-            neon: 1371,
-            portable: 1368,
-            avx2: 1372,
-            avx512: 1371,
+            scalar: 28,
+            neon: 29,
+            portable: 26,
+            avx2: 30,
+            avx512: 29,
         },
         preprocess_large: 2,
         serialize_calls: 0,
@@ -435,11 +435,11 @@ const PINS: &[Pin] = &[
         },
         copy: (1, 0),
         preprocess_calls: Calls {
-            scalar: 1050,
-            neon: 1051,
-            portable: 1048,
-            avx2: 1052,
-            avx512: 1051,
+            scalar: 28,
+            neon: 29,
+            portable: 26,
+            avx2: 30,
+            avx512: 29,
         },
         preprocess_large: 0,
         serialize_calls: 0,
@@ -452,11 +452,11 @@ const PINS: &[Pin] = &[
         },
         copy: (1, 1),
         preprocess_calls: Calls {
-            scalar: 1429,
-            neon: 1428,
-            portable: 1428,
-            avx2: 1428,
-            avx512: 1428,
+            scalar: 22,
+            neon: 21,
+            portable: 21,
+            avx2: 21,
+            avx512: 21,
         },
         preprocess_large: 1,
         serialize_calls: 0,
@@ -647,14 +647,15 @@ fn a_clip_s_frames_allocate_what_they_allocate_today() {
 /// of its preprocess. A path's count is recorded with the other rows forced off (a
 /// host without the vector unit records the plain loops' count as it stands). On
 /// x86-64 the kernels of the resize are built once for the clip, so a frame behind
-/// the first adds a handful of calls where a kernel of its own added 2,179.
+/// the first adds a handful of calls; on the other targets every frame builds its own
+/// kernel, four calls.
 const VIDEO_FRAMES: usize = 4;
 const VIDEO_CALLS: Calls = Calls {
-    scalar: 8741,
-    neon: 8737,
-    portable: 2200,
-    avx2: 2200,
-    avx512: 2200,
+    scalar: 41,
+    neon: 37,
+    portable: 25,
+    avx2: 25,
+    avx512: 25,
 };
 const VIDEO_LARGE: usize = 4;
 
@@ -691,6 +692,30 @@ fn an_inkling_rescale_copies_no_resized_image() {
         ),
         (1, 3 * 640 * 480),
         "the rescaled preprocess allocates no copy of the resized image"
+    );
+}
+
+/// A Pillow-style resize builds the taps of an axis at once, not an output row or column at a
+/// time: it takes fewer allocations than its output has rows.
+#[test]
+fn a_pillow_resize_takes_fewer_allocations_than_its_output_has_rows() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1000, 600, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    // The first call fills what the thread keeps; the second is counted.
+    drop(resize_bicubic_pil(&image, 640, 480));
+    let resize = counted(|| resize_bicubic_pil(&image, 640, 480)).1;
+    assert!(
+        resize.calls < 480,
+        "a Pillow resize to 480 rows took {} allocations: its kernel allocates the taps an \
+         output row or column at a time",
+        resize.calls
     );
 }
 
