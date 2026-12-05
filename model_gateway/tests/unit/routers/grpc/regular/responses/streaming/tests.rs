@@ -1422,3 +1422,117 @@ fn a_streams_future_does_not_hold_its_departure() {
         "a stream's future is {held} B: it holds its departure in place (at least {in_place} B)"
     );
 }
+
+/// One turn of the tool loop as the engine streams it: a thought, a text
+/// and a server call whose arguments come in two pieces.
+fn tool_turn_frame() -> String {
+    [
+        chat_event(json!({"role":"assistant","reasoning_content":"why "}), None),
+        chat_event(json!({"reasoning_content":"so"}), None),
+        chat_event(json!({"content":"Looking"}), None),
+        chat_event(json!({"content":" up"}), None),
+        chat_event(
+            json!({"tool_calls":[{"index":0,"id":"call_server","type":"function",
+                "function":{"name":"server_tool","arguments":"{\"q\":"}}]}),
+            None,
+        ),
+        chat_event(
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}),
+            None,
+        ),
+        chat_event(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat()
+}
+
+/// A turn of the tool loop reaches the client and the stored response
+/// whole through the emitter, while the answer the loop reads keeps its
+/// thought and its calls and no text.
+#[tokio::test]
+async fn a_streamed_tool_turn_reaches_the_client_whole_and_its_answer_keeps_no_text() {
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    let (tx, mut rx) = mpsc::channel(64);
+    let answer =
+        convert_and_accumulate_stream(Body::from(tool_turn_frame()), &mut emitter, &tx, |name| {
+            name == "server_tool"
+        })
+        .await
+        .unwrap();
+    emitter.emit_terminal(None, None, &tx).await.unwrap();
+    drop(tx);
+    let events = drained_events(&mut rx).await;
+    let deltas: String = events
+        .iter()
+        .filter(|e| e["type"].as_str().is_some_and(|t| t.ends_with(".delta")))
+        .filter_map(|e| e["delta"].as_str())
+        .collect();
+    assert_eq!(deltas, "why soLooking up");
+    let output = &events.last().unwrap()["response"]["output"];
+    let kinds: Vec<&str> = output
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["reasoning", "message"], "{output}");
+    let stored = output.to_string();
+    assert!(
+        stored.contains("\"why so\"") && stored.contains("\"Looking up\""),
+        "{stored}"
+    );
+
+    let message = &answer.choices[0].message;
+    assert_eq!(message.reasoning_content.as_deref(), Some("why so"));
+    let calls = message.tool_calls.as_deref().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "call_server");
+    assert_eq!(calls[0].function.name, "server_tool");
+    assert_eq!(calls[0].function.arguments.as_deref(), Some("{\"q\":1}"));
+    assert_eq!(message.content, None, "the emitter alone holds the text");
+}
+
+/// The loop moves the thought and the call out of the answer of a streamed
+/// turn: the next request carries the thought ahead of the call, both as
+/// the engine streamed them.
+#[tokio::test]
+async fn the_next_request_carries_the_thought_and_the_call_of_a_streamed_turn() {
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    let (tx, _rx) = mpsc::channel(64);
+    let mut answer =
+        convert_and_accumulate_stream(Body::from(tool_turn_frame()), &mut emitter, &tx, |name| {
+            name == "server_tool"
+        })
+        .await
+        .unwrap();
+    let mut state = ToolLoopState::default();
+    let thought = answer
+        .choices
+        .first_mut()
+        .and_then(|choice| choice.message.reasoning_content.take());
+    state.keep_turn_thought(thought, || Some("reasoning_content"));
+    let call = take_all_tool_calls_from_chat(answer).remove(0);
+    state.record_call(
+        None,
+        call.call_id,
+        call.name,
+        call.arguments,
+        "found".to_string(),
+        openai_protocol::responses::ResponseOutputItem::new_function_tool_call(
+            "fc_server".to_string(),
+            "call_server".to_string(),
+            "server_tool".to_string(),
+            "{\"q\":1}".to_string(),
+            None,
+            "completed".to_string(),
+        ),
+    );
+    let carry = serde_json::to_value(&state.calls_to_carry).unwrap();
+    assert_eq!(carry[0]["type"], "reasoning", "{carry}");
+    assert!(carry[0].to_string().contains("\"why so\""), "{carry}");
+    assert_eq!(carry[1]["type"], "function_call", "{carry}");
+    assert_eq!(carry[1]["call_id"], "call_server");
+    assert_eq!(carry[1]["name"], "server_tool");
+    assert_eq!(carry[1]["arguments"], "{\"q\":1}");
+    assert_eq!(carry.as_array().unwrap().len(), 2, "{carry}");
+}
