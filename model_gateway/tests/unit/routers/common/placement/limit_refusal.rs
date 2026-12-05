@@ -3,14 +3,15 @@
 //! `admission-limit`, with a retry hint. Each case of an answer hands a
 //! judge the engine's answer as given and reads what the judge makes of
 //! it. The cases behind them run an engine under a limit of a spec. They
-//! read what a pair that waits for a prefill's slot is charged, and what a
-//! request over a limit in `enforce` is answered.
+//! read what a pair that waits for a prefill's slot is charged, what a
+//! request over a limit in `enforce` is answered, and that a limit leaves
+//! a plain request to one pick.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::StatusCode;
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
+    document::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec},
     engine::ADMISSION_LIMIT,
 };
 
@@ -429,6 +430,118 @@ fn a_limit_beside_a_pick_leaves_a_request_to_the_rotations_turn() {
     }
     let ends = |placed: &[(String, bool)]| placed.iter().map(|(_, end)| *end).collect::<Vec<_>>();
     assert_eq!(ends(&here), ends(&there), "as under no admission");
+    let counted = counted_as(&limited.1, "refused");
+    assert_eq!(counted, [4, 2], "one count a request passed and a refusal");
+}
+
+/// The key a route counts a request under where its placement names no
+/// routing value.
+const ROUTES_KEY: &str = "the route's own key";
+
+/// The id each request of [`turns_beside_a_listener`] states.
+const OWN_ID: &str = "conversation-1";
+
+/// A gateway of two regular workers whose engine runs the stock single
+/// document beside a place that hears leases: under `limits`, the limits
+/// of its one admission, or under no admission. The stock profile takes
+/// turns, and its binding reads a request's own id as its routing key.
+/// Ahead of it stands another model's binding under the stock
+/// `least_load`, whose scorer takes a word on each lease, so the spec
+/// takes that word of every request it places.
+fn turns_beside_a_listener(limits: Option<serde_json::Value>) -> (WorkerRegistry, PolicyRegistry) {
+    let registry = pd_registry(&[
+        ("http://w:1", WorkerType::Regular, None),
+        ("http://w:2", WorkerType::Regular, None),
+    ]);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let mut source = KeySourceSpec::default();
+    source.rid = true;
+    document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+    if let Some(limits) = limits {
+        document = limited_spec(document, limits);
+    }
+    let listener = PolicySpec::preset("least_load").expect("a stock preset");
+    document.profiles.extend(listener.profiles);
+    let mut ahead = document.bindings[0].clone();
+    ahead.matcher.model = "another-model".into();
+    ahead.profile = Some("least_load".into());
+    ahead.admission = None;
+    ahead.routing_key = None;
+    document.bindings.insert(0, ahead);
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    engine_on(&policies, spec);
+    (registry, policies)
+}
+
+/// A limit beside a stage that hears leases leaves a plain single request
+/// to one pick too. Another model's place takes a word on each lease, so
+/// every placement of the spec holds a lease and tells the engine its end.
+/// The model's own binding states a limit in `enforce` and no line: four
+/// tokens a minute. The requests the limit passes take the rotation's
+/// turns over the two workers, as the same requests do under no admission.
+///
+/// One pick reads no fact of a request, so its placement names no routing
+/// value: the route's guard counts each request under the route's own key,
+/// not under the id the binding's routing key reads. A whole decision
+/// names that id.
+///
+/// A body over the whole budget is refused for good, and a body over what
+/// is left is refused with a hint. Neither takes a turn of the list. The
+/// limit counts each request it passed once, and each refusal once.
+#[test]
+fn a_limit_beside_a_stage_that_hears_leases_places_a_request_by_one_pick() {
+    let limited = turns_beside_a_listener(Some(enforced("tokens_per_minute", 4)));
+    let free = turns_beside_a_listener(None);
+    // A placement's worker, whether it tells the engine its end, and what
+    // its guard counts under the request's own id and the route's own key.
+    let asked = |gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32| {
+        let (registry, policies) = gateway;
+        let pool = RoutingPool::GrpcPipelineRegular;
+        let inputs = PlacementInputs {
+            rid: Some(OWN_ID),
+            ..Default::default()
+        };
+        let stated = || Stated::nothing().sized(tokens);
+        select_single(registry, policies, MODEL, pool, None, inputs, stated)
+            .map(|placed| {
+                let guard = placed.guard(Some(ROUTES_KEY));
+                let under = |key: &str| placed.worker().routing_key_inflight(key);
+                let counts = (under(OWN_ID), under(ROUTES_KEY));
+                drop(guard);
+                (placed.worker().url().to_owned(), placed.tells_end(), counts)
+            })
+            .map_err(|miss| Box::new(single_failure(registry, MODEL, pool, None, miss)))
+    };
+    let (mut here, mut there) = (Vec::new(), Vec::new());
+    for (tokens, passes) in [
+        (1, true),
+        (5, false),
+        (1, true),
+        (1, true),
+        (2, false),
+        (1, true),
+    ] {
+        if passes {
+            here.push(asked(&limited, tokens).expect("the budget has room"));
+            there.push(asked(&free, tokens).expect("no limit stands"));
+        } else {
+            let Err(verdict) = asked(&limited, tokens) else {
+                panic!("a body of {tokens} is over the budget");
+            };
+            let answer = refusal(*verdict);
+            assert_eq!(hint(&answer).is_some(), tokens <= 4, "{tokens}");
+        }
+    }
+    for placed in [&here, &there] {
+        let turns: Vec<_> = placed.iter().map(|(url, ..)| url.as_str()).collect();
+        assert_ne!(turns[0], turns[1], "{turns:?}");
+        assert_eq!(turns[..2], turns[2..], "the rotation's turns: {turns:?}");
+        for (_, tells_end, counts) in placed {
+            assert!(*tells_end, "a stage of the spec hears each lease's end");
+            assert_eq!(*counts, (0, 1), "a pick names no routing value");
+        }
+    }
     let counted = counted_as(&limited.1, "refused");
     assert_eq!(counted, [4, 2], "one count a request passed and a refusal");
 }
