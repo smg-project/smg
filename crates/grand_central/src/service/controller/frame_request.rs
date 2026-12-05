@@ -150,8 +150,9 @@ impl<'a> FrameRequest<'a> {
     /// value's own place
     /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)),
     /// or the places of the request's heads
-    /// ([`Engine::states_head_places`](crate::engine::Engine::states_head_places)),
-    /// which a frame that names its profile does not state. Under any
+    /// ([`Engine::states_head_places`](crate::engine::Engine::states_head_places)).
+    /// A frame that names its profile states its heads' places where its
+    /// gateway's own document places no value by its own text. Under any
     /// other word the frame's places are not read, and the stage's own
     /// ring places the request.
     ///

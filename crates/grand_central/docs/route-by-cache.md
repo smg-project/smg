@@ -306,7 +306,8 @@ The request then has no holder, since Grand Central's own record is not read for
 
 Under `consistent_hashing`, a routing key keeps the worker that the gateway's own ring gives it.
 Under `prefix_hash`, a prompt keeps the worker of the gateway's ring too.
-The exception is [a request that names its profile](policy-spec.md#a-request-that-names-its-profile): the service's own ring places its prompt.
+So does the prompt of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile), with one exception.
+The service's own ring places a prompt that is named to `prefix_hash` under a binding whose own profile is `consistent_hashing`.
 [Run the service](service.md) has the rest of remote mode.
 
 ## Differences from the gateway's built-in `cache_aware`

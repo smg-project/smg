@@ -654,7 +654,9 @@ The `client` feature turns on `follower` and `controller` together.
 
 - That holds a pair whose two sides read the ring by the one word too, and a decode asked again.
 
-- A prompt whose request names its profile is still placed by the service's own ring.
+- A prompt whose request names its profile keeps that worker too: its frame states the places that the named profile reads.
+
+- One shape is still placed by the service's own ring: a prompt named to a `prefix_hash` profile under a binding whose own profile is the plain ring.
   Its frame states its routing key's own place alone, which a profile of the plain ring reads.
 
 - A realtime session's set-up is asked as a `single` request of its model, with the same wait.

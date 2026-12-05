@@ -30,6 +30,9 @@ const HEADS: &str = "prefix_hash";
 /// The two presets whose word for a request is a place on a lent ring.
 const WORDS: [&str; 2] = [RING, HEADS];
 
+/// The preset whose profile reads no ring: the rotation.
+const TURNS: &str = "round_robin";
+
 /// Three values of the contract: where each stands, then the place among
 /// the workers `w0`, `w1` and `w2` of its owner, and of the worker that
 /// takes it where the owner is gone. They are "session-a",
@@ -235,15 +238,17 @@ fn a_place_whose_owner_left_takes_the_next_worker_of_its_walk() {
 }
 
 /// A store under the stock preset of the prefix form with the plain
-/// ring's profile beside its own, as a served controller applies it. The
-/// one binding's own profile is `own`, and it lets a request name its
-/// profile. With it, the holder of its worker objects and the contract's
-/// three workers.
+/// ring's profile and the rotation's beside its own, as a served
+/// controller applies it. The one binding's own profile is `own`, and it
+/// lets a request name its profile. With it, the holder of its worker
+/// objects and the contract's three workers.
 fn ringed_naming(own: &str) -> (Arc<MemoryStore>, Arc<Objects<Members>>, Vec<WorkerId>) {
     let mut document = PolicySpec::preset(HEADS).expect("a preset of this build");
     document.generation = 1;
-    let plain = PolicySpec::preset(RING).expect("a preset of this build");
-    document.profiles.extend(plain.profiles);
+    for other in [RING, TURNS] {
+        let other = PolicySpec::preset(other).expect("a preset of this build");
+        document.profiles.extend(other.profiles);
+    }
     let binding = &mut document.bindings[0];
     binding.profile = Some(own.to_owned());
     binding.profile_override = Override::Allowed;
@@ -257,18 +262,22 @@ fn ringed_naming(own: &str) -> (Arc<MemoryStore>, Arc<Objects<Members>>, Vec<Wor
     (store, objects, singles)
 }
 
-/// A frame whose request names its profile is lent the ring under the
-/// value's word alone. Its gateway states a routing value's own place for
-/// such a request and no head's: it cuts a prompt's heads by its own
-/// document's word, and the named profile's may be another. So under a
-/// named profile of the plain ring the frame's place takes its owner.
-/// Under a named profile of the prefix form the place is not read, and
-/// the frame goes where the same frame with no place goes: the binding's
-/// own profile named is no other. A frame that names no profile is placed
-/// by its place under either word.
+/// A frame whose request names its profile is lent the ring by the word
+/// of the document that decides it, where the replica's own document
+/// places no routing value by its own text: its gateway cut the frame's
+/// list by the deciding document's word. So under the prefix form or a
+/// rotation in force, a named profile of the plain ring reads the frame's
+/// place as its value's, and a named profile of the prefix form as its
+/// deepest head's: the place takes its owner under either.
+///
+/// Under the plain ring in force the gateway stated the value's own place,
+/// cut by that document, and the frame is lent the ring under the value's
+/// word alone, as it was. A named profile of the plain ring reads it. A
+/// named profile of the prefix form does not, and the frame goes where
+/// the same frame with no place goes.
 #[test]
-fn a_frame_that_names_its_profile_is_lent_the_ring_by_its_values_word_alone() {
-    for own in WORDS {
+fn a_frame_that_names_its_profile_is_lent_the_ring_by_the_deciding_documents_word() {
+    for own in [RING, HEADS, TURNS] {
         let (store, objects, singles) = ringed_naming(own);
         let now = Instant::now();
         let mut asked = 0_u8;
@@ -288,8 +297,11 @@ fn a_frame_that_names_its_profile_is_lent_the_ring_by_its_values_word_alone() {
         for (place, owner, _) in KNOWN {
             let owner = Some(singles[owner]);
             assert_eq!(sent(Some(place), RING), owner, "{own}: {place:#x}");
-            assert_eq!(sent(Some(place), HEADS), by_key, "{own}: {place:#x}");
-            assert_eq!(sent(Some(place), ""), owner, "{own}: {place:#x}");
+            let by_heads = if own == RING { by_key } else { owner };
+            assert_eq!(sent(Some(place), HEADS), by_heads, "{own}: {place:#x}");
+            if own != TURNS {
+                assert_eq!(sent(Some(place), ""), owner, "{own}: {place:#x}");
+            }
         }
     }
 }

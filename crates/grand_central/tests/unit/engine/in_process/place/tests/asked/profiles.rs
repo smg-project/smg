@@ -212,32 +212,39 @@ async fn a_pairs_decode_call_states_the_name_its_placement_kept() {
     }
 }
 
-/// The stock `prefix_hash` preset with the plain ring's profile beside its
-/// own, under a binding whose own profile is `own` and that lets a request
-/// name its profile.
+/// The stock `prefix_hash` preset with the plain ring's profile and the
+/// rotation's beside its own, under a binding whose own profile is `own`
+/// and that lets a request name its profile.
 fn rings_allowed(own: &str) -> PolicySpec {
     let mut document = PolicySpec::preset("prefix_hash").expect("a built-in preset");
     document.generation = 1;
-    let plain = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
-    document.profiles.extend(plain.profiles);
+    for other in ["consistent_hashing", "round_robin"] {
+        let other = PolicySpec::preset(other).expect("a built-in preset");
+        document.profiles.extend(other.profiles);
+    }
     let binding = &mut document.bindings[0];
     binding.profile = Some(own.to_owned());
     binding.profile_override = Override::Allowed;
     document
 }
 
-/// The frame of a request that names its profile states no place of its
-/// prompt's heads. Its host cuts the heads by the word of the document in
-/// force, and the request is decided under the named profile's document,
-/// whose word may be another: a controller would walk its ring from places
-/// that profile does not read. So it is for the binding's own profile
-/// named too. A routing value's own place is stated as it was, under a
-/// document in force that places by that text. A request that names no
-/// profile is stated its heads' places.
+/// The frame of a request that names its profile states the one list of
+/// the document that decides the request, where the document in force
+/// places no routing value by its own text. Under the prefix form in
+/// force, the binding's own profile named decides as that document does:
+/// the frame states the heads an unnamed request's states. The plain ring
+/// named states the routing value's own place, and no place for a prompt
+/// that bears none. Under a rotation in force, the prefix form named
+/// states the prompt's heads and the plain ring named the value's place.
+///
+/// Under the plain ring in force every frame states the value's own
+/// place, as it did, whatever it names: a controller reads such a frame
+/// by the value's word, and a prompt named to the prefix form states no
+/// head there.
 #[tokio::test(start_paused = true)]
-async fn the_frame_of_a_request_that_names_its_profile_states_no_heads_place() {
-    // A window of nine: no ask of the case is answered.
-    let mut peer = Peer::speaking(9, 3);
+async fn the_frame_of_a_request_that_names_its_profile_states_the_deciding_documents_list() {
+    // A window of twenty: no ask of the case is answered.
+    let mut peer = Peer::speaking(20, 3);
     peer.read_hello().await;
     let keyed = [("x-smg-routing-key", "conv-1")];
     let tokens: Vec<u32> = (0..64).collect();
@@ -265,14 +272,25 @@ async fn the_frame_of_a_request_that_names_its_profile_states_no_heads_place() {
         sent.facts.expect("the request's facts").ring_positions
     };
     let text = "conv-1".len() as u64;
-    let (prefix, plain) = ("prefix_hash", "consistent_hashing");
-    assert!(!places(prefix, &(), "").is_empty(), "the prompt's heads");
+    let (prefix, plain, turns) = ("prefix_hash", "consistent_hashing", "round_robin");
+    let heads = places(prefix, &(), "");
+    assert!(!heads.is_empty(), "the prompt's heads");
     assert_eq!(places(prefix, &keyed, ""), [2_000 + text], "the key's head");
-    for name in [plain, prefix] {
-        assert!(places(prefix, &(), name).is_empty(), "{name}: no head");
-        assert!(places(prefix, &keyed, name).is_empty(), "{name}: no head");
+    // The binding's own profile, named.
+    assert_eq!(places(prefix, &(), prefix), heads, "its own: the heads");
+    assert_eq!(places(prefix, &keyed, prefix), [2_000 + text], "its own");
+    // Another document decides: its word cuts the list.
+    assert!(places(prefix, &(), plain).is_empty(), "no value, no place");
+    assert_eq!(places(prefix, &keyed, plain), [text], "the value's place");
+    assert_eq!(places(turns, &(), prefix), heads, "the named form's heads");
+    assert_eq!(places(turns, &keyed, prefix), [2_000 + text], "its head");
+    assert_eq!(places(turns, &keyed, plain), [text], "the value's place");
+    for name in ["", turns] {
+        assert!(places(turns, &keyed, name).is_empty(), "{name}: no ring");
     }
+    // The plain ring in force: the value's own place alone, as it was.
     for name in ["", plain, prefix] {
         assert_eq!(places(plain, &keyed, name), [text], "{name}: the value");
+        assert!(places(plain, &(), name).is_empty(), "{name}: no value");
     }
 }
