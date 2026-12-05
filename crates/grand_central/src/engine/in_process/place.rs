@@ -1597,12 +1597,13 @@ impl<'r, 'a> Made<'r, 'a> {
     /// such a pair are derived here, once, as every other request's are,
     /// and the lender is asked with them for each word a side reads
     /// ([`Self::words_apart`]).
-    fn stated<'w>(&'w self, spec: &'w AppliedSpec) -> Stated<'a, 'w> {
+    ///
+    /// `ring` is the ring the request lends. A request that lends none
+    /// states no place where it is made ([`RequestMaker::make`]), and asks
+    /// nothing here.
+    fn stated<'w>(&'w self, spec: &'w AppliedSpec, ring: &'a dyn LentRing) -> Stated<'a, 'w> {
         let request = self.request;
         let (model, phase) = (request.model, request.phase());
-        let Some(ring) = request.ring else {
-            return (self.keys(spec, |_, _| None), None, &[], None);
-        };
         // The two questions are asked of one lookup of the binding. Under
         // a document of two rules for one model that lookup's miss asks
         // the request's own binding.
@@ -2142,16 +2143,15 @@ fn placed_owing<'a, const RULE: bool>(
     Ok(placement)
 }
 
-impl RequestMaker for Made<'_, '_> {
-    fn model(&self) -> &str {
-        self.request.model
-    }
-
-    fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w> {
+impl<'a> Made<'_, 'a> {
+    /// [`RequestMaker::make`] behind what the request states of a lent
+    /// ring (`stated`): the request's facts and its constraints. In line
+    /// in its two callers: the making of a request that lends no ring, and
+    /// of one that lends a ring.
+    #[inline(always)]
+    fn request_of<'w>(&'w self, spec: &'w AppliedSpec, stated: Stated<'a, 'w>) -> Request<'w> {
         let request = self.request;
-        // The request's place is taken at the first making: a later one
-        // asks the ring nothing, and nothing is hashed again.
-        let (keys, ring, places, decode_places) = self.stated(spec);
+        let (keys, ring, places, decode_places) = stated;
         let session_key = keys.session.map_or(Identity::NONE, |derived| derived.key);
         self.key.set(session_key.plain);
         // The headers the document's view shows a stage, each named by its
@@ -2294,6 +2294,23 @@ impl RequestMaker for Made<'_, '_> {
                 target_worker: self.named_decode,
                 ..Constraints::default()
             },
+        }
+    }
+}
+
+impl RequestMaker for Made<'_, '_> {
+    fn model(&self) -> &str {
+        self.request.model
+    }
+
+    fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w> {
+        // The request's place is taken at the first making: a later one
+        // asks the ring nothing, and nothing is hashed again. A request
+        // that lends no ring states no place, and it is made apart from
+        // one that lends a ring: no statement of a ring meets its making.
+        match self.request.ring {
+            None => self.request_of(spec, (self.keys(spec, |_, _| None), None, &[], None)),
+            Some(ring) => self.request_of(spec, self.stated(spec, ring)),
         }
     }
 

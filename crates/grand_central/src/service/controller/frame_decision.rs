@@ -152,7 +152,7 @@ impl FrameBuffers {
     /// Asked where the answer leaves.
     pub(crate) fn answered(
         &self,
-        request: Checked,
+        request: Box<Checked>,
         decision: &Decision,
     ) -> (Vec<u8>, Option<ItemsPlaced>) {
         request.into_answer(decision, &self.placed)
