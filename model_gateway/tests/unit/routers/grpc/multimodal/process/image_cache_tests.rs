@@ -1137,6 +1137,54 @@ async fn a_pooled_buffer_is_cached_at_its_exact_length() {
     assert_eq!(replay.encoder_input.shared_allocation(), stored);
 }
 
+/// A one-image request on the per-image cache views the entry's wire
+/// allocation instead of copying it: the fill and the replay share it with
+/// the entry, and both carry the bytes of the uncached path.
+#[tokio::test]
+async fn a_one_image_request_views_the_cached_wire() {
+    let batch = MediaBatch::Images(vec![Arc::new(ImageFrame::new(
+        image::RgbImage::from_pixel(224, 224, image::Rgb([7, 21, 203])).into(),
+        Default::default(),
+        Default::default(),
+        ImageSource::InlineBytes,
+        "one".to_string(),
+    ))]);
+    let model = "qwen3_vl";
+    let (mut components, _, _) = setup(true, false);
+    let config = MultimodalModelConfig::new(
+        serde_json::json!({"model_type": model, "image_token_id": 100}),
+        PreProcessorConfig::default(),
+        None,
+    );
+    let registry = Arc::clone(&components.model_registry);
+    let spec = registry
+        .lookup(&ModelMetadata {
+            model_id: model,
+            tokenizer: &NoTokenizer,
+            config: &config.config,
+        })
+        .unwrap();
+    // Not the batch cache's dtype: one image takes the per-image cache.
+    let wire = Some(EncoderDtype::Float16);
+    let ctx = context(&components, &config, spec, model, model, wire, None);
+    let uncached = preprocess_batch(&batch, &ctx, None).await.unwrap();
+    components.pixel_cache = Some(Arc::new(PixelCache::new(64 << 20)));
+    let ctx = context(&components, &config, spec, model, model, wire, None);
+
+    let fill = preprocess_modality(&batch, &ctx).await.unwrap();
+    let replay = preprocess_modality(&batch, &ctx).await.unwrap();
+    let stored = fill.encoder_input.shared_allocation();
+    assert!(stored.is_some(), "the fill views the entry's allocation");
+    let len = uncached.encoder_input.nbytes();
+    assert_eq!(stored.map(|(_, capacity)| capacity), Some(len));
+    assert_eq!(replay.encoder_input.shared_allocation(), stored);
+    let expected = uncached.encoder_input.write_as(EncoderDtype::Float16);
+    for output in [fill, replay] {
+        let bytes = output.encoder_input.write_as(EncoderDtype::Float16);
+        assert_eq!(bytes, expected);
+    }
+}
+
 /// Keep newly computed images when an overlapping request cannot replace its old backing.
 #[tokio::test]
 async fn bf16_recompute_caches_misses_without_replacing_a_partial_backing() {

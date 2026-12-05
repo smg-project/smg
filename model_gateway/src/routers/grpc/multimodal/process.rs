@@ -13,11 +13,11 @@ use futures::{
 };
 use llm_multimodal::{
     vision::processor::{with_video_memory_reservation, VideoMemoryReservation},
-    AsyncMultiModalTracker, AudioClip, EncoderDtype, EncoderFieldLayouts, FrameSampling,
-    ImageFrame, MediaConnector, MediaItemInfo, Modality, ModelMetadata, ModelProcessorSpec,
-    PlaceholderRange, PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement,
-    TrackedMedia, TrackerOutput, TransformError, TransparencyPolicy, VideoClip, VideoClipOptions,
-    VisionPreProcessor,
+    AsyncMultiModalTracker, AudioClip, EncoderDtype, EncoderFieldLayouts, EncoderInput,
+    FrameSampling, ImageFrame, MediaConnector, MediaItemInfo, Modality, ModelMetadata,
+    ModelProcessorSpec, PlaceholderRange, PreProcessorConfig, PreprocessedEncoderInputs,
+    PromptReplacement, TrackedMedia, TrackerOutput, TransformError, TransparencyPolicy, VideoClip,
+    VideoClipOptions, VisionPreProcessor,
 };
 use llm_tokenizer::TokenizerTrait;
 use openai_protocol::worker::RuntimeType;
@@ -1274,7 +1274,7 @@ async fn preprocess_image_cached(
     }
     Metrics::record_mm_pixel_cache_lookup(&model_id, false);
 
-    let preprocessed = preprocess_image_batch(
+    let mut preprocessed = preprocess_image_batch(
         &model_id,
         vision_processors,
         std::slice::from_ref(&image),
@@ -1284,7 +1284,18 @@ async fn preprocess_image_cached(
     // The entry is the form the request is sent in: the wire bytes when a
     // dtype was resolved (twice the neutral bytes at the half widths, four
     // times at float32, against the same budget), so a hit skips the write
-    // pass; the neutral patches otherwise.
+    // pass; the neutral patches otherwise. Shared, the wire is viewed by
+    // the request rather than copied for it, hit or miss. A pooled buffer's
+    // class can be larger than its bytes, so the wire is shrunk to its exact
+    // length first (in place, by the allocator) and the shared entry is
+    // charged by its length, as an owned one is. An allocation that fills
+    // the budget leaves no room for its entry: it stays owned.
+    if let EncoderInput::Wire { bytes, .. } = &mut preprocessed.encoder_input {
+        bytes.shrink_to_fit();
+    }
+    preprocessed
+        .encoder_input
+        .share_wire(cache.max_bytes().saturating_sub(1));
     let cached = Arc::new(CachedPreprocessedItem { preprocessed });
     cache.insert(key, cached.clone());
     Ok(cached)
