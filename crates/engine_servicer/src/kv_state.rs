@@ -19,20 +19,22 @@
 //! at block size 16 on the main lane and about 100 bytes on a group lane
 //! (no tokens); nothing is kept per relayed batch.
 //!
-//! A snapshot ([`LiveState::snapshot`]) is one pass over the entries that
-//! clones the per-block `Arc`s. The relay takes it under its lock together
+//! A snapshot is one pass over the entries that clones the per-block `Arc`s.
+//! The relay cuts it ([`LiveState::begin_snapshot`]) under its lock together
 //! with the sequence the state is current through, so the cut is atomic:
 //! every batch up to that sequence is in it and every later one reaches the
-//! subscriber through the live channel afterwards. Everything else, the
+//! subscriber through the live channel afterwards. The pass itself runs in
+//! steps ([`LiveState::copy_snapshot`]), each a short hold of the lock; a
+//! slot changed before a step reaches it is copied as it stood at the cut,
+//! so the copy is exactly the state at the cut. Everything else, the
 //! parent-first order, the run merging and the batch protos, happens outside
-//! the lock in [`SnapshotChunks`] as the subscriber's stream is polled, so a
-//! slow snapshot reader never holds up the publisher task or any other
-//! subscriber. Each rank keeps its entries in a dense slot vector in store
-//! order under a hash index, so the pass is a sequential scan whose `Arc`
-//! clones follow the records' allocation order: tens of milliseconds for a
-//! pool of several hundred thousand blocks in a release build, which is the
-//! worst live latency another subscriber sees while a snapshot is taken;
-//! the ordering pass and the chunk encoding that follow run off the lock.
+//! the lock in [`SnapshotChunks`], so a slow snapshot reader never holds up
+//! the publisher task or any other subscriber. Each rank keeps its entries in
+//! a dense slot vector in store order under a hash index, so the pass is a
+//! sequential scan whose `Arc` clones follow the records' allocation order:
+//! tens of milliseconds for a pool of several hundred thousand blocks in a
+//! release build, about a millisecond per step of 16k slots, which is the
+//! worst live latency another subscriber sees while a snapshot is copied.
 //!
 //! Each rank's chunks carry consecutive sequence numbers ending at the
 //! sequence that rank's record was taken at ([`RankCut`]; every publisher
@@ -164,6 +166,7 @@ fn varint_len(value: u64) -> usize {
     ((70 - u64::leading_zeros(value | 1)) / 7) as usize
 }
 
+#[derive(Clone)]
 struct Entry {
     block: Arc<LiveBlock>,
     copies: u32,
@@ -187,6 +190,18 @@ struct RankBlocks {
     index: HashMap<BlockKey, u32>,
     free: Vec<u32>,
     live: usize,
+    /// The stepped snapshots still copying this rank (see [`SnapshotCopy`]).
+    copying: Vec<CopyLog>,
+}
+
+/// The slots `next..len` (`len` at the cut) one stepped snapshot still owes
+/// of a rank.
+struct CopyLog {
+    id: u64,
+    next: usize,
+    len: usize,
+    /// A slot changed before the copy reached it: its value at the cut.
+    saved: HashMap<u32, Option<Entry>>,
 }
 
 impl RankBlocks {
@@ -205,13 +220,32 @@ impl RankBlocks {
 
     fn get_mut(&mut self, key: BlockKey) -> Option<&mut Entry> {
         let slot = *self.index.get(&key)?;
+        self.keep_for_copies(slot);
         self.slots[slot as usize].as_mut()
+    }
+
+    /// Keep `slot` as it stands for every copy yet to reach it, unless an
+    /// earlier change already kept it: what is kept is its value at the cut.
+    fn keep_for_copies(&mut self, slot: u32) {
+        let at = slot as usize;
+        for log in &mut self.copying {
+            if (log.next..log.len).contains(&at) {
+                log.saved
+                    .entry(slot)
+                    .or_insert_with(|| self.slots[at].clone());
+            }
+        }
+    }
+
+    fn has_copy(&self, id: u64) -> bool {
+        self.copying.iter().any(|log| log.id == id)
     }
 
     /// Store a block the rank does not hold on that tier and lane.
     fn insert(&mut self, key: BlockKey, entry: Entry) {
         let slot = match self.free.pop() {
             Some(slot) => {
+                self.keep_for_copies(slot);
                 self.slots[slot as usize] = Some(entry);
                 slot
             }
@@ -226,6 +260,7 @@ impl RankBlocks {
 
     fn remove(&mut self, key: BlockKey) -> Option<Entry> {
         let slot = self.index.remove(&key)?;
+        self.keep_for_copies(slot);
         let entry = self.slots[slot as usize].take();
         if entry.is_some() {
             self.free.push(slot);
@@ -268,6 +303,10 @@ pub struct LiveState {
     /// Live physical copies over all ranks and tiers.
     blocks: u64,
     counts: StateCounts,
+    /// Ranks cleared while a stepped snapshot still copies them.
+    detached: Vec<(Option<i32>, RankBlocks)>,
+    /// The last stepped snapshot's id.
+    copy_id: u64,
 }
 
 /// The tier a store or removal names, as the gateway reads it: `tier` when
@@ -413,13 +452,24 @@ impl LiveState {
         if let Some(blocks) = self.ranks.remove(&rank) {
             let copies: u64 = blocks.iter().map(|entry| u64::from(entry.copies)).sum();
             self.blocks -= copies;
+            self.detach(rank, blocks);
         }
         self.counts.cleared += 1;
     }
 
+    /// Keep a removed rank's blocks while a stepped snapshot still copies
+    /// them.
+    fn detach(&mut self, rank: Option<i32>, blocks: RankBlocks) {
+        if !blocks.copying.is_empty() {
+            self.detached.push((rank, blocks));
+        }
+    }
+
     /// Forget everything: the publisher started over.
     pub fn clear(&mut self) {
-        self.ranks.clear();
+        for (rank, blocks) in std::mem::take(&mut self.ranks) {
+            self.detach(rank, blocks);
+        }
         self.groups.clear();
         self.last_tail = None;
         self.blocks = 0;
@@ -466,8 +516,8 @@ impl LiveState {
     }
 
     /// The live set as it stands: the per-block records shared, nothing
-    /// copied. One pass over the entries; the caller orders and encodes it
-    /// outside the lock with [`SnapshotChunks::new`].
+    /// copied. One pass over the entries in one go; the relay copies in
+    /// steps ([`Self::begin_snapshot`]).
     pub fn snapshot(&self) -> Snapshot {
         let ranks = self
             .ranks
@@ -484,6 +534,172 @@ impl LiveState {
             .collect();
         Snapshot {
             ranks,
+            blocks: self.blocks,
+        }
+    }
+
+    /// A snapshot cut now, for [`Self::copy_snapshot`] to copy in steps.
+    /// Copies nothing: the cut only notes, per rank, the slots it owes.
+    pub(crate) fn begin_snapshot(&mut self) -> SnapshotCopy {
+        self.copy_id += 1;
+        let id = self.copy_id;
+        let mut ranks = Vec::new();
+        for (rank, blocks) in &mut self.ranks {
+            if blocks.is_empty() {
+                continue;
+            }
+            blocks.copying.push(CopyLog {
+                id,
+                next: 0,
+                len: blocks.slots.len(),
+                saved: HashMap::new(),
+            });
+            ranks.push((*rank, Vec::with_capacity(blocks.len())));
+        }
+        SnapshotCopy {
+            id,
+            ranks,
+            at: 0,
+            blocks: self.blocks,
+        }
+    }
+
+    /// Copy up to `slots` more slots of `copy` (at least one); whether it is
+    /// complete, and what the state kept for copies and no longer needs, for
+    /// the caller to drop outside its lock.
+    pub(crate) fn copy_snapshot(
+        &mut self,
+        copy: &mut SnapshotCopy,
+        slots: usize,
+    ) -> (bool, Retired) {
+        let mut retired = Retired::default();
+        let mut budget = slots.max(1);
+        while budget > 0 {
+            let Some((rank, out)) = copy.ranks.get_mut(copy.at) else {
+                break;
+            };
+            let rank = *rank;
+            let live = self
+                .ranks
+                .get(&rank)
+                .is_some_and(|blocks| blocks.has_copy(copy.id));
+            // A rank cleared since the cut is copied from where it was kept.
+            let blocks = if live {
+                self.ranks.get_mut(&rank)
+            } else {
+                self.detached
+                    .iter_mut()
+                    .find(|(detached, blocks)| *detached == rank && blocks.has_copy(copy.id))
+                    .map(|(_, blocks)| blocks)
+            };
+            let Some(RankBlocks { slots, copying, .. }) = blocks else {
+                copy.at += 1;
+                continue;
+            };
+            let Some(index) = copying.iter().position(|log| log.id == copy.id) else {
+                copy.at += 1;
+                continue;
+            };
+            let log = &mut copying[index];
+            let end = log.len.min(log.next.saturating_add(budget));
+            for (at, slot) in slots.iter().enumerate().take(end).skip(log.next) {
+                let saved = if log.saved.is_empty() {
+                    None
+                } else {
+                    u32::try_from(at).ok().and_then(|at| log.saved.remove(&at))
+                };
+                let entry = match saved {
+                    Some(at_cut) => at_cut,
+                    None => slot.clone(),
+                };
+                if let Some(entry) = entry {
+                    out.push(SnapshotEntry {
+                        block: entry.block,
+                        copies: entry.copies,
+                    });
+                }
+            }
+            budget -= end - log.next;
+            log.next = end;
+            if end == log.len {
+                retired.logs.push(copying.swap_remove(index));
+                self.retire_detached(&mut retired);
+                copy.at += 1;
+            }
+        }
+        (copy.at >= copy.ranks.len(), retired)
+    }
+
+    /// Move the ranks kept aside that no copy needs any more into `retired`.
+    fn retire_detached(&mut self, retired: &mut Retired) {
+        let mut at = 0;
+        while at < self.detached.len() {
+            if self.detached[at].1.copying.is_empty() {
+                retired.ranks.push(self.detached.swap_remove(at).1);
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    /// Release what the state keeps for `copy`, which will not be
+    /// finished; returned for the caller to drop outside its lock.
+    pub(crate) fn abandon_snapshot(&mut self, copy: &SnapshotCopy) -> Retired {
+        let mut retired = Retired::default();
+        for blocks in self
+            .ranks
+            .values_mut()
+            .chain(self.detached.iter_mut().map(|(_, blocks)| blocks))
+        {
+            if let Some(index) = blocks.copying.iter().position(|log| log.id == copy.id) {
+                retired.logs.push(blocks.copying.swap_remove(index));
+            }
+        }
+        self.retire_detached(&mut retired);
+        retired
+    }
+
+    /// Stepped copies the state still keeps slots for, over every rank.
+    #[cfg(test)]
+    pub(crate) fn copies_in_flight(&self) -> usize {
+        self.ranks
+            .values()
+            .chain(self.detached.iter().map(|(_, blocks)| blocks))
+            .map(|blocks| blocks.copying.len())
+            .sum()
+    }
+}
+
+/// What the state kept for stepped copies and released: dropping it frees
+/// the slots and blocks, which can be a whole rank's.
+#[derive(Default)]
+#[must_use = "drop it after releasing the lock the state is under"]
+pub(crate) struct Retired {
+    logs: Vec<CopyLog>,
+    ranks: Vec<RankBlocks>,
+}
+
+/// A snapshot cut by [`LiveState::begin_snapshot`] and being copied in
+/// steps.
+pub(crate) struct SnapshotCopy {
+    id: u64,
+    /// Per rank holding blocks at the cut, in rank order: what is copied.
+    ranks: Vec<(Option<i32>, Vec<SnapshotEntry>)>,
+    /// The rank being copied.
+    at: usize,
+    /// Physical copies over all ranks at the cut.
+    blocks: u64,
+}
+
+impl SnapshotCopy {
+    /// The snapshot, once [`LiveState::copy_snapshot`] said it is complete.
+    pub(crate) fn finish(self) -> Snapshot {
+        Snapshot {
+            ranks: self
+                .ranks
+                .into_iter()
+                .filter(|(_, entries)| !entries.is_empty())
+                .collect(),
             blocks: self.blocks,
         }
     }
@@ -654,11 +870,17 @@ impl SnapshotChunks {
 
     /// The next chunk, or `None` once all `count` have been produced.
     pub(crate) fn next_chunk(&mut self) -> Option<common::KvEventBatch> {
-        if self.next >= self.count {
+        let chunk = self.chunk(self.next)?;
+        self.next += 1;
+        Some(chunk)
+    }
+
+    /// Chunk `index`, or `None` past the last: for readers that share one
+    /// set of chunks, each at its own place.
+    pub(crate) fn chunk(&self, index: u32) -> Option<common::KvEventBatch> {
+        if index >= self.count {
             return None;
         }
-        let index = self.next;
-        self.next += 1;
         let (dp_rank, sequence_number, unknown_before) = self.stamps[index as usize];
         let mut events = Vec::new();
         if index == 0 {
