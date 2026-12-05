@@ -877,13 +877,15 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 
 | The spec writes | A request pays |
 |---|---|
-| Neither the match nor a line that reads the new term | Nothing. |
-| The match, on the index's road, under a profile that reads holders | One lookup more: about 1,500 instructions at 8 workers, for prompts of 1,024 to 2,048 tokens. The prompt's hashes are made once a decision. |
-| The match, under a profile that reads no holders | The hashes too: about 9,200 instructions at that size, on the index's road. |
-| The match, under the record of sent prefixes or a tree that the host lends | One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
-| The line's new term alone | A held band's request: its binding's naming, earlier. Any other request: nothing. |
+| Neither the match nor a line that reads the new term | A single request 7 instructions at the most, a pair 6 to 9, an encode request 20 to 27: each copy of the request's facts moves the new field. |
+| The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
+| The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
+| The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
+| The line's new term alone | Proposed. A held band's request: its binding's naming, earlier. Any other request: nothing. |
 
-The numbers are the parts of one run of the crate's bench on main.
+The two rows of a match on the index's road are counted: cells of the crate's bench, by the placing call with one caller.
+By function, the lookup reads 2,757 instructions at 8 workers and 5,026 at 64, and the prompt's hashes 7,349.
+The other numbers are the parts of one run on main.
 A prompt's block hashes cost about five instructions a token, so a naming grows with the read depth.
 
 **Two orders of building were weighed.**
@@ -1421,7 +1423,13 @@ Log lines come at an edge, and none at a request:
 - **A request's size, as proposed.**
   A request of a held band takes its binding's naming of holders ahead of the lines, on a line that reads the new term.
   Any other request pays nothing new.
-  A match by the estimate takes one lookup more for every request of its spec.
+
+- **A match by the estimate, as built.**
+  A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.
+  [One fact, three readers](#one-fact-three-readers) counts what that costs.
+
+- **A spec without the field** pays for the fact's room alone: a single request 7 instructions at the most, a pair 6 to 9, an encode request 20 to 27.
+  A pair's and an encode request's decision copy the request's facts several times, and each copy moves the new field.
 
 - **The price of depth.**
   A prompt's block hashes cost about five instructions a token, by the parts of one run of the crate's bench.
