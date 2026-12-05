@@ -3171,6 +3171,167 @@ async fn a_blocked_input_refuses_add_requests_past_the_byte_bound() {
     assert_eq!(adds, ["req-large", "req-small"], "{seen:?}");
 }
 
+/// An input that accepts every frame inside its window, but slower than the
+/// adds come, refuses past the byte bound: the oldest waiting add has waited
+/// a whole window although no single write did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
+    const PADDING: usize = 6;
+    // A window of its own, wide enough that no 64 MiB write nears it on a
+    // loaded host.
+    const WINDOW: Duration = Duration::from_millis(600);
+    let (client, mut engine, _ns) = connect().await;
+    client.set_send_timeout(WINDOW);
+    client.set_input_queue_limit(usize::MAX, 1 << 20);
+    for _ in 0..PADDING {
+        let (request, aux) = large_request("slow-padding");
+        client
+            .inner
+            .queue_frame(
+                &EngineId::from_engine_index(0),
+                VllmProtocol::add_frame(),
+                encode_msgpack(&request).unwrap(),
+                aux,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    // Each frame is read within half a window of the last: no write stalls a
+    // whole window, while the padding keeps the add behind waiting for several
+    // windows.
+    #[expect(clippy::disallowed_methods, reason = "the reader is awaited below")]
+    let reader = tokio::spawn(async move {
+        for _ in 0..=PADDING {
+            engine.recv().await.unwrap();
+            tokio::time::sleep(WINDOW / 2).await;
+        }
+        engine
+    });
+    // Neither add passes the bound alone; together they do.
+    let behind = client.submit_with_aux(
+        request_for("req-behind", 0),
+        vec![Bytes::from(vec![0u8; 512 << 10])],
+    );
+    let (behind, big) = tokio::join!(behind, async {
+        // Until the add behind has waited a whole window in the queue, while
+        // the write in progress has not: only the new check is tripped.
+        let deadline = std::time::Instant::now() + 10 * WINDOW;
+        loop {
+            let oldest = client.inner.waiting_since.lock().front().copied();
+            if oldest.is_some_and(|since| since.elapsed() >= WINDOW) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the add behind never waited a window: {oldest:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let writing = *client.inner.writing_since.lock();
+        assert!(
+            writing.is_none_or(|since| since.elapsed() < WINDOW),
+            "a single write stalled a window, which the old check already refuses on"
+        );
+        let started = std::time::Instant::now();
+        let result = client
+            .submit_with_aux(
+                request_for("req-big", 0),
+                vec![Bytes::from(vec![0u8; 768 << 10])],
+            )
+            .await;
+        (result, started.elapsed())
+    });
+    let error = behind.err().expect("the add waits behind the padding");
+    assert!(
+        matches!(error, Error::EngineInputBlocked { .. }),
+        "{error:?}"
+    );
+    let (big, waited) = big;
+    let error = big.err().expect("the waiting payload would pass the bound");
+    assert!(matches!(error, Error::EngineInputFull { .. }), "{error:?}");
+    assert!(
+        waited < WINDOW / 2,
+        "refused at once, not after a window: {waited:?}"
+    );
+    assert!(
+        client.inner.refused.load(Ordering::Acquire) >= 1,
+        "the refusal opened an episode"
+    );
+    // The padding writes that complete while the add behind still waits a
+    // window do not end the episode. Read in this order, an ended episode
+    // with that add still waiting is never seen unless a write ended it.
+    let deadline = std::time::Instant::now() + 20 * WINDOW;
+    loop {
+        let refused = client.inner.refused.load(Ordering::Acquire);
+        let oldest = client.inner.waiting_since.lock().front().copied();
+        let Some(since) = oldest else {
+            break;
+        };
+        assert!(
+            refused > 0 || since.elapsed() < WINDOW,
+            "a write ended the episode while the add behind still waited a window"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the add behind never left the queue"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(client.is_alive());
+    drop(reader.await.unwrap());
+    // Drained, with no add waiting: the writer ends the episode.
+    let deadline = std::time::Instant::now() + 10 * WINDOW;
+    while client.inner.refused.load(Ordering::Acquire) != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the episode never ended after the input drained"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Once the input writer died at the death window, the counted frames it
+/// never took are no queue of a blocked engine: a typed frame is refused
+/// with the client closed, not with the input full.
+#[tokio::test]
+async fn a_typed_frame_after_the_writer_died_reports_the_client_closed() {
+    let (client, engine, _ns) = connect().await;
+    client.set_send_timeout(Duration::from_millis(10));
+    client.set_input_queue_limit(1, 1);
+    client.set_input_death_timeout(Duration::from_millis(20));
+    let credit = client.inner.reserve_input(1).await;
+    let id = EngineId::from_engine_index(0);
+    for _ in 0..2 {
+        client
+            .inner
+            .queue_frame(
+                &id,
+                Bytes::from_static(b"x"),
+                vec![0; 4],
+                vec![],
+                None,
+                Some(4),
+            )
+            .unwrap();
+    }
+    tokio::time::timeout(TIMEOUT, async {
+        while !client.inner.input_tx.is_closed() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the writer dies at its death window");
+    // The frame it never took has waited past the send window.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let error = client
+        .send_typed(&id, Bytes::from_static(b"x"), vec![0; 4], vec![])
+        .await
+        .expect_err("the writer is gone");
+    assert!(matches!(error, Error::ClientClosed { .. }), "{error:?}");
+    drop((credit, engine));
+}
+
 /// The silence watchdog counts from the moment work became in flight when
 /// no output came since: a request registered just before its tick, whose
 /// first output takes longer than the tick's remainder, is served, not
