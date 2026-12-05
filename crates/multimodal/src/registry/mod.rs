@@ -2,6 +2,7 @@ mod deepseek_v41;
 mod dots_ocr;
 mod gemma4;
 mod glm53_flash;
+mod hunyuan_vl;
 mod inkling;
 mod inkling2;
 mod kimi_k25;
@@ -28,6 +29,7 @@ pub use deepseek_v41::DEEPSEEK_V41_IMAGE_PLACEHOLDER;
 use dots_ocr::DotsOcrSpec;
 use gemma4::Gemma4Spec;
 use glm53_flash::Glm53FlashSpec;
+use hunyuan_vl::HunyuanVlSpec;
 use inkling::InklingSpec;
 use inkling2::Inkling2Spec;
 use kimi_k25::KimiK25VisionSpec;
@@ -68,6 +70,8 @@ impl ModelRegistry {
                 // Gemma 4 matches its own model_type / id only.
                 LazySpec::new(|| Box::new(Gemma4Spec)),
                 LazySpec::new(|| Box::new(Glm53FlashSpec)),
+                // hunyuan_vl matches its own model_type only.
+                LazySpec::new(|| Box::new(HunyuanVlSpec)),
                 LazySpec::new(|| Box::new(Inkling2Spec)),
                 LazySpec::new(|| Box::new(InklingSpec)),
                 // Kimi-K3 must be registered before Kimi-K2.5: the two families
@@ -376,6 +380,13 @@ mod tests {
                 "dots_ocr",
                 "dots_ocr",
                 "qwen2-vl",
+                None,
+            ),
+            (
+                "/models/checkpoint",
+                "hunyuan_vl",
+                "hunyuan_vl",
+                "hunyuan_vl",
                 None,
             ),
             // A LLaVA config under an id that names a LLaVA-NeXT release.
