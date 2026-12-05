@@ -853,13 +853,19 @@ fn check_callers(bindings: &[BindingSpec], callers: &dyn Callers) -> Result<(), 
 /// (`match.prompt_tokens`, `match.header`, and under a host that states
 /// the fact `match.tenant`, `match.priority` and `match.uncached_tokens`).
 /// A field its host does not state is refused by its own name
-/// ([`check_matcher`]), ahead of what stands beside a match.
+/// ([`check_matcher`]), ahead of what stands beside a match. So is the
+/// estimate on a binding of a plan that does not take it: the field counts
+/// where the build holds it for its binding ([`estimate_lacks`]), and a
+/// document whose one such field is refused reads that refusal, not one
+/// of what stands beside a match on an earlier binding.
 fn matches_requests(bindings: &[BindingSpec], stated: Stated) -> bool {
-    let mut matchers = bindings.iter().map(|binding| &binding.matcher);
-    matchers.any(|m| {
+    bindings.iter().any(|binding| {
+        let m = &binding.matcher;
         let tenant = stated.tenants && m.tenant.is_some();
         let priority = stated.priorities && m.priority.is_some();
-        let estimate = stated.estimates && m.uncached_tokens.is_some();
+        let plan = binding.plan.unwrap_or_default();
+        let estimate =
+            m.uncached_tokens.is_some() && estimate_lacks(stated.estimates, plan).is_none();
         m.prompt_tokens.is_some() || m.header.is_some() || tenant || priority || estimate
     })
 }

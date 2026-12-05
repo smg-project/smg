@@ -1037,8 +1037,9 @@ impl StageRegistry {
 
     /// The catalog of a host whose requests the engine takes their
     /// estimated uncached tokens of itself: a request's size less the
-    /// deepest prefix of its prompt that the host's record says a worker
-    /// of its list holds. The placing calls make each request themselves
+    /// deepest prefix of its prompt that a worker of its list holds by
+    /// the model's index of cache events. The placing calls make each
+    /// request themselves
     /// and take the estimate ahead of the request's binding, once a call,
     /// from the list the request is lent. So their sum says the word
     /// ([`Self::asking_by_placing_calls`]), and no host says it by itself:

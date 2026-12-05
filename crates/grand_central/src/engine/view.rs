@@ -1384,18 +1384,18 @@ pub struct RequestFacts<'a> {
     /// [`Self::ring_positions`] and `None` here. In-process only: no
     /// frame carries it.
     pub decode_ring_positions: Option<&'a [u64]>,
-    /// The leading blocks of the prompt that the host's record says a
-    /// worker of the request's list holds, the deepest such prefix and as
-    /// deep as the request's block hashes read, each block
+    /// The leading blocks of the prompt that a worker of the request's
+    /// list holds by the model's index of cache events, the deepest such
+    /// prefix and as deep as the request's block hashes read, each block
     /// [`Self::block_size`] tokens. What the request's estimated uncached
     /// tokens take off its size ([`Self::uncached_tokens`]). The engine's
     /// own placing call states it, once a call, under a document a binding
     /// of which matches by that estimate (`match.uncached_tokens`). `0`
     /// under every other document, for a request no call of the engine
-    /// made, and where the record names no worker for the prompt. A count
-    /// of blocks, since it fills the two bytes the facts had spare: a
-    /// count of tokens would grow them. In-process only: no frame carries
-    /// it.
+    /// made, and where the index names no worker of the list for the
+    /// prompt. A count of blocks, since it fills the two bytes the facts
+    /// had spare: a count of tokens would grow them. In-process only: no
+    /// frame carries it.
     pub(crate) held_blocks: u16,
 }
 
@@ -1453,14 +1453,14 @@ impl<'a> RequestFacts<'a> {
     }
 
     /// The request's estimated uncached tokens: its size
-    /// ([`Self::prompt_size`]) less the deepest prefix of it that the
-    /// host's record says a worker of the request's list holds
-    /// ([`Self::held_blocks`], each block [`Self::block_size`] tokens, as
-    /// the placing call that states them counted). An estimate, taken
-    /// ahead of the answer and once a call. The whole prompt where no
-    /// estimate was taken and where the record names no worker for the
-    /// prompt. A binding's match is its one reader
-    /// (`match.uncached_tokens`).
+    /// ([`Self::prompt_size`]) less the deepest prefix of it that a
+    /// worker of the request's list holds by the model's index of cache
+    /// events ([`Self::held_blocks`], each block [`Self::block_size`]
+    /// tokens, as the placing call that states them counted). An
+    /// estimate, taken ahead of the answer and once a call. The whole
+    /// prompt where no estimate was taken and where the index names no
+    /// worker of the list for the prompt. A binding's match is its one
+    /// reader (`match.uncached_tokens`).
     #[inline]
     pub(crate) fn uncached_tokens(&self) -> u32 {
         let held = u32::from(self.held_blocks).saturating_mul(self.block_size);
