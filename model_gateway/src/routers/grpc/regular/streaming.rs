@@ -943,7 +943,20 @@ impl StreamingProcessor {
             dispatch_wait,
             prompt_text,
         );
-        stream.read_engine(&mut grpc_stream).await?;
+        if let Err(failure) = stream.read_engine(&mut grpc_stream).await {
+            // A read that failed behind the engine's end (the send of the
+            // last frame to a client that left) holds the stream's whole
+            // usage: the reservation is settled with it before the failure
+            // is returned, as behind a failed terminal send. A choice that
+            // only the gateway's own stop closed leaves the failed read as
+            // it was: its engine may still generate, and the unmarked drop
+            // of the stream is its abort.
+            if stream.engine_ended() {
+                stream.release_engine(grpc_stream, metrics_labels::ENDPOINT_CHAT);
+                stream.settle_and_record(reservation, true).await;
+            }
+            return Err(failure);
+        }
         // The stream's verdict, before the engine side is released.
         let client_left = grpc_stream.client_left();
         stream.release_engine(grpc_stream, metrics_labels::ENDPOINT_CHAT);
@@ -3021,7 +3034,17 @@ impl StreamingProcessor {
             dispatch_wait,
         )?;
         stream.send_message_start().await?;
-        stream.read_engine(&mut grpc_stream).await?;
+        if let Err(failure) = stream.read_engine(&mut grpc_stream).await {
+            // A read that failed behind the engine's `Complete` (the send
+            // of the message's end to a client that left) holds the
+            // engine's counts: the reservation is settled with them before
+            // the failure is returned, as behind a failed terminal send.
+            if stream.saw_complete {
+                stream.release_engine(grpc_stream);
+                stream.settle_and_record(reservation, true).await;
+            }
+            return Err(failure);
+        }
         // The stream's verdict, before the engine side is released.
         let client_left = grpc_stream.client_left();
         stream.release_engine(grpc_stream);
@@ -5114,6 +5137,12 @@ impl<'a> ChatStream<'a> {
             .iter()
             .filter(|choice| choice.prompt_tokens.is_some())
             .count() as u32
+    }
+
+    /// Whether the engine ended every expected choice itself: each one's
+    /// `Complete` came, so nothing is left for it to generate.
+    fn engine_ended(&self) -> bool {
+        self.choices.iter().all(|choice| choice.completed)
     }
 
     /// The counters once, for the usage chunk, the settlement and the

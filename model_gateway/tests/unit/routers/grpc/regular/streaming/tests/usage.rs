@@ -1925,6 +1925,173 @@ async fn a_messages_stream_whose_client_left_before_the_terminal_sends_settles_t
     assert_eq!(backend.closes(), 0);
 }
 
+/// The same for a Messages stream a table reads: the reader ends the
+/// message at the engine's `Complete`, inside the read, so the send that
+/// fails on the closed sender is the read's own. The engine's counts are
+/// settled before that failure is returned, as behind a failed terminal
+/// send.
+#[tokio::test]
+async fn a_table_read_messages_stream_whose_client_left_before_the_engines_end_settles_the_engines_counts(
+) {
+    let (release, gate) = oneshot::channel();
+    let mut frames = choice_frames(0, &["hi"], SETTLED);
+    let complete = frames.pop().expect("the terminal frame");
+    let (stream, server) = gated_stream(frames, gate, vec![complete], "0").await;
+    let (tx, mut rx) = sse_channel();
+    let (handle, backend) = RecordingBackend::reservation();
+    let processor = processor(false);
+    let streamed = processor.process_messages_streaming_chunks(
+        stream,
+        dispatch(),
+        tokenizer(),
+        (None, None, false, false, false),
+        assigned_message(qwen3(CallSyntax::Json), "<|im_start|>assistant\n", false),
+        &tx,
+        Some(handle),
+    );
+    let client = async {
+        // message_start, then the content block's start and the delta.
+        let mut text = String::new();
+        while !text.contains("content_block_delta") {
+            let frame = rx.recv().await.expect("the first delta reaches the client");
+            text.push_str(std::str::from_utf8(&frame.expect("an SSE write")).expect("UTF-8"));
+        }
+        drop(rx);
+        release.send(()).expect("the gate is waited on");
+    };
+    // Bounded: the client waits for the delta and the engine's end waits for
+    // the client, so a delta that never left would end neither.
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(streamed, client)
+    })
+    .await
+    .expect("the stream and its client end");
+    server.abort();
+    assert!(
+        result.is_err(),
+        "the send of the message's end fails on the closed sender: {result:?}"
+    );
+    assert_eq!(
+        backend.settlements(),
+        vec![UsageSettlement {
+            actual_input_tokens: SETTLED.prompt,
+            completion_tokens: 2,
+            cached_input_tokens: SETTLED.cached,
+            reasoning_tokens: 0,
+        }]
+    );
+    assert_eq!(backend.closes(), 0);
+}
+
+/// The same for a chat stream whose last delta and the engine's `Complete`
+/// are ready at one read: the delta's frame leaves behind the `Complete`, at
+/// the end of the read, so the send that fails on the closed sender is the
+/// read's own. The engine's counts are settled before that failure is
+/// returned, as behind a failed terminal send.
+#[tokio::test]
+async fn a_chat_stream_whose_client_left_before_its_last_frame_settles_the_engines_counts() {
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "eof-test", "messages": [], "stream": true,
+        "stream_options": {"include_usage": true},
+    }))
+    .expect("chat request");
+    let (release, gate) = oneshot::channel();
+    let mut opening = choice_frames(0, &["hi", "!"], SETTLED);
+    // The second delta and the terminal frame come together, behind the gate.
+    let rest = opening.split_off(1);
+    let (stream, server) = gated_stream(opening, gate, rest, "0").await;
+    let (tx, mut rx) = sse_channel();
+    let (handle, backend) = RecordingBackend::reservation();
+    let processor = processor(false);
+    let streamed = processor.process_streaming_chunks(
+        stream,
+        dispatch(),
+        tokenizer(),
+        (None, None, false, false, false),
+        ChatResponseSpec::from(&request),
+        &tx,
+        Some(handle),
+    );
+    let client = async {
+        let first = rx.recv().await.expect("the first chunk reaches the client");
+        assert!(first.is_ok(), "{first:?}");
+        drop(rx);
+        release.send(()).expect("the gate is waited on");
+    };
+    // Bounded, as the Messages case above.
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(streamed, client)
+    })
+    .await
+    .expect("the stream and its client end");
+    server.abort();
+    assert!(
+        result.is_err(),
+        "the send of the last frame fails on the closed sender: {result:?}"
+    );
+    assert_eq!(
+        backend.settlements(),
+        vec![UsageSettlement {
+            actual_input_tokens: SETTLED.prompt,
+            completion_tokens: 3,
+            cached_input_tokens: SETTLED.cached,
+            reasoning_tokens: 0,
+        }]
+    );
+    assert_eq!(backend.closes(), 0);
+}
+
+/// The other side of the engine's end: of two choices only the first has
+/// its `Complete` when the client leaves. The failed read returns as it
+/// did and nothing is settled or closed: the engine still generates the
+/// second choice, and the stream is not marked completed.
+#[tokio::test]
+async fn a_chat_stream_whose_client_left_before_every_choice_ended_settles_nothing() {
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "eof-test", "messages": [], "n": 2, "stream": true,
+        "stream_options": {"include_usage": true},
+    }))
+    .expect("chat request");
+    let (release, gate) = oneshot::channel();
+    let mut opening = choice_frames(0, &["hi"], SETTLED);
+    // The first choice's `Complete` and a delta of the second come together,
+    // behind the gate; the second choice's `Complete` never comes.
+    let mut rest = opening.split_off(1);
+    rest.extend(choice_frames(1, &["yo"], SETTLED).into_iter().take(1));
+    let (stream, server) = gated_stream(opening, gate, rest, "0").await;
+    let (tx, mut rx) = sse_channel();
+    let (handle, backend) = RecordingBackend::reservation();
+    let processor = processor(false);
+    let streamed = processor.process_streaming_chunks(
+        stream,
+        dispatch(),
+        tokenizer(),
+        (None, None, false, false, false),
+        ChatResponseSpec::from(&request),
+        &tx,
+        Some(handle),
+    );
+    let client = async {
+        let first = rx.recv().await.expect("the first chunk reaches the client");
+        assert!(first.is_ok(), "{first:?}");
+        drop(rx);
+        release.send(()).expect("the gate is waited on");
+    };
+    // Bounded, as the cases above.
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(streamed, client)
+    })
+    .await
+    .expect("the stream and its client end");
+    server.abort();
+    assert!(
+        result.is_err(),
+        "the send fails on the closed sender: {result:?}"
+    );
+    assert!(backend.settlements().is_empty());
+    assert_eq!(backend.closes(), 0);
+}
+
 /// The same two paths over the stream as production reads it, watched for
 /// the client's leaving (`until_client_gone`): the client's drop ends the
 /// read before the engine's `Complete`, so the path sends nothing more and
