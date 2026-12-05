@@ -69,6 +69,8 @@ The sections below give each row's rules.
 - It sends them in a series of messages, right after it connects.
 - Each message must come within 5 seconds of the one before, and all of them within 30 seconds.
 - The new leader restores the listed requests and session pins whose workers it knows; it restores a pin only under a spec with a sessions rule.
+- Each gateway also asks the new leader once for each [held request](#a-held-request), with its ticket.
+- The new leader keeps the number of a ticket that an older leader issued, so that request keeps its place among the held requests that have asked.
 
 What a new leader does not keep:
 
@@ -78,7 +80,8 @@ What a new leader does not keep:
 | Circuit breakers | Each starts closed; a worker the old leader held back is tried again. |
 | Failed-probe counts | They start from nothing. |
 | Kept decision records | They can no longer be read. |
-| The order of [held requests](#a-held-request) | Each gateway asks the new leader once for each held request, and the new leader treats each as a new arrival. |
+| The place of a [held request](#a-held-request) whose gateway has not asked yet | Until its gateway asks, another request can go ahead of it when the workers are no longer too busy: a new arrival, or a held request that asked first. |
+| A held request's ticket at a full hold | New arrivals can fill the hold before its gateway asks: the request, if it would still wait, then gets 429 with the code `policy_hold_full`. |
 | [A canary's](policy-spec.md#a-canary-profile) choice for a prefill-decode pair in flight | Not restored: a later decode of that pair runs under the binding's own profiles, not the canary's. |
 
 A pin that a gateway no longer keeps is not restored: that session is placed anew at its next request.
