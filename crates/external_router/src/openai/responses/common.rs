@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::sse::parse_block;
@@ -20,6 +21,23 @@ pub(crate) fn get_event_type<'a>(event_name: Option<&'a str>, parsed: &'a Value)
     event_name
         .or_else(|| parsed.get("type").and_then(|v| v.as_str()))
         .unwrap_or("")
+}
+
+/// The `type` field of an event payload and nothing else of it: every other
+/// field is skipped as it is read, into no value.
+#[derive(Deserialize)]
+struct EventType<'a> {
+    #[serde(rename = "type")]
+    event_type: Option<&'a str>,
+}
+
+/// Reads the `type` field of an event payload without building the payload's
+/// tree, so a step that acts on a few event types passes over the others for
+/// the cost of one scan. An error where this read cannot settle the type (a
+/// payload that is no JSON, a `type` that is no plain string, a doubled
+/// field): the caller then parses the payload whole, as before.
+pub(super) fn read_event_type(data: &str) -> serde_json::Result<Option<&str>> {
+    serde_json::from_str::<EventType<'_>>(data).map(|read| read.event_type)
 }
 
 /// Processes incoming byte chunks into complete SSE blocks.

@@ -3014,3 +3014,140 @@ async fn a_stream_that_breaks_behind_a_waiting_call_ends_the_turn_not_the_reques
         a_turn_cut_behind_its_first_call(Cut::EmptyCallThenBreak, http_client()).await;
     assert_served_from_the_first_call(&requests, &text);
 }
+
+const RELAYED_TEXT_DELTA: &str = concat!(
+    "event: response.output_text.delta\ndata: ",
+    r#"{"type":"response.output_text.delta","sequence_number":7,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"so far","logprobs":[],"obfuscation":"Xy12AbCd"}"#
+);
+
+fn relayed_request() -> ResponsesRequest {
+    ResponsesRequest {
+        model: "m".to_string(),
+        ..Default::default()
+    }
+}
+
+/// A delta event is relayed on its type: neither the rewrite nor the
+/// accumulator reads it, so no tree is built and nothing is allocated.
+#[test]
+fn a_delta_event_is_relayed_with_no_allocation() {
+    use crate::test_support::counting_alloc;
+
+    let request = relayed_request();
+    let mut accumulator = StreamingResponseAccumulator::new();
+
+    let before = counting_alloc::calls();
+    let relayed = rewrite_and_record(
+        RELAYED_TEXT_DELTA,
+        &request,
+        Some("resp_prev"),
+        Some(&mut accumulator),
+    );
+    let calls = counting_alloc::calls() - before;
+
+    assert!(matches!(relayed, Cow::Borrowed(block) if block == RELAYED_TEXT_DELTA));
+    assert_eq!(calls, 0, "a delta event builds no tree");
+}
+
+/// A lifecycle event is parsed once for the rewrite and the record: the step
+/// allocates one parse of its payload less than the two apart, but for the
+/// one scratch allocation of the type read.
+#[test]
+fn a_lifecycle_event_is_parsed_once_for_both_steps() {
+    use crate::test_support::counting_alloc;
+
+    let data = r#"{"type":"response.completed","sequence_number":9,"response":{"id":"resp_1","object":"response","status":"completed","store":false,"output":[{"id":"msg_1","type":"message","content":[{"type":"output_text","text":"so far"}]}]}}"#;
+    let block = format!("event: response.completed\ndata: {data}");
+    let request = relayed_request();
+    let count = |op: &mut dyn FnMut()| {
+        let before = counting_alloc::calls();
+        op();
+        counting_alloc::calls() - before
+    };
+
+    let one_parse = count(&mut || {
+        std::hint::black_box(serde_json::from_str::<Value>(data).ok());
+    });
+    let mut apart = StreamingResponseAccumulator::new();
+    let two_steps = count(&mut || {
+        let rewritten = rewrite_streaming_block(&block, &request, None)
+            .map_or(Cow::Borrowed(block.as_str()), Cow::Owned);
+        apart.ingest_block(&rewritten);
+    });
+    let mut together = StreamingResponseAccumulator::new();
+    let step = count(&mut || {
+        std::hint::black_box(rewrite_and_record(
+            &block,
+            &request,
+            None,
+            Some(&mut together),
+        ));
+    });
+
+    assert!(apart.is_completed() && together.is_completed());
+    assert!(
+        step + one_parse <= two_steps + 1,
+        "step {step}, two steps {two_steps}, one parse {one_parse}"
+    );
+}
+
+/// The step relays the bytes and records the response that the rewrite and
+/// the record give apart, for every kind of event: a lifecycle event with its
+/// type first or last, an event kept by its event line or by its type, an
+/// event neither step reads, and a payload the type read cannot settle or the
+/// parser refuses.
+#[test]
+fn the_step_relays_and_records_as_the_two_steps_apart() {
+    let deep = format!(
+        "data: {{\"type\":\"response.output_text.delta\",\"delta\":{}{}}}",
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    let blocks = [
+        "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"store\":false,\"output\":[]}}",
+        "data: {\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"store\":false},\"sequence_number\":1,\"type\":\"response.in_progress\"}",
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"content\":[]}}",
+        RELAYED_TEXT_DELTA,
+        "data: {\"content_index\":0,\"delta\":\" more\",\"item_id\":\"msg_1\",\"output_index\":0,\"type\":\"response.output_text.delta\"}",
+        "event: response.output_item.done\ndata: {\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"content\":[]}}",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"msg_2\",\"type\":\"message\",\"content\":[]}}",
+        "data: {\"type\":\"response.created\",\"type\":\"response.output_text.delta\",\"response\":{}}",
+        "data: {\"type\":\"response\\u002ein_progress\",\"response\":{\"store\":false}}",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":1e400}",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\ud800\"}",
+        deep.as_str(),
+        "data: [\"response.created\"]",
+        "data: not json",
+        "data: [DONE]",
+        ": keep-alive",
+        "event: response.error\ndata: {\"type\":\"response.error\",\"error\":{\"message\":\"cut\"}}",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":9,\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"store\":false,\"temperature\":0.7,\"output\":[]}}",
+    ];
+    let request = relayed_request();
+    for stored in [true, false] {
+        for cut in [false, true] {
+            let mut together = StreamingResponseAccumulator::new();
+            let mut apart = StreamingResponseAccumulator::new();
+            for block in &blocks[..blocks.len() - usize::from(cut)] {
+                let relayed = rewrite_and_record(
+                    block,
+                    &request,
+                    Some("resp_prev"),
+                    stored.then_some(&mut together),
+                );
+                let rewritten = rewrite_streaming_block(block, &request, Some("resp_prev"))
+                    .map_or(Cow::Borrowed(*block), Cow::Owned);
+                if stored {
+                    apart.ingest_block(&rewritten);
+                }
+                assert_eq!(relayed, rewritten, "{block}");
+            }
+            assert_eq!(together.encountered_error(), apart.encountered_error());
+            assert_eq!(
+                together.into_final_response(),
+                apart.into_final_response(),
+                "stored={stored} cut={cut}"
+            );
+        }
+    }
+}
