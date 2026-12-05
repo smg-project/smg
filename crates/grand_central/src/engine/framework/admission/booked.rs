@@ -49,15 +49,15 @@ use std::{
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
+pub(crate) use self::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
 use super::{
     limits::{self, Charged},
     Admitted, Engine, LineRule, Lines, Part, Sums, CROSSED, POOLS, UNLISTED, WAITS,
 };
-pub(crate) use crate::engine::lease_events::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
 use crate::{
-    engine::{decision_engine::HeldDecision, lease_events, view::Phase},
+    engine::{decision::Decision, decision_engine::HeldDecision, view::Phase},
     stages::cost_terms::Coefficients,
-    tracking::lease::{Outcome, Side, TransportClass},
+    tracking::lease::{Lease, Outcome, Side, TransportClass},
 };
 
 /// The encoders' pool among the pools of a request's road
@@ -530,6 +530,58 @@ pub(crate) enum Key {
     Lease(u64),
 }
 
+/// The pool of a plan's one list, and of a pair's prefills, as a booking
+/// on an admission's lines names its pools: the pool a single's word or a
+/// prefill's ends a booking on.
+pub(crate) const FIRST_POOL: u8 = 1;
+/// The pool of a pair's decodes: the pool a decode's word ends a booking
+/// on.
+pub(crate) const DECODE_POOL: u8 = 2;
+
+/// The pool a booking ends on at the dispatch of `side`: none at an
+/// encode side's, which books none.
+pub(crate) const fn pool_of(side: Side) -> u8 {
+    match side {
+        Side::Single | Side::Prefill => FIRST_POOL,
+        Side::Decode => DECODE_POOL,
+        Side::Encode => 0,
+    }
+}
+
+/// The key a request's booking is kept under, by the `decision` and the
+/// `lease` its host lends of it, where the pick bears the word that the
+/// request's part stands booked on an admission's lines. A single
+/// request's is its seed: its booking is kept ahead of its lease. A
+/// pair's is its lease, which every word of the pair is told under, a
+/// decode decided again too, and whose number both sides' leases bear.
+///
+/// It takes the two by themselves and not the held decision whole: a
+/// caller on a cold road that hands that value on by its address has it
+/// built in memory on its road in line too.
+pub(crate) fn booked(decision: &Decision, lease: &Lease) -> Option<Key> {
+    let pick = decision.pick()?;
+    pick.targets.booked().then_some(match lease.side {
+        Side::Single => Key::Seed(pick.trace.seed),
+        Side::Prefill | Side::Decode | Side::Encode => Key::Lease(lease.id.0),
+    })
+}
+
+/// The key an admission keeps what the limits charged a request under,
+/// whatever its pick bears: the key of its booking ([`booked`]), which no
+/// word of the pick says for a charge. `None` for a decision that picked
+/// no worker: nothing stands for it.
+///
+/// A function of its own beside [`booked`], which stands as it did: a
+/// lease's word under a document that states no limit of tokens runs no
+/// line of this one.
+pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
+    let pick = decision.pick()?;
+    Some(match lease.side {
+        Side::Single => Key::Seed(pick.trace.seed),
+        Side::Prefill | Side::Decode | Side::Encode => Key::Lease(lease.id.0),
+    })
+}
+
 /// What stands under one lock of an engine, by the key of each one's
 /// request: the parts that stand booked, and what the limits charged the
 /// requests that are out under a limit of tokens. Maps of their own, so a
@@ -734,13 +786,13 @@ impl Admitted {
 
     /// Ends, on the pools `pools`, the booking of the request `held`
     /// lends, where its pick bears the word of one
-    /// ([`lease_events::booked`]): a side of the request was given up, or
+    /// ([`booked`]): a side of the request was given up, or
     /// left with its prefill. Out of line and cold: a release reads the
     /// held decision here alone.
     #[cold]
     #[inline(never)]
     pub(crate) fn ended(&self, held: &HeldDecision<'_>, pools: u8) {
-        if let Some(key) = lease_events::booked(held.decision, held.lease) {
+        if let Some(key) = booked(held.decision, held.lease) {
             // A release that ends the prefill is the pair's last word.
             self.end(key, pools, pools & FIRST == 0);
         }
@@ -756,7 +808,7 @@ impl Admitted {
     #[cold]
     #[inline(never)]
     pub(crate) fn left(&self, held: &HeldDecision<'_>) {
-        let Some(key) = lease_events::booked(held.decision, held.lease) else {
+        let Some(key) = booked(held.decision, held.lease) else {
             return;
         };
         // The record's one lock holds the read of a part that stays and
@@ -857,7 +909,7 @@ impl Admitted {
     #[cold]
     #[inline(never)]
     pub(crate) fn never_went(&self, held: &HeldDecision<'_>) {
-        if let Some(key) = lease_events::key(held.decision, held.lease) {
+        if let Some(key) = key(held.decision, held.lease) {
             let mut kept = self.bookings.of(key).lock();
             kept.chosen.remove(&key);
             if let Some(word) = kept.asked.remove(&key) {
@@ -877,7 +929,7 @@ impl Admitted {
     #[cold]
     #[inline(never)]
     pub(crate) fn decode_given_up(&self, held: &HeldDecision<'_>) {
-        if let Some(key) = lease_events::key(held.decision, held.lease) {
+        if let Some(key) = key(held.decision, held.lease) {
             let mut kept = self.bookings.of(key).lock();
             match kept.asked.remove(&key) {
                 Some(word) => {
@@ -898,7 +950,7 @@ impl Admitted {
     #[cold]
     #[inline(never)]
     pub(crate) fn given_up(&self, held: &HeldDecision<'_>) {
-        if let Some(key) = lease_events::key(held.decision, held.lease) {
+        if let Some(key) = key(held.decision, held.lease) {
             let mut kept = self.bookings.of(key).lock();
             kept.charged.remove(&key);
             kept.chosen.remove(&key);
@@ -935,7 +987,7 @@ impl Admitted {
         if held.lease.side != Side::Single && outcome.side != Side::Decode {
             return;
         }
-        let Some(key) = lease_events::key(held.decision, held.lease) else {
+        let Some(key) = key(held.decision, held.lease) else {
             return;
         };
         let taken = {
