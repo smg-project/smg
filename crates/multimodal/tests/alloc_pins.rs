@@ -54,7 +54,8 @@ use llm_multimodal::{
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         VideoClipOptions, VisionPreProcessor,
     },
-    MediaConnector, Modality, Parallelism, RgbFrameRef, VideoSamplingInfo,
+    MediaConnector, Modality, ModelMetadata, ModelRegistry, Parallelism, RgbFrameRef, Tokenizer,
+    VideoSamplingInfo,
 };
 
 #[global_allocator]
@@ -1559,4 +1560,42 @@ fn a_clip_resizes_its_frames_into_one_buffer() {
         frames.len(),
         with.bytes
     );
+}
+
+struct NoTokenizer;
+
+impl Tokenizer for NoTokenizer {
+    fn token_to_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
+
+    fn id_to_token(&self, _id: u32) -> Option<String> {
+        None
+    }
+
+    fn encode_text(&self, _text: &str) -> Option<Vec<u32>> {
+        None
+    }
+}
+
+/// An image whose planned whole target holds more patches than a tile is
+/// refused before the patch reservation and the resize allocate anything large.
+#[test]
+fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
+    let _window = window();
+    let config = serde_json::json!({ "model_type": "lfm2_vl" });
+    let metadata = ModelMetadata {
+        model_id: "lfm2-vl",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the lfm2_vl spec");
+    let processor = spec
+        .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
+        .expect("the lfm2_vl processor");
+    let narrow = DynamicImage::ImageRgb8(RgbImage::new(1, 10_000));
+    let (result, count) = counted(|| processor.preprocess(&[&narrow]).map(drop));
+    assert!(result.is_err());
+    assert_eq!(count.large, 0, "{count:?}");
 }
