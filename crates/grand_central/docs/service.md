@@ -589,7 +589,7 @@ The `client` feature turns on `follower` and `controller` together.
   Until the first push it runs the spec its own flags mean.
 
 - A request that holds its controller's ticket is not decided so with no answer: it keeps the ticket and asks again.
-  Nor is a first ask of a band that the gateway's own spec holds: it waits on a ticket of the gateway's own, and asks again too.
+  Nor is a first ask of a band that the gateway's own spec holds: it waits on the gateway's own ticket, and asks again where no ask is out.
 
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)).
   With no session it tells nothing.

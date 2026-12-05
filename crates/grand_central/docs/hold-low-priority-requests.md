@@ -331,7 +331,7 @@ The gateway also writes a log entry where a line crosses or clears, and a warnin
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep `queue_timeout_ms` under that proxy's idle time. |
 | One request is larger than a line's whole limit. | By an exception, the line has room for it while its use is at most `reopen` times the limit. Until then it waits, with the requests behind it. |
 | Work that nobody marked floods the workers. | The default range does not hold band 0; widen `priority`, or mark the batch work `bulk`. |
-| A controller gives no answer. | The gateway holds a request of a held band and asks again, up to the longest wait. [Under a controller](admission.md#under-a-controller) has the few exceptions. |
+| A controller gives no answer. | The gateway holds a request of a held band, up to the longest wait: it waits for an answer still due, or asks again. [Under a controller](admission.md#under-a-controller) has the exceptions. |
 | The controller's leader changes. | Gateways ask the new leader again for their held requests. Once asked, an old leader's ticket keeps its place: by band, then by number, ahead of the new leader's own. |
 | A gateway has not asked the new leader yet. | Until it asks, another request can go ahead of its held one. New arrivals can also fill the hold: a held request that would still wait then gets 429 `policy_hold_full`. |
 

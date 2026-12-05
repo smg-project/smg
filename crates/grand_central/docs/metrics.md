@@ -453,7 +453,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - `smg_policy_admission_held` counts such a ticket while it waits, with the tickets that the gateway's own engine issued.
   `queue_size` bounds each of the two counts, so the gauge can read up to twice that.
 
-- The controller counts that request once a frame: the ticket keeps the first ask, and a new frame leaves where that ask ends with nothing decided.
+- The controller counts that request once a frame: the ticket keeps an ask still out, and a new frame leaves where none left or that ask ends with nothing decided.
   So one request may show on two pages: `held` on its gateway's, and by its controller's answer on the controller's.
 
 - `smg_policy_admission_limit_requests_total{admission,limit,result,amount}` counts the requests at their first decision by a limit's answer.

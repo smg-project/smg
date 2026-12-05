@@ -176,7 +176,7 @@ Set the admission's `share` to one over the number of gateways, or together they
 Under a controller, the controller counts once for every gateway, and reads no `share`.
 A gateway there still decides some requests by itself, for example when the controller gives no answer within 5 ms or answers `Busy`.
 It counts those requests itself, by `share`, so set `share` there too.
-A request that an enforced hold covers waits on a ticket instead, which keeps its first ask, and the gateway asks again where that ask ends with nothing decided.
+A held band's request waits on a ticket instead, which keeps an ask still out, and the gateway asks again where none left or that ask ends with nothing decided.
 The last table of this page says what a change of the controller's leader does.
 
 ## Try a limit first in `log-only`
