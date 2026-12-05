@@ -43,7 +43,7 @@ A *match on the request* is a binding's match on a prompt size, a header, a tena
 | [`override: allowed`](policy-spec.md#a-request-that-names-its-profile) | Yes | Yes | Yes | `naming_profiles` |
 | [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues) | Yes | Yes | Yes: it uses the id that a gateway issued | `issuing_session_ids` |
 | A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Not yet proved | Yes | `keying_by_binding` |
-| A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Not yet proved | Yes | Yes |
+| A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant or a header. Not yet proved by a prompt size or a priority | Yes | Yes |
 | A [shadow](policy-spec.md#a-shadow-profile) | Yes | Not yet proved | Yes | Yes |
 | A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Not yet proved | Yes | Yes |
 | A canary by `tenants` | Yes | Not yet proved | Yes | `stating_tenants` |
