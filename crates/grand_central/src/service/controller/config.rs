@@ -14,9 +14,7 @@ use std::{
     time::Duration,
 };
 
-use smg_worker::health::overload::{
-    OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS,
-};
+use smg_worker::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
 
 #[cfg(feature = "discovery")]
 pub use super::discovery::DiscoverySettings;
@@ -232,17 +230,11 @@ impl Config {
     pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
     /// The default load poll interval, the gateway's.
     pub const DEFAULT_LOAD_POLL_INTERVAL: Duration = Duration::from_secs(10);
-    /// The default overload thresholds, those of the gateway's two flags:
-    /// the worker crate's two numbers, 8 queued requests and a usage of
-    /// 0.8. The count is this crate's own default too, by which the store
-    /// judges under a binding whose block is on
-    /// ([`OVERLOAD_WAITING_REQUESTS`](crate::document::spec::OVERLOAD_WAITING_REQUESTS)):
-    /// no document names a threshold.
-    ///
-    /// The usage is the worker crate's 64-bit number, as an engine reports
-    /// it.
+    /// The controller defaults to 0.8 KV usage, the worker crate's 64-bit
+    /// number as an engine reports it. Queue limits are configured at
+    /// controller start or in a worker's own registration.
     pub const DEFAULT_WORKER_OVERLOAD: OverloadThresholds = OverloadThresholds {
-        waiting_requests: Some(DEFAULT_WAITING_REQUESTS),
+        waiting_requests: None,
         token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
     };
     /// The most deciding threads a controller starts: 256.

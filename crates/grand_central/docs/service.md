@@ -138,7 +138,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 | Flag | Default | Effect |
 |---|---|---|
 | `--load-monitor-interval` | 10 | Seconds between load polls, positive. Also the freshness window for a stream report to stand in for a poll. |
-| `--worker-overload-waiting-requests` | 8 | A default overload threshold: a count of queued requests, from 1. |
+| `--worker-overload-waiting-requests` | — | Optional overload threshold for queued requests, from 1. Set it to `8` to retain the former default. |
 | `--worker-overload-token-usage` | 0.8 | A default overload threshold: a KV usage above 0 and at most 1. |
 
 - The two overload flags are the gateway's flags of the same names.
