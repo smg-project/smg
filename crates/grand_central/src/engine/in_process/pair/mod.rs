@@ -1182,14 +1182,19 @@ impl<'a> PairLists<'a> {
                     &mut admits,
                     [prefills.taken(), decodes.taken()],
                     &mut buffers.scratch,
+                    room,
                 );
-                if let Some(decision) = drawn {
+                if drawn {
+                    // The draws wrote the pair's decision into the room: as
+                    // their value it was copied there once more. A draw
+                    // that gave up leaves the room to the pass below, which
+                    // writes it on every road.
+                    //
                     // Neither side's phase reads who holds the prompt here,
                     // by the test above: no column is read and no record
                     // of sent prefixes is written. Each column shows no
                     // row, as a side that reads none is shown.
                     buffers.columns.iter_mut().for_each(overlap::Column::rest);
-                    *room = decision;
                     return;
                 }
                 if asked {

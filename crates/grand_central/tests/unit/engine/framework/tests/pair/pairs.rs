@@ -1382,3 +1382,72 @@ fn a_passed_over_prefill_pairs_with_every_decode_of_its_class() {
         "{pairs:?}"
     );
 }
+
+/// A pair's draws write the room their caller lends whole, whatever it
+/// held. Over a room that holds the pair before, each pair the draws
+/// decide stands as it stands in a room made for it, and it is the pair
+/// the whole pass decides over the same rows.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
+    let engine = PolicySpec::pair_presets("power_of_two", "power_of_two")
+        .expect("the pair spec")
+        .validate()
+        .expect("the engine");
+    let (mut prefills, mut decodes) = (paired(8), paired(8));
+    for (at, (prefill, decode)) in prefills.iter_mut().zip(&mut decodes).enumerate() {
+        prefill.id = WorkerId(100 + at as u64);
+        prefill.has_capacity = true;
+        // The decodes' counts differ, so a pick of two's order reads them.
+        decode.id = WorkerId(200 + at as u64);
+        decode.in_flight = at as u32 % 3;
+        decode.has_room = true;
+    }
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    // The pair of `facts` by its draws, into `room`.
+    let drawn_into = |facts: &RequestFacts<'_>, room: &mut Decision| {
+        let drawn = engine.pair_drawn_for::<false>(facts, &pool, [8, 8], &cx);
+        let drawn = drawn.expect("a pair asked by its draws");
+        let (mut left, mut right) = ([Candidate::default(); 8], [Candidate::default(); 8]);
+        let mut write_left = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
+        let mut write_right = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
+        engine.decide_pair_drawn(
+            drawn,
+            facts,
+            &pool,
+            (&prefills, &mut left, &mut write_left),
+            (&decodes, &mut right, &mut write_right),
+            &cx,
+            &mut Scratch::new(),
+            room,
+        )
+    };
+    let mut room = undecided();
+    let mut decided = 0u32;
+    for seed in 0..64u64 {
+        let facts = RequestFacts {
+            model: "m",
+            seed,
+            ..RequestFacts::default()
+        };
+        let mut alone = undecided();
+        let by_draws = drawn_into(&facts, &mut alone);
+        assert_eq!(drawn_into(&facts, &mut room), by_draws, "seed {seed}");
+        if !by_draws {
+            continue;
+        }
+        decided += 1;
+        assert_eq!(
+            room, alone,
+            "seed {seed}: the room holds a row of another decision"
+        );
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            ..PairPools::default()
+        };
+        let whole = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut Scratch::new());
+        assert_eq!(room, whole, "seed {seed}");
+    }
+    assert!(decided > 0, "no pair was decided by its draws");
+}

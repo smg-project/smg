@@ -1094,8 +1094,17 @@ impl Engine {
     /// stand, and every row of a side pairs with every row of the other.
     /// The prefill by the draw of its profile, then the decode by the draw
     /// of its own, joined as [`Self::decide_pair`] joins its two picks.
-    /// `None` where a side's draw answers no pick: the caller then decides
-    /// whole, over records it writes itself.
+    /// The answer is whether the draws decided the pair: `false` where a
+    /// side's draw answers no pick, and the caller then decides whole, over
+    /// records it writes itself.
+    ///
+    /// The decision is written into `room`, which the caller lends, and is
+    /// read there behind a `true` alone. A draw that gives up leaves the
+    /// room to the whole pass, which writes it on every road. The prefill
+    /// side's pick stands in a room of this call, and the decode side's is
+    /// made in `room`, where it becomes the pair's. Answered as a value,
+    /// the decision was copied out of this call and into its caller's
+    /// room, and each side's targets were copied into its pick.
     ///
     /// One copy a kind of pair, the kind of the answer it is handed
     /// ([`PairDrawn`]), each out of line: a pick of two's runs the code it
@@ -1106,7 +1115,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[expect(
         clippy::too_many_arguments,
-        reason = "the pair's facts, each side's rows with its writer, and the engine's scratch"
+        reason = "the pair's facts, each side's rows with its writer, the engine's scratch and the room"
     )]
     #[inline(never)]
     pub(crate) fn decide_pair_drawn<const PASS: bool>(
@@ -1118,7 +1127,8 @@ impl Engine {
         decodes: DrawnSide<'_>,
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
-    ) -> Option<Decision> {
+        room: &mut Decision,
+    ) -> bool {
         let PairDrawn {
             profiles: [prefill_index, decode_index],
         } = drawn;
@@ -1137,6 +1147,7 @@ impl Engine {
         // hand out one target where their draw is their pass's.
         let (fixed, rows, write) = prefills;
         let prefill_rows = fixed.len();
+        let mut prefill_room = undecided();
         let prefill = run_side_drawn_written::<PASS, PASS>(
             self,
             prefill_index,
@@ -1147,9 +1158,14 @@ impl Engine {
             write,
             cx,
             &mut scratch.single,
+            &mut prefill_room,
         );
-        let prefill_pick = prefill?;
-        let prefill_target = prefill_pick.targets.iter().next()?;
+        let Some(prefill_pick) = prefill else {
+            return false;
+        };
+        let Some(prefill_target) = prefill_pick.targets.iter().next() else {
+            return false;
+        };
         // The decode side's facts: its phase, its own draw sequence, and
         // its own places on a lent ring where the request states them
         // apart. No other field differs between the sides.
@@ -1157,7 +1173,7 @@ impl Engine {
         side_facts.seed = Draw::new(facts.seed).next_u64();
         side_facts.ring_positions = facts.decode_ring_positions.unwrap_or(facts.ring_positions);
         let (fixed, rows, write) = decodes;
-        let mut decision = Decision::Pick(run_side_drawn_written::<PASS, false>(
+        let paired = run_side_drawn_written::<PASS, false>(
             self,
             decode_index,
             &side_facts,
@@ -1167,9 +1183,12 @@ impl Engine {
             write,
             cx,
             &mut scratch.decode,
-        )?);
-        let Decision::Pick(paired) = &mut decision else {
-            return None;
+            room,
+        );
+        // The decode side's pick stands in the caller's room, and becomes
+        // the pair's there.
+        let Some(paired) = paired else {
+            return false;
         };
         let Pick {
             targets,
@@ -1186,7 +1205,7 @@ impl Engine {
         trace.survivors = Survivors::counted(prefill_rows as u32);
         trace.lifted = lifted;
         *session_verdict = prefill_pick.session_verdict;
-        Some(decision)
+        true
     }
 
     /// A pair's answer over two lists of which one holds no row: one side

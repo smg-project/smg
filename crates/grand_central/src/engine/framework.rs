@@ -5705,6 +5705,12 @@ fn pick_drawn_written(
 /// the draw. `None` where the draw names no pick: the caller decides the
 /// pair whole, by a stream nothing was drawn from.
 ///
+/// The pick is made in `room`, which the caller lends, and answered where
+/// it stands there: the picker pushes its targets there and the trace is
+/// written there, as a side's run makes its pick ([`score_side`]).
+/// Answered as a value, the pick's targets were copied into it. A draw
+/// that names no pick leaves `room` with nothing a caller reads.
+///
 /// One copy a kind of side, chosen where the side is entered: a pick of
 /// two's holds no test of the other kinds. `PASS` is a side whose draw is
 /// its whole pass's ([`draws_its_pass`]): its trace is the pass's
@@ -5716,10 +5722,10 @@ fn pick_drawn_written(
 #[cfg(feature = "in-process")]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the draw's inputs and the host's two halves of a row: the fixed rows, the buffer and the write"
+    reason = "the draw's inputs, the host's two halves of a row (the fixed rows, the buffer and the write) and the room"
 )]
 #[inline(never)]
-fn run_side_drawn_written<const PASS: bool, const ONE: bool>(
+fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     engine: &Engine,
     index: u16,
     facts: &RequestFacts<'_>,
@@ -5729,7 +5735,8 @@ fn run_side_drawn_written<const PASS: bool, const ONE: bool>(
     write: &mut dyn FnMut(&Candidate, &mut Candidate),
     cx: &Constraints<'_>,
     buf: &mut Buffers,
-) -> Option<Pick> {
+    room: &'r mut Decision,
+) -> Option<&'r mut Pick> {
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
@@ -5784,28 +5791,37 @@ fn run_side_drawn_written<const PASS: bool, const ONE: bool>(
         buf.kept.truncate(1);
     }
     let band = buf.combine(profile, facts, rows);
-    let mut targets = Targets::new();
-    profile
-        .picker
-        .order_drawn(facts, rows, &buf.kept, buf.scores(), band, &mut targets);
-    if targets.is_empty() {
+    *room = Decision::Pick(Pick {
+        targets: Targets::new(),
+        trace: Trace::default(),
+        session_verdict: SessionVerdict::None,
+    });
+    // The room holds the pick just written, and the picker pushes there.
+    let Decision::Pick(pick) = room else {
+        return None;
+    };
+    profile.picker.order_drawn(
+        facts,
+        rows,
+        &buf.kept,
+        buf.scores(),
+        band,
+        &mut pick.targets,
+    );
+    if pick.targets.is_empty() {
         return None;
     }
     // The trace is the whole pass's. A pick of two's pass compares the
     // rows it drew. A profile whose draw is its pass's scores no row and
     // its pass reads them all: the best are the list's first, each at
     // the score of a row no scorer scored.
-    let trace = if PASS {
+    pick.trace = if PASS {
         let first = fixed.iter().take(TRACE_TOP).map(|row| (row.id, 0.0));
         trace_ordered(index, facts, pool, first)
     } else {
         trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced())
     };
-    Some(Pick {
-        targets,
-        trace,
-        session_verdict: SessionVerdict::None,
-    })
+    Some(pick)
 }
 
 /// The whole pass of an encode item of the `epd` plan: the plan's rules
