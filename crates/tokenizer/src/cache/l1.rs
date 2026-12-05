@@ -27,7 +27,7 @@ use std::{
     mem::{size_of, size_of_val},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
 
@@ -45,6 +45,20 @@ use crate::{
 
 /// Hash type for cache keys
 type Blake3Hash = [u8; 32];
+
+/// The key of a shard map: a boundary digest. The keyed hasher of the map
+/// takes 8 bytes of it (bytes 8 to 15; byte 0 picks the shard); equality
+/// compares all 32, so keys that share those 8 bytes only share a bucket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MapKey(Blake3Hash);
+
+impl std::hash::Hash for MapKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let mut word = [0; 8];
+        word.copy_from_slice(&self.0[8..16]);
+        state.write_u64(u64::from_le_bytes(word));
+    }
+}
 
 /// A boundary of an input: the byte offset right after a special token, the
 /// key of `add_special_tokens` and `input[..end]` (a chain of blake3 digests,
@@ -446,7 +460,7 @@ pub struct L1Cache {
     /// Sharded maps for concurrent access
     /// Key: the chained blake3 key of a boundary (see `Self::boundary_seeds`)
     /// Value: Cached token IDs for that prefix
-    shards: Vec<Arc<DashMap<Blake3Hash, CachedPrefix>>>,
+    shards: Vec<Arc<DashMap<MapKey, CachedPrefix>>>,
     /// The key of every entry, for uniform eviction sampling. Also the lock
     /// that serializes admission, eviction and clear; busy writers skip caching.
     admission: Mutex<Vec<Blake3Hash>>,
@@ -512,7 +526,15 @@ impl L1Cache {
             return Vec::new();
         }
 
-        let mut key = *blake3::hash(&[add_special_tokens as u8]).as_bytes();
+        // The first key of each value of the flag, hashed once a process.
+        static FLAG_KEYS: OnceLock<[Blake3Hash; 2]> = OnceLock::new();
+        let flag_keys = FLAG_KEYS.get_or_init(|| {
+            [
+                *blake3::hash(&[0]).as_bytes(),
+                *blake3::hash(&[1]).as_bytes(),
+            ]
+        });
+        let mut key = flag_keys[usize::from(add_special_tokens)];
         let mut seeds = Vec::with_capacity(boundaries.len());
         let mut last_pos = 0;
         let bytes = input.as_bytes();
@@ -617,7 +639,7 @@ impl L1Cache {
         for (at, &seed) in seeds.iter().enumerate().rev() {
             let shard_idx = Self::shard_of(&seed.digest);
 
-            if let Some(entry) = self.shards[shard_idx].get(&seed.digest) {
+            if let Some(entry) = self.shards[shard_idx].get(&MapKey(seed.digest)) {
                 // Update last accessed timestamp for LRU
                 entry
                     .last_accessed
@@ -871,7 +893,7 @@ impl L1Cache {
         let shard_idx = Self::shard_of(&hash_bytes);
         // An existing hash already represents the same prefix. Avoid copying
         // or evicting it merely because another miss encoded it concurrently.
-        if let Some(cached) = self.shards[shard_idx].get(&hash_bytes) {
+        if let Some(cached) = self.shards[shard_idx].get(&MapKey(hash_bytes)) {
             cached
                 .last_accessed
                 .store(self.next_timestamp(), Ordering::Relaxed);
@@ -892,7 +914,7 @@ impl L1Cache {
             last_accessed: AtomicU64::new(last_accessed),
             size_bytes,
         };
-        self.shards[shard_idx].insert(hash_bytes, cached);
+        self.shards[shard_idx].insert(MapKey(hash_bytes), cached);
         index.push(hash_bytes);
         self.current_memory
             .fetch_add(size_bytes as u64, Ordering::Relaxed);
@@ -924,7 +946,7 @@ impl L1Cache {
             let Some(position) = self.sampler.oldest(index.len(), SAMPLE_SIZE, |position| {
                 let key = &index[position];
                 self.shards[Self::shard_of(key)]
-                    .get(key)
+                    .get(&MapKey(*key))
                     .map_or(STALE, |entry| entry.last_accessed.load(Ordering::Relaxed))
             }) else {
                 break;
@@ -932,7 +954,8 @@ impl L1Cache {
 
             // Remove it
             let victim = index.swap_remove(position);
-            if let Some((_, removed)) = self.shards[Self::shard_of(&victim)].remove(&victim) {
+            if let Some((_, removed)) = self.shards[Self::shard_of(&victim)].remove(&MapKey(victim))
+            {
                 L1.evict();
                 freed += removed.size_bytes;
                 self.current_memory
@@ -1009,7 +1032,7 @@ pub struct L1CacheStats {
 mod tests {
     use super::{
         super::test_encoders::{SplittingEncoder, Tail},
-        SpecialTokenBoundaries, SpecialTokenFrame, ENTRY_OVERHEAD,
+        MapKey, SpecialTokenBoundaries, SpecialTokenFrame, ENTRY_OVERHEAD,
     };
     use crate::*;
 
@@ -1033,12 +1056,14 @@ mod tests {
         cache.insert_prefix(hash(3), &tokens);
         assert_eq!(cache.len(), 3);
         assert!(
-            cache.shards[1].get(&hash(1)).is_none(),
+            cache.shards[1].get(&MapKey(hash(1))).is_none(),
             "the speculation went"
         );
         for first in [0, 2, 3] {
             assert!(
-                cache.shards[first as usize].get(&hash(first)).is_some(),
+                cache.shards[first as usize]
+                    .get(&MapKey(hash(first)))
+                    .is_some(),
                 "entry {first} stays"
             );
         }
@@ -1048,7 +1073,7 @@ mod tests {
         cache.insert_prefix(hash(4), &tokens);
         cache.insert_prefix(hash(5), &tokens);
         assert!(
-            cache.shards[4].get(&hash(4)).is_some(),
+            cache.shards[4].get(&MapKey(hash(4))).is_some(),
             "the met speculation stays"
         );
     }
@@ -1091,7 +1116,11 @@ mod tests {
             256,
             "the key index holds exactly the shards' keys after the evictions"
         );
-        let present = |shard: u8, k: u8| cache.shards[shard as usize].get(&key(shard, k)).is_some();
+        let present = |shard: u8, k: u8| {
+            cache.shards[shard as usize]
+                .get(&MapKey(key(shard, k)))
+                .is_some()
+        };
         let quarter = |ks: std::ops::Range<u8>| {
             (0..16u8).flat_map(move |shard| ks.clone().map(move |k| (shard, k)))
         };
@@ -1202,7 +1231,11 @@ mod tests {
         let entry = size_of::<[TokenIdType; 8]>() + ENTRY_OVERHEAD;
         let cache = L1Cache::new(entry);
         cache.insert_prefix([1; 32], &[1; 8]);
-        let held = cache.shards[1].get(&[1; 32]).unwrap().tokens.clone();
+        let held = cache.shards[1]
+            .get(&MapKey([1; 32]))
+            .unwrap()
+            .tokens
+            .clone();
         cache.insert_prefix([2; 32], &[2; 8]);
         assert_eq!(cache.stats().memory_bytes, entry);
         assert_eq!(&*held, &[1; 8]);
@@ -2194,6 +2227,52 @@ mod tests {
             cache.clear();
             assert!(cache.is_empty());
             assert_eq!(cache.stats().memory_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn a_shard_key_feeds_its_hasher_eight_bytes_and_equality_reads_all_of_it() {
+        // Counts the bytes a key writes into the hasher of its shard map.
+        #[derive(Default)]
+        struct ByteCount(usize);
+        impl std::hash::Hasher for ByteCount {
+            fn finish(&self) -> u64 {
+                0
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                self.0 += bytes.len();
+            }
+        }
+
+        // Two digests in one shard (byte 0) that share the hashed bytes 8 to
+        // 15 and differ in byte 20.
+        let digest = |last: u8| {
+            let mut digest = [0u8; 32];
+            digest[0] = 3;
+            digest[8..16].copy_from_slice(&[9; 8]);
+            digest[20] = last;
+            digest
+        };
+        let cache = L1Cache::new(1 << 20);
+        cache.insert_prefix(digest(1), &[1; 4]);
+        cache.insert_prefix(digest(2), &[2; 4]);
+        // An insert under a digest the shard holds keeps the stored ids.
+        cache.insert_prefix(digest(1), &[9; 4]);
+        cache.insert_prefix(digest(2), &[9; 4]);
+
+        let shard = &cache.shards[3];
+        assert_eq!(shard.len(), 2, "both digests stay, told apart by equality");
+        let mut held: Vec<Vec<u32>> = shard.iter().map(|e| e.tokens.to_vec()).collect();
+        held.sort();
+        assert_eq!(
+            held,
+            vec![vec![1; 4], vec![2; 4]],
+            "each digest keeps its own ids"
+        );
+        for entry in shard.iter() {
+            let mut count = ByteCount::default();
+            std::hash::Hash::hash(entry.key(), &mut count);
+            assert_eq!(count.0, 8, "a key feeds the hasher of its map 8 bytes");
         }
     }
 }
