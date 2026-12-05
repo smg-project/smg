@@ -32,7 +32,8 @@ Any other cell says in a few words what the program does in that case.
 ## Spec features
 
 A binding has one of three [plans](policy-spec.md#plans): `single`, `pd-pair` for a prefill-decode pair, or `epd` for an encode request.
-A *match on the request* is a binding's match on a prompt size, an estimate of the prompt's uncached tokens, a header, a tenant or a priority.
+A *match on the request* is a binding's match on a prompt size, a header, a tenant or a priority.
+A match on an estimate of the prompt's uncached tokens has a row of its own: no row that names a match on the request speaks of it.
 
 | Feature | Gateway alone | Gateway under a controller | Controller | Library |
 |---|---|---|---|---|
