@@ -103,8 +103,8 @@ fn layout() -> Layout {
 /// `<rfl:parameter\b[^>]*?\bname="(?P<key>[^"]+)"[^>]*?>\n?(?P<value>.*?)` finds them, each value
 /// up to `\n</rfl:parameter>` or `</rfl:parameter>`, so the newline the template writes on either
 /// side of a value is not the value's. The table names no reader: values read as the tagged tables
-/// read theirs ([`Inferred`](crate::shape::Inferred)), not by the template's parser below, so a
-/// value read as text keeps the rest of its whitespace.
+/// read theirs ([`Inferred`](crate::shape::Inferred)), not by the parser below, so a value read as
+/// text keeps the rest of its whitespace.
 fn call_shape() -> CallShape {
     let name = Class::new([' ', '\t', '\n', '\x0C', '\r', '<'].map(|c| (c, c)), true);
     let not_gt = || none_of(">");
