@@ -1204,6 +1204,12 @@ impl MockScheduler {
                 .into_iter()
                 .map(|answer| answer.cut_to(input.max_new).counted_on(self.cfg.grpc_wire))
                 .collect();
+            // A paused worker sends nothing: the answers wait, taken at
+            // their arrival, until no rank of the worker is paused (a canned
+            // worker runs no rank, so the pause holds nothing there).
+            for rank in &self.ranks {
+                rank.engine.until_resumed().await;
+            }
             // The answers' stall, ahead of all the call sends: the head of
             // the call waits with its first frame, and with the status of a
             // call that fails with nothing sent.
@@ -5177,5 +5183,53 @@ mod tests {
                 .await;
             assert_eq!(ids, [vec![], vec![7, 8, 9]], "{grpc_wire:?}");
         }
+    }
+
+    /// A paused worker holds its scripted answer as its engine holds a
+    /// queued request: nothing is sent while it is paused, and the whole
+    /// answer once it is resumed.
+    #[tokio::test]
+    async fn a_paused_worker_holds_its_scripted_answer_until_the_resume() {
+        let (service, _stop) = scheduler_with_ranks(1, 65_181);
+        let line = serde_json::json!({"output_ids": [7, 8, 9], "chunks": [0]});
+        script::enqueue(&service.name, vec![Answer::parse(&line).expect("a line")])
+            .expect("a registered worker");
+        let engine = &service.ranks[0].engine;
+        engine.pause();
+        let mut answer = std::pin::pin!(async {
+            let frames = service
+                .generate_frames(GenerateInput {
+                    request_id: "paused-scripted".to_string(),
+                    prompt_ids: vec![1, 2],
+                    rendered: String::new(),
+                    choices: 1,
+                    max_new: None,
+                    stream: true,
+                    logprobs: None,
+                    score_ids: Vec::new(),
+                    named_logprobs: None,
+                    named_score_ids: Vec::new(),
+                    pin: None,
+                    rendezvous: Rendezvous::None,
+                    media: Box::new(Vec::new),
+                    asked: None,
+                })
+                .await
+                .expect("accepted");
+            frames
+                .map(|frame| match frame.expect("a frame") {
+                    Frame::Chunk(chunk) => chunk.token_ids,
+                    Frame::Complete(complete) => complete.output_ids,
+                })
+                .collect::<Vec<Vec<u32>>>()
+                .await
+        });
+        let paused = tokio::time::timeout(Duration::from_millis(200), answer.as_mut()).await;
+        assert!(paused.is_err(), "a paused worker sent its scripted answer");
+        engine.resume();
+        let ids = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the answer is sent once the worker is resumed");
+        assert_eq!(ids, [vec![], vec![7, 8, 9]]);
     }
 }
