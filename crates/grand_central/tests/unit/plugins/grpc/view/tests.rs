@@ -448,6 +448,32 @@ fn a_frames_lease_states_the_size_its_requests_frame_stated() {
     );
 }
 
+/// A plugin's event of a completed lease carries no cached count, whatever
+/// its outcome states: a plugin's record does not carry that count yet.
+/// The event is the session's frame of the same outcome with the count
+/// left unset, so a plugin reads the bytes it read before the count.
+#[test]
+fn a_completed_event_carries_no_cached_count() {
+    use crate::tracking::lease::{wire, Lease, LeaseId, Outcome, TransportClass};
+
+    let mut outcome = Outcome::reported(200, TransportClass::Ok);
+    (outcome.tokens_in, outcome.tokens_out, outcome.tokens_cached) = (9, 5, 4);
+    let lease = Lease {
+        id: LeaseId(3),
+        ..Lease::default()
+    };
+    let proto::lifecycle_event::Event::Completed(event) = super::completed(&lease, &outcome) else {
+        panic!("a completed lease's event");
+    };
+    let counts = (event.tokens_in, event.tokens_out, event.tokens_cached);
+    assert_eq!(counts, (9, 5, 0));
+    let session = wire::completed(lease.id, &outcome);
+    assert_eq!(session.tokens_cached, 4, "the session's frame carries it");
+    outcome.tokens_cached = 0;
+    let before = wire::completed(lease.id, &outcome).encode_to_vec();
+    assert_eq!(event.encode_to_vec(), before);
+}
+
 /// The frame carries each candidate's requests in flight as the
 /// request's facts read them: the row's own count.
 #[test]

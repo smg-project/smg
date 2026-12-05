@@ -650,6 +650,11 @@ message Completed {
   uint32 tokens_in = 7;
   uint32 tokens_out = 8;
   uint32 duration_micros = 9;  // saturating
+  // The part of `tokens_in` that the worker took from a cache. Zero where
+  // nobody stated one: the input then counts as uncached, whole. A
+  // gateway's report to a controller carries it. A plugin's event leaves it
+  // unset: a plugin's record of a completed lease does not carry it yet.
+  uint32 tokens_cached = 10;
 }
 
 message Released {

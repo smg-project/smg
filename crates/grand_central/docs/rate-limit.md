@@ -54,7 +54,7 @@ No flag is new.
 | 23 | Three words in a limit: `uncached_tokens_per_minute`, `cached_tokens_per_minute` and `output_tokens_per_minute`. | As [The spec](#the-spec) lists them. `tokens_per_minute` keeps its name and counts the three together. |
 | 24 | A third count on a request's end, the cached part of its input: a field `tokens_cached` of the crate's `Outcome`, and the calls `RequestEnd::add_cached_tokens` and `SharedEnd::add_cached_tokens`. | Yes. No name of main moves. An end that states none counts its input as uncached. A batch's readers state their parts through the second call. |
 | 25 | A field on the wire for that count, in the contract's `Completed` message. No frame or protocol number is new. | Yes. A plugin's record of a completed lease does not carry it yet: decision 37. |
-| 26 | The engine's estimate of a request's cached part at its first decision, where the request's profile names the workers that hold its prefix. | Yes. A limit charges two budgets by it: decision 30. |
+| 26 | The engine's estimate of a request's cached part at its first decision, where its profile names the workers that hold its prefix: the one fact of [the admission step](admission.md#one-fact-three-readers). | Yes. A limit charges two budgets by it: decision 30. |
 | 27 | A changed request to a worker: under a limit that counts tokens, the gateway asks a chat or completions stream for its usage frame. | Yes. The gateway keeps the frame from a client that did not ask for it: decision 35. |
 | 28 | The refusal names the amount with no room: a read of the crate beside its typed refusal, a field of the wire's shed, and a word of the gateway's message. | Yes. |
 | 29 | One series of tokens by kind, and one label on the first series: the amount that refused. | As [listed](#log-only-and-what-an-operator-sees). |
@@ -411,8 +411,11 @@ A tenant then gets two budgets at most: the controller's, and the gateways' toge
   A gateway fills the size, attempt and phase.
   It fills a tenant under a spec that reads one (piece 6), and the token counts on the routes that piece 4 names.
 
-- Proposed: two fields on the wire, a lease's cached part and the amount that a shed names.
+- The contract's `Completed` message carries a lease's cached part, and a controller's stages hear it.
+  No route of a gateway states that part yet, so every frame reads none.
   A controller that reads no cached part takes the whole input as uncached.
+
+- Proposed: one field more on the wire, the amount that a shed names.
   An ask carries no estimate: the controller takes one from the block hashes that the ask states.
 
 - A new leader starts each counter full, or as its own earlier lead left it, refilled.
@@ -518,7 +521,8 @@ The request still charges every other limit that has room, so a limit under tria
 | A stream ends with no usage frame. | A chat or completions stream states its counts by its usage frame alone. Where it ends with none, the limit counts that request's prompt alone. |
 | A worker states no cached count. | The whole input counts as uncached. The dearer budget is charged, and no budget reads low. |
 | The estimate of the cached part is wrong. | The request passes or is refused by it, as by any estimate of a prompt. An end that states the input corrects both input budgets to the worker's counts. |
-| A cached prefix runs deeper than the engine reads. | The estimate reads `view.max_block_hashes` blocks deep. What lies deeper is charged as uncached until the end corrects it. |
+| A cached prefix runs deeper than the engine reads. | The estimate reads `view.max_block_hashes` blocks deep, or to a lent tree's own bound. What lies deeper is charged as uncached until the end corrects it. |
+| A spec reads the estimate at a shallow depth. | Proposed on [the admission page](admission.md#decisions-for-the-maintainer): its WARN at a read depth of 256 hashes or fewer fires for a limit that states an input kind too. |
 | No estimate is to be had. | The whole body is charged as uncached, so that budget carries the cached part of each request in flight. The end gives it back. |
 | An answer runs long on a spent output budget. | The end takes that budget under zero. The refill pays the debt first, and the caller's next requests are refused until it has. |
 | Many answers end on one output budget at once. | Output is charged at the end alone, so the debt is bounded by the requests in flight, not by the budget. Decision 31 counts an example. |
@@ -729,7 +733,9 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 9. **The true-up**, on piece 4.
 
 10. **The end's third count.**
-    The crate's field and calls, the wire's field, and the roads that state a cached count unasked.
+    Built: the crate's field and its two calls, and the wire's field, which a controller's stages hear.
+    A plugin's record of a completed lease does not carry the count yet.
+    No route of a gateway states a cached count yet: every end reads none.
 
 11. **Three budgets**, in a host's own process, on pieces 9 and 10.
     The three words, the counter's slot, the charge and its correction, the answer's amount and the series.
@@ -738,8 +744,9 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 
 13. **The usage frame**, asked of a worker under a limit that counts tokens.
 
-14. **The estimate at the decision.**
-    It lands behind the piece of the admission step that takes a request's estimate ahead of its lines.
+14. **The estimate at the decision**, on piece 12 of [the admission step's build order](admission.md#build-order).
+    That piece moves a binding's naming ahead of the lines, for a held band's request alone.
+    This one moves it ahead of the limits, where a limit states an input kind.
 
 15. **A cluster proof.**
     One tenant's flood beside other tenants, with the limit and without.

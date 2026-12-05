@@ -344,6 +344,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 ("tokens_in", Type::Uint32),
                 ("tokens_out", Type::Uint32),
                 ("duration_micros", Type::Uint32),
+                ("tokens_cached", Type::Uint32),
             ],
             repeated: &[],
             optional: &[],

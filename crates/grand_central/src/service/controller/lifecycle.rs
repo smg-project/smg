@@ -620,6 +620,9 @@ fn outcome(frame: &proto::Completed) -> Result<(LeaseId, Outcome), Status> {
             tokens_in: frame.tokens_in,
             tokens_out: frame.tokens_out,
             duration_micros: frame.duration_micros,
+            // A gateway built before the field states none: zero, and the
+            // input counts as uncached, whole.
+            tokens_cached: frame.tokens_cached,
         },
     ))
 }

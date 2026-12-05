@@ -26,6 +26,7 @@ const SERVED: Outcome = Outcome {
     tokens_in: 0,
     tokens_out: 0,
     duration_micros: 0,
+    tokens_cached: 0,
 };
 
 /// One word a stage heard of a lease, as [`InOrder`] writes it.
