@@ -126,7 +126,7 @@ use super::{
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
-    sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
+    sticky_sessions::{shards_for_this_host, SessionTable},
     view::{Candidate, FixedFacts, Phase, WireModes, WorkerId},
 };
 // `Lifecycle` is named only by doc links of this module.
@@ -972,19 +972,27 @@ impl InProcess {
 
     /// [`Self::told_of`] for a lease that `document` does not tell in
     /// line ([`InForce::tells_in_line`]): one an earlier document issued,
-    /// any lease under a document that holds requests, and one a later
-    /// document issued. Out of line: a word of a document that holds no
-    /// request keeps one telling in its caller, and such a word is told
-    /// here for the requests an apply finds in flight.
+    /// any lease under a document that holds requests or states a limit
+    /// of tokens, and one a later document issued. Out of line: a word of
+    /// a document that does neither keeps one telling in its caller, and
+    /// such a word is told here for the requests an apply finds in
+    /// flight.
     ///
     /// A lease of the document's own comes here with every word where the
     /// document holds requests. It is tested first, and as in line
     /// ([`Self::told_own`]): a word the document takes nowhere ends at
     /// that test, before this door keeps anything for another road.
+    ///
+    /// The test reads the number whose leases the document tells as its
+    /// own ([`InForce::tells_own`]): its own number, by the one compare
+    /// this door always paid. Under a document that states a limit of
+    /// tokens no lease bears that number, and a lease of the document's
+    /// own goes on with the others ([`Self::told_apart`]), where its word
+    /// is told with the limits' part.
     #[cold]
     #[inline(never)]
     fn told_older(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
-        if held.lease.generation == document.spec.generation() {
+        if held.lease.generation == document.tells_own() {
             return self.told_own(document, held, said);
         }
         self.told_elsewhere(document, held, said);
@@ -1012,11 +1020,19 @@ impl InProcess {
     /// ([`Self::told_elsewhere`]). The stages that stood by an earlier
     /// lease's generation hear its word ([`InForce::stood_at`]). A lease
     /// of the document's own comes here where the document was read
-    /// anew ([`Self::told_own`]).
+    /// anew ([`Self::told_own`]), and with every word under a document
+    /// that states a limit of tokens ([`Self::told_older`]): there it is
+    /// told with the limits' part ([`Self::told_settling`]). The test of
+    /// that stands here, behind the compare that tells another
+    /// document's lease: under a document that states no limit of tokens
+    /// it is paid by a word of a later document's lease alone.
     fn told_apart(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         if held.lease.generation != document.spec.generation() {
             let stood = document.stood_at(held.lease.generation);
             return self.told_of(stood, document.spec.engine(), held, said);
+        }
+        if document.settles {
+            return self.told_settling(document, held, said);
         }
         self.told_own(document, held, said);
     }
@@ -1049,6 +1065,71 @@ impl InProcess {
     fn told_held(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         let sends = document.spec.engine();
         self.told_of(Holding(sends), sends, held, said);
+    }
+
+    /// [`Self::told_own`] under a document that states a limit of tokens
+    /// ([`Self::told_apart`]). The word is told as there, and the limits
+    /// take their part of it behind the stages', under the catch of a
+    /// word ([`Self::word_caught`]), whatever the document's stages take
+    /// of it.
+    ///
+    /// The end of the side that states the request's tokens is the
+    /// limits' too, a single's one side and a pair's decode: what they
+    /// charged the request is trued up by the counts the end states
+    /// ([`Admitted::settled`]), at the instant the clock reads here. A
+    /// single's release ends the charge untrued, and so does a pair's
+    /// release of both sides ([`Admitted::given_up`]). A prefill's last
+    /// word, its end or its release, ends the charge of a pair whose
+    /// decode never went ([`Admitted::never_went`]). The dispatch of a
+    /// decode that stood chosen says that the side went
+    /// ([`Admitted::went`]). The release of a decode alone ends the
+    /// charge untrued too, unless it may be the release of a decode call
+    /// that took no decode: the pair's decode then stands chosen again,
+    /// and its word with it ([`Admitted::decode_given_up`]). A word on a
+    /// side a pair's lease does not hold ends nothing.
+    ///
+    /// A lease of an earlier document is told as ever
+    /// ([`Self::told_apart`]) and is not trued up: what was kept of its
+    /// charge went with that document's engine.
+    ///
+    /// A function of its own, out of line: a document that states no
+    /// limit of tokens runs none of it.
+    ///
+    /// [`Admitted::settled`]: crate::engine::framework::admission::Admitted::settled
+    /// [`Admitted::given_up`]: crate::engine::framework::admission::Admitted::given_up
+    /// [`Admitted::never_went`]: crate::engine::framework::admission::Admitted::never_went
+    /// [`Admitted::went`]: crate::engine::framework::admission::Admitted::went
+    /// [`Admitted::decode_given_up`]: crate::engine::framework::admission::Admitted::decode_given_up
+    #[inline(never)]
+    fn told_settling(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        self.told_own(document, held, said);
+        let Some(admitted) = document.spec.engine().admitted() else {
+            return;
+        };
+        let pair = held.lease.side != Side::Single;
+        self.word_caught(|| match said {
+            Said::Dispatched(dispatch, _) => {
+                // A decode that stood chosen goes with this word: no call
+                // issued the side. No other dispatch reads its key.
+                if pair && dispatch.side == Side::Decode && held.decode.chosen {
+                    if let Some(key) = lease_events::key(held.decision, held.lease) {
+                        admitted.went(key);
+                    }
+                }
+            }
+            Said::Completed(outcome) if pair && outcome.side == Side::Prefill => {
+                admitted.never_went(held);
+            }
+            Said::Completed(outcome) => {
+                // The clock is read behind the take, for a charge that is
+                // trued up.
+                admitted.settled(held, &outcome, || self.clock.micros(Instant::now()));
+            }
+            Said::Released(Some(Side::Prefill), _) if pair => admitted.never_went(held),
+            Said::Released(Some(Side::Decode), _) if pair => admitted.decode_given_up(held),
+            Said::Released(Some(Side::Single | Side::Encode), _) if pair => {}
+            Said::Released(..) => admitted.given_up(held),
+        });
     }
 
     /// One word of a store's membership, said under the store's lock of its
@@ -2682,7 +2763,10 @@ impl Loaded<'_, '_> {
         };
         if let Some((pick, members, plain)) = found {
             // No stage takes a word of the request and the document keeps
-            // no sample: the place is the whole answer.
+            // no sample: the place is the whole answer. The three words
+            // asked here stand as under no limit of tokens: no limit
+            // charges the request of a place that one pick decides, and
+            // no end trues it up.
             let document = self.document;
             if !document.leases_or_samples {
                 return Ok(Some(pick));
@@ -2690,7 +2774,8 @@ impl Loaded<'_, '_> {
             // A document that keeps a sample and takes no word: the place
             // is the whole answer all the same, counted toward the thread's
             // next sample behind the pick.
-            if !document.hears_leases() {
+            let (hears_leases, hears_beside_table) = document.place_hears_leases;
+            if !hears_leases {
                 sample::place(self, maker, pick, members, clock);
                 return Ok(Some(pick));
             }
@@ -2700,7 +2785,7 @@ impl Loaded<'_, '_> {
             // whole answer with no second read of its worker, as under a
             // document that takes no word. A held request's pick over a
             // list at rest read none, there and here.
-            if !document.hears_leases_of(SessionVerdict::None) {
+            if !hears_beside_table {
                 if document.samples {
                     sample::place(self, maker, pick, members, clock);
                 }
@@ -3003,7 +3088,9 @@ impl DecisionEngine for InProcess {
         // whatever document decided it.
         // A document that holds requests tells no lease in line: each
         // word of one goes by the same door, where the ends of a booking
-        // are told ([`InForce::tells_in_line`]).
+        // are told ([`InForce::tells_in_line`]). So does a document that
+        // states a limit of tokens: a lease's end is trued up behind
+        // that door.
         let document = self.in_force();
         if held.lease.generation != document.tells_in_line() {
             self.told_older(&document, held, said);

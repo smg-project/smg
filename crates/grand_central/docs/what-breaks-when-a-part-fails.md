@@ -74,7 +74,7 @@ What a new leader does not keep:
 
 | What | What happens |
 |---|---|
-| Rate-limit counters | Each starts full, or as this controller last left it, so a tenant can spend two budgets in the minute of the change. |
+| Rate-limit counters | Each starts full, or as this controller last left it. A tenant can spend three budgets in that minute: the old leader's, the gateways' own by `share`, the new leader's. |
 | Circuit breakers | Each starts closed; a worker the old leader held back is tried again. |
 | Failed-probe counts | They start from nothing. |
 | Kept decision records | They can no longer be read. |

@@ -2326,7 +2326,14 @@ fn issue_decode_caught(
 /// where it issues a side its stages hear of, the pair's booking ends on
 /// the decodes' lines ([`hold::decode_taken`]): a count of sends took
 /// the decode at that issue. A side its sessions rule keeps from the
-/// profile books on to its send ([`hold::decode_kept`]).
+/// profile books on to its send ([`hold::decode_kept`]). Under a document
+/// that states a limit of tokens the call says too that it issued the
+/// side ([`hold::decode_taken_charged`]).
+///
+/// That word of the document is tested first, ahead of the booking's
+/// word, and each arm is one call with the call's words as they stand:
+/// the one test of a limit a decode call pays here under a document that
+/// states none.
 ///
 /// Out of line and cold: a decode call under a document that keeps no
 /// booking, behind that document's lease, runs none of it. The issue is
@@ -2357,8 +2364,12 @@ fn issue_decode_apart(
         // A count of sends took the decode at this issue where its stages
         // hear of it. One its sessions rule keeps from the profile is
         // counted at its send, by the admissions' own count: its part
-        // books on to that send.
-        if lease_events::stages_hear(decision, Side::Decode) {
+        // books on to that send. Under a document that states a limit of
+        // tokens the call says too that it issued the side.
+        if document.settles {
+            let kept = !lease_events::stages_hear(decision, Side::Decode);
+            hold::decode_taken_charged(own, first, lease, kept);
+        } else if lease_events::stages_hear(decision, Side::Decode) {
             hold::decode_taken(own, first, lease);
         } else {
             hold::decode_kept(own, first, lease);
@@ -2472,6 +2483,10 @@ pub(super) fn unanswered() -> DecideOutcome {
 /// place of its decision. `None` for every other pair. `asker` is what a
 /// controller says of the ask ([`Asker`](super::Asker)), which the limits'
 /// step reads ([`admitted::charge`]): the lists' own decision hands none.
+///
+/// An entry here issues its pair no lease. So under a document that
+/// states a limit of tokens its pair is judged as under any other
+/// admission: the limits charge it, and no end trues that charge up.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -2692,11 +2707,21 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// is the admission's to answer, by a road of its own
 /// ([`decided_holding`]). The pair's decision itself holds no judge.
 ///
+/// Under a document that states a limit of tokens every first decision
+/// is its admission's to answer, by a road of its own
+/// ([`decided_settling`]): it charges and judges the pair, holds it where
+/// an admission holds its band, and keeps the pair's charge until its
+/// decode ends. That word of the document is tested once, ahead of the
+/// judge, under a document that turns an admission on: 3 to 6
+/// instructions a pair, counted with Callgrind. A pair of any other
+/// document tests nothing for it, and the two roads above run as they
+/// stood.
+///
 /// The answer is written into `answer`, its caller's room for it, which
 /// holds an answer that nobody reads ([`unanswered`]). A pair's decision
 /// is written there once, where its sides are decided, and its issue
-/// reads it there and writes the lease beside it ([`issued`]). The two
-/// roads of an admission write the same room. As one value this function
+/// reads it there and writes the lease beside it ([`issued`]). The roads
+/// of an admission write the same room. As one value this function
 /// answered by either road, the outcome reached its caller by way of a
 /// copy: 65 instructions a pair, counted with Callgrind. Handed to its
 /// caller as a value and built around a decision that was a value, it was
@@ -2744,6 +2769,18 @@ pub(super) fn decided<'p, 'h>(
             // keeps a booking holds is then theirs to answer, by a road
             // of its own. A document none of whose admissions keeps a
             // booking has no such band. Every other pair is decided here.
+            //
+            // Under a document that states a limit of tokens every pair
+            // is its admission's to answer, ahead of that judge: by the
+            // road that charges and judges the pair itself, and keeps
+            // what the limits charged it behind its issue.
+            if own.document.settles {
+                decided_settling(
+                    own, lists, request, loads, now, token_key, hashed, sends_to, counted, lends,
+                    unread, late, answer,
+                );
+                return;
+            }
             let (facts, wires) = (&request.facts, request.constraints.wire_modes);
             let refused = admitted::pair(own, facts, lists, wires, late, loads, now);
             if let Some(refused) = refused {
@@ -2952,6 +2989,97 @@ fn decided_holding<'p, 'h>(
         let later = request.constraints.decode_later;
         booking.keep_pair(own, later, answer);
     }
+}
+
+/// [`decided`] for every pair's first decision under a document that
+/// states a limit of tokens: the hold's road ([`decided_holding`]) with
+/// what the limits charged the pair kept behind its issue.
+///
+/// The pair is charged and judged here, ahead of its hold, by the judge's
+/// step that keeps the word of the charge ([`admitted::pair_keeping`]):
+/// no judge's call stands ahead of this road. A pair that a limit in
+/// `enforce` refuses is answered here as the hold's refusal is, with no
+/// lease, and takes no ticket. The admission then answers as on the
+/// hold's road, where one holds the pair's band ([`hold::pair`]), and the
+/// pair is decided as ever. The word is kept behind the pair's issue,
+/// under its lease: with its booking, under one lock, or alone
+/// ([`hold::keep_pair_charged`]). The end of the pair's decode takes it
+/// there, and trues the limits up. The answer is written into `answer`,
+/// the room its caller was lent ([`decided`]).
+///
+/// A function of its own, and no word of the hold's road: a pair of a
+/// document that states no limit of tokens runs that road as it stood.
+/// As one function behind a test of the document's word, the two cost
+/// such a pair under a hold 10 to 14 instructions, counted with
+/// Callgrind. Out of line and cold: a document that states no limit of
+/// tokens runs none of it.
+///
+/// It decides by a copy of the decision of its own, as the hold's road
+/// does and for the same price: the closure it hands the decision is this
+/// road's own.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its call's request and its answer's room"
+)]
+fn decided_settling<'p, 'h>(
+    own: Loaded<'_, '_>,
+    lists: &PairLists<'_>,
+    request: &mut Request<'_>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+    sends_to: impl Fn(&Target) -> bool,
+    counted: impl FnOnce() -> SessionCountedUnder,
+    lends: Lends<'_>,
+    unread: bool,
+    late: Option<&Made<'_, '_>>,
+    answer: &mut DecideOutcome,
+) {
+    // The limits and the judge come ahead of the hold: a pair that takes
+    // a ticket or is shed was charged.
+    let (facts, wires) = (&request.facts, request.constraints.wire_modes);
+    let word = match admitted::pair_keeping(own, facts, lists, wires, late, loads, now) {
+        Ok(word) => word,
+        Err(refused) => {
+            answer.decision = refused;
+            issued(own, request, answer, None, now, false);
+            return;
+        }
+    };
+    let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
+    let booking = match hold::pair(own, &request.facts, sides, late, None, loads, now) {
+        Step::Go => None,
+        Step::Answer(decision) => {
+            answer.decision = decision;
+            issued(own, request, answer, None, now, false);
+            return;
+        }
+        Step::Booked(booked) => Some(booked),
+    };
+    let shadowed = own.document.any_shadow;
+    let mut said: SidesSaid = [None; 2];
+    let room = shadowed.then_some((&mut said, lends));
+    // The closure is this road's own, as the hold's road has its own.
+    let counted = move || counted();
+    let first = (None, None);
+    let into = &mut answer.decision;
+    decide_with(
+        own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
+        into,
+    );
+    if shadowed {
+        count_sides(own, &said, false);
+    }
+    let keyed = !request.facts.session_key.is_none();
+    let owed = request.constraints.decode_later || own.document.hears_leases_of_pair(keyed);
+    issued(own, request, answer, None, now, owed);
+    // The word of the pair's charge is kept with its booking, or alone
+    // where it booked none.
+    let later = request.constraints.decode_later;
+    hold::keep_pair_charged(own, booking, later, answer, word);
 }
 
 /// A pair's decision as its host takes it, with the lease its pick is

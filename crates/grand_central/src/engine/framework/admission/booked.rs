@@ -20,6 +20,20 @@
 //! time and each pool once, whichever word says so twice. A lease's guard
 //! says a word of each side it holds, at its drop too, so no booking
 //! outlives its request.
+//!
+//! **What the limits charged** a request stands beside its booking, under
+//! the same key and the same lock, where a limit of tokens took its part
+//! ([`Admitted::charged`]). The end of the side that states the request's
+//! tokens takes it, once: a single's one side, a pair's decode
+//! ([`Admitted::settled`]). A word that gives that side up takes it too,
+//! untrued ([`Admitted::given_up`]), and so does a prefill's last word
+//! whose decode never went ([`Admitted::never_went`]). A decode call that
+//! takes no decode leaves its pair's decode chosen again, and the word
+//! with it ([`Admitted::decode_given_up`]). So the word ends with the
+//! last word of its request's lease, and the table holds one for each
+//! request that is out under a limit of tokens. A request that is charged
+//! and issued no lease leaves none. A document that states no limit of
+//! tokens keeps none, and its bookings stand as they did.
 
 use std::{
     collections::hash_map::Entry,
@@ -32,11 +46,15 @@ use std::{
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
-use super::{Admitted, Engine, LineRule, Lines, Part, Sums, CROSSED, POOLS, UNLISTED, WAITS};
+use super::{
+    limits::{self, Charged},
+    Admitted, Engine, LineRule, Lines, Part, Sums, CROSSED, POOLS, UNLISTED, WAITS,
+};
 pub(crate) use crate::engine::lease_events::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
 use crate::{
     engine::{decision_engine::HeldDecision, lease_events, view::Phase},
     stages::cost_terms::Coefficients,
+    tracking::lease::{Outcome, Side, TransportClass},
 };
 
 /// The encoders' pool among the pools of a request's road
@@ -352,13 +370,56 @@ pub(crate) enum Key {
     Lease(u64),
 }
 
-/// The parts that stand booked under one engine, by the key of each one's
-/// request.
+/// What stands under one lock of an engine, by the key of each one's
+/// request: the parts that stand booked, and what the limits charged the
+/// requests that are out under a limit of tokens. Maps of their own, so a
+/// booking holds no byte of a charge: a document that states no limit of
+/// tokens keeps its bookings as it did.
 #[derive(Debug, Default)]
-pub(super) struct Bookings([Mutex<FxHashMap<Key, Booking>>; SHARDS]);
+struct Standing {
+    booked: FxHashMap<Key, Booking>,
+    charged: FxHashMap<Key, Charged>,
+    /// The words of the pairs whose decode still stands chosen: nothing
+    /// was issued for that side yet ([`Admitted::stands_chosen`]). The
+    /// prefill's last word takes a word here, and leaves the word of a
+    /// pair whose decode went ([`Admitted::never_went`]).
+    chosen: FxHashMap<Key, Charged>,
+    /// The words of the pairs whose decode a decode call issued, until
+    /// the pair's next word ([`Admitted::asked`]). The call may take no
+    /// decode: its release of the side then puts the word back with the
+    /// chosen ones ([`Admitted::decode_given_up`]). Every other word of
+    /// the pair ends that wait.
+    asked: FxHashMap<Key, Charged>,
+}
+
+impl Standing {
+    /// Keeps the booking of `part` on `lines`' pools `pools` under `key`
+    /// ([`Admitted::record`]): the answer is whether it is kept.
+    #[inline(always)]
+    fn record(&mut self, key: Key, lines: &Arc<Lines>, part: Part, pools: u8) -> bool {
+        match self.booked.entry(key) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(free) => {
+                free.insert(Booking {
+                    lines: Arc::clone(lines),
+                    part,
+                    pools,
+                    to_send: false,
+                    asked: false,
+                });
+                true
+            }
+        }
+    }
+}
+
+/// What stands under one engine until the words of each request's lease
+/// end it, by the key of each one's request.
+#[derive(Debug, Default)]
+pub(super) struct Bookings([Mutex<Standing>; SHARDS]);
 
 impl Bookings {
-    fn of(&self, key: Key) -> &Mutex<FxHashMap<Key, Booking>> {
+    fn of(&self, key: Key) -> &Mutex<Standing> {
         // A seed's low bits are drawn, and a lease's number counts up.
         let (Key::Seed(number) | Key::Lease(number)) = key;
         let at = usize::try_from(number % SHARDS as u64).unwrap_or(0);
@@ -398,19 +459,7 @@ impl Admitted {
     /// one seed for two requests. Its caller ends a booking that is not
     /// kept at once.
     pub(crate) fn record(&self, key: Key, lines: &Arc<Lines>, part: Part, pools: u8) -> bool {
-        match self.bookings.of(key).lock().entry(key) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(free) => {
-                free.insert(Booking {
-                    lines: Arc::clone(lines),
-                    part,
-                    pools,
-                    to_send: false,
-                    asked: false,
-                });
-                true
-            }
-        }
+        self.bookings.of(key).lock().record(key, lines, part, pools)
     }
 
     /// The decodes' part of the booking under `key` books on to its
@@ -420,7 +469,7 @@ impl Admitted {
     /// takes it at its send, which ends the part ([`Self::unbook`]), as
     /// its release does. Its prefill's end leaves it ([`Self::left`]).
     pub(crate) fn books_to_send(&self, key: Key) {
-        if let Some(booking) = self.bookings.of(key).lock().get_mut(&key) {
+        if let Some(booking) = self.bookings.of(key).lock().booked.get_mut(&key) {
             booking.to_send = true;
         }
     }
@@ -428,7 +477,8 @@ impl Admitted {
     /// Ends the booking under `key` on those of `pools` it still books:
     /// its part leaves their lines. A pool ends once, whatever word says
     /// it again, and a key that keeps no booking ends nothing: a lease of
-    /// an earlier document's engine, or a request that booked none.
+    /// an earlier document's engine, or a request that booked none. What
+    /// the limits charged the request stands until its own end.
     pub(crate) fn unbook(&self, key: Key, pools: u8) {
         self.end(key, pools, false);
     }
@@ -442,14 +492,14 @@ impl Admitted {
     /// prefill's last word always comes, so no record outlives its pair.
     fn end(&self, key: Key, pools: u8, released: bool) {
         let mut kept = self.bookings.of(key).lock();
-        let Some(booking) = kept.get_mut(&key) else {
+        let Some(booking) = kept.booked.get_mut(&key) else {
             return;
         };
         booking.lines.unbook(booking.part, booking.pools & pools);
         booking.pools &= !pools;
         booking.asked &= released;
         if booking.pools == 0 && !booking.asked {
-            kept.remove(&key);
+            kept.booked.remove(&key);
         }
     }
 
@@ -467,10 +517,10 @@ impl Admitted {
     #[cfg(feature = "controller")]
     pub(crate) fn rekey(&self, seed: u64, lease: u64) {
         let (from, to) = (Key::Seed(seed), Key::Lease(lease));
-        let Some(booking) = self.bookings.of(from).lock().remove(&from) else {
+        let Some(booking) = self.bookings.of(from).lock().booked.remove(&from) else {
             return;
         };
-        match self.bookings.of(to).lock().entry(to) {
+        match self.bookings.of(to).lock().booked.entry(to) {
             Entry::Occupied(_) => booking.lines.unbook(booking.part, booking.pools),
             Entry::Vacant(free) => {
                 free.insert(booking);
@@ -487,7 +537,7 @@ impl Admitted {
     /// One lock, the one this word took before it kept the record.
     pub(crate) fn asked_by_call(&self, key: Key, kept: bool) {
         let mut records = self.bookings.of(key).lock();
-        let Some(booking) = records.get_mut(&key) else {
+        let Some(booking) = records.booked.get_mut(&key) else {
             return;
         };
         if kept {
@@ -508,7 +558,7 @@ impl Admitted {
     /// asked, or that keeps no record under this engine, books nothing.
     pub(crate) fn books_again(&self, key: Key) {
         let mut kept = self.bookings.of(key).lock();
-        let Some(booking) = kept.get_mut(&key) else {
+        let Some(booking) = kept.booked.get_mut(&key) else {
             return;
         };
         if !booking.asked {
@@ -553,7 +603,7 @@ impl Admitted {
         // the end of one that leaves. The prefill's end is no release of
         // the decode: a call's wait ends here.
         let mut kept = self.bookings.of(key).lock();
-        let Some(booking) = kept.get_mut(&key) else {
+        let Some(booking) = kept.booked.get_mut(&key) else {
             return;
         };
         booking.asked = false;
@@ -563,7 +613,179 @@ impl Admitted {
         booking.lines.unbook(booking.part, booking.pools & DECODES);
         booking.pools &= !DECODES;
         if booking.pools == 0 {
-            kept.remove(&key);
+            kept.booked.remove(&key);
+        }
+    }
+
+    /// Keeps what the limits charged a request, `charged`, under `key`: a
+    /// single request's seed, a pair's lease. The end of the request's
+    /// lease takes the word and trues the limits up ([`Self::settled`]),
+    /// and a word that gives the request up takes it untrued
+    /// ([`Self::given_up`]). A word of no limit is kept nowhere. A
+    /// key that keeps a word already keeps its own, as under a host that
+    /// states one seed for two requests: the charge that is not kept is
+    /// never trued up.
+    pub(crate) fn charged(&self, key: Key, charged: Charged) {
+        if charged.any() {
+            let mut kept = self.bookings.of(key).lock();
+            kept.charged.entry(key).or_insert(charged);
+        }
+    }
+
+    /// [`Self::record`] for a request that the limits charged too: its
+    /// booking and the word of its charge are kept under the key's one
+    /// lock ([`Self::charged`]). The answer is whether the booking is
+    /// kept, as [`Self::record`] says it.
+    pub(crate) fn record_charged(
+        &self,
+        key: Key,
+        (lines, part, pools): (&Arc<Lines>, Part, u8),
+        charged: Charged,
+    ) -> bool {
+        let mut kept = self.bookings.of(key).lock();
+        if charged.any() {
+            kept.charged.entry(key).or_insert(charged);
+        }
+        kept.record(key, lines, part, pools)
+    }
+
+    /// The word kept under `key` is a pair's whose decode stands chosen:
+    /// its request sends the decode later, and nothing was issued for
+    /// that side at the pair's first decision. The word stands apart from
+    /// here until the side goes ([`Self::went`], [`Self::asked`]), and the
+    /// prefill's last word takes it where the side never did
+    /// ([`Self::never_went`]).
+    pub(crate) fn stands_chosen(&self, key: Key) {
+        let mut kept = self.bookings.of(key).lock();
+        if let Some(word) = kept.charged.remove(&key) {
+            kept.chosen.entry(key).or_insert(word);
+        }
+    }
+
+    /// The chosen decode of the pair under `key` went with no decode
+    /// call: its dispatch says so. Its word stands with those of the
+    /// requests that are out from here: the decode's own end takes it
+    /// ([`Self::settled`]), and the prefill's last word leaves it.
+    pub(crate) fn went(&self, key: Key) {
+        let mut kept = self.bookings.of(key).lock();
+        if let Some(word) = kept.chosen.remove(&key) {
+            kept.charged.entry(key).or_insert(word);
+        }
+    }
+
+    /// A decode call issued the chosen decode of the pair under `key`.
+    /// The call may take no decode: it then gives the side up by name,
+    /// and the pair stands as before the call, its decode chosen again
+    /// ([`Self::decode_given_up`]). So the word waits apart for the pair's
+    /// next word. The decode's own end takes it there
+    /// ([`Self::settled`]), and the prefill's last word puts it with those
+    /// of the requests that are out ([`Self::never_went`]).
+    pub(crate) fn asked(&self, key: Key) {
+        let mut kept = self.bookings.of(key).lock();
+        if let Some(word) = kept.chosen.remove(&key) {
+            kept.asked.entry(key).or_insert(word);
+        }
+    }
+
+    /// The prefill of the pair that `held` lends said its last word, its
+    /// end or its release. A decode that never went leaves with it: one
+    /// that still stood chosen, and one its host gave up by name, of which
+    /// no word was said. The word of such a pair's charge ends here,
+    /// untrued. A decode that went keeps the word for its own end: one
+    /// that a decode call issued is out from here, whatever the call's
+    /// host does with it.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn never_went(&self, held: &HeldDecision<'_>) {
+        if let Some(key) = lease_events::key(held.decision, held.lease) {
+            let mut kept = self.bookings.of(key).lock();
+            kept.chosen.remove(&key);
+            if let Some(word) = kept.asked.remove(&key) {
+                kept.charged.entry(key).or_insert(word);
+            }
+        }
+    }
+
+    /// The decode of the pair that `held` lends was given up alone, by
+    /// name, ahead of its send. Where a decode call issued the side and no
+    /// other word of the pair came since, the release may be that call's
+    /// own, of a side it could send to nobody: the decode stands chosen
+    /// again, and the word with it ([`Self::stands_chosen`]). The pair's
+    /// prefill has its last word still to say there, since a decode call
+    /// asks behind a prefill that is held. Any other decode that is given
+    /// up ends the word of its pair's charge, untrued.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn decode_given_up(&self, held: &HeldDecision<'_>) {
+        if let Some(key) = lease_events::key(held.decision, held.lease) {
+            let mut kept = self.bookings.of(key).lock();
+            match kept.asked.remove(&key) {
+                Some(word) => {
+                    kept.chosen.entry(key).or_insert(word);
+                }
+                None => {
+                    kept.charged.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// The side that states the tokens of the request `held` lends was
+    /// given up with no outcome: a single's one side, or a pair's two
+    /// sides in one word. The word of the request's charge ends here,
+    /// untrued, wherever it stands: a request that is given up keeps its
+    /// charge.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn given_up(&self, held: &HeldDecision<'_>) {
+        if let Some(key) = lease_events::key(held.decision, held.lease) {
+            let mut kept = self.bookings.of(key).lock();
+            kept.charged.remove(&key);
+            kept.chosen.remove(&key);
+            kept.asked.remove(&key);
+        }
+    }
+
+    /// The limits' part of a lease's end: a side of the request `held`
+    /// lends ended with `outcome`, at the instant `now` reads on the
+    /// engine's clock, in microseconds. The clock is read for a charge
+    /// that the end moves, and for no other end: a request that no limit
+    /// charged reads none, and neither does an end that states no count
+    /// ([`limits::true_up`]). Where that side states the request's tokens, a
+    /// single's one and a pair's decode, the charge kept under the
+    /// request's key is taken, once, and a good end trues its limits up by
+    /// the two counts the outcome states ([`limits::true_up`]). An end
+    /// that failed keeps its charge: the word is dropped untrued. A key
+    /// that keeps no charge settles nothing: a request that no limit of
+    /// tokens charged, and a lease of an earlier document's engine.
+    ///
+    /// The word of a decode that a decode call issued is taken where it
+    /// waits ([`Self::asked`]): that side ended ahead of its prefill.
+    ///
+    /// The key's lock is held for the take alone, and each limit trues up
+    /// under its own. Out of line: a document that states no limit of
+    /// tokens runs none of it.
+    #[inline(never)]
+    pub(crate) fn settled(
+        &self,
+        held: &HeldDecision<'_>,
+        outcome: &Outcome,
+        now: impl FnOnce() -> u64,
+    ) {
+        if held.lease.side != Side::Single && outcome.side != Side::Decode {
+            return;
+        }
+        let Some(key) = lease_events::key(held.decision, held.lease) else {
+            return;
+        };
+        let taken = {
+            let mut kept = self.bookings.of(key).lock();
+            let out = kept.charged.remove(&key);
+            out.or_else(|| kept.asked.remove(&key))
+        };
+        if let Some(charged) = taken.filter(|_| outcome.class == TransportClass::Ok) {
+            let limits = self.limits_at(charged.admission());
+            limits::true_up(limits, charged, outcome.tokens_in, outcome.tokens_out, now);
         }
     }
 

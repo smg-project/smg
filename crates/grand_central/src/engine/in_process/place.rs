@@ -2444,6 +2444,15 @@ impl Made<'_, '_> {
         self.request.ticket
     }
 
+    /// Whether the call's first ask was its request's first: the request
+    /// states neither a ticket ([`PlaceRequest::ticket`]) nor an ask made
+    /// again ([`PlaceRequest::asked_again`]). Either says that another
+    /// call asked the request first, under a document that this call
+    /// cannot name.
+    pub(super) fn arrived(&self) -> bool {
+        self.request.ticket.is_none() && !self.request.asked_again
+    }
+
     /// Whether the call sends to the worker at `place` of `list`, one
     /// worker of a target ([`RequestMaker::sends_to`]). The answer is kept
     /// in `kept`.

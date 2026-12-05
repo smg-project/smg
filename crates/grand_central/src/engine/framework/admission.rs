@@ -1151,12 +1151,15 @@ pub(crate) struct Admitted {
     /// where that one is on and states a limit: its place in
     /// [`Self::limited`].
     limited_of_binding: Vec<Option<usize>>,
+    /// Whether a limit states an amount of tokens ([`Self::trues_up`]).
+    trues: bool,
     /// The age past which a report is stale (`view.max_report_age_ms`).
     max_age_micros: u64,
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
-    /// The parts that stand booked, by the key of each one's request
-    /// ([`Admitted::record`]).
+    /// What stands until a request's lease ends it, by the key of each
+    /// one's request: the part it booked ([`Admitted::record`]), and what
+    /// the limits charged it ([`Admitted::charged`]).
     bookings: booked::Bookings,
     /// The document's signals, where a line names one
     /// ([`Self::name_signals`]): none where no line does.
@@ -1175,6 +1178,7 @@ impl Admitted {
             of_binding: vec![None; bindings],
             limited: Vec::new(),
             limited_of_binding: vec![None; bindings],
+            trues: false,
             max_age_micros,
             senders: ArcSwap::default(),
             kept: Mutex::default(),
@@ -1197,6 +1201,7 @@ impl Admitted {
                 *of = Some(self.limited.len());
             }
         }
+        self.trues |= limits.iter().any(Limit::counts_tokens);
         self.limited.push(Limited {
             name: name.into(),
             enforces: limits.iter().any(Limit::enforces),
@@ -1221,6 +1226,28 @@ impl Admitted {
     /// one is on: none where it states none.
     pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {
         self.limited_of(at).map_or(&[], |(limits, ..)| limits)
+    }
+
+    /// The place, among the admissions that state a limit, of the one the
+    /// binding at `at` names: what the word of a charge names its limits
+    /// by ([`Self::limits_at`]).
+    pub(crate) fn limited_place_of(&self, at: u32) -> Option<usize> {
+        self.limited_of_binding.get(at as usize).copied().flatten()
+    }
+
+    /// The limits of the admission at `place` among those that state a
+    /// limit ([`Self::limited_place_of`]): none past the last of them.
+    pub(crate) fn limits_at(&self, place: usize) -> &[Limit] {
+        let limited = self.limited.get(place);
+        limited.map_or(&[], |limited| &limited.limits)
+    }
+
+    /// Whether a limit states an amount of tokens. Such a document trues a
+    /// request up at its lease's end ([`limits::true_up`]): it takes that
+    /// end and the lease's release, and keeps what each request was
+    /// charged until then ([`Self::charged`]).
+    pub(crate) const fn trues_up(&self) -> bool {
+        self.trues
     }
 
     /// Whether the binding at `at` names an admission that is on: one that
@@ -1913,7 +1940,9 @@ impl Engine {
     /// whose admissions state limits alone asks neither, and no band of a
     /// host. Its bindings that name one still take their requests to
     /// their whole decision, where each is charged
-    /// ([`Admitted::named_at`]).
+    /// ([`Admitted::named_at`]). A limit of tokens asks the lease all the
+    /// same, and no count out of line: the lease's end trues the request
+    /// up ([`Admitted::trues_up`]).
     pub(crate) fn admit(&mut self, admitted: Admitted) {
         if admitted.has_lines() {
             self.seat_flags |= ADMISSIONS;

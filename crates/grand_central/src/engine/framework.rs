@@ -9842,9 +9842,13 @@ impl Engine {
     /// ([`Self::sent`]). The count in force at the send may be a later
     /// document's, and one that credits. A decision with no request made
     /// states no holding.
+    ///
+    /// A limit of tokens takes a lease's end ([`Self::trues_up`]): under
+    /// a document that states one a count of sends is not all, and the
+    /// pick of a request whose binding names an admission keeps its lease.
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_alone(&self) -> bool {
-        self.owes_sends_unadmitted() && self.seat_flags & ADMISSIONS == 0
+        self.owes_sends_unadmitted() && self.seat_flags & ADMISSIONS == 0 && !self.trues_up()
     }
 
     /// [`Self::owes_sends_alone`] but for the lines of an admission:
@@ -9862,11 +9866,23 @@ impl Engine {
     /// no lease either, by the same send: the binding of such a place
     /// names no admission. A request that call made keeps its lease beside
     /// an admission, as a request whose admission states a line does.
+    ///
+    /// The word stands under a limit of tokens too ([`Self::trues_up`]):
+    /// no limit charges a request whose binding names no admission, so no
+    /// end trues it up and its place needs no lease for one.
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_unadmitted(&self) -> bool {
         !self.sent_credits.is_empty()
             && !self.hears.intersects(EventSet::LEASE)
             && self.explain_sample == 0
+    }
+
+    /// Whether an admission of the document that is on states a limit of
+    /// tokens ([`admission::Admitted::trues_up`]): the limit trues a
+    /// request up at its lease's end.
+    #[cfg(feature = "in-process")]
+    fn trues_up(&self) -> bool {
+        self.admitted.as_ref().is_some_and(|on| on.trues_up())
     }
 
     /// Says how a dispatch tells the tallies of sends as they stand
@@ -9908,7 +9924,38 @@ impl Engine {
     /// (`Engine::send_ended`). Under an admission that holds requests a
     /// release is taken too: a request given up ahead of its send books
     /// its part no more ([`admission::Admitted::unbook`]).
+    ///
+    /// Under an admission that states a limit of tokens a lease's end and
+    /// its release are taken, whatever counts the sends. The end trues the
+    /// request up ([`admission::Admitted::settled`]), and the release ends
+    /// what the limits kept of its charge
+    /// ([`admission::Admitted::given_up`]).
     fn with_sends(&self, hears: EventSet) -> EventSet {
+        let hears = self.with_counts(hears);
+        #[cfg(feature = "in-process")]
+        if self.trues_up() {
+            return hears.with(EventKind::Completed).with(EventKind::Released);
+        }
+        hears
+    }
+
+    /// What the engine hears and what stands beside its session table
+    /// ([`Lifecycle::hears`], [`Self::hears_beside_table`]) but for a
+    /// limit's true-up: the two as under the same document with no limit
+    /// of tokens. No limit charges the request of a place that one pick
+    /// decides, so no end trues it up, and these say whether that place
+    /// is its request's whole answer.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn hears_untrued(&self) -> (EventSet, EventSet) {
+        (
+            self.with_counts(self.hears),
+            self.with_counts(self.stages_hear),
+        )
+    }
+
+    /// [`Self::with_sends`] but for a limit's true-up: `hears` with what
+    /// the counts of sends and a hold's lines take.
+    fn with_counts(&self, hears: EventSet) -> EventSet {
         if self.sent_credits.is_empty() {
             return hears;
         }
