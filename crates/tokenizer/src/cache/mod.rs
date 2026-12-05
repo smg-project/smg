@@ -393,6 +393,10 @@ impl Decoder for CachedTokenizer {
         self.inner.decode(token_ids, skip_special_tokens)
     }
 
+    fn skips_special_token(&self, id: TokenIdType) -> bool {
+        self.inner.skips_special_token(id)
+    }
+
     // Incremental decoding is the inner tokenizer's business too; without these
     // forwards a cached tokenizer would fall back to the generic double decode.
     fn decode_step(
