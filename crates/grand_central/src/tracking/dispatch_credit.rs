@@ -490,9 +490,9 @@ impl DispatchCredit {
     }
 
     /// [`Self::dispatched_holding`] under a document that states a
-    /// line, told by an engine: `told` is that engine's generation,
-    /// what the send's worker held of its prompt, and whether the send
-    /// is born ended ([`Self::ahead`]). Where it is, the row
+    /// line, told by an engine: `told` is that engine's generation and
+    /// what the send's worker held of its prompt, and `ENDED` says
+    /// whether the send is born ended ([`Self::ahead`]). Where it is, the row
     /// that takes the send keeps it among its ended sends in the same
     /// step, under the lock that holds the send
     /// ([`RankCredit::record_told`](super::rank_credit::RankCredit::record_told)):
@@ -511,37 +511,36 @@ impl DispatchCredit {
     /// one. Where a later engine's count took a copy of the row ahead
     /// of this send, the send is handed on ([`Self::forward`]), and
     /// each heir asks its own cutoff whether the send is born ended
-    /// there. Built into its caller, which states the third word of
-    /// `told` in place: the road of a send born ended stands apart.
+    /// there. Built into its caller, which names `ENDED` in place: the
+    /// road of a send born ended is built apart, and what records
+    /// every other send is a remainder and one call, built in line.
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(crate) fn dispatched_from(
+    pub(crate) fn dispatched_from<const ENDED: bool>(
         &self,
-        told: (u64, u32, bool),
+        told: (u64, u32),
         lease: &Lease,
         target: &Target,
         side: Side,
         since_decision_micros: u32,
         present: &impl Fn() -> bool,
     ) {
-        let (teller, held, ended) = told;
+        let (teller, held) = told;
         let credits = self.credits();
         let mut laid = None;
         let credit = |row: &RankCredit, at_micros: u64, size: SendSize| {
             let size = self.remainder(side, size, held);
-            let copied = if ended {
+            let copied = if ENDED {
                 row.record_told(at_micros, size, || true, &credits.copied)
             } else {
                 row.record_marked(at_micros, size, &credits.copied)
             };
-            if copied > teller {
-                laid = Some((copied, at_micros, size));
-            }
+            laid = Some((copied, at_micros, size));
         };
         let since = since_decision_micros;
         let rank = credits.dispatched(lease, target, side, since, present, credit);
-        if let Some((copied, at_micros, size)) = laid {
-            let word = |heir: &Self, row: &RankCredit| {
+        if let Some((copied, at_micros, size)) = laid.filter(|laid| laid.0 > teller) {
+            let word = move |heir: &Self, row: &RankCredit| {
                 row.record_told(at_micros, size, || heir.ahead(lease), &heir.credits.copied)
             };
             self.forward((teller, copied), rank, present(), &word);
@@ -692,14 +691,16 @@ impl DispatchCredit {
         if !self.takes_ends() || (lease.generation < self.ends_since() && unmarked()) {
             return;
         }
-        let took = self.took(lease, side, held);
-        let word = |count: &Self, row: &RankCredit| {
-            let takes = || lease.generation >= count.ends_since();
-            row.send_ended(took, lease.issued_micros, takes, &count.credits().copied)
-        };
+        let (took, issued) = (self.took(lease, side, held), lease.issued_micros);
+        let takes = move |count: &Self| lease.generation >= count.ends_since();
         let tally = credits.tally.load();
-        let copied = tally.get(&rank).map_or(0, |row| word(self, row));
+        let copied = tally.get(&rank).map_or(0, |row| {
+            row.send_ended(took, issued, || takes(self), &credits.copied)
+        });
         if copied > teller {
+            let word = move |heir: &Self, row: &RankCredit| {
+                row.send_ended(took, issued, || takes(heir), &heir.credits.copied)
+            };
             self.forward((teller, copied), rank, false, &word);
         }
     }

@@ -1937,9 +1937,7 @@ fn a_send_of_an_earlier_generation_reads_as_nothing_from_its_dispatch_on() {
         (flying.requests, flying.tokens)
     };
     for generation in [1, 2] {
-        let (lease, target) = (lease(generation), target(&row));
-        let told = (0, 0, credit.ahead(&lease));
-        credit.dispatched_from(told, &lease, &target, Side::Single, DELAY, &|| true);
+        told(0, &credit, generation, START);
     }
     assert_eq!(read(), (1, 100), "the send of the count's own generation");
     credit.send_ended(0, rank, &lease(1), Side::Single, 0);
@@ -1967,8 +1965,7 @@ fn a_send_born_ended_marks_the_row_that_holds_it_and_no_later_one() {
     credit.ends_from(2);
     let (early, later) = (lease(1, START), lease(2, START + 500));
     assert!(credit.ahead(&early), "issued ahead of the count's ends");
-    let told = (0, 0, true);
-    credit.dispatched_from(told, &early, &target(&row), Side::Single, DELAY, &|| true);
+    credit.dispatched_from::<true>((0, 0), &early, &target(&row), Side::Single, DELAY, &|| true);
     // The worker leaves and stands again, and a later send lays its row
     // anew.
     credit.membership_at(&Membership::Removed(row.id), &|| START + 400);
@@ -2042,8 +2039,7 @@ fn a_copy_that_is_told_on_takes_the_words_an_older_engine_tells_its_count() {
     };
     let sent = |by: u64, count: &DispatchCredit, at: usize, issued: u64| {
         let (lease, target) = (lease(issued), target(&rows[at]));
-        let told = (by, 0, false);
-        count.dispatched_from(told, &lease, &target, Side::Single, DELAY, &|| true);
+        count.dispatched_from::<false>((by, 0), &lease, &target, Side::Single, DELAY, &|| true);
     };
     sent(1, &standing, 0, START);
     // The engine of the generation 2 takes two copies, the second of
@@ -2098,8 +2094,11 @@ fn lined(delay_ms: u32) -> Arc<DispatchCredit> {
 fn told(by: u64, count: &DispatchCredit, of: u64, issued: u64) {
     let lease = leased(of, issued);
     let target = target(&row(7, 0));
-    let told = (by, 0, count.ahead(&lease));
-    count.dispatched_from(told, &lease, &target, Side::Single, DELAY, &|| true);
+    if count.ahead(&lease) {
+        count.dispatched_from::<true>((by, 0), &lease, &target, Side::Single, DELAY, &|| true);
+    } else {
+        count.dispatched_from::<false>((by, 0), &lease, &target, Side::Single, DELAY, &|| true);
+    }
 }
 
 #[cfg(feature = "in-process")]
@@ -2266,7 +2265,7 @@ fn a_send_that_a_document_with_no_line_tells_reads_as_ended_in_a_copy() {
     standing.ends_from(1);
     standing.copy_told(&copy, 2);
     let (lease, target) = (leased(0, START), target(&row(7, 0)));
-    standing.dispatched(&lease, &target, Side::Single, DELAY, &|| true);
+    standing.dispatched(&lease, &target, Side::Single, DELAY, || true);
     assert_eq!(in_flight(&standing), 1, "the kept count counts it on");
     assert_eq!(in_flight(&copy), 0, "and the copy reads nothing of it");
     told(0, &copy, 0, START);

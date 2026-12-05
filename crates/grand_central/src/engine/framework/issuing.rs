@@ -328,12 +328,12 @@ impl Engine {
         // One compare a count ahead of the record, and one behind it.
         let since = since_decision_micros;
         let holds = self.tells == Tells::LinesHolding;
-        let (by, held) = (self.generation, if holds { stated.holding() } else { 0 });
+        let told = (self.generation, if holds { stated.holding() } else { 0 });
         for credit in &self.sent_credits {
             if credit.ahead(lease) {
-                credit.dispatched_from((by, held, true), lease, target, side, since, present);
+                credit.dispatched_from::<true>(told, lease, target, side, since, present);
             } else {
-                credit.dispatched_from((by, held, false), lease, target, side, since, present);
+                credit.dispatched_from::<false>(told, lease, target, side, since, present);
             }
         }
         if let Some(admitted) = &self.admitted {
