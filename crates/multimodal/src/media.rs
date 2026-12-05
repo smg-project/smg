@@ -6835,6 +6835,7 @@ fn read_image_header(
         color,
         coefficient_bytes,
         decode_frame,
+        four_components,
     } = match header {
         Some(header) => header,
         None => header_of(bytes)?,
@@ -6860,7 +6861,15 @@ fn read_image_header(
         };
         // Native JPEG can emit RGB from a grayscale header.
         let bytes_per_pixel = usize::from(color.bytes_per_pixel()).max(3);
-        let source_bytes = larger(&|(w, h)| pixel_bytes(w, h, bytes_per_pixel));
+        let pixels = |bytes_per_pixel: usize| larger(&|(w, h)| pixel_bytes(w, h, bytes_per_pixel));
+        // The pixels of the frame the decode reads, which libjpeg-turbo writes
+        // four bytes a pixel for a frame of four components before it narrows
+        // them.
+        let source_bytes = pixels(if four_components {
+            bytes_per_pixel.max(4)
+        } else {
+            bytes_per_pixel
+        });
         let flatten = color.has_alpha() && transparency != TransparencyPolicy::KeepAlpha;
         let resize_bytes = larger(&|(frame_width, frame_height)| {
             let (width, height) = if orientation_swaps_axes(orientation) {
@@ -6887,7 +6896,7 @@ fn read_image_header(
         let orientation_bytes = if orientation == image::metadata::Orientation::NoTransforms {
             0
         } else {
-            source_bytes
+            pixels(bytes_per_pixel)
         };
         let alpha_bytes = if !flatten {
             0
@@ -6954,6 +6963,9 @@ struct ImageHeader {
     /// not the pixel count: the input charge takes each term at the larger of
     /// the two frames.
     decode_frame: Option<(u32, u32)>,
+    /// Whether the frame the JPEG decode reads holds four components, which
+    /// libjpeg-turbo writes four bytes a pixel before it narrows them.
+    four_components: bool,
 }
 
 /// The [`ImageHeader`] of an encoded image.
@@ -6995,10 +7007,12 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
         })
         .filter(|&frame| frame != size)
     };
+    let four_components = read.is_some_and(|(frame, _)| frame.components == 4);
     if let Some(WalkedJpegHeader {
         size: Some(size),
         orientation,
         color,
+        four_components: walked_four_components,
         ..
     }) = walked
     {
@@ -7008,6 +7022,7 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
             color,
             coefficient_bytes,
             decode_frame: decode_frame(size),
+            four_components: walked_four_components || four_components,
         });
     }
     let mut decoder = reader.into_decoder()?;
@@ -7024,6 +7039,7 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
         color: decoder.color_type(),
         coefficient_bytes,
         decode_frame: decode_frame(size),
+        four_components,
     })
 }
 
@@ -7071,6 +7087,9 @@ struct WalkedJpegHeader {
     /// The offset in the bytes behind the frame header the walk read; `None`
     /// where it read none.
     frame_end: Option<usize>,
+    /// Whether the frame holds four components; `false` where the walk read
+    /// no frame.
+    four_components: bool,
 }
 
 /// The orientation tag and the frame size of a JPEG, read by a walk of its
@@ -7128,6 +7147,7 @@ fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
                     color,
                     coefficient_bytes: frame.map(|frame| frame.coefficient_bytes(scan)),
                     frame_end,
+                    four_components: frame.is_some_and(|frame| frame.count == 4),
                 });
             }
             // The length counts its own two bytes.
