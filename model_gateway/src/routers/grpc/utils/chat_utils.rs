@@ -1432,7 +1432,7 @@ fn transform_content_field(
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
 ) -> Result<(), PromptError> {
-    let Some(content_array) = content_value.as_array() else {
+    let Value::Array(content_array) = content_value else {
         return Ok(()); // Not multimodal, keep as-is
     };
 
@@ -1504,28 +1504,25 @@ fn transform_content_field(
             // walks them and writes each anchor where its part sits (a text
             // part before an image renders before it), which is how the
             // engine's own server hands them to such a template. A refusal
-            // part becomes a text part, as that server hands it over.
-            let processed_parts: Vec<Value> = content_array
-                .iter()
-                .map(|part| {
-                    part.as_object()
-                        .and_then(|obj| {
-                            let type_str = obj.get("type")?.as_str()?;
-                            match type_str {
-                                "image_url" => Some(json!({"type": "image"})),
-                                "video_url" => Some(json!({"type": "video"})),
-                                "audio_url" | "input_audio" => Some(json!({"type": "audio"})),
-                                "refusal" => {
-                                    Some(json!({"type": "text", "text": obj.get("refusal")?}))
-                                }
-                                _ => None,
-                            }
-                        })
-                        .unwrap_or_else(|| part.clone())
-                })
-                .collect();
-
-            *content_value = Value::Array(processed_parts);
+            // part becomes a text part, as that server hands it over. Each
+            // such part is replaced where it sits; every other part, a text
+            // part above all, stays in the message's value uncopied.
+            for part in content_array {
+                let Some(obj) = part.as_object() else {
+                    continue;
+                };
+                let placeholder = match obj.get("type").and_then(Value::as_str) {
+                    Some("image_url") => json!({"type": "image"}),
+                    Some("video_url") => json!({"type": "video"}),
+                    Some("audio_url" | "input_audio") => json!({"type": "audio"}),
+                    Some("refusal") => match obj.get("refusal") {
+                        Some(refusal) => json!({"type": "text", "text": refusal}),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                *part = placeholder;
+            }
         }
     }
 
