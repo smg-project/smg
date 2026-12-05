@@ -86,11 +86,16 @@ Under `enforce` it holds.
 | Program | `log-only` | `enforce` |
 |---|---|---|
 | An SMG gateway alone | Yes. | Yes, with the gateway's priority scheduler off. |
-| SMG gateways that ask a controller | Yes. | Yes, with each gateway's priority scheduler off. |
+| SMG gateways that ask a controller | Yes. | Yes, with each gateway's priority scheduler off, and with the one exception below. |
 
 The *controller* is the standalone Grand Central service that several gateways ask: [Run the service](service.md) covers it.
 Under a controller, the controller keeps the hold: one order and one `queue_size` for all its gateways.
 Each gateway keeps its held requests open, and asks the controller again when the controller says that a request's turn has come.
+
+The exception is the `epd` plan.
+A binding's *plan* says which roles of worker one decision covers: [Prefill-decode and encode](prefill-decode-and-encode.md) explains the three plans.
+The `epd` plan covers a prefill-decode pair and *encode* workers, which serve a request's images and other media.
+A controller refuses a spec that holds requests under `epd`: see [Not built yet](#not-built-yet).
 
 A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) refuses `enforce`: that scheduler already makes requests wait by class.
 It refuses at its start, and it refuses a spec with `enforce` that a controller pushes.
@@ -127,7 +132,7 @@ A hold lists one to four lines, under its admission's `lines`.
 
 | Field | What it sets | Default |
 |---|---|---|
-| `pool` | The side whose workers the line reads: `single`, `prefill` or `decode`. An `encode` line only counts, under `log-only`: see [Not built yet](#not-built-yet). | `single`, for a binding that picks one worker |
+| `pool` | The side whose workers the line reads: `single`, `prefill` or `decode`, or `encode` under the `epd` plan. | `single`, for a binding that picks one worker |
 | `used` | Named values of each worker, each with a coefficient. | Required |
 | `capacity` | One worker's capacity: a number above zero, or `signal.<name>`. | Required |
 | `headroom` | The share of the capacity kept free, from 0 to under 1. | `0` |
@@ -161,6 +166,11 @@ Some rules of a line:
 - Where the admission's bindings list worker labels in `match.labels`, a line counts only the workers of its side that carry them.
 - A line that counts no worker has no room: this happens under stale reports, and where no worker can be picked.
   The exception: where no worker is registered for the line to count, healthy or not, no request is held, and each is refused at once.
+- A line of the `encode` pool differs: it learns its workers from the requests that carry media, and reads what those workers report.
+  [The pressure lines](admission.md#the-pressure-lines) has its other rules.
+- While an `encode` line knows no encode worker, it holds back no request.
+  That is so before the first request with media, and again after each change of the model's workers, until the next such request.
+  A worker that joins or leaves is such a change.
 
 So when the load reports stop, a line that reads a `load.` name has no room.
 Under `enforce` no request of a band that may wait is then placed: each waits, up to its longest wait.
@@ -281,8 +291,8 @@ The gateway's metrics endpoint shows these series, and a controller shows the sa
 | Series | What it shows |
 |---|---|
 | `smg_policy_admission_requests_total{admission,band,result}` | Requests in a held band, by their first answer. |
-| `smg_policy_admission_line_use_ratio{admission,model,line}` | A line's use over its limit; at 1 the line is crossed. |
-| `smg_policy_admission_line_workers{admission,model,line}` | The workers a line counts; 0 means that it counts none, as when every report is stale. |
+| `smg_policy_admission_line_use_ratio{admission,model,line}` | A line's use over its limit; at 1 the line is crossed. A line that counts no worker reads 1; an `encode` line that knows none reads 0. |
+| `smg_policy_admission_line_workers{admission,model,line}` | The workers a line counts; 0 means that it counts none, as when every report is stale. An `encode` line also reads 0 while it knows no encode worker. |
 | `smg_policy_admission_held{admission}` | The tickets that wait now. |
 | `smg_policy_admission_wait_seconds{admission}` | How long each held request waited. |
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets that ended, by how the wait ended. |
@@ -315,7 +325,7 @@ The gateway also writes a log entry where a line crosses or clears, and a warnin
 
 | What | What happens, and what to do |
 |---|---|
-| The load reports stop. | A line that reads a `load.` name then has no room, and under `enforce` each request of a band that may wait waits. Alert on `smg_policy_admission_line_workers` at 0. |
+| The load reports stop. | A line that reads a `load.` name has no room: under `enforce` each request of a band that may wait waits. Alert on `smg_policy_admission_line_workers` at 0 with `smg_policy_admission_line_use_ratio` at 1. |
 | Requests end sooner than reports come. | A line counts a send past its request's end where the host tells no end or the profile sets `sent_ttl_ms`, and reads high; read loads more often with `--load-monitor-interval`. |
 | Higher bands keep arriving, and the lowest never gets its turn. | `queue_timeout_ms` bounds the wait; the counts by band show it. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep `queue_timeout_ms` under that proxy's idle time. |
@@ -329,8 +339,9 @@ The gateway also writes a log entry where a line crosses or clears, and a warnin
 
 ## Not built yet
 
-- A hold under the `epd` plan: a spec with one is refused.
-  So a line of the `encode` pool runs under `log-only` alone, and it names no `sent.` value.
+- A hold under the `epd` plan where gateways ask a controller: the controller refuses a spec with one.
+  A gateway that runs with no controller holds requests under that plan.
+- A `sent.` value in a line of the `encode` pool: no program counts what it sends to an encode worker, and a spec that uses such a line is refused.
 - [Admissions](policy-spec.md#admissions) lists the other specs that this build refuses, such as two admissions with lines for one model's requests under one plan.
 
 [Admissions](policy-spec.md#admissions) has every field and rule, and [the admission step](admission.md) is the design.
