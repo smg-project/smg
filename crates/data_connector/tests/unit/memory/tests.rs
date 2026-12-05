@@ -2207,3 +2207,48 @@ async fn a_create_copies_its_answer_behind_the_lock() {
         "one item under the id"
     );
 }
+
+/// A conditional write that meets a closed record copies it behind the lock,
+/// as a lookup does: the lock covers the check and one reference count, so a
+/// store or a lookup does not wait for the copy of a large record.
+#[tokio::test]
+async fn a_conditional_write_copies_a_closed_record_behind_the_lock() {
+    let store = MemoryResponseStorage::new();
+    let mut response = StoredResponse::new(None);
+    response.id = ResponseId::from("resp_closed");
+    response.input = json!([{"type": "message", "role": "user", "content": "hello"}]);
+    response.raw_response = json!({"id": "resp_closed", "status": "completed"});
+    store.store_response(response.clone()).await.unwrap();
+
+    LOCK_FREE_AT_COPY.with(|free| free.set(None));
+    let ConditionalStore::Closed(current) = store
+        .store_response_if_open(response.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("a completed record is closed");
+    };
+    assert_eq!(current.input, response.input, "the input is handed back");
+    assert_eq!(current.raw_response, response.raw_response);
+    assert_eq!(
+        LOCK_FREE_AT_COPY.with(std::cell::Cell::get),
+        Some(true),
+        "the write lock is free while a store copies the closed record"
+    );
+
+    LOCK_FREE_AT_COPY.with(|free| free.set(None));
+    let ConditionalStore::Closed(current) = store
+        .update_response_object_if_open(&response.id, json!({"status": "in_progress"}))
+        .await
+        .unwrap()
+    else {
+        panic!("a completed record is closed");
+    };
+    assert_eq!(current.input, response.input, "the input is handed back");
+    assert_eq!(current.raw_response, response.raw_response);
+    assert_eq!(
+        LOCK_FREE_AT_COPY.with(std::cell::Cell::get),
+        Some(true),
+        "the write lock is free while an update copies the closed record"
+    );
+}
