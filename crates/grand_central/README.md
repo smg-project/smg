@@ -229,6 +229,7 @@ It still calls the policy spec "the policy document".
 - [Signals a decision can read](docs/embedding.md#signals-a-decision-can-read)
 - [Decisions and refusals](docs/guarantees.md#decisions-and-refusals) and [updating a policy spec](docs/guarantees.md#updating-a-spec)
 - [Explain and metrics](docs/metrics.md)
+- [Watch it](docs/watch-it.md): the series to watch, what to alert on and how to read one decision
 - [Worker discovery](docs/service.md#worker-discovery) for the standalone service
 - [Benchmarks and regression gates](docs/benchmarks.md)
 - [The design document](docs/design.md)
