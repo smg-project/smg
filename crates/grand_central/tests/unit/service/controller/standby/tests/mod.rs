@@ -67,8 +67,8 @@ type Replica = (Arc<MemoryStore>, Arc<Log>);
 /// A replica's store and the log it journals to under a shared lease:
 /// the log's places start where this replica's run drew.
 fn replica() -> Replica {
-    let (store, feed) = journaled(&LeasePlace::File("shared".into()), 1);
-    (store, feed.log)
+    let (store, log, _) = journaled(&LeasePlace::File("shared".into()), 1);
+    (store, log)
 }
 
 /// The place before a log's first write, where a standby that applied

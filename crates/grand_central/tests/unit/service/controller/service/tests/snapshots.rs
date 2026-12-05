@@ -82,7 +82,7 @@ impl Pair {
     fn follow(&self) {
         let door = Arc::clone(&self.standby.shared.generations);
         let follower = self.standby.shared.follower().through(door);
-        let log = &self.leader.shared.feed.log;
+        let log = &self.leader.shared.log;
         let mut place = match follower.place() {
             nothing if nothing == Position::default() => {
                 log.first().expect("every write is retained")

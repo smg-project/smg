@@ -95,7 +95,7 @@ use crate::{
             self,
             grand_central_server::{GrandCentral, GrandCentralServer},
         },
-        replication::NotLeading,
+        replication::{Log, NotLeading},
     },
     stages::registry::StageRegistry,
     store::{GatewayId, Hand, MemoryStore},
@@ -235,9 +235,13 @@ pub(crate) struct Shared {
     /// of the drain's settle window on. An open decide stream ends at it.
     /// The drain alone says it: a listener holds this receiver.
     pub(crate) stop: watch::Receiver<bool>,
-    /// The log that store journals to and the wake of its watched writes:
-    /// what a watch of the rows reads. No method of this state returns it
-    /// or its log, owned or lent.
+    /// The log that store journals to: what a standby's applier is built
+    /// over ([`Self::follower`]). No method of this state returns it, owned
+    /// or lent.
+    log: Arc<Log>,
+    /// The feed of that log, with the wake of its watched writes: what a
+    /// watch of the rows reads. No method of this state returns it, owned
+    /// or lent.
     feed: Feed,
     /// The term this replica leads, if it leads one, told at a change alone
     /// by the run loop's one task: how an idle watch learns its replica
@@ -282,8 +286,8 @@ impl Shared {
     /// holds, and its door is built under that fence where `place`, the
     /// lease's, is one another replica can take
     /// ([`Generations::stating`]): no later step puts it there.
-    /// `deciders` is how many threads decide. The store comes with
-    /// the feed of the log it journals to, the one value one place builds
+    /// `deciders` is how many threads decide. The store comes with the
+    /// log it journals to and that log's feed, the three one place builds
     /// ([`journaled`](super::replication::journaled)), and with the holder
     /// of the replica's worker objects, whose rows stand in that store: the
     /// deciders decide over their lists. The run loop's side comes as a
@@ -305,8 +309,9 @@ impl Shared {
             watch::Receiver<Option<u64>>,
             Arc<Lag>,
         ),
-        (store, feed, objects, loads): (
+        (store, log, feed, objects, loads): (
             Arc<MemoryStore>,
+            Arc<Log>,
             Feed,
             Arc<Objects<Members>>,
             LoadReceiver,
@@ -338,7 +343,7 @@ impl Shared {
             address,
             elector,
             standing,
-            Arc::clone(&feed.log),
+            Arc::clone(&log),
         );
         let deciders = DecisionSlots::start(
             deciders,
@@ -377,13 +382,13 @@ impl Shared {
             // deciding threads read.
             door: Arc::new(MembershipCalls::new(
                 Arc::clone(&store),
-                Arc::clone(&feed.log),
+                Arc::clone(&log),
                 Arc::clone(&objects),
             )),
             // A standby's first copy is cut from the same objects.
             replication: Replication::new(
                 Arc::clone(&store),
-                Arc::clone(&feed.log),
+                Arc::clone(&log),
                 elector.fence(),
                 objects,
             )
@@ -402,6 +407,7 @@ impl Shared {
                 session::PRESENT_MAX,
                 snapshot::SNAPSHOTS_WAITING,
             )),
+            log,
             feed,
             role,
             floors: Floors::default(),
@@ -570,7 +576,7 @@ impl Shared {
     pub(crate) fn follower(&self) -> Follower {
         Follower::new(
             Arc::clone(&self.store),
-            Arc::clone(&self.feed.log),
+            Arc::clone(&self.log),
             Arc::clone(&self.objects),
         )
     }

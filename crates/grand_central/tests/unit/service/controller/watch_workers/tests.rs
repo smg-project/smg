@@ -46,7 +46,7 @@ use crate::{
         },
         elector::{Elector, TickOutcome},
         proto::{self, worker_event::Event},
-        replication::{Entry, Event as Written},
+        replication::{Entry, Event as Written, Log},
     },
     store::{
         Journal, MembershipChange, MemoryStore, Position, Registrant, StoreCheckpoint, WorkerFacts,
@@ -157,7 +157,7 @@ fn leader() -> Leader {
 /// A replica over a store that takes the lease now: the store enters
 /// term 1 after whatever was written to it before. The candidate is
 /// alone over its lease, so each take of the kit leads at once.
-fn leading((store, feed): (Arc<MemoryStore>, Feed)) -> Leader {
+fn leading((store, _, feed): (Arc<MemoryStore>, Arc<Log>, Feed)) -> Leader {
     // A lease no case outlasts: the fence closes when a case lets the
     // lease go, never by the clock of a held host.
     let mut elector = Elector::alone(LEADER, PATIENT).expect("the settings are in order");
@@ -281,7 +281,7 @@ fn standby() -> Standby {
 
 /// A standby whose sync lapses `within` behind its last frame at the head.
 fn standby_within(within: Duration) -> Standby {
-    let (store, feed) = journaled(&LeasePlace::File("shared".into()), 1);
+    let (store, _, feed) = journaled(&LeasePlace::File("shared".into()), 1);
     let objects = holder(&store);
     let mut elector = Elector::alone(STANDBY, PATIENT).expect("the settings are in order");
     assert_eq!(
@@ -774,10 +774,10 @@ async fn a_place_of_the_run_before_is_told_to_start_again() {
 /// `first`: the replica took its first lead over a store with no row,
 /// which leaves its list unproven.
 fn fresh(first: u64) -> Leader {
-    let (store, feed) = journaled_from(&LeasePlace::Process, first);
+    let (store, log, feed) = journaled_from(&LeasePlace::Process, first);
     // The election's report tells the store a take ahead of its term.
     store.lead_taken(clock());
-    leading((store, feed))
+    leading((store, log, feed))
 }
 
 /// The case's clock, as a stream's step and the feed's task read it.
@@ -868,7 +868,7 @@ async fn a_resume_at_a_held_place_gets_the_tail_alone_and_any_other_starts_again
 
     // A place written under no term names no history, though the log
     // has a position there: a store written before its first lease.
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, feed) = journaled_from(&LeasePlace::Process, 0);
     let facts = |n: usize| WorkerFacts {
         key: key(n),
         engine: key(n),
@@ -878,7 +878,7 @@ async fn a_resume_at_a_held_place_gets_the_tail_alone_and_any_other_starts_again
         ..WorkerFacts::default()
     };
     assert_ne!(store.upsert(facts(0)).id(), store.upsert(facts(1)).id());
-    let leader = leading((store, feed));
+    let leader = leading((store, log, feed));
     assert_eq!(leader.head(), Position { seq: 3, term: 1 });
     let mut stream = leader.watch(Start::After(Position { seq: 1, term: 0 }), &[]);
     let word = next(&mut stream).await;
@@ -1575,7 +1575,7 @@ fn a_tail_waits_behind_no_watch_that_takes_its_cut() {
 #[test]
 fn the_draw_is_made_wherever_the_lease_lives() {
     for place in [LeasePlace::Process, LeasePlace::File("lease".into())] {
-        let first = journaled(&place, 1).1.log.head();
+        let first = journaled(&place, 1).1.head();
         assert!(
             first.seq != 0 && first.term == 0,
             "a drawn start: {first:?}"

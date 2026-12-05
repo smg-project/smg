@@ -697,7 +697,7 @@ impl Controller {
         // No method of the shared state returns its store or the log that
         // store journals to: the run loop's handle of the store and the
         // readiness's handle of the log are taken here, ahead of it.
-        let (store, log) = (Arc::clone(&journal.0), Arc::clone(&journal.1.log));
+        let (store, log) = (Arc::clone(&journal.0), Arc::clone(&journal.1));
         // Under a lease another replica can take, the document door is
         // built under this replica's fence, with a spec source or with
         // none: its source writes while the replica leads, and its hook
@@ -707,7 +707,13 @@ impl Controller {
             address.unwrap_or_default(),
             &elector,
             (stood, stopped, led, Arc::clone(&lag)),
-            (journal.0, journal.1, workers.holder(), monitor.loads()),
+            (
+                journal.0,
+                journal.1,
+                journal.2,
+                workers.holder(),
+                monitor.loads(),
+            ),
             (Arc::clone(&catalog), &config.election.lease),
             config.decide_shards,
         )

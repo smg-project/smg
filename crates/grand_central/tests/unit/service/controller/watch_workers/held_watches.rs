@@ -432,7 +432,7 @@ fn the_rows_are_settled_once_they_read_proven_at_one_epoch_for_the_settle_time()
 #[test]
 fn a_runs_log_starts_at_a_place_drawn_below_the_bound_and_apart_from_another_runs() {
     let starts: Vec<u64> = (0..64)
-        .map(|_| journaled(&LeasePlace::Process, 1).1.log.head().seq)
+        .map(|_| journaled(&LeasePlace::Process, 1).1.head().seq)
         .collect();
     assert!(
         starts.iter().all(|&first| first < FIRST_PLACES),
