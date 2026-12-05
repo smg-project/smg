@@ -397,11 +397,13 @@ impl Sanitized {
     /// template's then. [`Parted`] where `marked` without its marks is not
     /// that render (a mark cut through or altered) but for whitespace a trim
     /// left beside a mark ([`Self::aligned`]), or where it keeps no mark
-    /// while the request spells one and `reached` answers that a spelling
-    /// stands in the prompt all the same: every special token of the prompt
-    /// reads as text then. `reached` is asked on that path alone. A render
-    /// that keeps only some marks of the request is read by the marks it
-    /// keeps: there the switch is best effort (see `Marks`).
+    /// while the request spells one and `reached` answers that the prompt
+    /// holds a special token the render without the spellings lacks (a
+    /// spelling, or a token the template writes for one): every special
+    /// token of the prompt reads as text then. `reached` is asked on that
+    /// path alone. A render that keeps only some marks of the request is
+    /// read by the marks it keeps: there the switch is best effort (see
+    /// `Marks`).
     pub(super) fn controls(
         &self,
         text: &str,
@@ -415,9 +417,11 @@ impl Sanitized {
                 let (unmarked, found) = Marks::of_process().unmark(marked).ok_or(Parted)?;
                 // A render that keeps no mark of a request that spells a
                 // special token tells none of its spellings from the
-                // template's own tokens: where a spelling reached the prompt
-                // all the same, the prompt reads without controls; where the
-                // template printed none, its tokens read as without a mark.
+                // template's own tokens: where the prompt holds a special
+                // token the render without the spellings lacks (a spelling,
+                // or a token the template writes for one), the prompt reads
+                // without controls; where it holds none, the template's
+                // tokens read as without a mark.
                 if found.is_empty() && !spelled.is_empty() && reached() {
                     return Err(Parted);
                 }
