@@ -724,7 +724,8 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         .keying_by_binding()
         .following_first_decisions()
         .reading_holders_by_profile()
-        .stating_canary_places();
+        .stating_canary_places()
+        .estimating_uncached_tokens();
     // A catalog prints every word it holds, so a word that joins the sum
     // or leaves it shows here.
     assert_eq!(format!("{sum:?}"), format!("{words:?}"));
@@ -795,7 +796,8 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     let others = StageRegistry::builtin()
         .keying_by_binding()
         .following_first_decisions()
-        .stating_canary_places();
+        .stating_canary_places()
+        .estimating_uncached_tokens();
     let second = || {
         SpecError::NotInBuild {
         path: "bindings[1].profile".to_owned(),
@@ -831,6 +833,29 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         })
     );
     assert!(ringed.validate().is_ok());
+    // A binding that matches by a request's estimated uncached tokens: the
+    // sum's word opens it. A catalog that says the sum's other words alone
+    // refuses the field by its path, as the stock table does.
+    let estimated = document(concat!(
+        r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"p"},"#,
+        r#"{"profile":"p"}"#
+    ));
+    let unestimated = StageRegistry::builtin()
+        .keying_by_binding()
+        .following_first_decisions()
+        .reading_holders_by_profile()
+        .stating_canary_places();
+    let lacking = || SpecError::NotInBuild {
+        path: "bindings[0].match.uncached_tokens".to_owned(),
+        what: "the uncached-tokens matcher",
+    };
+    assert!(estimated.validate_in(&sum, &[]).is_ok());
+    assert!(estimated.validate_in(&words, &[]).is_ok());
+    assert_eq!(
+        estimated.validate_in(&unestimated, &[]).err(),
+        Some(lacking())
+    );
+    assert_eq!(estimated.validate().err(), Some(lacking()));
     // A match by a tenant asks a word of what a host states. The sum does
     // not say it, and refuses the field as the stock table does.
     let tenant = document(r#"{"match":{"tenant":"acme"},"profile":"p"},{"profile":"p"}"#);

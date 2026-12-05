@@ -35,6 +35,7 @@ use std::{
 
 use parking_lot::Mutex;
 use smg_worker::identity::basic::Worker;
+use tracing::warn;
 
 use super::{
     labels,
@@ -597,11 +598,43 @@ pub(super) const fn holds_of(words: u8) -> bool {
     words & HOLDS != 0
 }
 
+/// The read depth, in block hashes, at or under which a document that
+/// matches by a request's estimated uncached tokens is warned of at its
+/// start ([`InForce::warn_of_estimate_depth`]): the default of
+/// `view.max_block_hashes`.
+const ESTIMATE_DEPTH_WARNED: usize = 256;
+
 impl InForce {
+    /// One warning at the document's start, where a binding of it matches
+    /// by a request's estimated uncached tokens and its view reads 256
+    /// block hashes of a prompt or fewer (`view.max_block_hashes`, written
+    /// or left to the default). No source of the estimate matches deeper,
+    /// so what a worker holds of a longer prompt past that depth counts as
+    /// uncached, and nothing else says so. The line says the depth in
+    /// blocks: a block's size in tokens may be learned only as the engine
+    /// runs.
+    ///
+    /// The engine calls it where it takes a document, once for it: the
+    /// documents held for its named profiles say nothing.
+    pub(super) fn warn_of_estimate_depth(&self) {
+        let depth_blocks = self.spec.max_block_hashes();
+        if self.spec.engine().matches_by_estimate() && depth_blocks <= ESTIMATE_DEPTH_WARNED {
+            warn!(
+                generation = self.spec.generation(),
+                depth_blocks,
+                "a binding matches by a request's estimated uncached tokens, read no deeper than `view.max_block_hashes` blocks of a prompt: what a worker holds past that depth counts as uncached"
+            );
+        }
+    }
+
     /// What the engine holds of `spec`, under the next number of the
     /// process.
     pub(super) fn of(mut spec: AppliedSpec) -> Self {
         let applied = next_applied();
+        // The generation says the number it is held under: a request's
+        // maker is handed the generation alone, and finds a list's value
+        // by it ([`InProcess::members_under`]).
+        spec.hold_under(applied);
         // A named profile's document is held as any document is, under a
         // number of its own: a list's value is made under each. What a
         // thread keeps of its own, it keeps under this document's number.
@@ -646,7 +679,15 @@ impl InForce {
         // decision that reads who holds a prompt. A binding that says
         // `override: allowed` states every profile's needs there, a
         // profile's that no single place names too.
+        //
+        // Neither word holds under a match by a request's estimated
+        // uncached tokens: the estimate is taken of a request's hashed
+        // prompt, against the list its decision reads, and neither the
+        // draw nor the pick ahead of a making hashes one. Such a
+        // document's requests are made.
+        let estimates = engine.matches_by_estimate();
         let drawn_by_request = draws
+            && !estimates
             && engine.singles_drawn_by_request()
             && spec.view_headers().next().is_none()
             && !super::singles_read_holders(&spec);
@@ -659,6 +700,7 @@ impl InForce {
         // made states its key, which its placement names, and a pick
         // names none.
         let picked_by_request = !leases_or_samples
+            && !estimates
             && engine.singles_alone_by_request()
             && spec.view_headers().next().is_none()
             && !spec.names_key_source();
@@ -1372,7 +1414,7 @@ impl Loaded<'_, '_> {
     /// found out of line by a walk that starts at the cell again: one more
     /// of both for each value up to its own.
     /// Where the cell holds none under that document, the value is
-    /// made here, as [`Self::pool_members_with_fixed_facts`] makes it, of
+    /// made here, as [`InProcess::pool_members_with_fixed_facts`] makes it, of
     /// the facts lent with the list, each worker's at its place, and of the
     /// default where the list is lent with none. The fill reads the lent
     /// list and its facts and asks the program nothing. Where several ask
@@ -1448,13 +1490,16 @@ impl Loaded<'_, '_> {
             cell,
             facts,
         };
-        cell.found_or_made(number, workers, || self.made_of(lent))
+        let spec = &self.document.spec;
+        cell.found_or_made(number, workers, || self.object.made_of(spec, lent))
     }
+}
 
-    /// The value of a lent list, made under the document this value holds:
-    /// the fill's two checks of the facts lent with the list, then the
-    /// list's records ([`Self::pool_members_with_fixed_facts`]).
-    fn made_of(self, lent: LentList<'_>) -> PoolMembers {
+impl InProcess {
+    /// The value of a lent list, made under the document `spec`: the
+    /// fill's two checks of the facts lent with the list, then the list's
+    /// records ([`Self::pool_members_with_fixed_facts`]).
+    fn made_of(&self, spec: &AppliedSpec, lent: LentList<'_>) -> PoolMembers {
         assert!(
             lent.facts
                 .is_none_or(|facts| facts.len() == lent.workers.len()),
@@ -1470,7 +1515,30 @@ impl Loaded<'_, '_> {
         // The entry asks once a worker, in the list's order.
         let mut stated = lent.facts.unwrap_or_default().iter();
         let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
-        self.pool_members_with_fixed_facts(lent.workers, facts_of)
+        self.pool_members_with_fixed_facts(spec, lent.workers, facts_of)
+    }
+
+    /// [`Loaded::members_of`] for a caller that holds its decision's
+    /// document as the generation alone, as a request's maker does: the
+    /// list's value under the number the engine holds that generation in
+    /// force under ([`AppliedSpec::held_under`]), found along the cell's
+    /// chain and made where the chain holds none, as a decision's own ask
+    /// makes it. `None` for a generation no engine holds in force: no list
+    /// has a value under it.
+    ///
+    /// Asked where a request's estimate of its uncached tokens is taken,
+    /// and nowhere else: a decision reads its list by [`Loaded::members_of`].
+    pub(super) fn members_under<'a>(
+        &self,
+        spec: &AppliedSpec,
+        lent: LentList<'a>,
+    ) -> Option<&'a PoolMembers> {
+        let number = spec.held_under();
+        if number == 0 {
+            return None;
+        }
+        let make = || self.made_of(spec, lent);
+        Some(lent.cell.found_or_made(number, lent.workers, make))
     }
 }
 
@@ -1631,6 +1699,7 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&self.sessions));
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
+        next.warn_of_estimate_depth();
         // The stages built new hear the workers that stand before a
         // decision reads them: each as joined, then the list of them, as
         // the task's whole read of the registry says it. A stage kept

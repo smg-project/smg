@@ -422,7 +422,7 @@ pub(crate) struct PoolMembers {
     rotation: OwnWord,
     /// What a whole decision reads of the list beside its workers' live
     /// state ([`Self::records`]): made with the value where a list's cell
-    /// is filled ([`Loaded::pool_members_with_fixed_facts`]). A value
+    /// is filled ([`InProcess::pool_members_with_fixed_facts`]). A value
     /// a case makes without them ([`InProcess::pool_members`]) makes
     /// them at its first whole decision.
     records: OnceLock<PoolRecords>,
@@ -499,7 +499,7 @@ impl PoolMembers {
     /// of each worker's record that no request changes, the pool's engines
     /// and its number ([`PoolRecords`]). Made with the value where a cell's
     /// fill makes it
-    /// ([`Loaded::pool_members_with_fixed_facts`]), and else at the
+    /// ([`InProcess::pool_members_with_fixed_facts`]), and else at the
     /// first call; kept for as long as the list stands, and every later
     /// call is one read. No live value of a worker is kept in them.
     #[must_use]
@@ -784,6 +784,7 @@ impl InProcess {
         let sessions = Arc::new(SessionTable::new(0).with_shards(shards_for_this_host()));
         spec.share_sessions(Arc::clone(&sessions));
         let document = InForce::of(spec).behind(None);
+        document.warn_of_estimate_depth();
         Self {
             applied: AtomicU64::new(document.applied),
             words: AtomicU8::new(document.words()),
@@ -1278,7 +1279,7 @@ impl InProcess {
     /// The engine's value of one pool with no records made: `pool` is the
     /// shared list the gateway's registry published for it.
     ///
-    /// What [`Loaded::pool_members_with_fixed_facts`] builds on, and what a
+    /// What [`InProcess::pool_members_with_fixed_facts`] builds on, and what a
     /// case holds for a decision's inner functions. It reads no worker, so
     /// its cost does not grow with the list. Under this value every worker
     /// states nothing: none takes images, none meets a demand for a runtime
@@ -1305,12 +1306,13 @@ impl InProcess {
     }
 }
 
-impl Loaded<'_, '_> {
-    /// [`InProcess::pool_members`] with the list's records made of what its
-    /// program states of its workers beside their objects ([`FixedFacts`]):
-    /// the id it names a worker by where it keeps ids of its own, whether a
-    /// worker takes images, or what it states for a request's hard demands.
-    /// The fill of a list's cell calls it ([`Self::members_of`]): inside
+impl InProcess {
+    /// [`Self::pool_members`] with the list's records made, under the
+    /// document `spec`, of what its program states of its workers beside
+    /// their objects ([`FixedFacts`]): the id it names a worker by where it
+    /// keeps ids of its own, whether a worker takes images, or what it
+    /// states for a request's hard demands.
+    /// The fill of a list's cell calls it ([`Loaded::members_of`]): inside
     /// the first decision that asks the cell, or by the engine's own task
     /// ahead of it ([`InProcess::set_lists`]). `facts_of` is asked once a
     /// worker, in the list's order, here: every fact a program says of a
@@ -1322,14 +1324,19 @@ impl Loaded<'_, '_> {
     /// the list's first whole decision: a list's records are also made
     /// with no request at hand, by a pick that is noted. So the cost grows
     /// with the list, once for each value made of it.
+    ///
+    /// The document is handed as its generation: a request's maker holds
+    /// no more of its decision's document, and fills a cell where it takes
+    /// the estimate of a request's uncached tokens ahead of the decision's
+    /// own ask of the list ([`Self::members_under`]).
     #[must_use]
     pub(crate) fn pool_members_with_fixed_facts(
-        self,
+        &self,
+        spec: &AppliedSpec,
         pool: &Arc<[Arc<dyn Worker>]>,
         facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
     ) -> PoolMembers {
-        let records =
-            PoolRecords::with_fixed_facts(pool, &self.document.spec, &self.clock, facts_of);
+        let records = PoolRecords::with_fixed_facts(pool, spec, &self.clock, facts_of);
         PoolMembers {
             records: OnceLock::from(records),
             ..self.pool_members(pool)

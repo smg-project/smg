@@ -437,6 +437,22 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `cache_aware_held` cell behind a binding that asks a request's
+    // estimated uncached tokens. The one call hashes each turn's prompt
+    // whole at its making and looks its deepest holder up in the host's
+    // index, once a call. No turn is estimated as high as that binding
+    // asks: the preset's own binding takes each, past it.
+    Cell {
+        name: "cache_aware_held_by_estimate",
+        document: || by_the_estimate(by_size()),
+        behind: indexed::holds,
+        caller: Some(conversations::caller),
+        fits: fits_the_one_call,
+        stores: conversations::held,
+        validated: by_profile,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     // The `cache_aware_held` cell under the same two parameters. Every
     // worker of the cell's list holds the head the prompts share: a turn
     // is named every worker, more than the sample from seventeen workers.
@@ -1037,6 +1053,36 @@ const CELLS: &[Cell] = &[
         document: drawn_beside_a_ring,
         ..Cell::PLAIN
     },
+    // The `power_of_two_by_size` document under the callers and the host
+    // of `cache_aware_held`, then the same with the estimate asked in the
+    // size's place. A turn's binding is found by its request in both. By
+    // its size the one call draws the turn with no request made. By its
+    // estimate it makes the request, hashes the prompt whole, looks its
+    // deepest holder up in the host's index and decides it whole. The
+    // second count less the first is what the estimate costs a profile
+    // that reads no holder.
+    Cell {
+        name: "power_of_two_held_by_size",
+        document: || sized("power_of_two"),
+        behind: indexed::holds,
+        caller: Some(conversations::caller),
+        fits: fits_the_one_call,
+        stores: conversations::held,
+        validated: by_profile,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "power_of_two_held_by_estimate",
+        document: || by_the_estimate(sized("power_of_two")),
+        behind: indexed::holds,
+        caller: Some(conversations::caller),
+        fits: fits_the_one_call,
+        stores: conversations::held,
+        validated: by_profile,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "power_of_two_requests",
         document: two_by_requests,
@@ -1251,6 +1297,29 @@ fn sized(name: &str) -> PolicySpec {
     asks.matcher.prompt_tokens = serde_json::from_str(r#"{"max":1000000}"#).ok();
     document.bindings.push(rest);
     document
+}
+
+/// `document`, of a cell that matches by a prompt's size ([`by_size`],
+/// [`sized`]), with a request's estimated uncached tokens asked in the
+/// size's place, under the same bounds. No turn of a cell is estimated at a
+/// million tokens, so the binding that asks takes the turns it took by
+/// their sizes, and leaves the ones it left.
+fn by_the_estimate(mut document: PolicySpec) -> PolicySpec {
+    let asks = &mut document.bindings[0].matcher;
+    asks.uncached_tokens = asks.prompt_tokens.take();
+    document
+}
+
+/// What a cell that matches by the estimate asks of a run ahead of its
+/// callers: they hold conversations ([`conversations::fits`]), and ask by
+/// the one call (`--entry place`), which takes the estimate. A host's own
+/// maker states none, and a turn asked by it would count none of the cost.
+fn fits_the_one_call(run: &Run) {
+    conversations::fits(run);
+    assert!(
+        run.entry == "place",
+        "the cell's callers ask the one call, which takes the estimate: --entry place"
+    );
 }
 
 /// The `power_of_two_by_size_beside_a_ring` cell's document: that of

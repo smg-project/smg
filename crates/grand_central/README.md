@@ -251,7 +251,11 @@ It still calls the policy spec "the policy document".
 
 - An SMG gateway that presents a certificate of its own to a standalone service.
 
-- A match on a prompt size, a header, a tenant or a priority beside a target source in a routing key.
+- A match on a request's estimated uncached tokens (`match.uncached_tokens`) under a standalone service, or on a `pd-pair` or an `epd` binding.
+
+- A match on that estimate beside an admission that holds requests, or beside `override: allowed`.
+
+- A match on a prompt size, estimated uncached tokens, a header, a tenant or a priority beside a target source in a routing key.
 
 - Such a match beside a second `consistent-hash` profile of another rule for one model's requests.
 
@@ -278,7 +282,7 @@ It still calls the policy spec "the policy document".
 
 - A limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 
-- A `canary` under `epd` in a spec that matches on a prompt size, a header, a tenant or a priority.
+- A `canary` under `epd` in a spec that matches on a prompt size, estimated uncached tokens, a header, a tenant or a priority.
 
 - A plugin loaded with no host code.
 

@@ -1298,11 +1298,137 @@ impl<'r, 'a> Made<'r, 'a> {
     /// facts made, with no request made for the lookup. A match reads no
     /// key and nothing a key changes, so the facts are stated ahead of the
     /// request's keys too ([`Self::sources_by_request`]).
+    ///
+    /// Under a document a binding of which matches by a request's
+    /// estimated uncached tokens the facts state what that estimate reads
+    /// too, the call's one ([`Self::estimated`]): the making states the
+    /// same numbers.
     fn matched(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
-        RequestFacts {
+        let mut facts = RequestFacts {
             headers: self.shown_unkeyed(spec),
             ..matched_of(self.request)
+        };
+        if spec.engine().matches_by_estimate() {
+            self.estimated(spec, &mut facts);
         }
+        facts
+    }
+
+    /// The call's one value of the prompt's block hashes, out of its cell:
+    /// the call's own cell where the maker stands in a placing call, else
+    /// this maker's. The cell's first reader makes the value of the
+    /// request's prompt, and every later one borrows it: by the block size
+    /// of the model the request's list registered under, and with no block
+    /// hashed where the lookup alone reads the list
+    /// ([`Self::leaves_hashes`]) or the request's caller's ring places it
+    /// (`placed`, [`Self::keyed_by_no_block`]).
+    ///
+    /// The request's making ([`RequestMaker::make`]) and the estimate
+    /// stated ahead of it ([`Self::estimated`]) both read the cell here,
+    /// so the value's maker stands once in the program: the making's cell
+    /// holds the code it held.
+    #[inline(always)]
+    fn hashes_of_call(&self, spec: &AppliedSpec, placed: bool) -> &PromptHashes {
+        let cell = self.of_call.map_or(&self.hashes, |call| &call.hashes);
+        cell.get_or_init(|| {
+            let request = self.request;
+            // By the id the list's workers registered under, as their table
+            // finds its index: a request may name the model by another.
+            let listed = match &request.lists {
+                WorkerLists::None => None,
+                WorkerLists::Single(list) => list.workers.first(),
+                WorkerLists::Pair(lists) => lists.prefill.workers.first(),
+                WorkerLists::Encode(lists) => lists.pair.prefill.workers.first(),
+            };
+            let model = listed.map_or(request.model, |worker| worker.model_id());
+            let size = self.engine.affinity.block_size(model);
+            let prompt = request.prompt;
+            // A list the lookup alone reads is hashed where it is read, and no
+            // stage reads the list of a request its caller's ring places.
+            if self.leaves_hashes(spec) || self.keyed_by_no_block(placed) {
+                PromptHashes::unhashed(spec, size, prompt.tokens, prompt.text, prompt.seeds)
+            } else {
+                PromptHashes::under_document(spec, size, prompt.tokens, prompt.text, prompt.seeds)
+            }
+        })
+    }
+
+    /// States in `facts`, the facts stated with no request made
+    /// ([`Self::matched`]), what the request's estimated uncached tokens
+    /// read under `spec`, a document a binding of which matches by them
+    /// ([`RequestFacts::uncached_tokens`]): the leading blocks of the
+    /// prompt that a worker of the request's list holds, the call's one
+    /// count ([`Self::held_blocks`]), and the size those blocks were
+    /// counted with. Where no making hashed the prompt yet it is hashed
+    /// here, into the call's one value and as its making hashes it: whole,
+    /// since the estimate itself reads the list under such a document, and
+    /// placed on no ring. The making behind this borrows the value and the
+    /// count kept with it.
+    ///
+    /// A request over a pair's lists, or over none, is estimated whole
+    /// with no block hashed: no list is asked for it, and the facts stay
+    /// as they are. So do those of a call that states no prompt, whose
+    /// estimate is zero.
+    ///
+    /// Out of line and cold: a request under any other document runs none
+    /// of it.
+    #[cold]
+    #[inline(never)]
+    fn estimated(&self, spec: &AppliedSpec, facts: &mut RequestFacts<'_>) {
+        let prompt = self.request.prompt;
+        let single = matches!(self.request.lists, WorkerLists::Single(_));
+        if single && (prompt.tokens.is_some() || prompt.text.is_some()) {
+            let hashes = self.hashes_of_call(spec, false);
+            facts.block_size = hashes.block_size();
+            facts.held_blocks = self.held_blocks(spec, hashes);
+        }
+    }
+
+    /// The leading blocks of the request's prompt that a worker of its
+    /// list holds by the model's index of cache events
+    /// ([`super::overlap::deepest_held`]): what the estimate of the
+    /// request's uncached tokens takes off its prompt's size
+    /// ([`RequestFacts::uncached_tokens`]). None where the index names no
+    /// worker for the request, and for a request over a pair's lists or
+    /// over none: such a request is estimated whole.
+    ///
+    /// One estimate a call. The first count taken is kept with the call's
+    /// value of the prompt's hashes (`hashes`), and every later statement
+    /// of the request reads that number: the facts stated with no request
+    /// made, the making, and a later ask of the call. A match that found
+    /// its binding by the number finds it again.
+    ///
+    /// The lookup is dated here, on the engine's clock: the list's table
+    /// stands by that instant, as it does by a decision's.
+    ///
+    /// Out of line and cold: a request under a document no binding of
+    /// which matches by the estimate runs none of it.
+    #[cold]
+    #[inline(never)]
+    fn held_blocks(&self, spec: &AppliedSpec, hashes: &PromptHashes) -> u16 {
+        if let Some(taken) = hashes.held_blocks() {
+            return taken;
+        }
+        let members = match &self.request.lists {
+            WorkerLists::Single(lent) => self.engine.members_under(spec, *lent),
+            _ => None,
+        };
+        let held = members.map_or(0, |members| {
+            let clock = self.engine.clock();
+            let mut facts = matched_of(self.request);
+            hashes.write_to(&mut facts);
+            facts.now_micros = clock.micros(Instant::now());
+            super::overlap::deepest_held(
+                &self.engine.affinity,
+                members.affinity(),
+                spec,
+                members.workers(),
+                members.records(spec, clock).ids(),
+                &facts,
+            )
+        });
+        hashes.keep_held_blocks(held);
+        held
     }
 
     /// The headers of `spec`'s view that the request carries, each read
@@ -1811,7 +1937,9 @@ impl Places {
 /// facts to the same binding ([`Made::found_alike`]). A draw ahead of a
 /// making reads these alone, under a view that shows no header
 /// ([`drawn_ahead`]), and so does a pick ahead of one
-/// ([`picked_by_request`]).
+/// ([`picked_by_request`]). Neither stands under a document a binding of
+/// which matches by a request's estimated uncached tokens: that fact is
+/// stated of a hashed prompt, beside these ([`Made::estimated`]).
 #[inline]
 fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
     let prompt = request.prompt;
@@ -2038,30 +2166,17 @@ impl RequestMaker for Made<'_, '_> {
                 && !places.is_empty()
                 && decode_places.is_none_or(|places| !places.is_empty());
             // Under the decision's own document, as the keys are.
-            let cell = self.of_call.map_or(&self.hashes, |call| &call.hashes);
-            let hashes = cell.get_or_init(|| {
-                // By the id the list's workers registered under, as their
-                // table finds its index: a request may name the model by
-                // another.
-                let listed = match &request.lists {
-                    WorkerLists::None => None,
-                    WorkerLists::Single(list) => list.workers.first(),
-                    WorkerLists::Pair(lists) => lists.prefill.workers.first(),
-                    WorkerLists::Encode(lists) => lists.pair.prefill.workers.first(),
-                };
-                let model = listed.map_or(request.model, |worker| worker.model_id());
-                let size = self.engine.affinity.block_size(model);
-                let seeds = request.prompt.seeds;
-                // A list the lookup alone reads is hashed where it is read,
-                // and no stage reads the list of a request its caller's
-                // ring places.
-                if self.leaves_hashes(spec) || self.keyed_by_no_block(placed) {
-                    PromptHashes::unhashed(spec, size, tokens, text, seeds)
-                } else {
-                    PromptHashes::under_document(spec, size, tokens, text, seeds)
-                }
-            });
+            let hashes = self.hashes_of_call(spec, placed);
             hashes.write_to(&mut facts);
+            // Under a document a binding of which matches by a request's
+            // estimated uncached tokens, what a worker holds of the hashes
+            // just written is stated beside them, out of line: the call's
+            // one count, taken here where no statement of the request took
+            // it yet. A request hashed under any other document pays this
+            // one test of the engine's word.
+            if spec.engine().matches_by_estimate() {
+                facts.held_blocks = self.held_blocks(spec, hashes);
+            }
         }
         // The document's word, like the keys: read from the generation
         // that decides. A request over one list, or over none, states no

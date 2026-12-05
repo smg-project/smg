@@ -58,6 +58,12 @@ pub(crate) struct RequestMatch {
     /// The closed range the prompt's size lies in (`match.prompt_tokens`):
     /// its least size and its greatest.
     pub(crate) prompt_size: Option<(u32, u32)>,
+    /// The closed range the request's estimated uncached tokens lie in
+    /// (`match.uncached_tokens`): the least and the greatest. The estimate
+    /// is the one the engine's own placing call states
+    /// (`RequestFacts::uncached_tokens`), so the validator hands the range
+    /// over a catalog of that call alone.
+    pub(crate) uncached: Option<(u32, u32)>,
     /// The tenant the request is of (`match.tenant`).
     pub(crate) tenant: Option<Tenant>,
     /// The closed range the request's priority band lies in
@@ -137,16 +143,25 @@ impl RequestMatch {
     pub(crate) const fn asks_nothing(&self) -> bool {
         let Self {
             prompt_size,
+            uncached,
             tenant,
             priority,
             header,
         } = self;
-        prompt_size.is_none() && tenant.is_none() && priority.is_none() && header.is_none()
+        prompt_size.is_none()
+            && uncached.is_none()
+            && tenant.is_none()
+            && priority.is_none()
+            && header.is_none()
     }
 
     /// Whether every field holds for the request of `facts`. The prompt's
     /// size is the one every stage reads ([`RequestFacts::prompt_size`]):
-    /// the count of token ids, else the text's bytes over four.
+    /// the count of token ids, else the text's bytes over four. The
+    /// estimate is that size less what the placing call stated a worker
+    /// holds of the request, once a call
+    /// ([`RequestFacts::uncached_tokens`]): it is asked last, of a request
+    /// every other field holds for.
     ///
     /// Each fact read here is stated a second time where the placing call
     /// finds a binding with no request made (`Made::matched`, in the
@@ -155,25 +170,33 @@ impl RequestMatch {
     fn holds(&self, facts: &RequestFacts<'_>) -> bool {
         let Self {
             prompt_size,
+            uncached,
             tenant,
             priority,
             header,
         } = self;
         let sized = |(least, most): (u32, u32)| (least..=most).contains(&facts.prompt_size());
+        let left = |(least, most): (u32, u32)| (least..=most).contains(&facts.uncached_tokens());
         let banded = |(least, most): (i32, i32)| (least..=most).contains(&facts.priority);
         let (tenant, header) = (tenant.as_ref(), header.as_ref());
         prompt_size.is_none_or(sized)
             && priority.is_none_or(banded)
             && tenant.is_none_or(|tenant| tenant.is(facts.tenant))
             && header.is_none_or(|header| header.carried_by(facts))
+            && uncached.is_none_or(left)
     }
 
     /// What a host feeds a request so that the fields can be asked of it:
     /// the prompt's size and the headers of the view. A request states its
-    /// tenant and its priority band whatever the document reads.
+    /// tenant and its priority band whatever the document reads. The
+    /// estimate is taken of the prompt's size and of its block hashes of
+    /// either kind, so a binding that asks it declares the three.
     const fn needs(&self) -> Needs {
         let mut needs = Needs::NONE;
-        needs.prompt_size = self.prompt_size.is_some();
+        let estimated = self.uncached.is_some();
+        needs.prompt_size = self.prompt_size.is_some() || estimated;
+        needs.token_hashes = estimated;
+        needs.text_hashes = estimated;
         needs.headers = self.header.is_some();
         needs
     }
@@ -973,6 +996,9 @@ impl Engine {
         if asked.iter().all(RequestMatch::asks_nothing) {
             return;
         }
+        if asked.iter().any(|asks| asks.uncached.is_some()) {
+            self.seat_flags |= super::ESTIMATES;
+        }
         for phase in PHASES {
             let mut needs = self.phase_needs[slot(phase)];
             let mut keyed = self.keyed[slot(phase)];
@@ -1769,6 +1795,17 @@ impl Engine {
     pub(crate) fn matches_requests(&self) -> bool {
         let by_model = self.by_model.as_deref();
         by_model.is_some_and(|table| !table.asked.is_empty())
+    }
+
+    /// Whether a binding of the document matches by a request's estimated
+    /// uncached tokens (`match.uncached_tokens`), which is one of the
+    /// facts [`Self::matches_requests`] answers for. The engine's own
+    /// placing call then takes the estimate of each request it makes under
+    /// the document, once a call, and states it in the request's facts:
+    /// one test of the byte the door reads.
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn matches_by_estimate(&self) -> bool {
+        self.seat_flags & super::ESTIMATES != 0
     }
 
     /// Whether the document reads a request's tenant, and whether it reads

@@ -9,6 +9,9 @@ use smg_grand_central::{
     engine::{fingerprint, Candidate, Constraints, Filter, RequestFacts, WorkerId},
     stages::StageRegistry,
 };
+use smg_grpc_client::common_proto::{
+    kv_cache_event::Data, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
+};
 use smg_worker::identity::basic::{ConnectionMode, WorkerType};
 use tempfile::tempdir;
 
@@ -17,6 +20,7 @@ use crate::{
     app_context::AppContext,
     config::RouterConfig,
     middleware::scheduler::PRIORITY_HEADER,
+    policies::kv_index::{event_monitor::bench_support::IndexFeed, index_backend::KvIndex},
     routers::{
         common::{
             placement::{select_single, PlacementInputs, Stated},
@@ -501,6 +505,128 @@ async fn the_start_takes_a_canary_profile_with_a_ring_place_of_its_own() {
         assert!(
             (0..64).any(|_| placed(&left) != placed(&left)),
             "the binding's own"
+        );
+    }
+}
+
+/// The gateway says the sum of the placing calls, which take the estimate
+/// of each request's uncached tokens themselves. So the start takes a spec
+/// whose binding matches by that estimate, over the stock table and over a
+/// host's own, and the engine it starts reads the estimate off the monitor
+/// of the workers' cache events. While no worker holds a block a prompt is
+/// estimated whole: the first binding's shadow is counted once for a
+/// prompt at its bound, and never for a shorter one. Once a worker's
+/// events store a prompt's first block, the estimate is what lies past
+/// that block. The field beside a binding that lets a request name its
+/// profile ends the start by the field's path, in the validator's words.
+#[tokio::test]
+async fn the_start_takes_a_match_by_a_requests_estimated_uncached_tokens() {
+    /// The index's block size in tokens, and the first binding's bound.
+    const BLOCK: usize = 16;
+    const BOUND: usize = 2 * BLOCK;
+    let estimating = |named: bool| {
+        let mut last = serde_json::json!({ "match": { "model": "*" }, "profile": "default" });
+        if named {
+            last["override"] = serde_json::json!("allowed");
+        }
+        let document: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "default": { "pick": "random" },
+                "twin": { "pick": "round-robin" },
+            },
+            "bindings": [
+                {
+                    "match": { "model": "*", "uncached_tokens": { "min": BOUND } },
+                    "profile": "default",
+                    "shadow": "twin",
+                },
+                last,
+            ],
+        }))
+        .expect("a policy spec");
+        RouterConfig {
+            grand_central: true,
+            policy_spec: Some(document),
+            ..RouterConfig::default()
+        }
+    };
+    // Three blocks of tokens.
+    let tokens: Vec<u32> = (0..48).collect();
+    for host in tables() {
+        let app = build_app_context(&ServerConfig::minimal(estimating(false)), host)
+            .await
+            .expect("the engine estimates a gateway's request");
+        let engine = app.policy_registry.engine().expect("the engine started");
+        let monitor = app
+            .kv_event_monitor
+            .as_ref()
+            .expect("the cache-event monitor");
+        let index = Arc::new(KvIndex::chain());
+        monitor.set_index(MODEL, Arc::clone(&index));
+        monitor.set_block_size(MODEL, BLOCK);
+        register_workers(&app);
+        // The count of the first binding's shadow behind a placement of
+        // `prompt`.
+        let shadowed = |prompt: &[u32]| {
+            let inputs = PlacementInputs {
+                tokens: Some(prompt),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &app.worker_registry,
+                &app.policy_registry,
+                MODEL,
+                RoutingPool::HttpRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            );
+            assert!(placed.is_ok(), "{} tokens", prompt.len());
+            let mut counted = 0;
+            let _ = engine.shadow_counts(|count| {
+                if count.binding == 0 {
+                    counted += count.count;
+                }
+            });
+            counted
+        };
+        // No worker holds a block: a prompt is estimated whole.
+        assert_eq!(shadowed(&tokens[..BOUND]), 1);
+        assert_eq!(shadowed(&tokens[..BOUND - 1]), 1);
+        // A worker's events store the prompt's first block: a prompt is
+        // estimated at what lies past that block.
+        let held = KvBlock {
+            block_hash: 1,
+            token_ids: tokens[..BLOCK].to_vec(),
+            block_size: i32::try_from(BLOCK).expect("a block's size"),
+            ..Default::default()
+        };
+        let stored = KvCacheEvent {
+            event_id: 1,
+            data: Some(Data::Stored(KvBlocksStored {
+                blocks: vec![held],
+                ..Default::default()
+            })),
+        };
+        let batch = KvEventBatch {
+            events: vec![stored],
+            ..Default::default()
+        };
+        let mut feed = IndexFeed::new(&index, WORKERS[1]).expect("a free worker number");
+        feed.apply(&index, &batch);
+        assert_eq!(shadowed(&tokens[..BOUND]), 1);
+        assert_eq!(shadowed(&tokens), 2);
+        assert_eq!(shadowed(&tokens[..BOUND + BLOCK - 1]), 2);
+    }
+    for host in tables() {
+        let ended = refusal(estimating(true), host).await;
+        assert_eq!(
+            ended,
+            "Grand Central: bindings[0].match.uncached_tokens: a match by a request's estimated \
+             uncached tokens beside a binding that lets a request name its profile is not in \
+             this build"
         );
     }
 }
