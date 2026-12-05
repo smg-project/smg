@@ -160,6 +160,24 @@ pub(crate) fn fill_transparent_bg(image: &DynamicImage, config: TransparentBgCon
     // A container may be longer than the image: the fill ends at the image's
     // own pixels.
     let pixels = &rgba.as_raw()[..4 * w * h];
+    // A pixel of alpha 255 is its own color by the blend below, so a picture
+    // whose every alpha is 255 drops its alpha and reads no table; the
+    // alphas are read 16 pixels at a time up to the first other one.
+    let opaque = pixels
+        .as_chunks::<4>()
+        .0
+        .chunks(16)
+        .all(|run| run.iter().fold(u8::MAX, |alpha, px| alpha & px[3]) == u8::MAX);
+    if opaque {
+        let rgb = pixels.as_chunks::<4>().0.iter();
+        let rgb: Vec<[u8; 3]> = rgb.map(|px| [px[0], px[1], px[2]]).collect();
+        #[expect(
+            clippy::expect_used,
+            reason = "rgb holds exactly width*height pixels by construction"
+        )]
+        return RgbImage::from_raw(width, height, rgb.into_flattened())
+            .expect("buffer matches image dimensions");
+    }
 
     let mut alpha = [0f32; 256];
     for (a, level) in alpha.iter_mut().zip(0u8..=255) {
@@ -7844,6 +7862,37 @@ mod tests {
                         reference_blend(px.0, bg),
                         "{config:?} at ({x},{y})"
                     );
+                }
+            }
+        }
+    }
+
+    /// An opaque picture is its own RGB, and in one opaque but its last pixel
+    /// that pixel is blended, in 256 rows and in 1,024: the fill is the
+    /// reference's blend over the reference's board.
+    #[test]
+    fn fill_transparent_bg_keeps_an_opaque_picture() {
+        let white = TransparentBgConfig {
+            pattern: TransparentBgPattern::White,
+            ..Default::default()
+        };
+        for rows in [256, 1024] {
+            let mut rgba = image::RgbaImage::from_fn(256, rows, |x, y| {
+                Rgba([x as u8, y as u8, (x ^ y) as u8, 255])
+            });
+            for last_alpha in [255, 0] {
+                rgba.put_pixel(255, rows - 1, Rgba([200, 100, 50, last_alpha]));
+                let image = DynamicImage::from(rgba.clone());
+                for (config, level) in [(chessboard(16, true), None), (white, Some(255))] {
+                    let out = fill_transparent_bg(&image, config);
+                    for (x, y, px) in rgba.enumerate_pixels() {
+                        let bg = level.unwrap_or_else(|| reference_board(config, x, y));
+                        assert_eq!(
+                            out.get_pixel(x, y).0,
+                            reference_blend(px.0, bg),
+                            "{config:?} at ({x},{y}), last alpha {last_alpha}"
+                        );
+                    }
                 }
             }
         }
