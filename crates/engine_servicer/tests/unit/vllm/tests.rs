@@ -5812,6 +5812,40 @@ async fn media_processing_records_its_families() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
+/// A processor that refuses for a spent budget answers RESOURCE_EXHAUSTED and
+/// counts as refused, as a request shed at the gate does, never as a failed
+/// processor.
+#[tokio::test]
+async fn a_spent_media_budget_is_refused_not_failed() {
+    let processor = MockMediaProcessor::answering(Err(MediaError::ResourceExhausted(
+        "media CPU budget exhausted".to_string(),
+    )));
+    let mut h = metrics_harness_with(model_info(), None, Some(processor)).await;
+    let mut request = generate_request("mm-m3", false, Vec::new());
+    request.media_refs = Some(media_refs(&["https://example.com/x.png"]));
+    let status = h.client.generate(request).await.expect_err("refused");
+    assert_eq!(
+        status.code(),
+        Code::ResourceExhausted,
+        "{}",
+        status.message()
+    );
+
+    let body = scrape(&h.server);
+    let outcomes = "smg_servicer_media_requests_total";
+    assert_eq!(sample(&body, outcomes, "outcome=\"refused\""), 1.0);
+    assert_eq!(sample(&body, outcomes, "outcome=\"internal\""), 0.0);
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_request_errors_total",
+            "code=\"resource_exhausted\""
+        ),
+        1.0
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
 /// The value of the sample of `name` whose labels contain `labels`.
 fn sample(body: &str, name: &str, labels: &str) -> f64 {
     let prefix = format!("{name}{{");

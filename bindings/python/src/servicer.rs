@@ -549,26 +549,32 @@ impl MediaProcessor for SmgMediaProcessor {
             let output = pipeline
                 .process(request.prompt_token_ids, items, request.want_identity)
                 .await
-                .map_err(|error| match error {
-                    WorkerMediaError::Invalid(message) => MediaError::Invalid(message),
-                    WorkerMediaError::Media {
-                        fault,
-                        code,
-                        message,
-                    } => MediaError::Media {
-                        fault,
-                        code: code.as_str(),
-                        message,
-                    },
-                    WorkerMediaError::ResourceExhausted(message)
-                    | WorkerMediaError::Internal(message) => MediaError::Internal(message),
-                })?;
+                .map_err(smg_media_error)?;
             Ok(ProcessedMedia {
                 prompt_token_ids: output.prompt_token_ids,
                 features: MediaFeatures::Batches(output.batches),
                 media_identity: output.identity,
             })
         })
+    }
+}
+
+/// smg's pipeline error as the processor's: a spent budget stays a refusal,
+/// as [`worker_media_error_to_status`] answers it.
+fn smg_media_error(error: WorkerMediaError) -> MediaError {
+    match error {
+        WorkerMediaError::Invalid(message) => MediaError::Invalid(message),
+        WorkerMediaError::Media {
+            fault,
+            code,
+            message,
+        } => MediaError::Media {
+            fault,
+            code: code.as_str(),
+            message,
+        },
+        WorkerMediaError::ResourceExhausted(message) => MediaError::ResourceExhausted(message),
+        WorkerMediaError::Internal(message) => MediaError::Internal(message),
     }
 }
 
@@ -2360,6 +2366,23 @@ mod media_processor_tests {
             smg_worker_media_items(vec![item("audio", None, None)]),
             Err(MediaError::Invalid(message)) if message.contains("unsupported modality audio")
         ));
+    }
+
+    /// A spent budget of smg's pipeline reaches the servicer as a refusal
+    /// (`RESOURCE_EXHAUSTED`), not as a processor failure (`INTERNAL`); a
+    /// failure stays one.
+    #[test]
+    fn a_spent_budget_of_the_smg_pipeline_stays_a_refusal() {
+        assert_eq!(
+            smg_media_error(WorkerMediaError::ResourceExhausted(
+                "media CPU budget exhausted".to_string()
+            )),
+            MediaError::ResourceExhausted("media CPU budget exhausted".to_string())
+        );
+        assert_eq!(
+            smg_media_error(WorkerMediaError::Internal("decode task died".to_string())),
+            MediaError::Internal("decode task died".to_string())
+        );
     }
 }
 
