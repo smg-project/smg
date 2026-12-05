@@ -74,12 +74,15 @@ impl DecisionSlots {
 }
 
 pub(crate) mod admitted;
+#[path = "deciders/busy.rs"]
 mod busy;
 pub(crate) mod encode;
+#[path = "deciders/faults.rs"]
 mod faults;
 mod fence;
 mod gateway;
 mod leases;
+#[path = "deciders/measured.rs"]
 mod measured;
 mod named;
 mod pair;
@@ -88,6 +91,7 @@ mod reports;
 mod ring;
 mod sessions;
 mod trees;
+#[path = "deciders/watches.rs"]
 mod watches;
 
 /// How long a case waits for a decider before it fails.
