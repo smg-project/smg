@@ -12,7 +12,10 @@ use serde_json::Value;
 
 use crate::{
     audio::{
-        transforms::{bandlimited_resample, hann_window, mel_bands, mel_basis},
+        decode::audio_max_decoded_bytes,
+        transforms::{
+            bandlimited_resample, ensure_resampled_within_cap, hann_window, mel_bands, mel_basis,
+        },
         AudioPreProcessor, DecodedAudio,
     },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
@@ -182,10 +185,20 @@ impl Qwen3AudioProcessor {
         &self.params
     }
 
-    /// The log-mel features of a batch of decoded clips.
+    /// The log-mel features of a batch of decoded clips. A batch whose padded
+    /// features would take more bytes than `SMG_AUDIO_MAX_DECODED_BYTES` is
+    /// refused before any clip is resampled or its features allocated.
     pub fn preprocess_decoded_clips(
         &self,
         clips: &[&DecodedAudio],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        self.preprocess_decoded_clips_within(clips, audio_max_decoded_bytes())
+    }
+
+    fn preprocess_decoded_clips_within(
+        &self,
+        clips: &[&DecodedAudio],
+        max_feature_bytes: usize,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         self.validate_params()?;
         TransformError::if_empty(clips)?;
@@ -195,8 +208,10 @@ impl Qwen3AudioProcessor {
             Some(max_samples) => self.params.min_length.min(max_samples),
             None => self.params.min_length,
         };
-        let mut waveforms: Vec<Cow<'_, [f32]>> = Vec::with_capacity(clips.len());
-        for (clip_index, clip) in clips.iter().enumerate() {
+        // Size the batch from the clips' lengths alone: a short clip beside a
+        // long one still takes a row as wide as the longest.
+        let mut widest = 0;
+        for clip in clips {
             if clip.sample_rate == 0 {
                 return Err(TransformError::ShapeError(
                     "decoded audio sample rate must be positive".to_string(),
@@ -212,6 +227,29 @@ impl Qwen3AudioProcessor {
                     "decoded audio contains a non-finite sample".to_string(),
                 ));
             }
+            let mut len = if clip.sample_rate == self.params.sample_rate {
+                clip.samples.len()
+            } else {
+                ensure_resampled_within_cap(
+                    clip.samples.len(),
+                    clip.sample_rate,
+                    self.params.sample_rate,
+                )?
+            };
+            if let Some(max_samples) = self.params.max_samples {
+                len = len.min(max_samples);
+            }
+            widest = widest.max(len.max(pad_to));
+        }
+        ensure_padded_features_within(
+            clips.len(),
+            self.params.n_mels,
+            widest / self.params.hop_length,
+            max_feature_bytes,
+        )?;
+
+        let mut waveforms: Vec<Cow<'_, [f32]>> = Vec::with_capacity(clips.len());
+        for (clip_index, clip) in clips.iter().enumerate() {
             let mut samples: Cow<'_, [f32]> = if clip.sample_rate == self.params.sample_rate {
                 Cow::Borrowed(clip.samples.as_slice())
             } else {
@@ -436,6 +474,29 @@ fn all_samples_finite(samples: &[f32]) -> bool {
     samples
         .chunks(256)
         .all(|chunk| chunk.iter().fold(true, |ok, s| ok & s.is_finite()))
+}
+
+/// Refuses a batch whose padded `f32` features would take more than
+/// `max_bytes`, from its sizes alone.
+fn ensure_padded_features_within(
+    batch_size: usize,
+    n_mels: usize,
+    frames: usize,
+    max_bytes: usize,
+) -> Result<(), TransformError> {
+    let bytes = batch_size
+        .checked_mul(n_mels)
+        .and_then(|values| values.checked_mul(frames))
+        .and_then(|values| values.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| {
+            TransformError::ShapeError("Qwen3 audio feature size overflow".to_string())
+        })?;
+    if bytes > max_bytes {
+        return Err(TransformError::ShapeError(format!(
+            "padded Qwen3 audio features require {bytes} bytes, exceeding the {max_bytes}-byte output limit"
+        )));
+    }
+    Ok(())
 }
 
 fn qwen_audio_cnn_output_length(mut input_length: usize) -> usize {
@@ -1440,5 +1501,34 @@ mod tests {
 
         assert_eq!(output.encoder_input.shape(), &[1, 128, 2]);
         assert_eq!(output.item_sizes, vec![(128, 2)]);
+    }
+
+    #[test]
+    fn the_padded_batch_is_held_to_its_bound() {
+        let processor = Qwen3AudioProcessor::new();
+        let (long, short) = (decoded(1600), decoded(160));
+        // Both rows take the long clip's 10 frames: 2 x 128 x 10 f32.
+        let bound = 2 * 128 * 10 * size_of::<f32>();
+
+        let output = processor
+            .preprocess_decoded_clips_within(&[&long, &short], bound)
+            .unwrap();
+        assert_eq!(output.encoder_input.shape(), &[2, 128, 10]);
+
+        let error = processor
+            .preprocess_decoded_clips_within(&[&long, &short], bound - 1)
+            .unwrap_err();
+        assert!(matches!(error, TransformError::ShapeError(_)), "{error}");
+        assert!(error.to_string().contains("10240 bytes"), "{error}");
+
+        // The bound answers ahead of a clip's own refusal: a clip short of
+        // one hop does not answer first.
+        let error = processor
+            .preprocess_decoded_clips_within(
+                &[&long, &short, &decoded(100)],
+                3 * 128 * 10 * size_of::<f32>() - 1,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("output limit"), "{error}");
     }
 }
