@@ -1457,3 +1457,19 @@ own. Where Qwen writes `<tool_call>` and `</tool_call>` around a call, the famil
 The table is `qwen3`'s under the tagged syntax with those two markers in place of Qwen's, built
 by the same function, so everything else reads and writes as under `qwen3`. The checkpoints'
 template ends the generation prompt inside an open thought, as Qwen 3.5's does.
+
+## Beam (`beam`)
+
+The turn is the message frame of gpt-oss: a thought on the `analysis` channel, the answer on
+`final`, each message closed by `<|end|>`, the turn ended by `<|return|>` or, after a call,
+`<|call|>`. A call is a message of its own addressed to the tool by its bare name, ` to=NAME`
+before the channel where gpt-oss writes `to=functions.NAME`, on the `analysis` channel under
+`<|constrain|>xml`; its arguments are one `<rfl:parameter name="KEY">` element a key, the value
+on a line of its own. Parallel calls are consecutive messages, `<|end|><|start|>assistant`
+between two of them.
+
+A value reads as JSON where it is JSON and otherwise as text without the whitespace at both
+ends, so the newline the template writes on either side of it is not the value's. The layout
+writes a forced call as the template renders one. The template closes every message with
+`<|end|>`, the system's and the developer's too, so every generation prompt ends with it and the
+turn's opener.
