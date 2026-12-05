@@ -43,7 +43,7 @@
 use std::cell::Cell;
 
 use super::{
-    paired, profile_index, slot, Binding, ByModel, Engine, Entry, HeadPlaces, Marks, NamedBy, Plan,
+    profile_index, slot, Binding, ByModel, Engine, Entry, HeadPlaces, Marks, NamedBy, Plan,
     Profile, RowTests, PAIR_SIDES, PHASES,
 };
 use crate::{
@@ -993,11 +993,13 @@ impl Engine {
             self.keyed[slot(phase)] = keyed;
         }
         // A pair's other sides are decided under the binding its prefill
-        // lookup resolves to: each side's slot holds them too. Whether a
-        // pair's decode profile itself reads a ring is kept for the
-        // question of a lent ring ([`Self::asked_ring`]).
-        let mut decode_rings = false;
-        for (entry, asks) in self.bindings.iter().zip(&asked) {
+        // lookup resolves to: each side's slot holds them too. A pair's
+        // decode profile that itself reads a ring is kept at its
+        // binding's place, for the question of a lent ring
+        // ([`Self::asked_ring`]).
+        let mut decode_rings = vec![None; self.bindings.len()];
+        let mut reads_one = false;
+        for (at, (entry, asks)) in self.bindings.iter().zip(&asked).enumerate() {
             let binding = &entry.binding;
             let pairs = matches!(binding.plan, Plan::PdPair | Plan::Epd { .. });
             if !pairs || !binding.covers(Phase::Prefill) {
@@ -1007,8 +1009,10 @@ impl Engine {
                 if let Some(index) = profile_index(binding, side) {
                     let (own, _) = self.place_reads(entry, index, side);
                     let profile = self.profile_needs.get(usize::from(index));
-                    decode_rings |=
-                        side == Phase::Decode && profile.is_some_and(|needs| needs.ring);
+                    if side == Phase::Decode && profile.is_some_and(|needs| needs.ring) {
+                        decode_rings[at] = Some(index);
+                        reads_one = true;
+                    }
                     let needs = &mut self.phase_needs[slot(side)];
                     *needs = needs.or(own).or(asks.needs());
                 }
@@ -1018,7 +1022,11 @@ impl Engine {
             all.or(self.phase_needs[slot(phase)])
         });
         let mut by_model = ByModel::asking(asked.into());
-        by_model.decode_rings = decode_rings;
+        // The list stays empty where no pair's decode profile reads a
+        // ring: one test of its length then stands ahead of the walk.
+        if reads_one {
+            by_model.decode_rings = decode_rings.into();
+        }
         self.by_model = Some(Box::new(by_model));
     }
 
@@ -1582,9 +1590,11 @@ impl Engine {
     /// binding names.
     ///
     /// A pair's decode profile is read only under a document where one
-    /// reads a ring, by a word of the document's build
+    /// reads a ring, by the words of the document's build
     /// ([`Self::match_requests`]): a request under any other document
-    /// pays one test for it, ahead of the walk.
+    /// pays one test for it, ahead of the walk. Under such a document
+    /// each binding the walk asks pays one test of its own word: the
+    /// build read the binding's decode profile, and the walk reads none.
     #[cold]
     #[inline(never)]
     pub(super) fn asked_ring(&self, model: &str, phase: Phase) -> super::RingProfiles {
@@ -1600,21 +1610,19 @@ impl Engine {
         };
         let own = |entry: &Entry| profile_index(&entry.binding, phase).filter(reads);
         // A pair asked at its prefill is placed by its decode profile too,
-        // where the document's build found one that reads a ring. Under
-        // any other document this one test stands ahead of the walk of
-        // the bindings' own profiles.
-        let table = self.by_model.as_deref();
-        let decodes = phase == Phase::Prefill && table.is_some_and(|table| table.decode_rings);
-        let mut takers = self.takers(model, phase);
-        let found = if decodes {
-            takers.find_map(|(entry, _)| {
-                own(entry).or_else(|| {
-                    let pair = paired(entry)?;
-                    profile_index(&pair.binding, Phase::Decode).filter(reads)
-                })
-            })
+        // where the document's build found one that reads a ring: the
+        // build kept that profile at its binding's place. Under any other
+        // document the list is empty, and this one test stands ahead of
+        // the walk of the bindings' own profiles.
+        let decodes: &[Option<u16>] = match self.by_model.as_deref() {
+            Some(table) if phase == Phase::Prefill => &table.decode_rings,
+            _ => &[],
+        };
+        let found = if decodes.is_empty() {
+            self.takers(model, phase).find_map(|(entry, _)| own(entry))
         } else {
-            takers.find_map(|(entry, _)| own(entry))
+            let mut takers = self.takers_placed(model, phase);
+            takers.find_map(|(at, entry, _)| own(entry).or_else(|| *decodes.get(at)?))
         };
         (found.map(usize::from), None)
     }

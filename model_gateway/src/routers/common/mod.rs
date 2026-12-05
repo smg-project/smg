@@ -314,7 +314,7 @@ pub mod bench_support {
                 ..inputs
             };
             let placed = own.select_single(registry, policies, model, pool, None, inputs, stated);
-            match turn(hold) {
+            match turn(hold, policies) {
                 Some(_) => None,
                 None => placed.ok(),
             }
@@ -710,7 +710,7 @@ pub mod bench_support {
             Stated::nothing,
             answer,
         );
-        if turn(hold).is_some() {
+        if turn(hold, policies).is_some() {
             return None;
         }
         let pair = pair.ok()?;

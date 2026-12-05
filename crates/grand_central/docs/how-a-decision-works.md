@@ -48,8 +48,8 @@ A request that states no priority is in band 0, so by default it is never held.
 A held request waits for its turn, then goes on to step 4 like any other.
 The hold acts only when the admission is on and its mode is `enforce`; in `log-only` mode it only counts.
 
-Today only a gateway in process holds requests, and only with its priority scheduler (`--priority-scheduler-enabled`) off.
-A gateway under a standalone service refuses `enforce`, and so does the service itself.
+A gateway holds requests only with its priority scheduler (`--priority-scheduler-enabled`) off, and with it on the gateway refuses `enforce`.
+Under a standalone service the service keeps the queue: the request waits at its gateway, and the gateway asks the service again at the request's turn.
 [Admissions](policy-spec.md#admissions) names every field, and what a gateway's start refuses.
 
 ### 4. The plan says how many workers to pick
@@ -160,6 +160,7 @@ Some workers stay out even then:
 Under a standalone service, the service makes most decisions, by the same steps.
 The gateway waits 5 ms for its answer: the wait is fixed, and no flag changes it.
 With no answer in time, the gateway decides by itself, under the spec the service sent it.
+A request in a band that an enforced hold covers is not placed that way: it waits on a ticket, and the gateway asks again.
 
 ## Terms on this page
 

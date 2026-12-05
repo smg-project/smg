@@ -3103,7 +3103,7 @@ impl PDRouter {
                 },
             )
             .await;
-            let Some(turn) = placement::turn(hold) else {
+            let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                 break acquired.map_err(|error| Box::new(PdSelectionFailure::from(error)))?;
             };
             drop(acquired);
@@ -4180,7 +4180,7 @@ impl RouterTrait for PDRouter {
                     placement::Stated::nothing,
                 ),
             );
-            if let Some(turn) = placement::turn(hold) {
+            if let Some(turn) = placement::turn(hold, &self.policy_registry) {
                 drop((selected, request_text));
                 (hold, body) = match turn.await {
                     Ok(hold) => (hold, kept),

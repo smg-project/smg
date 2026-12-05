@@ -186,26 +186,20 @@ fn build_mtls_config_sync(
     key_path: &Path,
     ca_cert_path: &Path,
 ) -> Result<RustlsConfig, Box<dyn std::error::Error + Send + Sync>> {
-    use std::io::BufReader;
-
-    use rustls_pemfile::{certs, pkcs8_private_keys};
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer};
 
     // Read server certificate
-    let cert_file = std::fs::File::open(cert_path)?;
-    let mut reader = BufReader::new(cert_file);
-    let cert_chain: Vec<_> = certs(&mut reader).filter_map(|r| r.ok()).collect();
+    let cert_chain: Vec<_> = CertificateDer::pem_file_iter(cert_path)?
+        .filter_map(|r| r.ok())
+        .collect();
 
     // Read server private key
-    let key_file = std::fs::File::open(key_path)?;
-    let mut reader = BufReader::new(key_file);
-    let private_key = pkcs8_private_keys(&mut reader)
-        .next()
-        .ok_or("No private key found")??;
+    let private_key = PrivatePkcs8KeyDer::from_pem_file(key_path)?;
 
     // Read CA certificate for client verification
-    let ca_file = std::fs::File::open(ca_cert_path)?;
-    let mut reader = BufReader::new(ca_file);
-    let ca_certs: Vec<_> = certs(&mut reader).filter_map(|r| r.ok()).collect();
+    let ca_certs: Vec<_> = CertificateDer::pem_file_iter(ca_cert_path)?
+        .filter_map(|r| r.ok())
+        .collect();
 
     // Build root certificate store for client verification
     let mut root_store = RootCertStore::empty();

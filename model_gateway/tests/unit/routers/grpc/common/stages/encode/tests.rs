@@ -930,6 +930,74 @@ mod prepared_input_plan {
         assert_eq!([first.load(), second.load(), third.load()], [0, 0, 0]);
     }
 
+    /// Encoders selected as c, a, c, b, a are taken once each, in the order
+    /// of their first selection: c, a, b, which is neither the order of their
+    /// addresses nor the order of their last selection.
+    #[test]
+    fn a_job_takes_each_encoder_once_in_the_order_of_its_first_selection() {
+        let registry = WorkerRegistry::new();
+        let ready = |role: &str, endpoint: &str| {
+            let worker = worker_with_contract(role, RuntimeType::Sglang, |cap| {
+                cap.receive_endpoint = endpoint.into();
+            });
+            let id = registry.register(Arc::clone(&worker)).unwrap();
+            registry.transition_status(&id, WorkerStatus::Ready);
+            worker
+        };
+        let a = ready("encoder-a", "10.0.0.9:5000");
+        let b = ready("encoder-b", "10.0.0.10:5000");
+        let c = ready("encoder-c", "10.0.0.11:5000");
+        let encode_assignments = [&c, &a, &c, &b, &a]
+            .into_iter()
+            .enumerate()
+            .map(|(item_index, worker)| EncodeWorkerAssignment {
+                item_index,
+                worker: Arc::clone(worker),
+            })
+            .collect();
+        let workers = WorkerSelection::Disaggregated {
+            encode_assignments: Some(encode_assignments),
+            prefill: ready("prefill", "10.0.0.9:5000"),
+            decode: ready("decode", "10.0.0.9:5000").into(),
+            runtime_type: RuntimeType::Sglang,
+        };
+
+        let mut request = base_gen_request();
+        let job = prepared_over(&[
+            (IMAGE, "p", None),
+            (IMAGE, "q", None),
+            (IMAGE, "r", None),
+            (IMAGE, "s", None),
+            (IMAGE, "t", None),
+        ])
+        .job(&mut request, &workers)
+        .unwrap();
+
+        let control = proto::PrefillStart::decode(request.prepared_control.as_slice()).unwrap();
+        assert_eq!(
+            control.encoder_receive_endpoints,
+            ["10.0.0.11:5000", "10.0.0.9:5000", "10.0.0.10:5000"]
+        );
+        let sent: Vec<(&str, Vec<&str>)> = job
+            .parts
+            .iter()
+            .map(|part| {
+                (
+                    part.worker.url(),
+                    part.request.mm_items.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (c.url(), vec!["p", "q"]),
+                (a.url(), vec!["r", "s"]),
+                (b.url(), vec!["t"]),
+            ]
+        );
+    }
+
     /// The control and the encode parts of one prepared request, to the byte:
     /// images and a video with a low detail among them, images that name no
     /// low or high detail, and a video alone.

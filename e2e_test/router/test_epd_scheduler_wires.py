@@ -17,7 +17,8 @@ out of band. The mock worker serves the encode role on this wire too: its
 media item has a room, and nothing moves.
 
 Each class starts one encode, one prefill and one decode mock worker on its
-wire and drives a text turn (prefill and decode alone) and an image turn
+wire, each running the mock's engine (so the admin pause has an engine to
+hold), and drives a text turn (prefill and decode alone) and an image turn
 (through the encoder) through the gateway, with the roles read from
 ``/workers`` and the encode side from the encode worker's own count of the
 encode requests it served (its admin API).
@@ -30,6 +31,8 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -76,19 +79,38 @@ def _by_role(gateway) -> dict[str, dict]:
     return {worker["worker_type"]: worker for worker in _registered_workers(gateway)}
 
 
+def _class_worker(worker_type: WorkerType):
+    """The class's one worker of `worker_type`."""
+    workers = [w for w in class_workers() if w.worker_type == worker_type]
+    assert len(workers) == 1, f"one {worker_type} worker expected: {workers}"
+    return workers[0]
+
+
 def _encodes_served() -> int:
     """The encoder completions the class's encode worker served so far, read
     off its admin API (the gateway counts no request on the encode side)."""
-    encoders = [w for w in class_workers() if w.worker_type == WorkerType.ENCODE]
-    assert len(encoders) == 1, f"one encode worker expected: {encoders}"
-    resp = httpx.get(f"{encoders[0].admin_url}/admin/ops/all", timeout=5.0)
+    resp = httpx.get(f"{_class_worker(WorkerType.ENCODE).admin_url}/admin/ops/all", timeout=5.0)
     assert resp.status_code == 200, f"GET /admin/ops/all returned {resp.status_code}: {resp.text}"
     return sum(int(entry.get("encodes") or 0) for entry in resp.json().get("workers") or [])
 
 
+def _wait_for_encodes(count: int, turn: Future, timeout: float = 30.0) -> None:
+    """Read the encode worker's count until it reaches `count`, `turn` has
+    ended or `timeout` seconds have gone; the caller asserts the count."""
+    deadline = time.monotonic() + timeout
+    while _encodes_served() < count and not turn.done() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
+def _engine_hook(worker, name: str) -> None:
+    """The worker's engine hook `name` (``pause`` or ``resume``) on its admin API."""
+    response = httpx.post(f"{worker.admin_url}/admin/fault/all/{name}", timeout=10.0)
+    response.raise_for_status()
+
+
 class _EncodePrefillDecodeTurns:
     """The two turns every wire's class drives: a text turn that needs no
-    encoder and an image turn that goes through the encode worker first."""
+    encoder and an image turn that goes through the encode worker."""
 
     def test_a_text_turn_runs_on_prefill_and_decode_alone(self, setup_backend, mock_answers):
         """A text turn needs no encoder: the scripted answer comes back with a
@@ -106,15 +128,36 @@ class _EncodePrefillDecodeTurns:
         assert _encodes_served() == encoded_before
 
     def test_an_image_turn_runs_through_the_encoder(self, setup_backend, mock_answers):
-        """An image turn goes to the encode worker first (its count of encode
-        requests rises by one), then to the prefill and the decode side:
-        the decode side's scripted answer comes back with a stop and a usage."""
+        """An image turn goes to the encode worker (its count of encode
+        requests rises by one) and to the prefill and the decode side: the
+        decode side's scripted answer comes back with a stop and a usage.
+
+        The decode worker stays paused until that count rose, and its
+        scripted answer waits for the resume. The TokenSpeed wire sends the
+        encode beside the prefill and decode sides and drops a send still in
+        flight once the request is over; an engine's prefill side waits for
+        the embedding, the mock's does not, so an answer that came back first
+        could end the request ahead of its encode."""
         _backend, model, client, _gateway = setup_backend
         encoded_before = _encodes_served()
         mock_answers.enqueue(_IMAGE_ANSWER)
-        response = client.chat.completions.create(
-            model=model, messages=_IMAGE_QUESTION, max_tokens=64, temperature=0
-        )
+        decode = _class_worker(WorkerType.DECODE)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            _engine_hook(decode, "pause")
+            try:
+                turn = pool.submit(
+                    client.chat.completions.create,
+                    model=model,
+                    messages=_IMAGE_QUESTION,
+                    max_tokens=64,
+                    temperature=0,
+                )
+                _wait_for_encodes(encoded_before + 1, turn)
+                held = not turn.done()
+            finally:
+                _engine_hook(decode, "resume")
+            response = turn.result()
+        assert held, "the paused decode side answered before the encode was counted"
         choice = response.choices[0]
         assert choice.message.content == _IMAGE_ANSWER
         assert choice.finish_reason == "stop"
@@ -139,7 +182,7 @@ def _healthy_roles(gateway, runtime: str) -> dict[str, dict]:
 @pytest.mark.gpu(3)
 @pytest.mark.e2e
 @pytest.mark.model(_MODEL)
-@pytest.mark.workers(extra_engine_args=["--grpc-wire", "vllm"])
+@pytest.mark.workers(extra_engine_args=["--grpc-wire", "vllm", "--engine", "realistic"])
 @pytest.mark.gateway(log_level="debug", log_dir=str(_LOG_DIR / "vllm"), extra_args=_GATEWAY_ARGS)
 @pytest.mark.parametrize(
     "setup_backend", [pytest.param(("epd_grpc", (1, 1, 1)), id="1e1p1d")], indirect=True
@@ -166,7 +209,7 @@ class TestVllmWireEncodePrefillDecode(_EncodePrefillDecodeTurns):
 @pytest.mark.gpu(3)
 @pytest.mark.e2e
 @pytest.mark.model(_MODEL)
-@pytest.mark.workers(extra_engine_args=["--grpc-wire", "tokenspeed"])
+@pytest.mark.workers(extra_engine_args=["--grpc-wire", "tokenspeed", "--engine", "realistic"])
 @pytest.mark.gateway(
     log_level="debug", log_dir=str(_LOG_DIR / "tokenspeed"), extra_args=_GATEWAY_ARGS
 )

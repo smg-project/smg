@@ -12,12 +12,11 @@ Before this design the engine placed such a request or refused it.
 It could not make it wait.
 
 This design changes four things that the crate stated.
-Three are on main.
+All four are on main.
 A section at the top holds each admission by name, where a spec reserved the block on a binding.
 Section 11 of [the design](design.md) reserved that block for a rate limit: it now names the list `limits` in it, and [a limit comes beside the gateway's own](#where-a-rate-limit-fits).
 The contract said a band is 0 without a scheduler: a gateway with no scheduler states one, and the contract now says 0 where the host states none.
 
-One is still to come.
 Decision 6 of that design lets a gateway decide by itself when its controller is late: here that gateway places no request of a held band.
 
 **Six parts of this page are proposed, and one is a note.**
@@ -71,9 +70,9 @@ flowchart TD
 
 | Part | On main | Missing |
 |---|---|---|
-| The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one, keeps the order and gives each its turn. An SMG gateway holds the request meanwhile. | A gateway that holds a request under a controller. |
+| The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one, keeps the order and gives each its turn. An SMG gateway holds the request meanwhile. | Nothing more. |
 | The wire | A decision carries a queue ticket, an ask its request's ticket, and `Released` gives one up. A controller tells each turn. The library's call holds on that ticket. | A new leader that keeps an older leader's order. |
-| The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. `log-only` runs in every kind of host. `enforce` runs in a host that holds requests. | `enforce` in the standalone service. |
+| The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. `log-only` runs in every kind of host. `enforce` runs in a host that holds requests. | Nothing more. |
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | The reports' feed in a host that does not spawn the engine's task. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A line's `sent.` term reads it, each send at its whole prompt. | A line's count of a send at the prompt left to prefill: [A request's size](#a-requests-size). |
@@ -435,8 +434,11 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 
 - **A decode call that sends to nobody.**
   A pair may ask for its decode in a later call.
-  Where that call can send to none of its picks, the pair's part is booked on the decode line again.
+  Where that call can send to none of its picks, a host's own engine books the pair's part on the decode line again.
   No room is tested: the request passed once.
+
+- **Under a controller that return is not built yet.**
+  A decode call that sends to nobody books no part again there.
 
 - **A line that only gates.**
   A line with no `sent.` term, as one on KV usage, opens and closes and sizes nothing.
@@ -578,7 +580,7 @@ More notes:
   It stands for a canary's requests and for a request that names its profile.
   No request names an admission.
 
-A host that links the library runs the two specs below, and so does an SMG gateway that follows no controller.
+A host that links the library runs the two specs below, and so do an SMG gateway and the standalone service.
 Every number in them is an example.
 Each needs a host that states bands and says that it holds requests.
 
@@ -1055,7 +1057,7 @@ It reaches a line at the workers' next report.
 
 | Word | On the wire today | For this step |
 |---|---|---|
-| `Decision.queue`, with `ticket` and `max_wait_micros` | Carried. A controller over a catalog that holds requests issues one. It gives up a ticket whose answer does not leave. The standalone service's catalog holds none yet. | Used as it is. |
+| `Decision.queue`, with `ticket` and `max_wait_micros` | Carried. A controller issues one. It gives up a ticket whose answer does not leave. | Used as it is. |
 | `Released.ticket`, with a reason | A gateway can send it. The controller gives that ticket up in its engine's file. | Used as it is: the client left, the gateway gave up, or an answer that is no queue ended the ticket. |
 | `RequestFacts.priority` | Carried. | Used as it is. |
 | A turn | A `Session` frame from a controller lists the tickets whose turn has come. A session that starts is told each turn that stands. The library's link reads it. | Used as it is. |
@@ -1079,6 +1081,12 @@ It reaches a line at the workers' next report.
 - The controller drops a gateway's tickets when it lets the gateway go, one grace period after its session ends.
 
 - A gateway behind its own close gives up a ticket that its controller still answers, and refuses that request as it refuses the held ones.
+
+- A gateway holds fewer requests than its own bound on requests in flight.
+  At that count it gives up the next ticket its controller answers, and refuses that request as at a full hold.
+
+- That ticket counts at the controller as held and given up, not as `full`.
+  The refusal hints one second, not the admission's `retry_after_s`.
 
 - `admission-closed` crosses no wire: a controller closes no step.
   At its shutdown it stops leading first, as on main, and answers each ask `Busy`.
@@ -1114,6 +1122,9 @@ For those bands that changes the design's decision 6, which lets a gateway decid
   `queue_size` bounds such tickets by a count of their own, beside the tickets that the gateway's engine issues.
   A request over it is shed under `admission`, and one behind the gateway's close reads the close's shed.
 
+- A request that waits on the gateway's own ticket is one of the requests the gateway holds, under its bound on requests in flight.
+  The one too many is refused as at a full hold, with the hint of one second, and its own ticket ends there.
+
 - Where no answer comes, a request that has a ticket keeps it, and the gateway asks again.
   It asks when its next session stands, and behind a `Busy` answer's retry time.
 
@@ -1126,6 +1137,10 @@ For those bands that changes the design's decision 6, which lets a gateway decid
   An answer behind its ask's wait is not taken, so a shorter wait would lose a turn's pick.
   A pick more than a lease's dispatch deadline behind its ask is not placed.
 
+- A gateway's gRPC routes hold that wait to `--queue-timeout-secs` as well, as they hold any ask's.
+  A controller that answers no ask inside it ends the request with that bound's 503, and its ticket is given up.
+  A ticket's wait for its turn is no part of that bound.
+
 - When a session stands, a gateway asks once for each ticket it holds, in its own order.
   So a held request waits out a change of leader, and not its whole time.
 
@@ -1134,6 +1149,9 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 
 - The longest wait runs on the gateway's clock, from the request's first decision.
   Requests outside the held bands are placed by the gateway's own engine, as today.
+
+- **Not built yet: a new leader that keeps an older leader's order.**
+  A gateway asks the new leader with its ticket, and that leader judges the request as a new arrival.
 
 **With no controller, each gateway holds alone.**
 A fleet of several gateways that each run the spec pays three things:
@@ -1182,6 +1200,9 @@ Under `--grand-central on`, a spec that holds meets them so:
   The request is judged and charged once, and books no part of a line at the later run.
 
 - The start refuses a spec whose admissions' `queue_size` sum is not under `--max-concurrent-requests`, where that bound is on.
+
+- Under a controller `queue_size` is the fleet's, so the gateway refuses no spec by it.
+  It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
 - On main the gateway states a band with its priority scheduler on or off.
   This design refuses a holding spec beside that scheduler, so it reads the band with the scheduler off.
@@ -1356,7 +1377,7 @@ Log lines come at an edge, and none at a request:
 | A reserve is set too high, and a pool idles while low bands wait. | Log-only comes first. `line_use_ratio` then stands under one less the reserves, while `would-hold` counts the low bands. |
 | Refused requests retry together. | Each refusal draws its retry hint from a range, by its request's seed. A client that ignores the hint is not held back by it. |
 | A held stream distorts first-token figures. | The wait has its own series. The gateway's first-token clock for a held request is a decision. |
-| Held requests fill a gateway. | Each takes a connection, memory and a permit. `queue_size` bounds an admission's, and the start keeps their sum under the gateway's concurrency bound. |
+| Held requests fill a gateway. | Each takes a connection, memory and a permit. A gateway keeps them under its concurrency bound: its start checks the `queue_size` sum, and under a controller it counts them. |
 | Work that nobody marked floods the pool. | Not answered. A request with no band is in band 0, and the default does not hold it. |
 | A line is set too low or too high. | Log-only comes first. `line_use_ratio` shows where the pool stands against the line. |
 | One request is larger than a line's whole limit. | It fits under the limit, at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
@@ -1781,7 +1802,7 @@ Pieces 8 to 14 are proposed with their sections.
    Tickets, the order, turns, the longest wait, the cap and the close, with the calls above.
 
 5. **The gateway holds.**
-   Its routes keep a request on a ticket where it follows no controller, answer a refusal and close the step at shutdown.
+   Its routes keep a request on a ticket, answer a refusal and close the step at shutdown.
    The crate's [typed read of a refusal](rate-limit.md#the-answer) names a full hold and a closed step.
    The crate gains `RequestHold`, one request's ticket between two asks.
 
@@ -1790,7 +1811,8 @@ Pieces 8 to 14 are proposed with their sections.
 
    Built so far: the order, the lines' feed from a controller's load monitor, and the library's hold on a controller's ticket.
    So are the library's ask again with that ticket, and its own ticket for a first ask with no answer.
-   The standalone service runs `log-only`.
+   So are the gateway's hold and its ask again.
+   The standalone service takes `enforce`.
 
 7. **A cluster proof.**
    A batch flood beside interactive traffic on a prefill-decode fleet, with the hold and without.

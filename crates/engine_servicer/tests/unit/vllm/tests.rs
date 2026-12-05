@@ -913,6 +913,28 @@ async fn string_stops_are_matched_by_the_servicer() {
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["r3".to_string()]);
 }
 
+/// A request's string stops are built once: every choice's matcher shares
+/// that build. The stop is one no other case sends, so the count is this
+/// request's alone.
+#[tokio::test]
+async fn four_choices_share_one_build_of_their_string_stops() {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let mut h = harness(model_info(), Some(tokenizer)).await;
+    let stops = vec!["test token".to_string()];
+    let mut request = generate_request("r40", true, stops.clone());
+    request.sampling_params.as_mut().unwrap().n = 4;
+    let _stream = h
+        .client
+        .generate(request)
+        .await
+        .expect("generate")
+        .into_inner();
+    for _ in 0..4 {
+        recv_add(&mut h.engine_in).await;
+    }
+    assert_eq!(crate::stop_match::rule_builds(&stops), 1);
+}
+
 /// The servicer's own matched-stop terminal for a fan-out's second choice
 /// carries that choice's index, as the engine's completes do: the stop string
 /// matches on choice 1 while choice 0 is still open, and choice 0 then ends on

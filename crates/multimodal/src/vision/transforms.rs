@@ -122,6 +122,11 @@ pub struct TransparentBg {
     pub stage: TransparentBgFillStage,
 }
 
+/// Filling a level's table of 256 x 256 results costs about what blending as
+/// many pixels saves, so a picture reads tables only where it holds at least
+/// twice as many pixels as its tables hold results.
+const TABLE_MIN_PIXELS_PER_LEVEL: usize = 2 * 256 * 256;
+
 /// Alpha-composite `image` over the configured background and return RGB.
 ///
 /// Images with no alpha channel convert straight to RGB, matching the
@@ -130,9 +135,12 @@ pub struct TransparentBg {
 /// `(0,0,0)`, so it would read as solid black instead of as background.
 ///
 /// The reference computes `a * img + (1 - a) * bg` in float32 with
-/// `a = alpha / 255`, then truncates. `a` depends on the pixel's alpha alone
-/// and `(1 - a) * bg` on the alpha and the background's level, so each is
-/// computed once per level, 256 values, and a pixel reads the two it needs.
+/// `a = alpha / 255`, then truncates. A value's result depends on the value,
+/// the pixel's alpha and the background's level alone, so where a picture
+/// holds `TABLE_MIN_PIXELS_PER_LEVEL` pixels or more for each level it paints,
+/// a level's 256 x 256 results are computed once by that expression and a
+/// pixel reads its three; a smaller picture computes each pixel's three by the
+/// same expression.
 pub(crate) fn fill_transparent_bg(image: &DynamicImage, config: TransparentBgConfig) -> RgbImage {
     if !image.color().has_alpha() {
         return image.to_rgb8();
@@ -152,8 +160,6 @@ pub(crate) fn fill_transparent_bg(image: &DynamicImage, config: TransparentBgCon
     // A container may be longer than the image: the fill ends at the image's
     // own pixels.
     let pixels = &rgba.as_raw()[..4 * w * h];
-    // Filled run by run in the image's order; nothing is zeroed first.
-    let mut out: Vec<[u8; 3]> = Vec::with_capacity(w * h);
 
     let mut alpha = [0f32; 256];
     for (a, level) in alpha.iter_mut().zip(0u8..=255) {
@@ -162,15 +168,57 @@ pub(crate) fn fill_transparent_bg(image: &DynamicImage, config: TransparentBgCon
     let background_share = |level: u8| alpha.map(|a| (1.0 - a) * f32::from(level));
     // numpy's `.astype(np.uint8)` truncates rather than rounds, and so does an
     // `as` cast; keep them consistent.
-    let blend = |px: &[u8; 4], share: &[f32; 256]| {
-        let a = usize::from(px[3]);
-        [px[0], px[1], px[2]].map(|value| (alpha[a] * f32::from(value) + share[a]) as u8)
+    // A level blends one of 256 alphas with one of 256 values: the table holds
+    // each result by the expression above, and a pixel reads three of them.
+    let blend_table = |level: u8| -> Box<[[u8; 256]; 256]> {
+        let share = background_share(level);
+        let mut table = Box::new([[0u8; 256]; 256]);
+        for ((row, &a), &s) in table.iter_mut().zip(&alpha).zip(&share) {
+            for (out, value) in row.iter_mut().zip(0u8..=255) {
+                *out = (a * f32::from(value) + s) as u8;
+            }
+        }
+        table
     };
 
+    let level_count = if config.flat_level().is_some() { 1 } else { 2 };
+    let out = if w * h >= level_count * TABLE_MIN_PIXELS_PER_LEVEL {
+        paint_levels(pixels, w, config, blend_table, |px, table| {
+            let row = &table[usize::from(px[3])];
+            [px[0], px[1], px[2]].map(|value| row[usize::from(value)])
+        })
+    } else {
+        let blend = |px: &[u8; 4], share: &[f32; 256]| {
+            let a = usize::from(px[3]);
+            [px[0], px[1], px[2]].map(|value| (alpha[a] * f32::from(value) + share[a]) as u8)
+        };
+        paint_levels(pixels, w, config, background_share, blend)
+    };
+
+    #[expect(
+        clippy::expect_used,
+        reason = "out holds exactly width*height pixels by construction"
+    )]
+    RgbImage::from_raw(width, height, out.into_flattened())
+        .expect("buffer matches image dimensions")
+}
+
+/// Paints the RGBA `pixels` of an image `w` wide over their background
+/// levels, in the image's order: `level_of` gives what a level's blend reads,
+/// once a level, and `blend` gives a pixel's three values.
+fn paint_levels<L>(
+    pixels: &[u8],
+    w: usize,
+    config: TransparentBgConfig,
+    level_of: impl Fn(u8) -> L,
+    blend: impl Fn(&[u8; 4], &L) -> [u8; 3],
+) -> Vec<[u8; 3]> {
+    // Filled run by run in the image's order; nothing is zeroed first.
+    let mut out = Vec::with_capacity(pixels.len() / 4);
     match config.flat_level() {
         Some(level) => {
-            let share = background_share(level);
-            out.extend(pixels.as_chunks::<4>().0.iter().map(|px| blend(px, &share)));
+            let level = level_of(level);
+            out.extend(pixels.as_chunks::<4>().0.iter().map(|px| blend(px, &level)));
         }
         None => {
             // `bg[y, x] = gray if (y // size + x // size) % 2 == gray_cell
@@ -180,28 +228,22 @@ pub(crate) fn fill_transparent_bg(image: &DynamicImage, config: TransparentBgCon
             // level is found once per run of a square's width.
             let size = config.chessboard_square_size.max(1) as usize;
             let gray_cell = usize::from(config.chessboard_square_on_top_left);
-            let shares = [
-                background_share(config.chessboard_white_value),
-                background_share(config.chessboard_gray_value),
+            let levels = [
+                level_of(config.chessboard_white_value),
+                level_of(config.chessboard_gray_value),
             ];
             // An image with no width has no rows, and a chunk of no bytes
             // panics.
             let stride = w.max(1);
             for (y, row) in pixels.chunks_exact(4 * stride).enumerate() {
                 for (square, run) in row.chunks(4 * size).enumerate() {
-                    let share = &shares[usize::from((y / size + square) % 2 == gray_cell)];
-                    out.extend(run.as_chunks::<4>().0.iter().map(|px| blend(px, share)));
+                    let level = &levels[usize::from((y / size + square) % 2 == gray_cell)];
+                    out.extend(run.as_chunks::<4>().0.iter().map(|px| blend(px, level)));
                 }
             }
         }
     }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "out holds exactly width*height pixels by construction"
-    )]
-    RgbImage::from_raw(width, height, out.into_flattened())
-        .expect("buffer matches image dimensions")
+    out
 }
 
 /// Deinterleave interleaved RGB bytes into separate R, G, B f32 planes with
@@ -4591,12 +4633,14 @@ impl TorchAaFilter {
 /// weights in `f32`, and the tap count read from the rounded bounds and
 /// capped at the kernel's weight buffer (`ceil(support) * 2 + 1` taps: the
 /// rounded bounds can count one more). Pillow's `f64` weights shift by up to
-/// ~5e-5 at large output indices, which moves sharp edges by ~0.01.
+/// ~5e-5 at large output indices, which moves sharp edges by ~0.01. The
+/// weights of every output sample go into one buffer of that many values a
+/// sample, so an axis takes one allocation for its weights.
 fn torch_aa_weights(
     in_size: usize,
     out_size: usize,
     filter: TorchAaFilter,
-) -> (Vec<(usize, usize)>, Vec<Vec<f32>>) {
+) -> (Vec<(usize, usize)>, TorchAaWeights) {
     let scale = in_size as f32 / out_size as f32;
     let (support, invscale) = if scale >= 1.0 {
         (filter.support() * scale, 1.0 / scale)
@@ -4605,28 +4649,56 @@ fn torch_aa_weights(
     };
     let max_taps = (support.ceil() as usize) * 2 + 1;
     let mut bounds = Vec::with_capacity(out_size);
-    let mut weights = Vec::with_capacity(out_size);
-    for i in 0..out_size {
+    let mut values = vec![0.0_f32; out_size * max_taps];
+    for (i, row) in values.chunks_exact_mut(max_taps).enumerate() {
         let center = (f64::from(scale) * (i as f64 + 0.5)) as f32;
         let start = (f64::from(center - support) + 0.5).max(0.0) as usize;
         let end = ((f64::from(center + support) + 0.5) as usize).min(in_size);
         let count = end.saturating_sub(start).min(max_taps);
-        let mut w: Vec<f32> = (start..start + count)
-            .map(|j| {
-                let x = (f64::from(j as f32 - center) + 0.5) * f64::from(invscale);
-                filter.weight(x as f32)
-            })
-            .collect();
+        let w = &mut row[..count];
+        for (wx, j) in w.iter_mut().zip(start..) {
+            let x = (f64::from(j as f32 - center) + 0.5) * f64::from(invscale);
+            *wx = filter.weight(x as f32);
+        }
         let total: f32 = w.iter().sum();
         if total != 0.0 {
-            for wx in &mut w {
+            for wx in w {
                 *wx /= total;
             }
         }
         bounds.push((start, count));
-        weights.push(w);
     }
+    let weights = TorchAaWeights {
+        values,
+        stride: max_taps,
+    };
     (bounds, weights)
+}
+
+/// The taps' weights of one axis of the torch-style resize in one buffer:
+/// `stride` values an output sample, its taps' weights first and zeros
+/// behind them. Indexing by an output sample reads its `stride` values, and
+/// iterating reads them sample after sample.
+struct TorchAaWeights {
+    values: Vec<f32>,
+    stride: usize,
+}
+
+impl std::ops::Index<usize> for TorchAaWeights {
+    type Output = [f32];
+
+    fn index(&self, sample: usize) -> &[f32] {
+        &self.values[sample * self.stride..][..self.stride]
+    }
+}
+
+impl<'a> IntoIterator for &'a TorchAaWeights {
+    type Item = &'a [f32];
+    type IntoIter = std::slice::ChunksExact<'a, f32>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.chunks_exact(self.stride)
+    }
 }
 
 /// The taps after the first that torch's compiled loop adds plainly for an
@@ -4663,8 +4735,8 @@ pub(crate) fn resize_bicubic_torch_aa_f32(
 pub(crate) struct TorchAaBicubicWeights {
     source: (usize, usize),
     out_h: usize,
-    x: (Vec<(usize, usize)>, Vec<Vec<f32>>),
-    y: (Vec<(usize, usize)>, Vec<Vec<f32>>),
+    x: (Vec<(usize, usize)>, TorchAaWeights),
+    y: (Vec<(usize, usize)>, TorchAaWeights),
 }
 
 impl TorchAaBicubicWeights {
@@ -4841,7 +4913,7 @@ fn torch_aa_resize<F: FnMut(&[f32])>(
 /// index and the tap count, and the taps' weights.
 struct TorchAaAxis<'a> {
     bounds: &'a [(usize, usize)],
-    weights: &'a [Vec<f32>],
+    weights: &'a TorchAaWeights,
 }
 
 /// The height axis of the torch-style resize with where its rows go: one
@@ -7734,15 +7806,17 @@ mod tests {
         [px[0], px[1], px[2]].map(|c| (a * f32::from(c) + (1.0 - a) * f32::from(bg)) as u8)
     }
 
-    /// Every channel value at every alpha, 65,536 pixels, over each flat
-    /// level and over three chessboards, one whose squares divide the width
-    /// and two whose squares do not: the fill is the reference's blend over
-    /// the reference's board.
+    /// Every channel value at every alpha over each flat level and over three
+    /// chessboards, one whose squares divide the width and two whose squares
+    /// do not, in 256 rows, whose pixels are blended one by one, and in 1,024
+    /// rows, whose pixels read each level's table: the fill is the reference's
+    /// blend over the reference's board.
     #[test]
     fn fill_transparent_bg_blends_every_value_at_every_alpha() {
-        let rgba = image::RgbaImage::from_fn(256, 256, |value, alpha| {
-            Rgba([value as u8, !(value as u8), value as u8 ^ 0x5a, alpha as u8])
-        });
+        const {
+            assert!(256 * 256 < TABLE_MIN_PIXELS_PER_LEVEL);
+            assert!(256 * 1024 >= 2 * TABLE_MIN_PIXELS_PER_LEVEL);
+        }
         let flat = |pattern| TransparentBgConfig {
             pattern,
             ..Default::default()
@@ -7755,17 +7829,22 @@ mod tests {
             (chessboard(17, true), None),
             (chessboard(3, false), None),
         ];
-        let image = DynamicImage::from(rgba.clone());
-        for (config, level) in patterns {
-            let out = fill_transparent_bg(&image, config);
-            assert_eq!(out.dimensions(), (256, 256));
-            for (x, y, px) in rgba.enumerate_pixels() {
-                let bg = level.unwrap_or_else(|| reference_board(config, x, y));
-                assert_eq!(
-                    out.get_pixel(x, y).0,
-                    reference_blend(px.0, bg),
-                    "{config:?} at ({x},{y})"
-                );
+        for rows in [256, 1024] {
+            let rgba = image::RgbaImage::from_fn(256, rows, |value, alpha| {
+                Rgba([value as u8, !(value as u8), value as u8 ^ 0x5a, alpha as u8])
+            });
+            let image = DynamicImage::from(rgba.clone());
+            for (config, level) in patterns {
+                let out = fill_transparent_bg(&image, config);
+                assert_eq!(out.dimensions(), (256, rows));
+                for (x, y, px) in rgba.enumerate_pixels() {
+                    let bg = level.unwrap_or_else(|| reference_board(config, x, y));
+                    assert_eq!(
+                        out.get_pixel(x, y).0,
+                        reference_blend(px.0, bg),
+                        "{config:?} at ({x},{y})"
+                    );
+                }
             }
         }
     }

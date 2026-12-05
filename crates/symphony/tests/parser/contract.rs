@@ -389,6 +389,10 @@ fn ripple() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Ripple.format(), Declared::default()))
 }
 
+fn beam() -> Box<dyn Parser> {
+    Box::new(Engine::new(Table::Beam.format(), keyed_tools()))
+}
+
 fn forced() -> Box<dyn Parser> {
     Box::new(Engine::new(
         formats::forced(),
@@ -1193,6 +1197,12 @@ const FORMATS: &[Subject] = &[
         table: Some(Table::Ergo),
     },
     Subject {
+        name: "beam",
+        new: beam,
+        outputs: BEAM_OUTPUTS,
+        table: Some(Table::Beam),
+    },
+    Subject {
         name: "qwen3, its calls as a shape",
         new: qwen3_shaped,
         outputs: QWEN3_OUTPUTS,
@@ -1822,6 +1832,26 @@ const ERGO_OUTPUTS: &[&str] = &[
     "a plan<ctrl2>Sure.",
     "<ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Par",
     "<ctrl1>The user gre",
+    "",
+];
+
+/// The Beam table: a thought and a call; two calls; a call cut short; a thought and an answer; a
+/// call to a tool the request does not declare; a thought the end cuts; and nothing.
+const BEAM_OUTPUTS: &[&str] = &[
+    "<|channel|>analysis<|message|>The user asks about Paris.<|end|><|start|>assistant \
+     to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\n\
+     Paris\n</rfl:parameter>\n<rfl:parameter name=\"days\">\n3\n</rfl:parameter>",
+    "<|channel|>analysis<|message|><|end|><|start|>assistant to=get_weather<|channel|>analysis \
+     <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|end|>\
+     <|start|>assistant to=get_weather<|channel|>analysis <|constrain|>xml<|message|>\
+     <rfl:parameter name=\"city\">\nRome\n</rfl:parameter>",
+    "<|channel|>analysis<|message|><|end|><|start|>assistant to=get_weather<|channel|>analysis \
+     <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nPar",
+    "<|channel|>analysis<|message|>The user greets me.<|end|><|start|>assistant<|channel|>final\
+     <|message|>Hello!",
+    "<|channel|>analysis<|message|><|end|><|start|>assistant to=get_time<|channel|>analysis \
+     <|constrain|>xml<|message|>",
+    "<|channel|>analysis<|message|>The user gre",
     "",
 ];
 

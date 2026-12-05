@@ -57,9 +57,6 @@ const NO_BAND_IN_RANGE: &str =
 /// Why an admission under `enforce` is refused while the priority scheduler
 /// is on.
 const BESIDE_SCHEDULER: &str = "a mode this gateway takes while priority_scheduler_enabled is on: the scheduler holds a request for its class already, and a request waits in one hold alone; switch the scheduler off, or write `log-only`";
-/// Why an admission under `enforce` is refused under a controller's
-/// address.
-const UNDER_CONTROL: &str = "a mode this gateway takes while grand_central_address is set: no load report reaches a gateway under a controller, and no gateway reads a controller's turn yet; write `log-only`";
 /// Why an admission's cap is refused where the caps of the admissions under
 /// `enforce` reach the bound on requests in flight.
 const HOLDS_REACH_IN_FLIGHT: &str = "a cap that max_concurrent_requests leaves room for: a held request keeps its place in flight, and with this one the caps of the admissions under `enforce` reach that bound; lower a cap, or raise the bound";
@@ -391,8 +388,8 @@ impl RouterConfig {
     /// issues session ids ([`Self::hosted_stages`]). It states a request's
     /// caller and says what a caller can be, it hands the engine the profile
     /// a request names, and it asks a single request at the `single` phase
-    /// alone. It holds a request on an admission's ticket where it follows
-    /// no controller, and it judges a hold's fit.
+    /// alone. It holds a request on an admission's ticket where its priority
+    /// scheduler is off, and it judges a hold's fit.
     ///
     /// The gateway hands the engine the profile a request names
     /// ([`StageRegistry::naming_profiles`]): the value of the request
@@ -405,14 +402,15 @@ impl RouterConfig {
     /// its connection, until the ticket's turn, and asks the engine again
     /// with the ticket ([`StageRegistry::holding_requests`]; the
     /// placement's `Hold`). So a document may write an admission under
-    /// `enforce`.
+    /// `enforce`. A gateway under a controller (`grand_central_address`)
+    /// says the word too: its route asks the controller again with the
+    /// ticket.
     ///
-    /// A gateway under a controller (`grand_central_address`) does not say
-    /// that word. No load report reaches such a gateway, so a line that
-    /// reads one stands crossed there, and no gateway reads a controller's
-    /// turn yet. Its judge refuses `enforce` there at its `mode`, at the
-    /// start and in a spec the controller pushes: over the stock table and
-    /// over a host's own, which may say the word itself.
+    /// A gateway whose priority scheduler is on does not say that word,
+    /// with or without a controller: the scheduler holds a request for its
+    /// class already. Its judge refuses `enforce` there at its `mode`, at
+    /// the start and in a spec a controller pushes: over the stock table
+    /// and over a host's own, which may say the word itself.
     ///
     /// The gateway states every request's tenant, the key its own check of
     /// the caller resolves ([`StageRegistry::stating_tenants`]). It states
@@ -437,11 +435,13 @@ impl RouterConfig {
     /// ahead of both words: an admission under `enforce` that this gateway
     /// cannot keep the hold of (`holds_fit`), and a sessions rule whose
     /// issued id would come back under `x-request-id`
-    /// (`issued_ids_return`). A judge that `own` brought
-    /// stays and is asked first, and the gateway's behind it
-    /// ([`StageRegistry::judged_also_by`]). Answers of a caller that `own`
-    /// brought do not stay: the gateway's replace them, and a host that
-    /// refuses more says so by its judge.
+    /// (`issued_ids_return`). Under a controller's address the first holds
+    /// no cap against this gateway's bound on requests in flight: a pushed
+    /// spec's `queue_size` caps the whole fleet's held requests. A judge
+    /// that `own` brought stays and is asked first, and the gateway's
+    /// behind it ([`StageRegistry::judged_also_by`]). Answers of a caller
+    /// that `own` brought do not stay: the gateway's replace them, and a
+    /// host that refuses more says so by its judge.
     ///
     /// Every table this process checks a document over is made here: the
     /// start's, the one the maker of later specs keeps, the one a
@@ -452,11 +452,16 @@ impl RouterConfig {
     pub fn stage_table(&self, own: Option<StageRegistry>) -> StageRegistry {
         let trusted = self.tenant_resolution.trust_tenant_header;
         let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
-        let led = self.grand_central_address.as_ref().map(|_| UNDER_CONTROL);
-        let in_flight = effective_max_concurrent_requests(self.max_concurrent_requests);
+        // A controller's `queue_size` caps its whole fleet's held requests:
+        // this gateway's own bound judges no cap under an address.
+        let in_flight = if self.grand_central_address.is_some() {
+            None
+        } else {
+            effective_max_concurrent_requests(self.max_concurrent_requests)
+        };
         let stages = Self::hosted_stages(own).stating_tenants().naming_profiles();
         let stages = stages.stating_priorities();
-        let stages = if led.is_none() {
+        let stages = if scheduler.is_none() {
             stages.holding_requests()
         } else {
             stages
@@ -465,10 +470,9 @@ impl RouterConfig {
             .resolving_callers(GatewayCallers { trusted })
             .asking_singles_at_the_single_phase();
         stages.judged_also_by(move |document| {
-            // The controller's reason stands ahead of the scheduler's: a
-            // gateway under a controller keeps no hold, whatever its
-            // scheduler's setting and whatever word a host's table says.
-            Self::holds_fit(document, led.or(scheduler), in_flight)?;
+            // The scheduler's reason stands with or without a controller,
+            // and whatever word a host's table says.
+            Self::holds_fit(document, scheduler, in_flight)?;
             Self::issued_ids_return(document)
         })
     }
@@ -536,13 +540,12 @@ impl RouterConfig {
     /// An admission that only logs holds no request and is never counted.
     /// `no_hold` is why this gateway keeps no hold at all, where it keeps
     /// none, and `in_flight` is the bound on requests in flight where one
-    /// is on (`max_concurrent_requests`).
+    /// is on (`max_concurrent_requests`) and the gateway follows no
+    /// controller.
     ///
     /// - Any such admission where the gateway keeps no hold, at its `mode`.
-    ///   Under a controller no load report reaches the gateway, and no
-    ///   gateway reads a controller's turn yet. Beside the priority
-    ///   scheduler a request is held for its class already, and it waits
-    ///   for its class in one hold alone.
+    ///   Beside the priority scheduler a request is held for its class
+    ///   already, and it waits for its class in one hold alone.
     /// - The admission at which the caps of such admissions reach the
     ///   bound on requests in flight, at its `queue_size`. A held request
     ///   keeps its place in flight, so full holds would leave no place to
@@ -575,6 +578,25 @@ impl RouterConfig {
             }
         }
         Ok(())
+    }
+
+    /// The most requests this gateway holds on a ticket at one time under
+    /// a controller's address: what its routes count a held request
+    /// against at its first wait. There `queue_size` is the fleet's and the
+    /// judge holds no cap against this gateway's bound
+    /// ([`Self::stage_table`]), so the gateway keeps the bound by its own
+    /// count: one fewer than the bound on requests in flight, and none
+    /// beside the priority scheduler, which holds a request for its class
+    /// already. `None` where nothing is counted against: with no
+    /// controller, where the judge holds the caps under the bound, and
+    /// with the bound off.
+    pub(crate) fn hold_room(&self) -> Option<usize> {
+        self.grand_central_address.as_ref()?;
+        if self.priority_scheduler_enabled {
+            return Some(0);
+        }
+        let bound = effective_max_concurrent_requests(self.max_concurrent_requests)?;
+        Some(bound.saturating_sub(1))
     }
 
     /// The checked spec this gateway hosts with a set of labels, numbered

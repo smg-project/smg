@@ -276,8 +276,8 @@ impl Qwen3AudioProcessor {
             .max()
             .unwrap_or(0);
         // Whisper's centered STFT yields floor(samples / hop) + 1 frames and
-        // then drops the final frame. This matches padding=True with the batch
-        // padded to its longest waveform.
+        // then drops the final frame. The batch is as wide as its longest
+        // waveform; each clip's frames come from its own samples, as alone.
         let max_frames = max_samples / self.params.hop_length;
         if max_frames == 0 {
             return Err(TransformError::ShapeError(format!(
@@ -316,7 +316,7 @@ impl Qwen3AudioProcessor {
             let feature_length = (waveform.len() / self.params.hop_length).min(max_frames);
             frontend.log_mel(
                 waveform,
-                max_samples,
+                feature_length,
                 max_frames,
                 &self.params,
                 &mut scratch,
@@ -458,6 +458,9 @@ fn qwen3_audio_output_length(input_length: usize, n_window: usize) -> usize {
 /// Sized so default `power` and `power_cols` fit together inside 32 KiB L1d.
 const FRAMES_PER_CHUNK: usize = 16;
 
+/// The least mel power the log takes; silence reads its log.
+const POWER_FLOOR: f32 = 1e-10;
+
 #[derive(Clone, Copy)]
 #[repr(align(64))]
 struct ChunkFrames([f32; FRAMES_PER_CHUNK]);
@@ -516,22 +519,23 @@ impl MelFrontend {
         }
     }
 
-    /// The normalised log-mel rows of one clip into `out` (`n_mels` rows of `frame_count`
-    /// values), as the frame-by-frame computation produced them: the same window, the same FFT
-    /// of every frame, the same power term, the same product in the same bin order, so the
-    /// bits do not move. Centre reflection sees `samples` extended to `padded_len` with
-    /// `padding_value`, matching a padded batch in the reference.
+    /// The normalised log-mel rows of one clip into `out` (`n_mels` rows of `stride` values,
+    /// the first `frame_count` of each its frames), as the frame-by-frame computation produced
+    /// them: the same window, the same FFT of every frame, the same power term, the same
+    /// product in the same bin order, so the bits do not move. Centre reflection sees the
+    /// clip's own end, so a clip reads the same in any batch; the values past `frame_count`
+    /// read as silence.
     fn log_mel(
         &self,
         samples: &[f32],
-        padded_len: usize,
         frame_count: usize,
+        stride: usize,
         params: &Qwen3AudioParams,
         scratch: &mut MelScratch,
         out: &mut [f32],
     ) {
-        debug_assert!(samples.len() <= padded_len);
-        debug_assert_eq!(out.len(), self.bands.len() * frame_count);
+        debug_assert!(frame_count <= stride);
+        debug_assert_eq!(out.len(), self.bands.len() * stride);
         let n_fft = params.n_fft;
 
         let mut peak = f32::NEG_INFINITY;
@@ -540,7 +544,7 @@ impl MelFrontend {
             let count = FRAMES_PER_CHUNK.min(frame_count - frame);
             window_chunk(
                 samples,
-                padded_len,
+                samples.len(),
                 params.padding_value,
                 params.hop_length,
                 &self.window,
@@ -558,13 +562,19 @@ impl MelFrontend {
                 &self.filters,
                 &self.bands,
                 n_fft,
-                (frame, frame_count),
+                (frame, stride),
                 out,
             );
             peak = peak.max(chunk_peak);
             frame += count;
         }
 
+        if frame_count < stride {
+            let silence = POWER_FLOOR.log10();
+            for row in out.chunks_exact_mut(stride) {
+                row[frame_count..].fill(silence);
+            }
+        }
         clamp_and_scale(out, peak - 8.0);
     }
 }
@@ -622,7 +632,7 @@ fn power_and_mel_rows(
         return f32::NEG_INFINITY;
     }
     let (power_rows, power_cols) = power;
-    let (frame, frame_count) = span;
+    let (frame, stride) = span;
     let count = (frames.len() / n_fft).min(FRAMES_PER_CHUNK);
     let fft_bins = n_fft / 2 + 1;
     debug_assert!(
@@ -669,7 +679,7 @@ fn power_and_mel_rows(
         let (Some(weights), Some(cols), Some(dst)) = (
             filters.get(mel * fft_bins + first..mel * fft_bins + last),
             power_cols.get(first..last),
-            out.get_mut(mel * frame_count + frame..mel * frame_count + frame + count),
+            out.get_mut(mel * stride + frame..mel * stride + frame + count),
         ) else {
             continue;
         };
@@ -680,7 +690,7 @@ fn power_and_mel_rows(
             }
         }
         for (slot, &value) in dst.iter_mut().zip(&acc) {
-            *slot = value.max(1e-10).log10();
+            *slot = value.max(POWER_FLOOR).log10();
         }
         for (peak, &logged) in peaks[..count].iter_mut().zip(&*dst) {
             *peak = peak.max(logged);
@@ -816,6 +826,48 @@ mod tests {
                 if data == &vec![1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]
                     && shape == &vec![2, 6]
         ));
+    }
+
+    #[test]
+    fn clip_beside_a_longer_clip_reads_as_alone() {
+        let tone = |samples: usize| DecodedAudio {
+            samples: (0..samples)
+                .map(|index| {
+                    (index as f32 * 0.07).sin() * 0.5 + ((index % 23) as f32 - 11.0) / 64.0
+                })
+                .collect(),
+            sample_rate: 16_000,
+        };
+        let processor = Qwen3AudioProcessor::new();
+        let long = tone(32_000);
+        // A whole number of hops: the last frame's window reaches past the clip's end.
+        let short = tone(11_680);
+        let batch = processor
+            .preprocess_decoded_clips(&[&long, &short])
+            .unwrap()
+            .encoder_input;
+        let batch = batch.as_f32();
+        for (index, clip) in [&long, &short].into_iter().enumerate() {
+            let alone = processor
+                .preprocess_decoded_clips(&[clip])
+                .unwrap()
+                .encoder_input;
+            let alone = alone.as_f32();
+            let frames = alone.shape()[2];
+            let beside = batch.slice(ndarray::s![index, .., ..frames]);
+            let differing = beside
+                .iter()
+                .zip(alone.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(differing, 0, "clip {index} differs from itself alone");
+            let past = batch.slice(ndarray::s![index, .., frames..]);
+            let fill = past.iter().next().map(|value| value.to_bits());
+            assert!(
+                past.iter().all(|value| Some(value.to_bits()) == fill),
+                "clip {index} reads more than padding past its frames"
+            );
+        }
     }
 
     #[test]
@@ -1106,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_of_unequal_clips_equals_each_clip_padded_to_the_longest() {
+    fn a_batch_of_unequal_clips_equals_each_clip_alone() {
         let processor = Qwen3AudioProcessor::new();
         let params = processor.params().clone();
         let corpus = waveform_corpus();
@@ -1125,11 +1177,13 @@ mod tests {
         let values = output.encoder_input.as_f32();
         let values = values.as_slice_memory_order().expect("contiguous");
         for (index, (name, samples)) in corpus.iter().enumerate() {
-            assert_same_bits(
-                name,
-                &values[index * 128 * frames..(index + 1) * 128 * frames],
-                &frame_by_frame_reference(samples, longest, frames, &params),
-            );
+            let own = samples.len() / params.hop_length;
+            let alone = frame_by_frame_reference(samples, samples.len(), own, &params);
+            let rows =
+                values[index * 128 * frames..(index + 1) * 128 * frames].chunks_exact(frames);
+            for (row, expected) in rows.zip(alone.chunks_exact(own)) {
+                assert_same_bits(name, &row[..own], expected);
+            }
         }
     }
 

@@ -72,6 +72,7 @@ the name its `name()` returns, with the processors it builds:
 | `qwen_vl` | `Qwen2VLProcessor` (image, video) | |
 | `phi3_v` | `Phi3VisionProcessor` (image) | |
 | `step3_vl` | `Step3VLProcessor` (image) | |
+| `lfm2_vl` | `Lfm2VlProcessor` (image) | |
 
 Which of a family's modalities one model serves is read from its config: most families
 take video or audio only where the config declares the modality's tokens or its tower.

@@ -338,7 +338,7 @@ pub trait RequestMaker {
     /// tree or placement map ([`Self::token_key`]), in its string tree
     /// ([`Self::text_key`]) or in the engine's record of sent prefixes. It
     /// stores the prompt for the first target answered `true`, and for none
-    /// where each is answered `false`. So none of them names a worker the
+    /// where each is answered `false`. So no store names a worker the
     /// request was not sent to. A pair's decode decided again asks it of
     /// each target, and its maker answers for the target's decode alone:
     /// the prefill a target names was sent already.

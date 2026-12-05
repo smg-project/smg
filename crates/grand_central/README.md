@@ -30,6 +30,7 @@ profiles:
 A *profile* is one way to choose a worker.
 A *binding* says which models use a profile.
 This spec has no bindings, so every model uses its one profile.
+[Write a policy spec](docs/write-a-spec.md) covers the file's shape, its bindings and how to check a spec before it runs.
 
 ## How a decision works
 
@@ -222,6 +223,7 @@ A host can add stages of its own in three ways:
 
 [REFERENCE.md](REFERENCE.md) holds the detail.
 It still calls the policy spec "the policy document".
+[The glossary](docs/glossary.md) lists the words these pages use, each with its meaning.
 
 - [The policy spec](docs/policy-spec.md): its fields, [bindings](docs/policy-spec.md#bindings) and [plans](docs/policy-spec.md#plans)
 - [Prefill and decode pairs](docs/policy-spec.md#prefill-and-decode) and [encode with a pair](docs/policy-spec.md#encode-with-a-pair)
@@ -264,9 +266,7 @@ It still calls the policy spec "the policy document".
 
 - A `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
 
-- An admission's `mode: enforce` in the standalone service, which runs an admission's lines under `log-only`: [the admission step](docs/admission.md) is the design.
-
-- An admission's hold in an SMG gateway under a controller.
+- In the standalone service, a new leader that keeps an older leader's order of held requests: [the admission step](docs/admission.md) is the design.
 
 - Under the `epd` plan, an admission that holds requests, and a `sent.` term on a line of the encoders' pool.
 

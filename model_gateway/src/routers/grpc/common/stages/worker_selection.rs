@@ -266,8 +266,12 @@ impl WorkerSelectionStage {
     /// its controller's answer, which can carry it past the bound. An encode
     /// request's wait for its controller's answer, `CONTROLLER_WAIT` at
     /// most, stands inside the prefill admission: under its budget, and
-    /// ahead of this second check. Terminal for the retry layer, like every
-    /// shed, with the same back-off hint as the admission queue's refusals.
+    /// ahead of this second check. An ask that states its controller's
+    /// ticket waits as long as the ticket has left, and that wait is held
+    /// to the bound as any ask's is: a ticket's time on its turn alone is
+    /// no part of it ([`held_turn`]). Terminal for the retry layer, like
+    /// every shed, with the same back-off hint as the admission queue's
+    /// refusals.
     fn refuse_if_expired(&self, ctx: &RequestContext, accepted: Instant) -> Option<Response> {
         let timeout = self.queue_timeout?;
         let waited = waited_past_timeout(accepted, AcceptedAt::clock_now(), timeout)?;
@@ -794,7 +798,7 @@ impl WorkerSelectionStage {
                             answer.take(),
                             Some(&hold),
                         );
-                        let Some(turn) = placement::turn(hold) else {
+                        let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                             break selected;
                         };
                         drop(selected);
@@ -805,10 +809,10 @@ impl WorkerSelectionStage {
                         // not held makes none. A ticket's time is no part
                         // of the queue bound, which that ask checks: the
                         // acceptance stamp moves on by it ([`held_turn`]).
-                        // The ask is lent the hold, and no frame states a
-                        // ticket yet. Its answer falls where the request
-                        // is held past the bound, and its lease is given
-                        // up.
+                        // The ask is lent the hold, and its frame states
+                        // the hold's ticket. Its answer falls where the
+                        // request is held past the bound, and its lease is
+                        // given up.
                         let turned = Box::pin(async {
                             let (hold, accepted) = held_turn(turn, accepted).await?;
                             let placement::Decider::Controller(asking) = &decider else {
@@ -884,7 +888,7 @@ impl WorkerSelectionStage {
                             ),
                         )
                         .await;
-                    let Some(turn) = placement::turn(hold) else {
+                    let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                         break admitted?;
                     };
                     drop(admitted);
@@ -967,7 +971,7 @@ impl WorkerSelectionStage {
                         ),
                     );
                     let admitted = admitting.await;
-                    let Some(turn) = placement::turn(hold) else {
+                    let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                         break admitted?;
                     };
                     drop(admitted);
@@ -3766,10 +3770,13 @@ impl WorkerSelectionStage {
     /// first ask in the engine's place: the controller's pair and encoders
     /// on the gateway's own objects of them, and the gateway's own engine
     /// where the controller gave no answer in time or none of its targets
-    /// holds. A controller's shed or its queue is the request's answer: no
-    /// classic line names a gap behind it and no ask goes out once more.
-    /// The ask made once more is the gateway's own engine's always: a
-    /// controller is asked once for a request's first decision.
+    /// holds. A controller's shed is the request's answer: no classic line
+    /// names a gap behind it and no ask goes out once more. Its queue holds
+    /// the request, as a ticket does that the request keeps or takes where
+    /// no answer came (the placement's `CONTROLLER_WAIT`): the stage waits
+    /// for the turn and asks the controller again with the ticket. The ask
+    /// the classic lines make once more is the gateway's own engine's
+    /// always: a controller is asked once at each round of a request.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,

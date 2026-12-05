@@ -503,7 +503,7 @@ impl Router {
         loop {
             let placing = self.place_realtime_session(model_id, headers, &caller, &hold);
             let placed = placing.await;
-            let Some(turn) = placement::turn(hold) else {
+            let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                 if let Some(placed) = placed {
                     return placed;
                 }
@@ -557,8 +557,11 @@ impl Router {
     /// of whose targets advertises it is given up: the controller hears
     /// one release, and the gateway's own engine decides among the workers
     /// that advertise the label. That engine decides a set-up whose answer
-    /// came behind the wait too. A controller's shed or its queue is the
-    /// set-up's answer: the gateway's own engine is not asked.
+    /// came behind the wait too. One that waits on a ticket is not decided
+    /// so: it keeps its ticket, or takes one of the gateway's own (the
+    /// placement's `CONTROLLER_WAIT`). A controller's shed is the set-up's
+    /// answer: the gateway's own engine is not asked. Its queue holds the
+    /// set-up: the route waits on the ticket and asks again.
     ///
     /// The placement writes no row of the selection metric, whoever
     /// decides it, as the set-up writes none with no engine
@@ -1056,7 +1059,7 @@ impl Router {
                         asked.await
                     }
                 };
-                let Some(turn) = placement::turn(hold) else {
+                let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                     break selected;
                 };
                 // Nothing of the ask waits with the request.
@@ -1158,9 +1161,10 @@ impl Router {
     /// again where the answer is placed. The ask and the placing of its
     /// answer go under `model_id`, the model the placement is asked under
     /// ([`Self::select_worker_for_attempt`]). Both halves are lent `hold`,
-    /// the route's hold: where the gateway's own engine decides the
-    /// request, for want of the controller's answer, its ticket is kept
-    /// there.
+    /// the route's hold. It keeps the ticket of whoever holds the request:
+    /// the controller's queue, the gateway's own engine where it decides
+    /// for want of the controller's answer, and the ticket a request keeps
+    /// or takes where no answer comes (the placement's `CONTROLLER_WAIT`).
     async fn ask_worker_for_attempt<T: TenantCharge>(
         &self,
         attempt: &TypedAttempt<'_, T>,
@@ -1752,7 +1756,7 @@ impl Router {
                         asked.await
                     }
                 };
-                let Some(turn) = placement::turn(hold) else {
+                let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                     break selected;
                 };
                 drop(selected);
@@ -2684,28 +2688,85 @@ pub(super) enum BodyReadError {
     Transport(reqwest::Error),
 }
 
+/// The most chunks of a worker body a capped read holds as they came. Each
+/// costs a handle beside its payload and holds the transport buffer it was
+/// read into, so past this count the body is joined as each chunk comes.
+const HELD_CHUNKS_MAX: usize = 16;
+
 /// Buffer a worker response body, capped at `limit` bytes: the body, or why
 /// the read ended. Each caller answers the two ends in its own words.
 pub(super) async fn read_body_capped<S>(mut stream: S, limit: usize) -> Result<Bytes, BodyReadError>
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
 {
-    let (mut first, mut buf) = (Bytes::new(), BytesMut::new());
-    while let Some(chunk) = stream.next().await {
+    let mut first = Bytes::new();
+    let second = loop {
+        let Some(chunk) = stream.next().await else {
+            // A body of one chunk is handed back as it came, without a copy.
+            return Ok(first);
+        };
         let chunk = chunk.map_err(BodyReadError::Transport)?;
-        if (first.len() + buf.len()).saturating_add(chunk.len()) > limit {
+        if first.len().saturating_add(chunk.len()) > limit {
             return Err(BodyReadError::TooLarge);
         }
-        if first.is_empty() && buf.is_empty() {
-            // A body of one chunk is handed back as it came, without a copy.
+        if first.is_empty() {
             first = chunk;
         } else if !chunk.is_empty() {
-            buf.reserve(first.len() + chunk.len());
-            buf.extend_from_slice(&std::mem::take(&mut first));
+            break chunk;
+        }
+    };
+    // From the second chunk on, the chunks are held as they came and copied
+    // once, at the end, into one buffer of the body's length: no buffer grows
+    // on the way, and none ends with room left over. Past `HELD_CHUNKS_MAX`
+    // chunks the body is joined as each chunk comes instead.
+    let mut len = first.len() + second.len();
+    let mut chunks = vec![first, second];
+    let mut joined: Option<BytesMut> = None;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(BodyReadError::Transport)?;
+        len = len.saturating_add(chunk.len());
+        if len > limit {
+            return Err(BodyReadError::TooLarge);
+        }
+        if chunk.is_empty() {
+            continue;
+        }
+        if let Some(joined) = joined.as_mut() {
+            joined.extend_from_slice(&chunk);
+        } else if chunks.len() < HELD_CHUNKS_MAX {
+            chunks.push(chunk);
+        } else {
+            // The buffer a join from the first chunk on holds by now, made
+            // at once by the growth rule of the standard buffer, which the
+            // standard library does not promise: the length of the first two
+            // (at least 8 bytes), then at each later chunk that did not fit
+            // the larger of the filled length and twice the room. So the held
+            // chunks are copied once and each later chunk grows it as it
+            // would have grown.
+            let mut room = (chunks[0].len() + chunks[1].len()).max(8);
+            let mut filled = 0;
+            for piece in chunks.iter().chain([&chunk]) {
+                filled += piece.len();
+                if filled > room {
+                    room = filled.max(room.saturating_mul(2));
+                }
+            }
+            let mut buf = BytesMut::with_capacity(room);
+            for held in std::mem::take(&mut chunks) {
+                buf.extend_from_slice(&held);
+            }
             buf.extend_from_slice(&chunk);
+            joined = Some(buf);
         }
     }
-    Ok(if buf.is_empty() { first } else { buf.freeze() })
+    if let Some(joined) = joined {
+        return Ok(joined.freeze());
+    }
+    let mut body = Vec::with_capacity(len);
+    for chunk in &chunks {
+        body.extend_from_slice(chunk);
+    }
+    Ok(body.into())
 }
 
 /// The 502 for a body of `worker` above `limit` bytes, under its own code.
@@ -3482,7 +3543,7 @@ impl Router {
                         self.select_asked_worker_for_model(asking, asked, served, inputs, stated)
                     }
                 };
-                let Some(turn) = placement::turn(hold) else {
+                let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                     break selected;
                 };
                 drop(selected);
@@ -6159,6 +6220,78 @@ mod tests {
             "call_upstream_timeout"
         );
         assert!(!is_retryable_response(&response));
+    }
+
+    /// A body that comes in several chunks ends in one buffer of its own
+    /// length, with no room left over from the reads that built it.
+    #[tokio::test]
+    async fn a_body_of_several_chunks_is_held_in_a_buffer_of_its_length() {
+        let chunks = [16 << 10, 16 << 10, 1].map(|n| Ok(Bytes::from(vec![7u8; n])));
+        let Ok(body) = read_body_capped(stream::iter(chunks), 1 << 20).await else {
+            panic!("a body under the limit is read whole");
+        };
+        assert_eq!(body.len(), (32 << 10) + 1);
+        let Ok(held) = body.try_into_mut() else {
+            panic!("the body has one owner");
+        };
+        assert_eq!(held.capacity(), (32 << 10) + 1);
+    }
+
+    /// A body of many small chunks holds a bounded count of them however many
+    /// come: each chunk below counts itself while it lives, and the most that
+    /// live at once is the bound of held chunks and the chunk in hand. Past
+    /// the bound the body ends in no more room than a join of each chunk as
+    /// it comes builds.
+    #[tokio::test]
+    async fn a_body_of_many_small_chunks_holds_a_bounded_count_of_them() {
+        struct Counted(Arc<AtomicUsize>);
+        impl AsRef<[u8]> for Counted {
+            fn as_ref(&self) -> &[u8] {
+                b"c"
+            }
+        }
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, AtomicOrdering::Relaxed);
+            }
+        }
+        let alive = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let chunks = stream::iter(0..100_000).map({
+            let (alive, most) = (Arc::clone(&alive), Arc::clone(&most));
+            move |_| {
+                let now = alive.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                most.fetch_max(now, AtomicOrdering::Relaxed);
+                Ok(Bytes::from_owner(Counted(Arc::clone(&alive))))
+            }
+        });
+        let Ok(body) = read_body_capped(chunks, usize::MAX).await else {
+            panic!("a body under the limit is read whole");
+        };
+        assert_eq!(body.len(), 100_000);
+        assert!(body.iter().all(|&byte| byte == b'c'));
+        assert!(most.load(AtomicOrdering::Relaxed) <= HELD_CHUNKS_MAX + 1);
+        let mut grown = BytesMut::with_capacity(2);
+        for _ in 0..100_000 {
+            grown.extend_from_slice(b"c");
+        }
+        let Ok(held) = body.try_into_mut() else {
+            panic!("the body has one owner");
+        };
+        assert!(held.capacity() <= grown.capacity());
+    }
+
+    /// A body past the held chunks, of a distinct byte a chunk and uneven
+    /// lengths, is read whole in the order its chunks came.
+    #[tokio::test]
+    async fn a_body_past_the_held_chunks_reads_in_the_order_it_came() {
+        let piece = |at: u8| vec![at; usize::from(at % 3) + 1];
+        let chunks = stream::iter((0..40_u8).map(move |at| Ok(Bytes::from(piece(at)))));
+        let Ok(body) = read_body_capped(chunks, usize::MAX).await else {
+            panic!("a body under the limit is read whole");
+        };
+        let want: Vec<u8> = (0..40_u8).flat_map(piece).collect();
+        assert_eq!(body.as_ref(), want.as_slice());
     }
 
     fn least_load_policy() -> PolicyConfig {
