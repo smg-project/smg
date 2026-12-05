@@ -322,26 +322,14 @@ impl Engine {
         // A send of a lease issued ahead of the generation a count takes
         // ends from is born ended in that count: its end takes nothing,
         // so the row that takes it keeps it among its ended sends in
-        // the same step ([`DispatchCredit::dispatched_ended`]). One
-        // compare a count.
-        let since = since_decision_micros;
-        if self.tells == Tells::LinesHolding {
-            let held = stated.holding();
-            for credit in &self.sent_credits {
-                if credit.ahead(lease) {
-                    credit.dispatched_ended(lease, target, side, since, present, held);
-                } else {
-                    credit.dispatched_holding(lease, target, side, since, present, held);
-                }
-            }
-        } else {
-            for credit in &self.sent_credits {
-                if credit.ahead(lease) {
-                    credit.dispatched_ended(lease, target, side, since, present, 0);
-                } else {
-                    credit.dispatched(lease, target, side, since, present);
-                }
-            }
+        // the same step. Each count is told this engine's generation
+        // with the send: one that a later engine's count took a copy
+        // of hands the send on ([`DispatchCredit::dispatched_from`]).
+        // Two compares a count.
+        let holds = self.tells == Tells::LinesHolding;
+        let told = (self.generation, if holds { stated.holding() } else { 0 });
+        for credit in &self.sent_credits {
+            credit.dispatched_from(told, lease, target, side, since_decision_micros, present);
         }
         if let Some(admitted) = &self.admitted {
             Self::lines_take(admitted, lease, target, side, stated);
@@ -450,16 +438,20 @@ impl Engine {
     /// told since: the second copy holds them for the stages that read
     /// the count whole. A count that read its held sends as ended
     /// ([`DispatchCredit::ends_from`]) read none of the sends counted
-    /// since. The second take-over reads each as it stands.
+    /// since. The second take-over reads each as it stands. A copy that
+    /// is told on took each word as it came: it is laid once.
     ///
     /// A thread may enter under the document that stood until the
     /// push's document and its number both stand, and an entry that
     /// read that document speaks to its engine to the entry's end. A
     /// word it tells a count kept reaches the one set of rows, and its
-    /// send's end finds the row that counted it. A copy's lines read
-    /// nothing of such a word: a copy takes ends from this engine's own
-    /// generation, and keeps no send of an older lease for a line to
-    /// read. Under a count that starts taking ends, a send told there
+    /// send's end finds the row that counted it. A line's count that
+    /// took a copy of the count its line read is handed such a word by
+    /// that count ([`DispatchCredit::copy_told`]). Any other copy's
+    /// lines read nothing of it: such a copy takes ends from this
+    /// engine's own generation, and keeps no send of an older lease for
+    /// a line to read. Under a count that starts taking ends, a send
+    /// told there
     /// behind this step counts on, to its worker's next report, and
     /// with no report to that worker's next membership change.
     ///
@@ -541,7 +533,7 @@ impl Engine {
             0
         };
         for credit in &self.sent_credits {
-            credit.send_ended(went, lease, side, held);
+            credit.send_ended(self.generation, went, lease, side, held);
         }
     }
 
@@ -610,14 +602,9 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline(never)]
     fn sent_admitted(&self, sent: RankSend, present: &impl Fn() -> bool) {
-        if self.tells == Tells::LinesHolding {
-            for credit in &self.sent_credits {
-                credit.sent_holding(sent, present);
-            }
-        } else {
-            for credit in &self.sent_credits {
-                credit.sent(sent, present);
-            }
+        let holding = self.tells == Tells::LinesHolding;
+        for credit in &self.sent_credits {
+            credit.sent_from(self.generation, sent, present, holding);
         }
         if let Some(admitted) = &self.admitted {
             let ((worker, rank), tokens) = sent.counted();

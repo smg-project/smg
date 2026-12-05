@@ -984,8 +984,12 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - That standing tally has no time limit and no `spill.uncached_credit`.
   The line's tally shares its entries and reads them by its own delay ([the admission step](admission.md)).
 
-- It takes the one its line read where another tally keeps the old settings and no line reads that tally.
+- It takes the one its line read where the push leaves that tally behind.
+  It takes it too where another tally keeps the old settings and no line reads that tally.
   That tally then takes a copy, and each profile that reads it is built anew though nothing of its own changed.
+
+- Where a second line's tally holds the one its line read, the line's tally takes a copy of it.
+  The standing tally hands that copy each later send and end that an older engine tells it, so the line reads on.
 
 - A send that every standing tally has released is in no copy.
   A tally starts empty where no tally stands.

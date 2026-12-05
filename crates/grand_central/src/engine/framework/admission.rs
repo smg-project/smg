@@ -161,24 +161,20 @@
 //!   leave and a return or a resize, is counted on the row that stands
 //!   again, and its end takes nothing there: the use reads one part
 //!   high, to the worker's next report or its next membership change.
-//! - *A push whose count reads its sends as ended.* Six pushes lay a
+//! - *A push whose count reads its sends as ended.* Four pushes lay a
 //!   line's count so. One that turns the first line on, and one that
 //!   states a line again behind a document with none: no end reached
 //!   the count meanwhile, and which of its sends ended is known to
 //!   nobody. One that lifts the time limit of a line's count: a count
-//!   under a time limit took no end. One that changes the report delay
-//!   of a line's count where another line's count of the next document
-//!   keeps the settings before: that line reads the standing count
-//!   on, and two counts of a document share no rows under two delays.
-//!   One that states a line anew beside lines that stood, under a
-//!   report delay that no standing count is read under: that line
-//!   read no count ahead of the push. Each of these three lays the
-//!   count so only where the push leaves no whole count under no time
-//!   limit behind: a line's count goes on with one that is left
-//!   ([`Engine::keep_from`]). And one that lays two lines' counts anew
-//!   where one standing count is left: the second finds none. In the
-//!   last four the count's rows are a copy: a word told to the engine
-//!   that stood behind the copy's read reaches none of them. A line's
+//!   under a time limit took no end. One that states a line anew
+//!   beside lines that stood, under a report delay that no standing
+//!   count is read under: that line read no count ahead of the push.
+//!   Each of the last two lays the count so only where the push leaves
+//!   no whole count under no time limit behind: a line's count goes on
+//!   with one that is left ([`Engine::keep_from`]). In those two the
+//!   count's rows are a copy that no count tells on: a word told to
+//!   the engine that stood behind the copy's read reaches none of
+//!   them. A line's
 //!   count holds whole sends under its time limit and its report delay
 //!   alone: the least a send to a holder counts is a setting of a
 //!   profile's own count, and a push that turns it moves no line's.
@@ -221,6 +217,20 @@
 //!   document before lets go by its own delay once more. The end of
 //!   such a send takes nothing, and a report sampled the difference
 //!   later states it. A lowered delay opens nothing.
+//! - *A push that changes the report delay of one of two lines on a
+//!   count*, or of both to two delays, under no time limit. The
+//!   standing count stays with the line whose settings stand, or goes
+//!   on with the first of the two: two counts of a document share no
+//!   rows under two delays. The other line's count takes a copy of
+//!   that count with its ended sends, and the count hands it each word
+//!   that an older engine tells it from the copy's read on
+//!   ([`DispatchCredit::copy_told`]). A row is read and marked under
+//!   one hold of its locks: a word is in the copy or is handed on, and
+//!   never both. So the line reads each earlier send until its end, by
+//!   the next delay, and a raised delay reads low as above. A pick
+//!   that a sessions rule keeps from its profile stands outside: the
+//!   admissions' own count takes a copy under a changed delay, and no
+//!   word is handed on to it.
 //! - *A word that races the store of a push.* A thread may enter under
 //!   the document that stood until the push's document and its number
 //!   both stand, and an entry that read that document speaks to its
@@ -233,7 +243,9 @@
 //!   that puts its document in force ([`Engine::succeed_again`]). A
 //!   send told to the engine that stood behind that step counts on:
 //!   one part high, to its worker's next report or its next
-//!   membership change. A copy's lines read nothing of such a word.
+//!   membership change. A copy that is told on takes such a word from
+//!   the count it was read of. Any other copy's lines read nothing of
+//!   it.
 //!   The admissions' own counts take over once more at that step too
 //!   ([`Admitted::succeed_untold`]). A pick kept from its profile that
 //!   is told to the engine that stood behind it lands in that engine's

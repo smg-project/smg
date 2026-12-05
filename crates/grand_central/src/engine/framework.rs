@@ -8853,7 +8853,11 @@ impl Engine {
     /// apply's last step, under a document whose admission states a
     /// line: what the standing engine was told between the two is in
     /// the copy then, and the limits above stand for a word told
-    /// behind that step.
+    /// behind that step. One copy is taken once: a line's count takes
+    /// a copy of the count its line read where a second line's count
+    /// holds that one, with its ended sends. That count hands the copy
+    /// each word an older engine tells it from the copy's read on, a
+    /// rank's first send too (`DispatchCredit::copy_told`).
     pub fn succeed(&self, standing: &Engine) {
         self.succeed_counts(standing);
         #[cfg(feature = "in-process")]
@@ -8869,11 +8873,16 @@ impl Engine {
     /// (`Engine::succeed_again`). A second run reads the standing
     /// counts as they stand then: a map is taken again, a copy is made
     /// again, and what this engine's count held between the two is let
-    /// go. A count this engine kept takes nothing over at either run:
+    /// go. A copy that is told on is laid once ([`Self::copy_before`]).
+    /// A count this engine kept takes nothing over at either run:
     /// behind a keep, each count that goes on with a standing one
     /// (`Engine::keep_from`).
     pub(crate) fn succeed_counts(&self, standing: &Engine) {
         let prior = &standing.sent_credits;
+        // Beside each standing count, the count that took a copy of it
+        // last at this run and is told its later words.
+        #[cfg(feature = "in-process")]
+        let mut told = vec![None; prior.len()];
         for credit in &self.sent_credits {
             // A count this engine kept is the standing one itself, under
             // whatever settings either document reads it. Any other is
@@ -8889,14 +8898,70 @@ impl Engine {
             let stood = (0..prior.len()).find(kept);
             let stood = stood.or_else(|| (0..prior.len()).find(under));
             let stood = stood.map(|at| &prior[at]);
+            #[cfg(feature = "in-process")]
+            let mut since = stood.map(|stood| stood.ends_since());
             match stood {
                 Some(stood) if Arc::ptr_eq(credit, stood) => {}
                 Some(stood) => credit.succeed(stood),
+                #[cfg(feature = "in-process")]
+                None => since = self.copy_before(standing, credit, &mut told),
+                #[cfg(not(feature = "in-process"))]
                 None => credit.copy_fullest(prior),
             }
             #[cfg(feature = "in-process")]
-            self.ends_behind(standing, credit, stood.map(|stood| stood.ends_since()));
+            self.ends_behind(standing, credit, since);
         }
+    }
+
+    /// What a count of this engine that finds no standing count takes
+    /// over ([`Self::succeed_counts`]), and the generation it takes
+    /// ends on from where it takes them on.
+    ///
+    /// A line's count whose line read a standing count under no time
+    /// limit that counts each send whole takes a copy of that one, and
+    /// is told each word that an older engine tells it from here on
+    /// ([`DispatchCredit::copy_told`]). That count stays with a second
+    /// line, whose settings stand or which went on with it
+    /// ([`Self::lines_first`], [`Self::keep_left`]). So of two lines on
+    /// one count, the line whose delay changed reads on, and misses no
+    /// word of a thread that still speaks to the standing engine.
+    /// `told` names beside each standing count the count that took
+    /// such a copy last at this run: the next takes its copy of that
+    /// one, which holds the same and hands each word on in its turn.
+    ///
+    /// Any other count takes a copy of what the standing counts hold
+    /// ([`DispatchCredit::copy_fullest`]), and carries no end.
+    #[cfg(feature = "in-process")]
+    fn copy_before<'a>(
+        &'a self,
+        standing: &'a Engine,
+        credit: &'a Arc<DispatchCredit>,
+        told: &mut [Option<&'a Arc<DispatchCredit>>],
+    ) -> Option<u64> {
+        let prior = &standing.sent_credits;
+        let free = |count: &DispatchCredit| count.takes_ends() && !count.credits_remainder();
+        let whole = |at: &usize| free(credit) && free(&prior[*at]) && standing.ends_sends();
+        let Some(at) = self.read_before(standing, credit).filter(whole) else {
+            credit.copy_fullest(prior);
+            return None;
+        };
+        let whole = told[at].replace(credit).unwrap_or(&prior[at]);
+        whole.copy_told(credit, self.generation);
+        Some(whole.ends_since())
+    }
+
+    /// The place of the standing count that the line of `count` read:
+    /// that of the standing document's line under the same admission's
+    /// name, on the same pool (`Admitted::read_before`). The count that
+    /// line holds itself, or the one it follows. `None` for a count
+    /// that no line reads, and for a line the standing document did
+    /// not state.
+    #[cfg(feature = "in-process")]
+    fn read_before(&self, standing: &Engine, count: &Arc<DispatchCredit>) -> Option<usize> {
+        let (own, before) = (self.admitted.as_ref()?, standing.admitted.as_ref()?);
+        let read = own.read_before(before, count)?;
+        let rows = |stood: &Arc<DispatchCredit>| std::ptr::eq(stood.credits(), read.credits());
+        standing.sent_credits.iter().position(rows)
     }
 
     /// The two settings this engine's document reads the tally at `at`
@@ -8915,22 +8980,26 @@ impl Engine {
     /// take-over ([`Self::succeed_counts`]), under a document that
     /// states a line, each time the counts take over. `stood`
     /// is the generation the standing count under its two settings took
-    /// ends from, where one handed it its rows.
+    /// ends from, where one handed it its rows, or the count that hands
+    /// it each later word.
     ///
     /// The count's rows hold the end of each of their sends where they
     /// are the rows of the standing count under the same settings, and
     /// the standing engine told that count each end, under a document
     /// that stated a line too. Such a count takes ends on as the count
-    /// before it did ([`DispatchCredit::ends_carried`]).
+    /// before it did ([`DispatchCredit::ends_carried`]). So does a
+    /// line's count that took a copy of the count its line read: the
+    /// copy holds that count's ended sends, and is handed each later
+    /// word ([`Self::copy_before`]).
     ///
     /// Any other count reads each send it holds as ended, and takes the
     /// ends of this engine's own leases and of later ones
     /// ([`DispatchCredit::ends_from`]): under a document that turns the
-    /// first line on, where no count stood, and behind a copy. A copy's
-    /// rows are its own, and a word told to the standing engine behind
-    /// the copy's read reaches none of them. So a copy keeps no send of
-    /// an older lease for a line to read, and no end of one can be
-    /// missed: its line starts with no send at the push.
+    /// first line on, where no count stood, and behind any other copy.
+    /// Such a copy's rows are its own, and a word told to the standing
+    /// engine behind the copy's read reaches none of them. So it keeps
+    /// no send of an older lease for a line to read, and no end of one
+    /// can be missed: its line starts with no send at the push.
     #[cfg(feature = "in-process")]
     fn ends_behind(&self, standing: &Engine, credit: &DispatchCredit, stood: Option<u64>) {
         if !self.ends_sends() {
@@ -8963,9 +9032,12 @@ impl Engine {
     /// and the end of a send finds the row that counted it, whichever
     /// engine was told the send. A line's count that finds none goes on
     /// under another report delay: with the standing count its line
-    /// read, where the count that would go on with that one is read by
-    /// no line ([`Self::lines_first`]), else with a standing count left
-    /// behind ([`Self::keep_left`]). A count that gives its standing
+    /// read, where the push leaves that one behind or the count that
+    /// would go on with it is read by no line ([`Self::lines_first`]),
+    /// else with a standing count left behind ([`Self::keep_left`]). A
+    /// line's count whose line read a count that a second line's count
+    /// holds takes a copy of it, and is told each later word
+    /// ([`Self::copy_before`]). A count that gives its standing
     /// count up so is this engine's own, and a profile that reads it
     /// is built new, whatever it was built from. Any other count under
     /// settings that no standing count is read under is this engine's
@@ -9083,8 +9155,8 @@ impl Engine {
     /// ([`Self::keep_from`]). A push changes the report delay of a count
     /// that a line reads, and another count of this engine keeps the
     /// settings before: by the walk that count would go on with the
-    /// standing count, and the line's would take a copy and start with
-    /// no send. Where no line reads the other count, the standing count
+    /// standing count, and the line's would take a copy.
+    /// Where no line reads the other count, the standing count
     /// stays with the line. The answer says so beside each count of
     /// this engine: the standing count a line's count takes, and
     /// whether a count gives the standing one up. A count that gives it
@@ -9098,12 +9170,16 @@ impl Engine {
     /// under no time limit, as [`Self::keep_left`] asks of a pair. The
     /// standing count is the one the line read: that of the standing
     /// document's line under the same admission's name, on the same
-    /// pool (`Admitted::read_before`). No profile's name is asked: a
+    /// pool ([`Self::read_before`]). No profile's name is asked: a
     /// line's count is whole, and no profile reads it where the line's
     /// own profile credits a send's remainder. A line that the standing
     /// document did not state read none, and takes none here. A count
     /// that a line reads gives nothing up: of two lines on one count,
-    /// the line whose delay changed takes a copy.
+    /// the line whose delay changed takes a copy, and is told each
+    /// later word ([`Self::copy_before`]). Where the push leaves the
+    /// count the line read behind, no count gives it up: the line's
+    /// count takes it all the same, ahead of the first count left
+    /// ([`Self::keep_left`]).
     #[cfg(feature = "in-process")]
     fn lines_first(
         &self,
@@ -9112,15 +9188,8 @@ impl Engine {
     ) -> (Vec<Option<usize>>, Vec<bool>) {
         let counts = self.sent_credits.len();
         let (mut takes, mut gives) = (vec![None; counts], vec![false; counts]);
-        let before = standing.admitted.as_ref().filter(|_| standing.ends_sends());
-        let (Some(admitted), Some(before)) = (self.admitted.as_ref(), before) else {
+        let (Some(admitted), true) = (self.admitted.as_ref(), standing.ends_sends()) else {
             return (takes, gives);
-        };
-        // The place of the standing count whose rows `read` reads: that
-        // count itself, or the one it follows.
-        let place = |read: &DispatchCredit| {
-            let rows = |count: &Arc<DispatchCredit>| std::ptr::eq(count.credits(), read.credits());
-            standing.sent_credits.iter().position(rows)
         };
         let free = |count: &DispatchCredit| count.takes_ends() && !count.credits_remainder();
         let read = |of: &Self, at: usize| of.sent_of.get(at).copied().flatten();
@@ -9141,7 +9210,7 @@ impl Engine {
             if !free(own) || !lined(&line) || finds(line, kept).is_some() {
                 continue;
             }
-            let stood = admitted.read_before(before, own).and_then(place);
+            let stood = self.read_before(standing, own);
             // One count goes on with one: a second line's count that
             // read the same standing count takes a copy.
             let whole = |at: &usize| free(&standing.sent_credits[*at]);
@@ -9149,10 +9218,11 @@ impl Engine {
                 continue;
             };
             let other = (0..counts).find(|&count| finds(count, kept) == Some(stood));
-            let Some(other) = other.filter(|count| !lined(count)) else {
+            if other.is_some_and(|count| lined(&count)) {
                 continue;
-            };
+            }
             takes[line] = Some(stood);
+            let Some(other) = other else { continue };
             gives[other] = true;
             for at in readers(other) {
                 kept[at] = None;
@@ -9191,11 +9261,13 @@ impl Engine {
     ///
     /// A count under a time limit took no end, so a push that lifts the
     /// limit leaves nothing to go on with: its count takes a copy and
-    /// reads it as ended ([`Self::succeed_counts`]). So does every
-    /// line's count that finds none here: where another line's count
-    /// keeps the settings before ([`Self::lines_first`]), where the
-    /// standing document did not state its line, and the second of two
-    /// where one count is left. A document held beside
+    /// reads it as ended ([`Self::succeed_counts`]). So does a line's
+    /// count that finds none here where the standing document did not
+    /// state its line. Where a second line's count holds the count its
+    /// line read, the line's count takes a copy of that one and is told
+    /// each later word ([`Self::copy_before`]): where another line's
+    /// count keeps the settings before ([`Self::lines_first`]), and the
+    /// second of two where one count is left. A document held beside
     /// its generation's whole one, for a profile a request names, keeps
     /// from that one too. Its lines are that one's from its next step on
     /// ([`Self::share_admitted`]), and the engine in force alone is told

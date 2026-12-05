@@ -1895,14 +1895,14 @@ fn an_end_gives_back_the_remainder_its_count_took() {
         (2, 140),
         "what the count took"
     );
-    credit.send_ended(rank, &lease(START), Side::Single, 60);
+    credit.send_ended(0, rank, &lease(START), Side::Single, 60);
     let flying = pass.flying(&row);
     assert_eq!(
         (flying.requests, flying.tokens),
         (1, 100),
         "less the remainder"
     );
-    credit.send_ended(rank, &lease(START + 1), Side::Single, 0);
+    credit.send_ended(0, rank, &lease(START + 1), Side::Single, 0);
     let flying = pass.flying(&row);
     assert_eq!(
         (flying.requests, flying.tokens),
@@ -1938,16 +1938,12 @@ fn a_send_of_an_earlier_generation_reads_as_nothing_from_its_dispatch_on() {
     };
     for generation in [1, 2] {
         let (lease, target) = (lease(generation), target(&row));
-        if credit.ahead(&lease) {
-            credit.dispatched_ended(&lease, &target, Side::Single, DELAY, || true, 0);
-        } else {
-            credit.dispatched(&lease, &target, Side::Single, DELAY, || true);
-        }
+        credit.dispatched_from((0, 0), &lease, &target, Side::Single, DELAY, &|| true);
     }
     assert_eq!(read(), (1, 100), "the send of the count's own generation");
-    credit.send_ended(rank, &lease(1), Side::Single, 0);
+    credit.send_ended(0, rank, &lease(1), Side::Single, 0);
     assert_eq!(read(), (1, 100), "the earlier one's end takes nothing");
-    credit.send_ended(rank, &lease(2), Side::Single, 0);
+    credit.send_ended(0, rank, &lease(2), Side::Single, 0);
     assert_eq!(read(), (0, 0));
 }
 
@@ -1970,7 +1966,7 @@ fn a_send_born_ended_marks_the_row_that_holds_it_and_no_later_one() {
     credit.ends_from(2);
     let (early, later) = (lease(1, START), lease(2, START + 500));
     assert!(credit.ahead(&early), "issued ahead of the count's ends");
-    credit.dispatched_ended(&early, &target(&row), Side::Single, DELAY, || true, 0);
+    credit.dispatched_from((0, 0), &early, &target(&row), Side::Single, DELAY, &|| true);
     // The worker leaves and stands again, and a later send lays its row
     // anew.
     credit.membership_at(&Membership::Removed(row.id), &|| START + 400);
@@ -2009,7 +2005,7 @@ fn a_count_that_takes_a_map_over_takes_the_notes_with_it() {
     // ahead of its leave ends there.
     let later = lease(START + 500);
     next.dispatched(&later, &target(&row), Side::Single, DELAY, || true);
-    next.send_ended(rank, &lease(START), Side::Single, 0);
+    next.send_ended(0, rank, &lease(START), Side::Single, 0);
     let pass = next.pass(&clock(START + 600));
     let flying = pass.flying(&row);
     assert_eq!(
@@ -2017,6 +2013,67 @@ fn a_count_that_takes_a_map_over_takes_the_notes_with_it() {
         (1, 100),
         "the send behind the leave stands"
     );
+}
+
+/// A count that took a copy of another and is told on takes each word
+/// that an older engine tells that count: a send, the end of a send
+/// the copy read, and a send to a rank first heard behind the copy. A
+/// second copy, taken of the first, takes each by the same rule. The
+/// engine that made the copies tells each count itself, and none of
+/// its words is handed on. A copy asked for again lays nothing.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_copy_that_is_told_on_takes_the_words_an_older_engine_tells_its_count() {
+    use crate::tracking::dispatch_credit::SentSettings;
+    let delayed = SentSettings {
+        report_delay_ms: Some(60_000),
+        ..SentSettings::default()
+    };
+    let standing = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let copies = [(); 2].map(|()| Arc::new(DispatchCredit::new(delayed)));
+    let rows = [row(7, 0), row(8, 0)];
+    let lease = |issued_micros| Lease {
+        generation: 1,
+        issued_micros,
+        tokens: 100,
+        ..Lease::default()
+    };
+    let sent = |by: u64, count: &DispatchCredit, at: usize, issued: u64| {
+        let (lease, target) = (lease(issued), target(&rows[at]));
+        count.dispatched_from((by, 0), &lease, &target, Side::Single, DELAY, &|| true);
+    };
+    sent(1, &standing, 0, START);
+    // The engine of the generation 2 takes two copies, the second of
+    // the first, and asks for the first again.
+    standing.copy_told(&copies[0], 2);
+    copies[0].copy_told(&copies[1], 2);
+    standing.copy_told(&copies[0], 2);
+    let counts = [&standing, &copies[0], &copies[1]];
+    let flying = |at: usize| {
+        let read = |count: &Arc<DispatchCredit>| {
+            let pass = count.pass(&clock(START + 500));
+            pass.flying(&rows[at]).requests
+        };
+        counts.map(read)
+    };
+    assert_eq!(flying(0), [1, 1, 1], "each copy holds the send it read");
+    // The engine of the generation 1 tells the standing count alone.
+    sent(1, &standing, 0, START + 1);
+    sent(1, &standing, 1, START + 2);
+    assert_eq!(flying(0), [2, 2, 2], "a send told behind the copies");
+    assert_eq!(flying(1), [1, 1, 1], "and one to a rank first heard there");
+    let rank = (rows[0].id, 0);
+    standing.send_ended(1, rank, &lease(START), Side::Single, 0);
+    assert_eq!(flying(0), [1, 1, 1], "the end of a send the copies read");
+    // The engine that made the copies tells each count itself.
+    for count in counts {
+        sent(2, count, 0, START + 3);
+    }
+    assert_eq!(flying(0), [2, 2, 2], "none of its sends is handed on");
+    for count in counts {
+        count.send_ended(2, rank, &lease(START + 1), Side::Single, 0);
+    }
+    assert_eq!(flying(0), [1, 1, 1], "and none of its ends");
 }
 
 #[cfg(feature = "in-process")]

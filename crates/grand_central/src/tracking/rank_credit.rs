@@ -282,7 +282,7 @@ struct DispatchLane {
 /// A release through that instant or an earlier one starts nothing, so
 /// no part of the sums stands for a send that such a release lets go.
 /// The end of one takes nothing, one born ended adds nothing
-/// ([`RankCredit::record_ended`]), and a row that reads its sends as
+/// ([`RankCredit::record_told`]), and a row that reads its sends as
 /// ended lets them go first ([`RankCredit::end_held`]). Of what the far
 /// bound lets go, only a send made behind the instant takes its part
 /// out ([`RankCredit::settle_held`]). The row then holds a send made no
@@ -615,7 +615,12 @@ impl RankCredit {
         self.record_with(at_micros, size, |_| {});
     }
 
-    /// [`Self::record`] of a send that is born ended: one whose end the
+    /// [`Self::record`] by the roads that a document with a line alone
+    /// takes: the row's mark comes back ([`Self::copied`]), read under
+    /// the lane's lock still. A copy's read holds every lane's lock, so
+    /// the send is in that copy or finds its mark.
+    ///
+    /// `ended` says the send is born ended: one whose end the
     /// count takes nothing of
     /// ([`DispatchCredit::ahead`](super::dispatch_credit::DispatchCredit::ahead)).
     /// Its part joins the row's ended sends in the step that holds the
@@ -634,19 +639,21 @@ impl RankCredit {
     /// The instant is read under the lane's lock, which a start holds
     /// with every other.
     #[cfg(feature = "in-process")]
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn record_ended(&self, at_micros: u64, size: SendSize) {
+    #[inline]
+    pub(crate) fn record_told(&self, at_micros: u64, size: SendSize, ended: bool) -> u64 {
+        let mut copied = 0;
         self.record_with(at_micros, size, |row| {
-            if at_micros > row.ended().since.load(Ordering::SeqCst) {
+            if ended && at_micros > row.ended().since.load(Ordering::SeqCst) {
                 row.end(1, i64::from(size.read()));
             }
+            copied = row.copied().load(Ordering::Relaxed);
         });
+        copied
     }
 
     /// [`Self::record`], with `held_too` run behind the row's words and
     /// under the lane's lock still: what a send that is born ended adds
-    /// there ([`Self::record_ended`]). Built into its two callers: a
+    /// there ([`Self::record_told`]). Built into its two callers: a
     /// record that adds nothing is the body it was.
     #[inline(always)]
     fn record_with(&self, at_micros: u64, size: SendSize, held_too: impl FnOnce(&Self)) {
@@ -1109,13 +1116,62 @@ impl RankCredit {
     /// would hand such a row's lanes as they stand, so this one does not
     /// ask it.
     fn held_sends(&self) -> HeldSends {
+        self.read_held(|held| held)
+    }
+
+    /// [`Self::held_sends`], handed to `then` under the same hold of
+    /// every lane's lock: what a copy lays and marks in one step
+    /// ([`Self::copy_marked`]). What the far bound let go is read
+    /// beside the ended sends ([`Self::gone`]): a start of the copy's
+    /// sums lays it out of them as a start of this row's does.
+    fn read_held<R>(&self, then: impl FnOnce(HeldSends) -> R) -> R {
         let mut held_lanes = self.lock_lanes();
         let mut folds = self.folds.lock();
         self.settle_held(&mut held_lanes, &mut folds);
         let lanes = std::array::from_fn(|at| held_lanes[at].0.iter().copied().collect());
-        let ended = self.ended();
-        let sends = [0, 1].map(|at| ended.sends[at].load(Ordering::SeqCst));
-        (*folds, lanes, (sends, ended.since.load(Ordering::SeqCst)))
+        let words = |of: &Ended| {
+            let sends = [0, 1].map(|at| of.sends[at].load(Ordering::SeqCst));
+            (sends, of.since.load(Ordering::SeqCst))
+        };
+        then((*folds, lanes, [words(self.ended()), words(self.gone())]))
+    }
+
+    /// The row's mark: the generation of the newest engine whose count
+    /// took a copy of the row that is told its later words
+    /// ([`Self::copy_marked`]), in the third lane's spare room. Zero
+    /// for a row no such copy read. Stored under every lane's lock, in
+    /// the step that reads the row for the copy. A send reads it under
+    /// its lane's lock and an end under the first lane's
+    /// ([`Self::record_told`], [`Self::send_ended`]): each is in the
+    /// copy or finds the mark, and never both.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn copied(&self) -> &AtomicU64 {
+        &self.lanes[2].ended.since
+    }
+
+    /// Lays what this row holds on `copy`, a row that holds nothing
+    /// yet, and marks this row for `generation` ([`Self::copied`]): one
+    /// hold of every lane's lock for both, so no word lands between
+    /// the read and the mark.
+    #[cfg(feature = "in-process")]
+    fn copy_marked(&self, generation: u64, copy: &Self) {
+        self.read_held(|held| {
+            copy.hold(&held);
+            self.copied().store(generation, Ordering::Relaxed);
+        });
+    }
+
+    /// Holds from here on what another row held, as one read found it
+    /// ([`Self::held_sends`]), on a row that holds nothing yet: its
+    /// folds, then the dispatches of each of its lanes, and its ended
+    /// sends beside them.
+    fn hold(&self, (folds, lanes, ended): &HeldSends) {
+        self.hold_folds(*folds);
+        for (at, sends) in lanes.iter().enumerate() {
+            self.hold_lane(at, sends);
+        }
+        self.hold_ended(*ended);
     }
 
     /// The row's ended sends, in the first lane's spare room ([`Ended`]).
@@ -1174,13 +1230,15 @@ impl RankCredit {
     /// row's instant, on a row no thread shares yet: a copy lays them
     /// beside the sends it read under the same locks
     /// ([`Credits::copy_fullest`]), so the copy's sends less its ended
-    /// ones are the sends in flight that the row read held.
-    fn hold_ended(&self, (sends, since): EndedSends) {
-        let ended = self.ended();
-        for (word, sends) in ended.sends.iter().zip(sends) {
-            word.store(sends, Ordering::SeqCst);
+    /// ones are the sends in flight that the row read held. What that
+    /// row's far bound let go comes second ([`Self::gone`]).
+    fn hold_ended(&self, held: [EndedSends; 2]) {
+        for (room, (sends, since)) in [self.ended(), self.gone()].into_iter().zip(held) {
+            for (word, sends) in room.sends.iter().zip(sends) {
+                word.store(sends, Ordering::SeqCst);
+            }
+            room.since.store(since, Ordering::SeqCst);
         }
-        ended.since.store(since, Ordering::SeqCst);
     }
 
     /// Reads every send the row holds as ended. Asked of a row whose
@@ -1254,13 +1312,15 @@ impl RankCredit {
     /// ([`Self::start_ended`]): the end finds the instant that release
     /// stored, or the release clears the end's part with the others.
     /// No part is taken twice, and none is left under. A line's read
-    /// holds the same lock ([`Self::flying_through`]).
+    /// holds the same lock ([`Self::flying_through`]). The row's mark
+    /// comes back, read under that lock ([`Self::copied`]).
     #[cfg(feature = "in-process")]
-    pub(crate) fn send_ended(&self, tokens: u32, sent_micros: u64) {
+    pub(crate) fn send_ended(&self, tokens: u32, sent_micros: u64) -> u64 {
         let _first = self.lanes[0].dispatches.lock();
         if sent_micros > self.ended().since.load(Ordering::SeqCst) {
             self.end(1, i64::from(tokens));
         }
+        self.copied().load(Ordering::Relaxed)
     }
 
     /// Adds `requests` and `tokens` to the row's ended sends, of either
@@ -1289,7 +1349,7 @@ impl RankCredit {
     /// settle and a start hold every lane, and an end holds this one
     /// ([`Self::send_ended`]): none crosses the read. A send that is
     /// born ended lands under its own lane's lock
-    /// ([`Self::record_ended`]) and may cross it. So the ended sends
+    /// ([`Self::record_told`]) and may cross it. So the ended sends
     /// are read ahead of the sends and behind them, and the lower read
     /// is handed back: the read counts such a send as one in flight,
     /// and never a send in flight as one that went.
@@ -1574,8 +1634,13 @@ impl RankCredit {
 }
 
 /// One read of what a row holds ([`RankCredit::held_sends`]): its folds,
-/// the dispatches of each of its lanes, oldest first, and its ended sends.
-type HeldSends = (Folds, [Vec<(u64, SendSize)>; DISPATCH_LANES], EndedSends);
+/// the dispatches of each of its lanes, oldest first, and its ended sends
+/// beside what its far bound let go.
+type HeldSends = (
+    Folds,
+    [Vec<(u64, SendSize)>; DISPATCH_LANES],
+    [EndedSends; 2],
+);
 
 /// A row's ended sends as one read finds them: their requests and their
 /// tokens, and the instant they count behind.
@@ -1763,6 +1828,13 @@ pub(crate) struct Credits {
     /// row is entered, and on no road of a decision or a send to a rank
     /// the tally knows.
     dropped: Mutex<Dropped>,
+    /// The mark of each row the tally enters from here on
+    /// ([`RankCredit::copied`]): the generation of the newest engine
+    /// whose count took a copy that is told this tally's later words
+    /// ([`Self::copy_told`]), and zero where none did. Written and read
+    /// under the notes' lock.
+    #[cfg(feature = "in-process")]
+    copied: AtomicU64,
 }
 
 impl Default for Credits {
@@ -1770,6 +1842,8 @@ impl Default for Credits {
         Self {
             tally: ArcSwap::from_pointee(RankTable::default()),
             dropped: Mutex::default(),
+            #[cfg(feature = "in-process")]
+            copied: AtomicU64::new(0),
         }
     }
 }
@@ -1814,7 +1888,12 @@ impl Credits {
                 return Arc::clone(tally);
             }
             let mut next = RankTable::clone(tally);
-            next.insert(rank, Arc::new(RankCredit::behind(since)));
+            let row = RankCredit::behind(since);
+            // A row laid behind a copy that is told on is born marked.
+            #[cfg(feature = "in-process")]
+            row.copied()
+                .store(self.copied.load(Ordering::Relaxed), Ordering::Relaxed);
+            next.insert(rank, Arc::new(row));
             Arc::new(next)
         });
         drop(dropped);
@@ -1971,17 +2050,58 @@ impl Credits {
                 let later = tallies[at + 1..].iter();
                 let rows = std::iter::once(since).chain(later.filter_map(|tally| tally.get(rank)));
                 let copy = RankCredit::default();
-                let (folds, lanes, ended) = Self::longest_read(rows.map(|row| row.held_sends()));
-                copy.hold_folds(folds);
-                for (at, sends) in lanes.iter().enumerate() {
-                    copy.hold_lane(at, sends);
-                }
                 // The ended sends of the row read go with its sends.
-                copy.hold_ended(ended);
+                copy.hold(&Self::longest_read(rows.map(|row| row.held_sends())));
                 next.insert(*rank, Arc::new(copy));
             }
         }
         self.tally.store(Arc::new(next));
+    }
+
+    /// Holds on `copy` a copy of what this tally holds, and marks each
+    /// row it read for `generation`, the copy's engine's: the count that
+    /// holds this tally hands each later word of an older engine on to
+    /// the copy
+    /// ([`DispatchCredit::copy_told`](super::dispatch_credit::DispatchCredit::copy_told)).
+    /// A row is read and marked under one hold of its locks
+    /// ([`RankCredit::copy_marked`]): a word is in the copy or finds the
+    /// mark, and never both. The copy's table stands ahead of the first
+    /// mark, so a word handed on finds its row. The walk holds the
+    /// notes' lock, which a rank's first send holds ([`Self::entry`]):
+    /// no row is laid here across the walk, and each one laid behind it
+    /// is born marked. What the copy held until then is let go.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn copy_told(&self, copy: &Self, generation: u64) {
+        copy.take_notes(std::iter::once(self));
+        let _notes = self.dropped.lock();
+        let held = self.tally.load_full();
+        let mut laid = RankTable::default();
+        for (rank, _) in held.iter() {
+            laid.insert(*rank, Arc::new(RankCredit::default()));
+        }
+        let laid = Arc::new(laid);
+        copy.tally.store(Arc::clone(&laid));
+        self.copied.store(generation, Ordering::Relaxed);
+        for (rank, row) in held.iter() {
+            if let Some(copy) = laid.get(rank) {
+                row.copy_marked(generation, copy);
+            }
+        }
+    }
+
+    /// The row a word handed on lands on ([`Self::copy_told`]): the
+    /// row of `rank`, entered where the tally does not know the rank
+    /// and `present` says its row still stands, as the send's own
+    /// dispatch asks it. An end hands no `present` and enters nothing.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn row_told(
+        &self,
+        rank: RankKey,
+        present: Option<&dyn Fn() -> bool>,
+    ) -> Option<Arc<RankCredit>> {
+        let asked = || present.is_some_and(|present| present());
+        let known = self.tally.load().get(&rank).cloned();
+        known.or_else(|| asked().then(|| self.entry(rank)).flatten())
     }
 
     /// The longest of `reads`, as it was read: of two as long, the
@@ -1999,7 +2119,7 @@ impl Credits {
             let singles: usize = lanes.iter().map(Vec::len).sum();
             folds.sends() as usize + singles
         };
-        let since = |(_, _, (_, since)): &HeldSends| *since;
+        let since = |(_, _, [(_, since), _]): &HeldSends| *since;
         let longest = reads.reduce(|longest, read| {
             let (most, more) = (counted(&longest), counted(&read));
             let later = more == 0 && most == 0 && since(&read) > since(&longest);
@@ -2044,7 +2164,7 @@ impl Credits {
         since_decision_micros: u32,
         present: impl FnOnce() -> bool,
         credit: impl FnOnce(&RankCredit, u64, SendSize),
-    ) {
+    ) -> RankKey {
         // The decode side of a pair target is the pair's decode rank; the
         // target itself is the prefill. The credit dates from the dispatch,
         // so a report sampled while a queue held the decision does not
@@ -2058,6 +2178,7 @@ impl Credits {
         let dispatched_micros = lease.issued_micros + u64::from(since_decision_micros);
         let size = || SendSize::of(lease);
         self.credit_rank(rank, dispatched_micros, size, present, credit);
+        rank
     }
 
     /// Credits the rank `sent` landed on, with its instant and its size:

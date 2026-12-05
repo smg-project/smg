@@ -1548,12 +1548,16 @@ impl InProcess {
     /// count takes no copy, where both documents state an admission's
     /// line: a line's count under another report delay and no time
     /// limit. It goes on with a standing count under no time limit that
-    /// counts each send whole: the one its line read where a count that
-    /// no line reads keeps that one's settings, else one that the push
-    /// leaves behind. In the first place the count that keeps those
-    /// settings does not stand: it is built new and takes a copy, and
-    /// each profile that reads it is built anew, though its name and
-    /// text did not change. Every other stage starts empty, a
+    /// counts each send whole: the one its line read, where the push
+    /// leaves that one behind or a count that no line reads keeps its
+    /// settings, else one that the push leaves behind. In the second
+    /// place the count that keeps those settings does not stand: it is
+    /// built new and takes a copy, and each profile that reads it is
+    /// built anew, though its name and text did not change. Where a
+    /// second line's count holds the count its line read, the line's
+    /// count takes a copy of that one, and is told each word that the
+    /// standing engine is told from the copy's read on. Every other
+    /// stage starts empty, a
     /// registered one too.
     ///
     /// The keep stands between two documents validated over the stock

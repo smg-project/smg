@@ -388,6 +388,44 @@ fn a_copy_takes_the_ended_sends_of_the_row_it_reads() {
     assert_eq!(flying(&copied, 150), (1, 10));
 }
 
+/// A copy takes what the far bound of the row it reads let go, beside
+/// that row's ended sends: a start of the copy's sums lays it out of
+/// them as a start of that row's does.
+#[test]
+fn a_copy_takes_what_the_far_bound_of_the_row_it_reads_let_go() {
+    let standing = Credits::default();
+    let row = row_of(&standing);
+    row.record(300, SendSize::stated(10));
+    row.let_go(2, 20, 250);
+    let copy = Credits::default();
+    copy.copy_fullest(std::iter::once(&standing));
+    let copied = row_of(&copy);
+    assert_eq!(copied.gone_behind(200), (2, 20), "a start short of them");
+    assert_eq!(copied.gone_behind(250), (0, 0), "and one that reaches them");
+}
+
+/// A copy that is told on marks each row it reads, in the step that
+/// reads it, and a row laid behind the copy is born marked: a send and
+/// an end on either answer the generation of the copy's engine. The
+/// row hands nothing on itself: its count does.
+#[test]
+fn a_copy_that_is_told_on_marks_the_rows_it_reads_and_those_laid_behind_it() {
+    let standing = Credits::default();
+    let row = row_of(&standing);
+    let size = SendSize::stated(10);
+    assert_eq!(row.record_told(100, size, false), 0, "no copy yet");
+    let copy = Credits::default();
+    standing.copy_told(&copy, 2);
+    assert_eq!(row_of(&copy).sends(), 1, "the send the copy read");
+    assert_eq!(row.record_told(200, size, false), 2, "a send behind it");
+    assert_eq!(row.send_ended(10, 100), 2, "and an end");
+    assert_eq!(row_of(&copy).sends(), 1, "the row hands nothing on");
+    let later = standing.entry((WorkerId(8), 0));
+    let later = later.expect("the rank's entry");
+    let born = later.record_told(300, size, false);
+    assert_eq!(born, 2, "a row laid behind it");
+}
+
 /// A worker that a membership change names is noted beside an instant,
 /// and a row that stands for a rank of it again counts its ended sends
 /// behind the note: an end of a send the dropped row took takes nothing
@@ -518,7 +556,7 @@ fn a_send_ended_at_its_dispatch_reads_as_nothing() {
     let row = RankCredit::default();
     row.record(100, SendSize::stated(10));
     assert_eq!(flying(&row, 150), (0, 0), "a report states the first");
-    row.record_ended(300, SendSize::stated(10));
+    row.record_told(300, SendSize::stated(10), true);
     assert_eq!(flying(&row, 150), (0, 0), "nothing of the send");
     row.record(400, SendSize::stated(10));
     assert_eq!(flying(&row, 150), (1, 10), "a send since");
@@ -530,7 +568,7 @@ fn a_send_ended_at_its_dispatch_reads_as_nothing() {
 #[test]
 fn a_send_born_ended_leaves_with_its_part_at_a_release() {
     let row = RankCredit::default();
-    row.record_ended(100, SendSize::stated(10));
+    row.record_told(100, SendSize::stated(10), true);
     assert_eq!(row.ended_so_far(), (1, 10), "marked where it is held");
     assert_eq!(flying(&row, 150), (0, 0), "a report states it");
     assert_eq!(row.ended_so_far(), (0, 0), "its part went with it");
@@ -547,7 +585,7 @@ fn a_send_born_ended_that_a_report_states_adds_no_part() {
     let row = RankCredit::default();
     row.record(100, SendSize::stated(10));
     assert_eq!(flying(&row, 500), (0, 0), "a report states the first");
-    row.record_ended(450, SendSize::stated(10));
+    row.record_told(450, SendSize::stated(10), true);
     assert_eq!(row.ended_so_far(), (0, 0), "a send the report states");
     assert_eq!(flying(&row, 500), (0, 0), "the same report lets it go");
     row.record(600, SendSize::stated(10));

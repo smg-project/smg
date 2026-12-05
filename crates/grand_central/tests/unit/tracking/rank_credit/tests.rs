@@ -63,7 +63,7 @@ impl RankCredit {
 fn read_of(folds: Folds, sends: Vec<(u64, SendSize)>) -> HeldSends {
     let mut lanes: [Vec<(u64, SendSize)>; DISPATCH_LANES] = Default::default();
     lanes[0] = sends;
-    (folds, lanes, EndedSends::default())
+    (folds, lanes, Default::default())
 }
 
 /// A lane's dispatches are held by instant and let go through one: one

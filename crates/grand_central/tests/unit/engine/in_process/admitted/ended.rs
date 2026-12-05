@@ -968,14 +968,14 @@ fn a_lines_count_that_follows_one_goes_on_beside_a_profile_that_keeps_its_delay(
     );
 }
 
-/// What stays of that bound: two lines on one count. A pair's two
-/// profiles stand under the same settings, and each side's line reads
-/// the one count. A push changes the prefill profile's report delay
-/// alone. The standing count stays with the line that keeps the
-/// settings, the decodes': the prefills' line reads a copy as ended,
-/// and starts with no send.
+/// Two lines on one count. A pair's two profiles stand under the same
+/// settings, and each side's line reads the one count. A push changes
+/// the prefill profile's report delay alone. The standing count stays
+/// with the line that keeps the settings, the decodes'. The prefills'
+/// line takes a copy of it with its ended sends and is told each later
+/// word: it reads its send in flight until that send ends.
 #[test]
-fn of_two_lines_on_one_count_the_line_whose_delay_changes_starts_with_no_send() {
+fn of_two_lines_on_one_count_the_line_whose_delay_changes_reads_its_sends_on() {
     let lines = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
@@ -1005,21 +1005,40 @@ fn of_two_lines_on_one_count_the_line_whose_delay_changes_starts_with_no_send() 
     swept(engine);
     assert_eq!(
         lines_of(engine),
-        [(0.0, 100.0, 1), (1.0, 100.0, 1)],
-        "the prefills' line starts with no send, the decodes' reads on"
+        [(1.0, 100.0, 1), (1.0, 100.0, 1)],
+        "each line reads its side's send in flight"
     );
-    drop(pair);
+    // The next engine tells each of its counts itself: the standing
+    // count hands none of its words on.
+    let mut later = engine.place(&request).expect("a placement");
+    later.sent(Side::Prefill);
+    later.sent(Side::Decode);
+    swept(engine);
+    assert_eq!(
+        lines_of(engine),
+        [(2.0, 100.0, 1), (2.0, 100.0, 1)],
+        "a send of the next engine counts once"
+    );
+    drop((pair, later));
+    drop(engine.place(&request).expect("a placement"));
+    swept(engine);
+    assert_eq!(
+        lines_of(engine),
+        [(0.0, 100.0, 1), (0.0, 100.0, 1)],
+        "and each side's end takes its send"
+    );
 }
 
 /// One standing count goes on with one count. A pair's two profiles
 /// and a third, which no line reads, stand under one count. A push
 /// changes both sides' report delays, each to its own: two lines' counts
 /// read the standing count, and the third profile keeps its settings.
-/// The first of the two counts goes on with it. The second takes a copy
-/// and its line starts with no send: no two counts share rows under two
-/// delays.
+/// The first of the two counts goes on with it: no two counts share
+/// rows under two delays. The second takes a copy of it with its ended
+/// sends and is told each later word. So each line reads its side's
+/// send in flight until that send ends.
 #[test]
-fn of_two_lines_counts_that_read_one_standing_count_one_goes_on_with_it() {
+fn of_two_lines_counts_that_read_one_standing_count_each_reads_its_sends_on() {
     let lines = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
@@ -1059,14 +1078,104 @@ fn of_two_lines_counts_that_read_one_standing_count_one_goes_on_with_it() {
     // The lines read at the placing call: one more pair asks.
     drop(engine.place(&request).expect("a placement"));
     swept(engine);
-    let mut reads: Vec<f64> = lines_of(engine).iter().map(|line| line.0).collect();
-    reads.sort_by(f64::total_cmp);
-    assert_eq!(
-        reads,
-        [0.0, 1.0],
-        "one line reads on, one starts with no send"
-    );
+    let reads = || -> Vec<f64> { lines_of(engine).iter().map(|line| line.0).collect() };
+    assert_eq!(reads(), [1.0, 1.0], "each line reads its send in flight");
     drop(pair);
+    drop(engine.place(&request).expect("a placement"));
+    swept(engine);
+    assert_eq!(reads(), [0.0, 0.0], "and each side's end takes its send");
+}
+
+/// A copy that is told on misses no word of a thread that still speaks
+/// to the engine that stood. Two lines read one count, and a push
+/// changes the prefills' report delay: the prefills' line takes a copy
+/// of the standing count. Behind the push's last step the engine that
+/// stood is told a pair's two sends, to workers that neither count had
+/// heard of, and then the end of the earlier pair. The copy counts the
+/// late send on that worker's row, and the end takes the earlier send
+/// out of it.
+#[test]
+fn a_copy_that_is_told_on_takes_each_word_told_behind_a_pushs_last_step() {
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
+    ]);
+    let presets = || PolicySpec::pair_presets("least_load", "least_load").expect("presets");
+    let engine = hosted(&admitting(presets(), 1, lines.clone()));
+    // Two lists a side, one worker each: the pairs behind the push go
+    // to the second.
+    let prefills = ["prefill", "late-prefill"].map(|name| side(name, WorkerType::Prefill, 1));
+    let decodes = ["decode", "late-decode"].map(|name| side(name, WorkerType::Decode, 1));
+    let lists =
+        |at: usize| [&prefills[at], &decodes[at]].map(|list| PublishedList::new(Arc::clone(list)));
+    let published = [lists(0), lists(1)];
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let both = |at: usize| {
+        let lists = WorkerLists::Pair(paired(&published[at], &classes));
+        let mut pair = engine.place(&request(0, 0, lists)).expect("a placement");
+        pair.sent(Side::Prefill);
+        pair.sent(Side::Decode);
+        pair
+    };
+    let ended = both(0);
+    let mut document = admitting(presets(), 2, lines);
+    let prefill = document.profiles.get_mut("prefill");
+    prefill.expect("the prefills' profile").sent_report_delay_ms = Some(60_000);
+    let mut next = applied(&document);
+    let standing = engine.document.load_full();
+    next.keep_from(&standing.spec);
+    next.engine().succeed(standing.spec.engine());
+    next.engine().succeed_again(standing.spec.engine(), None);
+    // The prefills' count under the next delay is the copy.
+    let counts = next.engine().sent_credits.iter();
+    let mut delayed = counts.filter(|count| count.settings.report_delay_ms == Some(60_000));
+    let copy = delayed.next().expect("the prefills' count");
+    let flying = || {
+        prefills.each_ref().map(|list| {
+            let row = Candidate {
+                id: WorkerId::from_address(list[0].url()),
+                ..Candidate::default()
+            };
+            copy.pass(&RequestFacts::default()).flying(&row).requests
+        })
+    };
+    assert_eq!(flying(), [1, 0], "the send in flight at the push");
+    // Told to the engine that still stands, behind the copy's read.
+    let late = both(1);
+    assert_eq!(flying(), [1, 1], "a send to a worker first heard of there");
+    drop(ended);
+    assert_eq!(flying(), [0, 1], "and the end of the earlier send");
+    drop(late);
+    assert_eq!(flying(), [0, 0]);
+}
+
+/// A line's count goes on with the count its line read where a push
+/// leaves that one behind beside another. A second profile, which no
+/// binding names, stands under a shorter delay, and its count stands
+/// first. The push drops that profile and changes the line's delay: the
+/// line's count goes on with its own, and not with the first one left.
+#[test]
+fn a_lines_count_goes_on_with_the_count_its_line_read_among_those_left() {
+    let mut document = counting(1, None, Some(30_000));
+    let other = stock("least_load").profiles.get("least_load").cloned();
+    let mut other = other.expect("the preset's profile");
+    other.sent_report_delay_ms = Some(1_000);
+    document.profiles.insert("a_other".to_owned(), other);
+    let engine = hosted(&document);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let flies = sent(engine, &members, 0);
+    let was = engine.document.load_full();
+    engine
+        .apply(applied(&counting(2, None, Some(60_000))))
+        .expect("a number above the standing one");
+    let now = engine.document.load_full();
+    let (was, now) = (was.spec.engine(), now.spec.engine());
+    let read = |count: &Arc<_>| Arc::ptr_eq(count, &now.sent_credits[0]);
+    let read = was.sent_credits.iter().position(read);
+    let delay = read.map(|at| was.sent_credits[at].settings.report_delay_ms);
+    assert_eq!(delay, Some(Some(30_000)), "the count its line read");
+    drop(flies);
 }
 
 /// A pair's prefills stand under a line, with a pair in flight, and a
@@ -1855,7 +1964,7 @@ fn a_stores_word_of_membership_states_its_instant_to_the_counts() {
     };
     let later = lease(engine.clock.micros(Instant::now()));
     count.dispatched(&later, &target, Side::Single, 0, || true);
-    count.send_ended((id, 0), &early, Side::Single, 0);
+    count.send_ended(0, (id, 0), &early, Side::Single, 0);
     let row = Candidate {
         id,
         ..Candidate::default()
