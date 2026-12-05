@@ -624,8 +624,13 @@ impl RankCredit {
     /// or neither. A line reads nothing of the send.
     ///
     /// A send dated at or before the instant the ended sends count
-    /// behind adds no part ([`Ended`]): a report states it, and the
-    /// row's next release lets it go, whether it starts them or not.
+    /// behind adds no part ([`Ended`]). Where a release stored the
+    /// instant, a report states the send, and the row's next release
+    /// lets it go, whether it starts them or not. Where the instant is
+    /// the note of a membership change, the send was made ahead of that
+    /// change. It counts on the row, one part high, to the worker's next
+    /// report or its next membership change, as any send decided ahead
+    /// of the change and sent behind it does ([`Credits::forget`]).
     /// The instant is read under the lane's lock, which a start holds
     /// with every other.
     #[cfg(feature = "in-process")]
@@ -746,11 +751,16 @@ impl RankCredit {
     ///
     /// Folds that hold their most take no more ([`FOLDED_MOST`]). There the
     /// lanes let go what they hold past their newest [`RANK_CREDIT_KEPT`]
-    /// dispatches. They go summed as a fold, and leave the row's three
-    /// words in one step, as a fold a release reaches leaves them
-    /// ([`Self::take_fold_out`]). The step is exact past the width of the
-    /// held word's count too, while fewer than 2^32 go: the fold that
-    /// sums them counts in 32 bits ([`Fold::sends`]). Under the bound of
+    /// dispatches. They go summed as two folds: first the ones made at
+    /// or before the instant the row's ended sends count behind, then
+    /// the rest. Each fold leaves the row's three words in one step, as
+    /// a fold a release reaches leaves them ([`Self::take_fold_out`]).
+    /// A read of the held word between the two counts the second fold
+    /// still: it reads high, and never low. A line's read holds the
+    /// first lane's lock, so it never falls between them. Each step is
+    /// exact past the width of the held word's count too, while fewer
+    /// than 2^32 go: the fold that sums them counts in 32 bits
+    /// ([`Fold::sends`]). Under the bound of
     /// threads the held word's count has room for ([`LANES_MOST`]),
     /// fewer than 8,192 go. The row's oldest instant stays where it was:
     /// a value too low costs a release walk, never a missed one.
@@ -1181,7 +1191,10 @@ impl RankCredit {
     ///
     /// The sends a release through the row's instant lets go leave
     /// first, as a read through it lets them go: such a release starts
-    /// nothing, so none of them takes a part ([`Ended`]).
+    /// nothing, so none of them takes a part ([`Ended`]). Where the
+    /// instant is the note of a membership change, they are the sends
+    /// made ahead of that change and recorded behind it: every reader
+    /// of the row counts them no more.
     #[cfg(feature = "in-process")]
     fn end_held(&self) {
         let mut held_lanes = self.lock_lanes();
