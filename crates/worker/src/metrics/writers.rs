@@ -419,11 +419,21 @@ mod handles {
             if kept.generation != u64::MAX && kept.generation >= generation {
                 return kept;
             }
-            // The first record of the new generation installs its set; a
-            // record that raced it uses the winner's, so no handle it built
-            // is thrown away.
+            Self::install(slot, &kept, generation)
+        }
+
+        /// The first record of the new generation installs its set; a
+        /// record that raced it uses the winner's, so no handle it built
+        /// is thrown away. Out of line, so the read keeps a small frame.
+        #[cold]
+        #[inline(never)]
+        fn install(
+            slot: &ArcSwap<Self>,
+            kept: &Guard<Arc<Self>>,
+            generation: u64,
+        ) -> Guard<Arc<Self>> {
             let _ = slot.compare_and_swap(
-                &kept,
+                kept,
                 Arc::new(Self {
                     generation,
                     ..Self::default()
