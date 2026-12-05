@@ -809,6 +809,19 @@ impl Placement<'_> {
         })
     }
 
+    /// Keeps `blocks` with a pair's lease: the count its placing call took
+    /// for the request's estimated uncached tokens
+    /// ([`DecisionGuard::keep_held_blocks`]), which the pair's decode
+    /// decided again states ([`Self::decode_again`]). The call that places
+    /// a pair says it, under a spec a binding of which matches by that
+    /// estimate. A placement that holds no lease keeps nothing: no decode
+    /// of it is decided again.
+    pub(crate) fn keep_held_blocks(&mut self, blocks: u16) {
+        if let Some(held) = self.held.guard_mut() {
+            held.keep_held_blocks(blocks);
+        }
+    }
+
     /// The request's items go out to their encoders from here, ahead of
     /// its pair's send: the controller whose lease the placement holds
     /// for the pair is told so, at `now` ([`DecisionGuard::encode_out`]).

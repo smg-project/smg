@@ -79,7 +79,7 @@ fn a_request_is_placed_by_the_binding_its_prompt_size_names() {
 }
 
 /// A host that hands its index of cache events and lends nothing else.
-struct Hands(Arc<ChainIndex>);
+pub(super) struct Hands(pub(super) Arc<ChainIndex>);
 
 impl CacheIndexes for Hands {
     fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {

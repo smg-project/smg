@@ -301,11 +301,11 @@ fn estimate_field(at: usize) -> String {
 
 /// A match by the estimate is refused by the field's own path where no
 /// estimate is taken: over a catalog that does not say so, the stock one
-/// among them, and on a binding of a plan of several sides, in words that
-/// name the plan. A field so refused makes its document no matching one:
-/// the refusal read is the field's own, ahead of a rule of an earlier
-/// binding that stands beside a match alone. Its bounds are held as a
-/// prompt size's are.
+/// among them, and on a binding of the `epd` plan, in words that name the
+/// plan. A pair's binding takes the field as a single's does. A field so
+/// refused makes its document no matching one: the refusal read is the
+/// field's own, ahead of a rule of an earlier binding that stands beside a
+/// match alone. Its bounds are held as a prompt size's are.
 #[test]
 fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
@@ -326,38 +326,28 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
         lacks_in(&document(&second), &stock),
         Some((estimate_field(1), "the uncached-tokens matcher"))
     );
-    for (plan, what) in [
-        (
-            r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}"#,
-            "a match by a request's estimated uncached tokens on a binding of the pd-pair plan",
-        ),
-        (
-            r#""plan":"epd","profiles":{"encode":"first","prefill":"second","decode":"third"}"#,
-            "a match by a request's estimated uncached tokens on a binding of the epd plan",
-        ),
-    ] {
-        let sided = format!(r#"{{"match":{{"model":"m","uncached_tokens":{{"min":1}}}},{plan}}}"#);
-        assert_eq!(
-            lacks_in(&document(&sided), &estimating()),
-            Some((estimate_field(0), what)),
-            "{plan}"
-        );
-    }
-    // The field on a pair's binding is no match of its document. So an
-    // earlier binding's rule that stands beside a match is not asked, and
-    // the refusal read is the field's own. Beside the field where it is
-    // taken, that rule is asked as beside any match.
+    // A pair's binding takes the field, and an encode request's does not.
+    const UNDER_EPD: &str =
+        "a match by a request's estimated uncached tokens on a binding of the epd plan";
+    let pair = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}"#;
+    let epd = r#""plan":"epd","profiles":{"encode":"first","prefill":"second","decode":"third"}"#;
+    let sided =
+        |plan: &str| format!(r#"{{"match":{{"model":"m","uncached_tokens":{{"min":1}}}},{plan}}}"#);
+    assert_eq!(lacks_in(&document(&sided(pair)), &estimating()), None);
+    assert_eq!(
+        lacks_in(&document(&sided(epd)), &estimating()),
+        Some((estimate_field(0), UNDER_EPD))
+    );
+    // The field on an encode request's binding is no match of its
+    // document. So an earlier binding's rule that stands beside a match is
+    // not asked, and the refusal read is the field's own. Beside the field
+    // where it is taken, that rule is asked as beside any match.
     let keyed = r#"{"match":{"model":"other"},"profile":"second",
         "routing_key":{"sources":[{"header":"x-key"}]}}"#;
-    let pair = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}"#;
-    let sided =
-        format!(r#"{keyed},{{"match":{{"model":"m","uncached_tokens":{{"min":1}}}},{pair}}}"#);
+    let behind = format!("{keyed},{}", sided(epd));
     assert_eq!(
-        lacks_in(&document(&sided), &estimating()),
-        Some((
-            estimate_field(1),
-            "a match by a request's estimated uncached tokens on a binding of the pd-pair plan"
-        ))
+        lacks_in(&document(&behind), &estimating()),
+        Some((estimate_field(1), UNDER_EPD))
     );
     let taken = format!("{keyed},{estimated}");
     assert_eq!(

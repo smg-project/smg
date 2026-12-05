@@ -1,0 +1,170 @@
+//! The cases of a pair placed under a document one of whose pair bindings
+//! matches by a request's estimated uncached tokens. The estimate is taken
+//! over the pair's prefill list, once a call. A decode decided again on the
+//! placement takes none: it states the count its pair's first call took.
+
+use kv_index::ChainIndex;
+
+use super::{super::request_match::Hands, *};
+use crate::document::spec::Bounds;
+
+/// The stock pair, a rotation for its prefills and the fewest requests for
+/// its decodes, under `generation`, as a host of the placing calls that
+/// holds a binding's labels validates it. Where it `estimates`, a binding
+/// stands ahead of the stock one: it takes the pairs of 512 estimated
+/// uncached tokens or more, and holds its workers to those that carry
+/// `tier=gold`. The stock binding lists no label. A pair's decode is picked
+/// after its prefill, and every decision is kept as a sample.
+fn gold_for_cold_prompts(generation: u64, estimates: bool) -> AppliedSpec {
+    let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+    document.generation = generation;
+    document.explain.sample = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document.view.labels = vec!["tier=gold".to_owned()];
+    if estimates {
+        let mut cold = document.bindings[0].clone();
+        cold.matcher.uncached_tokens = Some(Bounds {
+            min: Some(512),
+            max: None,
+        });
+        cold.matcher.labels = vec!["tier=gold".to_owned()];
+        document.bindings.insert(0, cold);
+    }
+    let catalog = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .holding_labels();
+    AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
+}
+
+/// The engine of `spec` in a host that hands its index of cache events,
+/// and that index.
+fn over_an_index(spec: AppliedSpec) -> (&'static InProcess, Arc<ChainIndex>) {
+    let engine = InProcess::new(spec);
+    let index = Arc::new(ChainIndex::new());
+    let host = Hands(Arc::clone(&index));
+    engine.affinity.set_indexes(Arc::new(host));
+    (hosted(engine), index)
+}
+
+/// A request of `tokens` over `lists`, whose decode is asked `again` behind
+/// its prefill where the word says so.
+fn asked<'a>(
+    lists: &'a Lists,
+    classes: &'a PartnerClasses,
+    tokens: &'a [u32],
+    again: bool,
+) -> PlaceRequest<'a> {
+    let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(classes, &Open)));
+    request.prompt.tokens = Some(tokens);
+    request.decode_again = again;
+    request
+}
+
+/// A pair is placed by the binding its estimated uncached tokens name: its
+/// prompt's size less the deepest prefix that a prefill of its list holds
+/// by the model's index of cache events, in whole blocks. Here the first
+/// prefill carries the label, and the first decode, which holds a request:
+/// the first binding's pair is those two, and the stock binding's decode is
+/// the second, by the fewest requests.
+///
+/// While no prefill holds a block of it a prompt is uncached whole. What a
+/// decode holds is not read: the prefill computes the prompt. Once a
+/// prefill's events store a prompt it reads as held, whichever prefill of
+/// the list holds it, and a longer prompt that begins with it is estimated
+/// at its tail alone. The record kept of a decision names the binding.
+///
+/// The second prefill holds another prompt from the start, so the list's
+/// table speaks for it at its first read: a table stands for its second.
+#[test]
+fn a_pair_is_placed_by_the_binding_its_estimate_names() {
+    let (engine, index) = over_an_index(gold_for_cold_prompts(1, true));
+    let lists = named::carrying([&[true, false], &[true, false]]);
+    let classes = lists.every();
+    lists.decodes[0].increment_load();
+    let other: Vec<u32> = (50_000..50_160).collect();
+    prompt_entry::stores(engine, &index, lists.prefills[1].as_ref(), &other);
+    let placed_by = |tokens: &[u32], id: &str| {
+        let mut request = asked(&lists, &classes, tokens, false);
+        request.request_id = Some(id);
+        let placement = engine.place(&request).expect("a placement");
+        let record = engine
+            .explained(id.as_bytes())
+            .expect("the decision is kept");
+        (record.binding, lists.places(&placement).1)
+    };
+    let (cold, warm) = ((Some(0), 0), (Some(1), 1));
+    let long: Vec<u32> = (0..1_600).collect();
+    assert_eq!(placed_by(&long, "whole"), cold);
+    assert_eq!(placed_by(&long[..512], "at-the-bound"), cold);
+    assert_eq!(placed_by(&long[..511], "under-the-bound"), warm);
+    // A decode's events store the prompt: the estimate asks no decode.
+    prompt_entry::stores(engine, &index, lists.decodes[1].as_ref(), &long);
+    assert_eq!(placed_by(&long, "held-by-a-decode"), cold);
+    // A prefill's events store it, here the one that carries no label.
+    prompt_entry::stores(engine, &index, lists.prefills[1].as_ref(), &long);
+    assert_eq!(placed_by(&long, "held"), warm);
+    // 512 tokens past the 1,600 held are the bound, and 496 are under it.
+    let grown: Vec<u32> = (0..2_112).collect();
+    assert_eq!(placed_by(&grown, "a-tail-at-the-bound"), cold);
+    assert_eq!(placed_by(&grown[..2_096], "a-shorter-tail"), warm);
+    lists.decodes[0].decrement_load();
+}
+
+/// A pair's decode decided again takes no estimate of its own. It states
+/// the count its pair's first call took, so its decision finds the binding
+/// that the pair's first decision found. Here the first decode carries the
+/// label and holds a request at each decode call: the first binding's
+/// decode is that one, and the stock binding's is the second.
+///
+/// A pair first placed while no prefill held its prompt is the first
+/// binding's. Its own prefill's events store the prompt behind the send,
+/// and its decode call is decided under the first binding all the same: an
+/// estimate taken at that call would read the prompt as held. A pair first
+/// placed on a held prompt is the stock binding's at both calls: a count of
+/// zero would read its prompt as uncached whole.
+#[test]
+fn a_pairs_decode_decided_again_states_the_estimate_its_first_call_took() {
+    let (engine, index) = over_an_index(gold_for_cold_prompts(1, true));
+    let lists = named::carrying([&[true], &[true, false]]);
+    let classes = lists.every();
+    let (prefill, loaded) = (lists.prefills[0].as_ref(), &lists.decodes[0]);
+    let unheld: Vec<u32> = (0..1_600).collect();
+    let held: Vec<u32> = (10_000..11_600).collect();
+    prompt_entry::stores(engine, &index, prefill, &held);
+    for (tokens, learned, decode) in [(&unheld, true, 0), (&held, false, 1)] {
+        let request = asked(&lists, &classes, tokens, true);
+        let mut placement = engine.place(&request).expect("a placement");
+        placement.sent(Side::Prefill);
+        if learned {
+            prompt_entry::stores(engine, &index, prefill, tokens);
+        }
+        loaded.increment_load();
+        assert_eq!(placement.decode_again(&request), Ok(()), "{decode}");
+        assert_eq!(lists.places(&placement), (0, decode));
+        loaded.decrement_load();
+    }
+}
+
+/// A pair placed under a spec that states no estimate keeps a count of
+/// zero. Its decode call under a spec put in force since, one that matches
+/// by the estimate, reads the prompt as uncached whole, whatever the index
+/// holds: the call is decided under the first binding, whose one decode
+/// carries the label.
+#[test]
+fn a_pair_placed_under_no_estimate_is_estimated_whole_at_its_decode_call() {
+    let (engine, index) = over_an_index(gold_for_cold_prompts(1, false));
+    let lists = named::carrying([&[true], &[true, false]]);
+    let classes = lists.every();
+    let (prefill, loaded) = (lists.prefills[0].as_ref(), &lists.decodes[0]);
+    let held: Vec<u32> = (0..1_600).collect();
+    prompt_entry::stores(engine, &index, prefill, &held);
+    let request = asked(&lists, &classes, &held, true);
+    let mut placement = engine.place(&request).expect("a placement");
+    placement.sent(Side::Prefill);
+    let applied = engine.apply(gold_for_cold_prompts(2, true));
+    applied.expect("a number above the standing one");
+    loaded.increment_load();
+    assert_eq!(placement.decode_again(&request), Ok(()));
+    assert_eq!(lists.places(&placement), (0, 0));
+    loaded.decrement_load();
+}

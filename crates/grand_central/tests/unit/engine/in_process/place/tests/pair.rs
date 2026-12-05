@@ -1,6 +1,7 @@
 //! The cases of a request with a pair's two lists.
 
 mod budget;
+mod by_estimate;
 mod by_request;
 pub(super) mod canary;
 mod decode_again;
@@ -1304,6 +1305,13 @@ fn a_pairs_prefill_under_a_hash_index_counts_what_is_left_by_the_record() {
 /// there, and the key's next request follows that decode. The decode the
 /// request left is no pin of the key, though it is ready again and the
 /// lighter of the two by then.
+///
+/// So it is where the holder of the host's load guard says that it counts
+/// the request under no key (`counted` of zero). The decision reads its
+/// first decode's count by that word. The two claims are tied by the key
+/// that the pair's first decision read, which is the handle's own: tied by
+/// the guard's word, the first claim would stand, and the key's next
+/// request would follow the load to the decode the request left.
 #[test]
 fn a_decode_placed_again_on_another_decode_takes_the_keys_pin_with_it() {
     let mut document = PolicySpec::pair_presets("manual", "manual").expect("presets");
@@ -1313,38 +1321,42 @@ fn a_decode_placed_again_on_another_decode_takes_the_keys_pin_with_it() {
     let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
     rule.assignment = Assignment::MinLoad;
     document.bindings[0].sessions = Some(rule);
-    let engine = hosted(engine_of(&document));
-    // The first decode is the lighter: the key's first decision claims it.
-    let lists = Lists::of(1, 2);
-    lists.decodes[1].increment_load();
-    let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
-    let headers = [(MANUAL_SESSION_HEADER, "talk-moved")];
-    let keyed = PlaceRequest {
-        decode_again: true,
-        headers: &headers,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
-    };
-    let mut placement = engine.place(&keyed).expect("a placement");
-    assert_eq!(lists.places(&placement), (0, 0), "the lighter decode");
-    placement.sent(Side::Prefill);
-    lists.decodes[0].set_status(WorkerStatus::NotReady);
-    placement.decode_again(&keyed).expect("the other decode");
-    assert_eq!(lists.places(&placement), (0, 1), "the decode that is ready");
-    placement.sent(Side::Decode);
-    drop(placement);
-    // The key's next request, with the first decode ready again and the
-    // second one the busier: the load alone would take the first.
-    lists.decodes[0].set_status(WorkerStatus::Ready);
-    for _ in 0..8 {
+    for counted in [None, Some(0)] {
+        let engine = hosted(engine_of(&document));
+        // The first decode is the lighter: the key's first decision claims
+        // it.
+        let lists = Lists::of(1, 2);
         lists.decodes[1].increment_load();
+        let classes = lists.every();
+        let pair = lists.under(&classes, &Open);
+        let headers = [(MANUAL_SESSION_HEADER, "talk-moved")];
+        let keyed = PlaceRequest {
+            decode_again: true,
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+        };
+        let mut placement = engine.place(&keyed).expect("a placement");
+        assert_eq!(lists.places(&placement), (0, 0), "the lighter decode");
+        placement.sent(Side::Prefill);
+        lists.decodes[0].set_status(WorkerStatus::NotReady);
+        let taken = placement.decode_taken(&keyed, counted).map(|_| ());
+        assert_eq!(taken, Ok(()), "the other decode: {counted:?}");
+        assert_eq!(lists.places(&placement), (0, 1), "the decode that is ready");
+        placement.sent(Side::Decode);
+        drop(placement);
+        // The key's next request, with the first decode ready again and the
+        // second one the busier: the load alone would take the first.
+        lists.decodes[0].set_status(WorkerStatus::Ready);
+        for _ in 0..8 {
+            lists.decodes[1].increment_load();
+        }
+        let next = engine.place(&keyed).expect("a placement");
+        assert_eq!(
+            lists.places(&next),
+            (0, 1),
+            "the decode the key was served on: {counted:?}"
+        );
     }
-    let next = engine.place(&keyed).expect("a placement");
-    assert_eq!(
-        lists.places(&next),
-        (0, 1),
-        "the decode the key was served on"
-    );
 }
 
 /// A second decode call behind one that took no decode keeps the key's

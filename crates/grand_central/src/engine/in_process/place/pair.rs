@@ -330,6 +330,13 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     Ok(placement.map(|mut placement| {
         placement.routing_key = key;
         placement.decode_profile = Some(decode_label_under(engine, request, canary));
+        // Under a spec a binding of which matches by a request's estimated
+        // uncached tokens, the call's one count goes with the pair's lease:
+        // its decode decided again states that count and takes none. A
+        // pair under any other spec pays this one test of the spec's byte.
+        if engine.document.spec.engine().matches_by_estimate() {
+            placement.keep_held_blocks(call.held_taken());
+        }
         placement
     }))
 }

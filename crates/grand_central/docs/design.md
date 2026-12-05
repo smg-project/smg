@@ -305,10 +305,13 @@ It then takes a request where every field it states holds, and the first binding
 The estimate is matched under a host whose engine takes it: the placing calls do, and their sum says so (`StageRegistry::asking_by_placing_calls`).
 The call that places a request takes one estimate, where the request's facts are first stated (`Made::held_blocks`).
 It is the prompt's size less the deepest prefix that a worker of the request's list holds by the model's index of cache events (`overlap::deepest_held`).
+A pair's list is its prefill list: a prefill computes the prompt, and no decode is asked.
 The facts state that prefix as a count of blocks, in the two bytes they had spare, and the match reads the estimate off it (`RequestFacts::uncached_tokens`).
 The count is kept with the call's hashes of the prompt, so a match that found its binding by it finds that binding at every later statement of the request.
 A ticket that an admission holds the request on keeps the count too, in the engine's file of tickets, from its issue to its end (`Tickets::held_blocks`).
 The call that places the request again with its ticket states that count and asks no list, so it finds the binding whose admission issued the ticket.
+A pair's lease keeps the count while the pair's decode stands chosen (`DecisionGuard::held_blocks`).
+The decode decided again states that count and asks no list, so its decision finds the binding that the pair's first decision found.
 Such a document hashes every prompt whole, and none of its requests is picked or drawn ahead of its making.
 A tenant is compared by its fingerprint, and by its text where the request holds the text.
 A header is found by its place in `view.headers`.
@@ -5363,7 +5366,7 @@ The CPU and the bytes are a request's, with the controller's idle use taken off;
   a frame states the one list that the deciding profile's word reads, the routing key's own place or the places of the prompt's heads: that profile is the request's own binding's, or the one the request names;
   under a binding whose own profile places a routing key by its own text a named request's frame states that key's place alone, and the controller's own ring places a prompt named to `prefix_hash` there;
   under a host that lends its ring and makes its own requests the profiles one model's requests can be decided or asked by read a hash ring by one rule, and in every host so do the two sides of one `pd-pair` or `epd` binding and a canary beside its binding's own profile;
-  a match by the estimate (`match.uncached_tokens`) is built on a `single` binding, in a host that asks by the placing calls, off the model's index of cache events alone, beside an admission that holds requests too, whose ticket keeps the depth a request's estimate read to its turn, and is refused under `pd-pair` and `epd`, beside `override: allowed` and through a served controller, whose frames carry no estimate;
+  a match by the estimate (`match.uncached_tokens`) is built on a `single` and on a `pd-pair` binding, in a host that asks by the placing calls, off the model's index of cache events alone, a pair's over its prefill list, whose decode decided again states the count of the pair's first call, beside an admission that holds requests too, whose ticket keeps the depth a request's estimate read to its turn, and is refused under `epd`, beside `override: allowed` and through a served controller, whose frames carry no estimate;
   built under the `pd-pair` plan and the `epd` plan too, by any other of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, no side of the plan reads who holds a prompt, and a side reads a hash ring only where its binding names no canary;
   two bindings of either plan may name a decode profile each, beside a canary too, two `epd` bindings may name an encode profile each, and a binding of either plan may say `override: allowed`, a `pd-pair` binding beside a pair's canary too;
   two bindings of either plan may list labels of their own: each of a pair's decisions holds its sides to the labels of its request's own binding, and an encode request's holds its three lists to them;
