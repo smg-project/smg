@@ -181,6 +181,40 @@ fn a_jpeg_charges_the_coefficients_its_decode_reads_where_the_walk_reads_a_frame
     assert_eq!(charged(&bytes), PIXELS + 4 * 8 * 9 * 128);
 }
 
+/// libjpeg-turbo writes a frame of four components four bytes a pixel before
+/// it narrows them, so its pixels are charged four bytes each, whether the walk
+/// reads the frame or leaves the header to the decoder.
+#[test]
+fn a_jpeg_of_four_components_charges_four_bytes_a_pixel() {
+    let mut bytes = vec![
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x14, 0x08, 0x00, 0x40, 0x00, 0x40, 0x04,
+    ];
+    for id in 1..=4 {
+        bytes.extend_from_slice(&[id, 0x11, 0x00]);
+    }
+    bytes.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x0E, 0x04]);
+    for id in 1..=4 {
+        bytes.extend_from_slice(&[id, 0x00]);
+    }
+    bytes.extend_from_slice(&[0x00, 0x00, 0x00]);
+    let walked = walked_jpeg_header(&bytes).expect("walked");
+    assert_eq!(walked.size, Some((64, 64)));
+    assert_eq!(charged(&bytes), 64 * 64 * 4);
+    assert_eq!(
+        charged_capped(&bytes, Some(40)),
+        64 * 64 * 4 + 40 * 40 * 3 + 64 * 12
+    );
+
+    bytes.splice(
+        2..2,
+        [
+            0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F', 0xFF, 0xFE, 0x00, 0x04, b'x', b'x',
+        ],
+    );
+    assert_eq!(walked_jpeg_header(&bytes), None);
+    assert_eq!(charged(&bytes), 64 * 64 * 4 + 4 * 8 * 9 * 128);
+}
+
 /// Where the walk reads no frame of a narrow image, the charge still covers
 /// every block a frame of that size is padded to: here the progressive frame
 /// of [`header`] one pixel wide and 32768 high.
