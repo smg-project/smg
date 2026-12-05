@@ -29,7 +29,7 @@ The same line with other `--policy` values prints these profiles:
 | `consistent_hashing` | `consistent-hash` | `best` | The binding gains a `routing_key` block of four header sources. |
 
 Each profile keeps the same three filters: `healthy`, `not-overloaded` and `not-tried`.
-Each spec has one binding, which sends every model to its one profile.
+Each spec has one binding, which sends every request that takes one worker to its one profile, whatever its model.
 The other three values are `cache_aware`, which is the default, `prefix_hash` and `manual`.
 Print each to read its spec.
 

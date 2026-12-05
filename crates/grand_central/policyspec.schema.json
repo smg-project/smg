@@ -76,7 +76,7 @@
       "$ref": "#/$defs/PlansSpec"
     },
     "bindings": {
-      "description": "The bindings in order; the first match wins. Empty binds the first\nprofile to everything.",
+      "description": "The bindings in order; the first match wins. Empty binds the spec's one\nprofile to every request that takes one worker, and to no pair or\nencode request. A spec of several profiles needs bindings.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/BindingSpec"
