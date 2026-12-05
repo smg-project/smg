@@ -129,7 +129,7 @@ pub(super) fn run_engines(
                 && !tests.masked(cx)
                 && buf.keep_folded(tests, &resumed, candidates, cx) =>
         {
-            score_survivors::<true>(profile, index, &resumed, pool, candidates, buf, None)
+            score_survivors(profile, index, &resumed, pool, candidates, buf, None)
         }
         _ => run_single(profile, index, &resumed, pool, set, cx, buf),
     };

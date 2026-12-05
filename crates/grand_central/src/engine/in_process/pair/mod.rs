@@ -160,18 +160,22 @@ use super::{
     place::Made,
     signals, single, InProcess, Loaded, PoolMembers,
 };
+// What a decision's room holds ahead of its decision is the engine's own
+// value: a pair's decision is written into a room that its caller lends
+// ([`PairLists::decide_sides`]), and the engine's pair entry writes it.
+pub(super) use crate::engine::framework::undecided;
 use crate::{
     engine::{
         affinity_feed::Feed,
         decision::{
-            shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS, NO_STAGE, SUBSET_HINT,
+            shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS, SUBSET_HINT,
             TARGET_WORKER, WIRES,
         },
         decision_engine::{DecideOutcome, HeldDecision, HeldDecode, Leased, Request},
         demands::{Demands, UnmetDemand},
         framework::{
-            pair_classes::PartnerClasses, Engine, FollowsBy, Holding, Issuing, PairPools, Scratch,
-            ShedOver,
+            pair_classes::PartnerClasses, written, Engine, FollowsBy, Holding, Issuing, PairPools,
+            Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -577,8 +581,8 @@ impl<'a> Beside<'a> {
 ///
 /// The two sides and the request's demand come by reference. The pass
 /// keeps both where they stand for the road every other pair takes, and
-/// handed over by value each was copied for this call: 18 to 22
-/// instructions a labelled pair's decision, counted with Callgrind.
+/// handed over by value each was copied for this call: 19 instructions
+/// a labelled pair's decision, counted with Callgrind.
 #[cold]
 #[inline(never)]
 fn by_labels<'a>(
@@ -862,6 +866,7 @@ impl<'a> PairLists<'a> {
         // value.
         let mut decision = undecided();
         self.decide_over(engine, sides, loads, now, request, held, &mut decision);
+        debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
         decision
     }
 
@@ -1445,10 +1450,14 @@ impl<'a> PairLists<'a> {
             // The decision over the two columns of who holds the prompt, on
             // the scratch its road hands it. Each arm is the decision's own
             // call and nothing behind it: the room an entry lends for the
-            // sides' shadows is not asked for here.
+            // sides' shadows is not asked for here. A pair's first decision
+            // is written into the decision's own room by the engine's
+            // entry. A decode asked again answers a value, which is
+            // written there here.
             let over_columns = |scratch: &mut Scratch,
                                 prefill_column: &[AffinityFacts],
-                                decode_column: &[AffinityFacts]| {
+                                decode_column: &[AffinityFacts],
+                                room: &mut Decision| {
                 let pools = PairPools {
                     prefill_affinity: prefill_column,
                     decode_affinity: decode_column,
@@ -1458,13 +1467,14 @@ impl<'a> PairLists<'a> {
                 };
                 match held {
                     None => {
-                        let sides = (cx, stated.unwrap_or([cx, cx]));
-                        decide_records(engine, facts, sides, unmet, &prefill_facts, pools, scratch)
+                        let (sides, pool) = ((cx, stated.unwrap_or([cx, cx])), &prefill_facts);
+                        decide_records(engine, facts, sides, unmet, pool, pools, scratch, room);
                     }
                     Some(held) => {
                         let side = (cx, stated.map_or(cx, |[_, decodes]| decodes), unmet[1]);
                         let pool = &decode_facts;
-                        decide_decode_records(engine, facts, side, pool, pools, held, scratch)
+                        *room =
+                            decide_decode_records(engine, facts, side, pool, pools, held, scratch);
                     }
                 }
             };
@@ -1921,6 +1931,14 @@ pub(super) fn counted_as<'a>(
 /// candidate names the side of the list that holds no record, the
 /// prefills' first, and a side left nobody is the side its refusal names
 /// ([`Shed::side`](crate::engine::decision::Shed::side)).
+///
+/// The decision is written into `room`, which the caller lends, and the
+/// engine's pair entry writes it there ([`Engine::decide_pair_into`]).
+/// Answered as a value, it was copied once more on its way to the room.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a pair's records, each side's constraints, what keeps a side from them, and the room"
+)]
 fn decide_records(
     engine: &Engine,
     facts: &RequestFacts<'_>,
@@ -1929,13 +1947,16 @@ fn decide_records(
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
     scratch: &mut Scratch,
-) -> Decision {
+    room: &mut Decision,
+) {
     if pools.prefills.is_empty() || pools.decodes.is_empty() {
         let prefills = !pools.prefills.is_empty();
-        return engine.decide_over_an_empty_list(facts, pool, prefills, cx, scratch);
+        *room = engine.decide_over_an_empty_list(facts, pool, prefills, cx, scratch);
+        return;
     }
     if let Some((reason, stage)) = not_decided(cx) {
-        return shed(reason, stage, facts.seed, pool.generation);
+        *room = shed(reason, stage, facts.seed, pool.generation);
+        return;
     }
     // What keeps a side from its records: the prefills' first.
     if let Some(unmet) = prefills.or(decodes) {
@@ -1944,11 +1965,12 @@ fn decide_records(
         } else {
             PairSide::Decode
         };
-        return unmet.answer(side, facts.seed, pool.generation);
+        *room = unmet.answer(side, facts.seed, pool.generation);
+        return;
     }
     // Each side's set opens with its own places, under its own mask, where
     // a side states any, and else with the request's.
-    engine.decide_pair(facts, pool, pools, prefill_cx, decode_cx, scratch)
+    engine.decide_pair_into(facts, pool, pools, prefill_cx, decode_cx, scratch, room);
 }
 
 /// What a pair's first pick ([`PairLists::decide`]) issues, for a first
@@ -2412,16 +2434,8 @@ pub(super) fn decide<'p>(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, said, false,
         room,
     );
+    debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
     decision
-}
-
-/// What a decision's room holds ahead of its decision: a shed that no
-/// stage named. A pair's decision is written into a room that its caller
-/// lends ([`PairLists::decide_sides`]), so the room holds a value first.
-/// Each road of a decision writes its room, and nobody reads this value.
-#[inline(always)]
-pub(super) fn undecided() -> Decision {
-    shed(ShedReason::PolicyDeclined, NO_STAGE, 0, 0)
 }
 
 /// A pair's answer ahead of its decision: [`undecided`], with no lease.
@@ -2988,6 +3002,7 @@ pub(super) fn issued(
 ) {
     let (facts, later) = (&request.facts, request.constraints.decode_later);
     let decision = &outcome.decision;
+    debug_assert!(written(decision), "{UNWRITTEN_ROOM}");
     let issued = match held {
         // A shed writes no word that every pick shares.
         None => decision.pick().filter(|_| owed).and_then(|_| {
