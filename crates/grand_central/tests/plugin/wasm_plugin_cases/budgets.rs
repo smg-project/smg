@@ -129,6 +129,11 @@ fn the_decisions_budget_bounds_the_sum_of_its_calls() {
 /// fuel prices a fill by its size, and at this calibration the frame's fuel
 /// lasts seconds of them. The frame's bound on the clock ends the call, on
 /// the time its thread had the CPU, counted as the frame running out.
+///
+/// A held runner can carry that thread's clock past the case's bound, by a
+/// tick that comes late or a fill it slowed. The case's witness of such a
+/// runner is the decision's thread off the CPU a quarter of the frame: a try
+/// past the bound behind it says so and is made again, [`TRIES`] at most.
 #[test]
 fn a_bulk_memory_loop_meets_the_frames_bound_on_the_clock() {
     tried(a_bulk_memory_loop_meets_the_frames_bound_on_the_clock_in_a_try);
@@ -163,7 +168,8 @@ fn a_bulk_memory_loop_meets_the_frames_bound_on_the_clock_in_a_try(made: u32) ->
     // unread. A call of the decision the runner itself held is unread by
     // right, so the count is asserted where the decision kept its thread on
     // the CPU.
-    if off_the_cpu < std::time::Duration::from_micros(u64::from(FRAME_MICROS) / 4) {
+    let a_hold = std::time::Duration::from_micros(u64::from(FRAME_MICROS) / 4);
+    if off_the_cpu < a_hold {
         assert_eq!(
             stats.unread, 0,
             "a call its bound ended is never unread: {stats:?}"
@@ -182,6 +188,21 @@ fn a_bulk_memory_loop_meets_the_frames_bound_on_the_clock_in_a_try(made: u32) ->
     // case reads the clock the bound counts: on a starved runner the wall
     // clock reads more, by the share of the CPU the thread was given.
     let bound = std::time::Duration::from_micros(u64::from(FRAME_MICROS) * 20);
+    // A tick finds the bound, at the guest's next check, and the ticks come
+    // from the runtime's own thread: a runner that holds that thread, or
+    // slows a fill, lets this thread's clock run past the bound. The witness
+    // of such a runner is the one above, this thread off the CPU a quarter
+    // of the frame. A try past the bound behind it says so and is made
+    // again; past the bound with no witness it fails, and so does the last.
+    if had >= bound && off_the_cpu >= a_hold && made < TRIES {
+        made_again(
+            CASE,
+            &format!(
+                "the decision's thread was off the CPU {off_the_cpu:?} and had {had:?} on its own clock, the case's bound of {bound:?} or more"
+            ),
+        );
+        return false;
+    }
     assert!(
         had < bound,
         "the bound held: {had:?} on the clock it counts, for a {FRAME_MICROS} us frame"
