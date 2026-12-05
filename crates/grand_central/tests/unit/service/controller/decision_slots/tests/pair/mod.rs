@@ -5,6 +5,7 @@ use super::*;
 use crate::engine::decision::Target;
 
 mod decode;
+mod kept;
 
 /// The pair plan's document of the cases, as generation 1: a request of
 /// the prefill or the decode phase under one pair binding, each side by

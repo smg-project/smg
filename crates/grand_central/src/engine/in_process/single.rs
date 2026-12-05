@@ -172,6 +172,14 @@ pub(super) enum Ahead {
     /// over them and makes no request
     /// ([`Loaded::decide_bare`](super::Loaded::decide_bare)).
     Bare,
+    /// The request's place is a charged one: one pick's but for the charge
+    /// of its binding's admission ([`AloneAsks::Charged`]). Nothing was
+    /// picked. The call that places a request charges a request it states
+    /// itself and then picks ([`charged`]). Any other request is made, as
+    /// under [`Self::Made`]. It names no profile: a variant that carried
+    /// one cost every caller of the short path four or five instructions,
+    /// counted with Callgrind, so the charged road reads the word again.
+    Charged,
     /// The request is made and takes the whole pass ([`decide`]).
     Made,
 }
@@ -183,7 +191,10 @@ pub(super) enum Ahead {
 /// decided by one pick, a worker of the list is not dialed on a wire it
 /// states, or the pick's rule finds no eligible worker. That pass reads a
 /// request made ([`Ahead::Made`]), but at a place whose decision reads of
-/// a request its seed and the instant alone ([`Ahead::Bare`]). Its caller
+/// a request its seed and the instant alone ([`Ahead::Bare`]). At a
+/// charged place it picks nothing and says so ([`Ahead::Charged`]): the
+/// list's one word names such a place, and a request of any other place
+/// reads no word for it. Its caller
 /// asks no list's value for a request of another phase.
 ///
 /// The pick is the profile's picker's, for every plain request of a place
@@ -281,6 +292,8 @@ pub(super) fn alone_by(
         // No pick decides the place: its whole decision does, over the
         // request's bare facts where the caller holds them.
         AloneAsks::Bare => return Ahead::Bare,
+        // The charge comes ahead of the pick, and it is the caller's.
+        AloneAsks::Charged => return Ahead::Charged,
         // The rule's assignment decides a request with no key, and the
         // rule itself one that states a key: the maker says which this is.
         // The ring ranks no row for a request that states no key it
@@ -316,6 +329,15 @@ pub(super) fn alone_by(
 /// ([`PoolRecords::cut_at`]), and the profile whose pick it is. `None`
 /// where the place of `model` is no such place, and where the request is
 /// made for another cause, named below.
+///
+/// `CHARGED` says which labelled place it picks. Without it, one whose
+/// request is charged nothing: a place under a limit answers `None`,
+/// since the list keeps that place's word apart
+/// ([`PoolMembers::labelled_charged`]). With it, that place: its caller
+/// charged the request ahead of the pick
+/// ([`labelled_made`](super::place::labelled_made)). The two are two
+/// copies of one body, so the pick that is charged nothing tests nothing
+/// of the other's.
 ///
 /// The decision's pass asks it behind the short path ([`alone`]), where
 /// that path answered that the request is made ([`Ahead::Made`]), under a
@@ -370,7 +392,7 @@ pub(super) fn alone_by(
 /// request of a place that lists no label runs none of this.
 #[cold]
 #[inline(never)]
-pub(super) fn labelled(
+pub(super) fn labelled<const CHARGED: bool>(
     own: Loaded<'_, '_>,
     model: &str,
     plain: Plain,
@@ -384,7 +406,11 @@ pub(super) fn labelled(
         return None;
     }
     let spec = &own.document.spec;
-    let word = members.labelled(spec, model);
+    let word = if CHARGED {
+        members.labelled_charged(spec, model)
+    } else {
+        members.labelled(spec, model)
+    };
     let Some((profile, at, super::OwnPicker::Turns)) = word else {
         let (profile, at, _) = word?;
         return labelled_alone(own, members, profile, at);
@@ -418,6 +444,38 @@ fn labelled_alone(
         place: u32::try_from(position).ok()?,
         profile: profile.0,
         generation: spec.generation(),
+    })
+}
+
+/// The pick of a plain single request of a place whose binding asks
+/// nothing but the charge of its admission, which states a limit and no
+/// pressure line ([`Ahead::Charged`]): the place in `members` of the
+/// worker that the picker of `profile` picks, as the short path picks a
+/// place nothing stands in the way of ([`alone_by`]). No request is made:
+/// the pick reads no fact of one. Its caller charged the request ahead of
+/// it, as a whole decision is charged ahead.
+///
+/// `None` where the pick keeps nobody: the request is made, and its whole
+/// decision names its shed. The turn a rotation took of the list is then
+/// handed back, as the short path hands it back ([`Loaded::pick_ahead`]).
+///
+/// A pick leaves no record, so under a document that keeps a sample or
+/// takes a word on a lease the request is made, as before: the document's
+/// word is no, and this is not asked.
+pub(super) fn charged(
+    own: Loaded<'_, '_>,
+    profile: super::AloneProfile,
+    members: &PoolMembers,
+) -> Option<AlonePick> {
+    debug_assert!(
+        own.document.picks_charged && !own.document.leases_or_samples,
+        "asked under a document one pick decides a charged place of"
+    );
+    let position = own.pick_ahead(profile, members, |state| state.eligible())?;
+    Some(AlonePick {
+        place: u32::try_from(position).ok()?,
+        profile: profile.0,
+        generation: own.document.spec.generation(),
     })
 }
 
@@ -1421,22 +1479,25 @@ fn leased(
 /// ([`Loaded::decide_bare_at`]), which the engine's own call for a request
 /// alone asks: its answer goes into a placement and nowhere else.
 ///
-/// Under a document where a count of sends is all that takes a word of a
-/// lease, and that keeps no sample ([`InForce::owes_sends_alone`]), the
-/// pick is issued no lease: no id is taken, and nothing of the pick is
+/// Under a document where the counts of sends, with the lines of an
+/// admission where a binding turns one on, are all that take a word of a
+/// lease, and that keeps no sample ([`InForce::owes_sends_unadmitted`]),
+/// the pick is issued no lease: no id is taken, and nothing of the pick is
 /// told. A count reads of a single request's lease its dispatch alone, and
 /// of that the rank, the instant and the size. The placement states the
 /// three itself at its send
 /// ([`Placement::sent`](crate::tracking::Placement::sent)), by what the
 /// call that placed the request states of it (`place::owing`). Such a
 /// place's binding states no sessions rule, so the pick is the profile's
-/// own and its session table has no word for it.
+/// own and its session table has no word for it. It names no admission
+/// either: a request of it books nothing a line would end, and the lines
+/// take its send by its worker.
 ///
 /// Under any other document the decision is issued as every whole
 /// decision is. Either way it is written into `whole`, the room its
 /// caller keeps, once and with no later decode ([`issued_into`]).
 ///
-/// [`InForce::owes_sends_alone`]: super::document::InForce
+/// [`InForce::owes_sends_unadmitted`]: super::document::InForce
 #[inline(always)]
 pub(super) fn issued_bare(
     own: Loaded<'_, '_>,
@@ -1445,7 +1506,7 @@ pub(super) fn issued_bare(
     now: Instant,
     whole: &mut Option<(DecideOutcome, bool)>,
 ) {
-    if !own.document.owes_sends_alone {
+    if !own.document.owes_sends_unadmitted {
         return issued_into(own, decision, request, now, false, whole);
     }
     unleased(decision, false, whole);
@@ -1453,10 +1514,13 @@ pub(super) fn issued_bare(
 
 /// A decision written into `whole` beside `later` with no lease, where
 /// the placement it goes into owes its send: the one over a request's
-/// bare facts ([`issued_bare`]), and the one over the single request the
-/// engine's own call made ([`Loaded::placed_or`]), under a document where
-/// a count of sends is all that takes a word of a lease
-/// ([`InForce::owes_sends_alone`]). A request made states in its facts the
+/// bare facts ([`issued_bare`]), beside the lines of an admission too, and
+/// the one over the single request the engine's own call made
+/// ([`Loaded::placed_or`]), under a document where a count of sends is
+/// all that takes a word of a lease
+/// ([`InForce::owes_sends_alone`]). A limit's shed ahead of a charged pick
+/// is written here under any document (`place::charged_made`): a shed is
+/// issued no lease. A request made states in its facts the
 /// instant and the size its placement states at its send, which its lease
 /// would carry. The decision states what the worker holds, which a lease's
 /// dispatch reads of it: the placement keeps that share for its send, and

@@ -425,6 +425,7 @@ fn told(engine: &InProcess, heard: &Heard, unheard: u64) -> Vec<&'static str> {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
         now,
     );
@@ -464,6 +465,7 @@ fn the_stages_hear_a_singles_words_from_what_its_guard_lends() {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
         now,
     );
@@ -511,6 +513,7 @@ fn a_placement_says_a_singles_words_as_its_guard_says_them() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     let whole = || {
         let answer = answered(engine, &asks).whole();
@@ -781,6 +784,7 @@ fn an_encode_sides_end_through_a_placement_says_nothing() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     let words = || std::mem::take(&mut *heard.lock());
     assert_eq!(words(), [("issued", first.id, 0)]);
@@ -835,6 +839,7 @@ fn a_placement_under_no_lease_owes_nothing_and_says_nothing() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
 
     let pick = placed(engine, &Asks::of(request(), Some(&members)));

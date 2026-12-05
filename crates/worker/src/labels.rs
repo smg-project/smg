@@ -57,10 +57,9 @@ pub const GATEWAY_PIPELINE_PROCESSOR: &str = "smg";
 /// another wire and one with no such label process none.
 ///
 /// It is the rule for whoever states a worker's facts for a placement made
-/// elsewhere. A gateway's own selection reads a worker by the same rule,
-/// which its own file states too: the rule stands in two places, and this
-/// crate's case of it spells the label and the processor's name as that
-/// file does.
+/// elsewhere, and a gateway's own selection reads a worker by it too: the
+/// rule stands here alone. This crate's case of it spells the label and the
+/// processor's name as words, which holds the two constants to them.
 #[cfg(feature = "runtime")]
 pub fn accepts_media_refs(worker: &dyn Worker) -> bool {
     let spec = &worker.metadata().spec;
@@ -160,7 +159,7 @@ mod tests {
     /// them runs the gateway's pipeline.
     ///
     /// The rows spell the label and the processor's name as words,
-    /// `mm_processor` and `smg`: the words a gateway's own rule file states.
+    /// `mm_processor` and `smg`: the words a worker's server info carries.
     /// So the two constants of this module are held to them.
     #[cfg(feature = "runtime")]
     #[test]

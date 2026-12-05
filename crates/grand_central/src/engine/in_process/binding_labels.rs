@@ -333,10 +333,8 @@ impl InProcess {
         let spec = &own.document.spec;
         let mask = spec.engine().labels_for(model, phase)?;
         let records = own.members_of(list).records(spec, &own.clock);
-        // A request held to no place yet is held to the cut itself:
-        // nothing is written into the list handed.
-        let mut none = Vec::new();
-        Some(records.carrying_among(mask, None, &mut none).len())
+        // A request held to no place yet is held to the list's own cut.
+        Some(records.carrying(mask).len())
     }
 
     /// Whether the document in force places the request a host's route

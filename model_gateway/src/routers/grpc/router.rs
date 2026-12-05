@@ -117,11 +117,12 @@ impl GrpcRouter {
         // What can fail here is the operator's own setting, so the router
         // stops rather than coming up with media handling quietly switched
         // off and every media request failing later for no stated reason.
-        let mut multimodal = MultimodalComponents::new(
+        let mut multimodal = MultimodalComponents::with_shared_connector(
             ctx.multimodal_config_registry.clone(),
             ctx.router_config.mm_per_request_image_limit,
             ctx.router_config.multimodal_max_inflight_bytes,
             mm_settings(),
+            &ctx.media_connector,
         )
         .map_err(|e| format!("multimodal components: {e:#}"))?;
         multimodal.pixels_go_to = mode.pixels_go_to();

@@ -412,6 +412,7 @@ pub(crate) fn full() -> proto::DecideRequest {
             block_size: 25,
             client_key: 29,
             session_key_from_rid: true,
+            ring_positions: vec![30, 31],
         }),
         constraints: Some(proto::Constraints {
             excluded: vec![26, 27, 28],
@@ -420,6 +421,7 @@ pub(crate) fn full() -> proto::DecideRequest {
             subset_hint: Some(0),
         }),
         again: false,
+        holds_requests: true,
         ..Default::default()
     }
 }
@@ -524,6 +526,40 @@ fn a_frame_keeps_its_decode_later_bit_and_its_decode_of_id() {
     assert_eq!(said(false, last), (true, false, last, Phase::Decode));
 }
 
+/// The places a frame states on its gateway's ring are kept as they came,
+/// in their order, and none for a frame that states none. The longest
+/// list is 64 places, and a longer one is refused by the field's name.
+/// The frame's own facts state no place and no ring: the maker's caller
+/// lends the ring, and the maker states the places beside it.
+#[test]
+fn a_frame_keeps_the_places_it_states_on_a_ring_inside_their_range() {
+    use crate::service::protocol::frame_ranges::MAX_RING_POSITIONS;
+    let stating = |places: Vec<u64>| Checked::new(with(|facts| facts.ring_positions = places));
+    let kept = |places: Vec<u64>| {
+        let frame = stating(places).expect("a list inside its range");
+        frame.ring_places().to_vec()
+    };
+    assert_eq!(kept(Vec::new()), [0_u64; 0]);
+    assert_eq!(kept(vec![0xf73b_ad05_1bc2_1359]), [0xf73b_ad05_1bc2_1359]);
+    assert_eq!(kept(vec![u64::MAX, 0, 7]), [u64::MAX, 0, 7]);
+    let longest: Vec<u64> = (0..MAX_RING_POSITIONS as u64).collect();
+    assert_eq!(kept(longest.clone()), longest);
+    let longer = [longest, vec![64]].concat();
+    let refused = stating(longer).err();
+    assert_eq!(refused, Some(Refusal::OutOfRange("facts.ring_positions")));
+
+    let frame = Checked::new(full()).expect("a frame the record holds");
+    assert_eq!(frame.ring_places(), [30, 31]);
+    let mut lists = Lists::default();
+    let stated = made(
+        &frame,
+        &mut lists,
+        std::time::Duration::from_millis(2),
+        |facts, _| (facts.ring.is_some(), facts.ring_positions.to_vec()),
+    );
+    assert_eq!(stated, (false, Vec::new()), "a maker lent no ring");
+}
+
 /// The number a frame's request names its worker by is kept as it came:
 /// none for a frame that states none, the first worker's apart from
 /// none, and the widest number. It is kept whatever the frame's phase:
@@ -570,6 +606,28 @@ fn a_frame_keeps_the_profile_its_request_names_inside_its_range() {
     let longer = [longest, vec![b'n']].concat();
     let refused = naming(&longer).err();
     assert_eq!(refused, Some(Refusal::OutOfRange("named_profile")));
+}
+
+/// The size a frame states of its request's body is kept as it came
+/// (`DecideRequest.body_tokens`): zero for a frame that states none, as
+/// the frame of a host older than the field, and the widest size. It is
+/// kept whatever the frame's phase, and it is no word of the byte few
+/// frames say one of. The count the facts state for the prompt stands
+/// beside it as it came: no size is read for the other.
+#[test]
+fn a_frame_keeps_the_size_its_request_states_of_its_body() {
+    let said = |body_tokens: u32, phase: proto::Phase| {
+        let mut frame = with(|facts| facts.phase = phase.into());
+        frame.body_tokens = body_tokens;
+        let frame = Checked::new(frame).expect("no size is a field out of its range");
+        let count = frame.facts.prompt_tokens;
+        (frame.says_more(), frame.body_tokens(), count)
+    };
+    let single = proto::Phase::Single;
+    assert_eq!(said(0, single), (false, 0, 13));
+    assert_eq!(said(4_096, single), (false, 4_096, 13));
+    assert_eq!(said(7, proto::Phase::Prefill), (false, 7, 13));
+    assert_eq!(said(u32::MAX, single), (false, u32::MAX, 13));
 }
 
 /// A demand as a case's frame states it, each part a value of its own,
@@ -736,7 +794,8 @@ fn a_decode_of_zero_is_refused_by_its_field() {
 /// ticket has the number 0, and a frame that asks a lease's decode side
 /// holds none: each is refused by the field. A frame its stream says is of
 /// a gateway that takes no ticket reads as one that states none. That
-/// word is no rare one: every frame of an older session bears it.
+/// word is no rare one: every frame of an older session bears it. So
+/// does a frame that does not say that its host holds requests.
 #[test]
 fn a_frame_keeps_its_ticket_and_one_of_an_older_session_states_none() {
     let stated = |ticket: Option<u64>, of: Option<u64>| {
@@ -759,6 +818,14 @@ fn a_frame_keeps_its_ticket_and_one_of_an_older_session_states_none() {
 
     held.say_no_ticket();
     assert_eq!(said(&held), (false, None, false), "no rare word is left");
+
+    let mut unheld = full();
+    (unheld.ticket, unheld.holds_requests) = (Some(ticket), false);
+    let unheld = Checked::new(unheld).expect("a frame that states no hold");
+    assert_eq!(said(&unheld), (false, None, false), "its host holds none");
+    let mut out = full();
+    (out.ticket, out.holds_requests) = (Some(0), false);
+    assert_eq!(Checked::new(out).err(), out_of_range, "held to its range");
 }
 
 /// The full frame at `phase` with the items of an encode request: `keys`
@@ -1215,6 +1282,26 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
         );
         assert_eq!((trace, leases), (Some(wire_trace()), 0));
     }
+    // A limit's refusal that no retry helps: its name is written as it is,
+    // and its hint of zero as zero.
+    let limited = Decision::Shed(Shed {
+        reason: ShedReason::FlowLimit,
+        emptied_by: decision::ADMISSION_LIMIT,
+        retry_after_secs: 0,
+        wait_allowed: false,
+        side: None,
+        trace: traced(),
+    });
+    let (outcome, _, _) = carried(decided(Vec::new(), 1, &limited, None, None));
+    assert_eq!(
+        outcome,
+        Outcome::Shed(proto::Shed {
+            reason: proto::ShedReason::FlowLimit.into(),
+            emptied_by: decision::ADMISSION_LIMIT.to_owned(),
+            retry_after_secs: 0,
+            wait_allowed: false,
+        })
+    );
     let queue = Decision::Queue(Queue {
         ticket: 61,
         max_wait_micros: 62,

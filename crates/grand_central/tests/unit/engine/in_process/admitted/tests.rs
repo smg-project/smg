@@ -596,6 +596,141 @@ async fn the_lines_follow_the_snapshots_and_the_upkeep_of_the_engines_task() {
     task.abort();
 }
 
+/// A request that its binding's sessions rule places alone and keeps from
+/// the profile is told to no count of sends: the admissions' own count
+/// takes its send. So its line counts it from its dispatch on, and behind
+/// the restates of the engine's upkeep, until a report sampled behind the
+/// send states it.
+#[tokio::test(start_paused = true)]
+async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_line() {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 10 }]);
+    let mut document = admitting(stock("round_robin"), 1, lines);
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    let engine = hosted(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&queued(&[0, 0]));
+    engine.set_loads(channel);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    settle().await;
+    let talks = [("x-talk", "talk-1")];
+    let sent = || {
+        let request = PlaceRequest {
+            headers: &talks,
+            ..request(-100, 0, WorkerLists::Single(members.lent()))
+        };
+        let mut placement = engine.place(&request).expect("a placement");
+        placement.sent(Side::Single);
+        placement
+    };
+    let own_count_holds = || {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted();
+        admitted.expect("an admission is on").untold_holds()
+    };
+    // The key's first request is its profile's: a count of sends takes it.
+    let first = sent();
+    assert_eq!(lines_of(engine), [(1.0, 20.0, 2)]);
+    assert!(!own_count_holds(), "a send its stages hear of");
+    // Its next follows the pin: the rule places it alone.
+    let next = sent();
+    assert!(Arc::ptr_eq(&next.worker, &first.worker), "the pin");
+    assert!(own_count_holds(), "the admissions' own count took the send");
+    assert_eq!(lines_of(engine), [(2.0, 20.0, 2)], "at its dispatch");
+    // The upkeep restates the lines: each count states its send.
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(lines_of(engine), [(2.0, 20.0, 2)], "behind a restate");
+    // A report of each worker sampled behind the sends ends both.
+    feed.publish(&queued(&[0, 0]));
+    settle().await;
+    assert_eq!(lines_of(engine), [(0.0, 20.0, 2)], "ended by the reports");
+    drop((first, next));
+    task.abort();
+}
+
+/// A spec that drops the sessions rule keeps the sends that rule kept from
+/// the profile. The admissions' own count stands for a line that counts
+/// sends, whatever the bindings say, and the later engine goes on from the
+/// standing one's. So a kept send that no report states yet stays in its
+/// line behind the apply, and a pick the earlier spec kept is counted at
+/// its send behind the apply too.
+#[tokio::test(start_paused = true)]
+async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
+    let lines = || json!([{ "used": { "sent.requests": 1 }, "capacity": 10 }]);
+    let mut document = admitting(stock("round_robin"), 1, lines());
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    let engine = hosted(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&queued(&[0, 0]));
+    engine.set_loads(channel);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    settle().await;
+    let talks = [("x-talk", "talk-1")];
+    let placed = || {
+        let request = PlaceRequest {
+            headers: &talks,
+            ..request(-100, 0, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request).expect("a placement")
+    };
+    let own_count_holds = || {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted();
+        admitted.expect("an admission is on").untold_holds()
+    };
+    // The key's first request is its profile's. The next two follow the
+    // pin: the rule keeps both from the profile. One goes ahead of the
+    // apply, and one waits for its send.
+    let mut first = placed();
+    first.sent(Side::Single);
+    let mut before = placed();
+    before.sent(Side::Single);
+    let mut behind = placed();
+    assert!(Arc::ptr_eq(&behind.worker, &first.worker), "the pin");
+    assert_eq!(lines_of(engine), [(2.0, 20.0, 2)]);
+
+    // The later spec states no sessions rule.
+    let later = applied(&admitting(stock("round_robin"), 2, lines()));
+    engine
+        .apply(later)
+        .expect("a number above the standing one");
+    assert!(own_count_holds(), "the later engine went on from the count");
+    // A request of the later spec makes its lines: its stages place it,
+    // and under `log-only` it adds nothing ahead of its send.
+    let fresh = placed();
+    assert_eq!(
+        lines_of(engine),
+        [(2.0, 20.0, 2)],
+        "the kept send stands behind the apply"
+    );
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(lines_of(engine), [(2.0, 20.0, 2)], "and behind a restate");
+    // The pick the earlier spec kept goes: the count takes its send.
+    behind.sent(Side::Single);
+    assert_eq!(lines_of(engine), [(3.0, 20.0, 2)], "at its dispatch");
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(lines_of(engine), [(3.0, 20.0, 2)], "behind a restate");
+    // A report of each worker sampled behind the sends ends the three.
+    feed.publish(&queued(&[0, 0]));
+    settle().await;
+    assert_eq!(lines_of(engine), [(0.0, 20.0, 2)], "ended by the reports");
+    drop((first, before, behind, fresh));
+    task.abort();
+}
+
 /// A count is its admission's, by name: a later document that keeps the
 /// name goes on from the count, whatever else it changes. A document that
 /// names no admission tells no count. A name that comes back in a later
@@ -891,4 +1026,271 @@ fn a_send_that_no_lease_states_is_in_the_lines_of_the_document_in_force() {
     );
     judged.sent(Side::Single);
     assert_eq!(lines_of(engine), [(2.0, 200.0, 2)], "a dispatch beside it");
+}
+
+/// `document` with a binding of the model `plain` ahead of its own: a copy
+/// of its first binding that names no admission. A request of `plain` is
+/// then placed beside the admission every other model's binding names.
+fn beside_a_plain_model(mut document: PolicySpec) -> PolicySpec {
+    let mut plain = document.bindings[0].clone();
+    plain.admission = None;
+    "plain".clone_into(&mut plain.matcher.model);
+    document.bindings.insert(0, plain);
+    document
+}
+
+/// The place one pick decides for a request whose own binding names no
+/// admission holds no lease for the admission of another binding: it
+/// takes no id of the engine's counter, and its placement owes its send.
+/// That send is still counted by its worker. The line of the other
+/// binding's admission, whose pool the worker stands in, holds it at
+/// once, as it holds a dispatch. A request of the binding that names the
+/// admission keeps its lease.
+///
+/// A thread takes its ids in runs, so the counter moves at a thread's
+/// first lease of an engine and at no lease behind it: the two requests
+/// are placed ahead of every lease, and sent behind the request whose
+/// list staffs the lines.
+#[test]
+fn a_place_beside_another_bindings_admission_holds_no_lease_and_its_send_is_in_the_line() {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let document = beside_a_plain_model(admitting(stock("round_robin"), 1, lines));
+    let engine = hosted(&document);
+    assert!(engine.loaded().document.owes_sends_unadmitted);
+    assert!(!engine.loaded().document.owes_sends_alone);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = || WorkerLists::Single(members.lent());
+    let ids = || engine.leases.0.load(Ordering::Relaxed);
+    let before = ids();
+    // Two first attempts: one pick decides the place of each.
+    let plain = || {
+        let request = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of("plain", lists())
+        };
+        let placement = engine.place(&request).expect("a placement");
+        assert!(placement.owes_events(), "a send is owed");
+        placement
+    };
+    let mut early = [plain(), plain()];
+    assert_eq!(ids(), before, "neither takes an id");
+    // A request of the held band is judged: its list staffs the lines.
+    let mut judged = engine
+        .place(&request(-100, 0, lists()))
+        .expect("a placement");
+    assert!(ids() > before, "the admission's own binding is leased");
+    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
+    let mut sent = 0.0;
+    for placement in &mut early {
+        placement.sent(Side::Single);
+        sent += 1.0;
+        assert_eq!(lines_of(engine), [(sent, 200.0, 2)], "its worker's line");
+    }
+    judged.sent(Side::Single);
+    assert_eq!(
+        lines_of(engine),
+        [(3.0, 200.0, 2)],
+        "a dispatch beside them"
+    );
+}
+
+/// A decision made with no request built holds no lease beside another
+/// binding's admission either. The model with no admission is decided over
+/// its request's bare facts, by a draw of two rows: its placement takes no
+/// id of the engine's counter and owes its send, and the line of the other
+/// binding's admission holds that send at once, as it holds a dispatch. A
+/// request of the binding that names the admission keeps its lease.
+#[test]
+fn a_decision_over_bare_facts_beside_another_bindings_admission_holds_no_lease() {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let document = beside_a_plain_model(admitting(stock("power_of_two"), 1, lines));
+    let engine = hosted(&document);
+    let words = engine.loaded().document;
+    let owed = (words.owes_sends_unadmitted, words.owes_sends_alone);
+    assert_eq!(owed, (true, false), "beside an admission's lines");
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = || WorkerLists::Single(members.lent());
+    let ids = || engine.leases.0.load(Ordering::Relaxed);
+    let before = ids();
+    let plain = || {
+        let request = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of("plain", lists())
+        };
+        let placement = engine.place(&request).expect("a placement");
+        assert!(placement.owes_events(), "a send is owed");
+        placement
+    };
+    let mut early = [plain(), plain()];
+    assert_eq!(ids(), before, "neither takes an id");
+    // A request of the held band is judged: its list staffs the lines.
+    let mut judged = engine
+        .place(&request(-100, 0, lists()))
+        .expect("a placement");
+    assert!(ids() > before, "the admission's own binding is leased");
+    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
+    let mut sent = 0.0;
+    for placement in &mut early {
+        placement.sent(Side::Single);
+        sent += 1.0;
+        assert_eq!(lines_of(engine), [(sent, 200.0, 2)], "its worker's line");
+    }
+    judged.sent(Side::Single);
+    assert_eq!(
+        lines_of(engine),
+        [(3.0, 200.0, 2)],
+        "a dispatch beside them"
+    );
+}
+
+/// Under such a document the placing call asks a plain single request's
+/// place first, ahead of the request's maker: one pick decides the plain
+/// model's place, and the request of the admission's own binding is made.
+/// A plain request of the model with no admission is answered by that
+/// pick: the rotation's turns, each placement owing its send, and no
+/// judgment. A request of the admission's own binding has no pick by its
+/// list's word: it is asked its decision behind that word, and judged
+/// once. A plain request whose pick keeps nobody is asked its decision
+/// too, which sheds it as a decision asked first does. The admission's
+/// document alone names no place one pick decides, and asks a decision
+/// first.
+#[test]
+fn a_place_beside_another_bindings_admission_is_asked_ahead_of_its_maker() {
+    use crate::engine::{decision::ShedReason, in_process::document::SingleFirst, Unplaced};
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let alone = admitting(stock("round_robin"), 1, lines);
+    let first = hosted(&alone).in_force().single_first;
+    assert_eq!(first, SingleFirst::Decision, "no place one pick decides");
+    let engine = hosted(&beside_a_plain_model(alone));
+    assert_eq!(engine.in_force().single_first, SingleFirst::Owing);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = || WorkerLists::Single(members.lent());
+    let plain = || PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("plain", lists())
+    };
+    let mut went = [0_u64; 4];
+    for _ in 0..8 {
+        let placement = engine.place(&plain()).expect("a placement");
+        assert!(placement.owes_events(), "a send is owed");
+        let taken = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+        let at = list.iter().position(taken);
+        went[at.expect("a worker of the list")] += 1;
+    }
+    assert_eq!(went, [2; 4], "the rotation's turns");
+    assert_eq!(counted(engine, Some(-100)), (0, 0), "none is judged");
+    let judged = engine.place(&request(-100, 0, lists()));
+    assert!(judged.is_ok(), "the admission's own request is placed");
+    let (passed, would_hold) = counted(engine, Some(-100));
+    assert_eq!(passed + would_hold, 1, "one decision, one judgment");
+    // No worker is ready: the pick keeps nobody, and its decision sheds.
+    for worker in list.iter() {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let shed = Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "healthy",
+        retry_after_secs: 1,
+        side: None,
+    };
+    assert_eq!(engine.place(&plain()).err(), Some(shed));
+}
+
+/// A list whose first request is of the admission's own binding keeps the
+/// word that no pick decides that model's place. The call reads the kind
+/// of that word first, and asks each later request of the list its
+/// decision behind it, where the request's model is compared with the
+/// word's. A request of the admission's binding is decided and judged
+/// once, as the list's first was. A plain request of the model with no
+/// admission, lent the same list, is not the word's: the document answers
+/// it, one pick decides its place, and its placement owes its send. A
+/// request that states a route's rule is asked as under any document.
+#[test]
+fn a_list_whose_word_names_no_pick_is_asked_a_decision_by_that_words_model_alone() {
+    use crate::engine::in_process::document::SingleFirst;
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let document = beside_a_plain_model(admitting(stock("round_robin"), 1, lines));
+    let engine = hosted(&document);
+    assert_eq!(engine.in_force().single_first, SingleFirst::Owing);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = || WorkerLists::Single(members.lent());
+    // The list's first request is the admission's own: its word names no
+    // pick, and each request behind it is judged once.
+    for asked in 1..=3 {
+        let judged = engine.place(&request(-100, 0, lists()));
+        assert!(judged.is_ok(), "the admission's own request is placed");
+        let (passed, would_hold) = counted(engine, Some(-100));
+        assert_eq!(passed + would_hold, asked, "one judgment a request");
+    }
+    let plain = || PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("plain", lists())
+    };
+    let mut went = [0_u64; 4];
+    for _ in 0..8 {
+        let placement = engine.place(&plain()).expect("a placement");
+        assert!(placement.owes_events(), "a send is owed");
+        let taken = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+        let at = list.iter().position(taken);
+        went[at.expect("a worker of the list")] += 1;
+    }
+    assert_eq!(went, [2; 4], "the rotation's turns");
+    let (passed, would_hold) = counted(engine, Some(-100));
+    assert_eq!(passed + would_hold, 3, "no plain request is judged");
+    // A rule that takes every worker: its request is asked a decision.
+    let admits = |_: &dyn Worker| true;
+    let ruled = PlaceRequest {
+        admits: Some(&admits),
+        ..plain()
+    };
+    assert!(engine.place(&ruled).is_ok(), "a request that states a rule");
+}
+
+/// A route's rule that refuses the pick of such a place, under a picker
+/// that keeps no order. The request states a rule, so it is asked a
+/// decision first, and that decision's pass picks its place. The worker
+/// the rule refuses joins the ones the call missed, the rule is asked of
+/// the list, and the call's next ask is a whole decision among the workers
+/// the rule takes. That decision keeps its lease beside the admission. So
+/// the placement stands on a worker the rule takes, under a lease, and the
+/// line holds its one send: the refused pick owed none.
+#[test]
+fn a_rule_that_refuses_a_pick_beside_an_admission_is_answered_by_a_leased_decision() {
+    use crate::engine::records::worker_id;
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let document = beside_a_plain_model(admitting(stock("random"), 1, lines));
+    let engine = hosted(&document);
+    assert!(engine.loaded().document.owes_sends_unadmitted);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = || WorkerLists::Single(members.lent());
+    let ids = || engine.leases.0.load(Ordering::Relaxed);
+    // The rule refuses the first worker it is asked of, whichever the draw
+    // names, and takes every other.
+    let refused = OnceLock::new();
+    let admits = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        *refused.get_or_init(|| id) != id
+    };
+    let before = ids();
+    let ruled = PlaceRequest {
+        priority: -100,
+        admits: Some(&admits),
+        ..PlaceRequest::of("plain", lists())
+    };
+    let mut placement = engine.place(&ruled).expect("a placement");
+    let turned = refused.get().copied().expect("the rule was asked");
+    let taken = worker_id(placement.worker.as_ref());
+    assert_ne!(taken, turned, "a worker the rule takes");
+    assert!(ids() > before, "the decision behind the miss is leased");
+    // A request of the held band is judged: its list staffs the lines.
+    let judged = engine.place(&request(-100, 0, lists()));
+    assert!(judged.is_ok(), "the admission's own request is placed");
+    assert_eq!(lines_of(engine), [(0.0, 400.0, 4)]);
+    placement.sent(Side::Single);
+    assert_eq!(lines_of(engine), [(1.0, 400.0, 4)], "the one send");
 }

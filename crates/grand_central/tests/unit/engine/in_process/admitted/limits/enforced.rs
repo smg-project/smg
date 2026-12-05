@@ -131,6 +131,56 @@ fn a_request_over_a_whole_budget_is_shed_with_no_retry_under_each_stock_profile(
     }
 }
 
+/// A plain request that a limit in `enforce` refuses at a place one pick
+/// decides but for the charge is shed with no request made, and takes no
+/// turn of its list: the pick behind it is the rotation's next. A request
+/// that its host says it asks again is picked, and judged by no limit.
+///
+/// So it is beside a place of another kind, where the charge stands
+/// inside the decision's pass: the limit's shed is that decision's answer.
+#[test]
+fn a_request_that_a_limit_refuses_ahead_of_its_pick_takes_no_turn() {
+    let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
+    let alone = limiting(stock("round_robin"), 1, limits.clone());
+    refused_ahead(&alone, SingleFirst::Place);
+    refused_ahead(&mixed(limits), SingleFirst::Decision);
+}
+
+/// The requests of that case under `document`, whose call asks `first`.
+fn refused_ahead(document: &PolicySpec, first: SingleFirst) {
+    let engine = hosted(document);
+    assert_eq!(engine.in_force().single_first, first);
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = WorkerLists::Single(members.lent());
+    let turn = |request: &PlaceRequest<'_>| {
+        let placed = engine.place(request).expect("a placement");
+        let at = list
+            .iter()
+            .position(|worker| Arc::ptr_eq(worker, &placed.worker));
+        at.expect("a worker of the list")
+    };
+    let mut took = BTreeSet::from([0, 1].map(|_| turn(&asked(Some("a"), 0, lists))));
+    let refused = engine.place(&asked(Some("a"), 0, lists)).err();
+    let Some(Unplaced::Shed {
+        retry_after_secs, ..
+    }) = refused
+    else {
+        panic!("a request over the budget is shed");
+    };
+    assert_eq!(refused, Some(shed(retry_after_secs)));
+    assert_eq!(limits_of(engine), [([2, 1, 0, 0, 0], 1)]);
+    let own = engine.loaded().members_of(members.lent());
+    assert!(own.lines[0].get().is_none(), "no whole decision ran");
+    let again = PlaceRequest {
+        asked_again: true,
+        ..asked(Some("a"), 0, lists)
+    };
+    took.insert(turn(&again));
+    assert_eq!(took, BTreeSet::from([0, 1, 2]), "the third worker's turn");
+    assert_eq!(limits_of(engine), [([2, 1, 0, 0, 0], 1)]);
+}
+
 /// A pair over a budget in `enforce` is shed at its first decision, ahead
 /// of its two sides, and its shed names no side. A pair that states no
 /// tenant passes a limit by tenant uncounted, as a single request does.

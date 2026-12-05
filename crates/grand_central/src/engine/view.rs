@@ -612,6 +612,13 @@ pub struct AffinityRows<'a> {
 /// count is rounded to a block: a match that ends inside a block is larger
 /// than its whole blocks say.
 ///
+/// A host that holds no text names a request hashed by its text in its
+/// token tree, by the hashes of its windows, as a controller does. That
+/// match states bytes, and a reader cannot tell them from characters by
+/// the request alone. Under such a host both counts are of the hashed
+/// head its entry names: whole windows, and no more of the request than
+/// its host hashed.
+///
 /// A placement map a host lends names its rows by the same record: the
 /// head of the request whose live holders are named, and the request's
 /// size, both in tokens. Such a head is priced by its whole count
@@ -622,7 +629,7 @@ pub struct AffinityRows<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TreeMatch {
-    /// The request's leading tokens, or characters, the tree holds.
+    /// The request's leading tokens, characters or bytes the tree holds.
     pub matched: u32,
     /// The request's size, in the same unit.
     pub of: u32,
@@ -1297,18 +1304,36 @@ pub struct RequestFacts<'a> {
     /// The wire's request facts carry it to a controller, and a plugin's
     /// frame keeps `0` under every exposure.
     pub client_key: u64,
+    /// The request's own id handed [`Self::session_key`]: a `rid` source
+    /// of the binding's `routing_key` block, and no header. The prefix
+    /// form of a ring places no request by such a key. It names the
+    /// session alone: a sessions rule pins it, and the ring places the
+    /// request by its prompt, as one that carries no routing key. The
+    /// plain ring places by it as by any session key. The one call sets it
+    /// where it derives the key
+    /// ([`DerivedKey::source`](crate::document::DerivedKey)). An encode
+    /// item's facts state it as false: the key they carry is the item's
+    /// own. A gateway's frame states it to a controller, and a plugin's
+    /// frame states false. A frame of a host older than the field reads
+    /// false: under that host the prefix form places by any session key.
+    pub session_key_from_rid: bool,
     /// The hash ring the request's caller keeps of the model's workers,
     /// lent to this decision ([`LentRing`]): the ring stage places the
     /// request where this ring's walk reaches, and its own ring learns
     /// nothing of the decision. The rows of such a decision carry the ids
-    /// of their workers' addresses ([`WorkerId::from_address`]): a program
-    /// that states ids of its own lends none ([`FixedFacts::id`]). A caller
+    /// the ring's walk names its workers by ([`LentRing::walk_ids`]): the
+    /// ids of their addresses ([`WorkerId::from_address`]), or the ids a
+    /// program states of its own ([`FixedFacts::id`]) where its ring
+    /// answers with those. A caller
     /// that keeps rings lends one with every such request, an empty one
     /// for a model whose ring it has not built: a key its walk hands to no
     /// kept worker goes to the kept worker at the key's position modulo
     /// their count, and under the prefix form to the worker the stages
-    /// behind the ring take. `None` from a caller that keeps no ring, as a
-    /// controller: the stage places by its own. Both sides of a pair take
+    /// behind the ring take. `None` from a caller that keeps no ring: the
+    /// stage places by its own. A controller lends its own lay of its
+    /// gateways' ring, by the wire contract's recipe, to a request whose
+    /// frame states a place ([`Self::ring_positions`]), under a profile
+    /// that places a routing value by its own text. Both sides of a pair take
     /// the one ring, each over its own list: a side takes a worker of the
     /// ring only where its list keeps that worker, and a key no kept
     /// worker of the side takes goes by the same rule over that side's
@@ -1318,7 +1343,7 @@ pub struct RequestFacts<'a> {
     /// items ([`EncodeItems::ring`](crate::engine::EncodeItems::ring)),
     /// where the encode profile reads that ring and its lender places
     /// what it is asked. Every other item is placed by its own key on the
-    /// stage's ring. In-process only.
+    /// stage's ring. No frame carries a ring.
     pub ring: Option<&'a dyn LentRing>,
     /// Where the request stands on the lent ring, as its caller states it:
     /// the position of the value it is placed by ([`LentRing::position`]).
@@ -1336,7 +1361,13 @@ pub struct RequestFacts<'a> {
     /// the prefix form what the lender answers for each head
     /// ([`LentRing::head_position`]). Where a pair's decode side is stated
     /// places of its own ([`Self::decode_ring_positions`]) this is the
-    /// prefill side's list. In-process only: no frame carries it.
+    /// prefill side's list.
+    ///
+    /// A frame carries a routing value's own entry to a controller
+    /// (`RequestFacts.ring_positions` of the wire contract), where the
+    /// asking host's document places the request by that value's text. No
+    /// frame carries a head's entry: a controller's stage places a request
+    /// of the prefix form by its own ring. A plugin's frame carries none.
     pub ring_positions: &'a [u64],
     /// Where the request stands on the lent ring for a pair's decode side,
     /// where the pair's two sides read that ring by two words: one places
@@ -1353,19 +1384,6 @@ pub struct RequestFacts<'a> {
     /// [`Self::ring_positions`] and `None` here. In-process only: no
     /// frame carries it.
     pub decode_ring_positions: Option<&'a [u64]>,
-    /// The request's own id handed [`Self::session_key`]: a `rid` source
-    /// of the binding's `routing_key` block, and no header. The prefix
-    /// form of a ring places no request by such a key. It names the
-    /// session alone: a sessions rule pins it, and the ring places the
-    /// request by its prompt, as one that carries no routing key. The
-    /// plain ring places by it as by any session key. The one call sets it
-    /// where it derives the key
-    /// ([`DerivedKey::source`](crate::document::DerivedKey)). An encode
-    /// item's facts state it as false: the key they carry is the item's
-    /// own. A gateway's frame states it to a controller, and a plugin's
-    /// frame states false. A frame of a host older than the field reads
-    /// false: under that host the prefix form places by any session key.
-    pub session_key_from_rid: bool,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

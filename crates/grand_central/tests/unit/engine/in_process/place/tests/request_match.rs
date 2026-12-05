@@ -10,6 +10,7 @@ use crate::engine::{framework::InTheWay, view::fingerprint};
 
 mod keys;
 mod rings;
+mod second_ring;
 mod sessions;
 mod shadows;
 

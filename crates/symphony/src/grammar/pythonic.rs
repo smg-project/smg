@@ -5,8 +5,11 @@
 //!
 //! A call is the tool's name, `(`, its arguments and `)`. The arguments are `key=value` pairs in
 //! the schema's order, joined by `, `, each present when the schema requires it and otherwise
-//! optional, the comma between two present pairs only (the `schema` module's `joined`). A value
-//! follows the property's type in the dialect's spelling of a value, which is
+//! optional, the comma between two present pairs only (the `schema` module's `joined`), or, where
+//! those would pass its node bound and the same pairs as alternatives, any number of them (its
+//! `alternatives`), take fewer nodes (its `takes_alternatives`), those alternatives. A value
+//! follows the property's type in the dialect's spelling of a value,
+//! which is
 //! the template's: LFM2.5 writes Python, a string in either quote (`"Paris"`, `'Paris'`), a
 //! string `enum` as one of its values quoted the same way, a boolean as `True` or `False`, `null`
 //! as `None`; Olmo 3 writes every value through `tojson`, so JSON, a string in double quotes, an
@@ -23,7 +26,7 @@ use openai_protocol::common::Tool;
 use serde_json::{json, Value};
 
 use super::{
-    schema::{joined, keyword, shape, Definitions},
+    schema::{alternatives, joined, keyword, shape, takes_alternatives, Definitions},
     words, CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
@@ -197,8 +200,10 @@ fn arguments(parameters: &Value, values: Values) -> Grammar {
 }
 
 /// The pairs the tool's schema asks for, joined by `, `: every pair the schema requires, and
-/// each other pair optional, the comma between two present pairs only ([`joined`]). None where
-/// the schema has no properties.
+/// each other pair optional, the comma between two present pairs only ([`joined`]). Where the
+/// joined pairs would pass the node bound and the same pairs as alternatives, any number of
+/// them ([`alternatives`]), take fewer ([`takes_alternatives`] counts both first), the
+/// alternatives. None where the schema has no properties: the call then takes the open form.
 fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
     let properties = parameters
         .get("properties")
@@ -219,7 +224,15 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
             )
         })
         .collect();
-    Some(joined(&pairs, ", "))
+    let weights: Vec<(usize, bool)> = pairs
+        .iter()
+        .map(|(pair, required)| (pair.nodes(), *required))
+        .collect();
+    Some(if takes_alternatives(&weights) {
+        alternatives(&pairs, ", ")
+    } else {
+        joined(&pairs, ", ")
+    })
 }
 
 /// One pair: the key as the syntax writes it, and the value the property's schema pins. Where
@@ -277,17 +290,20 @@ fn pinned(schema: &Value, definitions: Definitions<'_>, values: Values) -> Optio
     }
     let string = move || match values {
         Values::Python => python_string(),
-        Values::Quoted | Values::QuotedStrings => quoted_string(),
+        Values::Quoted => quoted_string('"'),
+        Values::QuotedStrings { quote } => quoted_string(quote),
         Values::Json => json_string(),
     };
     Some(match shape(schema, definitions, string)? {
         ("boolean", _) => match values {
-            Values::Python | Values::Quoted | Values::QuotedStrings => words(&["True", "False"]),
+            Values::Python | Values::Quoted | Values::QuotedStrings { .. } => {
+                words(&["True", "False"])
+            }
             Values::Json => words(&["true", "false"]),
         },
         ("null", _) => Grammar::ConstString(
             match values {
-                Values::Python | Values::Quoted | Values::QuotedStrings => "None",
+                Values::Python | Values::Quoted | Values::QuotedStrings { .. } => "None",
                 Values::Json => "null",
             }
             .to_string(),
@@ -297,28 +313,46 @@ fn pinned(schema: &Value, definitions: Definitions<'_>, values: Values) -> Optio
 }
 
 /// An `enum` value as the dialect quotes it: in either quote under Python, each with its own
-/// escaping; under the quoted dialects the double-quoted form is the option as written, since
-/// the reader keeps the text between double quotes as it stands and decodes no escape there
-/// (a backslash is a character of the option, wherever it stands), and it is offered only when
-/// the option holds no double quote, the single-quoted form (a Python literal, escapes decoded)
-/// standing for every option; as the one JSON string under JSON.
+/// escaping; under the quoted dialects the form in the template's quote is the option as
+/// written ([`as_written_or_python`]); as the one JSON string under JSON.
 fn quoted(option: &str, values: Values) -> Vec<Grammar> {
     match values {
         Values::Python => vec![
             Grammar::ConstString(format!("\"{}\"", escape(option, '"'))),
             Grammar::ConstString(format!("'{}'", escape(option, '\''))),
         ],
-        Values::Quoted | Values::QuotedStrings => {
-            let mut forms = Vec::with_capacity(2);
-            if !option.contains('"') {
-                forms.push(Grammar::ConstString(format!("\"{option}\"")));
-            }
-            forms.push(Grammar::ConstString(format!("'{}'", escape(option, '\''))));
-            forms
-        }
+        Values::Quoted => as_written_or_python(option, '"'),
+        Values::QuotedStrings { quote } => as_written_or_python(option, quote),
         Values::Json => vec![Grammar::ConstString(
             Value::String(option.to_string()).to_string(),
         )],
+    }
+}
+
+/// An `enum` value under a quoted dialect whose template writes a string between `quote`: the
+/// option as written between that quote, since the reader keeps the text there as it stands and
+/// decodes no escape (a backslash is a character of the option, wherever it stands), offered
+/// only when the option holds no such quote; and the option as a Python literal in the other
+/// quote, escapes decoded, standing for every option.
+fn as_written_or_python(option: &str, quote: char) -> Vec<Grammar> {
+    let other = other_quote(quote);
+    let mut forms = Vec::with_capacity(2);
+    if !option.contains(quote) {
+        forms.push(Grammar::ConstString(format!("{quote}{option}{quote}")));
+    }
+    forms.push(Grammar::ConstString(format!(
+        "{other}{}{other}",
+        escape(option, other)
+    )));
+    forms
+}
+
+/// The quote of Python's two that is not `quote`.
+fn other_quote(quote: char) -> char {
+    if quote == '"' {
+        '\''
+    } else {
+        '"'
     }
 }
 
@@ -328,12 +362,15 @@ fn python_string() -> Grammar {
     Grammar::Regex(r#""([^"\\]|\\.)*"|'([^'\\]|\\.)*'"#.to_string())
 }
 
-/// A string under the quoted dialects: between double quotes any text but a double quote, as the
-/// reader takes it (no escape is decoded there, so none is written, and a backslash stands
-/// anywhere, right before the closing quote included); or a single-quoted Python string, which
-/// the reader decodes.
-fn quoted_string() -> Grammar {
-    Grammar::Regex(r#""[^"]*"|'([^'\\]|\\.)*'"#.to_string())
+/// A string under the quoted dialects: between the template's `quote` any text but that quote,
+/// as the reader takes it (no escape is decoded there, so none is written, and a backslash
+/// stands anywhere, right before the closing quote included); or a Python string in the other
+/// quote, which the reader decodes.
+fn quoted_string(quote: char) -> Grammar {
+    let other = other_quote(quote);
+    Grammar::Regex(format!(
+        r"{quote}[^{quote}]*{quote}|{other}([^{other}\\]|\\.)*{other}"
+    ))
 }
 
 /// A JSON string, as `tojson` writes one.
@@ -392,8 +429,120 @@ mod tests {
     use super::*;
     use crate::{
         formats,
+        grammar::schema::NODES,
         testing::{tool, weather_tools},
     };
+
+    #[test]
+    fn pairs_past_the_node_bound_take_their_own_alternatives() {
+        // `count` optional strings and no required one: the joined pairs fit the bound up to a
+        // count and take the same pairs as alternatives from the next one on, in a call and in a
+        // dict alike.
+        let schema = |count: usize| {
+            let properties: serde_json::Map<String, Value> = (0..count)
+                .map(|at| (format!("p{at}"), value!({"type": "string"})))
+                .collect();
+            value!({"type": "object", "properties": properties})
+        };
+        let own = |schema: &Value, keys: Keys| {
+            let definitions = Definitions::of(schema);
+            schema["properties"]
+                .as_object()
+                .expect("properties")
+                .iter()
+                .map(|(key, property)| {
+                    let pair = argument(key, property, definitions, Values::Python, keys);
+                    (pair, false)
+                })
+                .collect::<Vec<(Grammar, bool)>>()
+        };
+        let exact = |schema: &Value| joined(&own(schema, Keys::Keyword), ", ");
+        let past = (1..)
+            .find(|&count| exact(&schema(count)).nodes() > NODES)
+            .expect("a count past the bound");
+        assert_eq!(past, 37);
+        let under = schema(past - 1);
+        assert_eq!(
+            arguments(&under, Values::Python).to_json(),
+            exact(&under).to_json()
+        );
+        assert!(pairs(&under, Values::Python, Keys::Dict).is_some());
+        // Past the bound: every property stays callable, its value typed as under the bound, so
+        // a `)` inside a quoted string is the string's and does not end the call.
+        let grammar = arguments(&schema(past), Values::Python);
+        assert!(grammar.nodes() <= NODES, "{} nodes", grammar.nodes());
+        assert_eq!(
+            grammar.to_json(),
+            alternatives(&own(&schema(past), Keys::Keyword), ", ").to_json()
+        );
+        assert_ne!(grammar.to_json(), any_arguments().to_json());
+        assert_eq!(
+            pairs(&schema(past), Values::Python, Keys::Dict).map(|pairs| pairs.to_json()),
+            Some(alternatives(&own(&schema(past), Keys::Dict), ", ").to_json())
+        );
+    }
+
+    #[test]
+    fn one_heavy_required_pair_past_the_node_bound_stays_joined() {
+        // One required string of 2,100 words: joined, the pair passes the bound alone, and as
+        // alternatives it would stand twice, so it stays joined, in a call and in a dict alike,
+        // and a call still writes it, once.
+        let words: Vec<String> = (0..2_100).map(|at| format!("w{at}")).collect();
+        let schema = value!({
+            "type": "object",
+            "properties": {"code": {"type": "string", "enum": words}},
+            "required": ["code"],
+        });
+        let own = |keys: Keys| {
+            let definitions = Definitions::of(&schema);
+            let pair = argument(
+                "code",
+                &schema["properties"]["code"],
+                definitions,
+                Values::Python,
+                keys,
+            );
+            vec![(pair, true)]
+        };
+        let keyword = own(Keys::Keyword);
+        assert_eq!(joined(&keyword, ", ").nodes(), 4_204, "past the bound");
+        assert_eq!(alternatives(&keyword, ", ").nodes(), 8_413);
+        assert_eq!(
+            arguments(&schema, Values::Python).to_json(),
+            joined(&keyword, ", ").to_json()
+        );
+        assert_eq!(
+            pairs(&schema, Values::Python, Keys::Dict).map(|pairs| pairs.to_json()),
+            Some(joined(&own(Keys::Dict), ", ").to_json())
+        );
+    }
+
+    #[test]
+    fn a_pointer_that_names_nothing_past_the_node_bound_is_not_handed_on() {
+        let mut properties: serde_json::Map<String, Value> = (0..36)
+            .map(|at| (format!("p{at}"), value!({"type": "string"})))
+            .collect();
+        properties.insert("gone".to_string(), value!({"$ref": "#/$defs/Gone"}));
+        let schema = value!({"type": "object", "properties": properties});
+        let dict = pairs(&schema, Values::Python, Keys::Dict).expect("pairs");
+        // Past the bound: the pairs as alternatives, the pointer's value replaced as for every
+        // pair.
+        let definitions = Definitions::of(&schema);
+        let own: Vec<(Grammar, bool)> = schema["properties"]
+            .as_object()
+            .expect("properties")
+            .iter()
+            .map(|(key, property)| {
+                let pair = argument(key, property, definitions, Values::Python, Keys::Dict);
+                (pair, false)
+            })
+            .collect();
+        assert!(joined(&own, ", ").nodes() > NODES, "past the bound");
+        assert_eq!(dict.to_json(), alternatives(&own, ", ").to_json());
+        let written = dict.to_json().to_string();
+        assert!(written.contains("'gone': "), "{written}");
+        assert!(!written.contains("#/$defs/Gone"), "{written}");
+    }
 
     fn python_string_json() -> Value {
         value!({"type": "regex", "pattern": r#""([^"\\]|\\.)*"|'([^'\\]|\\.)*'"#})
@@ -777,7 +926,7 @@ mod tests {
             value!({"type": "null"}),
         ] {
             assert_eq!(
-                value(&schema, definitions, Values::QuotedStrings).to_json(),
+                value(&schema, definitions, Values::QuotedStrings { quote: '"' }).to_json(),
                 value(&schema, definitions, Values::Quoted).to_json(),
                 "{schema}"
             );
@@ -786,10 +935,37 @@ mod tests {
             value(
                 &value!({"type": "null"}),
                 definitions,
-                Values::QuotedStrings
+                Values::QuotedStrings { quote: '"' }
             )
             .to_json(),
             value!({"type": "const_string", "value": "None"})
+        );
+    }
+
+    /// The single-quoted spelling writes what its reader reads, the quoted dialect's rule with the
+    /// quotes the other way round: between single quotes the text as it stands, and an option
+    /// that holds a single quote only as a Python string between double quotes.
+    #[test]
+    fn the_single_quoted_spelling_writes_strings_as_its_reader_reads_them() {
+        let root = value!({});
+        let definitions = Definitions::of(&root);
+        let single = Values::QuotedStrings { quote: '\'' };
+        assert_eq!(
+            value(&value!({"enum": ["C:\\tmp"]}), definitions, single).to_json(),
+            value!({"type": "or", "elements": [
+                {"type": "const_string", "value": "'C:\\tmp'"},
+                {"type": "const_string", "value": "\"C:\\\\tmp\""},
+            ]})
+        );
+        assert_eq!(
+            value(&value!({"enum": ["it's"]}), definitions, single).to_json(),
+            value!({"type": "or", "elements": [
+                {"type": "const_string", "value": "\"it's\""},
+            ]})
+        );
+        assert_eq!(
+            value(&value!({"type": "string"}), definitions, single).to_json(),
+            value!({"type": "regex", "pattern": r#"'[^']*'|"([^"\\]|\\.)*""#})
         );
     }
 

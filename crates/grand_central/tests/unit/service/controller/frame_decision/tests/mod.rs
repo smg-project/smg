@@ -12,8 +12,11 @@
 //! - `demands`: a frame that states its request's hard demands;
 //! - `encode`: an encode request's frame;
 //! - `found`: a frame over workers a provider found;
+//! - `limits`: a frame under the limits of an admission that is on;
 //! - `named`: a frame whose request names its worker;
 //! - `profiles`: a frame whose request names its profile;
+//! - `ring`: a frame that states its request's place on its gateway's
+//!   ring, and an encode request whose keys carry their text;
 //! - `vetoes`: a veto where the worker list and the world disagree on a
 //!   worker's models;
 //! - `wildcard`: a frame that states the worker crate's wildcard for its
@@ -90,9 +93,11 @@ mod found;
 mod held;
 mod labelled;
 mod leaving;
+mod limits;
 mod named;
 mod pair;
 mod profiles;
+mod ring;
 mod sessions;
 mod single;
 mod vetoes;

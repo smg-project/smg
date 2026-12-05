@@ -10,7 +10,8 @@
 //!
 //! A whole `/generate` answer states its tokens on its request's end too,
 //! read by the tenant rate limiter's own reader ([`usage_from_body`]). A
-//! `/generate` stream is not read.
+//! `/generate` stream states the counts of each sample's last frame
+//! ([`SseUsageTracker::generate_frame`]).
 
 use std::sync::Arc;
 
@@ -37,9 +38,10 @@ pub(crate) const MESSAGES_ROUTE: &str = "/v1/messages";
 /// Its answers carry chat's `usage`. It is read for a request's end alone:
 /// the tenant metrics do not cover it.
 const COMPLETIONS_ROUTE: &str = "/v1/completions";
-/// Its whole answers report their counts in `meta_info`, an entry a
-/// sample. They are read for a request's end alone, by the tenant rate
-/// limiter's reader ([`generate_usage`]).
+/// Its answers report their counts in `meta_info`, an entry a sample. They
+/// are read for a request's end alone: a whole answer by the tenant rate
+/// limiter's reader ([`generate_usage`]), a stream by each sample's last
+/// frame ([`SseUsageTracker::generate_frame`]).
 const GENERATE_ROUTE: &str = "/generate";
 
 /// Bound buffered SSE line/event bytes so an oversized frame cannot bloat
@@ -56,7 +58,8 @@ pub(crate) fn is_usage_route(route: &str) -> bool {
 
 /// Whether the usage of an answer to `route` is read here: the tenant
 /// metrics' three routes and `/v1/completions`. A request's end takes its
-/// tokens on these four. The metrics' own routes stay [`is_usage_route`]'s.
+/// tokens on these four, and on `/generate` ([`end_reads`]). The metrics'
+/// own routes stay [`is_usage_route`]'s.
 fn reads_usage(route: &str) -> bool {
     is_usage_route(route) || route == COMPLETIONS_ROUTE
 }
@@ -77,19 +80,12 @@ pub(crate) fn end_takes(end: &RequestEnd, callers: &Callers) -> bool {
     !end.is_empty() && callers.limits_tokens()
 }
 
-/// Whether the request's `end` takes the tokens of a stream to `route`:
-/// [`end_takes`], and the route's usage is read here. Laid by force into a
-/// stream's observer, which is laid by force into its routes.
+/// Whether the request's `end` takes the tokens of an answer to `route`,
+/// whole or streamed: [`end_takes`], and the route's usage is read here or
+/// the route is `/generate`. Laid by force into a stream's observer and
+/// into [`read_whole`], which are laid by force into their routes.
 #[inline(always)]
 fn end_reads(route: &str, end: &RequestEnd, callers: &Callers) -> bool {
-    end_takes(end, callers) && reads_usage(route)
-}
-
-/// [`end_reads`] for a whole answer: `/generate`'s is read too, which no
-/// stream's is. Laid by force into [`read_whole`], which is laid by force
-/// into its routes.
-#[inline(always)]
-fn end_reads_whole(route: &str, end: &RequestEnd, callers: &Callers) -> bool {
     end_takes(end, callers) && (reads_usage(route) || route == GENERATE_ROUTE)
 }
 
@@ -200,8 +196,8 @@ impl InterruptedUsage {
 /// A whole answer's usage, read once for both of its readers. The tenant
 /// metrics record it for `target`, where the route holds one, as they did
 /// before a request's end read it. The request's `end` takes the answer's
-/// tokens under a spec that limits tokens ([`end_reads_whole`]): they are
-/// stated ahead of the end's report.
+/// tokens under a spec that limits tokens ([`end_reads`]): they are stated
+/// ahead of the end's report.
 ///
 /// `samples` is how many answers each prompt of the request gets, where the
 /// route read its request: a `/generate` answer is counted by it
@@ -223,7 +219,7 @@ pub(crate) fn read_whole(
     callers: &Callers,
     samples: Option<u32>,
 ) {
-    let stated = end_reads_whole(route, end, callers);
+    let stated = end_reads(route, end, callers);
     if target.is_some() || stated {
         read_for(route, body, target, end, stated, samples);
     }
@@ -495,6 +491,7 @@ impl SseUsageTracker {
         match self.route {
             MESSAGES_ROUTE => self.messages.finish(),
             CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE | RESPONSES_ROUTE => self.latest,
+            GENERATE_ROUTE => self.latest,
             _ => None,
         }
     }
@@ -703,8 +700,55 @@ impl SseUsageTracker {
                     _ => {}
                 }
             }
+            GENERATE_ROUTE => Self::generate_frame(latest, data),
             _ => {}
         }
+    }
+
+    /// Reads one frame of a `/generate` stream. Every frame carries its
+    /// sample's counts so far in `meta_info`, and a sample's last frame a
+    /// finish reason: that frame's two counts are the sample's, and no
+    /// other frame is read. A frame that states a null finish reason is
+    /// scanned past unparsed, as a frame without `usage` is on the other
+    /// routes. The scan runs from the frame's end, where `meta_info` stands
+    /// behind the frame's text.
+    ///
+    /// A stream of one prompt with one sample names no place in its frames,
+    /// and reports its prompt and its output. A frame of a batch or of
+    /// several samples names its place (`index`): such a stream reports the
+    /// sum of its outputs and no prompt, whichever of its samples end. Every
+    /// sample of a prompt repeats the prompt's count, and nobody here knows
+    /// how many of them share one. A second sample that ends takes the
+    /// first's prompt back too. A count that nobody stated corrects nothing.
+    fn generate_frame(latest: &mut Option<ReportedUsage>, data: &[u8]) {
+        #[derive(Deserialize)]
+        struct Frame {
+            index: Option<serde::de::IgnoredAny>,
+            meta_info: Counts,
+        }
+        #[derive(Deserialize)]
+        struct Counts {
+            finish_reason: Option<serde::de::IgnoredAny>,
+            prompt_tokens: u64,
+            completion_tokens: u64,
+        }
+        if memchr::memmem::rfind(data, b"\"finish_reason\":null").is_some() {
+            return;
+        }
+        let Ok(Frame { index, meta_info }) = serde_json::from_slice::<Frame>(data) else {
+            return;
+        };
+        if meta_info.finish_reason.is_none() {
+            return;
+        }
+        let alone = index.is_none() && latest.is_none();
+        let outputs = latest.map_or(0, |ended| ended.output_tokens);
+        *latest = Some(ReportedUsage {
+            input_tokens: if alone { meta_info.prompt_tokens } else { 0 },
+            output_tokens: outputs.saturating_add(meta_info.completion_tokens),
+            cached_tokens: None,
+            cache_write_tokens: None,
+        });
     }
 }
 

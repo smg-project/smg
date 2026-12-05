@@ -119,8 +119,9 @@ fn a_models_requests_can_be_held_where_a_binding_they_can_take_lists_a_label() {
 /// word answers the binding and the profile that the lookup by the
 /// request's own facts answers. So it is under a document of more
 /// bindings that name an id than the engine walks. A request no binding
-/// takes has no place, and under a document the engine walks no request
-/// has one.
+/// takes is lent the place past the last binding, which names none: its
+/// decision is declined by the word, with no lookup. Under a document the
+/// engine walks no request has a place.
 ///
 /// The word stands for the very facts it was stated for, under the engine
 /// that stated it, for the span of its statement. A copy of the facts
@@ -200,8 +201,18 @@ fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
         model: "other-1",
         ..RequestFacts::default()
     };
+    // The lookup's miss is lent too: the place past the last binding names
+    // none, and the decision it is stated for is declined by the binding
+    // with no lookup of its own.
     let (held, at) = sized.labels_lent(&stray);
-    assert!(held == 0 && at.is_none(), "no binding takes it");
+    assert_eq!((held, at), (0, Some(2)), "no binding takes it");
+    Engine::resolved_how();
+    let lending = sized.lend_binding(&stray, 2);
+    assert!(sized.resolve_lent(&stray).is_none(), "declined by the word");
+    assert_eq!(Engine::resolved_how(), (1, 0), "and no lookup ran");
+    drop(lending);
+    assert!(sized.resolve_lent(&stray).is_none(), "by its own lookup");
+    assert_eq!(Engine::resolved_how(), (0, 1), "which ran");
 
     let walked = engine_of(r#"{"match":{"model":"*","labels":["zone"]},"profile":"turns"}"#);
     let (held, at) = walked.labels_lent(&of(8));
@@ -244,6 +255,10 @@ fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
     );
     assert!(checked(&listed).is_ok());
 
+    let request = RequestFacts {
+        model: "m",
+        ..RequestFacts::default()
+    };
     let sides = [(r#""pd-pair""#, ""), (r#""epd""#, r#""encode":"turns","#)];
     for (plan, encode) in sides {
         let several = document(&format!(
@@ -253,13 +268,13 @@ fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
         let unheld = (field.clone(), "the label matcher");
         assert_eq!(not_in_build(several.validate()), unheld, "{plan}");
         let engine = checked(&several).expect("the plan takes the field");
-        let held = (engine.labels_at(0), engine.pair_labels("m"));
-        assert_eq!(held, (0b010, 0b010), "{plan}");
+        let pair = engine.pair_labels_lent(&request, &mut None);
+        assert_eq!((engine.labels_at(0), pair), (0b010, 0b010), "{plan}");
         assert!(engine.holds_labels_for("m", Phase::Prefill), "{plan}");
     }
     // A model no pair binding takes is held to no mask as a pair.
     let single = engine_of(r#"{"match":{"model":"*","labels":["zone"]},"profile":"turns"}"#);
-    assert_eq!(single.pair_labels("m"), 0);
+    assert_eq!(single.pair_labels_lent(&request, &mut None), 0);
 }
 
 /// One pick is made over every worker its caller hands, and a labelled
@@ -298,7 +313,7 @@ fn the_place_of_a_labelled_binding_is_not_one_picks() {
     assert!(engine.alone_for("gold-1", Phase::Single).is_none());
     let labelled = |engine: &Engine, model| {
         let place = engine.labelled_for(model, Phase::Single);
-        place.map(|(_, at, _)| at)
+        place.map(|(_, at, _, _)| at)
     };
     assert_eq!(labelled(&engine, "gold-1"), Some(0));
 
@@ -392,7 +407,7 @@ fn a_labelled_place_is_one_picks_by_the_kind_its_builder_says() {
             };
             assert_eq!(in_the_way, Some(InTheWay::Labels), "{name}");
             let place = engine.labelled_for(&model, Phase::Single);
-            place.map(|(_, _, by)| by)
+            place.map(|(_, _, by, _)| by)
         })
     };
     assert_eq!(kinds(&engine), [None; 5], "an engine built in code");

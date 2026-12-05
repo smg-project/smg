@@ -169,10 +169,12 @@ pub struct EncodeItems<'a> {
     ///
     /// A key with no text states no place, and neither does one whose
     /// lender places no head: the stage's own ring places it by its
-    /// fingerprint, as with `None`. A controller is lent none. The one
-    /// call for a request writes here the ring that request states,
-    /// whatever its caller put: through that call a value stated here is
-    /// not read. In-process only.
+    /// fingerprint, as with `None`. A controller lends its own lay of its
+    /// gateways' ring, by the wire contract's recipe, under a profile that
+    /// places a key by its own text: a frame carries the keys' text, and
+    /// no ring. The one call for a request writes here the ring that
+    /// request states, whatever its caller put: through that call a value
+    /// stated here is not read.
     pub ring: Option<&'a dyn LentRing>,
 }
 
@@ -1445,7 +1447,9 @@ impl Engine {
         // one, as the pair's is below ([`Self::decide_pair`]): one binding
         // names the encode profile and both sides of the pair. Its word
         // for a pool the overload veto empties is kept from the same
-        // lookup, for the encoders below.
+        // lookup, for the encoders below. A pass that found the binding
+        // ahead of the labels' road lends it to this lookup and to the
+        // pair's ([`Self::prefill_entry_of`]).
         //
         // The binding's canary may name an encode profile of its own. It
         // is asked here, of the request's own facts, as the pair's
@@ -1454,7 +1458,7 @@ impl Engine {
         // runs the canary's encode profile through the whole pass, and
         // every other the binding's own.
         let epd = self
-            .entry_of(facts, Phase::Prefill)
+            .prefill_entry_of(facts)
             .and_then(|entry| match entry.binding.plan {
                 Plan::Epd { encode } => {
                     let canary = entry.canary.as_ref();

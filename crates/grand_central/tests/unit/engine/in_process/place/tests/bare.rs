@@ -126,6 +126,14 @@ pub(super) fn stated<'a>(members: &'a PublishedList, prompt: Prompt<'a>) -> Plac
     }
 }
 
+/// A prompt of `tokens`.
+pub(super) fn of_tokens(tokens: &[u32]) -> Prompt<'_> {
+    Prompt {
+        tokens: Some(tokens),
+        ..Prompt::NONE
+    }
+}
+
 /// A plain request of a place whose stages say they read of a request its
 /// seed and the instant alone is decided with no request made: its stages
 /// are handed the bare facts, in which a fact the request states stands at

@@ -32,11 +32,17 @@
 //! prefill, at the pair's first decision, or at its decode call. So the
 //! decodes' part of a pair ends behind that decision
 //! ([`Booking::keep_pair`]) or that call ([`decode_taken`]), and only a
-//! decode that stands chosen books on to its send. A request the decision
-//! places nowhere ends its booking at once, and so does a side no count of
-//! sends takes the dispatch of. A sessions rule that keeps its picks from
-//! the profile would make such a side: the validator refuses that rule
-//! beside an admission that is on, so no request of this build meets one.
+//! decode that stands chosen books on to its send. A decode call that
+//! takes no decode leaves the pair as it stood, its decode chosen again,
+//! and its part stands on the decodes' lines again
+//! ([`decode_stands_again`]). A request the decision places nowhere ends
+//! its booking at once. A side its sessions rule keeps
+//! from the profile is in no profile's count of sends: the admissions' own
+//! count takes its send at its dispatch, a decode's too, and its part
+//! books on to that dispatch ([`Booking::keep`]). Such a decode that was
+//! issued, with its prefill or by its decode call ([`decode_kept`]), goes
+//! at its own instant: its prefill's end leaves its part, and so does the
+//! release of a prefill that never went. Its send or its release ends it.
 //!
 //! **Who is asked.** A document one of whose admissions keeps a booking
 //! sends a made single request here behind the judge every admission's
@@ -95,8 +101,10 @@ use crate::{
 
 /// What a request's host says of the admission step beside the request.
 /// A host's own process says it by its placing call ([`Self::own`]). A
-/// controller says it of each ask of a gateway, at its own entry
-/// ([`Loaded::decide_without_lease_beside`]).
+/// controller says it of each ask of a gateway, at its own entries: a
+/// single request's and a pair's
+/// ([`Loaded::decide_without_lease_beside`]), and an encode request's
+/// ([`Loaded::decide_encode_without_lease`]), whose word bears no ticket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Asker {
     /// The number of the ticket the request hands back.
@@ -112,13 +120,20 @@ pub(crate) struct Asker {
     pub(crate) holds: bool,
     /// The gateway whose request it is ([`Asked::gateway`]).
     pub(crate) gateway: GatewayId,
+    /// The size of the request's body in tokens, as a controller's ask
+    /// states it (`DecideRequest.body_tokens`): what a limit of tokens
+    /// charges the request ([`super::admitted::charge`]). Zero where the
+    /// ask states none.
+    pub(crate) body_tokens: u32,
 }
 
 impl Asker {
     /// A host's own process: the ticket its placing call `carried`, a
     /// number under the host's own word, and a host that holds. A spec
     /// whose admission holds requests is refused for a host that does not
-    /// say so, so the step asks no second time.
+    /// say so, so the step asks no second time. It states no size here:
+    /// the limits' step reads a host's own off its placing call
+    /// ([`body_tokens`](super::place::body_tokens)).
     pub(crate) fn own(carried: Option<Ticket>) -> Self {
         Self {
             ticket: carried.map(|ticket| ticket.id),
@@ -126,6 +141,7 @@ impl Asker {
             minted_under: LeaseId::OWN,
             holds: true,
             gateway: GatewayId::LOCAL,
+            body_tokens: 0,
         }
     }
 }
@@ -179,17 +195,28 @@ impl Drop for Booking<'_> {
 impl Booking<'_> {
     /// Keeps the booking behind `decision`, under `key`, or ends it:
     /// `later` are the pools whose send a count takes behind this
-    /// decision. It is kept on the pools of `later` whose side's dispatch
-    /// a count of sends takes ([`lease_events::stages_hear`]): the pick
+    /// decision. It is kept on the pools of `later`, and on the pool of a
+    /// side its sessions rule keeps from the profile
+    /// ([`lease_events::stages_hear`]), whose send the admissions' own
+    /// count takes at its dispatch: the pick
     /// then bears the word ([`Targets::book`]), and the words of its lease
-    /// end the booking. Every other pool ends here, and so does the whole
-    /// booking of a decision that picks no worker, of a pick that takes no
-    /// word, and of a key that keeps a booking already.
+    /// end the booking. A kept decode issued with its prefill goes at its
+    /// own instant: its part stays past its prefill's end
+    /// ([`Admitted::books_to_send`]). Every other pool ends here, and so
+    /// does the whole booking of a decision that picks no worker, of a
+    /// pick that takes no word, and of a key that keeps a booking already.
     ///
     /// [`Targets::book`]: crate::engine::decision::Targets::book
+    /// [`Admitted::books_to_send`]: crate::engine::framework::admission::Admitted::books_to_send
     fn keep(mut self, own: Loaded<'_, '_>, later: u8, key: Key, decision: &mut Decision) {
+        // A side its sessions rule keeps from the profile is counted at
+        // its dispatch, by the admissions' own count: a decode's too,
+        // which no issue counted. Its pool books on to that dispatch,
+        // whatever `later` says of it.
+        let pools = self.pools;
         let hears = |side, pool| {
-            if later & pool != 0 && lease_events::stages_hear(decision, side) {
+            let kept = pools & pool != 0 && !lease_events::stages_hear(decision, side);
+            if later & pool != 0 || kept {
                 pool
             } else {
                 0
@@ -201,6 +228,10 @@ impl Booking<'_> {
             Side::Prefill
         };
         let heard = hears(side, FIRST) | hears(Side::Decode, DECODES);
+        // A decode issued with its prefill books on as a kept side alone
+        // does: to its own send, past its prefill's end. One that stands
+        // chosen (`later`) leaves with its prefill.
+        let to_send = heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
             if heard != 0 && admitted.record(key, self.lines, self.part, heard) {
@@ -210,6 +241,8 @@ impl Booking<'_> {
                     // A pick that takes no word tells no end: its record
                     // goes, and the pools it kept end with it.
                     admitted.unbook(key, heard);
+                } else if to_send {
+                    admitted.books_to_send(key);
                 }
             }
         }
@@ -224,6 +257,8 @@ impl Booking<'_> {
     /// the decode was issued with its prefill: a count of sends took it at
     /// that issue. It books on where the request sends its decode `later`:
     /// that decode stands chosen.
+    /// A decode its sessions rule keeps from the profile books on too: no
+    /// issue counted it ([`Self::keep`]).
     pub(super) fn keep_pair(self, own: Loaded<'_, '_>, later: bool, of: &mut DecideOutcome) {
         let on = if later { FIRST | DECODES } else { FIRST };
         if let Some(key) = of
@@ -249,8 +284,12 @@ impl Booking<'_> {
 
 /// The admission step of the request `facts` state under `lines`, the
 /// lines of an admission that holds its band, in either mode, ahead of
-/// its decision: `booked_on` are the pools its part books, a single
-/// request's one or a pair's prefills and decodes. `late` is the request
+/// its decision: `road` are the pools of its road, a single
+/// request's one or a pair's prefills and decodes, with the encoders'
+/// beside those for a request with an item
+/// ([`ENCODERS`](crate::engine::framework::admission::ENCODERS)). Its part
+/// books on the first two alone: no request books on a line of the
+/// encoders. `late` is the request
 /// as the engine's own call made it, which names the ticket its host
 /// hands back with it ([`Made::ticket`]). `asker` is what a controller
 /// says beside the request: the ticket it hands back, the word a new
@@ -276,13 +315,16 @@ impl Booking<'_> {
 /// Under `log-only` the same judgment counts and holds nothing. A request
 /// that does not pass is counted `would-hold` and decided at once, with
 /// no part booked: no ticket is issued, and none is taken back. At a pool
-/// that holds no worker it passes with nothing booked, as the file of
-/// tickets answers it under `enforce` ([`Lines::unstaffed`]). An
+/// of its road that holds no worker it passes with nothing booked, as the
+/// file of tickets answers it under `enforce`
+/// ([`Lines::unstaffed_on`]): its decision sheds it there. A pool off its
+/// road sheds it nowhere, so a request with no item does not pass by the
+/// encoders' pool. An
 /// admission that keeps no booking judges the part by the booking's own
 /// rule and books nothing ([`Lines::fits`]).
 ///
 /// `keeps` is the admission's own word ([`Hold::keeps`]), as the caller
-/// read it: each of the four callers stands on one side of it. The step
+/// read it: each caller stands on one side of it. The step
 /// is in line there, so each holds the road of its side alone: one step
 /// in the source. The judge of an admission that keeps no booking runs
 /// the judgment and the count, and a road that keeps a booking holds no
@@ -299,7 +341,7 @@ pub(super) fn step<'m>(
     own: Loaded<'_, '_>,
     lines: &'m Arc<Lines>,
     facts: &RequestFacts<'_>,
-    booked_on: u8,
+    road: u8,
     late: Option<&Made<'_, '_>>,
     asker: Option<&Asker>,
     now: Instant,
@@ -324,6 +366,9 @@ pub(super) fn step<'m>(
     }
     .filter(|_| enforce);
     let part = Part::of(facts);
+    // The pools its part books, of those of its road: no request books on
+    // a line of the encoders.
+    let booked_on = road & (FIRST | DECODES);
     // No line is crossed and no ticket waits: the request books its part
     // where it fits, and takes no lock. An admission that keeps no booking
     // is judged by the booking's own rule, and writes no sum.
@@ -337,8 +382,8 @@ pub(super) fn step<'m>(
         // No ticket under `log-only`: the count says what the file of
         // tickets would answer, and the request is decided at once. That
         // file passes a request at a pool that holds no worker, with
-        // nothing booked.
-        if lines.unstaffed() {
+        // nothing booked. The pool is one of the request's own road.
+        if lines.unstaffed_on(road) {
             return passed(lines, facts, true, None);
         }
         lines.count(facts.priority, Judged::WouldHold);
@@ -424,6 +469,10 @@ fn filed<'m>(
         }))
     };
     match own.tickets.admit(&asked, &**lines, own.document, now) {
+        // A new arrival's pass is counted, whatever ticket it stated.
+        tickets::Admitted::Arrived { booked } => passed(lines, facts, true, booked),
+        // A turn's pass is its ticket's, and so is the pass of an earlier
+        // document's request that states one.
         tickets::Admitted::Passed { booked } => {
             passed(lines, facts, asker.ticket.is_none(), booked)
         }
@@ -522,17 +571,53 @@ pub(super) fn pair<'m>(
     }
 }
 
-/// Behind a decode call that issued the side of a pair: the pair's
-/// booking ends on the decodes' lines. `first` is the decision the pair
-/// holds and `lease` the lease it was issued, as the call's host lends
-/// them. A count of sends took the decode at that issue, and its
-/// dispatch counts no more.
+/// Behind a decode call that issued the side of a pair, where the side's
+/// stages hear of it: the pair's booking ends on the decodes' lines.
+/// `first` is the decision the pair holds and `lease` the lease it was
+/// issued, as the call's host lends them. A count of sends took the
+/// decode at that issue, and its dispatch counts no more. The record of
+/// the booking stays until the pair's next word: the call may take no
+/// decode ([`decode_stands_again`]).
 pub(super) fn decode_taken(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) {
     let Some(key) = lease_events::booked(first, lease) else {
         return;
     };
     if let Some(admitted) = own.document.spec.engine().admitted() {
-        admitted.unbook(key, DECODES);
+        admitted.asked_by_call(key, false);
+    }
+}
+
+/// Behind a decode call that issued the side of a pair, where the side's
+/// sessions rule keeps it from the profile: no count of sends took the
+/// decode at that issue, so the pair's booking stands on the decodes'
+/// lines until the decode's send, which the admissions' own count takes
+/// ([`Booking::keep`]). Its prefill ends ahead of that send, and leaves
+/// the part ([`Admitted::books_to_send`]).
+///
+/// [`Admitted::books_to_send`]: crate::engine::framework::admission::Admitted::books_to_send
+pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) {
+    let Some(key) = lease_events::booked(first, lease) else {
+        return;
+    };
+    if let Some(admitted) = own.document.spec.engine().admitted() {
+        admitted.asked_by_call(key, true);
+    }
+}
+
+/// Behind a decode call that took no decode: none of the decodes its
+/// decision named could be sent to, or the walk over them panicked. The
+/// call gave the side it issued up by name, and the pair stands as it
+/// stood before the call, its decode chosen again. So its part stands on
+/// the decodes' lines again, under the booking's `key`: a decode that
+/// stands chosen books on to its send, and the line reads the pair
+/// until then ([`Admitted::books_again`]). The engine in force is asked:
+/// behind a later document it keeps no booking of the pair, and nothing
+/// stands again.
+///
+/// [`Admitted::books_again`]: crate::engine::framework::admission::Admitted::books_again
+pub(super) fn decode_stands_again(own: Loaded<'_, '_>, key: Key) {
+    if let Some(admitted) = own.document.spec.engine().admitted() {
+        admitted.books_again(key);
     }
 }
 

@@ -355,6 +355,7 @@ fn a_report_age_limit_preserves_the_stages_methods() {
                 tokens_in: 0,
                 tokens_out: 0,
                 duration_micros: 0,
+                tokens_cached: 0,
             },
         );
         stage.on_released(&lease, ReleaseReason::Abandoned);

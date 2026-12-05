@@ -660,8 +660,8 @@ impl Placement<'_> {
     /// `owes` is asked where the answer carries no lease, and of no answer
     /// that is leased: the encoders of the placement, for the worker and
     /// the rank of the target taken. Under a document whose counts of sends
-    /// alone take a lease's word
-    /// ([`Engine::owes_sends_alone`](crate::engine::Engine::owes_sends_alone))
+    /// take a lease's word, alone or with an admission's lines
+    /// ([`Engine::owes_sends_unadmitted`](crate::engine::Engine::owes_sends_unadmitted)),
     /// the call answers the send the placement owes ([`Encoders::owing`]):
     /// the door, that rank and what the call states of the send
     /// ([`Unleased`]). The placement counts it where its send is said
@@ -1072,13 +1072,16 @@ impl Placement<'_> {
     ///
     /// - [`Unplaced::Shed`]: the decode's own decision placed nobody, under
     ///   the reason and the stage it names. [`Unplaced::Queued`]: it queued
-    ///   the request. The first decision's decode still stands chosen and
-    ///   is booked nowhere: the caller may send it, or answer its client.
+    ///   the request. The first decision's decode still stands chosen, and
+    ///   no stage holds it booked: the caller may send it, or answer its
+    ///   client.
     /// - [`Unplaced::NoWorkers`]: the decision named decodes and none can
     ///   be sent to now. The decode side the call issued is given up at
     ///   once, and the stages that take a release hear it. The first
     ///   decision's decode stands chosen as before the call, and the
-    ///   caller may also ask again, stating what it tried.
+    ///   caller may also ask again, stating what it tried. Under an
+    ///   admission that keeps a booking, the part the pair booked on the
+    ///   decodes' lines stands there again, as before the call.
     /// - [`Unplaced::Refused`] with [`DecisionRefused::Decode`]: the call
     ///   came out of turn, and no decision was made. The guard refuses by
     ///   name, in this order ([`DecisionGuard::decide_decode`]). A single

@@ -43,6 +43,15 @@ struct ProfileRun {
     started_unix_ms: u128,
 }
 
+/// The modality of a media reference an encode worker takes, as its admin
+/// answer counts them (`encode_references`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Media {
+    Image,
+    Video,
+    Audio,
+}
+
 /// What the admin operations did on one worker, and what an encode worker
 /// served (its encode requests reach no engine and no script, so the admin
 /// API is where a bed reads that the encode side ran).
@@ -55,6 +64,8 @@ pub struct AdminOps {
     profiles_started: AtomicU64,
     profiles_stopped: AtomicU64,
     encodes: AtomicU64,
+    /// The media references the encodes took, by [`Media`] in its order.
+    encoded: [AtomicU64; 3],
     running: Mutex<Option<ProfileRun>>,
     last_trace: Mutex<Option<PathBuf>>,
 }
@@ -87,6 +98,7 @@ impl AdminOps {
             profiles_started: AtomicU64::new(0),
             profiles_stopped: AtomicU64::new(0),
             encodes: AtomicU64::new(0),
+            encoded: Default::default(),
             running: Mutex::new(None),
             last_trace: Mutex::new(None),
         });
@@ -137,6 +149,14 @@ impl AdminOps {
     /// does not see the encode side, so a bed reads it here.
     pub fn record_encode(&self) {
         self.encodes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `references` media references of `media` an admitted encode request
+    /// took (`encode_references` in the status); a request the armed fault
+    /// refuses takes none.
+    pub(crate) fn record_encoded(&self, media: Media, references: usize) {
+        let references = u64::try_from(references).unwrap_or(u64::MAX);
+        self.encoded[media as usize].fetch_add(references, Ordering::Relaxed);
     }
 
     /// The flush: every engine of the worker clears its cache and publishes
@@ -235,6 +255,11 @@ impl AdminOps {
             "profiles_started": self.profiles_started.load(Ordering::Relaxed),
             "profiles_stopped": self.profiles_stopped.load(Ordering::Relaxed),
             "encodes": self.encodes.load(Ordering::Relaxed),
+            "encode_references": {
+                "image": self.encoded[Media::Image as usize].load(Ordering::Relaxed),
+                "video": self.encoded[Media::Video as usize].load(Ordering::Relaxed),
+                "audio": self.encoded[Media::Audio as usize].load(Ordering::Relaxed),
+            },
             "profiling": running.is_some(),
             "last_trace": last_trace.as_ref().map(|p| p.display().to_string()),
         })

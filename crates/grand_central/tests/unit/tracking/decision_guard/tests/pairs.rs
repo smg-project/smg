@@ -434,6 +434,7 @@ fn outcome(side: Side, served: WorkerId, class: TransportClass) -> Outcome {
         tokens_in: 12,
         tokens_out: 34,
         duration_micros: 5_000,
+        tokens_cached: 0,
     }
 }
 
@@ -1096,6 +1097,7 @@ fn a_pair_dropped_with_one_side_sent_completes_it_and_gives_the_other_up() {
                 tokens_in: 0,
                 tokens_out: 0,
                 duration_micros: 0,
+                tokens_cached: 0,
             };
             Said::Completed(cancelled)
         } else {

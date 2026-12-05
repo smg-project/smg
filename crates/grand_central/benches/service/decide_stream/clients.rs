@@ -15,7 +15,7 @@ use smg_grand_central::{
     service::proto::{
         completed::Class, controller_frame, decide_answer::Answer, decision::Outcome,
         gateway_frame::Frame, grand_central_client::GrandCentralClient, Completed, ControllerFrame,
-        DecideRequest, Decision, Dispatched, GatewayFrame, Hello, Phase as WirePhase,
+        DecideRequest, Decision, Dispatched, GatewayFrame, HashKind, Hello, Phase as WirePhase,
         RequestFacts as WireFacts, Side,
     },
     store::{GatewayId, Hand, MemoryStore},
@@ -315,7 +315,7 @@ fn blocks(prompt: u64) -> Vec<u64> {
 /// Request `id` of a row, for one of its models, as the row's road asks
 /// it: a pair's enters at its prefill, and says so where its decode is sent
 /// later. A hashed row's request carries one of its prompts, in turn, as
-/// blocks of tokens.
+/// blocks of tokens, or as windows of text on that row's road.
 ///
 /// With `call`, the lease the request's first answer carried, the frame is
 /// the request's decode call: the request's own frame under that lease. Its
@@ -331,11 +331,20 @@ fn request(id: u64, models: &[String], road: Road, call: Option<u64>) -> DecideR
         WirePhase::default()
     };
     let key = id.to_be_bytes();
-    let (block_hashes, prompt_tokens) = if road == Road::Hashed {
+    let (block_hashes, prompt_tokens) = if road.hashed() {
         let tokens = u32::try_from(BLOCKS * BLOCK_TOKENS).expect("a prompt's tokens");
         (blocks(id % PROMPTS), tokens)
     } else {
         (Vec::new(), 0)
+    };
+    // A row of text states its kind and its window: a block's tokens at
+    // four bytes a token.
+    let (hash_kind, block_size) = match road {
+        Road::HashedText => {
+            let window = u32::try_from(4 * BLOCK_TOKENS).expect("a window's bytes");
+            (HashKind::Text.into(), window)
+        }
+        _ => Default::default(),
     };
     DecideRequest {
         request_id: match call {
@@ -349,6 +358,8 @@ fn request(id: u64, models: &[String], road: Road, call: Option<u64>) -> DecideR
             phase: phase.into(),
             block_hashes,
             prompt_tokens,
+            hash_kind,
+            block_size,
             ..WireFacts::default()
         }),
         constraints: None,

@@ -10,6 +10,9 @@
 //! - **A send is counted** ([`Admitted::sent`]), on its request's road:
 //!   two adds a pool. It ends at its worker's next restate, where the
 //!   side's count of sends lets it go.
+//!   The send of a pick that a sessions rule keeps from the profile is in
+//!   no side's count: the admissions keep a count of their own for it
+//!   ([`Admitted::untold_count`]), and a restate reads the two as one.
 //! - **A worker joins or leaves** ([`Admitted::staffed`]). A pool is the
 //!   workers of the lists that stand for its model and side: under
 //!   bindings that hold their workers to labels, those of them that carry
@@ -159,7 +162,7 @@ use crate::{
 pub(crate) mod booked;
 pub(crate) mod edges;
 
-pub(crate) use booked::{Hold, DECODES, FIRST};
+pub(crate) use booked::{Hold, DECODES, ENCODERS, FIRST};
 
 /// The bit of a model's latch that says a line is crossed
 /// ([`Lines::book`]).
@@ -181,6 +184,11 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 /// The bands a count is kept by, in the contract's order. A request of any
 /// other band is counted with the others of its kind.
 const BANDS: [i32; 4] = [200, 100, 0, -100];
+
+/// How many pools a model's lines may read: a plan's one pool or a pair's
+/// prefills, a pair's decodes, and the encoders of the plan `epd`
+/// ([`LineRule::pool`]).
+pub(crate) const POOLS: usize = 3;
 
 /// What a request adds to a line's `sent.` terms: one request and its
 /// prompt's tokens, stated or estimated, as a count of sends takes them.
@@ -244,7 +252,10 @@ impl Sums {
 #[derive(Debug)]
 pub(crate) struct LineRule {
     /// The pool the line reads: `0` the plan's one pool or a pair's
-    /// prefills, `1` a pair's decodes.
+    /// prefills, `1` a pair's decodes, `2` the encoders of the plan `epd`
+    /// ([`Lines::ENCODERS`]). A line of the encoders only gates: no count takes
+    /// an encoder's send, so its sum names no `sent.` term, no request
+    /// books on it, and it reads what its workers report.
     pub(crate) pool: usize,
     /// The coefficients of `used`, as `has-room` holds them.
     pub(crate) terms: Coefficients,
@@ -257,6 +268,12 @@ pub(crate) struct LineRule {
     pub(crate) reopen: f64,
     /// The side's count of sends, where a term reads it.
     pub(crate) sent: Option<Arc<DispatchCredit>>,
+    /// The admission's own count of the side's sends that count does not
+    /// take: those of picks a sessions rule keeps from the profile
+    /// (`sessions.rule_placed: untold`). It stands under the same two
+    /// settings wherever a term reads the sends, whatever the document's
+    /// bindings say of such a rule. The line reads the two as one sum.
+    pub(crate) untold: Option<Arc<DispatchCredit>>,
     /// The signals the sum names, each with its coefficient, as the rule
     /// of `has-room` holds them. Such a line counts a worker under a
     /// fresh value of each alone.
@@ -267,6 +284,17 @@ pub(crate) struct LineRule {
 }
 
 impl LineRule {
+    /// The pool a line of the side `side` reads ([`Self::pool`]): a pair's
+    /// decodes, the encoders of the plan `epd`, and for every other side
+    /// the plan's one pool or a pair's prefills.
+    pub(crate) fn pool_of(side: &str) -> usize {
+        match side {
+            "decode" => 1,
+            "encode" => Lines::ENCODERS,
+            _ => 0,
+        }
+    }
+
     /// What the line holds of one worker and what that worker can hold,
     /// or `None` where the line does not count it: its report is missing,
     /// lacks a named value or is older than `max_age_micros` at
@@ -291,7 +319,9 @@ impl LineRule {
             }
             used = self.terms.report_sum(row)?;
         }
-        if let Some(sent) = &self.sent {
+        // The side's count and the admission's own, one sum: a send is in
+        // one of the two, by whether its pick's stages heard of it.
+        for sent in [&self.sent, &self.untold].into_iter().flatten() {
             let facts = RequestFacts {
                 now_micros,
                 ..RequestFacts::default()
@@ -587,24 +617,24 @@ pub(crate) struct Lines {
     rules: Arc<[LineRule]>,
     sums: Box<[LineSums]>,
     /// The sends counted to each pool's workers since each one's last
-    /// restate.
-    since: [Sums; 2],
+    /// restate. The encoders' stay zero: no send is counted to one.
+    since: [Sums; POOLS],
     /// The parts booked on each pool's lines and not yet ended: a request
     /// its admission passed, from its judgment until its send is counted
     /// or it is given up ([`Lines::book`]). An admission that keeps no
     /// booking books none ([`Hold::keeps`]).
-    booked: [Sums; 2],
+    booked: [Sums; POOLS],
     /// The parts that requests are trying to book on each pool's lines:
     /// each from its try until it stands booked or is taken back
     /// ([`Lines::book`]). No line's use counts one.
-    tried: [Sums; 2],
+    tried: [Sums; POOLS],
     /// For each pool, one more than the workers of its lists that stand,
     /// counted or not: 0 until a list of the pool is asked
     /// ([`Lines::unstaffed`]). Where no list of the pool stands, the count
     /// is as the last list left it, under the bit [`UNLISTED`]
     /// ([`Lines::unlisted`]). Lines none of whose pools was asked bear
     /// the bit over their zero.
-    members: [AtomicU32; 2],
+    members: [AtomicU32; POOLS],
     /// What the admission's document says of the requests it holds.
     hold: Hold,
     /// The admission's name in its document: a ticket stays with it.
@@ -617,6 +647,9 @@ pub(crate) struct Lines {
 }
 
 impl Lines {
+    /// The pool of the encoders of the plan `epd` ([`LineRule::pool`]).
+    pub(crate) const ENCODERS: usize = 2;
+
     /// The lines of `rules` over pools that hold nobody yet: every line
     /// is crossed until a worker is counted.
     fn new(
@@ -680,6 +713,11 @@ impl Lines {
     /// Whether the admission holds the band `priority`.
     pub(crate) const fn holds(&self, priority: i32) -> bool {
         self.bands.0 <= priority && priority <= self.bands.1
+    }
+
+    /// Whether a line reads the encoders' pool ([`Self::ENCODERS`]).
+    pub(crate) fn reads_encoders(&self) -> bool {
+        self.rules.iter().any(|rule| rule.pool == Self::ENCODERS)
     }
 
     /// Counts `judged` for a request of the band `priority`: the answer
@@ -899,7 +937,7 @@ struct Known {
     admission: usize,
     model: Box<str>,
     lines: Arc<Lines>,
-    lists: [Vec<Listed>; 2],
+    lists: [Vec<Listed>; POOLS],
     /// What the log last said of each line ([`Lines::say`]).
     said: Box<[edges::Said]>,
 }
@@ -934,6 +972,9 @@ struct Admission {
 struct Limited {
     name: Box<str>,
     limits: Box<[Limit]>,
+    /// Whether a limit of the list enforces ([`Limit::enforces`]): said
+    /// once, where the list is turned on.
+    enforces: bool,
 }
 
 /// The admissions of a document that are on, and what the engine keeps of
@@ -963,6 +1004,9 @@ pub(crate) struct Admitted {
     /// The document's signals, where a line names one
     /// ([`Self::name_signals`]): none where no line does.
     columns: Box<[SignalColumn]>,
+    /// The admissions' own counts of sends, each with its pool
+    /// ([`Self::untold_count`]): one for a pool and a pair of settings.
+    untold: Vec<(usize, Arc<DispatchCredit>)>,
 }
 
 impl Admitted {
@@ -979,6 +1023,7 @@ impl Admitted {
             kept: Mutex::default(),
             bookings: booked::Bookings::default(),
             columns: Box::default(),
+            untold: Vec::new(),
         }
     }
 
@@ -997,16 +1042,28 @@ impl Admitted {
         }
         self.limited.push(Limited {
             name: name.into(),
+            enforces: limits.iter().any(Limit::enforces),
             limits: limits.into(),
         });
     }
 
     /// The limits of the admission the binding at `at` names, where that
+    /// one is on and states a limit, whether one of them enforces
+    /// ([`Limit::enforces`]), and the admission's name. The judge is
+    /// handed that word ([`limits::judge`]): under a list where no limit
+    /// enforces it skips the walk of the limits that enforce. The limits'
+    /// step asks the file of tickets by the name, of a ticket that still
+    /// waits (`Tickets::own_for`).
+    pub(crate) fn limited_of(&self, at: u32) -> Option<(&[Limit], bool, &str)> {
+        let limited = self.limited_of_binding.get(at as usize).copied();
+        let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
+        Some((&limited.limits, limited.enforces, &limited.name))
+    }
+
+    /// The limits of the admission the binding at `at` names, where that
     /// one is on: none where it states none.
     pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {
-        let limited = self.limited_of_binding.get(at as usize).copied();
-        let limited = limited.flatten().and_then(|at| self.limited.get(at));
-        limited.map_or(&[], |limited| &limited.limits)
+        self.limited_of(at).map_or(&[], |(limits, ..)| limits)
     }
 
     /// Whether the binding at `at` names an admission that is on: one that
@@ -1026,11 +1083,44 @@ impl Admitted {
         !self.limited.is_empty()
     }
 
+    /// Whether a line of an admission reads the encoders' pool
+    /// ([`Lines::ENCODERS`]): a request that lends three lists then has
+    /// its encoders' list asked its word, where the lines of its own
+    /// model read that pool ([`Lines::reads_encoders`]).
+    pub(crate) fn reads_encoders(&self) -> bool {
+        let mut rules = self.admissions.iter().flat_map(|of| &*of.rules);
+        rules.any(|rule| rule.pool == Lines::ENCODERS)
+    }
+
     /// Whether a limit counts by tenant: the document then reads each
     /// request's tenant.
     pub(crate) fn limits_by_tenant(&self) -> bool {
         let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
         limits.any(|limit| limit.by() == LimitBy::Tenant)
+    }
+
+    /// The admissions' own count of the sends of `pool` beside `sent`, that
+    /// side's count of sends, made at its first ask: the count a line of
+    /// the pool reads beside that one ([`LineRule::untold`]). It takes the
+    /// sends that count does not: those of picks a sessions rule keeps
+    /// from the profile ([`Self::dispatched_untold`]). It is a count of
+    /// that kind under the same two settings, and lets a send go as that
+    /// count does: at a report sampled at or after the send, at the time
+    /// limit, and with its row.
+    pub(crate) fn untold_count(
+        &mut self,
+        pool: usize,
+        sent: &DispatchCredit,
+    ) -> Arc<DispatchCredit> {
+        let stands = |(of, count): &&(usize, Arc<DispatchCredit>)| {
+            *of == pool && count.settings == sent.settings
+        };
+        if let Some((_, count)) = self.untold.iter().find(stands) {
+            return Arc::clone(count);
+        }
+        let count = Arc::new(DispatchCredit::new(sent.settings));
+        self.untold.push((pool, Arc::clone(&count)));
+        count
     }
 
     /// Turns on the admission `name`, which holds the bands `bands` under
@@ -1095,6 +1185,14 @@ impl Admitted {
         let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
         let sizes = rules().any(|rule| rule.terms.sizes_sends());
         (loads, sizes || limits.any(Limit::counts_tokens))
+    }
+
+    /// The range `admission` draws a refusal's retry hint from
+    /// (`retry_after_s`): `None` for a place that holds no admission.
+    #[cfg(feature = "follower")]
+    pub(crate) fn retry_range(&self, admission: usize) -> Option<(u16, u16)> {
+        let of = self.admissions.get(admission)?;
+        Some(of.hold.retry_after_s)
     }
 
     /// The lines of `admission` for `model`, made at the model's first
@@ -1391,6 +1489,61 @@ impl Admitted {
         }
     }
 
+    /// Counts the dispatch of a side that no count of sends takes: one
+    /// its sessions rule keeps from the profile
+    /// ([`stages_hear`](crate::engine::lease_events::stages_hear)). Each
+    /// of the admissions' own counts of the side's pool takes it once, as
+    /// each count of sends takes a send its stages hear. Its caller adds
+    /// the send to the lines' sums behind this ([`Self::sent`]): a restate
+    /// takes those sums first and reads the counts second, so it finds
+    /// the send in one of the two.
+    pub(crate) fn dispatched_untold(
+        &self,
+        lease: &crate::tracking::Lease,
+        target: &crate::engine::Target,
+        side: crate::tracking::Side,
+        since_decision_micros: u32,
+        present: &impl Fn() -> bool,
+    ) {
+        let pool = usize::from(side == crate::tracking::Side::Decode);
+        for (_, count) in self.untold.iter().filter(|(of, _)| *of == pool) {
+            count.dispatched(lease, target, side, since_decision_micros, present);
+        }
+    }
+
+    /// How many counts of sends the admissions keep as their own.
+    #[cfg(test)]
+    pub(crate) fn untold_counts(&self) -> usize {
+        self.untold.len()
+    }
+
+    /// The sends the admissions' own counts of `pool` hold of `row`.
+    #[cfg(test)]
+    pub(crate) fn untold_sent(&self, pool: usize, row: &Candidate) -> u32 {
+        let facts = RequestFacts::default();
+        let counts = self.untold.iter().filter(|(of, _)| *of == pool);
+        counts
+            .map(|(_, count)| count.read(&facts, row).requests)
+            .sum()
+    }
+
+    /// Whether one of the admissions' own counts holds an entry of any
+    /// row: a row enters at its first send.
+    #[cfg(test)]
+    pub(crate) fn untold_holds(&self) -> bool {
+        let facts = RequestFacts::default();
+        let mut counts = self.untold.iter();
+        counts.any(|(_, count)| count.pass(&facts).holds_any())
+    }
+
+    /// The admissions' own counts hear a change of membership, as the
+    /// counts of sends do: a row that leaves takes its sends with it.
+    pub(crate) fn membership(&self, change: &crate::tracking::Membership<'_>) {
+        for (_, count) in &self.untold {
+            count.membership(change);
+        }
+    }
+
     /// Goes on from the counts of `standing`, the engine this one takes
     /// the place of: an admission whose name stands there counts into that
     /// one's cells. So a request judged under either engine is in the one
@@ -1402,6 +1555,12 @@ impl Admitted {
     /// ([`Limit::succeed`]): what a tenant spent under the standing
     /// document is spent under this one, as the standing limits settled
     /// it at the push ([`Self::settle`]).
+    ///
+    /// The admissions' own counts of sends go on too, each as a count of
+    /// sends does ([`Engine::succeed`]): one takes over the entries of the
+    /// standing count of its pool under the same two settings, and one
+    /// that finds none takes a copy of the sends that pool's standing
+    /// counts hold.
     pub(crate) fn succeed(&self, standing: &Self) {
         for own in &self.admissions {
             let mut stood = standing.admissions.iter();
@@ -1417,6 +1576,14 @@ impl Admitted {
             };
             for (own, stood) in own.limits.iter().zip(stood.limits.iter()) {
                 own.succeed(stood);
+            }
+        }
+        for (pool, count) in &self.untold {
+            let of_pool = standing.untold.iter().filter(|(of, _)| of == pool);
+            let prior: Vec<_> = of_pool.map(|(_, stood)| Arc::clone(stood)).collect();
+            match prior.iter().find(|stood| stood.settings == count.settings) {
+                Some(stood) => count.succeed(stood),
+                None => count.copy_fullest(&prior),
             }
         }
     }

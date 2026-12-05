@@ -15,9 +15,18 @@ use llm_multimodal::{
 };
 use openai_protocol::worker::MmProcessingMode;
 use smg_grpc_client::{common_proto as common, vllm_proto as vllm, MediaItemHints};
+// The `mm_processor` value of a worker that runs the gateway's own media
+// pipeline, which the worker crate states beside the rule that reads it. A
+// spec's opt-in for the engine's prompt updates (`worker_expandable`) does not
+// bind such a worker. The path it had here is kept: the selection names it.
+pub(crate) use smg_worker::labels::GATEWAY_PIPELINE_PROCESSOR;
+// The label that rule reads (`GetServerInfo.mm_processor`). Here only the
+// cases name it.
+#[cfg(test)]
+pub(crate) use smg_worker::labels::MM_PROCESSOR_LABEL;
 use smg_worker::{
-    identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
-    labels::SUPPORTS_VISION_LABEL,
+    identity::basic::{RuntimeType, Worker, WorkerType},
+    labels::{self, SUPPORTS_VISION_LABEL},
 };
 
 use super::{
@@ -46,8 +55,6 @@ use crate::{
     },
 };
 
-/// Worker label carrying the advertised backend (`GetServerInfo.mm_processor`).
-pub(crate) const MM_PROCESSOR_LABEL: &str = "mm_processor";
 /// Worker label carrying accepted URL schemes (`GetServerInfo.mm_media_ref_schemes`).
 pub(crate) const MM_MEDIA_REF_SCHEMES_LABEL: &str = "mm_media_ref_schemes";
 /// Worker label saying the worker applies a media reference's per-item hints
@@ -56,12 +63,6 @@ pub(crate) const MM_ITEM_HINTS_LABEL: &str = "mm_item_hints";
 /// Worker label saying the worker applies a media reference's per-item
 /// `detail` hint itself (`GetServerInfo.mm_item_detail`).
 pub(crate) const MM_ITEM_DETAIL_LABEL: &str = "mm_item_detail";
-/// The `mm_processor` value of a worker that runs the gateway's own media
-/// pipeline in place of the engine's processor. It expands a family's anchor
-/// exactly as the gateway would, so a spec's opt-in for the engine's prompt
-/// updates (`worker_expandable`) does not bind it; it takes image and video
-/// references, never audio.
-pub(crate) const GATEWAY_PIPELINE_PROCESSOR: &str = "smg";
 
 /// Where one request's media is fetched and preprocessed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,20 +278,10 @@ impl std::fmt::Display for MmRefsError {
     }
 }
 
-/// Whether `worker` can fetch and process media references itself.
+/// Whether `worker` can fetch and process media references itself, by the
+/// worker crate's rule ([`labels::accepts_media_refs`]).
 pub(crate) fn worker_accepts_media_refs(worker: &dyn Worker) -> bool {
-    let spec = &worker.metadata().spec;
-    *worker.connection_mode() == ConnectionMode::Grpc
-        && spec
-            .labels
-            .get(MM_PROCESSOR_LABEL)
-            .is_some_and(|value| match spec.runtime_type {
-                RuntimeType::Vllm => !value.is_empty(),
-                RuntimeType::Sglang => value
-                    .trim()
-                    .eq_ignore_ascii_case(GATEWAY_PIPELINE_PROCESSOR),
-                _ => false,
-            })
+    labels::accepts_media_refs(worker)
 }
 
 pub(crate) fn worker_supports_ec_transfer(worker: &dyn Worker) -> bool {
@@ -303,19 +294,10 @@ pub(crate) fn worker_supports_ec_transfer(worker: &dyn Worker) -> bool {
 }
 
 /// Whether `worker` processes media references with the gateway's own
-/// pipeline ([`GATEWAY_PIPELINE_PROCESSOR`]) rather than the engine's.
+/// pipeline ([`GATEWAY_PIPELINE_PROCESSOR`]) rather than the engine's, by the
+/// worker crate's rule ([`labels::runs_gateway_pipeline`]).
 pub(crate) fn worker_runs_gateway_pipeline(worker: &dyn Worker) -> bool {
-    worker_accepts_media_refs(worker)
-        && worker
-            .metadata()
-            .spec
-            .labels
-            .get(MM_PROCESSOR_LABEL)
-            .is_some_and(|value| {
-                value
-                    .trim()
-                    .eq_ignore_ascii_case(GATEWAY_PIPELINE_PROCESSOR)
-            })
+    labels::runs_gateway_pipeline(worker)
 }
 
 /// Whether the plan carries a modality whose anchor only the gateway's own

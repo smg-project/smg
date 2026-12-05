@@ -59,7 +59,12 @@ stated as a text (an entry of the library's `Config::server_args` is always
 one) enter the scheduler map as a list where the text is a JSON array of
 strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any other
 text stays a text there, and the gateway makes no label of it. The
-encode role (`--worker-type encode`) is the three gRPC wires'. On the
+encode role (`--worker-type encode`) is the three gRPC wires'. On each of
+them an admitted request's media count in the admin API's
+`encode_references` by modality (`image`, `video`, `audio`), and
+`--encode-ms-per-item <ms>` holds its answer that long for each media
+reference it takes (default 0: no wait), so a bench of media processing
+holds a known encode cost per item. On the
 vLLM wire the worker advertises `ec_role` ec_producer behind `ec_connector`
 ECCPUConnector (a prefill worker on that wire advertises the consumer side),
 reads as vision-capable with a worker-side media processor (`mm_processor`
@@ -374,6 +379,7 @@ experiments against it transfer to engines:
 | `--prefill-first` | false | SGLang-style prefill-only passes |
 | `--reserve-full-isl` | true | admit a waiting prompt only when the free and evictable blocks could hold all of it beyond its cached blocks, stopping at the first that does not fit (vLLM's `scheduler_reserve_full_isl`: a gate, only the pass's chunk is allocated at admission); `false` skips the gate |
 | `--context-length` | 32768 | advertised context length |
+| `--media-tokens-per-item` | 0 | prompt tokens each image, audio or video part in the content of a message of an HTTP chat or Messages request adds where the part stands among the words, in the prefill and the usage of a simulated or scripted answer (a canned answer keeps its one prompt token); set, the generate routes also take a body past 2 MiB; 0 reads the prompt by its text alone |
 | `--output-prefix-ids` | none | the token ids every output starts with, before the synthetic ids: a stream shaped for a gateway that parses the engine's tokens (a channel header, say); the canned gRPC and ZMQ workers and the realistic engine shape their output with it (the canned HTTP worker does not read it) |
 | `--loads-like` | mock | kept for starts that name it: `mock` and `vllm` report the same figures, since the vLLM servicer fills every figure the simulator knows (the queued token-work, the used-token count, the generation throughput and the cache hit rate beside running, waiting, `token_usage` and the maxima) |
 | `--supports-vision` | unset | what the gRPC workers' model info says of vision input from their start: the `supports_vision` entry of the info the admin API patches (`/admin/info/{port}`), seeded; unset, an encode worker on the vLLM wire says `true` and every other worker `false` |
@@ -659,6 +665,12 @@ advertises (`--context-length`), and the worker's decode limit. The gateway
 sends `Generate` with no size limit of its own and decodes each response
 message up to tonic's 4 MiB default, which a streamed chunk never approaches.
 
+Where `--media-tokens-per-item` is set, an HTTP worker takes a body of any
+size on its generate routes (`/v1/chat/completions`, `/v1/completions`,
+`/generate`, `/v1/messages`): a chat with inline media passes axum's 2 MiB
+default, which the other routes that read a body keep. Unset, the generate
+routes keep it too: a larger body reads 413.
+
 ## Scripted output
 
 What the model says can be stated ahead of the request, on every wire (HTTP,
@@ -713,7 +725,8 @@ ones), the keyed answers under its prompt's key. Nothing found is a miss,
 counted per worker, and the request goes to the canned or realistic engine as
 if no script existed (a gRPC worker fails it instead once a recording is
 loaded: [Recording an engine](#recording-an-engine)). A scripted answer is served by the wire, not by the
-engine simulator: no load, no KV events, no request record. A gRPC worker
+engine simulator: no engine load, no KV events, no request record (a canned
+worker, which runs no engine, still reports an open one as running). A gRPC worker
 keeps what its newest eight scripted calls asked (the request id, the prompt
 ids, the choices as the request names them, the token limit, the stream flag,
 the top logprobs asked and the ids to score), and a test in the same process
@@ -749,7 +762,8 @@ Messages shape has no `error` stop reason, and the gateway retries a 500 on
 another worker, so a scripted error on this route takes the next queued
 answer with it, while the completion routes pass a scripted `error` through
 as a 200 with its finish reason) and keys its prompt on its synthetic ids, one
-per whitespace word of the prompt text (`http::synth_token_ids`). An answer
+per whitespace word of the prompt text (`http::synth_token_ids`) and
+`--media-tokens-per-item` for each media part where it stands. An answer
 without `output_ids` is encoded on the token wires with the worker's
 `--tokenizer`, which must then name local tokenizer files (a directory with
 `tokenizer.json`, or the file): the mock never fetches a tokenizer, and an

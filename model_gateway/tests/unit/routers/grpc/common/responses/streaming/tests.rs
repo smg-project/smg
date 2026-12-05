@@ -579,7 +579,7 @@ async fn signal_stream_startup_returns_sse_after_success() {
     let (_sse_tx, sse_rx) = sse_channel();
     let mut startup = Some(startup_tx);
 
-    assert!(signal_stream_startup(&mut startup, Ok(None)));
+    assert!(signal_stream_startup(&mut startup, Ok(Relayed::default())));
     assert!(startup.is_none());
 
     let response = await_stream_startup(startup_rx, sse_rx).await;
@@ -593,18 +593,30 @@ async fn signal_stream_startup_returns_sse_after_success() {
 }
 
 /// A started stream's answer names the parser the barrier brought, as the
-/// chat answer it relays does; a start without one names none.
+/// chat answer it relays does, and bears the header of the issued session
+/// id the barrier brought; a start without either names none and bears none.
 #[tokio::test]
 async fn a_started_stream_names_the_parser_the_barrier_brought() {
-    for parser in [Some(HeaderValue::from_static("symphony")), None] {
+    let talk = http::HeaderName::from_static("x-talk");
+    let issued = IssuedHeader(talk.clone(), HeaderValue::from_static("0123"));
+    for (parser, issued) in [
+        (Some(HeaderValue::from_static("symphony")), Some(issued)),
+        (None, None),
+    ] {
         let (startup_tx, startup_rx) = stream_startup_channel();
         let (_sse_tx, sse_rx) = sse_channel();
         let mut startup = Some(startup_tx);
 
-        assert!(signal_stream_startup(&mut startup, Ok(parser.clone())));
+        let relayed = Relayed {
+            parser: parser.clone(),
+            issued: issued.clone(),
+        };
+        assert!(signal_stream_startup(&mut startup, Ok(relayed)));
 
         let response = await_stream_startup(startup_rx, sse_rx).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers().get(symphony::HEADER), parser.as_ref());
+        let id = issued.as_ref().map(|IssuedHeader(_, id)| id);
+        assert_eq!(response.headers().get(&talk), id);
     }
 }

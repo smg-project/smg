@@ -52,6 +52,7 @@ the name its `name()` returns, with the processors it builds:
 | family | vision processor | audio processor |
 |---|---|---|
 | `deepseek_v41` | `DeepseekV41Processor` (image) | |
+| `dots_ocr` | `Qwen2VLProcessor` (image) | |
 | `gemma4` | `Gemma4Processor` (image, video) | |
 | `glm53_flash` | `Glm53FlashProcessor` (image, video) | |
 | `inkling2` | `Inkling2ImageProcessor` (image) | |

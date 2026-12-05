@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::{
-    document::spec::ShadowSpec,
+    document::spec::{Bounds, ShadowSpec},
     engine::explain::shadow::{ShadowSide, ShadowsRead},
     store::LeaseRefused,
 };
@@ -826,6 +826,11 @@ fn a_served_pairs_prefill_sent_to_a_holder_counts_the_prompt_left_to_prefill() {
 /// as generation 1 with this build's own stages. A twin of the `random`
 /// preset's profile is named as each side's shadow.
 pub(super) fn shadowed_pair(live: [&str; 2]) -> AppliedSpec {
+    staged(&shadowed_document(live), &StageRegistry::builtin())
+}
+
+/// The document of [`shadowed_pair`].
+fn shadowed_document(live: [&str; 2]) -> PolicySpec {
     let [prefill, decode] = live;
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets of this build");
     document.generation = 1;
@@ -835,6 +840,32 @@ pub(super) fn shadowed_pair(live: [&str; 2]) -> AppliedSpec {
     document.profiles.insert("next".into(), next);
     let sides = ["prefill", "decode"].map(|side| (side.to_owned(), "next".to_owned()));
     document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into_iter().collect()));
+    document
+}
+
+/// [`shadowed_pair`] of the `random` presets, its pair binding stated
+/// twice. A prompt of `long` token ids or more pairs under the first
+/// binding, and a prompt within `rest` under the second: with no bounds,
+/// every other request. `named` says which of the two names its sides'
+/// shadows, the first then the second.
+pub(super) fn shadowed_by_size(
+    named: [bool; 2],
+    long: u32,
+    rest: Option<Bounds<u32>>,
+) -> AppliedSpec {
+    let mut document = shadowed_document(["random", "random"]);
+    let mut first = document.bindings[0].clone();
+    first.matcher.prompt_tokens = Some(Bounds {
+        min: Some(long),
+        max: None,
+    });
+    document.bindings[0].matcher.prompt_tokens = rest;
+    document.bindings.insert(0, first);
+    for (binding, named) in document.bindings.iter_mut().zip(named) {
+        if !named {
+            binding.shadow = None;
+        }
+    }
     staged(&document, &StageRegistry::builtin())
 }
 
@@ -844,6 +875,13 @@ pub(super) fn shadowed_pair(live: [&str; 2]) -> AppliedSpec {
 /// decode decided again. Each is agreed, another target, another outcome,
 /// skipped. The singles' table counts in no case here.
 pub(super) fn shadow_kinds(store: &MemoryStore) -> [[u64; 4]; 3] {
+    shadow_kinds_of(store, 0)
+}
+
+/// [`shadow_kinds`] of the pairs of the binding at `binding`, the one
+/// binding of the document that names a shadow: the scrape reads no count
+/// of another.
+pub(super) fn shadow_kinds_of(store: &MemoryStore, binding: u32) -> [[u64; 4]; 3] {
     let mut kinds = [[0; 4]; 3];
     store.shadow_growth(&mut ShadowsRead::default(), |count, _| {
         let side = match count.side {
@@ -852,7 +890,7 @@ pub(super) fn shadow_kinds(store: &MemoryStore) -> [[u64; 4]; 3] {
             ShadowSide::DecodeAgain => 2,
             other => return assert_eq!(count.count, 0, "{other:?} counts none"),
         };
-        assert_eq!(count.binding, 0, "the one binding's");
+        assert_eq!(count.binding, binding, "the one binding's");
         kinds[side][count.kind.index()] = count.count;
     });
     kinds

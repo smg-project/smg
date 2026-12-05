@@ -515,6 +515,9 @@ pub(crate) enum ToolConstraintStamp {
         /// the first token: the shaping leaves such a tag as it is, so every
         /// retry says so with it (`regular::symphony::Prepared::Constraint`).
         first_token: bool,
+        /// Whether the request asked the engine to expect a reasoning phase
+        /// before a first-token grammar suppresses it on SGLang.
+        require_reasoning: bool,
     },
     /// The table's tag the selected worker took, shaped for where its engine
     /// starts the grammar: the `auto` tag its policy chose, or a JSON
@@ -526,7 +529,12 @@ pub(crate) enum ToolConstraintStamp {
     /// where the first worker got a tag: a plan built without one carries no
     /// stamp, so a retry's worker the table would give one goes without it
     /// too.
-    Table(Arc<dyn TagForStart>),
+    Table {
+        tag: Arc<dyn TagForStart>,
+        /// Whether the request asked the engine to expect a reasoning phase
+        /// before a first-token grammar suppresses it on SGLang.
+        require_reasoning: bool,
+    },
 }
 
 impl ToolConstraintStamp {
@@ -539,11 +547,13 @@ impl ToolConstraintStamp {
     /// `own_format`, the `response_format` as the builder read it (`None`
     /// where the constraint set it aside). `first_token` says the table
     /// built the tag for an engine that starts the grammar at the first
-    /// token.
+    /// token; `require_reasoning` is the request's reasoning expectation
+    /// before any first-token grammar suppression.
     pub(crate) fn capture(
         unshaped: Option<(String, String)>,
         parser: Option<&str>,
         first_token: bool,
+        require_reasoning: bool,
         request: &ProtoGenerateRequest,
         own_format: Option<&ResponseFormat>,
     ) -> Option<Self> {
@@ -561,6 +571,7 @@ impl ToolConstraintStamp {
             constraint,
             parser: parser.map(str::to_string),
             first_token,
+            require_reasoning,
         })
     }
 
@@ -572,6 +583,7 @@ impl ToolConstraintStamp {
     /// `response_format` outrank an `auto` tag, as for [`Self::capture`].
     pub(crate) fn capture_table(
         tag: Arc<dyn TagForStart>,
+        require_reasoning: bool,
         request: &ProtoGenerateRequest,
     ) -> Option<Self> {
         let carried = request.structural_tag().is_some()
@@ -579,7 +591,10 @@ impl ToolConstraintStamp {
         if !carried {
             return None;
         }
-        Some(Self::Table(tag))
+        Some(Self::Table {
+            tag,
+            require_reasoning,
+        })
     }
 
     /// Write the constraint, shaped for `workers`, over the request's
@@ -607,11 +622,12 @@ impl ToolConstraintStamp {
         // the request says so where its dialect has a switch for the gate
         // behind a reasoning parser, as the first attempt's build did
         // (`GenerateRequestBuildOptions`).
-        let first_token = match self {
+        let (first_token, require_reasoning) = match self {
             Self::Registry {
                 constraint,
                 parser,
                 first_token,
+                require_reasoning,
             } => {
                 let (shaped, led) = utils::tool_constraints_for_worker(
                     tool_parser_factory,
@@ -623,9 +639,12 @@ impl ToolConstraintStamp {
                 if let Some((_, tag)) = shaped {
                     request.set_structural_tag(tag);
                 }
-                led || *first_token
+                (led || *first_token, *require_reasoning)
             }
-            Self::Table(tag) => {
+            Self::Table {
+                tag,
+                require_reasoning,
+            } => {
                 let decoding = utils::WorkerDecoding::of(Some(workers));
                 let shaped = tag
                     .tag_for(decoding.start, decoding.vocabulary)
@@ -645,10 +664,10 @@ impl ToolConstraintStamp {
                     (Some(tag), None) => request.restore_structural_tag(tag),
                     (None, None) => request.clear_structural_tag(),
                 }
-                first_token
+                (first_token, *require_reasoning)
             }
         };
-        request.set_grammar_from_first_token(first_token);
+        request.set_grammar_from_first_token(first_token, require_reasoning);
         Ok(())
     }
 }

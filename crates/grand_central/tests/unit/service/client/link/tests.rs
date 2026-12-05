@@ -16,8 +16,8 @@ use crate::{
         client::{tests::sized, GrandCentralClient, Principal, MAX_FRAME},
         proto::{
             busy, controller_frame, decide_answer, released, Completed, Credit, EncodeItems,
-            Header, Identity, Lease, NotLeader, Phase as FramePhase, Principal as Echoed, Released,
-            RequestFacts, Side, Target,
+            Header, Identity, Lease, NotLeader, Phase as FramePhase, Principal as Echoed, Queue,
+            Released, RequestFacts, Side, Target,
         },
     },
 };
@@ -130,6 +130,17 @@ impl Peer {
     }
 
     /// The link's next session as [`Self::redial`] opens it, under a
+    /// welcome that chose the protocol version `protocol`.
+    pub(crate) fn redial_speaking(&mut self, window: u32, protocol: u32) -> Self {
+        let told = Welcome {
+            protocol,
+            ..welcome(window, GRACE)
+        };
+        let next = Self::session(self.link.clone(), Endpoint::from_static(NOWHERE), told);
+        mem::replace(self, next)
+    }
+
+    /// The link's next session as [`Self::redial`] opens it, under a
     /// welcome that echoes `subject` as its principal's, or no principal.
     pub(crate) fn redial_as(&mut self, window: u32, subject: Option<&str>) -> Self {
         let told = Welcome {
@@ -235,6 +246,12 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 
 pub(crate) fn poll<T>(future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
     future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// The key the link's pages state beside `worker`: the one its keeper told
+/// of that worker's row, and 0 where it told none.
+pub(crate) fn key_of(link: &Link, worker: WorkerId) -> u64 {
+    link.shared.keys.lock().of(worker.0)
 }
 
 async fn closes(link: &Link, end: impl FnOnce()) {
@@ -493,6 +510,26 @@ async fn an_ask_out_of_the_calls_ranges_sends_nothing_and_the_link_stands() {
         ),
         "{refused:?}"
     );
+    // So is a ticket of 0, and a ticket on a decode call's frame.
+    let no_number = DecideRequest {
+        ticket: Some(0),
+        ..request(1)
+    };
+    let beside_a_decode = DecideRequest {
+        ticket: Some(7),
+        decode_of: Some(9),
+        ..request(1)
+    };
+    for wrong in [no_number, beside_a_decode] {
+        let refused = peer.link.ask(wrong, WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange("ticket")))
+            ),
+            "{refused:?}"
+        );
+    }
     assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
     assert!(peer.link.stands() && peer.link.ended().is_none());
     // The window of one is whole: the next ask is sent.
@@ -922,6 +959,44 @@ async fn the_budget_ends_the_wait_and_the_id_stays_taken_until_its_answer() {
         Poll::Ready(Err(DecisionUnavailable::Late))
     ));
     assert_eq!(within(peer.requests.next()).await, Some(request(2)));
+}
+
+/// A queue that no asker reads is given up by its ticket, as a pick is
+/// given back by its lease: the ticket would keep its place in its
+/// controller's order with no request on it. A queue that names no ticket
+/// says nothing: the release of a later answer is the next word.
+#[tokio::test(start_paused = true)]
+async fn a_queue_no_asker_reads_is_given_up_by_its_ticket() {
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let budget = Duration::from_secs(1);
+    let queued = |ticket| {
+        let queue = Queue {
+            ticket,
+            max_wait_micros: 1,
+        };
+        decide_answer::Answer::Decision(Decision {
+            outcome: Some(decision::Outcome::Queue(queue)),
+            ..Decision::default()
+        })
+    };
+    let answers = [queued(9), queued(0), decision(7, &[Side::Single])];
+    for (id, answer) in (1..).zip(answers) {
+        let late = within(peer.link.ask(request(id), budget)).await;
+        assert!(matches!(late, Err(DecisionUnavailable::Late)), "{late:?}");
+        assert_eq!(within(peer.requests.next()).await, Some(request(id)));
+        peer.answer(id, 5, answer);
+    }
+    let given_up = gateway_frame::Frame::Released(Released {
+        what: Some(released::What::Ticket(9)),
+        reason: released::Reason::LateDecision.into(),
+        side: Side::Unspecified.into(),
+    });
+    let late = release(7, Side::Single, released::Reason::LateDecision);
+    for said in [given_up, late] {
+        let report = within(peer.reports.next()).await.expect("a release");
+        assert_eq!(report.frame, Some(said));
+    }
 }
 
 /// A budget past the clock's range sets no deadline: the ask waits

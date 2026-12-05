@@ -77,7 +77,7 @@ use crate::{
         framework::{EncodeItems, EncodePlaced},
         view::{
             Constraints, HashKind, Header, Identity, MediaCounts, ModelFingerprint, Phase,
-            RequestFacts, Session, WireModes, WorkerId,
+            RequestFacts, Session, WireModes, WorkerId, TEXT_BYTES_PER_TOKEN,
         },
     },
     service::{
@@ -148,10 +148,11 @@ pub(crate) struct Checked {
     /// [`TICKET`]): `0` for a frame that says none, so a decider reads
     /// them by one test.
     rare: u8,
-    /// Whether the frame's gateway takes no ticket. No field of a frame
-    /// says it: the frame's stream does, by the protocol its gateway's
-    /// session speaks ([`Self::say_no_ticket`]). It is no rare word: every
-    /// frame of an older session bears it.
+    /// Whether the frame's host takes no ticket. A frame says so that
+    /// does not state that its host holds requests
+    /// (`DecideRequest.holds_requests`). Its stream says it of every frame
+    /// of an older session ([`Self::say_no_ticket`]). It is no rare word:
+    /// every frame of a host that holds none bears it.
     no_ticket: bool,
     /// The number the frame's request names its worker by
     /// (`DecideRequest.named_worker`), as it came; `None` for a frame that
@@ -160,6 +161,10 @@ pub(crate) struct Checked {
     /// The request's hard demands (`DecideRequest.demands`); the default
     /// for a frame that states none.
     demands: Demands,
+    /// The size of the request's body in tokens
+    /// (`DecideRequest.body_tokens`), as it came; `0` for a frame that
+    /// states none.
+    body_tokens: u32,
     /// The lease whose decode side the frame asks; `0` for a frame that
     /// asks none.
     decode_of: u64,
@@ -210,6 +215,10 @@ impl Checked {
         let phase = if decode_of == 0 { phase } else { Phase::Decode };
         let later = request.decode_later && decode_of == 0;
         let ticket = asked_ticket(request.ticket, decode_of)?;
+        // A frame takes a ticket where it says that its host holds
+        // requests. The ticket of one that does not is held to its range
+        // and not read, as over an older session.
+        let holds = request.holds_requests;
         // An encode request's items are read on a frame of the encode
         // phase, which is its pair's one request: it is read at the
         // prefill phase, where its pair is decided. A frame of another
@@ -244,7 +253,7 @@ impl Checked {
             | (u8::from(decode_of != 0) * DECODE_OF)
             | (u8::from(items.is_some()) * ITEMS)
             | (u8::from(!named_profile.is_empty()) * PROFILE)
-            | (u8::from(ticket != 0) * TICKET);
+            | (u8::from(ticket != 0 && holds) * TICKET);
         Ok(Self {
             id: request.request_id,
             facts,
@@ -253,12 +262,15 @@ impl Checked {
             hash_kind,
             session_key,
             rare,
-            no_ticket: false,
+            no_ticket: !holds,
             // Kept as the frame states it, whatever the frame's phase: the
             // decision of a frame over one list reads it, under a spec
             // whose binding names a target source, and no other does.
             named: request.named_worker,
             demands,
+            // Kept as the frame states it, whatever the frame's phase: the
+            // charge of a limit of tokens reads it, and no decision does.
+            body_tokens: request.body_tokens,
             decode_of,
             ticket,
             items,
@@ -330,15 +342,16 @@ impl Checked {
 
     /// The ticket the frame's request holds (`DecideRequest.ticket`): an
     /// earlier answer queued the request under it, and the frame asks that
-    /// request again. `None` for a frame that states none, and for one of
-    /// a gateway whose session takes no ticket.
+    /// request again. `None` for a frame that states none, and for one
+    /// whose host takes no ticket.
     pub(crate) fn ticket(&self) -> Option<u64> {
         (self.rare & TICKET != 0).then_some(self.ticket)
     }
 
-    /// Whether the frame's gateway holds requests: its session takes a
-    /// ticket ([`Self::say_no_ticket`]). A controller issues no ticket
-    /// over a session that takes none.
+    /// Whether the frame's host holds requests: the frame says so
+    /// (`DecideRequest.holds_requests`), over a session that takes a
+    /// ticket ([`Self::say_no_ticket`]). A controller issues no ticket to
+    /// any other frame.
     pub(crate) const fn takes_tickets(&self) -> bool {
         !self.no_ticket
     }
@@ -384,6 +397,15 @@ impl Checked {
         self.demands
     }
 
+    /// The size of the request's body in tokens, as its host stated it
+    /// (`DecideRequest.body_tokens`); zero for a frame that states none. A
+    /// limit of tokens charges the request by it. No decision reads it:
+    /// the size a request is placed by is its facts' own
+    /// ([`Self::facts`]).
+    pub(crate) const fn body_tokens(&self) -> u32 {
+        self.body_tokens
+    }
+
     /// The keys of an encode request's items as the engine takes them, in
     /// the request's order, on `room`: a buffer the frame's decider keeps
     /// across frames, which goes back emptied ([`spent_keys`]). Empty for
@@ -405,8 +427,9 @@ impl Checked {
     /// asks nothing. The items' one key is the frame's where it states one
     /// (`EncodeItems.one`), with a form or with none: one with no form
     /// still says that the items are taken as one. The items are lent no
-    /// ring, as no frame carries one: the encode stage's own ring places
-    /// them.
+    /// ring here: their decider lends the replica's own where the encode
+    /// profile places a key by its text, and the encode stage's own ring
+    /// places them under any other.
     pub(crate) fn items<'a>(&'a self, keys: &'a [Identity<'a>]) -> EncodeItems<'a> {
         let Some(items) = self.items.as_deref() else {
             return EncodeItems::default();
@@ -470,6 +493,13 @@ impl Checked {
     /// A block's size is the one the frame states, and `block`, the
     /// document's, where the frame states none.
     ///
+    /// A frame hashed by windows of text names its entry by the same form,
+    /// a page a window. It states its window in bytes, and a page stands
+    /// for those bytes at the crate's bytes a token
+    /// ([`TEXT_BYTES_PER_TOKEN`]): the engine states such a request's match
+    /// in bytes again, in whole windows. A window that is no whole number
+    /// of tokens names no entry.
+    ///
     /// One page leads the entry: the frame's cache partition, the two
     /// halves of its seed ([`RequestFacts::namespace_seed`]). A frame's
     /// block hashes are made under the seed its workers hash their events
@@ -478,18 +508,18 @@ impl Checked {
     /// tree is keyed behind its partition's marker, and as the engine's
     /// record folds that seed into its keys. The engine takes the page off
     /// a match's length: the request that names the entry states it as the
-    /// key's marker.
+    /// key's marker. A text frame's leading page is its partition's seed
+    /// with every bit turned: an entry of text windows and one of token
+    /// blocks share no head, in the one tree a model.
     ///
     /// A frame of which no block is read names no entry: it carries no
     /// hash, or `depth` is zero. Nor does one whose block has no size, by
     /// its own word and by the document's: a page states its block's size.
-    /// Two frames more name none, and each is decided as a request no tree
-    /// holds. One hashed by windows of text: the engine reads the match of
-    /// a text request in characters, which a string tree counts and a tree
-    /// of ids does not. And one that holds no whole block: it carries one
-    /// hash and states fewer tokens than one block, so that hash is of what
-    /// the prompt has and is no block's. The engine's record of sent
-    /// prefixes keys nothing of such a prompt under a tree index either.
+    /// One frame more names none, and is decided as a request no tree
+    /// holds: one that holds no whole block. It carries one hash and states
+    /// fewer tokens than one block, so that hash is of what the prompt has
+    /// and is no block's. The engine's record of sent prefixes keys nothing
+    /// of such a prompt under a tree index either.
     ///
     /// An entry holds one page a hash read, and a frame carries
     /// [`MAX_BLOCK_HASHES`](crate::document::spec::MAX_BLOCK_HASHES) of
@@ -497,12 +527,19 @@ impl Checked {
     /// block's size and no range bounds it, so its blocks' tokens together
     /// can pass what 32 bits hold: the engine reads such a count as the
     /// most they hold.
+    ///
+    /// In line where a decision asks it: as a function of its own it cost
+    /// a token frame's decision 37 instructions, counted with Callgrind.
+    #[inline(always)]
     pub(crate) fn entry_ids(&self, depth: usize, block: u32) -> Option<(Vec<u32>, u32)> {
-        if self.hash_kind != HashKind::Token {
-            return None;
-        }
         let stated = self.facts.block_size;
-        let size = if stated == 0 { block } else { stated };
+        // The tokens one page stands for.
+        let size = match self.hash_kind {
+            HashKind::Token if stated == 0 => block,
+            HashKind::Token => stated,
+            HashKind::Text if !stated.is_multiple_of(TEXT_BYTES_PER_TOKEN) => return None,
+            HashKind::Text => stated / TEXT_BYTES_PER_TOKEN,
+        };
         let hashes = &self.facts.block_hashes;
         // One hash beside a count under one block is no block's hash, and a
         // block of no size has none for its page to state.
@@ -514,9 +551,14 @@ impl Checked {
         if read.is_empty() {
             return None;
         }
-        // The partition's page, then a page a block.
+        // The partition's page, then a page a block. The kind is read again
+        // where the page is written: no seed is carried over the allocation.
         let mut entry = Vec::with_capacity(1 + read.len());
-        entry.push(halves(self.facts.namespace_seed));
+        let seed = self.facts.namespace_seed;
+        entry.push(halves(match self.hash_kind {
+            HashKind::Token => seed,
+            HashKind::Text => !seed,
+        }));
         entry.extend(read.iter().map(|hash| halves(*hash)));
         Some((entry.into_flattened(), size))
     }
@@ -623,8 +665,10 @@ impl Checked {
             // candidates of the program that decides.
             signal_cells: None,
             client_key: facts.client_key,
-            // No frame carries a ring, nor a side's places on one: the
-            // ring stage places by its own, as it learns it from the rows.
+            // No frame carries a ring. The places a frame states are read
+            // beside the ring its deciding program lends
+            // ([`Self::ring_places`]): at rest the ring stage places by
+            // its own, as it learns it from the rows.
             ring: None,
             ring_positions: &[],
             decode_ring_positions: None,
@@ -633,6 +677,16 @@ impl Checked {
             // ring places it by its key, as before the field.
             session_key_from_rid: facts.session_key_from_rid,
         }
+    }
+
+    /// The places the frame states of its request on its host's hash ring
+    /// (`RequestFacts.ring_positions`), the first the one a ring stage
+    /// reads, and none from a host that states none. The frame's check
+    /// held their count to the field's range. A deciding program that
+    /// keeps that ring over its own rows lends it with them
+    /// ([`FrameRequest::lending`](super::frame_request::FrameRequest::lending)).
+    pub(crate) fn ring_places(&self) -> &[u64] {
+        &self.facts.ring_positions
     }
 
     /// The frame's constraints in the engine's form: the workers its
@@ -967,8 +1021,9 @@ pub(super) fn lease(lease: &Lease, left: Duration) -> proto::Lease {
 }
 
 /// The answer of a request this controller does not decide, for `reason`:
-/// the gateway decides it locally at once. No pacing hint rides it yet:
-/// when the gateway asks again is its own interval's to say.
+/// the gateway decides it locally at once, or asks again for a request
+/// it holds on a ticket. No pacing hint rides it yet: when the gateway
+/// asks again is its own pause's to say.
 pub(crate) fn busy(id: Vec<u8>, term: u64, reason: Reason) -> proto::DecideAnswer {
     proto::DecideAnswer {
         request_id: id,

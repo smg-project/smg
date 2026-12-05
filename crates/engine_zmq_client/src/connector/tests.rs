@@ -488,6 +488,66 @@ async fn scheduler_stats_surface_as_load_signal() {
     assert_eq!(load.num_waiting, 5);
 }
 
+/// A load report and a transfer sample are kept under the index of an
+/// engine the client holds, never under an index no engine holds.
+#[tokio::test]
+async fn a_report_under_an_index_no_engine_holds_is_not_kept() {
+    let (client, mut engine, _ns) = connect().await;
+    client.keep_kv_transfer();
+    let mut stream = client
+        .submit(EngineCoreRequest {
+            request_id: "r".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine.recv_request().await.unwrap();
+
+    let report = |engine_index: u32, running: u64| RequestBatchOutputs {
+        engine_index,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: running,
+            ..Default::default()
+        }),
+        kv_transfer: Some(Box::new(
+            KvTransferStats::default().with_samples("transfer_duration", vec![0.1]),
+        )),
+        ..Default::default()
+    };
+    // The client holds the engine of index 0 alone. The chunk of request
+    // "r" follows the report on the same socket, so once the stream yields
+    // it the report before it was read.
+    let stray = EngineCoreOutputs::RequestBatch(report(1, 9));
+    let chunk = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        outputs: vec![EngineCoreOutput {
+            request_id: "r".into(),
+            new_token_ids: vec![7],
+            ..Default::default()
+        }],
+        ..report(0, 3)
+    });
+    for outputs in [stray, chunk] {
+        engine
+            .send_output(vec![Bytes::from(encode_msgpack(&outputs).unwrap())])
+            .await
+            .unwrap();
+    }
+    let chunk = stream.next().await.expect("mid-stream chunk").unwrap();
+    assert!(!chunk.finished());
+
+    assert_eq!(client.engine_load(0).map(|load| load.num_running), Some(3));
+    assert!(
+        client.engine_load(1).is_none(),
+        "a report under index 1 kept"
+    );
+    let taken: Vec<u32> = client
+        .take_kv_transfer()
+        .into_iter()
+        .map(|(engine_index, _)| engine_index)
+        .collect();
+    assert_eq!(taken, [0]);
+}
+
 /// A load reader that handed the client a signal is told of every write it
 /// reads: the dispatch, a stats-only step report (no output any request
 /// stream would see) and the release of a dropped request.

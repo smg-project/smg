@@ -1399,6 +1399,42 @@ fn qwen_audio_batched_layout_slices_items_not_mel_bins() {
     assert_eq!(extras["audio_feature_lengths"].shape, vec![1]);
 }
 
+#[test]
+fn a_value_with_no_layout_reaches_every_item_whole() {
+    let model_specific = HashMap::from([
+        (
+            "item_rows".to_string(),
+            ModelSpecificValue::int_2d(vec![1, 2, 3, 4], 2, 2),
+        ),
+        (
+            "shared_counts".to_string(),
+            ModelSpecificValue::IntVec(vec![7, 9]),
+        ),
+    ]);
+    let layouts = HashMap::from([("item_rows".to_string(), FieldLayout::Batched)]);
+    let le_bytes =
+        |values: &[i64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let mut flat_spans = FlatItemSpans::default();
+
+    for item_index in 0..2 {
+        let extras = serialize_model_specific_for_item(
+            &model_specific,
+            &layouts,
+            item_index,
+            &mut flat_spans,
+        )
+        .unwrap();
+        let shared = &extras["shared_counts"];
+        assert_eq!(shared.data, le_bytes(&[7, 9]));
+        assert_eq!(shared.shape, vec![2]);
+        assert_eq!(shared.dtype, "int64");
+        let row = &extras["item_rows"];
+        let first = 1 + 2 * item_index as i64;
+        assert_eq!(row.data, le_bytes(&[first, first + 1]));
+        assert_eq!(row.shape, vec![1, 2]);
+    }
+}
+
 fn flat_sizes(sizes: Vec<i64>) -> HashMap<String, ModelSpecificValue> {
     HashMap::from([("sizes".to_string(), ModelSpecificValue::int_1d(sizes))])
 }

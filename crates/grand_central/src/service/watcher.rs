@@ -67,7 +67,7 @@ use smg_worker::{
 };
 
 use crate::{
-    engine::view::WorkerId,
+    engine::view::{fingerprint, WorkerId},
     service::{
         client::{self, Client, Link, Watch},
         proto::{self, gateway_veto, worker_event::Event},
@@ -230,15 +230,17 @@ impl<G: Generation> WatchStream<'_, G> {
     }
 
     /// [`Self::next`] for the keeper of `link`, the link the stream was
-    /// opened on. Behind the event's lay it takes back the link's veto of
-    /// the breaker's kind on each worker whose status the lay wrote, where
-    /// that worker's breaker lets a request through again
-    /// ([`Watcher::lift`]).
+    /// opened on. Behind the event's lay it tells the link the key of each
+    /// row the lay put in the list or took out of it ([`Watcher::key`]).
+    /// Then it takes back the link's veto of the breaker's kind on each
+    /// worker whose status the lay wrote, where that worker's breaker lets
+    /// a request through again ([`Watcher::lift`]).
     pub(crate) async fn next_lifting(&mut self, link: &Link) -> Result<bool, WatchStreamEnd> {
         match self.watch.next().await {
             Ok(Some(event)) => {
                 let laid = self.watcher.lay(&event, Instant::now());
                 let wrote = laid.map_err(WatchStreamEnd::Lost)?;
+                self.watcher.key(link, &event, wrote);
                 self.watcher.lift(link, wrote);
                 Ok(true)
             }
@@ -397,6 +399,34 @@ impl<G: Generation> Watcher<G> {
             self.stands = Stands::LetGo;
         }
         taken
+    }
+
+    /// Tells `link` the registration key of each row the lay of `told` put
+    /// in the store's list, and each row that lay took out of it: what the
+    /// link's pages state beside a worker ([`Link::key_row`]). A key is
+    /// told as its fingerprint, by the crate's one function, off the row
+    /// the event states. A snapshot's last page, which `wrote` says laid
+    /// every row, tells the store's list whole ([`Link::key_rows`]). A row
+    /// changed in place keeps its id and its key, and a status moves
+    /// neither: both tell nothing.
+    ///
+    /// All of it on the task that follows the watch, behind a lay that the
+    /// store took: no request's road reads any of it.
+    fn key(&self, link: &Link, told: &proto::WorkerEvent, wrote: Wrote) {
+        let keyed = |row: &proto::WorkerRow| {
+            let key = fingerprint(row.registration_key.as_bytes());
+            (WorkerId(row.id), key)
+        };
+        match told.event.as_ref() {
+            Some(Event::Snapshot(_)) if wrote == Wrote::Every => link.key_rows(self.store.keyed()),
+            Some(Event::Registered(row)) => link.key_row(None, Some(keyed(row))),
+            Some(Event::Replaced(replaced)) => {
+                let left = replaced.old.as_ref().map(|old| WorkerId(old.id));
+                link.key_row(left, replaced.new.as_ref().map(keyed));
+            }
+            Some(Event::Removed(removed)) => link.key_row(Some(WorkerId(removed.worker_id)), None),
+            _ => {}
+        }
     }
 
     /// Takes back the veto of the breaker's kind that `link` holds on a

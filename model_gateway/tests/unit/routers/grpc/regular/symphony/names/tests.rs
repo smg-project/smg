@@ -1486,3 +1486,35 @@ fn a_model_marks_its_table_by_its_cards_or_by_its_name_and_by_no_parser_name() {
         );
     }
 }
+
+#[test]
+fn step5_parser_name_and_checkpoints_resolve_to_the_step5_table() {
+    let symphony = ParserChoice::Symphony;
+    assert_eq!(
+        named_table(&pair(Some("step5"), Some("step5"))),
+        Some(Table::Step5)
+    );
+    assert_eq!(named_table(&pair(None, Some("step5"))), Some(Table::Step5));
+    assert_eq!(
+        check(symphony, &names(Some("step5"), Some("step5"))),
+        Ok(())
+    );
+    assert_eq!(check(symphony, &names(None, Some("step5"))), Ok(()));
+    assert_eq!(check(symphony, &names(Some("step5"), None)), Ok(()));
+
+    let empty = Names::default();
+    let model_names = ModelNames {
+        labels: Names::default(),
+        flags: &empty,
+        by_alias: &[],
+    };
+    for model in [
+        "stepfun-ai/Step-5-Preview",
+        "stepfun-ai/Step-5-Preview-NVFP4",
+        "stepfun-ai/Step-5-Preview-BF16",
+    ] {
+        let resolved = reads(symphony, &model_names, model, &templates())
+            .map(|format| format.map(|format| format.name().to_string()));
+        assert_eq!(resolved, Ok(Some("step5".to_string())), "{model}");
+    }
+}

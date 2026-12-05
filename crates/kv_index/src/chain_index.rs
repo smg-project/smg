@@ -83,6 +83,7 @@
 
 use std::{
     collections::BTreeSet,
+    hash::{BuildHasher, RandomState},
     sync::{
         atomic::{fence, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, OnceLock,
@@ -285,6 +286,9 @@ pub struct ChainIndex {
     splits_mid_run: AtomicUsize,
     splits_prefix_holders: AtomicUsize,
     runs_died: AtomicUsize,
+    /// Drawn once per index and mixed into every child-table key ([`Self::child_key`]), so the
+    /// slot a child homes to does not follow from its content hash alone.
+    child_key_xor: u64,
 }
 
 impl Default for ChainIndex {
@@ -420,6 +424,7 @@ impl ChainIndex {
             },
         );
         debug_assert_eq!(root, ROOT);
+        let child_keys = RandomState::new();
         Self {
             slab,
             arena: WordArena::new(),
@@ -443,6 +448,7 @@ impl ChainIndex {
             splits_mid_run: AtomicUsize::new(0),
             splits_prefix_holders: AtomicUsize::new(0),
             runs_died: AtomicUsize::new(0),
+            child_key_xor: child_keys.hash_one(0u64),
         }
     }
 
@@ -622,14 +628,23 @@ impl ChainIndex {
 
     /// The child-table key of a child continuing a run from `offset` with the content hash
     /// `head`: a child may hang off any offset of its parent (a divergence inside a run does not
-    /// split the run), so the key carries the offset beside the hash. Never zero, which a table
-    /// slot reads as empty.
+    /// split the run), so the key carries the offset beside the hash. The index's own word keys
+    /// the mix, and the 64-bit finalizer of MurmurHash3 spreads every bit of the keyed value
+    /// over the low bits a table slot takes, so a slot depends on every bit of the hash. Every
+    /// step is a bijection, so children with distinct unkeyed values get distinct keys, but for
+    /// the one value the step below reads as 1: never zero, which a table slot reads as empty.
     #[inline]
-    fn child_key(offset: usize, head: u64) -> u64 {
-        let mixed = head
+    fn child_key(&self, offset: usize, head: u64) -> u64 {
+        let unkeyed = head
             ^ (offset as u64 + 1)
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 .rotate_left(23);
+        let mut mixed = unkeyed ^ self.child_key_xor;
+        mixed ^= mixed >> 33;
+        mixed = mixed.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        mixed ^= mixed >> 33;
+        mixed = mixed.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        mixed ^= mixed >> 33;
         if mixed == 0 {
             1
         } else {
@@ -746,7 +761,7 @@ impl ChainIndex {
         child: u32,
     ) -> Result<Option<(u32, u32)>, AtCap> {
         let generation = self.slab.run(child).generation();
-        let key = Self::child_key(offset, head);
+        let key = self.child_key(offset, head);
         loop {
             let table = run.children.load(Ordering::Acquire);
             match self.arena.table_claim(table, key, child, generation) {
@@ -805,7 +820,7 @@ impl ChainIndex {
             return;
         }
         let child_run = self.slab.run(child);
-        let key = Self::child_key(
+        let key = self.child_key(
             child_run.start().saturating_sub(run.start()),
             self.hash_at(child_run, 0),
         );
@@ -877,7 +892,7 @@ impl ChainIndex {
             new_run.parent.store(run_id, Ordering::Release);
             let claim = self.arena.table_claim(
                 table,
-                Self::child_key(offset, head),
+                self.child_key(offset, head),
                 child,
                 new_run.generation(),
             );
@@ -1138,7 +1153,7 @@ impl ChainIndex {
                 kept.push((key, child, generation));
             } else {
                 moved.push((
-                    Self::child_key(child_offset - at, self.child_head(child)),
+                    self.child_key(child_offset - at, self.child_head(child)),
                     child,
                     generation,
                 ));
@@ -1175,7 +1190,7 @@ impl ChainIndex {
                     .store(suffix_id, Ordering::Release);
             }
             kept.push((
-                Self::child_key(at, self.hash_at(run, at)),
+                self.child_key(at, self.hash_at(run, at)),
                 suffix_id,
                 suffix.generation(),
             ));
@@ -1654,7 +1669,7 @@ impl ChainIndex {
     fn plan_child(&self, window: &Window, offset: usize, head: u64) -> Plan {
         match self
             .arena
-            .table_find(window.children, Self::child_key(offset, head))
+            .table_find(window.children, self.child_key(offset, head))
         {
             Some((child, generation)) => {
                 // The child's header is the next line the walk reads: ask for it while the
@@ -1760,7 +1775,7 @@ impl ChainIndex {
         let children = run.children.load(Ordering::Relaxed);
         if let Some(found) = self
             .arena
-            .table_find(children, Self::child_key(offset, head))
+            .table_find(children, self.child_key(offset, head))
         {
             return Ok(Some(found));
         }

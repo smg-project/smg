@@ -407,8 +407,8 @@ impl Controller {
     /// fact of the request: the controller pins no request of that model,
     /// and says no word of it. A host that follows a controller and does
     /// not say the word on its own catalog refuses a pushed document
-    /// whose bindings name two keys for one request, by the rule's path,
-    /// and keeps the document it ran.
+    /// whose bindings name two keys for one request, by the path of the
+    /// later binding's rule, and keeps the document it ran.
     /// It refuses one that states a routing key beside a match on such
     /// a fact too, by the key's path, with one key or with two.
     ///
@@ -422,15 +422,9 @@ impl Controller {
     /// pushed spec that says `override: allowed`, by the field's path, and
     /// keeps the document it ran.
     ///
-    /// Its load reports restate no admission's lines: its store runs the
-    /// engine's upkeep and no task of the engine, which alone tells the
-    /// lines a report. So the validator refuses through it an admission
-    /// that is on, by the admission's path.
-    ///
-    /// It counts no admission's limits yet: a controller's count is one
-    /// counter for every gateway, charged at the ask it decides. So the
-    /// validator refuses through it a limit of an admission that is on,
-    /// by the limits' path.
+    /// It counts an admission's limits for every gateway at once, each
+    /// request at the ask it decides. So it reads no `share`: a limit's
+    /// budget is built through it with the limit's whole amount.
     ///
     /// It reads no admission's `share`: it keeps one room for every
     /// gateway, and a share is the part of a room that a gateway may use
@@ -444,10 +438,43 @@ impl Controller {
     /// nothing, whatever the call's frame states. So the validator takes
     /// a pair's canary through it, over whatever catalog it is handed.
     ///
+    /// It issues session ids, by its clients' word: a decision takes the
+    /// key its client's frame states, and the controller issues none. A
+    /// client that issues ids states the issued id as its request's key.
+    /// The crate's asking call does (`InProcess::place_asked`): it reads
+    /// the key as its host states the request, and a host that issues ids
+    /// lends the request an
+    /// [`IssuedSession`](crate::engine::IssuedSession). A client that
+    /// issues none states no key for a request that brings none: the
+    /// controller places that request by its profile, pins nothing, and
+    /// says no word of it. A host that follows a controller and does not
+    /// say the word on its own catalog refuses a pushed rule that says
+    /// `issue_session_id`, by the field's path, and keeps the document it
+    /// ran.
+    ///
     /// It takes one word off whatever catalog it is handed: that the host
-    /// issues session ids. A decision takes the key its client's frame
-    /// states, and no frame asks an id. So the validator refuses through
-    /// it a rule that says `issue_session_id`.
+    /// reads who holds a prompt by each profile's own rows. That word is
+    /// the placing calls' to say, by a case through them: no case shows it
+    /// of a decision made for a frame. So the validator refuses through it
+    /// the later of two profiles that read rows of their own for one
+    /// model's requests, in a document that matches by a fact of the
+    /// request.
+    ///
+    /// It takes another word off too: that the host lends its ring to every
+    /// request a ring places. A controller lends its ring to a request
+    /// whose frame states its place, and a frame may state none: that
+    /// request is placed by the stage's own ring, which counts in blocks.
+    /// So the validator holds through it each prefix depth to the view's
+    /// blocks.
+    ///
+    /// It says of itself that its requests are made of frames. A frame
+    /// states one list of ring places, by the word of the binding's own
+    /// profile, and none by a canary profile's. A request that a `single`
+    /// binding's canary takes would be decided over that list, and by the
+    /// stage's own ring where the frame states none. A host's own process
+    /// places it by the canary profile's own word, and may pick another
+    /// worker. So the validator refuses through it a canary whose profile
+    /// reads a ring by a place of its own.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
             .stating_tenants()
@@ -456,10 +483,11 @@ impl Controller {
             .keying_by_binding()
             .naming_profiles()
             .following_first_decisions()
-            .issuing_no_session_id()
-            .without_restated_lines()
-            .without_counted_limits()
+            .issuing_session_ids()
             .reading_no_share()
+            .reading_no_holders_by_profile()
+            .lending_no_rings()
+            .stating_places_by_frames()
     }
 
     /// Validates the configuration, installs the process crypto provider,
@@ -1186,6 +1214,15 @@ impl Controller {
         let sweep = shared.presence_task(stop.subscribe());
         tasks.spawn(async move {
             sweep.await;
+            Ok(())
+        });
+        // The store's engine runs no task of its own, so this one tells it
+        // each publication of the load monitor: the lines of an admission
+        // that is on read it (`frame_loads::tell_engine`).
+        let (published, told_stop) = (shared.loads.clone(), stop.subscribe());
+        let told = frame_loads::tell_engine(Arc::clone(&store), published, told_stop);
+        tasks.spawn(async move {
+            told.await;
             Ok(())
         });
         // The restores' clock: a leader lets go of a snapshot's cut whose

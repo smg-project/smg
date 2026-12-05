@@ -463,6 +463,7 @@ fn the_pages_list_each_lease_once_inside_both_bounds_of_a_page() {
         dispatched: true,
         age_ms: u32::MAX,
         chosen: true,
+        worker_key: u64::MAX,
     };
     let page = HelloPage {
         leases: vec![longest],
@@ -842,7 +843,12 @@ fn the_pins_pages_follow_the_leases_and_the_last_page_of_all_says_so() {
         dp_rank: u32::MAX,
         idle_ms: u32::MAX,
         model: String::new(),
+        worker_key: u64::MAX,
     };
+    // A pin at its longest takes 41 bytes of its page: its body, and its
+    // entry's tag and length.
+    let body = longest.encoded_len();
+    assert_eq!(1 + length_delimiter_len(body) + body, 41);
     let page = HelloPage {
         pins: vec![longest; PAGE_PINS],
         last: true,
@@ -895,4 +901,84 @@ fn the_link_keeps_the_keys_it_sent_last_in_two_generations() {
     let (kept, pins) = pinned(&link, PAGED);
     assert_eq!(u64::from(kept), generation + 1, "a full generation and one");
     assert_eq!(pins[..2], [(again, 71, 2), (newer, 70, 1)]);
+}
+
+/// The workers the pages of the link's next hello name, each with the key
+/// stated beside it: the leases' in the order of their ids, then the pins'
+/// in the order of their session keys.
+fn keys_stated(link: &Link) -> [Vec<(u64, u64)>; 2] {
+    let (_, leases, pins) = paged(link, PAGED);
+    let leases = leases.iter().map(|said| (said.worker_id, said.worker_key));
+    let pins = pins.iter().map(|pin| (pin.worker_id, pin.worker_key));
+    [leases.collect(), pins.collect()]
+}
+
+/// A page states beside a worker the key its row stated, as the link's
+/// keeper told it: beside the worker of a lease, the one its dispatch
+/// named, and beside the worker of a pin. A worker the keeper told nothing
+/// of is stated with no key. A worker that left the keeper's list keeps
+/// its key, by a replacement, a removal or a snapshot that holds it no
+/// more: a request in flight and a session that idles name it still.
+#[tokio::test]
+async fn a_page_states_the_key_its_keeper_told_of_a_worker() {
+    let mut peer = Peer::speaking(8, PAGED);
+    let link = peer.link.clone();
+    link.key_row(None, Some((WorkerId(70), 700)));
+    let _ = taken(&mut peer, 1, keyed(7, 41, &[70, 71])).await;
+    assert_eq!(keys_stated(&link), [vec![(70, 700)], Vec::new()]);
+    link.queue_frame(sent(7, 1));
+    let untold = [vec![(71, 0)], vec![(71, 0)]];
+    assert_eq!(keys_stated(&link), untold, "the keeper told no key of it");
+    link.key_row(None, Some((WorkerId(71), 710)));
+    let told = [vec![(71, 710)], vec![(71, 710)]];
+    assert_eq!(keys_stated(&link), told);
+
+    // The worker is registered again under another id, and that one leaves.
+    link.key_row(Some(WorkerId(71)), Some((WorkerId(72), 710)));
+    assert_eq!(keys_stated(&link), told, "a worker that was replaced");
+    link.key_row(Some(WorkerId(72)), None);
+    assert_eq!(keys_stated(&link), told);
+
+    // A snapshot's list takes the place of the keeper's list whole: a
+    // worker it holds no more left, and one it holds stands under its key.
+    link.key_row(None, Some((WorkerId(73), 730)));
+    let _ = taken(&mut peer, 2, keyed(8, 42, &[73, 74])).await;
+    link.key_rows(vec![(WorkerId(74), 740)]);
+    assert_eq!(keys_stated(&link)[0], [(71, 710), (73, 730)]);
+    link.queue_frame(sent(8, 1));
+    let both = vec![(71, 710), (74, 740)];
+    assert_eq!(keys_stated(&link), [both.clone(), both]);
+}
+
+/// The link keeps the keys of the workers that left its keeper's list in
+/// two generations of 4,096: of at least the 4,096 that left last, and of
+/// 8,192 at the most. A leave past a full generation turns the two, and
+/// the workers of the older one are forgotten: a page states no key of
+/// theirs. A worker of the list stands apart from both, whatever leaves.
+#[test]
+fn the_link_keeps_the_keys_of_the_workers_that_left_last_in_two_generations() {
+    let link = Link::idle();
+    let generation = u64::try_from(KEYS_LEFT).expect("a generation's size");
+    assert_eq!(generation, 4_096);
+    let stated = |worker: u64| key_of(&link, WorkerId(worker));
+    let leave = |workers: std::ops::RangeInclusive<u64>| {
+        for worker in workers {
+            link.key_row(None, Some((WorkerId(worker), worker + 1)));
+            link.key_row(Some(WorkerId(worker)), None);
+        }
+    };
+    link.key_row(None, Some((WorkerId(u64::MAX), 9)));
+    leave(1..=2 * generation);
+    let last = 2 * generation;
+    assert_eq!((stated(1), stated(last)), (2, last + 1), "both are full");
+
+    // One more leaves: the workers of the first generation are forgotten.
+    leave(last + 1..=last + 1);
+    assert_eq!((stated(1), stated(generation)), (0, 0));
+    assert_eq!(stated(generation + 1), generation + 2);
+    assert_eq!(stated(last + 1), last + 2);
+    assert_eq!(stated(u64::MAX), 9, "a worker of the list");
+    // A worker the keeper told no key of leaves nothing behind.
+    link.key_row(Some(WorkerId(u64::MAX - 1)), None);
+    assert_eq!(stated(u64::MAX - 1), 0);
 }

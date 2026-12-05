@@ -441,6 +441,10 @@ fn kv_connector_of(name: &str, pod: &Pod, config: &ServiceDiscoveryConfig) -> Op
     Some(connector.to_string())
 }
 
+/// The most entries a pod's worker-ports annotation may list: a longer list is
+/// refused like a malformed one.
+const MAX_WORKER_PORTS: usize = 256;
+
 /// Parse a comma-separated port list. Preserves order, rejects 0 and junk.
 fn parse_port_list(raw: &str) -> Option<Vec<u16>> {
     let mut ports = Vec::new();
@@ -455,7 +459,8 @@ fn parse_port_list(raw: &str) -> Option<Vec<u16>> {
 }
 
 /// Data ports for the pod's workers: the worker-ports annotation when present
-/// (deduped, order-preserving), else the single configured discovery port.
+/// (deduped, order-preserving, at most MAX_WORKER_PORTS entries), else the
+/// single configured discovery port.
 fn resolve_worker_ports(pod_name: &str, pod: &Pod, config: &ServiceDiscoveryConfig) -> Vec<u16> {
     let Some(raw) = pod
         .metadata
@@ -465,6 +470,13 @@ fn resolve_worker_ports(pod_name: &str, pod: &Pod, config: &ServiceDiscoveryConf
     else {
         return vec![config.port];
     };
+    if raw.split(',').nth(MAX_WORKER_PORTS).is_some() {
+        warn!(
+            "Pod {}: {} annotation lists more than {} ports, falling back to port {}",
+            pod_name, config.worker_ports_annotation, MAX_WORKER_PORTS, config.port
+        );
+        return vec![config.port];
+    }
     match parse_port_list(raw) {
         Some(mut ports) => {
             let mut seen = HashSet::new();

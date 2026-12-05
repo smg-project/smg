@@ -72,6 +72,11 @@
 //! that holds their band: each request books its part as under `enforced`.
 //! `--admission shared-unheld` names that one where it holds no band of
 //! theirs.
+//! `--admission elsewhere` names `unheld`'s at a binding of another model,
+//! ahead of the cell's own, which names none: a single request's cell or
+//! an encode request's.
+//! `--admission elsewhere-encoders` is that run with a line of the other
+//! model's encoders.
 //! `--limit admission` has the cell's binding name an admission that is on
 //! and states one limit by admission, of amounts no run reaches: each
 //! request is charged in its one counter and placed. `--limit tenant`
@@ -93,9 +98,10 @@
 //! placing call (`--entry place`). Under any other cell, and by the
 //! host's own entry, the request is made. `0`, the
 //! default, lists none, and a run under an `N` over 0 says `N` on its
-//! row. A single request's cell and a pair's take the switch: on a pair's
-//! cell the first worker of each `N` of each of its two lists carries the
-//! label, and each side is held to those. `--labels-at K` has the
+//! row. A single request's cell, a pair's and an encode request's take the
+//! switch: on a pair's cell the first worker of each `N` of each of its two
+//! lists carries the label, and each side is held to those, and an encode
+//! request's cell does the same over its three lists. `--labels-at K` has the
 //! document's binding at `K`, counted from 0, list that label in the place
 //! of the cell's own: the cell's requests are then held to no label, under
 //! a document that holds one. A single request's cell alone takes that
@@ -678,6 +684,16 @@ const CELLS: &[Cell] = &[
         document: || preset("least_load"),
         ..Cell::PLAIN
     },
+    // The `least_load` cell under a canary that takes every request. The
+    // canary's profile places by a prompt's heads on a hash ring, and the
+    // binding's own reads none. By the one call each turn lends its ring
+    // and is stated the canary profile's places where the canary takes
+    // it. Counted against `least_load`, whose turn states no place.
+    Cell {
+        name: "least_load_ring_canary",
+        document: ring_canary,
+        ..Cell::PLAIN
+    },
     // The manual preset with a request that states no key: its rule places
     // no such request.
     Cell {
@@ -972,6 +988,15 @@ const CELLS: &[Cell] = &[
         document: || preset("passthrough"),
         ..Cell::PLAIN
     },
+    // The `passthrough` cell behind a binding that asks a prompt's size
+    // and takes every turn: each turn's binding is found by its request.
+    // `random_by_size` and `round_robin_by_size` are the same of their
+    // presets. One pick decides each of the three but for that match.
+    Cell {
+        name: "passthrough_by_size",
+        document: || sized("passthrough"),
+        ..Cell::PLAIN
+    },
     Cell {
         name: "power_of_two",
         document: || preset("power_of_two"),
@@ -983,7 +1008,7 @@ const CELLS: &[Cell] = &[
     // request where the decision finds the request's binding.
     Cell {
         name: "power_of_two_by_size",
-        document: drawn_by_size,
+        document: || sized("power_of_two"),
         ..Cell::PLAIN
     },
     // The `power_of_two_by_size` cell beside the document's one profile
@@ -1044,6 +1069,11 @@ const CELLS: &[Cell] = &[
         document: || preset("random"),
         ..Cell::PLAIN
     },
+    Cell {
+        name: "random_by_size",
+        document: || sized("random"),
+        ..Cell::PLAIN
+    },
     // `random` under the rule a gateway's routing settings write for the
     // sticky override, with a request that states no key: the rule places
     // no such request. Counted against `random`, the same request under
@@ -1062,6 +1092,11 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "round_robin",
         document: || preset("round_robin"),
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "round_robin_by_size",
+        document: || sized("round_robin"),
         ..Cell::PLAIN
     },
     Cell {
@@ -1188,15 +1223,17 @@ fn by_profile(document: &PolicySpec) -> AppliedSpec {
     AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
 }
 
-/// The `power_of_two_by_size` cell's document: the `power_of_two` preset
-/// whose binding takes the model's prompts under a million tokens, ahead
-/// of a copy of it that asks nothing. Every turn of the cell is shorter:
-/// the binding that asks takes each.
-fn drawn_by_size() -> PolicySpec {
-    let mut document = preset("power_of_two");
+/// The document of a cell named by a preset and `_by_size`, of the four
+/// presets with one profile and no ring (`power_of_two_by_size` and the
+/// three one pick decides): the preset `name` whose binding takes the
+/// model's prompts under a million tokens, ahead of a copy of it that
+/// asks nothing. Every turn of such a cell is shorter: the binding that
+/// asks takes each.
+fn sized(name: &str) -> PolicySpec {
+    let mut document = preset(name);
     let rest = document.bindings[0].clone();
-    let sized = &mut document.bindings[0];
-    sized.matcher.prompt_tokens = serde_json::from_str(r#"{"max":1000000}"#).ok();
+    let asks = &mut document.bindings[0];
+    asks.matcher.prompt_tokens = serde_json::from_str(r#"{"max":1000000}"#).ok();
     document.bindings.push(rest);
     document
 }
@@ -1207,7 +1244,7 @@ fn drawn_by_size() -> PolicySpec {
 /// preset, which places by a prompt's heads on a hash ring. No turn of the
 /// cell is that long: the binding of `power_of_two_by_size` takes each.
 fn drawn_beside_a_ring() -> PolicySpec {
-    let mut document = drawn_by_size();
+    let mut document = sized("power_of_two");
     let ring = preset("prefix_hash").profiles.into_values().next();
     let ring = ring.expect("the preset's profile");
     document.profiles.insert("ring".to_owned(), ring);
@@ -1215,6 +1252,21 @@ fn drawn_beside_a_ring() -> PolicySpec {
     long.profile = Some("ring".to_owned());
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
     document.bindings.insert(0, long);
+    document
+}
+
+/// The `least_load_ring_canary` cell's document: the `least_load` preset
+/// whose binding names the profile of the `prefix_hash` preset as its
+/// canary, for every request. That profile places by a prompt's heads on a
+/// hash ring, and the binding's own profile reads none: the canary reads
+/// the ring by a place of its own.
+fn ring_canary() -> PolicySpec {
+    let mut document = preset("least_load");
+    let ring = preset("prefix_hash").profiles.into_values().next();
+    let ring = ring.expect("the preset's profile");
+    document.profiles.insert("ring".to_owned(), ring);
+    let canary = r#"{"profile":"ring","percent":100}"#;
+    document.bindings[0].canary = serde_json::from_str(canary).ok();
     document
 }
 
@@ -1650,6 +1702,11 @@ struct Run {
     /// Whether the cell's admission states a `share` under 1, under
     /// `log-only`.
     shared: bool,
+    /// Whether a binding of another model names the cell's admission, and
+    /// the cell's own names none.
+    elsewhere: bool,
+    /// Whether that other model's admission keeps a line of its encoders.
+    elsewhere_encoders: bool,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -1721,6 +1778,8 @@ fn run() -> Run {
         enforced: false,
         ticketed: admitted::Ticketed::No,
         shared: false,
+        elsewhere: false,
+        elsewhere_encoders: false,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -1759,11 +1818,14 @@ fn run() -> Run {
                 run.enforced = value.starts_with("enforced");
                 run.ticketed = admitted::ticketed(&value);
                 run.shared = value.starts_with("shared");
+                run.elsewhere = value.starts_with("elsewhere");
+                run.elsewhere_encoders = value == "elsewhere-encoders";
                 run.admission = match value.as_str() {
                     "held" | "enforced" | "enforced-issue" | "enforced-turn" | "shared" => {
                         Some(true)
                     }
                     "unheld" | "enforced-unheld" | "shared-unheld" => Some(false),
+                    "elsewhere" | "elsewhere-encoders" => Some(false),
                     other => panic!("no admission {other}"),
                 };
             }

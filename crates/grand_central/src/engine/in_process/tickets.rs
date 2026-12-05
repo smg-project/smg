@@ -10,7 +10,9 @@
 //!
 //! Under a controller the request's host is a gateway, and nobody waits on
 //! the ticket here. Its turn is listed for the gateway that holds it
-//! ([`Turned`]), and that gateway's session tells it.
+//! ([`Turned`]), and that gateway's session tells it. The gateway's own
+//! engine keeps such a ticket in a file beside this one (`asked`), and
+//! the same calls take both.
 //!
 //! The file is the engine's, for its life: a ticket stays with the
 //! admission of its name where a later document is put in force
@@ -65,6 +67,8 @@ use tokio::sync::Notify;
 use tracing::info;
 
 use super::{document::InForce, place::Turn, InProcess};
+#[cfg(feature = "follower")]
+use crate::tracking::lease::ReleaseReason;
 use crate::{
     engine::{
         framework::admission::{Lines, Part, TicketEnd, DECODES},
@@ -73,6 +77,9 @@ use crate::{
     store::GatewayId,
     tracking::lease::{LeaseId, DISPATCH_TTL},
 };
+
+#[cfg(feature = "follower")]
+mod asked;
 
 /// One admission's lines over one model's pools, as the document in force
 /// keeps them, and what that document says of the admission's tickets.
@@ -211,7 +218,7 @@ pub(crate) trait Rooms {
 }
 
 /// What an admission says of its tickets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Terms {
     /// The longest a ticket waits (`queue_timeout_ms`).
     pub queue_timeout: Duration,
@@ -259,8 +266,9 @@ pub(crate) struct Asked<'a> {
     /// controller's term in the half over the count ([`number`]).
     pub minted_under: u64,
     /// Whether the request's host holds requests. A controller says no
-    /// for a gateway whose session takes no ticket: that request is
-    /// refused where it would be held, as at the cap.
+    /// for a frame that does not say so, and for a gateway whose session
+    /// takes no ticket. Such a request is refused where it would be
+    /// held, as at the cap.
     pub holds: bool,
     /// The gateway whose request it is: the one principal of a host's own
     /// process, and under a controller the gateway that asks. A ticket is
@@ -286,12 +294,21 @@ const fn number(word: u64, issued: u64) -> u64 {
 /// What the file answers a request of a held band.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Admitted {
-    /// The profile decides the request. `booked` is the part that stands
-    /// booked for it and the pools it stands on, and its caller ends that
-    /// booking: the request's own part, or at its ticket's turn the part
-    /// the turn booked, whatever size the request states then.
+    /// The profile decides a request that is no new arrival: at the turn
+    /// of the ticket it states, or as a request of an earlier document.
+    /// `booked` is the part that stands booked for it and the pools it
+    /// stands on, and its caller ends that booking: the part the turn
+    /// booked, whatever size the request states then.
     Passed {
         /// The part booked and its pools: `None` where nothing is booked.
+        booked: Option<(Part, u8)>,
+    },
+    /// The profile decides a new arrival: a request that states no ticket,
+    /// or one that is not its own here. `booked` is the request's own part
+    /// and the pools it stands on, and its caller ends that booking. The
+    /// hold counts this pass, whatever ticket the request stated.
+    Arrived {
+        /// The part booked and its pools: `None` at a pool with no worker.
         booked: Option<(Part, u8)>,
     },
     /// The request takes a ticket.
@@ -352,6 +369,22 @@ impl Waiter {
         self.end.store(word, Ordering::Release);
         // A word said ahead of the host's first poll keeps its permit.
         self.wake.notify_one();
+    }
+
+    /// The ticket's turn came, at the word of the controller that issued
+    /// it: the reader of the host's session says it. `false` where the
+    /// wait had ended already, by any word: this waiter takes no turn, and
+    /// the word that ended it stands.
+    #[cfg(feature = "follower")]
+    pub(crate) fn turned(&self) -> bool {
+        let waited = self
+            .end
+            .compare_exchange(0, NOW, Ordering::AcqRel, Ordering::Acquire);
+        if waited.is_ok() {
+            // A word said ahead of the host's first poll keeps its permit.
+            self.wake.notify_one();
+        }
+        waited.is_ok()
     }
 
     fn read(&self) -> Option<Wait> {
@@ -727,6 +760,9 @@ impl File {
 #[derive(Debug, Default)]
 pub(crate) struct Tickets {
     file: Mutex<File>,
+    /// The tickets a controller issued this host's requests.
+    #[cfg(feature = "follower")]
+    asked: asked::AskedTickets,
 }
 
 impl Tickets {
@@ -739,6 +775,8 @@ impl Tickets {
         };
         Self {
             file: Mutex::new(file),
+            #[cfg(feature = "follower")]
+            asked: asked::AskedTickets::default(),
         }
     }
 
@@ -781,6 +819,12 @@ impl Tickets {
     /// A request decided under an earlier document than the file last
     /// heard put in force is that document's alone: it passes with
     /// nothing booked, takes no ticket, and no ticket on file is its own.
+    ///
+    /// A new arrival's pass is answered apart ([`Admitted::Arrived`]), and
+    /// the hold counts it, whatever ticket the request stated. A pass at
+    /// the stated ticket's turn is the ticket's, which was counted where
+    /// it was issued. So is the pass of an earlier document's request
+    /// that states a ticket.
     ///
     /// Out of line: a request that fits with no lock runs none of it, and
     /// its step holds none of this body.
@@ -853,7 +897,7 @@ impl Tickets {
             None => {}
         }
         if room.unstaffed() {
-            return Admitted::Passed { booked: None };
+            return Admitted::Arrived { booked: None };
         }
         let terms = room.terms();
         let held = file.held.get(asked.admission);
@@ -868,7 +912,7 @@ impl Tickets {
         room.waits(true);
         if !ahead && room.book(asked.part, asked.pools) {
             room.waits(first.is_some());
-            return Admitted::Passed {
+            return Admitted::Arrived {
                 booked: Some((asked.part, asked.pools)),
             };
         }
@@ -941,11 +985,11 @@ impl Tickets {
     /// `model` and its `pools`, whichever admission the document in force
     /// names for the request. It is the test a request that hands a ticket
     /// back passes on ([`Self::admit`]), read here with nothing taken. The
-    /// limits' step asks it ahead of the hold: the request of such a ticket
-    /// was charged when it took the ticket, and every other request is a
-    /// new arrival to the limits. The hold takes it for one too, but where
-    /// its ticket still waits under its own admission: that ticket is
-    /// answered again.
+    /// limits' step asks it ahead of the hold, of a ticket that the
+    /// engine's own call carried: the request of such a ticket was charged
+    /// when it took the ticket, and every other request is a new arrival
+    /// to the limits. The hold takes it for one too, but where its ticket
+    /// still waits under its own admission: that ticket is answered again.
     ///
     /// The admission's name is not asked, as that pass asks none: a request
     /// that had its turn behind an apply that names its admission otherwise
@@ -956,6 +1000,43 @@ impl Tickets {
             matches!(ticket.stands, Stands::Turned(..))
                 && *ticket.model == *model
                 && ticket.pools == pools
+        })
+    }
+
+    /// Whether ticket `id` is the own ticket of a request that `gateway`
+    /// asks its controller for, as the hold reads one that such an ask
+    /// states ([`Self::admit`]): `gateway` holds it, it is of the request's
+    /// `model` and its `pools`, and it stands turned, whichever admission
+    /// the document in force names for the request, or it still waits
+    /// under `admission`, the request's own. The hold passes the first and
+    /// answers the second its ticket again: a gateway asks its controller
+    /// again while its ticket waits. It is read here with nothing taken.
+    /// The limits' step asks it ahead of the hold, of a ticket that a
+    /// controller's word of the ask states: the request of such a ticket
+    /// was charged when it took the ticket, and every other request is a
+    /// new arrival to the limits, as it is to the hold.
+    ///
+    /// The admission's name is not asked of a turned ticket, as that pass
+    /// asks none ([`Self::turned_for`]). A ticket that another gateway
+    /// holds is no word of the request: the gateway that states it is
+    /// charged as a new arrival.
+    pub(crate) fn own_for(
+        &self,
+        id: u64,
+        gateway: GatewayId,
+        admission: &str,
+        model: &str,
+        pools: u8,
+    ) -> bool {
+        let file = self.file.lock();
+        file.tickets.get(&id).is_some_and(|ticket| {
+            let plan = *ticket.model == *model && ticket.pools == pools;
+            let stands = match ticket.stands {
+                Stands::Turned(..) => true,
+                Stands::Waiting => *ticket.admission == *admission,
+                Stands::Closed => false,
+            };
+            ticket.gateway == gateway && plan && stands
         })
     }
 
@@ -1291,8 +1372,15 @@ impl InProcess {
     /// gives the ticket up is made here, and the future answered holds
     /// it. So a wait dropped before any poll, as by a host whose other
     /// arm was ready first, gives the ticket up as any other does.
+    ///
+    /// A ticket a controller issued waits here too, under the same
+    /// guard. Its waiter is the one its link tells the turn
+    /// ([`Self::asked_waiter`]), and the file of such tickets reads the
+    /// wait's end ([`Self::asked_turned`]).
     pub(super) fn turn_of(&'static self, id: u64) -> impl Future<Output = Turn> {
         let waiter = self.tickets.waiter(id);
+        #[cfg(feature = "follower")]
+        let waiter = waiter.or_else(|| self.asked_waiter(id));
         let wait = Leaving {
             engine: self,
             id,
@@ -1308,6 +1396,10 @@ impl InProcess {
             };
             let ended = waiter.ended().await;
             wait.waits = false;
+            #[cfg(feature = "follower")]
+            if let Some(turn) = self.asked_turned(id, &waiter, ended) {
+                return turn;
+            }
             match ended {
                 Wait::Now => Turn::Now,
                 Wait::Closed { retry_after_secs } => {
@@ -1326,8 +1418,13 @@ impl InProcess {
         }
     }
 
-    /// [`InProcess::give_up`] for the ticket of number `id`.
+    /// [`InProcess::give_up`] for the ticket of number `id`. One that a
+    /// controller issued is given up at that controller, as abandoned.
     pub(super) fn given_up(&self, id: u64) {
+        #[cfg(feature = "follower")]
+        if self.asked_ended(id, Some(ReleaseReason::Abandoned)) {
+            return;
+        }
         self.tickets.give_up(id, &*self.in_force(), Instant::now());
     }
 
@@ -1368,9 +1465,19 @@ impl InProcess {
     /// an admission on, a close that refuses nobody too, and wherever
     /// the close ended a ticket. A close that ended none under a document
     /// with no admission is silent, and so is every later close.
+    /// A ticket a controller issued ends at every close, and the line
+    /// counts it with the engine's own.
     pub(super) fn close_tickets(&self) {
         let in_force = self.in_force();
-        let Some(refused) = self.tickets.close(&*in_force, Instant::now()) else {
+        let own = self.tickets.close(&*in_force, Instant::now());
+        // A controller's tickets end at every close, a later one too. The
+        // close that closes the step counts them with the engine's own.
+        #[cfg(feature = "follower")]
+        let own = {
+            let asked = self.asked_closed();
+            own.map(|own| own + asked)
+        };
+        let Some(refused) = own else {
             return;
         };
         if refused > 0 || in_force.spec.engine().admitted().is_some() {

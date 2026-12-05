@@ -66,16 +66,27 @@ fn serialize_request_body_impl<T: Serialize>(
     raw_len: Option<usize>,
     strip_defaults: bool,
 ) -> Result<Vec<u8>, RequestBodyError> {
-    let bytes = serialize_json_sized(typed_req, raw_len).map_err(RequestBodyError::Serialize)?;
+    let mut bytes =
+        serialize_json_sized(typed_req, raw_len).map_err(RequestBodyError::Serialize)?;
 
-    // With no alias and no worker edit only the strip can change an object:
-    // a body it would leave alone goes out unparsed.
+    // With no alias only the strip and the worker's edit can change an
+    // object: a body the strip would leave alone goes out unparsed, with the
+    // DP rank, where that is the worker's edit, laid as its last field.
     if canonical_model.is_none()
-        && !worker.mutates_request()
         && bytes.first() == Some(&b'{')
         && !(strip_defaults && may_carry_stripped_sglang_default(&bytes))
     {
-        return Ok(bytes);
+        if !worker.mutates_request() {
+            return Ok(bytes);
+        }
+        if let Some(rank) = worker
+            .dp_rank()
+            .filter(|_| worker.uses_builtin_prepare_request())
+        {
+            if append_last_field(&mut bytes, DATA_PARALLEL_RANK, rank)? {
+                return Ok(bytes);
+            }
+        }
     }
 
     // A body the raw editor cannot parse (in practice: non-objects) takes
@@ -124,6 +135,31 @@ fn serialize_request_body_impl<T: Serialize>(
     } else {
         Ok(bytes)
     }
+}
+
+/// Lay `"name":value` as the last field of `body`, a compact JSON object:
+/// the bytes [`RawBody`] writes when it appends that field, written in the
+/// buffer's own slack. Answers `false` and leaves `body` as it is where it
+/// holds no field or `name` appears anywhere in it, so the raw editor decides
+/// whether the field already stands. `name` needs no escaping.
+fn append_last_field(
+    body: &mut Vec<u8>,
+    name: &str,
+    value: usize,
+) -> Result<bool, RequestBodyError> {
+    if body.len() < 3
+        || body.last() != Some(&b'}')
+        || memchr::memmem::find(body, name.as_bytes()).is_some()
+    {
+        return Ok(false);
+    }
+    body.pop();
+    body.extend_from_slice(b",\"");
+    body.extend_from_slice(name.as_bytes());
+    body.extend_from_slice(b"\":");
+    serde_json::to_writer(&mut *body, &value).map_err(RequestBodyError::Serialize)?;
+    body.push(b'}');
+    Ok(true)
 }
 
 /// The `Value` pipeline, kept for bodies [`RawBody`] cannot parse and for a

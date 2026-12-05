@@ -71,7 +71,7 @@ use super::{
     generations::{
         Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
     },
-    hello_pages::{self, Asserted, Pages, Pinned},
+    hello_pages::{self, Asserted, KeysRead, Pages, Pinned},
     lifecycle::{self, OwnFailed},
     membership::MembershipCalls,
     principal::{self, Layer, Principal},
@@ -412,11 +412,11 @@ impl Shared {
     }
 
     /// This state where the load monitor polls every `every`: a regime
-    /// stream's frames leave no faster ([`watch_regime::least`]). The bind
+    /// stream's frames leave no faster ([`Seats::polled_every`]). The bind
     /// says it once, ahead of the first listener.
     #[must_use]
     pub(crate) fn polling(mut self, every: Duration) -> Self {
-        self.regimes.least = watch_regime::least(every);
+        self.regimes.polled_every(every);
         self
     }
 
@@ -802,6 +802,14 @@ impl LeaseHand {
     /// and which did not leave ([`lifecycle::ticket_given_up`]).
     pub(crate) fn unheard(&self, ticket: u64) {
         lifecycle::ticket_given_up(&self.store, self.hand.gateway(), ticket);
+    }
+
+    /// Reads a step of the workers those pages name by their keys, where
+    /// the hand's store lists none under a page's id
+    /// ([`Pages::follow_keys`]): asked ahead of the restore's first step,
+    /// until it answers a step that was not whole.
+    pub(crate) fn follow_keys(&self, pages: &mut Pages, read: &mut KeysRead) -> bool {
+        pages.follow_keys(&self.store, read)
     }
 
     /// The inverse rule of the pages the hand's gateway said behind its

@@ -448,6 +448,32 @@ fn a_frames_lease_states_the_size_its_requests_frame_stated() {
     );
 }
 
+/// A plugin's event of a completed lease carries no cached count, whatever
+/// its outcome states: a plugin's record does not carry that count yet.
+/// The event is the session's frame of the same outcome with the count
+/// left unset, so a plugin reads the bytes it read before the count.
+#[test]
+fn a_completed_event_carries_no_cached_count() {
+    use crate::tracking::lease::{wire, Lease, LeaseId, Outcome, TransportClass};
+
+    let mut outcome = Outcome::reported(200, TransportClass::Ok);
+    (outcome.tokens_in, outcome.tokens_out, outcome.tokens_cached) = (9, 5, 4);
+    let lease = Lease {
+        id: LeaseId(3),
+        ..Lease::default()
+    };
+    let proto::lifecycle_event::Event::Completed(event) = super::completed(&lease, &outcome) else {
+        panic!("a completed lease's event");
+    };
+    let counts = (event.tokens_in, event.tokens_out, event.tokens_cached);
+    assert_eq!(counts, (9, 5, 0));
+    let session = wire::completed(lease.id, &outcome);
+    assert_eq!(session.tokens_cached, 4, "the session's frame carries it");
+    outcome.tokens_cached = 0;
+    let before = wire::completed(lease.id, &outcome).encode_to_vec();
+    assert_eq!(event.encode_to_vec(), before);
+}
+
 /// The frame carries each candidate's requests in flight as the
 /// request's facts read them: the row's own count.
 #[test]
@@ -540,6 +566,40 @@ fn the_frame_states_no_source_of_its_session_key() {
     let request = frame.request.expect("the frame's request");
     assert!(request.session_key.is_some(), "the plugin is shown the key");
     assert!(!request.session_key_from_rid);
+}
+
+/// A plugin's frame states no place of its request on a ring, though the
+/// plugin is shown the key the place is hashed from: the list is a host's
+/// to its controller, and a plugin is lent no ring.
+#[test]
+fn the_frame_states_no_place_on_a_ring() {
+    use crate::{
+        document::spec::Needs,
+        engine::view::{Identity, PoolFacts, RequestFacts},
+        plugins::shared::config::{Exposure, Reveal},
+    };
+
+    let places = [0xf73b_ad05_1bc2_1359];
+    let facts = RequestFacts {
+        session_key: Identity::plain("session-a"),
+        ring_positions: &places,
+        ..RequestFacts::default()
+    };
+    let exposure = Exposure {
+        session_key: Reveal::Plain,
+        ..Exposure::default()
+    };
+    let frame = super::decide(
+        1,
+        &facts,
+        &[],
+        &PoolFacts::default(),
+        &exposure,
+        Needs::default(),
+    );
+    let request = frame.request.expect("the frame's request");
+    assert!(request.session_key.is_some(), "the plugin is shown the key");
+    assert!(request.ring_positions.is_empty());
 }
 
 /// The frame carries each candidate's count of the request's session

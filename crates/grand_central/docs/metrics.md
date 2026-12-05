@@ -134,7 +134,8 @@ Its `document_awaited` counts the requests of a controller that holds no spec.
 
 - Such a controller has no spec source, an empty spec store, or a first spec still awaited by its new leader.
 
-- It answers each request `Busy` with no reason, and the request's gateway decides it.
+- It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
+  A first ask of a band the gateway's own spec holds waits on the gateway's own ticket.
 
 - A leader that answers so while its worker list is unproven counts under no cause.
   `smg_grand_central_decide_busy_total` holds those answers under `unspecified`.
@@ -157,7 +158,7 @@ This is the family an embedded gateway publishes.
 - At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them.
   So does one at the release of a lease a decision gives up.
 
-- `upkeep` is a run of the engine's upkeep that panicked at the controller's sweep.
+- `upkeep` is a run of the engine's upkeep that panicked at the controller's sweep, or the engine's read of a load report that panicked.
 
 **`smg_policy_shadow_decisions_total`.**
 This is the family an embedded gateway publishes, with its labels and their values.
@@ -180,6 +181,11 @@ This is the family an embedded gateway publishes, with its labels and their valu
   A standby decides no request, and a new leader counts from the time it leads.
 
 - The fleet's count is the sum over the replicas' endpoints.
+
+**The admission's families.**
+The page ends with the families of a spec's admissions.
+The engine writes them as text at each scrape, so the table above lists none, and no recorder of the controller holds one.
+[Admissions](#admissions) has them.
 
 ## Plugin stats
 
@@ -384,7 +390,8 @@ It is read from the engine at each scrape.
 ### Admissions
 
 Eight families show what a spec's admissions count.
-The engine writes them as text at each scrape (`InProcess::render_series`), and the gateway appends that text to its page.
+The engine writes them as text at each scrape (`InProcess::render_series`), and its host appends that text to its page.
+An SMG gateway does, and so does the standalone controller on its own metrics page.
 
 - `smg_policy_admission_requests_total{admission,band,result}` counts the requests of a held band by their first answer.
   Under `log-only`, `result` is `passed` or `would-hold`.
@@ -419,6 +426,9 @@ The engine writes them as text at each scrape (`InProcess::render_series`), and 
 - Under `log-only` no ticket is issued, so the three families count nothing more there.
   They read zero where the admission never held a request.
 
+- A gateway under a controller counts no request that it holds on a ticket of its own, in any admission family.
+  Its first ask got no answer, and its shed names the admission.
+
 - `smg_policy_admission_limit_requests_total{admission,limit,result}` counts the requests at their first decision by a limit's answer.
   `result` is `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
   A limit in `enforce` counts `refused` for a request that it keeps out, and a limit in `log-only` counts `would-refuse`.
@@ -443,6 +453,9 @@ The engine writes them as text at each scrape (`InProcess::render_series`), and 
 
 - A classic gateway publishes no such family.
   Neither does an engine whose spec turns no admission on.
+
+- On a controller the counts are a replica's own.
+  A standby judges no request, so the fleet's count is the sum over the replicas' pages.
 
 The engine also writes a log line where a line turns, and none at a request: each names the admission, the model and the line.
 It warns where a line counts no worker, and says where it counts one again.

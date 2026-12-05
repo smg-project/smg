@@ -4,6 +4,8 @@
 //! the host's own worker objects. Each case states its request once for
 //! each half, as a host does.
 
+mod held;
+
 use std::{future::Future, pin::pin, task::Poll};
 
 use smg_worker::{identity::basic::WorkerLoadGuard, registry::WorkerRegistry};
@@ -16,7 +18,7 @@ use crate::{
         decision_engine::{DecisionRefused, DecodeRefused, TokenKey},
         in_process::lists::WALKED,
         view::WireModes,
-        EncoderFacts,
+        EncoderFacts, IssuedSession,
     },
     service::{
         client::{
@@ -34,6 +36,7 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
+mod held_lists;
 mod profiles;
 
 /// The id each case's request states: one byte, as the peer answers it.
@@ -422,6 +425,50 @@ async fn a_target_that_does_not_hold_is_passed_over() {
         panic!("a dispatch");
     };
     assert_eq!((sent.lease_id, sent.target_index), (LEASE, 3));
+}
+
+/// A target is placed on the object that the list lent to its request
+/// holds for its record. The holder's entry is read first, by one lookup
+/// of the record's id: where the list holds the entry's object, the
+/// registry is asked nothing. Where it does not, the registry is asked by
+/// the id that entry names, and the target holds by the object it lists.
+///
+/// Here another writer laid an object under the record's address, so the
+/// two differ: a list lent ahead of that write holds the entry's, and one
+/// lent behind it the registry's. So does a list lent in the instant of a
+/// lay hold the object the lay replaces.
+#[tokio::test(start_paused = true)]
+async fn a_target_is_placed_on_the_object_its_list_holds() {
+    for lends_own in [true, false] {
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let host = Host::new(1, &peer);
+        let own = Arc::clone(&host.workers[0]);
+        let other = ready_worker(own.url(), MODEL);
+        let registry = host.objects.registry();
+        registry.register_or_replace(Arc::clone(&other));
+        let id = host.objects.object(host.rows[0]).expect("the row's object");
+        let listed = registry.get(&id).expect("the registry lists one");
+        assert!(Arc::ptr_eq(&listed, &other), "another writer's object");
+        let held = host.objects.object_of(host.rows[0]).expect("the entry's");
+        assert!(Arc::ptr_eq(&held, &own), "the entry's own stands");
+        // As an engine holds each that picked it: ready, in its list.
+        own.set_status(WorkerStatus::Ready);
+        other.set_status(WorkerStatus::Ready);
+
+        let lent = if lends_own { &own } else { &other };
+        let list = PublishedList::new([Arc::clone(lent)].into());
+        let request = PlaceRequest {
+            request_id: Some(ID),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+        };
+        let told = pick_of(&[host.rows[0]]);
+        let (_, asked) = host.asked(&mut peer, &request, told).await;
+        let (placed, gave_up) = asked.place_saying(&request);
+        let placement = placed.expect("a placement");
+        assert_eq!((gave_up, placement.profile), (None, "controller"));
+        assert!(Arc::ptr_eq(&placement.worker, lent), "the list's object");
+    }
 }
 
 /// An answer none of whose targets holds is given up as a commit that
@@ -1112,9 +1159,8 @@ async fn a_controllers_shed_is_the_requests_answer() {
     };
     assert_eq!(asked.place(&host.request()).err(), Some(answer));
 
-    // The queue names a ticket, and is answered as queued all the same:
-    // the ticket is its controller's, and no call of this host's engine
-    // knows it.
+    // The queue names a ticket, and a host that holds no request is
+    // answered as queued all the same. It gives the ticket up by name.
     let numbered = proto::Queue {
         ticket: 7,
         ..proto::Queue::default()
@@ -1125,7 +1171,47 @@ async fn a_controllers_shed_is_the_requests_answer() {
     });
     let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
     assert_eq!(asked.place(&host.request()).err(), Some(Unplaced::Queued));
+    let gone = held::given_up(7, Reason::Abandoned);
+    assert_eq!(report(&mut peer).await, gone);
     assert!(silent(&mut peer), "neither answer holds a lease");
+}
+
+/// A controller's refusal under a limit is the request's answer, and its
+/// host reads it as its own engine's. The shed keeps the limits' name
+/// through the door, so the engine's typed read says a limit's refusal
+/// with its hint ([`Unplaced::refusal`]). A hint of zero crosses as zero,
+/// and reads as no retry.
+#[tokio::test(start_paused = true)]
+async fn a_controllers_refusal_under_a_limit_is_read_as_a_limits() {
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    for (hint, read) in [(7, NonZeroU16::new(7)), (0, None)] {
+        let shed = proto::Shed {
+            reason: proto::ShedReason::FlowLimit.into(),
+            emptied_by: ADMISSION_LIMIT.to_owned(),
+            retry_after_secs: u32::from(hint),
+            ..proto::Shed::default()
+        };
+        let told = Answer::Decision(proto::Decision {
+            outcome: Some(Told::Shed(shed)),
+            ..proto::Decision::default()
+        });
+        let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+        assert!(asked.refused(), "a shed");
+        let answer = asked.place(&host.request()).err();
+        let answer = answer.expect("the request is refused");
+        let shed = Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            emptied_by: ADMISSION_LIMIT,
+            retry_after_secs: hint,
+            side: None,
+        };
+        assert_eq!(answer, shed, "a hint of {hint}");
+        let limit = Refusal::Limit { retry_after: read };
+        assert_eq!(answer.refusal(), Some(limit), "a hint of {hint}");
+    }
+    assert!(silent(&mut peer), "a refusal holds no lease");
 }
 
 /// The word of an answer given up is said of an answer that picked, and
@@ -1311,6 +1397,53 @@ async fn the_host_decides_where_its_controller_gives_no_answer() {
     let asked = host.ask(&host.request()).await;
     let placement = asked.place(&host.request()).expect("a placement");
     assert!(host.decided_itself(&placement));
+}
+
+/// A host's engine that decides by turns under an admission of one limit:
+/// two requests a minute in `enforce`, at a share of a half. The host's own
+/// budget is one request a minute.
+fn limited() -> InProcess {
+    let written = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "round_robin": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": { "batch": {
+            "enabled": true,
+            "share": 0.5,
+            "limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
+        } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "round_robin", "admission": "batch" }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(written).expect("a well-formed document");
+    engine_of(&document)
+}
+
+/// A controller that gives no answer leaves the request to its host, and
+/// the host's engine charges it in its own limits, by `share`. Of two
+/// requests a minute at a share of a half the host places one alone, and
+/// refuses the next as its own limit's: under the limits' name, with the
+/// seconds until its budget has room.
+#[tokio::test(start_paused = true)]
+async fn a_host_its_controller_leaves_alone_counts_its_own_share_of_a_limit() {
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let host = Host::of(limited(), 2, &peer);
+    let busy = || Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy()).await;
+    let placement = asked.place(&host.request());
+    let placement = placement.expect("the host's one request a minute");
+    assert_eq!(placement.profile, "round_robin", "the host's own engine");
+    drop(placement);
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy()).await;
+    let refused = asked.place(&host.request()).err();
+    let refusal = refused.and_then(|refused| refused.refusal());
+    let hinted = matches!(
+        refusal,
+        Some(Refusal::Limit {
+            retry_after: Some(_)
+        })
+    );
+    assert!(hinted, "{refusal:?}");
 }
 
 /// A host reads why its controller gave no answer, ahead of the second
@@ -1801,6 +1934,145 @@ async fn the_frame_states_the_number_a_request_names_its_worker_by() {
     assert_eq!(host.frame(&mut peer, &unnamed).named_worker, None);
 }
 
+/// A ring that says a text stands at its length, and a head a thousand or
+/// two past its own: a gateway's two recipes, told apart. Nothing walks it
+/// here: a controller's answer places the request.
+#[derive(Debug)]
+struct ByLength;
+
+impl LentRing for ByLength {
+    fn position(&self, key: &str) -> u64 {
+        key.len() as u64
+    }
+
+    fn head_position(&self, head: Head<'_>) -> Option<u64> {
+        Some(match head {
+            Head::Tokens(ids) => 1_000 + ids.len() as u64,
+            Head::Text(text) => 2_000 + text.len() as u64,
+        })
+    }
+
+    fn walk(&self, position: u64, _: &mut dyn FnMut(&str) -> bool) {
+        panic!("the ring was walked from {position}");
+    }
+}
+
+/// The frame of a request that lends its host's ring states where the
+/// request's routing value stands on that ring, under a document whose
+/// ring places the value by its own text: one place, the lender's answer
+/// for the text. The wire contract spells that recipe, and a controller
+/// lays the ring by it. A head's place is of another recipe: under the
+/// prefix form the host's own request states the places its lender
+/// answers, and the frame states none. A request that lends no ring
+/// states none, and neither does one with no routing value, nor one under
+/// a document with no ring.
+#[tokio::test(start_paused = true)]
+async fn the_frame_states_its_routing_values_place_on_a_lent_ring_and_no_heads() {
+    // A window of six: no ask of the case is answered.
+    let mut peer = Peer::new(6);
+    peer.read_hello().await;
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let tokens: Vec<u32> = (0..64).collect();
+    let mut asks = 0_u8;
+    // The places the host's own request states, then its frame's.
+    let mut places = |name: &str, headers: &dyn HeaderRead, lent: bool| {
+        let host = Host::of(preset(name), 3, &peer);
+        // Each ask under an id of its own: an earlier one's stays taken.
+        asks += 1;
+        let id = char::from(asks).to_string();
+        let ring: &dyn LentRing = &ByLength;
+        let request = PlaceRequest {
+            request_id: Some(&id),
+            prompt: Prompt {
+                tokens: Some(&tokens),
+                ..Prompt::NONE
+            },
+            headers,
+            ring: lent.then_some(ring),
+            ..host.request()
+        };
+        let made = Made::new(host.engine, &request, &[]);
+        let own = made.make(host.engine.standing_spec()).facts;
+        let own = own.ring_positions.to_vec();
+        let sent = host.frame(&mut peer, &request);
+        let sent = sent.facts.expect("the request's facts").ring_positions;
+        (own, sent)
+    };
+    let text = "conv-1".len() as u64;
+    let ring = "consistent_hashing";
+    assert_eq!(places(ring, &keyed, true), (vec![text], vec![text]));
+    assert_eq!(places(ring, &keyed, false), (Vec::new(), Vec::new()));
+    assert_eq!(places(ring, &(), true), (Vec::new(), Vec::new()));
+    // The prefix form: the key's place as a head, and a prompt's heads.
+    let head = (vec![2_000 + text], Vec::new());
+    assert_eq!(places("prefix_hash", &keyed, true), head);
+    let (heads, sent) = places("prefix_hash", &(), true);
+    assert!(!heads.is_empty(), "the host's own request reads its heads");
+    assert!(sent.is_empty(), "no head's place crosses");
+    assert_eq!(
+        places("round_robin", &keyed, true),
+        (Vec::new(), Vec::new())
+    );
+}
+
+/// The frame states the size of the request's body as the request states
+/// it (`DecideRequest.body_tokens`), and none for a request that states
+/// none. The count its facts state is the prompt's own beside either. So
+/// it is over a session of the oldest protocol too: no session holds the
+/// word back.
+#[tokio::test(start_paused = true)]
+async fn the_frame_states_the_size_a_request_states_of_its_body() {
+    let tokens = (0..600).collect::<Vec<u32>>();
+    let prompt = Prompt {
+        tokens: Some(&tokens),
+        ..Prompt::NONE
+    };
+    for protocol in [3, 1] {
+        let mut peer = Peer::speaking(2, protocol);
+        peer.read_hello().await;
+        let host = Host::new(3, &peer);
+        let sized = PlaceRequest {
+            prompt,
+            body_tokens: 4_096,
+            ..host.request()
+        };
+        let sent = host.frame(&mut peer, &sized);
+        let count = sent.facts.map(|facts| facts.prompt_tokens);
+        assert_eq!((sent.body_tokens, count), (4_096, Some(600)), "{protocol}");
+        // Under an id of its own: the first ask's stays taken while it waits.
+        let bare = PlaceRequest {
+            request_id: Some("\u{2}"),
+            prompt,
+            ..host.request()
+        };
+        let sent = host.frame(&mut peer, &bare);
+        let count = sent.facts.map(|facts| facts.prompt_tokens);
+        assert_eq!((sent.body_tokens, count), (0, Some(600)), "{protocol}");
+    }
+}
+
+/// The frame states the tenant its request states, and none for a request
+/// that states none: its controller passes such a frame through a limit
+/// by tenant uncounted.
+#[tokio::test(start_paused = true)]
+async fn the_frame_states_no_tenant_for_a_request_that_states_none() {
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let host = Host::new(3, &peer);
+    let sent = host.frame(&mut peer, &host.request());
+    let tenant = sent.facts.map(|facts| facts.tenant);
+    assert_eq!(tenant, Some(None), "no tenant stated");
+    // Under an id of its own: the first ask's stays taken while it waits.
+    let named = PlaceRequest {
+        request_id: Some("\u{2}"),
+        tenant: Some("acme"),
+        ..host.request()
+    };
+    let sent = host.frame(&mut peer, &named);
+    let tenant = sent.facts.and_then(|facts| facts.tenant);
+    assert!(tenant.is_some(), "the tenant the request states");
+}
+
 /// Nothing of a request that is not asked is made in the first half: no
 /// header is read for it, whatever its name, and the host's engine makes
 /// it once, in its own call. So it is while no session stands on the link,
@@ -1939,6 +2211,85 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
     // The other binding's header is no key of a request.
     assert_eq!(key_of(300, &[("x-chat", "c-1")]), None);
     assert_eq!(key_of(4, &[("x-talk", "t-1")]), None);
+}
+
+/// A host that issues session ids issues one where it asks its controller
+/// too: the asking call makes the request as the engine's own placing call
+/// does. The frame states the issued id as its request's key, which a
+/// controller pins by its clients' word
+/// ([`StageRegistry::issuing_session_ids`]). The second half lends the
+/// request a value of its own and is answered the same id: the
+/// controller's placement names it as the request's routing value. The
+/// request that brings the id back under the rule's header states the
+/// same key, and one that is lent no value is asked no id and states
+/// none.
+#[tokio::test(start_paused = true)]
+async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-talk"]},
+        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*"},"profile":"turns",
+           "sessions":{"sticky_header":"x-talk","issue_session_id":true}}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let catalog = StageRegistry::builtin().issuing_session_ids();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    // A window of three: the first ask is answered, and each of the two
+    // behind it is given no answer and holds its credit while it waits.
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let host = Host::of(
+        InProcess::new(spec.expect("the document validates")),
+        3,
+        &peer,
+    );
+
+    // The first half: the frame's key is the id its value was issued.
+    let own = [("x-request-id", "request-7")];
+    let first = IssuedSession::over(&own, "x-request-id");
+    let stated = PlaceRequest {
+        headers: &own,
+        issued_session: Some(&first),
+        ..host.request()
+    };
+    let told = pick_of(&[host.rows[1]]);
+    let (facts, asked) = host.asked(&mut peer, &stated, told).await;
+    let key = facts.session_key.and_then(|key| key.form);
+    assert!(key.is_some(), "the issued id is the frame's key");
+    let id = first.id().expect("an issued id").to_owned();
+
+    // The second half: a new value over the same own id, the same id.
+    let second = IssuedSession::over(&own, "x-request-id");
+    let stated = PlaceRequest {
+        headers: &own,
+        issued_session: Some(&second),
+        ..host.request()
+    };
+    let placement = asked.place(&stated).expect("a placement");
+    assert_eq!(
+        (placement.profile, placement.routing_key),
+        ("controller", Some(id.as_str()))
+    );
+    assert_eq!(second.id(), Some(id.as_str()));
+
+    // The key the frame of a request with `headers` states, under an id of
+    // its own.
+    let mut asks = 1_u8;
+    let mut key_of = |headers: &dyn HeaderRead| {
+        asks += 1;
+        let own_id = char::from(asks).to_string();
+        let request = PlaceRequest {
+            headers,
+            request_id: Some(own_id.as_str()),
+            ..host.request()
+        };
+        let facts = host.frame(&mut peer, &request).facts;
+        let key = facts.expect("the request's facts").session_key;
+        key.and_then(|key| key.form)
+    };
+    let back = [("x-talk", id.as_str())];
+    assert_eq!(key_of(&back), key, "the id brought back");
+    assert_eq!(key_of(&own), None, "a request lent no value is asked no id");
 }
 
 /// A pair's host: [`Host`] with its rows in two lists, the first half of

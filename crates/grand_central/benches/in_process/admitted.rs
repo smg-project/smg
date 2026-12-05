@@ -22,8 +22,29 @@
 //! it does not hold.
 //! The count beside the same run without the switch is what a log-only
 //! admission costs the requests of its binding. A cell whose host adds no
-//! stage takes the switch. An encode request's cell and a cell of three
-//! sides do not: this build runs no admission under the plan `epd`.
+//! stage takes the switch. An encode request's cell takes `held`,
+//! `unheld` and the two words of `shared`, with a line for its prefills
+//! and one for its decodes. Its admission keeps a third line, for its
+//! encoders: that line reads the requests that wait at each encoder, as
+//! the reports state them, against a capacity no run reaches. Under
+//! `shared` its request's booking ends at its step. It takes no word of
+//! `enforced`: no admission holds a request under the plan `epd`.
+//!
+//! `--admission elsewhere`: the admission is `unheld`'s, and a copy of the
+//! cell's binding under another model's name states it, ahead of the
+//! cell's own binding, which names none. No request of the run is that
+//! model's. The count beside the same run without the switch is what a
+//! document that turns an admission on costs a request whose binding names
+//! none. A single request's cell takes the word, and an encode request's.
+//! An encode request's admission writes no third line: the document then
+//! writes no line of the encoders, and the cell counts what such a
+//! document pays.
+//!
+//! `--admission elsewhere-encoders`: `elsewhere`'s run, and the other
+//! model's admission keeps the third line too. The cell counts a request
+//! that reads no line of the encoders under a document that writes one.
+//! A single request's cell has no encoders: under this word its run is
+//! `elsewhere`'s own.
 //!
 //! `--admission enforced-issue` and `enforced-turn` time a ticket. The
 //! admission holds band 0 under `enforce` by one line that a single
@@ -40,14 +61,21 @@
 //!
 //! `--limit admission|tenant|no-tenant`: the cell's admission states one
 //! limit, of requests and of tokens, in amounts no run reaches. Each
-//! request takes its whole decision and is charged at it: in the
-//! admission's one counter, in its tenant's among the 1,024 the requests
-//! of the placing call take turns among, or in none where the limit
-//! counts by tenant and the requests state none. No request states a size
-//! of its body, so each is charged one request and no token. With no
-//! `--admission` the admission states the limit and no line, and holds no
-//! request. The count beside the same run without the switch is what a
-//! log-only limit costs the requests of its binding.
+//! request is charged once: in the admission's one counter, in its
+//! tenant's among the 1,024 the requests of the placing call take turns
+//! among, or in none where the limit counts by tenant and the requests
+//! state none. No request states a size of its body, so each is charged
+//! one request and no token. With no `--admission` the admission states
+//! the limit and no line, and holds no request: the placing call charges
+//! a request of a cell that one pick decides and then picks its place,
+//! one of a cell that a draw of two rows decides and then draws it,
+//! and every other request takes its whole decision and is charged ahead
+//! of it. The count beside the same run without the switch is what a
+//! log-only limit costs the requests of its binding. The admission stands
+//! at the cell's own binding, behind the other models' where the run
+//! states some: under `--other-models 1 --labels N --labels-at 0` the
+//! other model's binding lists a label, so the document mixes the cell's
+//! charged place with a place of another kind.
 //!
 //! `--limit both`: the admission states two such limits, one by admission
 //! and one by tenant, and each request states a tenant.
@@ -68,7 +96,7 @@ use smg_grand_central::{
     tracking::{Placement, ReleaseReason},
 };
 
-use super::{place, Host, Run, MODEL};
+use super::{place, Host, Run, Shadowed, MODEL};
 
 /// What a run under `--admission` times of a ticket: nothing, its issue
 /// (`enforced-issue`) or its turn (`enforced-turn`).
@@ -90,7 +118,9 @@ pub(super) fn ticketed(value: &str) -> Ticketed {
 
 /// Stops a run that times a ticket anywhere but in a single request's
 /// cell, by one caller at the one call: the line holds one request, so a
-/// second caller's turn would find it full.
+/// second caller's turn would find it full. And one that names its
+/// admission at another model's binding anywhere but in an encode
+/// request's cell.
 pub(super) fn fits(run: &Run) {
     let by_its_file = ["pair_", "encode_"]
         .iter()
@@ -99,6 +129,10 @@ pub(super) fn fits(run: &Run) {
     assert!(
         run.ticketed == Ticketed::No || fits,
         "--admission enforced-issue and enforced-turn: a single request's cell, one caller, --entry place"
+    );
+    assert!(
+        !run.elsewhere || !run.cell.name.starts_with("pair_"),
+        "--admission elsewhere: a single request's cell or an encode request's"
     );
 }
 
@@ -185,16 +219,25 @@ pub(super) fn refuses(run: &Run) -> bool {
 }
 
 /// Writes the run's admission into `document` and names it at the cell's
-/// binding, the first: nothing where the run asks for none.
+/// own binding (`--other-models`): nothing where the run asks for none. Under
+/// `elsewhere` a copy of that binding under another model's name states
+/// it, ahead of the cell's own.
 pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     if run.admission.is_none() && run.limit.is_none() {
         return;
     }
-    let binding = &mut document.bindings[0];
+    // The cell's own binding stands behind the other models' and the one a
+    // shadow of another model put ahead of it.
+    let own = run.other_models + usize::from(run.shadow == Shadowed::Other);
+    let binding = &document.bindings[own];
     let mut written = vec![r#""enabled":true"#.to_owned()];
+    // Whether a line reads the encoders' reports: under the plan `epd`.
+    let mut gated = false;
     if let Some(held) = run.admission {
         // One line a side of the plan: a single request's one pool, or a
-        // pair's two.
+        // pair's two. A binding of the plan `epd` adds one for its
+        // encoders, which reads what they report: no count takes an
+        // encoder's send.
         let pools: &[&str] = if binding.profiles.is_empty() {
             &[""]
         } else {
@@ -210,7 +253,15 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         let line = |pool: &&str| {
             format!(r#"{{{pool}"used":{{"sent.requests":1}},"capacity":{capacity}}}"#)
         };
-        let lines: Vec<_> = pools.iter().map(line).collect();
+        let mut lines: Vec<_> = pools.iter().map(line).collect();
+        // Under `elsewhere` no request of the run is the admission's: its
+        // document writes no line of the encoders, but for the word that
+        // asks for one.
+        let lined = !run.elsewhere || run.elsewhere_encoders;
+        gated = binding.profiles.contains_key("encode") && lined;
+        if gated {
+            lines.push(r#"{"pool":"encode","used":{"load.queued":1},"capacity":1e9}"#.to_owned());
+        }
         if run.enforced {
             written.push(r#""mode":"enforce""#.to_owned());
         }
@@ -240,8 +291,30 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     }
     let written = format!("{{{}}}", written.join(","));
     let admission = serde_json::from_str(&written).expect("an admission");
-    binding.admission = Some(BindingAdmission::Named("batch".to_owned()));
+    let named = Some(BindingAdmission::Named("batch".to_owned()));
+    if run.elsewhere {
+        // A copy of the cell's binding and of each profile it names, under
+        // another model's name and ahead of the cell's own.
+        let mut other = document.bindings[own].clone();
+        "another-model".clone_into(&mut other.matcher.model);
+        for (side, live) in &mut other.profiles {
+            let copy = format!("{side}-elsewhere");
+            let profile = document.profiles[&*live].clone();
+            document.profiles.insert(copy.clone(), profile);
+            *live = copy;
+        }
+        other.admission = named;
+        document.bindings.insert(0, other);
+    } else {
+        document.bindings[own].admission = named;
+    }
     document.admissions.insert("batch".to_owned(), admission);
+    if gated {
+        // A line that reads a report needs the view's age limit: the
+        // longest the view takes where the cell states none, a millisecond
+        // under an hour, which no run reaches.
+        document.view.max_report_age_ms.get_or_insert(3_599_999);
+    }
 }
 
 /// `document` as the run's host applies it: by the cell's own validator,
@@ -335,6 +408,8 @@ pub(super) fn word(run: &Run) -> String {
         Some(true) if run.enforced => " admission=enforced",
         Some(true) if run.shared => " admission=shared",
         Some(true) => " admission=held",
+        Some(false) if run.elsewhere_encoders => " admission=elsewhere-encoders",
+        Some(false) if run.elsewhere => " admission=elsewhere",
         Some(false) if run.enforced => " admission=enforced-unheld",
         Some(false) if run.shared => " admission=shared-unheld",
         Some(false) => " admission=unheld",

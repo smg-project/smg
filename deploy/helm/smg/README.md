@@ -259,11 +259,11 @@ An older gateway image does not know `--api-key-file`; a chart of this version w
 The control-plane API keys (`auth.controlPlane`) reach the gateway as a file, like the shared key: `auth.controlPlane.apiKeys` (one `id:name:role:key` entry per line, role `admin` or `user`) is written into a chart-managed Secret, or `auth.controlPlane.existingSecret` names one, mounted at `/etc/smg/control-plane` and read with `--control-plane-api-keys-file`. A rotated `auth.controlPlane.apiKeys` rolls the router pods (`checksum/control-plane`); a rotated existing Secret needs the rollout restart described above. [`examples/with-admin-plane.yaml`](examples/with-admin-plane.yaml) sets both.
 
 ```bash
-kubectl create secret generic smg-control-plane \
+kubectl create secret generic smg-control-plane-keys \
   --from-file=control-plane-api-keys=./control-plane-keys.txt
 helm install smg deploy/helm/smg \
   --set router.adminPort=9001 \
-  --set auth.controlPlane.existingSecret=smg-control-plane
+  --set auth.controlPlane.existingSecret=smg-control-plane-keys
 ```
 
 #### Admission Config
@@ -510,12 +510,15 @@ The render and schema tests live under `tests/gateway-api/run.sh` and run in `.g
 | [`with-vllm-grpc.yaml`](examples/with-vllm-grpc.yaml) | Router + vLLM worker (gRPC) |
 | [`with-sglang.yaml`](examples/with-sglang.yaml) | Router + SGLang worker |
 | [`with-multi-model.yaml`](examples/with-multi-model.yaml) | Multiple models on different engines |
+| [`with-mesh-ha.yaml`](examples/with-mesh-ha.yaml) | Mesh HA: two router replicas + vLLM worker |
 | [`with-postgres.yaml`](examples/with-postgres.yaml) | PostgreSQL history backend, its URL in a Secret |
 | [`with-service-discovery.yaml`](examples/with-service-discovery.yaml) | K8s auto-discovery |
 | [`with-file-discovery.yaml`](examples/with-file-discovery.yaml) | Workers from a manifest in a ConfigMap |
 | [`with-consul-discovery.yaml`](examples/with-consul-discovery.yaml) | Workers from Consul, token and CA from Secrets |
 | [`with-slurm-discovery.yaml`](examples/with-slurm-discovery.yaml) | Workers on Slurm job nodes (custom image) |
 | [`with-ingress.yaml`](examples/with-ingress.yaml) | Ingress with TLS |
+| [`with-admin-plane.yaml`](examples/with-admin-plane.yaml) | Admin listener on its own port and Service, control-plane API keys |
+| [`with-admission-config.yaml`](examples/with-admission-config.yaml) | Per-tenant rate limits and the priority scheduler from ConfigMaps |
 | [`with-monitoring.yaml`](examples/with-monitoring.yaml) | ServiceMonitor + Grafana dashboard + PrometheusRule |
 | [`with-grand-central.yaml`](examples/with-grand-central.yaml) | The standalone Grand Central beside the router |
 | [`with-grand-central-standby.yaml`](examples/with-grand-central-standby.yaml) | Grand Central elected, its standby following the leader |

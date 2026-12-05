@@ -205,10 +205,9 @@ pub struct BindingSpec {
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
     pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
     pub profile_override: Override,          // whether a request may name its profile (`override`)
-    // an admission switched on runs in an SMG gateway and in a host that links the library,
-    // under `enforce` where the host holds requests, as a gateway that follows no controller
-    // does, and is refused
-    // elsewhere; a canary this build does not decide is refused: section 14
+    // an admission switched on runs in an SMG gateway, in the standalone service and in a host
+    // that links the library, under `enforce` where the host holds requests, as a gateway that
+    // follows no controller does; a canary this build does not decide is refused: section 14
 }
 
 pub struct Match {
@@ -281,7 +280,7 @@ It looks only under a document a binding of which says the word: under any other
 The decision finds the same binding again under the held document: the two documents differ in that binding's profile alone, and no field of a match reads a word a profile makes.
 A `pd-pair` binding or an `epd` binding of such a document can say the word too.
 A held document writes the name on that one binding's two sides, and the bindings one model's requests can take may name a decode profile each.
-Beside a pair's canary those bindings name one decode profile, so the validator refuses the word on a pair's binding of a document whose pair bindings name a canary.
+Beside a pair's canary the word stands too: a held document writes no canary on its binding, so no canary draws a request that names another profile.
 A sessions rule that says `issue_session_id` has a request that brings no key issued one.
 The id is one more source of the binding's key, read behind its own under a name no request header bears: `ISSUED_SESSION`, a colon and the header the id comes back under, as in `:session:x-session-id`.
 An issued key names that source.
@@ -292,6 +291,8 @@ A request that is lent no value holds none under the name.
 The id is no draw: one own id is one session id at every call.
 The validator takes the word in the build of a host that says it issues ids (`StageRegistry::issuing_session_ids`), and refuses it in any other.
 There it refuses the word beside a rule with no expiry (`ttl_s: 4294967295`): the pin of an id that never comes back would not leave the table.
+An SMG gateway says that it issues ids.
+The stock controller says so by its clients' word: it issues none, and a frame states the issued id as its request's key.
 The engine walks the bindings of a document where `WALKED_ID_BINDINGS` of them or fewer name an id.
 Of any other it keeps a table of the ids its bindings name: a request's id finds its own bindings there.
 The engine then reads those bindings and the patterns' alone, in document order, up to the first that matches.
@@ -320,10 +321,10 @@ A pair's first decision finds its binding by the request's facts, as a single re
 So does an encode request's decision, which places its items and its pair under that one binding.
 
 The document's check holds the bindings one model's requests can take to one plan.
-Under a plan of several sides it holds them to one overload block too, under the `epd` plan to one set of labels, and a pair's canaries to one decode profile.
+Under a plan of several sides it holds them to one overload block too.
 A binding that differs is refused by the differing field's path, with the binding it differs from.
 
-Under either plan the decode profiles of two bindings that name no canary may differ.
+Under either plan the decode profiles of two bindings may differ, beside a canary too.
 Each of a pair's decisions runs the decode profile of its request's own binding.
 What a host asks of the model's decode side ahead of a request is answered for all of them: the union of what each one's decode profile reads (`Engine::needs_for`).
 So a decode worker's cache events are followed where one of those profiles reads the index, a prompt's overlap is made where one reads it, and the signal cells and the rows of vetoes are kept where one reads them.
@@ -334,12 +335,12 @@ Under the `epd` plan the encode profiles of two bindings may differ too.
 An encode request's pass places each item by the encode profile of its request's own binding.
 What a host feeds the model's encoders ahead of a request is answered for all of them, as for the decode side.
 
-Under the `pd-pair` plan the labels of two such bindings may differ too.
-Each of a pair's decisions holds its sides to the labels of its request's own binding.
+Under either plan the labels of two such bindings may differ too.
+Each of a pair's decisions holds its sides to the labels of its request's own binding, and an encode request's holds its three lists to them.
 A decode decided after its prefill is held to the labels of the binding that its own request takes, and to the first's where none takes it.
 The bindings of one admission that is on state the same labels all the same.
 
-So the first of those bindings answers what is asked of a pair's model alone: whether a phase is a side of a pair, and the labels an encode request's lists are held to.
+So the first of those bindings answers what is asked of a pair's model alone: whether a phase is a side of a pair.
 A pair's decode side is labelled by the decode profile of the binding its request takes.
 A decode decided after its prefill finds the binding its request takes, as the pair's first decision does.
 Where none of them takes that request, the first decides: the prefill has run.
@@ -350,17 +351,28 @@ A `pd-pair` binding's `canary` stands beside such a field.
 Each binding's canary takes its own pairs at their first decision.
 A later decode follows what its pair says.
 A pair a canary took reads the canary of the binding its own request finds, and that binding's own decode profile where it names none.
-So those bindings name one decode profile for such a pair, and a canary names another than their own only where each of them names it.
-Beside a canary two such bindings name one decode profile of their own too: a canary's pair is labelled by the first of them.
+The canaries of two such bindings may name a decode profile each: a later decode of such a pair runs the canary's profile of the binding its own call's request finds.
+A call that states the facts its pair's first decision read finds that decision's binding, and so the canary that took the pair.
+Such a pair's decode side is labelled by the decode profile of the canary of the binding its request takes.
+Beside a canary two such bindings may name a decode profile each of their own too.
 The engine's own two decode entries hold no pair: they find their binding by the later call's request and ask its canary again.
 
+A `pd-pair` binding's shadow stands beside such a field, by side, and so does an `epd` binding's.
+A pair's sides ask the shadows of the binding its request takes, and each word is counted under that binding's place.
+An encode request's pair asks the same way, right behind its pass.
+A decode decided after its prefill asks the decode side's shadow of the binding its own call's request takes, as the call finds its decode profile.
+Where none of them takes that request, it asks the shadow of the first, which the call runs under.
+Each of those decisions hands its sides' shadows the place of the binding it ran under: no lookup stands beside the decision's own, under any document.
+A side's shadow that reads who holds a prompt is refused there, and so is one that reads the hash ring, each at the side's own path under the binding's `shadow` and in words that name the binding's plan.
+
 Every host refuses these things beside such a field, on a binding of either plan.
-They are a side that reads who holds a prompt, a routing key and a shadow.
-A routing key is refused since no case of this build holds a pair's two decisions to one key read by its own binding's sources, and a shadow since a pair's sides ask their shadows of the model alone.
+They are a side that reads who holds a prompt and a routing key.
+A routing key is refused since no case of this build holds a pair's two decisions to one key read by its own binding's sources.
 An `epd` binding's `canary` is refused there too: no encode request's pair is decided under one beside such a field yet.
-A side whose profile reads the hash ring is refused there too, the binding's own and its canary's: what answers the ring's question for such a model names no profile of a side.
-`override: allowed` is refused there on a `pd-pair` binding of a document whose pair bindings name a canary.
-Elsewhere a binding of either plan takes it: the profile a request names decides both sides of its pair.
+A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a ring side on such a binding.
+On a binding that names no canary such a side is taken, beside another binding's canary too: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them.
+A pair that other canary took walks the ring where its decode is decided again under such a binding.
+`override: allowed` is taken there on a binding of either plan, beside a pair's canary too: the profile a request names decides both sides of its pair.
 
 A binding of either plan matches by a tenant or a band under a host that states that fact, as a binding of one profile does.
 A sessions rule stands on a binding of either plan: each of a pair's decisions reads the rule of the binding its request takes, and so does an encode request's pass.
@@ -488,7 +500,7 @@ A prefix ring names no block size, and the view's default is 16 tokens.
 A ring of fewer tokens has no key in that size, so the controller's check refuses its stage, while the gateway's own policy keys a prompt by that many tokens.
 Where no policy of the document names a size, the settings name one for such a ring: the largest size that every ring's depth and every cache boundary ends on a whole block of.
 One flag gives every ring its depth, so `--prefix-token-count 8` says `view.block_size: 8`, and a request carries one block.
-A controller keeps its own ring and reads a key in the request's blocks, hashed by the size its model's workers state.
+A controller keeps its own prefix ring and reads a key in the request's blocks, hashed by the size its model's workers state.
 A size above the ring's depth leaves no key, and the next stage places it.
 The settings name the size only where each of those depths holds no more blocks of it than a request carries (`view.max_block_hashes`, 256 at every size).
 Past that they write the document they wrote, and the check refuses it as it did.
@@ -504,7 +516,7 @@ So they write a prefix ring beside any block size, and both families are bound.
 A gateway says the word at the one place that makes its catalog.
 Every document it checks is checked over that catalog: its start's, a worker label's and the launcher's print.
 It lends the ring on every road to the engine: a single request, a pair, three sides, a later attempt and a decode asked again.
-A library host that says no word is answered as it was, and so is a controller, which keeps its own ring.
+A library host that says no word is answered as it was, and so is a controller, which keeps its own prefix ring.
 
 The print is therefore a gateway's own document.
 A controller's check refuses a ring of it whose depth holds no whole block of the size: 256 tokens under `--block-size 512`.
@@ -1259,6 +1271,10 @@ A pair's side is lent no tree: the controller's engine can read its hash table t
 Under a hash index no tree is asked for, and the hash table can name a single request's holders.
 One page leads an entry: the request's cache partition, as the two halves of its seed.
 A frame's block hashes leave a partition's extra key out, so that page parts two partitions that carry the same hashes, and the engine takes it off a match's length.
+A frame hashed by windows of text names its entry the same way, a page a window.
+Its key states the tokens one window stands for: the window's bytes over four.
+Its leading page is the partition's seed with every bit turned, so the two kinds share no entry in the one tree.
+The engine states such a request's match in bytes again, and it ends where a window ends.
 
 The controller keeps the tree as a host must.
 It holds each model's tree to that model's `index` entry: `max_size`, in tokens summed over the workers, met every `sweep_s` seconds.
@@ -1274,7 +1290,9 @@ What it does not do.
 A prompt is matched by its hashed head alone, 256 blocks by default: two prompts alike that far tie.
 A frame can state a block so long that its blocks' tokens together pass 4,294,967,295: its match and its size are each read as that most.
 A frame that states another block size than the spec's is counted at the spec's by the size's pass.
-A frame hashed by windows of text names no entry, with or without an index, and is named no holder: the engine reads a text request's match in characters, and a gateway decides such a request in its string tree.
+A frame of text whose window is no whole number of four bytes names no entry, and is named no holder.
+A served text request's match is whole windows in bytes, where a gateway's string tree counts characters.
+Beside an index of cache events that holds a block the tree is not asked for, so a frame of text is named no holder there.
 A frame that names its worker writes no entry.
 An entry is written at the decision, for the answer's first target: an answer that does not leave has written it, and a gateway that sends to a later target leaves the tree naming the first.
 A replica's trees are its own: one that takes the lead holds nothing of what the leader before it sent.
@@ -1881,6 +1899,9 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    | the `manual` picker under a rule of assignment `random`, and `best` behind the hash ring keyed by a key's own text | For a request with no key, the `random` picker's draws: a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the request takes the full path, which draws among the eligible workers: the two together are a uniform draw over them. The list is not read behind the draws. |
 
    Where no worker of the list is eligible, the request takes the full path.
+   Where the engine's one read of the list found no eligible worker, the list remembers it under the process's count of published worker states.
+   While that count stands, about the next 255 picks that would read the list do not, and the full path behind each reads it once.
+   Picks that run at the same moment may take one of the 255 between them, so it can serve more.
    A turn that round robin took of the list's counter is handed back first.
    Where the full path then draws the list's turn, the request takes one turn of its list.
    Where it draws none, the request takes none: a later attempt, and a request the full path declines ahead of its draw.
@@ -1951,8 +1972,19 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Where the session table alone takes a lease's events, no sample is kept and one pick decides every single place for a request that states no key, the call asks first whether its request states one, by the sources its binding names.
    A request that states none is picked there.
    One that states a key is made with the key that word derived, and its rule decides it: no source is read twice.
+   Where the counts of sends, with an admission's lines, are all that take a lease's events and no sample is kept, the call asks that pick ahead of its maker too, and the placement owes its send (section 6).
+   It does so where one pick decides a single place for every request and the request of every other single place is built.
+   So no single place asks a key or is decided with no request built, and no binding matches by a fact of the request.
+   A request of another place has no pick by its list's word, and is asked its decision behind that word.
    Under any other document the call reads a named target, asks a draw of two (step 3) or asks a decision first, and that decision asks the pick, as every other entry's does.
    A request that names its profile (`InProcess::place_overriding`) is asked what the document that decides it asks.
+
+   A document a binding of which asks a fact of the request in its `match` is asked that pick too, where one pick decides every single place but for its match.
+   The document's `view` lists no header, and no binding names a source of a routing value: the placement of a request that is built names the request's key, and a pick's names none.
+   The call asks the list's word first, as under any document that asks a pick: a model one binding takes whole is picked by it.
+   Behind a word that names no pick, the call states what a match reads of a plain request with no request built (step 3), and the binding those facts find names the profile that picks.
+   Each request is placed by its picker's own rule, as its decision placed it: the rotation's turn of the list's own word, the first worker of the list that passes, or a uniform draw among those that pass.
+   A request no binding takes, and one whose pick keeps nobody, is asked a decision behind the pick.
 
    Under a document that keeps a sample (decision 7) the engine asks the maker the request's id behind the pick, and reads the clock for a place it keeps.
    A maker that answers the id itself builds no request for it, as the maker inside `InProcess::place` and a request stated ahead do.
@@ -2233,6 +2265,10 @@ Where a count of sends is all that takes one and the document keeps no sample, a
 `sent` counts that send in every count of sends in force, by the function a lease's dispatch counts it by, with the same worker, rank, instant and size.
 A count that credits a send's remainder (`spill.uncached_credit`) reads one thing more of a dispatch, what the decision says the worker holds.
 A send owed under no lease states that share too, so a request the call built holds no lease under such a count either, and a count of a later document that credits a remainder counts what is left of it.
+Under an admission whose lines take the sends, the counts and those lines may be all that take a lease event, in a document that keeps no sample.
+There the place one pick decides for a single request the one call places has none either, and neither has a decision of that call with no request made.
+No binding that names an admission has such a place, and the placement owes its send, which the lines take by its worker.
+A request the call built keeps its lease there, as a request whose binding names an admission does.
 Every other pick of a document whose counts alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and the pick of a host that takes its own decisions.
 Where the session table alone takes one, a pick the table is told nothing of has none, a request with no session key among them.
 The short path's pick is one of them (section 5.6).
@@ -2364,7 +2400,7 @@ What an event does:
 | Event | What the stages do with it |
 |---|---|
 | Dispatched | the session's pin follows the worker the request went to, unless the dispatch is dated before the oldest date a decision read the key's current life under; every count of sends takes it, whichever profile placed the request, but a pair's decode the counts took at its issue (below); scorers and pickers that asked hear it. A pick a sessions rule keeps from the profile moves the pin alone. A pin at its rule's cap moved already, to the worker under the cap that the request which met the cap was placed on: where that request was decided, or for a pair's prefill side where the pair formed (decision 13). The dispatch finds the pin there, or fronts the later target the request went to. A request placed on another worker at the cap moves no pin, and neither does a request whose key a full table gave no room. A decode call's claim may stand beside the claim its pair's first decision made for the key, with neither confirmed by a dispatch: the two are one lease's, and the lease goes to one of them. A claim a later request of the key made on the first decision's worker is that request's own, and the call's claim stands beside it as beside any pin. The lease's dispatch on the call's worker takes back the first decision's claim, and the key holds the worker the request went to, alone; a request that followed the first decision's claim ahead of that dispatch and is sent there behind it puts the pin back where it stood, while no write moved the pin that stayed. The table knows the lease by the call's worker and the claim's date: another request's dispatch on that worker reads as the lease's own where it states no instant or is dated alike. The lease's dispatch on the first decision's worker by its first pick's own word, behind a call that was taken back, takes back the call's claim. Any other dispatch leaves the two as it leaves any pin and claim, and a move at the cap onto the worker that leads the key's pins, made ahead of the lease's dispatch, ends what ties the two: that dispatch then takes back neither |
-| Completed | scorers and pickers that asked hear the outcome (status, time to first token, tokens in and out, duration) |
+| Completed | scorers and pickers that asked hear the outcome (status, time to first token, tokens in and out, the cached part of the tokens in, duration). A plugin's record of it carries no cached part yet |
 | Released | scorers and pickers that asked for it hear the reason. Under a sessions rule a commit that refused every target takes back the pin its decision claimed, and so does a release that says a late decision. Each does so on each side of a pair, and takes no pin a later decision claimed on the same worker. A pair's later decode, issued no lease, gives its claim back with its prefill, or with a release that names it alone: a controller's file tells that word, and a request's guard says none for a later decode its host gives up by name. On a controller's file a side a decode call issued stands in that later decode's place, and the release that ends the issued side gives the first decision's claim back as well where the call went to the decode that decision claimed |
 
 A count of sends takes a send at its dispatch.
@@ -2414,7 +2450,8 @@ Each stood before the folds, the last at 57,344 threads:
 A sessions rule places some requests alone, behind the profile's filters and with no scorer or picker of the profile asked: it follows a pin of the request's key, or its own assignment places the key.
 The rule says whether such a request is the profile's own (`rule_placed`).
 Under `told`, the default, it is: the stages that name them hear its issue and its dispatch, every count of sends takes it, and its prompt is recorded as behind any pick.
-Under `untold` it is kept from the profile: no stage hears its issue or its dispatch, no count of sends takes it, and nothing takes its prompt: not the engine's record of sent prefixes, not a lent tree, not a lent placement map.
+Under `untold` it is kept from the profile: no stage hears its issue or its dispatch, no profile's count of sends takes it, and nothing takes its prompt: not the engine's record of sent prefixes, not a lent tree, not a lent placement map.
+Where an admission with a line is on, the admissions count its send in a count of their own, which their lines alone read.
 The session's pin still follows its dispatch, and its completion and its release are told as any request's, so a stage matches an end by the lease's id.
 
 The routing settings write `untold` for the sticky override's rule alone: a gateway's sticky map keeps a request it places from the gateway's policy.
@@ -2422,7 +2459,7 @@ The routing settings write `untold` for the sticky override's rule alone: a gate
 The engine keeps the word on the pick, and one function reads it (`lease_events::stages_hear`) wherever it is asked, among them a single's lease words, the record's two writes, a pair's two writes behind its pick, the tree's store, and the hand-over of a pin followed by its own row.
 Such a pin that is the profile's own goes through the lookup that names a request's holders with its answer made, so its prompt is recorded as a pin's the whole decision follows, unless the record of sent prefixes was told to forget a worker, or told the workers that stand, meanwhile: the pin's worker may be gone, and the prompt is stored for no worker.
 A controller asks the same function where it files a single request's lease, and keeps the answer on the lease's record (`LeaseRecord::untold`).
-Where the answer is no, no stage hears that issue, and the dispatch the controller tells off the file moves the session's pin and reaches no stage and no count of sends.
+Where the answer is no, no stage hears that issue, and the dispatch the controller tells off the file moves the session's pin and reaches no stage and no profile's count of sends.
 Its decision is the engine's own, so its record of sent prefixes follows the word too.
 
 Each side of a pair is placed by a decision of its own, under its own session, so the rule may place one side alone beside a side its stages placed.
@@ -2722,6 +2759,21 @@ A pair is lent the one ring for its two lists, and where its two sides read it b
 Where they read it by two forms, or cut a prompt at two depths, each side is stated what a single request of its own profile is stated: the request's facts carry the decode side's list beside the prefill side's (`RequestFacts::decode_ring_positions`), and each side's stage walks the lent ring from its own places, as each classic policy walks the model's ring from its own.
 A side whose own profile reads the ring by two words is stated nothing, as a single request of that profile is, and its stage places by its own ring.
 
+**One ring under a controller.**
+A controller has no ring of a host's to be lent, so it lays that ring itself.
+The wire contract spells the recipe, with answers a build can check itself against (`RequestFacts.ring_positions` in `policy_plugin.proto`).
+A worker takes 150 points, each at the BLAKE3 position of the worker's registration key, a `#` and the point's number.
+A gateway's frame states where its request's routing value stands on its own ring.
+The controller walks its lay of that ring from there, over the workers of the request's model.
+So a routing key keeps one worker in a gateway's own process and under its controller.
+The frame states the place under a plain ring's profile alone, and the controller reads it under such a profile of its own document alone.
+A pair's frame states the one place for its two sides, and a decode asked again states it again.
+A prompt's heads cross in no frame: under `prefix_hash` a controller keeps its own ring.
+The items of an encode request follow the same ring.
+A key that carries its text is placed by that text on the controller's lay of the ring, where the encode profile is the plain ring.
+A key stated as a hash states no place, and the encode stage's own ring places it.
+The ring is a generation's: its first decision that reads the ring lays it, 150 hashes a worker.
+
 ### 8.2 The contract as designed **[partly]**
 
 Everything in the list above that is the same for every host moves into the crate.
@@ -2841,21 +2893,26 @@ pub struct PlaceRequest<'a> {
     pub request_id: Option<&'a str>,
     pub explain_id: Option<&'a str>,  // its host's name for it: what a kept decision is found by where it states no id
     pub explain_id_header: Option<&'a str>,  // the header that holds that name: read under a document that keeps a sample
+    pub issued_session: Option<&'a IssuedSession<'a>>, // what a host that issues session ids lends: asked for an id where the binding issues one
     pub tenant: Option<&'a str>,
+    pub tenant_hash: u64,             // the tenant's fingerprint, from a host that hands no text of it: zero states none
     pub priority: i32,
     pub streaming: bool,
     pub max_output_tokens: u32,
+    pub body_tokens: u32,             // the size of the request's whole body: an admission's limit of tokens charges it
     pub media: MediaCounts,
     pub demands: Demands,             // what the request needs of its worker
     pub encode: Option<EncodeItems<'a>>, // the items of an encode request
     pub attempt: u8,
     pub tried: &'a [WorkerId],        // workers earlier attempts used
     pub budget_micros: u32,           // time left for the decision
+    pub asked_again: bool,            // the host asks the request again at one attempt: no limit is charged and no admission judges it
     pub decode_again: bool,           // the caller asks a pair's decode again behind its prefill
     pub counted_on_decode: bool,      // the caller counts the request on its first decode at that ask
     pub ring: Option<&'a dyn LentRing>, // the hash ring the caller keeps of the model's workers
     pub admits: Option<WorkerRule<'a>>, // the route's own rule, asked of the pick
     pub admits_kept: Option<&'a RuleCell>, // a cell lent beside that rule: the places it takes of a pair's two lists
+    pub ticket: Option<Ticket>,       // the ticket the request waited on, where an admission held it and its turn came
 }
 
 pub type WorkerRule<'a> = &'a dyn Fn(&dyn Worker) -> bool;
@@ -2878,10 +2935,21 @@ pub struct Placement<'a> {               // built, see part 3
 pub enum Unplaced {
     Shed { reason: ShedReason, emptied_by: &'static str, retry_after_secs: u16, side: Option<PairSide> },
     Queued,
-    Held(Ticket), // an admission of this engine holds the request: the host awaits the ticket's turn
+    Held(Ticket), // an admission of this engine or of its controller holds the request: the host awaits the ticket's turn
     PrefillsFull, // the host's admission holds back every prefill of a pair that has an open partner: the host waits for room
     NoWorkers,
     Refused(DecisionRefused),
+}
+
+impl Unplaced {
+    pub fn refusal(&self) -> Option<Refusal>;   // built: the typed word of a limit's, a full hold's or a closed step's refusal
+    pub fn declined(&self) -> Option<Declined>; // built: a decline by name, read once for a host; `None` for a shed the typed word of a refusal reads
+}
+
+pub enum Declined {
+    Unbound,          // the spec in force binds no plan of the request's kind for its model: no retry changes it
+    Profile,          // the request names a profile its binding cannot take: the request's own fault
+    By(&'static str), // any other decline: the name the engine declined the request under
 }
 ```
 
@@ -3665,7 +3733,7 @@ request ──> route (HTTP or gRPC, any family)
   The ask states the wait left to the first ticket, so a request that is held again waits no longer than that.
   The crate's `RequestHold` keeps the ticket and that wait for the route.
   Every route that asks for a new arrival waits so: a single request's, a transcription's, a realtime session's set-up, a pair's and the pair route's token count.
-  An encode request with an item meets no ticket: no spec turns an admission on under the plan `epd`.
+  An encode request with an item meets no ticket: no admission holds a request under the plan `epd`.
   One with no item is a pair's, and waits as a pair does.
   A gateway under a controller holds no request: no load report reaches it, so its table does not say that it holds requests, and every check of a spec there refuses `enforce` at its `mode`.
   A held band under a controller is **[planned]**.
@@ -3761,19 +3829,20 @@ request ──> route (HTTP or gRPC, any family)
   Where the document asks a pair's decode again, the two pair routes make one more call between the prefill's answer and the decode's dispatch (section 8.2).
 
   The gateway's own id of a request reaches the engine too (`PlaceRequest::explain_id_header`) **[built]**: the id its response's `x-request-id` header shows.
-  Under a policy spec that keeps a sample the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced.
-  Under a spec that keeps none the gateway neither writes nor reads that header, and a client's value stays as it came.
+  Under a policy spec that keeps a sample or issues session ids the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced.
+  Under a spec that does neither the gateway neither writes nor reads that header, and a client's value stays as it came.
   A configuration that names that header for a use of its own is served as for any header it names so.
   Named as a request id header, it is read and rewritten by the request-id layer where it is the first configured header that is present.
   No worker is sent the header in either case.
   The gateway writes the header in a layer of its own, inside its edge layers and behind the layer that chooses the id.
-  It installs that layer under a document that keeps a sample, and under no other.
+  It installs that layer under a document that keeps a sample or issues session ids, and under no other.
   The choice is made once, at the gateway's start: a document put in force later on the running engine does not move it.
-  Where a later document keeps a sample and the start's kept none, the engine reads what stands under that name, as its bytes.
+  Where a later document does either and the start's did neither, the engine reads what stands under that name, as its bytes.
   The explain route asks by UTF-8 text, so a decision kept under bytes that are no UTF-8 text is not found through it.
   No path of the gateway puts such a later document in force today, and the piece that adds one makes the write follow the document.
   The function that fills the engine's request states the header's name.
-  The engine reads the id off the headers a route already hands its placement, under a document that keeps a sample and under no other.
+  The engine reads the id off the headers a route already hands its placement, under a document that keeps a sample or issues session ids, and under no other.
+  Under one that issues ids it derives the request's session id of it, through the value the placement lends the request.
   No route states the id by a word of its own, and a gateway that places with its classic policies writes and reads no such header.
   Inside the gateway it is a request header like any other: a request plugin sees it, and a document that names it as a header reads what stands there.
   A kept decision is found by the id where the route states no id of the request's own, and an id of the request's own wins (decision 7).
@@ -4143,17 +4212,23 @@ Where an encode request carries an item, its encoders meet its runtime and its m
 With no item its pair is held as a pair's own.
 The controller's count passes over a worker a demand leaves out, as a gateway's own process does.
 
+The placing call's frame states the size of its request's body in tokens **[built]** (`DecideRequest.body_tokens`), over a session of any protocol.
+A limit of tokens charges that size where the controller counts the request, and nothing else reads it: a decision places by the prompt's count, as before the field.
+A request that states none is charged one request and no token.
+So is one that a handle asks by itself: such an ask states no size.
+
 A frame that demands vision is held to the workers that take images.
 A registration states that bit (`WorkerSpec.vision`) **[built]**, the log's row tells it, and the handle sends that part as it sends any other.
-A shed keeps its demand's stage through the handle, and four names of the engine's own: `binding`, `target-worker`, `decode-later` and `profile-override`.
+A shed keeps its demand's stage through the handle, and six names of the engine's own: `binding`, `target-worker`, `decode-later`, `profile-override`, `admission` and `admission-limit`.
 An encode request's later decode is declined under the third, and a request that names a profile its binding cannot take under the fourth.
+An admission sheds a request at its cap under the fifth, and a limit of its admission refuses one under the sixth.
 Any other stage reads `controller` there.
 So do the encode pass's own stages, which name the shed of an encode request whose demand no encoder meets.
 `wires` and `vision` also name the controller's own shed of a gateway's reach and of an encode request's media, as they do in process.
 What a worker states for the other demands crosses already **[built]**: a registration states it and the log's row tells it, so a standby and a watcher hold it.
 A worker that a controller finds states two of those facts by its own word **[built]**: whether it processes media by reference, and whether by the gateway's own pipeline.
 The controller reads both of the worker's runtime, its wire and its `mm_processor` label, by the worker crate's rule.
-A gateway's own selection reads a worker by the same rule, which its own file states: the rule stands in two places.
+A gateway's own selection reads a worker by the same rule: its file calls the worker crate's two functions.
 A worker whose row states none meets no demand for media by reference or for a way to decide a constraint, and it takes a request of any size.
 It meets a demand for a runtime by its row's wire number alone (`WorkerRow.wire_number`).
 
@@ -4610,7 +4685,7 @@ gateway                                           controller (leader)
   The contract's own form is still open: it may yet hold token ids, or a word for a shorter key of a block.
   The controller's own design settles which.
 
-- The gateway tells the controller what became of each request, on `Session`: its dispatch, then its completion with the outcome (status, time to first token, tokens in and out, duration), or its release with a reason.
+- The gateway tells the controller what became of each request, on `Session`: its dispatch, then its completion with the outcome (status, time to first token, tokens in and out, the cached part of the tokens in, duration), or its release with a reason.
   For a request the controller placed, a completion or a release ends its lease, or the side of a pair's lease that it names.
   The leases on file are the controller's count of each worker's requests in flight, which every decision by load reads.
   A controller's stages also learn of the requests they placed from these reports (section 6).
@@ -4628,12 +4703,14 @@ gateway                                           controller (leader)
 
 - When no answer comes in time (no credit on the stream, a change of leader, the controller gone), the gateway decides by itself with the same engine, under the document the controller pushed, over the worker list it follows (decision 6).
   That list stops changing while the controller is gone.
+  A request that holds a ticket of its controller's admission keeps the ticket there, and asks again.
+  A first ask of a band that the document in force holds under `enforce` waits on a ticket of the gateway's own, and asks again too.
 
 - A controller that starts again holds no record of its run before.
   Its discovery registers its workers again, each ready at its registration's end (section 10.3).
   A gateway that followed the run before takes that list in place of the one it held once the list is proven (section 10.3), and not before.
   Until then the new leader holds the gateway's watch at its start, open and silent.
-  From the first watch it holds so, it answers each ask `Busy` with no reason, and the gateway decides by itself over the list it kept, as where no answer comes in time.
+  From the first watch it holds so, it answers each ask `Busy` with no reason, and the gateway decides by itself over the list it kept, or holds the request, as where no answer comes in time.
   A watch that asks for a snapshot is not held.
   Nor is a watch of this run that fell behind the leader's log: it starts again at once, and the leader goes on deciding.
   A worker that a control call registered is gone until it is registered again.
@@ -4641,6 +4718,7 @@ gateway                                           controller (leader)
 
 - A controller that holds no document decides nothing: it has no source, its spec store is empty, or its start's document waits for its first lead.
   It answers each ask `Busy` with no reason, and the gateway decides the request by itself, under its own start's document.
+  A request that holds a ticket asks again instead, and so does a first ask of a band that document holds, as above.
   A shed is a document's word, and such a controller sheds nothing.
 
 - Open: where a gateway under a controller gets a worker's API key.
@@ -4653,8 +4731,11 @@ The option needs `--grand-central on`, and is refused beside worker URLs, a disc
 
 The regular HTTP router asks the controller for a single request's worker: for a typed request, for one it streams through, for a multipart transcription and for a realtime session's set-up.
 The gateway waits 5 ms for the answer: one constant, and no option.
+An ask that states its controller's ticket waits as long as that ticket has left.
 It takes the first of the answer's targets it can send to, and the request's dispatch and its end then go to the controller on `Session`, as the reports of the answer's lease.
 Where no session stands, where no answer comes in time, or where none of the targets holds, the gateway's own engine decides the request over the followed list, under the document in force on that engine (the last one its controller pushed, else its start's).
+A request that states its controller's ticket is an exception: with no answer it keeps the ticket, waits on it and asks again.
+A first ask of a band that this document holds under `enforce` is another: it waits on a ticket of the gateway's own, and asks again.
 Decided so under a session that stands, the request tells the controller its end as above, and no dispatch.
 With no session it tells nothing.
 Every answer is placed by the route's own selection, handed the answer (`placement::OwnPlacer::select_single_of`), over the model's list as it stands behind the wait.
@@ -4687,7 +4768,7 @@ The admission hides its capacity from a pair that arrives while another waits, s
 While a queue stands, every pair the controller picks for is the gateway's own, and costs the controller one decision and one release.
 The pair of the route's deep health probe is the gateway's own too.
 
-The gRPC pair stage asks alike, for a first attempt held to no runtime or transport.
+The gRPC pair stage asks alike, for a first attempt and for a retry, held to one runtime and transport or to none.
 It asks for both workers at once, ahead of its prefill admission, with the same wait.
 The wait stands inside the time its queue bound leaves the pair.
 The admission's first read places the answer.
@@ -4695,7 +4776,7 @@ A pair that must wait for a slot is the gateway's own, as on the HTTP pair route
 
 A gRPC pair's later decode is asked again too.
 Behind the prefill's answer the gRPC route makes the call's two halves around the same wait, as the HTTP pair router does.
-The call's frame states no runtime and no transport, as the pair's own ask states none.
+The call's frame states no runtime and no transport, though the pair's own ask states both for a pair held to one.
 The route's rule holds each decode the answer names to the request it built.
 The call states the body's own id: the pair stage and the encode stage of a gateway that runs an engine keep that id for it.
 The gateway's own engine is stated the same id where it decides a gRPC pair's or an encode request's decode again, as on the HTTP pair router.
@@ -4705,9 +4786,9 @@ The ask goes out ahead of the stage's prefill admission, as a pair's does, and t
 The route's own rules of a pair, the encoders' places and the gateway's vetoes cross in no frame of the ask: each is read where the answer is placed, and a pair the rules refuse is passed over.
 A refusal, by a shed or a queue, is the request's answer, and the stage's classic lines name no gap behind it.
 Where the gateway's own engine decided the request and placed nobody, the stage may ask that engine once more, as it does under no controller, and never the controller: a controller is asked once for a request's first decision.
-A request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it and is not asked.
-Nor is one that carries an item and names its worker, which the gateway's own engine holds to that worker.
-A retry selects its pair alone and is the gateway's own.
+A request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it, and is asked under that hold.
+One that carries an item and names its worker is not asked: the gateway's own engine holds it to that worker.
+A retry selects its pair alone, and is asked as a pair's retry is.
 An encode request with no item is its pair alone: the stage asks the controller for it as the gRPC pair route asks for a pair, and the answer names no encoder.
 A request with no item that names its worker is asked so too, and a pair the stage's own rules refuse is passed over.
 
@@ -4737,8 +4818,9 @@ A session whose gateway the controller let go, or whose leader changed, runs on 
 The link holds the session's lease as it holds every single lease.
 So that hello's pages list it as dispatched on its worker, and a controller that offers protocol 3 holds it again from its welcome on.
 The set-up writes no row of the gateway's selection metric, whoever decides it.
+It is issued no session id under any spec: its ask states none as its key, and the controller pins none for it.
 
-On the gRPC routes a single request held to one runtime and transport is asked too: every retry there, and a first attempt that names an adapter or asks for token scoring.
+On the gRPC routes a request held to one runtime and transport is asked too: every retry there, and a first attempt that names an adapter or asks for token scoring.
 Such a request states its hold as a number the gateway gives each worker of its own lists (`Demands::runtime`).
 That number is the gateway's own, and a controller's rows do not bear it.
 A controller numbers each row itself, by its runtime over its transport, and tells that number beside the row (`WorkerRow.wire_number`).
@@ -4749,8 +4831,11 @@ The answer is placed only on a worker of the request's own hold.
 Nothing is asked where the held workers are read by no one number: a held worker of no told row, a row told with no number, or held workers under two numbers.
 Nor is anything asked where another worker of the list bears the same registered number, or where the list holds no worker of the request's hold at all.
 The gateway's own engine decides such a request.
-It also decides a pair or an encode request held to one runtime and transport, and the retry of either.
-A decode asked again, a pair's or an encode request's, is the one exception.
+A pair or an encode request so held is asked the same way, and so is the retry of either.
+Its frame demands the one number the controller reads the held workers by in every list it reads for the request.
+Those lists are a pair's two, an encode request's encoders too where it states a key, and the decode list at a decode call.
+The call asks nobody where two of those lists are read by two numbers, and it places an answer only on workers of the hold on every side.
+A decode asked again, a pair's or an encode request's, states no hold.
 Its call states no such number, so the controller refuses nothing for it, and the route's own rule holds the answer to the pair's runtime.
 
 A target the gateway passes over for its own circuit breaker says the gateway's veto of that worker on `Session`.
@@ -5112,7 +5197,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
 | Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A binding that holds its workers to labels (`match.labels`) | **[partly]** | [below](#what-is-missing-part-by-part) |
-| A session id issued by the engine (`issue_session_id`) | **[partly]** | [below](#what-is-missing-part-by-part) |
+| A session id issued by the engine (`issue_session_id`) | **[built]** | [below](#what-is-missing-part-by-part) |
 | `canary` | **[partly]** | [below](#what-is-missing-part-by-part) |
 | An `admission` switched on | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A request that names its profile (`override: allowed`) | **[partly]** | [below](#what-is-missing-part-by-part) |
@@ -5140,16 +5225,17 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 
 ### What is missing, part by part
 
-- Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`): built where one profile of the document at most reads a hash ring, by a prompt's heads or by the routing key, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
-  built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, under the `epd` plan one set of labels too, and no side of the plan reads who holds a prompt or a hash ring;
-  two bindings of either plan that name no canary may name a decode profile each, two `epd` bindings may name an encode profile each, an `epd` binding may say `override: allowed`, and a `pd-pair` binding may say it in a document whose `pd-pair` bindings name no canary;
-  two `pd-pair` bindings may list labels of their own, and each of a pair's decisions holds its sides to the labels of its request's own binding;
-  a `pd-pair` binding's `canary` stands there, where those bindings name one decode profile of their own and one for a canary's pairs, a binding that names no canary its own;
-  not built: a routing key or a shadow on a binding of such a plan there, a `canary` on an `epd` binding there, `override: allowed` on a `pd-pair` binding beside a pair's canary, and a decode profile chosen by the request beside a canary;
+- Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`): built where the profiles one model's requests can be decided or asked by read a hash ring by one rule, a prompt's heads at one depth or the routing key, no second profile that reads a ring stands unnamed by every binding and by every request, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
+  built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, no side of the plan reads who holds a prompt, and a side reads a hash ring only where its binding names no canary;
+  two bindings of either plan may name a decode profile each, beside a canary too, two `epd` bindings may name an encode profile each, and a binding of either plan may say `override: allowed`, a `pd-pair` binding beside a pair's canary too;
+  two bindings of either plan may list labels of their own: each of a pair's decisions holds its sides to the labels of its request's own binding, and an encode request's holds its three lists to them;
+  a `pd-pair` binding's `canary` stands there, and the canaries of those bindings may name a decode profile each: a later decode of a canary's pair runs the canary's of the binding its own call's request finds;
+  a `pd-pair` binding's shadow and an `epd` binding's stand there by side, in a host's own process and through a served controller, where no side's shadow reads who holds a prompt or a hash ring: each of a pair's decisions, an encode request's too, asks the shadows of its request's own binding;
+  not built: a routing key on a binding of such a plan there, and a `canary` on an `epd` binding there;
   a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it;
   a sessions rule stands beside such a field on a binding of one profile, on one of the `pd-pair` plan and on one of the `epd` plan;
   over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`) the bindings one request can be taken by may name two keys, and a binding of one profile may state a routing key, where the key is read off the binding that takes the request, and a decode decided after its prefill and an encode request's pass find that binding too;
-  over any other catalog they name one key, which the read by the model answers (`AppliedSpec::key_sources_for`), a rule whose key another of them does not name is refused by its path, and so is a routing key;
+  over any other catalog they name one key, which the read by the model answers (`AppliedSpec::key_sources_for`), two of them that name two keys are refused by the later binding's `sessions` path, with the earlier binding's place, and a routing key by its own path;
   a shadow stands there on a binding of one profile, under every catalog, and decides behind the binding the request's decision finds;
   the gateway says the word in the sum of the placing calls (`StageRegistry::asking_by_placing_calls`), and the stock controller says it by its clients' word: a decision takes the key a client's frame states, and a client that reads a key's sources by the model states none for a model whose bindings name two keys and whose first binding asks such a fact, so no request of that model is pinned;
   `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway says the tenant and the band, with its priority scheduler on or off, of a single request, of a pair and of an encode request
@@ -5160,8 +5246,9 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   an SMG gateway says it too, and its own engine holds a request it decides as its controller holds one it is asked for;
   a request that names its worker by a number counts the workers the labels leave out
 
-- A session id issued by the engine (`issue_session_id`): built for a host that links the library: it says that it issues ids (`StageRegistry::issuing_session_ids`), lends each request an `engine::IssuedSession` and hands the id on;
-  an SMG gateway and the stock controller issue none yet, and each refuses the document as before
+- A session id issued by the engine (`issue_session_id`): a host that links the library says that it issues ids (`StageRegistry::issuing_session_ids`), lends each request an `engine::IssuedSession` and hands the id on;
+  an SMG gateway does so over its own id of the request, in its own process and where it asks its controller, and writes the id on its response under the binding's header;
+  the stock controller says the word by its clients' word, issues none itself, and pins the id a frame states as its request's key
 
 - `canary`: built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process or through a served controller, and drawn by the session key, or by the seed of a request that carries none (decision 7);
   also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw;
@@ -5173,18 +5260,18 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   where the canary names none, each item's encoder runs the binding's own encode profile, whichever profile decides the pair;
   such a pair's decode byte says that the canary decided it (`DecodePlacing::under_canary`), and its placement labels each side by the profile that ran it;
   a side's canary profile may hold a plugin stage, asked for the pairs the canary takes, over that side's workers;
-  refused by the field's own path: `tenants` over a catalog that does not say so, one `profile` under a pair's plan, an `epd` binding's canary in a document that matches by a fact of the request, a canary's decode profile chosen by a fact of the request (the pair bindings one model's requests can take name one for a canary's pairs, a binding that names no canary its own), a pair's canary over a catalog that does not say the word of a later decode, as the stock table is, and a canary profile that would be named affinity rows or a ring place of its own
+  refused by the field's own path: `tenants` over a catalog that does not say so, one `profile` under a pair's plan, an `epd` binding's canary in a document that matches by a fact of the request, a pair's canary over a catalog that does not say the word of a later decode, as the stock table is, and a canary profile that would be named affinity rows of its own;
+  the canary profile of a binding of one profile may read a hash ring by a place of its own, where no ring is lent and in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`): a request the canary takes is stated that profile's places on the lent ring, in the place of the binding's own;
+  such a ring place stays refused by the canary's path on a pair's side, in a document that matches by a fact of the request, under a lender whose requests a maker of its own makes, and under a controller
 
-- An `admission` switched on: `mode: log-only` runs in an SMG gateway and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
-  the gateway's metrics page shows the counts;
+- An `admission` switched on: `mode: log-only` runs in an SMG gateway, in the standalone service and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
+  the gateway's metrics page and the service's show the counts;
   `enforce` runs in a host that says it holds requests: a host that links the library, and an SMG gateway that follows no controller, whose routes keep a held request until its turn;
-  a gateway under a controller refuses `enforce` at its `mode`;
-  the standalone service refuses one that is on
+  a gateway under a controller refuses `enforce` at its `mode`, and the standalone service refuses it
 
-- A request that names its profile (`override: allowed`): built under every plan, in a document that matches on a fact of the request too, on a binding of either pair plan there, and on a `pd-pair` binding only where no `pd-pair` binding names a canary, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
+- A request that names its profile (`override: allowed`): built under every plan, in a document that matches on a fact of the request too, on a binding of either pair plan there, beside a pair's canary too, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
   one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept;
-  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3);
-  not built: the word on a `pd-pair` binding of a document that matches on a fact of the request and whose `pd-pair` bindings name a canary
+  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3)
 
 - `shadow`, `explain.sample`: the engine runs a single request's shadow, but not one that reads affinity rows of its own;
   it runs a pair's shadows by side at the pair's first decision and at an encode request's, and the decode side's at a decode decided again, in a host's own process and through a served controller;
@@ -5250,7 +5337,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 
 - The controller: service, election, replication, document apply and roll back: a session restores a gateway's single leases and its pairs' sides from the pages behind its hello, and the reference link lists both;
   a session restores the pins those pages list too, and the reference link lists them, for at least the 32,768 keys it sent last and 65,536 at the most;
-  a controller started anew restores none of either, since it numbers its workers anew and the pages name a worker by its id;
+  a controller started anew numbers its workers anew, and restores both on the workers it has registered again, by the fingerprint of the registration key a page states beside each worker's id;
   a standby serves the snapshot's worker rows, spec status and cache index summary, and refuses its leader's health, loads, sessions, leases and gateways by name, since no entry of the log carries them (section 10.1)
 
 - The controller on the one engine and the worker crate's structures: a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists;
@@ -5258,8 +5345,8 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 
 - The controller finding its own workers: a found gRPC worker's channel is clear text, so the start's client identity and its private CAs reach found HTTP workers alone
 
-- A gateway under a controller: behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, refuses one with a shadow outside the `single` phase as its start does, and asks the controller for a single request's worker on the regular HTTP router, a realtime session's set-up among them, and on the gRPC routes, a retry and a request held to one runtime and transport among them, for a pair's two on the HTTP pair router and on the gRPC routes, and for an encode request on the gRPC encode stage unless it carries an item and names its worker, the gRPC pair and the encode request at a first attempt held to no runtime or transport, for a pair's later decode on both pair routes, and for an encode request's later decode on the gRPC encode stage;
-  an encode request with an item that names its worker, the gRPC retry of a pair or of an encode request, and either held to one runtime and transport are decided by the gateway's own engine (section 11)
+- A gateway under a controller: behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, refuses one with a shadow outside the `single` phase as its start does, and asks the controller for a single request's worker on the regular HTTP router, a realtime session's set-up among them, and on the gRPC routes, a retry and a request held to one runtime and transport among them, for a pair's two on the HTTP pair router and on the gRPC routes, and for an encode request on the gRPC encode stage unless it carries an item and names its worker, the gRPC pair and the encode request at a first attempt and at a retry, held to one runtime and transport or to none, for a pair's later decode on both pair routes, and for an encode request's later decode on the gRPC encode stage;
+  an encode request with an item that names its worker, and a pair or an encode request whose held workers the controller reads by two numbers, are decided by the gateway's own engine (section 11)
 
 - User stages in WebAssembly and over gRPC: a document names a plugin of either kind that its host loaded in code (section 12);
   no stock program takes a list of plugins
@@ -5362,7 +5449,10 @@ Option (a) in full:
   On main classic's key recipe and its ring lookup are functions that classic and the lender both call.
 
 - **A controller.**
-  A controller has no classic ring to be lent: until (b) it keeps its own ring and places a routing key on another worker than a gateway would.
+  A controller has no classic ring to be lent.
+  For a routing key it lays that ring itself, by the recipe the wire contract spells, and walks it from the place a gateway's frame states (section 8.1, "One ring under a controller").
+  So a routing key keeps its worker under a controller, and no code of classic's ring moved for it.
+  Under `prefix_hash` a controller still keeps its own ring, and places a prompt on another worker than a gateway would.
 
 - **The word.**
   A host that lends its ring to every request a ring places says so in its stage catalog (`StageRegistry::lending_rings`).
@@ -5373,6 +5463,7 @@ Option (a) in full:
 **Recommendation: (a) now, (b) with the controller's switch.**
 Not (c).
 Work on (a) is on main in the crate and in the gateway: the gateway lends the ring it keeps, for a key's own text and for a request's heads.
+A controller places a routing key on that ring by the wire contract's recipe, with classic's ring where it stood.
 
 ### Decision 4: where a placement stays during a request
 
@@ -5433,6 +5524,7 @@ The engine can tell for two profiles that list the same built-in filters, and fo
 It cannot for a profile whose filters it asks by a call each, as under a room rule of an operator's own.
 It runs a pair's shadows by side at the pair's first decision and at an encode request's, and the decode side's at a decode decided again, where a host decides in its own process.
 It counts them by side, a decode decided again apart.
+Where a fact of the request chooses among a model's `pd-pair` or `epd` bindings, each of a pair's decisions asks the shadows of its request's own binding, and counts under it.
 An encode request's sides are asked behind its decision, over the workers its pair's decision read.
 Where an item then finds no encoder, the request is turned away and each side is counted as skipped.
 A side its binding's sessions rule or its picker's assignment places is shadowed under the same rule or assignment.
@@ -5460,8 +5552,8 @@ The explain sample is kept by the served controller, and by the engine in a gate
 There an encode request decided with its items, a decode decided again and a pair's shadows are in no record.
 The gateway answers a kept record at `GET /policy/explain/{request_id}`, in the JSON the crate writes one in.
 A request whose route states no id of its own is found by the gateway's own id of it, the one its response's `x-request-id` header shows (section 9.2).
-Under a policy spec that keeps a sample the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced.
-Under a spec that keeps none the gateway neither writes nor reads that header, and a client's value stays as it came.
+Under a policy spec that keeps a sample or issues session ids the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced.
+Under a spec that does neither the gateway neither writes nor reads that header, and a client's value stays as it came.
 A configuration that names that header for a use of its own is served as for any header it names so.
 Named as a request id header, it is read and rewritten by the request-id layer where it is the first configured header that is present.
 No worker is sent the header in either case.
@@ -5474,7 +5566,15 @@ A request the draw takes is decided whole under the canary's profile, in the pla
 That decision is a live one.
 Its lease is the one issued, its trace names the canary profile, and its words are told as every lease's are (section 6).
 No request of such a binding is answered by one pick, and none the canary takes by the rows its key names.
-The canary profile decides over what the binding's own profile is handed, so the validator takes it only where that is what it would be handed live: the same affinity rows or no column, and a ring read by the same place.
+The canary profile decides over what the binding's own profile is handed, so the validator takes it only where that is what it would be handed live: the same affinity rows or no column.
+A hash ring is the one thing it may read by a place of its own, on a binding of one profile: by another form than the binding's own profile, by another depth of the prefix form, or behind an own profile that reads no ring.
+Where no ring is lent, each ring stage places by its own ring, the canary's too.
+Under a lender, a request is made with its places stated by the binding's own profile's word.
+A host that asks by the placing calls asks the canary once, of the made request, and states a request the canary takes the canary profile's places in the place of the binding's own (`Canary::ring_of_its_own`): one list a request, the deciding profile's.
+A document that names such a canary hashes every request's blocks at its making, as one that names a shadow does: a request the lent ring places may be keyed by its blocks on the second profile's own ring.
+A lender whose requests a maker of its own makes states one list for both profiles, so the validator refuses such a canary through it by the canary's path, as it does on a pair's side and in a document that matches by a fact of the request.
+A controller's frames state one list too, and it lends its ring to the frames that state a place.
+So the validator refuses such a canary through a controller's catalog, until a frame can state the canary profile's places.
 A canary profile that shows its rows to a plugin is named no rows.
 Where no stage of it reads the affinity column it is taken, and decides less the rows named for the binding's own profile.
 Where one does, it is handed the column whole: it is refused behind a profile that is named rows, and where it reads the record of sent prefixes by another source than the binding's own profile's.
@@ -5487,9 +5587,9 @@ A canary may name its requests in the place of a share: the tenants whose reques
 Nothing is drawn then.
 A session whose requests differ in the header falls on both sides, and a pinned key keeps its worker whichever profile decides.
 A document that writes any other `canary` is refused: no engine runs it.
-An `admission` switched on runs under `mode: log-only` in an SMG gateway and in a host that links the library.
+An `admission` switched on runs under `mode: log-only` in an SMG gateway, in the standalone service and in a host that links the library.
 Under `enforce` it runs in a host that says it holds requests: such a host that links the library, and an SMG gateway that follows no controller.
-The standalone service refuses one that is on.
+The standalone service refuses that mode.
 
 A `pd-pair` binding names its canary's profiles by side (`canary.profiles`), as it names its own, and a side left out keeps the binding's profile.
 An `epd` binding names its canary the same way, for the two sides of its pair and for its encode side.

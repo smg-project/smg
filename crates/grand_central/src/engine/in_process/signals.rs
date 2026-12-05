@@ -195,9 +195,10 @@ impl<M: RequestMaker> Maker for M {}
 ///
 /// `maker` is the request's own, taken as a trait object, so this function
 /// is compiled once for each kind of asker ([`Maker`]). `late` is handed
-/// on with it ([`Loaded::decide_into`]). `asker` is for the hold alone: a
-/// controller's word of the ask ([`hold::Asker`]), or a host's own value
-/// of no size ([`hold::NoAsker`]), for which its call passes no word.
+/// on with it ([`Loaded::decide_into`]). `asker` is for the limits' step
+/// and the hold alone: a controller's word of the ask ([`hold::Asker`]),
+/// or a host's own value of no size ([`hold::NoAsker`]), for which its
+/// call passes no word.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -221,10 +222,15 @@ pub(super) fn decide<'a, 'k>(
             // The limits come ahead of the hold: the request is charged
             // first where an admission states a limit, and one that a
             // limit in `enforce` refuses leaves here with its shed.
+            let asker: Option<&hold::Asker> = asker.into();
             if own.document.charges {
-                let stated = super::place::body_tokens(late);
+                // The size is its asker's word where a controller states
+                // one, and the placing call's own otherwise.
+                let own_size = || super::place::body_tokens(late);
+                let stated = asker.map_or_else(own_size, |asker| asker.body_tokens);
                 let facts = &request.facts;
-                if let Some(refused) = admitted::charge(own, facts, stated, FIRST, late, now) {
+                let refused = admitted::charge(own, facts, stated, FIRST, late, asker, now);
+                if let Some(refused) = refused {
                     return refused;
                 }
             }
@@ -233,7 +239,6 @@ pub(super) fn decide<'a, 'k>(
             // ([`hold::single`]).
             let judged = admitted::judge(own, &request.facts, &[members], loads, now);
             if let Some(lines) = judged {
-                let asker = asker.into();
                 return hold::single(
                     own, lines, request, members, maker, late, asker, loads, now, said,
                 );

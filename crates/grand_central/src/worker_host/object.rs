@@ -12,11 +12,21 @@ use smg_worker::{
     workflow::build_model_card,
 };
 
-use super::found::{KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL};
 use crate::{
     engine::view::{Role, WireModes},
     store::{HealthPolicy, HttpVersion, Overload, WorkerFacts, WorkerRow, WorkerStatus},
 };
+
+/// The label a worker's KV connector is read from where its spec names
+/// none. A row holds its worker's connector under it
+/// ([`facts`](super::facts)), and a row's object takes it back into its own
+/// field ([`builder`]).
+pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
+
+/// The label a row holds its worker's KV transfer engine id under: the id
+/// a handoff to the worker is minted for. A row's object takes it back into
+/// its own field, as it takes the connector.
+pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
 /// The worker object of `row`: every fact of the row a collector or the
 /// connector reads, each in the field the module's table names, and the
