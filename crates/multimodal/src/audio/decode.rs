@@ -248,7 +248,8 @@ fn decode_audio_mono_f32_symphonia_with_limits(
 
 /// Appends the mean of each frame of `interleaved` to `mono`, in one pass. Two
 /// channels take their halved sum, the value the sum over the count gives
-/// (halving is exact); a frame of more channels divides its sum by the count.
+/// (one half is exact, so both forms round the same quotient); a frame of
+/// more channels divides its sum by the count.
 fn mix_to_mono(mono: &mut Vec<f32>, interleaved: &[f32], channels: usize) {
     if channels == 2 {
         let (frames, _) = interleaved.as_chunks::<2>();
