@@ -44,6 +44,20 @@
 //! at its own instant: its prefill's end leaves its part, and so does the
 //! release of a prefill that never went. Its send or its release ends it.
 //!
+//! **A charge's word.** Under a document that states a limit of tokens,
+//! what the limits charged a request is kept the same way in a host's own
+//! process: behind its decision, where that picks a worker, under the same
+//! key and the same lock ([`charged`]). The end of the side that states
+//! the request's tokens takes it and trues the limits up, and a word that
+//! gives that side up takes it untrued. A pair's decode that stands chosen
+//! keeps the word apart until the side goes ([`keep_pair_charged`],
+//! [`decode_taken_charged`]): the prefill's last word takes it where the
+//! decode never went. A decode call that takes no decode leaves the word
+//! with the chosen ones again, as it leaves the pair's part. Such a
+//! document keeps the word here whether or not an admission of it keeps a
+//! booking. An ask that a controller decides keeps none: no end trues its
+//! request up.
+//!
 //! **Who is asked.** A document one of whose admissions keeps a booking
 //! sends a made single request here behind the judge every admission's
 //! request passes ([`admitted::judge`]), and a pair of a band it holds at
@@ -91,7 +105,10 @@ use crate::{
         decision::{Decision, Queue, Shed, ShedReason, Trace, ADMISSION, ADMISSION_CLOSED},
         decision_engine::{DecideOutcome, Request, RequestMaker},
         explain::shadow::Shadowed,
-        framework::admission::{booked::Key, Judged, Lines, Part, DECODES, FIRST},
+        framework::{
+            admission::{booked::Key, Judged, Lines, Part, DECODES, FIRST},
+            limits::Charged,
+        },
         lease_events,
         view::RequestFacts,
     },
@@ -250,6 +267,64 @@ impl Booking<'_> {
         // where none is kept.
     }
 
+    /// [`Self::keep`] under a document that states a limit of tokens:
+    /// what the limits charged the request, `charged`, is kept under the
+    /// same key. Where the decision picks a worker it stands beside the
+    /// booking, under the key's one lock
+    /// ([`Admitted::record_charged`]), and alone where no pool books on
+    /// ([`Admitted::charged`]). The booking is kept on the pools that
+    /// [`Self::keep`] keeps it on, and ends as there.
+    ///
+    /// A function of its own, and no word of [`Self::keep`]: a document
+    /// that states no limit of tokens runs that one as it stood.
+    ///
+    /// [`Admitted::record_charged`]: crate::engine::framework::admission::Admitted::record_charged
+    /// [`Admitted::charged`]: crate::engine::framework::admission::Admitted::charged
+    fn keep_charged(
+        mut self,
+        own: Loaded<'_, '_>,
+        later: u8,
+        key: Key,
+        decision: &mut Decision,
+        charged: Charged,
+    ) {
+        let pools = self.pools;
+        let hears = |side, pool| {
+            let kept = pools & pool != 0 && !lease_events::stages_hear(decision, side);
+            if later & pool != 0 || kept {
+                pool
+            } else {
+                0
+            }
+        };
+        let side = if self.pools & DECODES == 0 {
+            Side::Single
+        } else {
+            Side::Prefill
+        };
+        let heard = hears(side, FIRST) | hears(Side::Decode, DECODES);
+        let to_send = heard & DECODES & !later != 0;
+        let admitted = own.document.spec.engine().admitted();
+        if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
+            if heard == 0 {
+                // No pool books on: the word stands alone.
+                admitted.charged(key, charged);
+            } else if admitted.record_charged(key, (self.lines, self.part, heard), charged) {
+                // The record's pools are its own from here.
+                self.pools &= !heard;
+                if !pick.targets.book() {
+                    // A pick that takes no word tells no end: its record
+                    // goes, and the pools it kept end with it.
+                    admitted.unbook(key, heard);
+                } else if to_send {
+                    admitted.books_to_send(key);
+                }
+            }
+        }
+        // The pools no record keeps end at this value's drop: all of them
+        // where none is kept.
+    }
+
     /// Behind a pair's first decision and its issue: the booking is kept
     /// under the pair's lease ([`Self::keep`]), or ended where the
     /// decision placed no pair or issued no lease. The prefills' part
@@ -279,6 +354,68 @@ impl Booking<'_> {
     pub(super) fn keep_unfiled(self, own: Loaded<'_, '_>, decision: &mut Decision) {
         let key = Key::Seed(decision.trace().seed);
         self.keep(own, FIRST | DECODES, key, decision);
+    }
+}
+
+/// Keeps what the limits charged a request, `charged`, behind its
+/// `decision` and under `key`: a single request's seed, a pair's lease
+/// ([`Admitted::charged`]). The end of the request's lease takes the word
+/// and trues the limits up ([`Admitted::settled`]). A word of no limit is
+/// kept nowhere, and so is the word of a decision that picks no worker: a
+/// request that is shed or takes a ticket keeps its charge, and no lease
+/// tells its end. A key that keeps a word already keeps its own.
+///
+/// For a request that books no part: one that does keeps the word with
+/// its booking ([`Booking::keep_charged`]).
+///
+/// [`Admitted::charged`]: crate::engine::framework::admission::Admitted::charged
+/// [`Admitted::settled`]: crate::engine::framework::admission::Admitted::settled
+pub(super) fn charged(own: Loaded<'_, '_>, decision: &Decision, key: Key, charged: Charged) {
+    if decision.pick().is_none() {
+        return;
+    }
+    if let Some(admitted) = own.document.spec.engine().admitted() {
+        admitted.charged(key, charged);
+    }
+}
+
+/// [`Booking::keep_pair`] under a document that states a limit of tokens:
+/// behind a pair's first decision and its issue, what the limits charged
+/// the pair, `word`, is kept under the pair's lease. It is kept with the
+/// pair's `booking`, under one lock, where the pair booked its part, and
+/// alone where it booked none ([`charged`]). Nothing is kept where the
+/// decision issued no lease, and a booking ends there.
+///
+/// A decode that the request sends `later` stands chosen behind this
+/// decision: nothing was issued for the side. Its pair's word stands apart
+/// until the side goes ([`Admitted::stands_chosen`]), so the prefill's
+/// last word ends the charge of a pair whose decode never went, and no
+/// other pair's.
+///
+/// [`Admitted::stands_chosen`]: crate::engine::framework::admission::Admitted::stands_chosen
+pub(super) fn keep_pair_charged(
+    own: Loaded<'_, '_>,
+    booking: Option<Booking<'_>>,
+    later: bool,
+    of: &mut DecideOutcome,
+    word: Charged,
+) {
+    let Some(key) = of
+        .lease
+        .as_ref()
+        .map(|leased| Key::Lease(leased.lease.id.0))
+    else {
+        return;
+    };
+    match booking {
+        Some(booking) => {
+            let on = if later { FIRST | DECODES } else { FIRST };
+            booking.keep_charged(own, on, key, &mut of.decision, word);
+        }
+        None => charged(own, &of.decision, key, word),
+    }
+    if let Some(admitted) = own.document.spec.engine().admitted().filter(|_| later) {
+        admitted.stands_chosen(key);
     }
 }
 
@@ -592,6 +729,44 @@ pub(super) fn single<'a>(
     decision
 }
 
+/// [`single`] under a document that states a limit of tokens: what the
+/// limits charged the request, `word`, is kept behind the same pick, with
+/// its booking ([`Booking::keep_charged`]) or alone ([`charged`]). The
+/// request is a host's own: it hands the step no asker.
+///
+/// A function of its own, out of line: a document that states no limit of
+/// tokens runs none of it, and runs [`single`] as it stood.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision of a made single request takes, its lines, the word its shadow said and the word of its charge"
+)]
+pub(super) fn single_charged<'a>(
+    own: Loaded<'_, '_>,
+    lines: &Arc<Lines>,
+    request: &mut Request<'a>,
+    members: &'a PoolMembers,
+    maker: &dyn RequestMaker,
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Shadowed>,
+    word: Charged,
+) -> Decision {
+    let booking = match step(own, lines, &request.facts, FIRST, late, None, now, true) {
+        Step::Go => None,
+        Step::Answer(decision) => return decision,
+        Step::Booked(booking) => Some(booking),
+    };
+    let mut decision = binding_labels::decide(own, request, members, maker, late, loads, now, said);
+    let key = Key::Seed(decision.trace().seed);
+    match booking {
+        Some(booking) => booking.keep_charged(own, FIRST, key, &mut decision, word),
+        None => charged(own, &decision, key, word),
+    }
+    decision
+}
+
 /// A pair's admission step ahead of its first decision, by the lists of
 /// its two sides: what the pair's entry does with the answer
 /// ([`super::pair::decided`]). `late` is the pair's request as the
@@ -664,6 +839,40 @@ pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) 
 pub(super) fn decode_stands_again(own: Loaded<'_, '_>, key: Key) {
     if let Some(admitted) = own.document.spec.engine().admitted() {
         admitted.books_again(key);
+    }
+}
+
+/// [`decode_taken`] and [`decode_kept`] under a document that states a
+/// limit of tokens. The pair's booking is told as there: `kept` says that
+/// the side's sessions rule keeps it from the profile. The call issued
+/// the side, so the word of the pair's charge waits for the pair's next
+/// word ([`Admitted::asked`]). The decode's own end trues the limits up,
+/// and the prefill's last word leaves the word for that end. A call that
+/// takes no decode gives the side up by name, and the word stands with
+/// the chosen ones again, as the pair's part stands on its lines again
+/// ([`decode_stands_again`]).
+///
+/// Out of line and cold: a decode call under a document that states no
+/// limit of tokens runs none of it, behind the one test of that word its
+/// caller makes.
+///
+/// [`Admitted::asked`]: crate::engine::framework::admission::Admitted::asked
+#[cold]
+#[inline(never)]
+pub(super) fn decode_taken_charged(
+    own: Loaded<'_, '_>,
+    first: &Decision,
+    lease: &Lease,
+    kept: bool,
+) {
+    if kept {
+        decode_kept(own, first, lease);
+    } else {
+        decode_taken(own, first, lease);
+    }
+    let key = lease_events::key(first, lease);
+    if let (Some(key), Some(admitted)) = (key, own.document.spec.engine().admitted()) {
+        admitted.asked(key);
     }
 }
 

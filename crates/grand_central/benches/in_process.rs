@@ -78,8 +78,18 @@
 //! `--admission elsewhere-encoders` is that run with a line of the other
 //! model's encoders.
 //! `--limit admission` has the cell's binding name an admission that is on
-//! and states one limit by admission, of amounts no run reaches: each
-//! request is charged in its one counter and placed. `--limit tenant`
+//! and states one limit by admission, of amounts no counted run reaches:
+//! each request is charged in its one counter and placed, and trued up at
+//! its end by the tokens that end states. `--limit-tokens 0` has each
+//! limit state its requests alone: no request is trued up.
+//! `--end-tokens N` has each end state `N` tokens of its prompt, where it
+//! states 1,024. Under `--end-tokens 0` an end states no count: a request
+//! under a limit of tokens is charged, and its end moves no counter.
+//! `--limit-elsewhere 1` names the limit's admission at a binding of
+//! another model, ahead of the cell's own, which names none: no limit
+//! charges a request of the run. Beside `--admission` the cell's own
+//! binding names the admission of the lines, which states no limit.
+//! `--limit tenant`
 //! states the limit by tenant, and each request of the placing call
 //! states one of 1,024 tenants by its turn's seed (`--entry place` alone).
 //! `--limit no-tenant` states the same limit over requests that state no
@@ -1874,6 +1884,13 @@ struct Run {
     /// limit refuses the run's requests: the bench's `admitted` file reads
     /// it.
     limit_mode: admitted::Mode,
+    /// Whether each limit the cell's admission states names an amount of
+    /// tokens beside its requests: the bench's `admitted` file reads it.
+    limit_tokens: bool,
+    /// Whether a binding of another model names the admission that states
+    /// the cell's limit, and the cell's own names none: no limit charges a
+    /// request of the run.
+    limit_elsewhere: bool,
     /// How many lists of the cell's workers a caller asks by turns: one, or
     /// two.
     lists: u64,
@@ -1929,6 +1946,8 @@ fn run() -> Run {
         labels_at: None,
         limit: None,
         limit_mode: admitted::Mode::Counted,
+        limit_tokens: true,
+        limit_elsewhere: false,
         lists: 1,
         live_gates: false,
         no_room: 0,
@@ -1978,6 +1997,7 @@ fn run() -> Run {
                 run.cold_kb = kb as usize;
             }
             "--decisions" => run.decisions = number(),
+            "--end-tokens" => END_TOKENS.store(number() as u32, Ordering::Relaxed),
             "--engines" => run.engines = number(),
             "--entry" => run.entry = place::named(&value),
             "--holders" => run.holders = number() as usize,
@@ -1985,6 +2005,8 @@ fn run() -> Run {
             "--labels-at" => run.labels_at = Some(number() as usize),
             "--limit" => run.limit = Some(admitted::Limit::named(&value)),
             "--limit-mode" => run.limit_mode = admitted::Mode::named(&value),
+            "--limit-tokens" => run.limit_tokens = number() != 0,
+            "--limit-elsewhere" => run.limit_elsewhere = number() != 0,
             "--lists" => run.lists = number(),
             "--live-gates" => run.live_gates = number() != 0,
             "--no-room" => run.no_room = number() as usize,
@@ -2084,6 +2106,17 @@ impl LendsLists for Stated<'_> {
     }
 }
 
+/// The tokens of its prompt that each end of the run states. `--end-tokens`
+/// sets it where the switches are read, ahead of every request: under zero
+/// an end states no count.
+static END_TOKENS: AtomicU32 = AtomicU32::new(1_024);
+
+/// The tokens of its prompt that an end of the run states ([`END_TOKENS`]).
+#[inline(always)]
+fn end_tokens() -> u32 {
+    END_TOKENS.load(Ordering::Relaxed)
+}
+
 /// How many runtimes the run's host states of its workers, one of them of
 /// each worker by its place: zero states nothing. `--runtimes` sets it
 /// where the switches are read, and a cell whose request is held to a
@@ -2166,7 +2199,7 @@ impl Host {
     fn told(held: &mut DecisionGuard<&InProcess>, served: WorkerId, now: Instant) {
         held.dispatched(now);
         let mut end = Outcome::reported(200, TransportClass::Ok).with_served(Side::Single, served);
-        end.tokens_in = 1_024;
+        end.tokens_in = end_tokens();
         held.completed(&end, now);
     }
 }

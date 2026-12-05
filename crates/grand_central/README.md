@@ -287,7 +287,7 @@ It still calls the policy spec "the policy document".
 
 - Under the `epd` plan, an admission that holds requests, and a `sent.` term on a line of the encoders' pool.
 
-- A limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
+- Under a controller, a limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 
 - A `canary` under `epd` in a spec that matches on a prompt size, estimated uncached tokens, a header, a tenant or a priority.
 

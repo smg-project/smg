@@ -82,7 +82,7 @@ use smg_worker::{identity::basic::Worker, load::state::TestFeed, worker::WorkerT
 use tokio::runtime::Builder;
 
 use super::{
-    labelled, measure, mix,
+    end_tokens, labelled, measure, mix,
     pair::{self, typed, Open},
     place, published, reports, ruled, signals, Cell, Host, ListOrder, Run, Shadowed, Stated, MODEL,
 };
@@ -150,7 +150,7 @@ fn keys(seed: u64) -> [Identity<'static>; ITEMS] {
 /// The end of a served side, as its host says it.
 fn end(side: Side, served: WorkerId) -> Outcome {
     let mut end = Outcome::reported(200, TransportClass::Ok).with_served(side, served);
-    end.tokens_in = 1_024;
+    end.tokens_in = end_tokens();
     end
 }
 

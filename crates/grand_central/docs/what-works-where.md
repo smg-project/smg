@@ -78,7 +78,6 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 - A routing key on a `pd-pair` or `epd` binding, in such a spec.
 - Under the `epd` plan, an admission's hold.
 - Under the `epd` plan, a pressure line of the encode pool that reads the tally of sends: a `sent.` name.
-- A rate limit that counts a response's tokens.
 - A plugin without code of your own: neither the gateway nor the controller loads one from a list.
 - A prefill-decode gateway with the `manual` policy on one side, where `--routing-key-override` places the other side.
 - An `overload` block chosen by the request.
@@ -86,6 +85,8 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 
 ## Not built under a controller
 
+- A rate limit that counts a response's tokens, where the controller decides the request: such a request is charged its prompt alone.
+  A gateway or a library program counts them for a request that it decides by itself, and [the design's counter](rate-limit.md#the-counter) has the exceptions.
 - A gateway that presents a certificate of its own to the controller, or a client certificate to a worker.
 - HTTP/2 over clear text to a worker the controller told the gateway about, even under `--upstream-http2`.
   The exception is a worker that the controller's [discovery](service.md#worker-discovery) found at an `http://` address.

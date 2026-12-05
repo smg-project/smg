@@ -374,6 +374,22 @@ pub(crate) fn booked(decision: &Decision, lease: &Lease) -> Option<Key> {
     })
 }
 
+/// The key an admission keeps what the limits charged a request under,
+/// whatever its pick bears: the key of its booking ([`booked`]), which no
+/// word of the pick says for a charge. `None` for a decision that picked
+/// no worker: nothing stands for it.
+///
+/// A function of its own beside [`booked`], which stands as it did: a
+/// lease's word under a document that states no limit of tokens runs no
+/// line of this one.
+pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
+    let pick = decision.pick()?;
+    Some(match lease.side {
+        Side::Single => Key::Seed(pick.trace.seed),
+        Side::Prefill | Side::Decode | Side::Encode => Key::Lease(lease.id.0),
+    })
+}
+
 /// The decode side's lease as issued beside `prefill`, the prefill side's:
 /// it books the decode of `first`, the pick's first target, and states the
 /// decode side's own session verdict, which that target's pair keeps

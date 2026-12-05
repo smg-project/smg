@@ -125,8 +125,9 @@ use smg_worker::{
 use tokio::runtime::Builder;
 
 use super::{
-    conversations, encode, handed, labelled, lend, measure, mix, place, plain, preset, published,
-    reports, ruled, signals, stretch, Cell, Host, Run, Shadowed, Stated, CALLER_WARM, MODEL, RING,
+    conversations, encode, end_tokens, handed, labelled, lend, measure, mix, place, plain, preset,
+    published, reports, ruled, signals, stretch, Cell, Host, Run, Shadowed, Stated, CALLER_WARM,
+    MODEL, RING,
 };
 
 /// The word of `--entry` that asks the one call with a pair's request
@@ -649,7 +650,7 @@ impl Decodes {
             held.dispatched_decode(now);
             let end = |side, served| {
                 let mut end = Outcome::reported(200, TransportClass::Ok).with_served(side, served);
-                end.tokens_in = 1_024;
+                end.tokens_in = end_tokens();
                 end
             };
             held.completed(&end(Side::Prefill, target.id), now);
@@ -691,7 +692,7 @@ impl Decodes {
             held.dispatched_decode(now);
             let end = |side, served| {
                 let mut end = Outcome::reported(200, TransportClass::Ok).with_served(side, served);
-                end.tokens_in = 1_024;
+                end.tokens_in = end_tokens();
                 end
             };
             held.completed(&end(Side::Prefill, target.id), now);
