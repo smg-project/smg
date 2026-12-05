@@ -6534,10 +6534,11 @@ mod tests {
         let addr = listeners.data.local_addr().expect("its address");
         // Nothing accepts: a connection past the queue waits on the kernel's
         // retries and is never queued. The bound is one connect's, not the
-        // loop's: a loaded host may drop the first packet of a connection it
-        // would queue, and the kernel sends it again after one second and
-        // after three. A slow host makes this test slow, not red.
-        let bound = Duration::from_secs(5);
+        // loop's, and outlasts four resends: a loaded host may drop the first
+        // packets of a connection it would queue, and the kernel sends a
+        // dropped one again after one second, then three, seven and fifteen.
+        // A slow host makes this test slow, not red.
+        let bound = Duration::from_secs(30);
         let wanted = allowed.min(256);
         let mut held = Vec::with_capacity(wanted);
         for nth in 1..=wanted {
