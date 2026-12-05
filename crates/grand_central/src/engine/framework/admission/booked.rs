@@ -292,41 +292,57 @@ impl Lines {
             let (held, limit) = sums.whole();
             // The line's use, as the judge reads it: no tried part.
             let used = held + added;
-            let full = used >= limit;
-            // A line of the encoders whose pool holds no list with a
-            // worker closes nothing: it counts nobody, so its limit is
-            // zero, and the judge passes over it.
-            if full && rule.pool == Self::ENCODERS && self.encoders_absent() {
+            // A full line ends its own pass out of line and cold
+            // ([`Self::closes_full`]): no word of the line is read behind
+            // that call, so the loop keeps none across it. In line, the
+            // test of an encoders' line laid the loop anew, and each line
+            // of a judged request paid 3 instructions for it, counted
+            // with Callgrind.
+            if used >= limit {
+                holds &= !self.closes_full(rule, sums, limit);
                 continue;
             }
-            // The mark is a counted line's: its limit is above zero. A mark
-            // stored behind an empty line's first worker would hold that
-            // line to its reopen mark: an empty pool's crossing is its
-            // pass's.
-            if full && limit > 0.0 && !sums.crossed.swap(true, Relaxed) {
-                // The close releases the mark: a pass whose open writes
-                // over this close reads the flag set behind it.
-                self.latch.fetch_or(CROSSED, Release);
-            }
-            holds &= !full
-                && if asked > limit {
-                    // The parts that the other requests try.
-                    let others = if own {
-                        used + tried - asked
-                    } else {
-                        used + tried
-                    };
-                    others <= rule.reopen * limit
+            holds &= if asked > limit {
+                // The parts that the other requests try.
+                let others = if own {
+                    used + tried - asked
                 } else {
-                    let with = if own {
-                        added + tried
-                    } else {
-                        added + tried + asked
-                    };
-                    with <= self.hold.share * (limit - held)
+                    used + tried
                 };
+                others <= rule.reopen * limit
+            } else {
+                let with = if own {
+                    added + tried
+                } else {
+                    added + tried + asked
+                };
+                with <= self.hold.share * (limit - held)
+            };
         }
         holds
+    }
+
+    /// Whether a full line closes, with its mark where it does. A line of
+    /// the encoders whose pool holds no list with a worker closes
+    /// nothing: it counts nobody, so its limit is zero, and the judge
+    /// passes over it ([`Self::encoders_absent`]). Every other full line
+    /// closes.
+    ///
+    /// The mark is a counted line's: its limit is above zero. A mark
+    /// stored behind an empty line's first worker would hold that line to
+    /// its reopen mark: an empty pool's crossing is its pass's.
+    #[cold]
+    #[inline(never)]
+    fn closes_full(&self, rule: &LineRule, sums: &super::LineSums, limit: f64) -> bool {
+        if rule.pool == Self::ENCODERS && self.encoders_absent() {
+            return false;
+        }
+        if limit > 0.0 && !sums.crossed.swap(true, Relaxed) {
+            // The close releases the mark: a pass whose open writes
+            // over this close reads the flag set behind it.
+            self.latch.fetch_or(CROSSED, Release);
+        }
+        true
     }
 }
 
