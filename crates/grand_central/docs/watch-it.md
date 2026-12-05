@@ -145,7 +145,7 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 
 ## What is not counted yet
 
-- No series has a label for a canary: a canary's selections count under its profile's name.
+- No series has a label for a canary: a canary profile's selections count as any other profile's do, and [The selection's policy label](metrics.md#the-selections-policy-label) has each case.
 - The controller's own circuit breakers publish no metrics.
 - Four planned names have no writer yet: `smg_policy_lease_expired_total`, `smg_policy_leases`, `smg_policy_fallback_total` and `smg_policy_deadline_misses_total`.
 - The controller alone writes `smg_policy_spec_generation` and `smg_policy_spec_apply_total`: no gateway writes either yet, in process or under a controller.

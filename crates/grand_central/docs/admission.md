@@ -1517,7 +1517,7 @@ Log lines come at an edge, and none at a request:
 - **Beside a line that counts sends**, a single request of a model with no admission holds no lease where one pick decides its place and the placing call asked.
   Its placement states its send itself, and each count of sends and the lines take it by its worker.
   The call picks that place ahead of the request's maker where the request of every other single place of the spec is built.
-  `round_robin` then reads 1471.9 to 1474.2 instructions a decision, where the pick inside a decision read 1684.9 to 1687.3 and a lease 2472.0 to 2473.1.
+  `round_robin` then reads 1484.8 to 1487.3 instructions a decision, where the pick inside a decision read 1684.9 to 1687.3 and a lease 2472.0 to 2473.1.
   With no admission in the spec it reads 500.0: the send's count stands, and a later change takes it.
 
 - **A decision made with no request built** holds no lease there either: `power_of_two` reads 3916.4 to 3949.3, where a lease read 4398.5 to 4430.4.
@@ -1548,15 +1548,21 @@ Log lines come at an edge, and none at a request:
   A pair's was told before.
   Each end adds its part to its worker's ended sends, under one lock of the worker's row.
 
-- **An end costs** 244.2 to 252.0 instructions for a single request under `log-only`, and 567.9 to 585.8 for a pair.
-  Under `enforce` it costs 277.0 to 282.6 and 549.7 to 556.8.
+- **Under a line a single request pays** 291.1 to 296.3 instructions more, and a pair 652.7 to 655.7.
+  That is its end and the test below, 1.7 to 8.4 percent of a cell.
   A request outside the held bands pays the same.
+
+- **Under `enforce`** a single request with room pays 320.2 to 325.3 more, by the placing call.
+  No pair was counted there.
+
+- **Those three counts are of main**, across two changes: the one that tells this end, and one more.
+  The other turns one of the same files, so a cell that moved is of the two together.
 
 - **In a host that keeps each side to its end**, as a gateway does, a single pays 485.6 to 525.9 instructions and a pair 1,122.9 to 1,263.9, in either mode.
   That count frees each side on another thread.
 
-- **Those counts are older than that lock.**
-  It adds two atomic steps to an end for each count of sends.
+- **That count is older than that lock**, and than the test below.
+  The lock adds two atomic steps to an end for each count of sends.
 
 - **A send and an end under a line test each tally of sends**: whether a push took a copy of it that they must tell too.
   They read one mark of the tally, and the mark of the worker's row only where such a copy was taken.
@@ -1649,16 +1655,22 @@ A pair that asks its decode in a later call keeps its booking's record across th
 The three rows are counted against the engine as it stood before that record was kept, on the same main: three runs under an enforced admission.
 
 The piece that lets a send leave a line at its request's end moved cells too, with no admission on.
-It was counted against its parent:
+It was counted on main across two landings, its own and the one before it.
+A cell that moved is of the two together:
 
 | Cell | Instructions a decision | The cause |
 |---|---|---|
-| `pair_power_of_two`, `pair_least_load`, `pair_bucket` | 10.6 to 13.1 more by `decide_at`: 0.03 to 0.14 percent. By the placing call `pair_power_of_two` reads 11.4 and 14.8 more, and by a gateway's own calls 16.3 at 8 workers. | The function that tells a lease's words tested each word of a pair for an end: its two dispatch words paid 11.0 there, 12.0 under `bucket`. |
-| `power_of_two`, `least_load` | 1.9 to 2.9 fewer by `decide_at`: 0.01 to 0.09 percent. | That function is laid anew, and a single's two words take 2.0 fewer there. |
+| `power_of_two`, `least_load` | 7.9 to 8.0 fewer by `decide_at`, 4.8 to 6.2 fewer by the placing call. | Not split by function. |
+| `bucket` | 1.0 fewer by both. | Not split by function. |
+| `pair_power_of_two`, `pair_least_load`, `pair_host_scorer_hinted`, `pair_power_of_two_by_size` | 7.0 more by `decide_at`. | A pair pays 19.0 more where the engine tells its lease's words, and 12.0 fewer in its ranks' records. |
+| `pair_cache_aware` | 7.3 and 7.5 more by `decide_at`. | Not split by function. |
+| `pair_bucket` | 21.0 more at 8 workers. | The telling alone: the cell records no rank. |
+| `pair_sessions`, `pair_random_sessions`, `pair_power_of_two_sessions` | 23.0 more by `decide_at`. | The telling alone. |
+| The three encode cells | 4.0 to 7.0 more by both. | Not split by function. |
 
-Every count of that piece is older than one move in it.
-Its test for an end stood ahead of each word of a pair, and stands at a pair's completion and release alone now.
-The pairs' counts at that form follow.
+`round_robin`, `random` and `passthrough` read level.
+So do five pairs by `decide_at`: `pair_passthrough`, `pair_random`, `pair_round_robin`, `pair_power_of_two_requests` and `pair_consistent_hashing_no_key`.
+By the placing call the drawn pairs read 3.4 to 12.2 more.
 
 The cells to count, head against parent:
 
