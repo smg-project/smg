@@ -1977,7 +1977,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Under both the worker is handed with no second read of it.
 
    The one call for a request (`InProcess::place`) asks that pick ahead of its own maker, so that nothing of the request is gathered for it.
-   It does so where one pick decides every single place of the document, no binding names a target source, no stage, count of sends or session table takes a lease's events and no sample is kept.
+   It does so where one pick decides every single place of the document, no binding names a target source, no stage, count of sends, session table or limit of tokens takes a lease's events and no sample is kept.
    Where the session table alone takes a lease's events, no sample is kept and one pick decides every single place for a request that states no key, the call asks first whether its request states one, by the sources its binding names.
    A request that states none is picked there.
    One that states a key is made with the key that word derived, and its rule decides it: no source is read twice.
@@ -3568,7 +3568,8 @@ A host that asks no handle, and a handle dropped with no report, change nothing.
 A side whose answer several readers tell is reported through `reported_unless_failed`.
 A failure then stands against a good outcome reported behind it.
 
-Under a document none of whose stages takes an end, a handle is empty and costs nothing: no allocation and no lock.
+A document takes an end where one of its stages does, or where one of its admissions states a limit of tokens.
+Under a document that takes none, a handle is empty and costs nothing: no allocation and no lock.
 Under one that does, a side shares its placement with its handles: one allocation a side.
 The document asked is the one the placement was decided under, whichever is in force when its host splits it.
 

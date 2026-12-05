@@ -251,6 +251,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 |---|---|
 | Keep the queue's order through a change of leader | A new leader judges each held request as a new arrival. |
 | Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
+| Count a response's tokens in a rate limit | The controller charges a request its prompt alone. A gateway also counts the answer's tokens where its route reports them, but only for a request that it decides by itself. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
