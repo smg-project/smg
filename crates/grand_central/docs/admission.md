@@ -1267,7 +1267,6 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 
 - **A hold under `epd` at the standalone service.**
   An encode request's frame takes a ticket there as a pair's does, with an item or with none, and no encoder until its turn.
-  No case of a gateway's own asks it yet.
 
 **With no controller, each gateway holds alone.**
 A fleet of several gateways that each run the spec pays three things:

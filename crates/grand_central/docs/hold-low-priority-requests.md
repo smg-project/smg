@@ -392,7 +392,6 @@ The gateway also writes a log entry where a line crosses or clears, and a warnin
 
 ## Not built yet
 
-- A hold under the `epd` plan where gateways ask a controller: the controller holds the request, and no case of the gateway's own proves it yet.
 - A `sent.` value in a line of the `encode` pool: no program counts what it sends to an encode worker, and a spec that uses such a line is refused.
 - [Admissions](policy-spec.md#admissions) lists the other specs that this build refuses, such as two admissions with lines for one model's requests under one plan.
 
