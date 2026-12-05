@@ -669,7 +669,17 @@ fn filed<'m>(
             // A held request is counted where the file files its ticket,
             // under whatever number: its own ticket that waits on was
             // counted there, and one its host minted itself at that mint.
-            if filed && first_answer(&asked, asker.ticket) {
+            // A request that states no ticket is filed at every such
+            // answer: a release build reads neither word for it, and a
+            // debug build holds the file to that rule.
+            let counted = match asker.ticket {
+                None => {
+                    debug_assert!(filed, "the file files every ask that states no ticket");
+                    true
+                }
+                Some(stated) => filed && !hosts_own(&asked, stated),
+            };
+            if counted {
                 lines.count(facts.priority, Judged::Held);
             }
             Step::Answer(Decision::Queue(Queue {
