@@ -1450,3 +1450,58 @@ fn a_single_image_byte_tensor_holds_its_exact_length() {
         failures.join("\n")
     );
 }
+
+/// A clip resizes its frames into one buffer: behind a sent request a call of eight
+/// frames allocates less than the floats of two frames, where a buffer a frame would
+/// allocate eight.
+#[test]
+fn a_clip_resizes_its_frames_into_one_buffer() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let dynamic = NemotronOmniProcessor::reference(
+        NemotronGeometry::from_model_config(&serde_json::json!({
+            "patch_size": 16, "downsample_ratio": 0.5, "force_image_size": 512,
+            "use_thumbnail": true, "norm_mean": [0.5, 0.5, 0.5], "norm_std": [0.5, 0.5, 0.5],
+            "vision_config": {
+                "args": {"min_num_patches": 1024, "max_num_patches": 13312},
+                "video_target_num_patches": 1024, "video_temporal_patch_size": 2,
+                "video_maintain_aspect_ratio": true
+            }
+        }))
+        .expect("geometry"),
+    );
+    let data: Vec<Vec<u8>> = (0..8_u8).map(|i| vec![i * 30; 64 * 64 * 3]).collect();
+    let frames: Vec<_> = data
+        .iter()
+        .map(|data| RgbFrameRef {
+            width: 64,
+            height: 64,
+            data,
+        })
+        .collect();
+    let clip = VideoClipOptions::sampled_at(30.0);
+    let sampling = VideoSamplingInfo {
+        source_fps: 30.0,
+        frame_indices: (0..frames.len()).map(|i| i * 15).collect(),
+    };
+    let run = || {
+        dynamic
+            .preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling))
+            .expect("clip")
+    };
+    let first = run();
+    let frame_bytes = size_of_val(floats(&first)) / frames.len();
+    sent(first);
+    let (second, with) = counted(run);
+    drop(second);
+    assert!(
+        with.bytes < 2 * frame_bytes,
+        "a clip of {} frames allocated {} bytes beside the storage it took; a frame is {frame_bytes}",
+        frames.len(),
+        with.bytes
+    );
+}
