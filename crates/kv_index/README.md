@@ -78,7 +78,7 @@ quarter of its words to its class.
 **Lanes.** Events of one worker apply in the order the engine sent them, so the unit of
 scheduling is the worker. Each event lane keeps, for the workers it owns, a lane map
 (`src/lane_map.rs`): an open-addressing table from engine hash to (run, offset) with 16-byte slots
-and a tag byte per slot, Fibonacci home slot, linear probing over the tags, backward-shift deletion
+and a tag byte per slot, a keyed home slot, linear probing over the tags, backward-shift deletion
 so steady churn never accumulates tombstones, and the home slots of the next keys prefetched a few
 keys ahead so one event's cache misses overlap. The lane pool (`src/lane_pool.rs`) gives every
 worker a bounded FIFO queue, puts a worker with queued events on exactly one lane's ready list, and
