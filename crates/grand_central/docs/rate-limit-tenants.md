@@ -1,0 +1,206 @@
+# Rate limit tenants
+
+This page is for an operator who wants to keep one caller from taking more than its part.
+Without a limit, one caller's flood can fill the workers for everyone.
+A *rate limit* gives each *tenant*, or a whole group of requests, a budget for a minute.
+A tenant is one caller, as the gateway knows it: [Who counts as a tenant](#who-counts-as-a-tenant) says how.
+
+In a policy spec, limits are written in an *admission*: a named block that a binding points to.
+A *binding* is the spec's rule that says which requests use which *profile*, and a profile is one way to choose a worker.
+Read [The policy spec](policy-spec.md) first.
+Its [Admissions](policy-spec.md#admissions) section covers the other half of an admission, its *hold*: it can hold low-priority requests back while the workers are full.
+
+## What a limit does
+
+1. An admission lists up to four limits, and a binding names the admission.
+2. Each limit is a budget for a minute: a count of requests, a count of tokens, or both.
+3. A limit counts for each tenant, or for the admission as a whole.
+4. Each request is charged once, the first time a worker is sought for it; a retry is not charged again.
+5. A request over an enforced budget is refused at once, with the time after which a retry can pass.
+6. Under `log-only`, the default mode, the limit counts what it would refuse, and refuses nothing.
+
+## A limit and a pressure line
+
+A *pressure line* is the admission's other tool, and its hold works by it.
+It reads how full a *pool* is, the workers that serve one model, and can make low-priority requests wait while that pool is full.
+The two differ like this:
+
+| | A pressure line | A limit |
+|---|---|---|
+| What it protects | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
+| Whose number | The pool's, against what its workers report. | Yours: no report moves it. |
+| A request over it | Waits, where its priority is one that may wait. | Is refused, with the time to try again. |
+| What frees it | Work that ends, once a report says so. | Time alone: the whole budget refills in a minute. |
+| Counted over | One model's pool. | Every model that the admission's bindings match. |
+
+## A worked example
+
+<!-- a host that states tenants -->
+```yaml
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  shared:
+    enabled: true
+    limits:
+      - by: tenant
+        requests_per_minute: 600
+        tokens_per_minute: 2000000
+        mode: enforce
+      - by: admission
+        tokens_per_minute: 30000000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: shared
+```
+
+Each tenant may send 600 requests and two million tokens a minute, and a request past either is refused.
+All tenants together may send thirty million tokens a minute.
+That second limit is only counted, since `log-only` is its default.
+
+An admission may have limits alone, as here, or limits together with pressure lines.
+`enabled` switches both on.
+
+An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`.
+[Run Grand Central inside the gateway](run-in-the-gateway.md) has the flags, and [Try it in five minutes](try-it.md) shows a start over two mock workers.
+
+## A limit's fields
+
+| Field | What it holds | Default |
+|---|---|---|
+| `by` | `tenant` keeps a budget for each tenant; `admission` keeps one for every request of the bindings that name the admission. | `tenant` |
+| `requests_per_minute` | The budget in requests, from 1 to 4294967295. | No budget |
+| `tokens_per_minute` | The budget in tokens, from 1 to 4294967295. | No budget |
+| `mode` | `log-only` checks and counts; `enforce` also refuses. | `log-only` |
+
+A limit sets one amount or both.
+The admission's `mode`, `priority`, `queue_timeout_ms`, `queue_size` and `retry_after_s` are settings of its hold, and switch no limit.
+To give one tenant a budget of its own, write a binding with `match.tenant` that names another admission.
+Put it ahead of the binding with `model: "*"`: the first binding that matches a request decides it.
+That tenant is then counted in the other admission alone: it leaves this one's limits, the limit `by: admission` too.
+
+## How a budget is counted
+
+- Each budget is a bucket: it starts full, a charge takes from it, and it refills evenly, the whole amount in a minute.
+- A request takes one request from the budget, and the tokens of its body as the gateway counts them: an estimate on HTTP, the exact count on gRPC.
+- A request with no token count is charged one request and no token.
+- These charge nothing more: a retry, the turn of a request that waited, the decode side of a [prefill-decode pair](policy-spec.md#prefill-and-decode), and a [shadow profile](policy-spec.md#a-shadow-profile)'s decision.
+- A request that an enforced limit refuses charges no limit.
+- A request that is refused later, by the hold or a profile, keeps its charge.
+- A request with no tenant passes a limit `by: tenant` uncounted.
+
+A limit counts 65,536 tenants at most.
+Past that, a new tenant passes the limit uncounted, until another tenant's budget has refilled and its counter is dropped.
+A limit `by: admission` still bounds them all.
+
+Today a budget of tokens counts prompt tokens.
+The output's tokens are not charged yet.
+[The rate limit's design](rate-limit.md#build-order) lists what is built and what is not.
+
+## The order of one decision
+
+1. The first binding that matches the request picks the admission.
+2. The limits check the request, the first time a worker is sought for it.
+3. The hold checks it, where the admission has pressure lines.
+4. The binding's profile chooses the worker.
+
+So a refused request never waits in the hold.
+A limit counts requests of every priority: `priority` lists only the priority bands that may wait.
+
+## What the client sees
+
+A request refused by a limit gets 429, under the code `policy_rate_limit_exceeded`, with `Retry-After`.
+
+```text
+HTTP/1.1 429 Too Many Requests
+content-type: application/json
+x-smg-error-code: policy_rate_limit_exceeded
+retry-after: 1
+[...]
+
+{"error":{"type":"rate_limit_error","code":"policy_rate_limit_exceeded","message":"A rate limit of the policy spec in force refused this request","param":null}}
+```
+
+`Retry-After` is the seconds until every limit that refused has room for the request.
+Where no retry can help, because the request asks more than a whole budget, the gateway sends no `Retry-After`.
+The gateway does not retry this 429 on another worker.
+
+## With the gateway's own limiter
+
+The gateway's tenant rate limiter, `--tenant-rate-limit-enabled`, stays as it is, with Grand Central on or off.
+A request meets the two in this order:
+
+1. The gateway's own queue for requests over `--max-concurrent-requests`, or its priority scheduler where `--priority-scheduler-enabled` is set.
+2. The gateway's own limiter, which charges the request.
+3. Grand Central: the spec's limits, then the hold, then the profile.
+
+| | The gateway's limiter | A limit in a spec |
+|---|---|---|
+| Where it counts | In each gateway's memory. | In Grand Central: in each gateway, or once in the service that several gateways ask. |
+| Its keys | A tenant, and at most one rule for the request's model in that tenant's policy. | A tenant, or an admission. |
+| Its numbers | A file of its own, `--tenant-rate-limit-config`. | The policy spec. |
+| Its answer | 429, `tenant_rate_limit_exceeded`. | 429, `policy_rate_limit_exceeded`. |
+
+A request that passes both is charged in both, against two budgets.
+A request that the spec refuses keeps its charge in the gateway's limiter.
+A request that the gateway's limiter refuses never reaches Grand Central.
+
+## Who counts as a tenant
+
+The gateway works out each request's tenant when it checks who the caller is.
+[The tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band) lists the four forms of a tenant's key.
+A caller that shows no API key, and no tenant header that the gateway is set to trust, is known by its address.
+So such callers behind one proxy share one budget under a limit `by: tenant`.
+No series and no log entry names a tenant.
+
+## Several gateways
+
+Several gateways can ask one standalone Grand Central service, the *controller*: [Run the service](service.md) covers it.
+With no controller, each gateway counts alone.
+`share` is the part of each budget that one gateway may hand out, and its default is 1.
+Set the admission's `share` to one over the number of gateways, or together they hand out that many budgets.
+
+Under a controller, the controller counts once for every gateway, and reads no `share`.
+A gateway there still decides some requests by itself, for example when the controller gives no answer within 5 ms or answers `Busy`.
+It counts those requests itself, by `share`, so set `share` there too.
+The last table of this page says what a change of the controller's leader does.
+
+## Try a limit first in `log-only`
+
+Leave `mode` out, and each limit only counts:
+
+| Series | What it shows |
+|---|---|
+| `smg_policy_admission_limit_requests_total{admission,limit,result}` | Requests by a limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`. |
+| `smg_policy_admission_limit_counters{admission,limit}` | The counters a limit holds now: one for a limit `by: admission`, and one for each tenant whose budget has not refilled yet. |
+
+`limit` is the limit's place in its list, from 0.
+A request that a `log-only` limit would refuse still charges every other limit that has room, so a limit under trial loosens no enforced one.
+When `would-refuse` counts the requests you mean to refuse, write `mode: enforce`.
+
+## What the spec refuses
+
+| Path | What is refused |
+|---|---|
+| `admissions.NAME.limits` | A fifth limit. |
+| `admissions.NAME.limits[N]` | A limit that sets no amount. |
+| `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, where the program that runs Grand Central tells it no tenant. An SMG gateway always tells one. |
+| `admissions.NAME.limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
+| `admissions.NAME` | An admission that is on, with no pressure line and no limit. |
+| `admissions.NAME.mode`, `admissions.NAME.priority` | A hold setting that is not at its default, in an admission with no pressure line. |
+| `admissions.NAME.queue_timeout_ms`, `admissions.NAME.queue_size`, `admissions.NAME.retry_after_s` | A hold setting that is written, in an admission with no pressure line. |
+
+## What can go wrong
+
+| What | What happens |
+|---|---|
+| A tenant retries at once against a refusal. | A refusal charges nothing, and a retry sooner than `Retry-After` allows is refused again. |
+| A tenant spends a minute's budget in one burst. | That is allowed; a pressure line of the same admission still protects the pool. |
+| One caller arrives from many addresses. | Each address is a tenant where the caller shows no key; a limit `by: admission` bounds them together. |
+| A controller gives no answer. | Each gateway limits alone, by `share`; at a `share` of 1, each hands out a whole budget. |
+| The controller changes leader. | A tenant can spend two budgets in that minute: the new leader does not have the old leader's counts. |

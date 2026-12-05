@@ -134,6 +134,8 @@ A gateway whose every router is a third-party provider's starts no engine: see [
 A request can name the profile that decides it in the header `x-smg-policy-profile`, where its binding says `override: allowed`.
 [The policy spec](docs/policy-spec.md#a-request-that-names-its-profile) has the rules.
 
+[Rate limit tenants](docs/rate-limit-tenants.md) gives each tenant a budget of requests and tokens for a minute, with a worked spec.
+
 ### In a host process
 
 A host program links the library and decides in its own process.
