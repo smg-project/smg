@@ -110,15 +110,19 @@ fn usage(events: &[Value]) -> Value {
 /// A single-choice stream that streams on past the local stop (`ab`, `cSTOPd`,
 /// then `zzzz`: a stop the engine did not see); the rest of its tail and its
 /// Complete wait behind the returned gate, and a read past the tail's first
-/// chunk would wait with them.
+/// chunk would wait with them. Each chunk ahead of the gate states four of
+/// its seven prompt tokens as its engine's cache hit.
 async fn stream_past_a_local_stop() -> (oneshot::Sender<()>, ProtoStream, JoinHandle<()>) {
     let (gate_tx, gate) = oneshot::channel::<()>();
+    let ahead = ["ab", "cSTOPd", "zzzz"].map(|text| {
+        let mut frame = counted_chunk(0, text, 7);
+        if let Some(vllm::generate_response::Response::Chunk(chunk)) = &mut frame.response {
+            chunk.cached_tokens = 4;
+        }
+        frame
+    });
     let (stream, server) = gated_stream(
-        vec![
-            counted_chunk(0, "ab", 7),
-            counted_chunk(0, "cSTOPd", 7),
-            counted_chunk(0, "zzzz", 7),
-        ],
+        ahead.into(),
         gate,
         vec![counted_chunk(0, "more", 7), complete(0, "length")],
         "0",
@@ -172,7 +176,8 @@ async fn a_local_stop_ends_the_chat_read_and_the_engine_request() {
 /// own end. That end states this reader's two counts: the output of the
 /// usage its client is told, and the prompt whole, which is that usage's
 /// own where its provider bills every prompt token. The tail chunk that
-/// passed ahead of the abort is in neither.
+/// passed ahead of the abort is in neither. Behind the two it states the
+/// cached part of that prompt, as the chunk the stop matched in states it.
 #[tokio::test]
 async fn a_local_stop_is_heard_as_the_workers_good_end() {
     let (heard, guard, end) = heard_request();
@@ -207,13 +212,13 @@ async fn a_local_stop_is_heard_as_the_workers_good_end() {
     drop(guard);
     assert_eq!(
         *heard.lock().expect("the stage heard"),
-        ["issued", "dispatched Single", told.as_str()]
+        ["issued", "dispatched Single", &format!("{told} cached 4")]
     );
 }
 
 /// The completion read lets the engine go at the gateway's stop as the chat
 /// read does, and Grand Central hears the same good end, behind the two
-/// counts of the unit's outcome.
+/// counts of the unit's outcome and the cached part its chunks state.
 #[tokio::test]
 async fn a_completions_local_stop_is_heard_as_the_workers_good_end() {
     let request: openai_protocol::completion::CompletionRequest = serde_json::from_value(json!({
@@ -255,7 +260,7 @@ async fn a_completions_local_stop_is_heard_as_the_workers_good_end() {
     drop(guard);
     assert_eq!(
         *heard.lock().expect("the stage heard"),
-        ["issued", "dispatched Single", told.as_str()]
+        ["issued", "dispatched Single", &format!("{told} cached 4")]
     );
 }
 
@@ -263,6 +268,7 @@ async fn a_completions_local_stop_is_heard_as_the_workers_good_end() {
 /// Grand Central hears the same good end, behind this reader's two
 /// counts: the output of the message's final usage, and the prompt whole,
 /// which that usage states as its input tokens with its cache hit apart.
+/// The end states that hit as the prompt's cached part.
 #[tokio::test]
 async fn a_messages_local_stop_is_heard_as_the_workers_good_end() {
     let (heard, guard, end) = heard_request();
@@ -304,7 +310,7 @@ async fn a_messages_local_stop_is_heard_as_the_workers_good_end() {
     drop(guard);
     assert_eq!(
         *heard.lock().expect("the stage heard"),
-        ["issued", "dispatched Single", told.as_str()]
+        ["issued", "dispatched Single", &format!("{told} cached 4")]
     );
 }
 
@@ -500,8 +506,10 @@ async fn a_local_stop_ends_the_messages_read_and_the_engine_request() {
         .expect("message_delta");
     assert_eq!(final_delta["delta"]["stop_reason"], "stop_sequence");
     assert_eq!(final_delta["delta"]["stop_sequence"], "STOP");
-    // The input count is the chunk's, as settled as a Complete's.
-    assert_eq!(final_delta["usage"]["input_tokens"], 7, "{final_delta}");
+    // The input count is the chunk's, as settled as a Complete's, less the
+    // chunk's cache hit, which the usage states apart.
+    assert_eq!(final_delta["usage"]["input_tokens"], 3, "{final_delta}");
+    assert_eq!(final_delta["usage"]["cache_read_input_tokens"], 4);
     assert_eq!(final_delta["usage"]["output_tokens"], 8, "{final_delta}");
 }
 

@@ -3964,6 +3964,7 @@ request ──> route (HTTP or gRPC, any family)
   Nobody tells a client that left, a reading the gateway gave up, or a failure the breaker takes no sample of: the request's media, a constraint the engine could not continue under, a constraint the worker refused.
   This wire states no time to first token yet.
   The end of a generation states its tokens in and out, one that its reader's own stop ended too, and a pair states them on its decode's end alone.
+  It states the cached part of its tokens in too, where its worker states one, and a pair states its prefill's.
   An embedding and a classify state their prompts' tokens and no output.
 
   A pair on the gRPC wire tells each side its own end, however its two sides are sent.

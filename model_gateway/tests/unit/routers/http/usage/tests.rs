@@ -598,24 +598,51 @@ fn a_completions_answer_is_read_as_chats_and_the_metrics_routes_stay_three() {
 /// reader reads. The cached tokens of a Messages answer are part of its
 /// prompt's. An answer to a route nobody reads and one that carries no
 /// usage state none: zero stays the word for a count nobody stated.
+///
+/// The cached part an answer states goes beside the two: the details'
+/// `cached_tokens` of a chat, a completions and a responses answer, and
+/// the tokens a Messages answer read from its cache. The tokens a Messages
+/// answer wrote to its cache are part of its prompt and no cached part. An
+/// answer that states a cached part of zero, or none, states no third
+/// count.
 #[test]
 fn a_whole_answer_states_its_tokens_on_a_heard_end() {
     let limited = limiting_tokens();
     let chat: &[u8] = br#"{"id":"a","usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
-    let cases: [(&str, &[u8], &str); 6] = [
+    let cases: [(&str, &[u8], &str); 10] = [
         (CHAT_COMPLETIONS_ROUTE, chat, "completed Ok 200 in 7 out 9"),
         (COMPLETIONS_ROUTE, chat, "completed Ok 200 in 7 out 9"),
+        (
+            CHAT_COMPLETIONS_ROUTE,
+            CHAT_HIT,
+            "completed Ok 200 in 7 out 9 cached 4",
+        ),
+        (
+            COMPLETIONS_ROUTE,
+            CHAT_HIT,
+            "completed Ok 200 in 7 out 9 cached 4",
+        ),
+        (
+            CHAT_COMPLETIONS_ROUTE,
+            br#"{"usage":{"prompt_tokens":7,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":0}}}"#,
+            "completed Ok 200 in 7 out 9",
+        ),
         (
             RESPONSES_ROUTE,
             br#"{"usage":{"input_tokens":5,"output_tokens":3}}"#,
             "completed Ok 200 in 5 out 3",
         ),
         (
-            MESSAGES_ROUTE,
-            br#"{"usage":{"input_tokens":4,"cache_read_input_tokens":2,"cache_creation_input_tokens":1,"output_tokens":6}}"#,
-            "completed Ok 200 in 7 out 6",
+            RESPONSES_ROUTE,
+            br#"{"usage":{"input_tokens":5,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}"#,
+            "completed Ok 200 in 5 out 3 cached 2",
         ),
-        ("/v1/embeddings", chat, "completed Ok 200"),
+        (
+            MESSAGES_ROUTE,
+            MESSAGES_HIT,
+            "completed Ok 200 in 7 out 6 cached 2",
+        ),
+        ("/v1/embeddings", CHAT_HIT, "completed Ok 200"),
         (
             CHAT_COMPLETIONS_ROUTE,
             br#"{"id":"no-usage"}"#,
@@ -624,10 +651,68 @@ fn a_whole_answer_states_its_tokens_on_a_heard_end() {
     ];
     for (route, body, word) in cases {
         let (heard, guard, end) = heard_request();
-        read_whole(route, body, None, &end, limited.callers(), Some(1));
+        let (callers, cached) = (limited.callers(), CachedPart::Stated);
+        read_whole(route, body, None, &end, callers, Some(1), cached);
         end.report(200, || true);
         drop((end, guard));
         assert_eq!(last_heard(&heard), word, "{route}");
+    }
+}
+
+/// A chat answer whose prompt of seven tokens had four in its engine's
+/// cache.
+const CHAT_HIT: &[u8] = br#"{"usage":{"prompt_tokens":7,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":4}}}"#;
+/// A Messages answer whose prompt of seven tokens had two read from its
+/// cache and one written to it.
+const MESSAGES_HIT: &[u8] = br#"{"usage":{"input_tokens":4,"cache_read_input_tokens":2,"cache_creation_input_tokens":1,"output_tokens":6}}"#;
+
+/// The answer of a pair's decode states the prefix its engine was handed
+/// as cached, whatever the prefill's cache held. So a pair's readers take
+/// the two counts alone ([`CachedPart::NotRead`]): a whole answer and a
+/// stream state no cached part on the decode's end, though each carries
+/// one.
+#[test]
+fn a_pairs_decode_answer_states_no_cached_part() {
+    let limited = limiting_tokens();
+    let callers = limited.callers();
+    let cases: [(&str, &[u8], &str); 2] = [
+        (
+            CHAT_COMPLETIONS_ROUTE,
+            CHAT_HIT,
+            "completed Ok 200 in 7 out 9",
+        ),
+        (MESSAGES_ROUTE, MESSAGES_HIT, "completed Ok 200 in 7 out 6"),
+    ];
+    for (route, body, word) in cases {
+        let (heard, guard, end) = heard_request();
+        read_whole(
+            route,
+            body,
+            None,
+            &end,
+            callers,
+            Some(1),
+            CachedPart::NotRead,
+        );
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(last_heard(&heard), word, "{route}, whole");
+    }
+
+    for (cached, word) in [
+        (CachedPart::Stated, "completed Ok 200 in 7 out 9 cached 4"),
+        (CachedPart::NotRead, "completed Ok 200 in 7 out 9"),
+    ] {
+        let (heard, guard, end) = heard_request();
+        let mut scan =
+            StreamUsageObserver::for_readers(None, CHAT_COMPLETIONS_ROUTE, &end, callers, cached)
+                .expect("a heard end under a limit of tokens");
+        scan.feed(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\ndata: [DONE]\n\n");
+        scan.state(&end);
+        end.report(200, || true);
+        scan.finish_clean();
+        drop((end, guard));
+        assert_eq!(last_heard(&heard), word, "{cached:?}, streamed");
     }
 }
 
@@ -636,11 +721,14 @@ fn a_whole_answer_states_its_tokens_on_a_heard_end() {
 /// which a reservation settles by: one answer's counts, a batch's sums, and
 /// a prompt of several samples counted once. An answer that is short of its
 /// samples states none, and so does one in another shape. The answer of a
-/// request that went unread states none: nobody knows its samples.
+/// request that went unread states none: nobody knows its samples. That
+/// reader takes the two counts, so a `/generate` answer states no cached
+/// part, though its `meta_info` carries one.
 #[test]
 fn a_whole_generate_answer_states_its_tokens_by_the_limiters_reader() {
     let limited = limiting_tokens();
-    let one: &[u8] = br#"{"text":"a","meta_info":{"prompt_tokens":7,"completion_tokens":9}}"#;
+    let one: &[u8] =
+        br#"{"text":"a","meta_info":{"prompt_tokens":7,"completion_tokens":9,"cached_tokens":4}}"#;
     let two: &[u8] = br#"[{"meta_info":{"prompt_tokens":7,"completion_tokens":9}},{"meta_info":{"prompt_tokens":7,"completion_tokens":4}}]"#;
     let chat: &[u8] = br#"{"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
     let cases: [(&[u8], Option<u32>, &str); 6] = [
@@ -656,7 +744,8 @@ fn a_whole_generate_answer_states_its_tokens_by_the_limiters_reader() {
     ];
     for (body, samples, word) in cases {
         let (heard, guard, end) = heard_request();
-        read_whole(GENERATE_ROUTE, body, None, &end, limited.callers(), samples);
+        let (callers, cached) = (limited.callers(), CachedPart::Stated);
+        read_whole(GENERATE_ROUTE, body, None, &end, callers, samples, cached);
         end.report(200, || true);
         drop((end, guard));
         assert_eq!(last_heard(&heard), word, "{samples:?}");
@@ -676,51 +765,62 @@ fn a_whole_generate_answer_states_its_tokens_by_the_limiters_reader() {
 #[test]
 fn a_heard_end_under_no_limit_of_tokens_states_none() {
     let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    let callers = unlimited.callers();
-    let answer = br#"{"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
+    let (callers, cached) = (unlimited.callers(), CachedPart::Stated);
+    let route = CHAT_COMPLETIONS_ROUTE;
 
     let (heard, guard, end) = heard_request();
     assert!(!end.is_empty());
-    assert!(!end_reads(CHAT_COMPLETIONS_ROUTE, &end, callers));
+    assert!(!end_reads(route, &end, callers));
     assert!(!end_reads(GENERATE_ROUTE, &end, callers));
-    read_whole(CHAT_COMPLETIONS_ROUTE, answer, None, &end, callers, Some(1));
-    assert!(
-        StreamUsageObserver::for_readers(None, CHAT_COMPLETIONS_ROUTE, &end, callers).is_none()
-    );
+    read_whole(route, CHAT_HIT, None, &end, callers, Some(1), cached);
+    assert!(StreamUsageObserver::for_readers(None, route, &end, callers, cached).is_none());
     end.report(200, || true);
     drop((end, guard));
     assert_eq!(last_heard(&heard), "completed Ok 200");
 
     let (heard, guard, end) = heard_request();
-    let target = TenantUsageTarget::new(Arc::from("team-a"), "m", CHAT_COMPLETIONS_ROUTE, "chat");
-    let mut observer =
-        StreamUsageObserver::for_readers(Some(target), CHAT_COMPLETIONS_ROUTE, &end, callers)
-            .expect("a tenant's stream is scanned");
-    observer.feed(b"data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n");
+    let target = TenantUsageTarget::new(Arc::from("team-a"), "m", route, "chat");
+    let mut observer = StreamUsageObserver::for_readers(Some(target), route, &end, callers, cached)
+        .expect("a tenant's stream is scanned");
+    observer.feed(b"data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\n");
     observer.state(&end);
     end.report(200, || true);
     drop((end, guard));
     assert_eq!(last_heard(&heard), "completed Ok 200");
 }
 
-/// A count past the room of a request's end saturates there.
+/// A count past the room of a request's end saturates there, the cached
+/// part as the prompt it is a part of.
 #[test]
 fn a_count_past_the_room_of_a_requests_end_saturates() {
     let limited = limiting_tokens();
-    let (heard, guard, end) = heard_request();
     let past = u64::from(u32::MAX) + 5;
-    let body = format!(r#"{{"usage":{{"prompt_tokens":{past},"completion_tokens":1}}}}"#);
-    read_whole(
-        CHAT_COMPLETIONS_ROUTE,
-        body.as_bytes(),
-        None,
-        &end,
-        limited.callers(),
-        Some(1),
+    let plain = format!(r#"{{"usage":{{"prompt_tokens":{past},"completion_tokens":1}}}}"#);
+    let hit = format!(
+        r#"{{"usage":{{"prompt_tokens":{past},"completion_tokens":1,"prompt_tokens_details":{{"cached_tokens":{past}}}}}}}"#
     );
-    end.report(200, || true);
-    drop((end, guard));
-    assert_eq!(last_heard(&heard), "completed Ok 200 in 4294967295 out 1");
+    for (body, word) in [
+        (plain, "completed Ok 200 in 4294967295 out 1"),
+        (
+            hit,
+            "completed Ok 200 in 4294967295 out 1 cached 4294967295",
+        ),
+    ] {
+        let (heard, guard, end) = heard_request();
+        let (route, callers) = (CHAT_COMPLETIONS_ROUTE, limited.callers());
+        read_whole(
+            route,
+            body.as_bytes(),
+            None,
+            &end,
+            callers,
+            Some(1),
+            CachedPart::Stated,
+        );
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(last_heard(&heard), word);
+    }
 }
 
 /// The test a route makes ahead of a reader ([`end_takes`]): an end takes
@@ -768,6 +868,7 @@ fn a_whole_answer_under_an_empty_handle_is_read_for_its_tenant_alone() {
             &empty,
             callers,
             Some(1),
+            CachedPart::Stated,
         );
 
         let reported =
@@ -779,6 +880,7 @@ fn a_whole_answer_under_an_empty_handle_is_read_for_its_tenant_alone() {
             &empty,
             callers,
             Some(1),
+            CachedPart::Stated,
         );
 
         let unreported =
@@ -791,6 +893,7 @@ fn a_whole_answer_under_an_empty_handle_is_read_for_its_tenant_alone() {
             &empty,
             callers,
             Some(1),
+            CachedPart::Stated,
         );
     });
 
@@ -813,7 +916,7 @@ fn a_whole_answer_under_an_empty_handle_is_read_for_its_tenant_alone() {
 
 /// One reading of a whole answer feeds both readers: under a spec that
 /// limits tokens the tenant's series and the request's end hold the same
-/// counts.
+/// counts, the cached part among them.
 #[test]
 fn one_reading_of_a_whole_answer_feeds_its_tenant_and_its_end() {
     let limited = limiting_tokens();
@@ -830,13 +933,14 @@ fn one_reading_of_a_whole_answer_feeds_its_tenant_and_its_end() {
             &end,
             limited.callers(),
             Some(1),
+            CachedPart::Stated,
         );
         end.report(200, || true);
         drop((end, guard));
         word = last_heard(&heard);
     });
 
-    assert_eq!(word, "completed Ok 200 in 6 out 6");
+    assert_eq!(word, "completed Ok 200 in 6 out 6 cached 2");
     for expected in [
         "smg_tenant_tokens_total{tenant=\"team-a\",model=\"m\",endpoint=\"messages\",token_type=\"input\"} 6",
         "smg_tenant_tokens_total{tenant=\"team-a\",model=\"m\",endpoint=\"messages\",token_type=\"output\"} 6",
@@ -859,13 +963,15 @@ fn a_streams_observer_for_its_end_stands_under_a_heard_end_on_a_read_route() {
     let limited = limiting_tokens();
     let callers = limited.callers();
     let empty = RequestEnd::default();
-    assert!(
-        StreamUsageObserver::for_readers(None, CHAT_COMPLETIONS_ROUTE, &empty, callers).is_none()
-    );
+    let cached = CachedPart::Stated;
+    let reader = |route, end: &RequestEnd| {
+        StreamUsageObserver::for_readers(None, route, end, callers, cached)
+    };
+    assert!(reader(CHAT_COMPLETIONS_ROUTE, &empty).is_none());
 
     let (heard, guard, end) = heard_request();
-    assert!(StreamUsageObserver::for_readers(None, "/v1/embeddings", &end, callers).is_none());
-    let mut observer = StreamUsageObserver::for_readers(None, COMPLETIONS_ROUTE, &end, callers)
+    assert!(reader("/v1/embeddings", &end).is_none());
+    let mut observer = reader(COMPLETIONS_ROUTE, &end)
         .expect("a heard end under a limit of tokens, on a route the reader reads");
     observer.feed(b"data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n");
     observer.state(&end);
@@ -989,7 +1095,8 @@ fn a_generate_stream_states_its_tokens_on_a_heard_end() {
     let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let empty = RequestEnd::default();
     let observer = |end: &RequestEnd, policies: &PolicyRegistry| {
-        StreamUsageObserver::for_readers(None, GENERATE_ROUTE, end, policies.callers())
+        let (callers, cached) = (policies.callers(), CachedPart::Stated);
+        StreamUsageObserver::for_readers(None, GENERATE_ROUTE, end, callers, cached)
     };
     assert!(observer(&empty, &limited).is_none());
 
@@ -1043,7 +1150,8 @@ const NULL_STREAM: [&str; 4] = [
 fn keeping(route: &'static str) -> StreamUsageObserver {
     let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let empty = RequestEnd::default();
-    StreamUsageObserver::for_stream(None, route, &empty, unlimited.callers(), true)
+    let (callers, cached) = (unlimited.callers(), CachedPart::Stated);
+    StreamUsageObserver::for_stream(None, route, &empty, callers, cached, true)
         .expect("an asked stream is scanned whoever reads")
 }
 
@@ -1076,8 +1184,9 @@ fn a_client_that_asked_no_usage_frame_reads_its_stream_without_it() {
     for stream in [KEYLESS_STREAM, NULL_STREAM] {
         let (heard, guard, end) = heard_request();
         let route = CHAT_COMPLETIONS_ROUTE;
+        let (callers, cached) = (limited.callers(), CachedPart::Stated);
         let mut observer =
-            StreamUsageObserver::for_stream(None, route, &end, limited.callers(), true)
+            StreamUsageObserver::for_stream(None, route, &end, callers, cached, true)
                 .expect("an asked stream is scanned");
         for chunk in stream {
             let sent = Bytes::from_static(chunk.as_bytes());
@@ -1254,12 +1363,14 @@ fn an_observer_of_an_unasked_stream_answers_each_chunk_as_it_came() {
     let limited = limiting_tokens();
     let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let empty = RequestEnd::default();
-    let route = CHAT_COMPLETIONS_ROUTE;
-    let unread = StreamUsageObserver::for_stream(None, route, &empty, unlimited.callers(), false);
+    let (route, cached) = (CHAT_COMPLETIONS_ROUTE, CachedPart::Stated);
+    let callers = unlimited.callers();
+    let unread = StreamUsageObserver::for_stream(None, route, &empty, callers, cached, false);
     assert!(unread.is_none());
 
     let (_heard, _guard, end) = heard_request();
-    let mut observer = StreamUsageObserver::for_stream(None, route, &end, limited.callers(), false)
+    let callers = limited.callers();
+    let mut observer = StreamUsageObserver::for_stream(None, route, &end, callers, cached, false)
         .expect("a heard end under a limit of tokens");
     for chunk in KEYLESS_STREAM {
         let sent = Bytes::from_static(chunk.as_bytes());

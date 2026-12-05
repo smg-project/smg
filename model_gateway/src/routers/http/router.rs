@@ -2359,9 +2359,19 @@ impl Router {
             let callers = self.policy_registry.callers();
             let read = status.is_success()
                 && (keeps_frame || usage.is_some() || usage::end_takes(&end, callers));
+            let cached = usage::CachedPart::Stated;
             let route = source.route();
             let usage = read
-                .then(|| StreamUsageObserver::for_stream(usage, route, &end, callers, keeps_frame))
+                .then(|| {
+                    StreamUsageObserver::for_stream(
+                        usage,
+                        route,
+                        &end,
+                        callers,
+                        cached,
+                        keeps_frame,
+                    )
+                })
                 .flatten();
             let mut response = relay_streaming_body(
                 res.bytes_stream(),
@@ -2404,8 +2414,9 @@ impl Router {
                         let callers = self.policy_registry.callers();
                         if usage.is_some() || callers.limits_tokens() {
                             let end = placement::RequestEnd::of(&load_guard);
-                            let route = source.route();
-                            usage::read_whole(route, &body, usage.as_ref(), &end, callers, samples);
+                            let (route, cached) = (source.route(), usage::CachedPart::Stated);
+                            let usage = usage.as_ref();
+                            usage::read_whole(route, &body, usage, &end, callers, samples, cached);
                         }
                     }
                     let mut response = Response::new(Body::from(body));
@@ -9816,13 +9827,14 @@ mod tests {
     /// Under a spec that limits tokens, a typed request's answer states its
     /// tokens on the end the engine hears, where it carries a `usage` this
     /// router reads: read off a whole body, and off a stream's frames ahead
-    /// of the stream's end. Under a spec with no such limit the answer is
-    /// not read for its end, which states none.
+    /// of the stream's end. The cached part its `usage` states goes beside
+    /// the two. Under a spec with no such limit the answer is not read for
+    /// its end, which states none.
     #[tokio::test]
     async fn the_engine_hears_the_tokens_of_an_answer_this_router_reads() {
-        const WHOLE: &str = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
+        const WHOLE: &str = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":4}}}"#;
         const STREAMED: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n\
-                                data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9}}\n\n\
+                                data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n\
                                 data: [DONE]\n\n";
         for (body, content_type, streamed, limited) in [
             (WHOLE, "application/json", false, false),
@@ -9859,7 +9871,7 @@ mod tests {
             drop(http_body_util::BodyExt::collect(response.into_body()).await);
 
             let completed = if limited {
-                "completed Ok 200 in 7 out 9"
+                "completed Ok 200 in 7 out 9 cached 4"
             } else {
                 "completed Ok 200"
             };
