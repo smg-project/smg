@@ -972,10 +972,10 @@ fn a_mark_inside_a_token_or_any_open_mark_closed_at_its_end_reads_it_as_text() {
 }
 
 /// A template that writes a token of its own where a message spells a token
-/// of another kind, and prints no message: the prompt holds no spelling, so
-/// the template's token keeps its control id.
+/// of another kind, and prints no message: no render tells that token from a
+/// spelling the template rewrote, so the prompt reads as text.
 #[test]
-fn a_token_the_template_writes_for_a_spelling_it_does_not_print_keeps_its_id() {
+fn a_token_the_template_writes_for_a_spelling_it_does_not_print_reads_as_text() {
     let on = checkpoint_of(
         "{% if '<t>' in messages[0]['content'] %}<e>{% endif %}",
         Some(true),
@@ -984,5 +984,31 @@ fn a_token_the_template_writes_for_a_spelling_it_does_not_print_keeps_its_id() {
     );
     let (text, ids, _) = render(&on, "<t>");
     assert_eq!(text, "<e>");
-    assert_eq!(ids, [2]);
+    assert_eq!(ids, [6, 9, 7]);
+}
+
+/// A template that trims both marks off a message and changes its case, over
+/// a vocabulary where `<t>` and `<T>` are both special: the spelling of `<t>`
+/// reaches the prompt as `<T>` with no mark kept, and reads as text.
+#[test]
+fn a_spelling_the_template_rewrites_into_another_kind_reads_as_text() {
+    let conversion = TOKENIZER_JSON
+        .replace("SPECIAL_RSTRIP", "false")
+        .replace("OTHER_NORMALIZED", "true")
+        .replace(
+            r#"{"id": 5, "content": "ab""#,
+            r#"{"id": 18, "content": "<T>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}, {"id": 5, "content": "ab""#,
+        )
+        .replace(r#""x": 17}"#, r#""x": 17, "<T>": 18, "T": 19}"#);
+    let on = checkpoint_from(
+        "{{ messages[0].content | trim('0123456789abcdefghijklmnopqrstuvwxyz') | upper }}",
+        Some(true),
+        &conversion,
+    );
+    // `<T>` is a control of the vocabulary: the flat encode takes it as one.
+    let flat = on.tokenizer.encode("<T>", false).unwrap().into_token_ids();
+    assert_eq!(flat, [18]);
+    let (text, ids, _) = render(&on, "<t>");
+    assert_eq!(text, "<T>");
+    assert_eq!(ids, [6, 19, 7]);
 }

@@ -370,19 +370,12 @@ impl Sanitized {
         out
     }
 
-    /// Whether `prompt` holds no special token of `spelled` beyond the ones
-    /// `other` holds, each counted as often as it stands.
-    pub(super) fn specials_within(&self, prompt: &str, other: &str, spelled: &[u32]) -> bool {
-        let mut kinds = spelled.to_vec();
-        kinds.sort_unstable();
-        kinds.dedup();
+    /// Whether `prompt` holds no special token beyond the ones `other` holds,
+    /// each counted as often as it stands. Every kind counts: a template can
+    /// rewrite a spelling into a token of a kind no spelling names.
+    pub(super) fn specials_within(&self, prompt: &str, other: &str) -> bool {
         let ids = |text: &str| {
-            let mut ids: Vec<u32> = self
-                .specials
-                .tokens(text)
-                .map(|(_, id)| id)
-                .filter(|id| kinds.binary_search(id).is_ok())
-                .collect();
+            let mut ids: Vec<u32> = self.specials.tokens(text).map(|(_, id)| id).collect();
             ids.sort_unstable();
             ids
         };
@@ -406,7 +399,9 @@ impl Sanitized {
     /// left beside a mark ([`Self::aligned`]), or where it keeps no mark
     /// while the request spells one and `reached` answers that a spelling
     /// stands in the prompt all the same: every special token of the prompt
-    /// reads as text then. `reached` is asked on that path alone.
+    /// reads as text then. `reached` is asked on that path alone. A render
+    /// that keeps only some marks of the request is read by the marks it
+    /// keeps: there the switch is best effort (see `Marks`).
     pub(super) fn controls(
         &self,
         text: &str,
@@ -748,8 +743,11 @@ impl<'a> MarkWalk<'a> {
 }
 
 /// The two marks of this process: letters and digits drawn once, so that
-/// no request can write them and no template filter but a change of case
-/// alters them.
+/// no request can write them. A template filter can still alter them, as a
+/// change of case does, or take them off, as a trim of letters and digits
+/// does: the renders part then, or the marked render keeps no mark, or it
+/// keeps only some. Against the last the switch is best effort: a spelling
+/// whose marks the filter took can read as a token of the template.
 struct Marks {
     open: String,
     close: String,
