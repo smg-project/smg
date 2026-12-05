@@ -3,7 +3,8 @@
 //! inside its noise. An exact-cache hit hands out one copy of the prompt's
 //! ids; a decode step on a byte-level vocabulary allocates nothing; a decode
 //! step on a byte-fallback vocabulary allocates nothing either on its plain-piece
-//! path, the piece going from the table into the stream's buffer. Each
+//! path, the piece going from the table into the stream's buffer, nor across a
+//! byte run, its window rendered into buffers the thread keeps. Each
 //! pin states the count it reads today and what moves it, so the change that
 //! removes a copy flips the pin in the same commit. A separate executable, so
 //! it can declare the counting allocator the pins need.
@@ -58,7 +59,9 @@ const LONG_PIECES: std::ops::Range<u32> = 7..12;
 /// A small sentencepiece-style vocabulary with the Llama-class decoder chain
 /// (`Replace(U+2581 -> " ")`, `ByteFallback`, `Fuse`, `Strip(" ", 1, 0)`):
 /// word pieces behind the word marker, short ones first, the byte tokens of
-/// one two-byte character, and two special tokens.
+/// a two-byte, a three-byte and a four-byte character, of an invalid byte and
+/// of a newline, a bare marker, an unmarked piece, a two-character piece, and
+/// two special tokens.
 fn byte_fallback() -> Arc<dyn Tokenizer> {
     let pieces = [
         "<unk>",
@@ -75,6 +78,18 @@ fn byte_fallback() -> Arc<dyn Tokenizer> {
         "\u{2581}lazy",
         "<0xC3>",
         "<0xA9>",
+        "<0xE4>",
+        "<0xB8>",
+        "<0xAD>",
+        "<0xF0>",
+        "<0x9F>",
+        "<0xA6>",
+        "<0x8A>",
+        "<0xFF>",
+        "the",
+        "\u{2581}",
+        "\u{4e2d}\u{6587}",
+        "<0x0A>",
     ];
     let mut vocab = Vocab::default();
     for (id, piece) in pieces.iter().enumerate() {
@@ -261,6 +276,43 @@ fn a_decode_step_on_a_byte_fallback_vocabulary_allocates_nothing_on_a_plain_piec
             distinct(steady)
         );
     }
+}
+
+#[test]
+fn a_decode_step_on_a_byte_fallback_vocabulary_allocates_nothing_across_a_byte_run() {
+    let tokenizer = byte_fallback();
+    // Words with the three byte tokens of `中` and the two of `é` between
+    // them: the leading bytes hold, the last closes the run, and each takes
+    // the full step that renders the window, five times in every line.
+    let line = [3, 14, 15, 16, 4, 12, 13, 6];
+    let ids: Vec<u32> = line.iter().copied().cycle().take(700).collect();
+    let mut sequence = Sequence::new(Arc::clone(&tokenizer));
+    let mut out = String::with_capacity(64);
+    let mut text = String::new();
+    let mut steps = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        out.clear();
+        let (_, calls) =
+            allocations_during(|| sequence.append_token_into(id, &mut out).expect("a step"));
+        steps.push(calls);
+        text.push_str(&out);
+    }
+    assert_eq!(
+        text,
+        tokenizer.decode(&ids, false).expect("a decode"),
+        "the stream is the decode"
+    );
+    let (warm, steady) = steps.split_at(2 * line.len());
+    assert!(
+        steady.iter().all(|&calls| calls == 0),
+        "a 700-token stream through byte runs on a byte-fallback vocabulary allocated {:?} \
+         times per steady step (and {warm:?} in its first two lines): today a window step \
+         renders into buffers its thread keeps and appends its text to the stream's buffer, \
+         the new prefix copied into the one the stream keeps; a step that renders into a new \
+         string, collects a byte run into a new buffer or returns its text as a string of its \
+         own takes the held step to 2 and the closing one to 5",
+        distinct(steady)
+    );
 }
 
 /// A byte-level tiktoken vocabulary (one token per byte) with the four control

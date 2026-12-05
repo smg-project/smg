@@ -1675,6 +1675,28 @@ impl HuggingFaceTokenizer {
         self.decode(ids, skip_special_tokens)
     }
 
+    /// [`Self::window_decode`] appended to `out`, the tables writing into its
+    /// capacity (`run` holds a byte run of the piece table until it closes);
+    /// nothing is appended when the decode fails.
+    fn window_decode_into(
+        &self,
+        ids: &[TokenIdType],
+        skip_special_tokens: bool,
+        out: &mut String,
+        run: &mut Vec<u8>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        count_rendered(ids.len());
+        if let Some(table) = &self.pieces {
+            table.render_into(ids, skip_special_tokens, out, run);
+        } else if let Some(table) = self.token_texts() {
+            table.render_into(ids, skip_special_tokens, out);
+        } else {
+            out.push_str(&self.decode(ids, skip_special_tokens)?);
+        }
+        Ok(())
+    }
+
     /// Whether `id` adds nothing to a window's text wherever it stands in
     /// it: a special token the stream skips, or an id the vocabulary has no
     /// token for. Every window render drops both before a piece is read (the
@@ -2727,6 +2749,43 @@ impl HuggingFaceTokenizer {
         prefix_index: &mut usize,
         count: bool,
     ) -> Result<DecodeStep> {
+        let mut text = String::new();
+        let step = self.step_decode_lenient_into(
+            new_ids,
+            skip_special_tokens,
+            ids,
+            prefix,
+            prefix_index,
+            count,
+            &mut text,
+        )?;
+        Ok(match step {
+            Some(prefix_mismatch) => DecodeStep {
+                text: Some(text),
+                prefix_mismatch,
+            },
+            None => DecodeStep::default(),
+        })
+    }
+
+    /// [`Self::step_decode_lenient`] with the step's text appended to `out`:
+    /// `Some` with the prefix mismatch where the step has text (a rewrite's
+    /// may be empty), `None` where it holds. The windows render into the
+    /// buffers of the thread's [`WindowScratch`], the new prefix into the
+    /// stream's own. Out of line: inlined into [`Self::stepped`], its
+    /// buffers and renders cost the plain-piece path of every step there.
+    #[expect(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn step_decode_lenient_into(
+        &self,
+        new_ids: &[TokenIdType],
+        skip_special_tokens: bool,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        count: bool,
+        out: &mut String,
+    ) -> Result<Option<bool>> {
         if let [id] = *new_ids {
             if self.skipped_in_window(id, skip_special_tokens) && !step_renders_every_token() {
                 // A skipped special token and an id with no token render
@@ -2737,12 +2796,12 @@ impl HuggingFaceTokenizer {
                 // push, not the window so far.
                 if !prefix.is_empty() {
                     ids.push(id);
-                    return Ok(DecodeStep::default());
+                    return Ok(None);
                 }
                 // In front of a stream's first id it stands for nothing in
                 // any later decode, and the window stays empty.
                 if ids.is_empty() {
-                    return Ok(DecodeStep::default());
+                    return Ok(None);
                 }
             }
             if !prefix.is_empty()
@@ -2756,29 +2815,34 @@ impl HuggingFaceTokenizer {
                 // changed. Taken here without the render, a run of such
                 // tokens costs each its push, not the window so far.
                 ids.push(id);
-                return Ok(DecodeStep::default());
+                return Ok(None);
             }
         }
+        let mut scratch = ScratchHold::take();
+        let WindowScratch { text: string, run } = &mut scratch.0;
         if prefix.is_empty() && !ids.is_empty() {
-            let new_prefix = self.window_decode(ids, skip_special_tokens)?;
-            if !new_prefix.ends_with('\u{FFFD}') {
-                *prefix = new_prefix;
+            // The prefix is empty, so the window renders into it, which
+            // stays empty where that text ends in an incomplete character.
+            self.window_decode_into(ids, skip_special_tokens, prefix, run)?;
+            if prefix.ends_with('\u{FFFD}') {
+                prefix.clear();
+            } else {
                 *prefix_index = ids.len();
             }
         }
         let token_id = new_ids.last().copied();
         ids.extend_from_slice(new_ids);
-        let string = self.window_decode(ids, skip_special_tokens)?;
+        self.window_decode_into(ids, skip_special_tokens, string, run)?;
         if string.ends_with('\u{FFFD}') {
-            return Ok(DecodeStep::default());
+            return Ok(None);
         }
-        let (new_text, prefix_mismatch) = match string.strip_prefix(prefix.as_str()) {
-            Some("") => return Ok(DecodeStep::default()),
-            Some(rest) => (rest.to_string(), false),
+        let rewritten = match string.strip_prefix(prefix.as_str()) {
+            Some("") => return Ok(None),
+            Some(_) => None,
             None => {
                 let run_start =
                     self.streamed_run_start(ids, *prefix_index, skip_special_tokens, prefix)?;
-                let (rest, byte_run) = remainder_after_rewrite(&string, prefix, run_start);
+                let (rest, byte_run) = remainder_after_rewrite(string, prefix, run_start);
                 debug!(
                     ?token_id,
                     emitted = prefix.len(),
@@ -2789,17 +2853,81 @@ impl HuggingFaceTokenizer {
                 if count {
                     note_prefix_mismatch(byte_run);
                 }
-                (rest, true)
+                Some(rest)
             }
         };
+        // The window past the emitted ids renders behind the step's text in
+        // the same buffer and becomes the prefix once it rendered.
+        let step_end = string.len();
         let new_prefix_index = ids.len() - *prefix_index;
         ids.drain(..*prefix_index);
-        *prefix = self.window_decode(ids, skip_special_tokens)?;
+        self.window_decode_into(ids, skip_special_tokens, string, run)?;
+        let emitted = prefix.len();
+        prefix.clear();
+        prefix.push_str(&string[step_end..]);
         *prefix_index = new_prefix_index;
-        Ok(DecodeStep {
-            text: Some(new_text),
-            prefix_mismatch,
+        let prefix_mismatch = rewritten.is_some();
+        match rewritten {
+            Some(rest) => out.push_str(&rest),
+            None => out.push_str(&string[emitted..step_end]),
+        }
+        Ok(Some(prefix_mismatch))
+    }
+}
+
+/// The bound of what a thread keeps between its decode steps: the capacity
+/// of the two buffers of its [`WindowScratch`] together.
+const WINDOW_SCRATCH_KEPT: usize = 1024;
+
+/// The buffers a full decode step renders its windows into, kept by the
+/// thread between steps so that a step allocates nothing for them: the
+/// windows' text and the bytes of an open byte run. A window that grew them
+/// past [`WINDOW_SCRATCH_KEPT`] bytes frees them with its step, so a thread
+/// holds at most that much between steps, and a thread that takes no full
+/// step holds nothing.
+#[derive(Default)]
+struct WindowScratch {
+    text: String,
+    run: Vec<u8>,
+}
+
+thread_local! {
+    /// This thread's [`WindowScratch`] between decode steps.
+    static WINDOW_SCRATCH: std::cell::Cell<WindowScratch> = const {
+        std::cell::Cell::new(WindowScratch {
+            text: String::new(),
+            run: Vec::new(),
         })
+    };
+}
+
+/// A step's hold of its thread's [`WindowScratch`], put back cleared when
+/// the step ends, on every return.
+struct ScratchHold(WindowScratch);
+
+impl ScratchHold {
+    /// The thread's buffers; new empty ones while the thread's locals are
+    /// torn down.
+    fn take() -> Self {
+        Self(
+            WINDOW_SCRATCH
+                .try_with(std::cell::Cell::take)
+                .unwrap_or_default(),
+        )
+    }
+}
+
+impl Drop for ScratchHold {
+    fn drop(&mut self) {
+        let WindowScratch { text, run } = &mut self.0;
+        if text.capacity() + run.capacity() <= WINDOW_SCRATCH_KEPT {
+            text.clear();
+            run.clear();
+            let scratch = std::mem::take(&mut self.0);
+            // Fails only while the thread's locals are torn down, where the
+            // buffers drop instead.
+            let _ = WINDOW_SCRATCH.try_with(|kept| kept.set(scratch));
+        }
     }
 }
 
@@ -2979,22 +3107,44 @@ impl HuggingFaceTokenizer {
                 prefix_index,
                 skip_special_tokens,
                 eager,
-                count,
             )? {
                 Stepped::Piece(text) => DecodeStep {
                     text: Some(text.to_owned()),
                     prefix_mismatch: false,
                 },
+                Stepped::Full => {
+                    let mut text = String::new();
+                    match self.full_step_into(
+                        token_id,
+                        ids,
+                        prefix,
+                        prefix_index,
+                        skip_special_tokens,
+                        eager,
+                        count,
+                        &mut text,
+                    )? {
+                        FullStep::Written { prefix_mismatch } => DecodeStep {
+                            text: Some(text),
+                            prefix_mismatch,
+                        },
+                        FullStep::Step(step) => step,
+                    }
+                }
                 Stepped::Step(step) => step,
             },
         )
     }
 
     /// One token through the step algorithm, with its text where the step
-    /// found it: a plain piece borrowed from the piece table, or the step as
-    /// the window decode made it. The one algorithm behind
-    /// [`Self::client_step`] and `Decoder::decode_step_into`.
-    #[expect(clippy::too_many_arguments)]
+    /// found it: a plain piece borrowed from the piece table, the step as a
+    /// rarer path made it, or a marker that the window step is owed, which
+    /// each caller runs into its own buffer ([`Self::full_step_into`]). The
+    /// one algorithm behind [`Self::client_step`] and
+    /// `Decoder::decode_step_into`, inlined into both: called, the step came
+    /// back through the enum and every plain piece paid a frame that kept the
+    /// arguments of the window step.
+    #[inline(always)]
     fn stepped(
         &self,
         token_id: TokenIdType,
@@ -3003,7 +3153,6 @@ impl HuggingFaceTokenizer {
         prefix_index: &mut usize,
         skip_special_tokens: bool,
         eager: bool,
-        count: bool,
     ) -> Result<Stepped<'_>> {
         // Ids a lost run's window keeps: at most four and the latest byte.
         const TAINTED_WINDOW: usize = LOST_RUN_BYTES + 1;
@@ -3107,15 +3256,38 @@ impl HuggingFaceTokenizer {
                 }
             }
         }
-        let step = self.step_decode_lenient(
+        Ok(Stepped::Full)
+    }
+
+    /// The window step [`Self::stepped`] left owed: its text appended to
+    /// `out`, or the step a held window or a lost byte run made. Kept out of
+    /// line, so the plain-piece arms of its callers keep the frame of a step
+    /// that renders nothing.
+    #[expect(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn full_step_into(
+        &self,
+        token_id: TokenIdType,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip_special_tokens: bool,
+        eager: bool,
+        count: bool,
+        out: &mut String,
+    ) -> Result<FullStep> {
+        if let Some(prefix_mismatch) = self.step_decode_lenient_into(
             &[token_id],
             skip_special_tokens,
             ids,
             prefix,
             prefix_index,
             count,
-        )?;
-        if step.text.is_none() && self.has_byte_fallback && !eager {
+            out,
+        )? {
+            return Ok(FullStep::Written { prefix_mismatch });
+        }
+        if self.has_byte_fallback && !eager {
             // Held. A valid character has at most four bytes and a complete
             // one streams at once, so four pending byte tokens are a run that
             // cannot become valid any more, unless they hold a literal U+FFFD
@@ -3138,11 +3310,11 @@ impl HuggingFaceTokenizer {
                     count,
                 );
                 if let Some(lost) = lost {
-                    return Ok(Stepped::Step(lost));
+                    return Ok(FullStep::Step(lost));
                 }
             }
         }
-        Ok(Stepped::Step(step))
+        Ok(FullStep::Step(DecodeStep::default()))
     }
 
     /// The pending bytes of a held step as a lost run: where they fail
@@ -3223,9 +3395,20 @@ impl HuggingFaceTokenizer {
 }
 
 /// What a step gave ([`HuggingFaceTokenizer::stepped`]): a plain piece's text,
-/// borrowed from the piece table, or the step as the full algorithm made it.
+/// borrowed from the piece table; the window step, owed to the caller's
+/// buffer ([`HuggingFaceTokenizer::full_step_into`]); or the step as the full
+/// algorithm made it.
 enum Stepped<'t> {
     Piece(&'t str),
+    Full,
+    Step(DecodeStep),
+}
+
+/// What the window step gave ([`HuggingFaceTokenizer::full_step_into`]): its
+/// text, appended to the buffer it was given (empty in a rewrite that adds
+/// nothing), or the step as a held window or a lost byte run made it.
+enum FullStep {
+    Written { prefix_mismatch: bool },
     Step(DecodeStep),
 }
 
@@ -3335,8 +3518,9 @@ impl Decoder for HuggingFaceTokenizer {
     }
 
     /// The reporting step with its text appended to `out`: a plain piece on a
-    /// vocabulary with a piece table goes from the table into the buffer, so a
-    /// stream of such pieces allocates nothing per token.
+    /// vocabulary with a piece table goes from the table into the buffer, and
+    /// a window step renders into buffers its thread keeps and appends its
+    /// text, so a stream allocates nothing per token once they are warm.
     fn decode_step_into(
         &self,
         token_id: TokenIdType,
@@ -3355,13 +3539,34 @@ impl Decoder for HuggingFaceTokenizer {
                 prefix_index,
                 skip_special_tokens,
                 eager,
-                true,
             )? {
                 Stepped::Piece(text) => {
                     out.push_str(text);
                     AppendedStep {
                         appended: true,
                         prefix_mismatch: false,
+                    }
+                }
+                Stepped::Full => {
+                    let before = out.len();
+                    match self.full_step_into(
+                        token_id,
+                        ids,
+                        prefix,
+                        prefix_index,
+                        skip_special_tokens,
+                        eager,
+                        true,
+                        out,
+                    )? {
+                        FullStep::Written { prefix_mismatch } => AppendedStep {
+                            appended: out.len() > before,
+                            prefix_mismatch,
+                        },
+                        FullStep::Step(step) => AppendedStep {
+                            appended: append_step_text(step.text, out),
+                            prefix_mismatch: step.prefix_mismatch,
+                        },
                     }
                 }
                 Stepped::Step(step) => AppendedStep {
