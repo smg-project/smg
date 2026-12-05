@@ -3275,16 +3275,21 @@ impl SchedulerState {
         let r = &mut self.running[idx];
         let start = r.computed as usize;
         let end = start + chunk as usize;
-        r.pending.reserve(bs);
+        r.pending.reserve(bs.saturating_sub(r.pending.len()));
         for pos in start..end {
             r.pending.push(r.seq_prompt[pos]);
             if r.pending.len() == bs {
                 let index = r.held.len();
                 let key = r.seq_keys[index];
-                let tokens = std::mem::take(&mut r.pending);
                 r.held.push(key);
                 if p.prefix_cache && self.pool.register(key) {
+                    let tokens = std::mem::take(&mut r.pending);
                     stored.push(Completed { index, key, tokens });
+                    if pos + 1 < end {
+                        r.pending.reserve(bs);
+                    }
+                } else {
+                    r.pending.clear();
                 }
             }
         }
@@ -3313,15 +3318,17 @@ impl SchedulerState {
         r.generated += 1;
         r.output_ids.push(token_id);
         r.rolling_hash = fnv_step(r.rolling_hash, token_id);
-        r.pending.reserve(bs);
+        r.pending.reserve(bs.saturating_sub(r.pending.len()));
         r.pending.push(token_id);
         if r.pending.len() == bs {
             let index = r.held.len();
             let key = r.rolling_hash;
-            let tokens = std::mem::take(&mut r.pending);
             r.held.push(key);
             if p.prefix_cache && self.pool.register(key) {
+                let tokens = std::mem::take(&mut r.pending);
                 stored.push(Completed { index, key, tokens });
+            } else {
+                r.pending.clear();
             }
         }
         let r = &mut self.running[idx];
@@ -5765,6 +5772,57 @@ mod tests {
         assert_eq!(stored[0].blocks.len(), 1, "only the third block is new");
         let second_key = Engine::block_keys(&(0..8).collect::<Vec<_>>(), 4)[1];
         assert_eq!(stored[0].parent_block_hash, Some(second_key as i64));
+    }
+
+    /// A filled block starts the next one empty: a stored block hands its
+    /// tokens on and leaves no room behind it (the next token makes the
+    /// room), and a block that is not stored is cleared in place, so a long
+    /// output keeps one block of room.
+    #[test]
+    fn a_filled_block_starts_the_next_one_empty() {
+        let on = EngineParams {
+            block_size: 4,
+            output_prefix: vec![50, 51, 52],
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("on", (0..6).collect(), 3);
+        st.enqueue(r, &on);
+        let batch = st.step(&on).batch.expect("the prompt block is stored");
+        assert_eq!(
+            stored_events(&batch)[0].blocks[0].token_ids,
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(st.running[0].pending, vec![4, 5, 50]);
+        let batch = st
+            .step(&on)
+            .batch
+            .expect("the first output block is stored");
+        assert_eq!(
+            stored_events(&batch)[0].blocks[0].token_ids,
+            vec![4, 5, 50, 51]
+        );
+        assert_eq!(
+            st.running[0].pending.capacity(),
+            0,
+            "no room behind a stored block"
+        );
+
+        let off = EngineParams {
+            prefix_cache: false,
+            ..on
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("off", (0..6).collect(), 9);
+        st.enqueue(r, &off);
+        for pass in 1..=8 {
+            st.step(&off);
+            let room = st.running[0].pending.capacity();
+            assert!(
+                (4..8).contains(&room),
+                "pass {pass}: one block of room, not {room}"
+            );
+        }
     }
 
     /// A hybrid engine's step stores one event per group, each naming the
