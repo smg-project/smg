@@ -1319,6 +1319,13 @@ impl McpOrchestrator {
         self.connection_pool.contains(key)
     }
 
+    /// The tools the connection pooled under `key` listed, with its own
+    /// caller's credentials and tenant; `None` once the pool holds no
+    /// connection under it.
+    pub(crate) fn pooled_tools(&self, key: &PoolKey) -> Option<Arc<[ToolEntry]>> {
+        self.connection_pool.listed_tools(key)
+    }
+
     /// Execute a single tool using an already-resolved qualified binding.
     ///
     /// This path does not perform tool-name reverse lookup. Callers must provide
@@ -2076,9 +2083,9 @@ impl McpOrchestrator {
         // no other, whatever is held under the server's name; when the pool
         // holds none under the key, the call reads the server as not found.
         if let Some(key) = pool_key {
-            // The tools of an address are one list for every key pooled
-            // under it, so a call on an address pooled under more than one
-            // key stays refused.
+            // The inventory holds one list of an address for every key
+            // pooled under it, so a call on an address pooled under more
+            // than one key stays refused.
             if matches!(
                 self.connection_pool.get_unique_by_url(server_key),
                 UrlLookup::Ambiguous
@@ -2304,13 +2311,24 @@ impl McpOrchestrator {
         };
 
         // The tools go to the inventory by URL, while this connection is
-        // still pooled under its key; the listing's outcome stays with this
-        // connection (its pool key) and goes to the caller's binding.
+        // still pooled under its key; the listing's outcome and the tools
+        // themselves stay with this connection (its pool key): a binding of
+        // the key reads them, never a listing made with other credentials or
+        // for another tenant. One entry a name, the last listed, as the
+        // inventory keeps them.
         let (entries, list_error) =
             match tools_of(client.as_ref(), &server_key, ToolCategory::Dynamic).await {
                 Ok(entries) => (entries, None),
                 Err(message) => (Vec::new(), Some(message)),
             };
+        let mut names = HashSet::with_capacity(entries.len());
+        let mut own: Vec<ToolEntry> = entries
+            .iter()
+            .rev()
+            .filter(|entry| names.insert(entry.tool_name()))
+            .cloned()
+            .collect();
+        own.reverse();
         let still_pooled = self.connection_pool.set_listing(
             &pool_key,
             &client,
@@ -2318,6 +2336,7 @@ impl McpOrchestrator {
                 Some(message) => Listing::Failed(message.clone()),
                 None => Listing::Listed,
             },
+            own.into(),
             || {
                 for entry in entries {
                     inventory_clone.insert_entry(entry);
