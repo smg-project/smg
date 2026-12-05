@@ -1141,8 +1141,9 @@ impl StageRegistry {
 
     /// The catalog of a host whose requests are made of frames: the
     /// standalone controller's, whatever catalog it was handed. A frame
-    /// states one list of ring places, by the word of its binding's own
-    /// profile, and the controller lends its ring to a request whose frame
+    /// states one list of ring places, by the word of the profile that
+    /// decides its request (its binding's own, or the one the request
+    /// names), and the controller lends its ring to a request whose frame
     /// states one. A request that the binding's canary takes is decided
     /// over that list, and by the stage's own ring where the frame states
     /// none. The placing calls state such a request the canary profile's
@@ -1164,10 +1165,13 @@ impl StageRegistry {
     /// Two bindings of one model that read the ring by two rules stand
     /// over this catalog, in a document that matches by a fact of the
     /// request. A frame's binding is found by the frame's own facts, where
-    /// the frame is made and where it is decided, and its one list is that
-    /// binding's profile's: no frame is decided over another profile's
-    /// list, as a canary's would be. The validator takes them as over a
-    /// catalog that lends no ring, which the controller's says.
+    /// the frame is made and where it is decided, and its one list is the
+    /// deciding profile's, that binding's or the one the request names: no
+    /// frame is decided over another profile's list, as a canary's would
+    /// be. Under a binding whose own profile places a routing value by its
+    /// own text, a frame that names a profile states that place alone. The
+    /// validator takes them as over a catalog that lends no ring, which
+    /// the controller's says.
     ///
     /// Over this catalog the validator refuses an admission under
     /// `enforce` with a line, on a binding of the plan `epd`, as it

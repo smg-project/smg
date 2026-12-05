@@ -468,8 +468,9 @@ impl Controller {
     /// blocks.
     ///
     /// It says of itself that its requests are made of frames. A frame
-    /// states one list of ring places, by the word of the binding's own
-    /// profile, and none by a canary profile's. A request that a `single`
+    /// states one list of ring places, by the word of the profile that
+    /// decides its request (its binding's own, or the one the request
+    /// names), and none by a canary profile's. A request that a `single`
     /// binding's canary takes would be decided over that list, and by the
     /// stage's own ring where the frame states none. A host's own process
     /// places it by the canary profile's own word, and may pick another
@@ -482,10 +483,13 @@ impl Controller {
     /// It takes through it two bindings of one model that read a ring by
     /// two rules, in a document that matches by a fact of the request. A
     /// frame's binding is found by the frame's own facts, where the frame
-    /// is made and where it is decided, and its one list is that binding's
-    /// profile's. So no frame is decided over another profile's list, as
-    /// a canary's would be. The list is read by that profile's word: a
-    /// routing value's own place, or the places of the prompt's heads.
+    /// is made and where it is decided, and its one list is the deciding
+    /// profile's: that binding's, or the one the request names. So no
+    /// frame is decided over another profile's list, as a canary's would
+    /// be. The list is read by the deciding profile's word: a routing
+    /// value's own place, or the places of the prompt's heads. Under a
+    /// binding whose own profile places a routing value by its own text,
+    /// a frame that names a profile states that place alone.
     ///
     /// It holds requests, for the gateways that say they do. An ask that
     /// says its host holds requests takes a queue ticket where an
