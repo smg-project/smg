@@ -982,8 +982,8 @@ fn pil_normalized_weights(
     let support = filter.support() * filterscale;
     let inv = 1.0 / filterscale;
 
-    // An output reads at most `ceil(2 * support)` sources, and no more than
-    // the axis holds.
+    // An output reads at most `ceil(2 * support)` sources (one more where its
+    // two bounds round apart), and no more than the axis holds.
     let reach = ((2.0 * support).ceil() as usize)
         .saturating_add(1)
         .min(in_size);
