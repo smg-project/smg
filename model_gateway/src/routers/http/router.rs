@@ -4283,6 +4283,10 @@ pub(super) mod body_sizes;
 mod callers;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/holds.rs"]
+mod holds;
+
+#[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/realtime_sessions.rs"]
 mod realtime_sessions;
 

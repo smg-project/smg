@@ -9,8 +9,10 @@
 //! table takes its spec, no request waits, and a request that passes is
 //! booked until its send.
 //!
-//! The last case stands a line beside a sessions rule that keeps its picks
-//! from the profile: the line counts the send of a request the rule kept.
+//! The last two cases stand a line beside a sessions rule that keeps its
+//! picks from the profile. The line counts the send of a request the rule
+//! kept. The second pins a limit: that send leaves the line at a worker's
+//! report, and not at the request's end.
 //!
 //! Two helpers serve the cases of other modules too: [`limited_spec`] puts
 //! an admission's limits into a spec, and [`until`] waits for a step of
@@ -606,4 +608,72 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_fills_its_admissions_li
     let hold = RequestHold::default();
     assert!(ask(None, Some(&hold)).is_err());
     assert!(hold.waits(), "the kept request's send is counted");
+}
+
+/// A pin of a limit, with no red form. The end of a request that a
+/// sessions rule kept from the profile is told to no count of sends: the
+/// admissions' own count keeps its send until a worker's report states
+/// it. The line is filled as in the case above, by the key's first request
+/// and by the one the rule kept, and a request with no key waits. The kept
+/// request then ends, and the engine's upkeeps restate the line for five
+/// seconds of the case's own clock: it still reads two sends of two, and
+/// the request waits on. The key's first request stays in flight, so no
+/// room is of its end. A report of the key's worker sampled behind the two
+/// sends states both, and the turn comes. A turn books its request's part
+/// in the same step: the line reads that one part of two.
+#[tokio::test(start_paused = true)]
+async fn pinned_limit_a_kept_requests_send_leaves_its_line_at_a_report_not_at_its_end() {
+    use std::collections::HashMap;
+
+    use smg_worker::load::state::{one_rank_load_reqs_only, TestFeed};
+
+    let registry = Arc::new(pd_registry(&[
+        ("http://w:1", WorkerType::Regular, None),
+        ("http://w:2", WorkerType::Regular, None),
+    ]));
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let engine = engine_under(&registry, &keeping_spec());
+    policies.set_engine(engine);
+    // The engine's task takes the channel and reads the registry at its
+    // first run, ahead of the case's first request.
+    let feed = TestFeed::attached_to(|loads| engine.set_loads(loads.expect("the feed's channel")));
+    tokio::task::yield_now().await;
+    let lines = || {
+        let mut lines = Vec::new();
+        engine.admission_lines(|line| lines.push((line.used, line.limit)));
+        lines
+    };
+    let mut keyed = HeaderMap::new();
+    keyed.insert("x-talk", "a".parse().expect("a header value"));
+    let ask = |headers: Option<&HeaderMap>, hold: Option<&RequestHold>| {
+        ask_with(&registry, &policies, headers, hold)
+    };
+
+    let first = ask(Some(&keyed), None).expect("the line has room for two");
+    let _first = first.guard(None);
+    let kept = ask(Some(&keyed), None).expect("the key's pin places its next request");
+    let kept_sent = kept.guard(None);
+    let hold = RequestHold::default();
+    assert!(ask(None, Some(&hold)).is_err());
+    let wait = turn(hold, &policies).expect("the line is full: the request waits");
+    tokio::pin!(wait);
+
+    drop(kept_sent);
+    let waits = tokio::time::timeout(Duration::from_secs(5), &mut wait).await;
+    assert!(waits.is_err(), "the kept request's end opens no room");
+    assert_eq!(lines(), [(2.0, 2.0)], "its send stands behind the upkeeps");
+
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.sampled_at = Some(tokio::time::Instant::now().into_std());
+    feed.publish(&HashMap::from([(first.url().to_owned(), report)]));
+    let hold = wait.await.expect("the report opens room: the turn comes");
+    assert_eq!(
+        lines(),
+        [(1.0, 2.0)],
+        "the report states both sends, and the turn books one part"
+    );
+    assert!(
+        ask(None, Some(&hold)).is_ok(),
+        "the request is placed at its turn"
+    );
 }
