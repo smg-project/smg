@@ -285,8 +285,6 @@ It still calls the policy spec "the policy document".
 
 - A `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
 
-- In the standalone service, a new leader that keeps an older leader's order of held requests: [the admission step](docs/admission.md) is the design.
-
 - Under the `epd` plan, an admission that holds requests, and a `sent.` term on a line of the encoders' pool.
 
 - A limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.

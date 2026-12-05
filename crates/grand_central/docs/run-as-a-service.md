@@ -249,7 +249,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 
 | What | Today |
 |---|---|
-| Keep the queue's order through a change of leader | A new leader judges each held request as a new arrival. |
 | Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
