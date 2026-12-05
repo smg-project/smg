@@ -77,6 +77,7 @@ A bare name has weight 1, so `least-load` counts for three quarters here.
 A *stage* is one filter, scorer or picker.
 The [stages page](docs/stages.md) has each stage's rules, defaults and limits.
 [Route by load](docs/route-by-load.md) shows the stages that follow a worker's load, with a worked example.
+[Route by cache](docs/route-by-cache.md) shows the three presets that route by a prefix cache, with each one's settings.
 
 ### Filters
 
