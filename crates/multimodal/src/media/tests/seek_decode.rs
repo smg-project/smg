@@ -233,7 +233,7 @@ async fn a_short_clip_keeps_the_sequential_decode() {
 
 #[test]
 fn a_seek_decode_enters_the_stream_at_the_position_and_keeps_its_timestamps() {
-    let args: Vec<String> = ffmpeg_seek_decode_command(1, "1791.666667")
+    let args: Vec<String> = ffmpeg_seek_decode_command(1, "1791.666667", Path::new("clip.mp4"))
         .as_std()
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -250,15 +250,18 @@ fn a_seek_decode_enters_the_stream_at_the_position_and_keeps_its_timestamps() {
             "-ss",
             "1791.666667",
             "-copyts",
-            "-i"
+            "-i",
+            "clip.mp4",
+            "-map",
+            "0:v:0"
         ]
     );
 }
 
-/// A run is bounded at its last pick: the trim before the `select` ends
-/// the filter graph, and the run, as soon as the decoder is past it, so a
-/// pick the seek missed costs the run its segment (the keyframe to the
-/// last pick) and not the rest of the stream.
+/// A run decodes the first video track and is bounded at its last pick:
+/// the trim before the `select` ends the filter graph, and the run, as soon
+/// as the decoder is past it, so a pick the seek missed costs the run its
+/// segment (the keyframe to the last pick) and not the rest of the stream.
 #[test]
 fn a_seek_run_ends_right_after_its_last_pick() {
     let segment = SeekSegment {
@@ -282,6 +285,8 @@ fn a_seek_run_ends_right_after_its_last_pick() {
         args[input + 1..].to_vec(),
         [
             "clip.mp4",
+            "-map",
+            "0:v:0",
             "-vf",
             r"trim=end_pts=25089,select='eq(pts\,24576)+eq(pts\,25088)',format=rgba,format=rgb24",
             "-frames:v",
