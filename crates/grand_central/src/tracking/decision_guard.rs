@@ -107,7 +107,7 @@ use crate::{
         GivenUp,
     },
     service::{
-        client::{reads_demands, wire, DecisionUnavailable, Error, Link},
+        client::{reads_demands, wire, DecisionUnavailable, Error, Kept, Link},
         proto,
     },
 };
@@ -1051,6 +1051,33 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 }
 
+/// An ask kept behind the wait its asker gave it
+/// ([`DecisionGuard::answered_keeping`]): the link's record of it, the
+/// instant its frame left, and what that frame asked. Dropped unwaited, it
+/// lets the ask go: the link gives a later answer back.
+#[cfg(feature = "follower")]
+#[derive(Debug)]
+pub(crate) struct KeptAsk {
+    end: Kept,
+    left: Instant,
+    asks: wire::Asks,
+}
+
+#[cfg(feature = "follower")]
+impl KeptAsk {
+    /// The instant the kept ask's frame left.
+    pub(crate) const fn left(&self) -> Instant {
+        self.left
+    }
+
+    /// Holds the wait on the kept ask to `left` from this call, where
+    /// the time its frame states ends later: the ticket that keeps the
+    /// ask has no longer ([`Kept::held_to`]).
+    pub(crate) fn held_to(&mut self, left: Duration) {
+        self.end.held_to(left);
+    }
+}
+
 #[cfg(feature = "follower")]
 impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// One decision of the controller behind `link` for `request`, asked at
@@ -1416,7 +1443,66 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         } else {
             wire::Asks::Whole
         };
-        let (told, encode) = link.ask_cut(asked, left_out, budget).await?;
+        let told = link.ask_cut(asked, left_out, budget).await?;
+        Self::told(link, told, now, asks, beside)
+    }
+
+    /// [`Self::answered`] for a frame whose answer its asker may take
+    /// behind the first of `waits`: the frame states the second, and its
+    /// ask stays out that long ([`Link::ask_keeping`]). With no answer
+    /// inside the first, the ask is written to `kept` beside the cause
+    /// ([`KeptAsk`]): its holder waits on it again
+    /// ([`Self::answered_kept`]), or drops it, which lets the ask go.
+    pub(crate) async fn answered_keeping(
+        link: &Link,
+        (asked, left_out): (proto::DecideRequest, usize),
+        now: Instant,
+        waits: (Duration, Duration),
+        beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
+        kept: &mut Option<Box<KeptAsk>>,
+    ) -> Result<Self, DecisionUnavailable> {
+        // The frame's later decode, as [`Self::answered`] reads it.
+        let asks = if asked.decode_later {
+            wire::Asks::Later
+        } else {
+            wire::Asks::Whole
+        };
+        let mut end = None;
+        let told = link.ask_keeping(asked, left_out, waits, &mut end).await;
+        // The frame left at `now`: its answer is read by that instant.
+        let left = now;
+        *kept = end.map(|end| Box::new(KeptAsk { end, left, asks }));
+        Self::told(link, told?, now, asks, beside)
+    }
+
+    /// The answer of a kept ask, waited for to the end of the time its
+    /// frame states, or of the wait its holder held it to
+    /// ([`KeptAsk::held_to`]), and held. It is read as that frame's, by
+    /// the instant the frame left ([`Self::answered_keeping`]). No frame
+    /// is sent.
+    pub(crate) async fn answered_kept(
+        link: &Link,
+        kept: KeptAsk,
+        beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
+    ) -> Result<Self, DecisionUnavailable> {
+        let KeptAsk { end, left, asks } = kept;
+        let told = end.wait().await?;
+        Self::told(link, told, left, asks, beside)
+    }
+
+    /// The answer `told` over `link` to a frame that left at `now` and
+    /// asked `asks`, held. `beside` reads what the answer carries beside
+    /// its decision. An answer that it, or the handle, cannot read has its
+    /// leases released as late. Each road of an ask reads its answer by
+    /// this body in its own: an answered ask pays no call for a kept one.
+    #[inline(always)]
+    fn told(
+        link: &Link,
+        (told, encode): (proto::Decision, Option<proto::EncodePlaced>),
+        now: Instant,
+        asks: wire::Asks,
+        beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
+    ) -> Result<Self, DecisionUnavailable> {
         let read = wire::decided_asking(&told, now, asks).and_then(|(decided, later)| {
             beside(encode.as_ref(), &decided.decision).map(|()| (decided, later))
         });

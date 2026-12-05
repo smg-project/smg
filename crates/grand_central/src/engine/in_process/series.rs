@@ -70,8 +70,8 @@ impl InProcess {
     ///   decides it. A spec that turns the admission to `log-only` while
     ///   the own ticket waits counts the request by its own mode, as it
     ///   counts one on the engine's own ticket. The own ticket is never
-    ///   `abandoned`. Its controller counts the request again, as the
-    ///   new arrival it is there.
+    ///   `abandoned`. Its controller counts the request once a frame:
+    ///   again where a new frame leaves.
     ///
     /// A limit's two, under a document whose admission that is on states
     /// a limit:

@@ -1048,9 +1048,17 @@ For those bands that changes the design's decision 6, which lets a gateway decid
   It reads no line there: under a controller it gets no load report, and its counts are one gateway's.
   So such a request gets its own ticket, and never a turn.
 
-- The gateway holds that request and asks its controller again.
-  A pick is placed.
-  A ticket takes the place of the gateway's own.
+- The gateway holds that request, and its own ticket keeps the first ask where that ask is out still.
+  That frame states the admission's longest wait, so its answer is taken for as long as the ticket waits.
+
+- The request's next ask then comes at once and sends no frame: it waits for the first frame's answer.
+  A second frame would be charged again by the controller's limits.
+
+- A pick is placed.
+  A ticket takes the place of the gateway's own, and waits no longer than that one had left.
+
+- Where the first ask ended with nothing decided, the ticket keeps none, and the gateway asks its controller again.
+  So it is where the controller said it was busy, or where the link had no credit or no session.
 
 - A gateway knows a held band by its own spec: the admission that every binding of the request's model names, under `enforce`.
   Where only some of them name it, the gateway's own engine decides the request, as it decides a retry.
@@ -1292,7 +1300,7 @@ A spec lists at most 16, so no label is folded.
 - A gateway under a controller counts a request that waits on a ticket of its own, as its engine counts its own tickets.
   The request reads `held` where that ticket is issued, and `full` or `closed` where it is shed there.
 
-- Such a ticket has one end, with its wait from its issue.
+- Such a ticket has one end, with its wait from its issue, or from its request's first frame where the ticket keeps that ask.
   It is `turn` where its controller's answer takes its place: a pick, a ticket or a shed.
 
 - It is `turn` too where an ask cannot leave, now or later, and the gateway's own engine decides.
@@ -1303,7 +1311,7 @@ A spec lists at most 16, so no label is folded.
   The gauge counts it while it waits, beside the engine's own tickets.
   `queue_size` bounds each of the two counts, so the gauge can read up to twice that.
 
-- Its controller counts the request again, as the new arrival it is there.
+- Its controller counts the request once a frame: the ticket keeps the first ask, and a new frame leaves only where that ask ended with nothing decided.
   So one request can show on two metrics pages.
 
 - A spec that turns the admission to `log-only` while such a ticket waits counts its request by its own mode, where the gateway's own engine decides it.
