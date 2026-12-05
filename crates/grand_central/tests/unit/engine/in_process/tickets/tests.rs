@@ -751,8 +751,10 @@ fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
 
 /// A ticket's number under a controller's term bears the term in the half
 /// over its count, as a lease's id does. The count keeps the low half: one
-/// past that half does not reach the term. Under a host's own word the
-/// count keeps every bit below the word.
+/// past that half does not reach the term. It starts behind the file's
+/// base, which a file its engine builds draws in the count's lower half.
+/// Under a host's own word the count keeps every bit below the word, and
+/// starts at one over any base.
 #[test]
 fn a_number_under_a_term_keeps_the_term_over_its_count() {
     let term = 3 << LeaseId::MINTED_UNDER;
@@ -771,11 +773,14 @@ fn a_number_under_a_term_keeps_the_term_over_its_count() {
     );
 
     let past_the_half = (1 << LeaseId::MINTED_UNDER) | 5;
-    assert_eq!(number(term, past_the_half), term | 5);
+    assert_eq!(number(term, past_the_half, 0), term | 5);
+    assert_eq!(number(term, 1, 40), term | 41, "behind the base");
+    assert_eq!(number(term, 2, COUNT), term | 1, "inside its half");
     assert_eq!(
-        number(LeaseId::OWN, past_the_half),
+        number(LeaseId::OWN, past_the_half, 40),
         LeaseId::OWN | past_the_half
     );
+    assert!(Tickets::under(&spec).file.lock().base <= COUNT >> 1);
 }
 
 /// A new leader's file holds no ticket of an older leader. A request

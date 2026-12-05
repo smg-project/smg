@@ -74,7 +74,7 @@ use crate::{
         framework::admission::{Lines, Part, TicketEnd, DECODES},
         view::Phase,
     },
-    store::GatewayId,
+    store::{membership, GatewayId},
     tracking::lease::{LeaseId, DISPATCH_TTL},
 };
 
@@ -284,18 +284,22 @@ pub(crate) struct Asked<'a> {
 }
 
 /// The number of a ticket minted under `word`, the `issued`-th its file
-/// issues. A host's own word keeps every bit below it for the count. A
-/// controller's term stands in the half over the count, as in a lease's
-/// id ([`LeaseId::MINTED_UNDER`]). So the count keeps its low half: a term
-/// mints 2^32 numbers before one repeats. A term is 1 or more, so no
-/// number is 0.
-const fn number(word: u64, issued: u64) -> u64 {
+/// issues. A host's own word keeps every bit below it for the count, from
+/// one. A controller's term stands in the half over the count, as in a
+/// lease's id ([`LeaseId::MINTED_UNDER`]), and its count starts behind
+/// `base`, the draw of the file's run ([`File::base`]). So the count keeps
+/// its low half: a term mints 2^32 numbers before one repeats. A term is 1
+/// or more, so no number is 0.
+const fn number(word: u64, issued: u64, base: u64) -> u64 {
     if word == LeaseId::OWN {
         word | issued
     } else {
-        word | (issued & ((1 << LeaseId::MINTED_UNDER) - 1))
+        word | (base.wrapping_add(issued) & COUNT)
     }
 }
+
+/// The half of a number under a controller's term: its count.
+const COUNT: u64 = (1 << LeaseId::MINTED_UNDER) - 1;
 
 /// The bit, under the bit of a host's own ids, of a number that a host
 /// under a controller mints itself: the ticket of a request whose first
@@ -649,6 +653,17 @@ struct File {
     /// The tickets issued so far: the next one's number, under the word
     /// its request states ([`Asked::minted_under`]).
     issued: u64,
+    /// Where the count of a controller's term starts: the draw of the
+    /// file's run ([`Tickets::under`]), in the count's lower half. A
+    /// controller that runs alone leads the same term behind every start.
+    /// Two of its runs that counted from one start would mint the same
+    /// numbers, and a request held across the restart would state the
+    /// number of another request's ticket. Behind the draw such a number
+    /// names no ticket of this file, and its request is a new arrival.
+    /// It is no proof: two draws can meet, at odds of the numbers in use
+    /// over 2^31. The first 2^31 numbers of a file stand in the order of
+    /// their issue: the count wraps behind them at the soonest.
+    base: u64,
     /// Every ticket on file, by its number.
     tickets: FxHashMap<u64, Ticket>,
     /// The waiting tickets, by admission.
@@ -811,10 +826,14 @@ pub(crate) struct Tickets {
 
 impl Tickets {
     /// A file that holds no ticket, under the document that lends
-    /// `rooms`: its engine's first ([`File::under`]).
+    /// `rooms`: its engine's first ([`File::under`]). It draws where its
+    /// count of a controller's term starts ([`File::base`]), as a run
+    /// draws where its count of lives starts
+    /// ([`membership::base`]).
     pub(crate) fn under(rooms: &impl Rooms) -> Self {
         let file = File {
             under: rooms.number(),
+            base: membership::base() & (COUNT >> 1),
             ..File::default()
         };
         Self {
@@ -995,7 +1014,7 @@ impl Tickets {
         }
         let id = kept.unwrap_or_else(|| {
             file.issued += 1;
-            number(asked.minted_under, file.issued)
+            number(asked.minted_under, file.issued, file.base)
         });
         let admission = match file.held.get_key_value(asked.admission) {
             Some((admission, _)) => Arc::clone(admission),

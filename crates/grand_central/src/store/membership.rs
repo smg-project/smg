@@ -394,10 +394,12 @@ pub fn life(term: u64, base: u64, epoch: u64) -> u64 {
     (term << EPOCH_BITS) | (base.wrapping_add(epoch).wrapping_add(1) & ((1 << EPOCH_BITS) - 1))
 }
 
-/// A draw of where one run's count of lives starts, below [`HALF`]: 39 bits
-/// of a hash under the keys the standard library draws for a process's maps,
-/// so the crate gains no generator for one number. Each call draws anew: a
-/// run calls it once and hands the value to every door it builds.
+/// A draw of where a run's count starts, below [`HALF`]: 39 bits of a hash
+/// under the keys the standard library draws for a process's maps, so the
+/// crate gains no generator for one number. Each call draws anew. A run
+/// calls it once for its count of lives, and hands that value to every
+/// door it builds. Its engine's file of tickets calls it once more, for
+/// where a term's count of tickets starts: a draw of its own.
 pub fn base() -> u64 {
     RandomState::new().hash_one(0u8) % HALF
 }

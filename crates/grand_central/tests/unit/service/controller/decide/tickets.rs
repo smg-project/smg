@@ -86,21 +86,23 @@ async fn a_held_answer_stopped_for_the_fence_gives_its_ticket_up_at_the_send() {
     let Outcome::Queue(queue) = outcome(&first) else {
         panic!("a ticket: {first:?}");
     };
-    assert_eq!(queue.ticket, FIRST);
+    let heard = queue.ticket;
+    assert_eq!(heard >> LeaseId::MINTED_UNDER, 1, "term 1");
     // The clock passes the renew deadline before the second is sent.
     bed.at(PATIENT.renew_deadline + Duration::from_secs(1));
     let second = next().await;
     assert_eq!(busy(&second), Reason::NotLeader);
     // The clock is set back, and each ticket is asked of the file.
     bed.at(Duration::ZERO);
-    assert_eq!(asked_with(&bed, 1, FIRST).await, FIRST, "a heard ticket");
-    let anew = asked_with(&bed, 2, FIRST + 1).await;
-    assert_eq!(anew, FIRST + 2, "the unheard ticket was given up");
+    assert_eq!(asked_with(&bed, 1, heard).await, heard, "a heard ticket");
+    let anew = asked_with(&bed, 2, heard + 1).await;
+    assert_eq!(anew, heard + 2, "the unheard ticket was given up");
 }
 
 /// A stream that ends gives up the ticket of each queue answer still in
 /// its queue, as it gives up a lease: no gateway will read the number.
-/// Asked with it, each request is a new arrival.
+/// Asked with it, each request is a new arrival. The two numbers are the
+/// ones ahead of the file's next, which a third request takes.
 #[tokio::test]
 async fn a_stream_that_ends_gives_up_the_tickets_of_the_answers_in_its_queue() {
     let (step, at_read, release) = hold();
@@ -114,6 +116,7 @@ async fn a_stream_that_ends_gives_up_the_tickets_of_the_answers_in_its_queue() {
     let made = |id| held_frame(id, None);
     let (_frames, stream) = two_queued_of(&bed, at_read, &release, made).await;
     drop(stream);
-    assert_eq!(asked_with(&bed, 1, FIRST).await, FIRST + 2);
-    assert_eq!(asked_with(&bed, 2, FIRST + 1).await, FIRST + 3);
+    let third = asked_with(&bed, 3, FIRST).await;
+    assert_eq!(asked_with(&bed, 1, third - 2).await, third + 1);
+    assert_eq!(asked_with(&bed, 2, third - 1).await, third + 2);
 }

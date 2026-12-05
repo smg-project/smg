@@ -1208,6 +1208,13 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - A new leader files an older leader's tickets by band, then by number, ahead of its own.
   A ticket a gateway minted counts as a new arrival.
 
+- A controller that runs alone leads the same term at each start, and each run starts its count of tickets at a number it draws.
+  So a number of the run before names no ticket of the new run, and the request that states it is a new arrival.
+
+- Two draws can still meet: the odds are about the tickets that both runs issue inside one longest wait, in 2^31.
+  A held request can then be answered another request's ticket.
+  Whichever of the two asks first at its turn is placed, and the other is a new arrival.
+
 - The longest wait runs on the gateway's clock, from the request's first decision.
   Requests outside the held bands are placed by the gateway's own engine, as today.
 

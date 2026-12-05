@@ -114,7 +114,7 @@ fn a_held_frame_is_answered_a_ticket_under_its_term_and_the_same_one_again() {
         assert!(fits.pick().is_some(), "two requests fit: {fits:?}");
     }
     let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
-    assert_eq!(ticket, TERM << LeaseId::MINTED_UNDER | 1);
+    assert_eq!(ticket >> LeaseId::MINTED_UNDER, TERM);
     let again = asked(&bed, (3, GATEWAY), Some(ticket), false);
     assert_eq!(ticket_of(&again), ticket, "the ticket still waits");
 
@@ -201,7 +201,7 @@ fn a_frame_that_names_its_worker_takes_its_ticket_at_its_gateways_word() {
             answered(&bed, frame, GATEWAY, false)
         };
         let ticket = ticket_of(&naming(None));
-        assert_eq!(ticket, TERM << LeaseId::MINTED_UNDER | 1, "{road}");
+        assert_eq!(ticket >> LeaseId::MINTED_UNDER, TERM, "{road}");
         assert_eq!(ticket_of(&naming(Some(ticket))), ticket, "{road}");
     }
 }
@@ -237,6 +237,53 @@ fn a_released_ticket_leaves_the_file_at_its_own_gateways_word() {
     release(GATEWAY, u64::MAX);
     let kept = asked(&bed, (3, GATEWAY), Some(anew), false);
     assert_eq!(ticket_of(&kept), anew, "nothing more was given up");
+}
+
+/// A controller that runs alone leads under the same term behind every
+/// start, and each run's file starts its count at a draw of its own. So
+/// the number a request held in the run before names no ticket of this
+/// run, though this run minted numbers for another request of its
+/// gateway. Its request is a new arrival: it takes a ticket of its own
+/// behind the one that waits. At that ticket's turn the ticket's own
+/// request is placed, and the request of the run before waits on.
+#[test]
+fn a_frame_that_states_a_number_of_the_run_before_is_a_new_arrival() {
+    // The run before: its line is full, and request 3 takes a ticket.
+    let before = holding();
+    for id in 1..=2 {
+        asked(&before, (id, GATEWAY), None, false);
+    }
+    let old = ticket_of(&asked(&before, (3, GATEWAY), None, false));
+
+    // The run behind the restart, a store and an engine of its own under
+    // the same term: its line is full, and request 6 takes a ticket.
+    let behind = holding();
+    let store = &behind.0;
+    let hand = open(store, GATEWAY);
+    let fitted = [4, 5].map(|id| {
+        let filed = filed(&behind, id, 1).expect("the store files the lease");
+        filed.expect("a pick")
+    });
+    let theirs = ticket_of(&asked(&behind, (6, GATEWAY), None, false));
+
+    // Request 3 states its old number to this run.
+    let mine = ticket_of(&asked(&behind, (3, GATEWAY), Some(old), false));
+
+    // Room for one opens, and the first ticket's turn comes. Request 3
+    // asks first, then the ticket's own request.
+    lifecycle::released(store, &hand, &a_released(fitted[0].id.0)).expect("the frame reads");
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    let waits = asked(&behind, (3, GATEWAY), Some(mine), false);
+    let turn = asked(&behind, (6, GATEWAY), Some(theirs), false);
+    assert_eq!(
+        (
+            mine != theirs,
+            waits.pick().is_none(),
+            turn.pick().is_some()
+        ),
+        (true, true, true),
+        "a ticket of its own, which waits on, and the turn is its request's: {waits:?}, {turn:?}"
+    );
 }
 
 /// A request of the band -100 decided and filed under `term`, as a
