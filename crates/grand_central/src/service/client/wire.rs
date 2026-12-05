@@ -111,7 +111,8 @@ pub(crate) fn request(
             session_key_from_rid: facts.session_key_from_rid,
             // The places the request states, as many as a frame carries.
             // What makes the request states them where the frame is to
-            // carry them: a value's own place, one entry.
+            // carry them: a value's own place, one entry, or the places
+            // of its heads, the deepest head's first.
             ring_positions: {
                 let places = facts.ring_positions;
                 places[..places.len().min(MAX_RING_POSITIONS)].to_vec()

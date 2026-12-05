@@ -463,23 +463,34 @@ fn decide_at(
 /// The hash ring the replica lends a decision of a request of `model` at
 /// `phase`: its own lay of its gateways' ring over the workers of
 /// `generation` ([`Objects::ring`]), so a value keeps under a controller
-/// the worker its gateway's own ring gives it. It is lent where the
-/// deciding document's word for such a request is a value's own place
-/// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)):
-/// the wire contract spells that text's recipe alone. `None` under any
-/// other word, where the stage's own ring places as it did, and no ring
-/// is laid for it.
+/// the worker its gateway's own ring gives it, and so does a prompt. It is
+/// lent where the deciding document's word for such a request is a
+/// value's own place
+/// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)),
+/// and under `HEADS` where it is the request's heads' places too
+/// ([`Engine::states_head_places`](crate::engine::Engine::states_head_places)):
+/// a frame states either list, and the stage walks the ring from it. One
+/// lookup of the binding answers both words. `None` under any other
+/// word, where the stage's own ring places as it did, and no ring is laid
+/// for it.
+///
+/// An encode request's items are asked with no `HEADS`: an item states no
+/// head, and the ring would be laid for nothing.
 ///
 /// Out of line: a frame that states no place calls it nowhere, and an
 /// encode request with no key neither.
 #[inline(never)]
-fn ring_under<'a>(
+fn ring_under<'a, const HEADS: bool>(
     objects: &Objects<Members>,
     generation: &'a Members,
     spec: &AppliedSpec,
     (model, phase): (&str, Phase),
 ) -> Option<&'a dyn LentRing> {
-    if !spec.engine().states_key_place(model, phase) {
+    let engine = spec.engine();
+    let profiles = engine.ring_profiles(model, phase);
+    // The heads' word is asked only where the value's is not the answer.
+    let by_heads = || HEADS && engine.head_rule_of(profiles).is_some();
+    if !engine.key_place_of(profiles) && !by_heads() {
         return None;
     }
     let ring: &dyn LentRing = objects.ring(generation);
@@ -488,10 +499,17 @@ fn ring_under<'a>(
 
 /// The ring the replica lends the request of `frame`: its own, where the
 /// frame states a place on its gateway's ring ([`Checked::ring_places`])
-/// and the document reads it ([`ring_under`]). In line: a frame that
-/// states no place pays one test of its list's length, and its maker is
-/// handed `None` ([`FrameRequest::lending`]). Such a decision pays 10 to
-/// 13 instructions in its caller, counted with Callgrind.
+/// and the document reads it ([`ring_under`]). A frame whose request names
+/// its profile states a routing value's own place alone: its gateway cut
+/// the prompt's heads by another document's word than the one that
+/// decides. Such a frame is lent the ring under the value's word alone,
+/// as it was, and the stage's own ring places its prompt under the prefix
+/// form.
+///
+/// In line: a frame that states no place pays one test of its list's
+/// length, and its maker is handed `None` ([`FrameRequest::lending`]).
+/// Such a decision pays 10 to 13 instructions in its caller, counted with
+/// Callgrind.
 #[inline(always)]
 fn lent_ring<'a>(
     frame: &Checked,
@@ -503,7 +521,11 @@ fn lent_ring<'a>(
     if frame.ring_places().is_empty() {
         return None;
     }
-    ring_under(objects, generation, spec, (frame.model(), phase))
+    let asked = (frame.model(), phase);
+    if frame.names_profile() {
+        return ring_under::<false>(objects, generation, spec, asked);
+    }
+    ring_under::<true>(objects, generation, spec, asked)
 }
 
 /// The generation of the workers a frame's `model` names, read as the
@@ -1084,7 +1106,7 @@ fn decide_sides(
                                 // text, and the engine asks the ring for it.
                                 let encode = (model, Phase::Encode);
                                 let ring = keyed
-                                    .then(|| ring_under(objects, generation, spec, encode))
+                                    .then(|| ring_under::<false>(objects, generation, spec, encode))
                                     .flatten();
                                 let items = EncodeItems { ring, ..items };
                                 let room = Some(&mut said);

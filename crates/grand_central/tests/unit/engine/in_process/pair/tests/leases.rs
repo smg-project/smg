@@ -1983,3 +1983,24 @@ impl Picker for StopsAt {
         Best.pick(facts, rows, kept, scores, band, out);
     }
 }
+
+/// The value a room holds ahead of its decision is no decision's: the
+/// check an answer's read makes in a debug build tells it from a shed a
+/// road wrote, the one that no stage named among them. A host's stage may
+/// bear the room's own word: its shed names the profile it ran under, and
+/// is told from the room's first value too.
+#[test]
+fn a_rooms_first_value_is_told_from_a_shed_a_road_wrote() {
+    use crate::engine::{decision::NO_STAGE, framework::UNWRITTEN};
+
+    assert!(!written(&undecided()));
+    assert!(!written(&unanswered().decision));
+    assert!(written(&shed(ShedReason::PolicyDeclined, NO_STAGE, 0, 0)));
+    let Decision::Shed(first) = undecided() else {
+        panic!("a room's first value is a shed");
+    };
+    assert_eq!(first.emptied_by, UNWRITTEN);
+    let mut by_a_stage = first;
+    by_a_stage.trace.profile = 0;
+    assert!(written(&Decision::Shed(by_a_stage)));
+}

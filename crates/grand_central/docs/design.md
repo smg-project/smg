@@ -2772,9 +2772,16 @@ A worker takes 150 points, each at the BLAKE3 position of the worker's registrat
 A gateway's frame states where its request's routing value stands on its own ring.
 The controller walks its lay of that ring from there, over the workers of the request's model.
 So a routing key keeps one worker in a gateway's own process and under its controller.
-The frame states the place under a plain ring's profile alone, and the controller reads it under such a profile of its own document alone.
-A pair's frame states the one place for its two sides, and a decode asked again states it again.
-A prompt's heads cross in no frame: under `prefix_hash` a controller keeps its own ring.
+Under a plain ring's profile the frame states that one place.
+Under `prefix_hash` it states where the prompt's heads stand, the deepest head's first and 64 at the most, or the one place of its routing key.
+The controller reads the list under a profile of its own document that reads the ring by one word, and walks its lay from the first place.
+Under a bounded-load rule it tries the places in their order.
+So a prompt under `prefix_hash` keeps one worker in a gateway's own process and under its controller too.
+A pair's frame states the one list for its two sides, and a decode asked again states it again.
+A pair whose two sides read the ring by two words is stated two lists, and those cross in no frame.
+A gateway and a controller that read two generations of a spec may hold two words for one request: the controller then reads the first place by its own.
+A request that names its profile is decided under that profile's document, so its frame states its routing value's own place alone.
+The controller's own ring places such a prompt under `prefix_hash`.
 The items of an encode request follow the same ring.
 A key that carries its text is placed by that text on the controller's lay of the ring, where the encode profile is the plain ring.
 A key stated as a hash states no place, and the encode stage's own ring places it.
@@ -4198,6 +4205,7 @@ Those are the places the gateway may take by its reach and its wires, that none 
 The frame's one decision is held to the worker the number reaches.
 The request goes to that worker or is shed with no endpoint, under `target-worker`: where the number reaches no worker, or that worker cannot take the request after all.
 Where the gateway can be sent to no worker of the list, the request is decided as one that names none, and carries neither its session key nor its client's key.
+It reads no place its frame states either: under `prefix_hash` the controller's own ring places its prompt.
 
 A frame that states no number is decided as it was, and the frame of a host older than the field states none.
 No encode request's frame is read for the number **[planned]**.
@@ -5466,7 +5474,8 @@ Option (a) in full:
   A controller has no classic ring to be lent.
   For a routing key it lays that ring itself, by the recipe the wire contract spells, and walks it from the place a gateway's frame states (section 8.1, "One ring under a controller").
   So a routing key keeps its worker under a controller, and no code of classic's ring moved for it.
-  Under `prefix_hash` a controller still keeps its own ring, and places a prompt on another worker than a gateway would.
+  Under `prefix_hash` the frame states where the prompt's heads stand, and a prompt keeps its worker under a controller too.
+  A frame that states no place is still placed by the controller's own ring, and so is a prompt whose request names its profile.
 
 - **The word.**
   A host that lends its ring to every request a ring places says so in its stage catalog (`StageRegistry::lending_rings`).

@@ -662,6 +662,18 @@ impl Tried {
         binds
     }
 
+    /// Notes a plan as passed over: the families it binds ([`Self::plan`]),
+    /// and its refusal.
+    fn passed_over(&mut self, binds: [bool; 3], refusal: RoutingSettingsError) {
+        self.passed.push((binds, refusal));
+    }
+
+    /// Forgets the plans passed over. Under a supplied document the
+    /// settings passed none over for it, so no record carries a refusal.
+    fn none_passed(&mut self) {
+        self.passed.clear();
+    }
+
     /// The records of what `document` leaves out of the families served
     /// ([`RoutingSettings::left_out`]). A family stands under the last
     /// plan passed over that binds it. Plans passed over for equal
@@ -855,7 +867,7 @@ impl RoutingSettings {
             Ok(said) => Some(said),
             Err(refusal) => {
                 if let (Some(tried), Some(binds)) = (tried, binds) {
-                    tried.passed.push((binds, refusal));
+                    tried.passed_over(binds, refusal);
                 }
                 None
             }
@@ -906,7 +918,7 @@ impl RoutingSettings {
         let mut tried = Tried::default();
         self.decided(stages, &mut Some(&mut tried))?;
         if self.policy_spec.is_some() {
-            tried.passed.clear();
+            tried.none_passed();
         }
         Ok(tried.left_out(document))
     }

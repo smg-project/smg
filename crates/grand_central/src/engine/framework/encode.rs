@@ -54,8 +54,8 @@ use std::ops::Range;
 
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed, reason_of,
-    run_profile, shed, AllVetoed, Buffers, ClassBits, Engine, PairPools, PairSide, PairTable, Plan,
-    Profile, Scratch, Set, ShedOver,
+    run_profile, shed, undecided, AllVetoed, Buffers, ClassBits, Engine, PairPools, PairSide,
+    PairTable, Plan, Profile, Scratch, Set, ShedOver,
 };
 use crate::{
     engine::{
@@ -1786,8 +1786,10 @@ impl Engine {
         side.pair_under = Some([!every_prefill, !every_decode]);
         // The pair's pick is read where its decision stands, and that
         // decision is returned: taking the pick out and putting it back
-        // copies it twice.
-        let pair = self.decide_pair(facts, pool, pools, cx, decode_cx, scratch);
+        // copies it twice. The pair's entry writes it into the room made
+        // here.
+        let mut pair = undecided();
+        self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, &mut pair);
         let Decision::Pick(pick) = &pair else {
             return pair;
         };
@@ -1881,6 +1883,8 @@ impl Engine {
             // run, by the first item.
             runs = side.among.len().clamp(1, keys.len());
         }
+        // One room for every key's decision: each key's run writes it whole.
+        let mut of_key = undecided();
         'runs: loop {
             // The run's keys, and the encoders they may take where the
             // request is spread: the light ones no earlier chunk took.
@@ -1957,7 +1961,7 @@ impl Engine {
                     ring_positions,
                     ..encode_facts
                 };
-                let of_key = run_profile(
+                run_profile(
                     profile,
                     index,
                     &key_facts,
@@ -1965,8 +1969,10 @@ impl Engine {
                     Set::side(offered_rows, None, None),
                     encode_cx,
                     &mut side.run,
+                    &mut of_key,
                 );
-                // A key's pick is read where its decision stands.
+                // A key's pick is read where its decision stands: its run
+                // wrote it there.
                 let target = match &of_key {
                     Decision::Pick(of_key) => of_key.targets.first(),
                     Decision::Shed(_) | Decision::Queue(_) => None,

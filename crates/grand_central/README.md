@@ -202,6 +202,7 @@ A *preset* is a complete policy spec under a name.
 
 Each preset has one profile, the same three filters and a binding for every model.
 [Presets](docs/presets.md) shows each preset's spec.
+[Keep a user on one worker](docs/keep-a-user-on-one-worker.md) explains a request's key, a sessions rule and the `manual` preset for an operator.
 
 ## Extend it
 
@@ -229,6 +230,7 @@ It still calls the policy spec "the policy document".
 
 - [The policy spec](docs/policy-spec.md): its fields, [bindings](docs/policy-spec.md#bindings) and [plans](docs/policy-spec.md#plans)
 - [Prefill and decode pairs](docs/policy-spec.md#prefill-and-decode) and [encode with a pair](docs/policy-spec.md#encode-with-a-pair)
+- [Prefill-decode and encode](docs/prefill-decode-and-encode.md): the three plans, how a pair is picked and how strictly it must match, with a worked example
 - [Overload](docs/policy-spec.md#overload), [sessions](docs/policy-spec.md#sessions), [a request's key](docs/policy-spec.md#the-requests-key), [shadows](docs/policy-spec.md#a-shadow-profile), [canaries](docs/policy-spec.md#a-canary-profile) and [reserved fields](docs/policy-spec.md#reserved-fields)
 - [Signals a decision can read](docs/embedding.md#signals-a-decision-can-read)
 - [Decisions and refusals](docs/guarantees.md#decisions-and-refusals) and [updating a policy spec](docs/guarantees.md#updating-a-spec)
