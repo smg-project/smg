@@ -602,6 +602,30 @@ pub(crate) fn to_tensor_then_normalize_table(mean: &[f64; 3], std: &[f64; 3]) ->
     })
 }
 
+/// The bytes of one pixel of an RGB image.
+pub(crate) const RGB_PIXEL_BYTES: u64 = 3;
+
+/// The bytes of one pixel of a float tensor: three channels of `f32`.
+pub(crate) const TENSOR_PIXEL_BYTES: u64 = 3 * size_of::<f32>() as u64;
+
+/// The bytes of a `width` x `height` buffer of `pixel_bytes` bytes a pixel and
+/// the allocation limit the image decoder admits for one decoded image
+/// (`image::Limits::default()`), when the buffer is above that limit; `None`
+/// when it fits. A processor holds the largest buffer it plans to this limit
+/// before any buffer is built, so a plan asks for no more memory than a
+/// decoded image may.
+pub(crate) fn buffer_over_decoder_limit(
+    width: u64,
+    height: u64,
+    pixel_bytes: u64,
+) -> Option<(u64, u64)> {
+    let bytes = width.saturating_mul(height).saturating_mul(pixel_bytes);
+    image::Limits::default()
+        .max_alloc
+        .filter(|limit| *limit < bytes)
+        .map(|limit| (bytes, limit))
+}
+
 /// Python-compatible rounding (banker's rounding / round half to even).
 /// Matches Python's `round()` where 0.5 rounds to the nearest even number
 /// (`12.5 -> 12`, `13.5 -> 14`), unlike Rust's `f64::round()` which rounds
