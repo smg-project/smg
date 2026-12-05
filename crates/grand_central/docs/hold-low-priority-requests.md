@@ -86,16 +86,15 @@ Under `enforce` it holds.
 | Program | `log-only` | `enforce` |
 |---|---|---|
 | An SMG gateway alone | Yes. | Yes, with the gateway's priority scheduler off. |
-| SMG gateways that ask a controller | Yes. | Yes, with each gateway's priority scheduler off, and with the one exception below. |
+| SMG gateways that ask a controller | Yes. | Yes, with each gateway's priority scheduler off. |
 
 The *controller* is the standalone Grand Central service that several gateways ask: [Run the service](service.md) covers it.
 Under a controller, the controller keeps the hold: one order and one `queue_size` for all its gateways.
 Each gateway keeps its held requests open, and asks the controller again when the controller says that a request's turn has come.
 
-The exception is the `epd` plan.
+A hold stands under each plan.
 A binding's *plan* says which roles of worker one decision covers: [Prefill-decode and encode](prefill-decode-and-encode.md) explains the three plans.
 The `epd` plan covers a prefill-decode pair and *encode* workers, which serve a request's images and other media.
-A controller refuses a spec that holds requests under `epd`: see [Not built yet](#not-built-yet).
 
 A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) refuses `enforce`: that scheduler already makes requests wait by class.
 It refuses at its start, and it refuses a spec with `enforce` that a controller pushes.
@@ -342,8 +341,7 @@ The gateway also writes a log entry where a line crosses or clears, and a warnin
 
 ## Not built yet
 
-- A hold under the `epd` plan where gateways ask a controller: the controller refuses a spec with one.
-  A gateway that runs with no controller holds requests under that plan.
+- A hold under the `epd` plan where gateways ask a controller: the controller holds the request, and no case of the gateway's own proves it yet.
 - A `sent.` value in a line of the `encode` pool: no program counts what it sends to an encode worker, and a spec that uses such a line is refused.
 - [Admissions](policy-spec.md#admissions) lists the other specs that this build refuses, such as two admissions with lines for one model's requests under one plan.
 

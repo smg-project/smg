@@ -125,7 +125,7 @@ use crate::{
 /// controller says it of each ask of a gateway, at its own entries: a
 /// single request's and a pair's
 /// ([`Loaded::decide_without_lease_beside`]), and an encode request's
-/// ([`Loaded::decide_encode_without_lease`]), whose word bears no ticket.
+/// ([`Loaded::decide_encode_without_lease`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Asker {
     /// The number of the ticket the request hands back.
@@ -350,7 +350,8 @@ impl Booking<'_> {
     }
 
     /// [`Self::keep_pair`] behind the decision of a pair whose host files
-    /// the lease itself, a controller. The booking is kept under the
+    /// the lease itself, a controller, and behind an encode request's
+    /// there, whose lease is its pair's. The booking is kept under the
     /// request's seed, as a single's is, and that host moves it under the
     /// lease it files. Both parts book on: no count of sends holds the
     /// decode ahead of the filing. That host ends the decodes' part behind

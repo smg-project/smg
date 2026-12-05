@@ -232,7 +232,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The stock controller says both: its clients' frames state the two facts.
   An SMG gateway says both, with its priority scheduler on or off.
 
-- Under the plan `epd`, an admission that holds requests through the standalone service, and a limit that counts a response's tokens.
+- A `sent.` term on a line of the encoders' pool, and a limit that counts a response's tokens.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states pressure lines, rate limits or both.
   An SMG gateway, the standalone service and a host that links the library run one that is on.
@@ -251,7 +251,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A new leader files an older leader's tickets by band, then by number, ahead of its own.
   The standalone service says that it holds requests too, for the gateways that say they do.
   An ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
-  Under the plan `epd` the standalone service refuses an admission that holds requests, and every build refuses a line of the encoders' pool that names a `sent.` term.
+  The service holds an encode request of an `epd` binding so too.
+  Every build refuses a line of the encoders' pool that names a `sent.` term.
   A line of the `single` side reads `sent.uncached_tokens` where the engine runs in its host's own process: every other side and the standalone service refuse the name.
   Every host runs a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
   The standalone service charges a request at the ask it decides, by the size the ask states of the request's body.

@@ -849,11 +849,11 @@ fn judged<'m, const N: usize>(
 ///
 /// `asker` is what a controller says of the ask ([`Asker`]): the limits'
 /// step charges the size its frame states, and reads its ticket and its
-/// gateway ([`charge`]). An encode request's ask under a controller hands
-/// a word that bears no ticket: no entry of its that issues no lease
-/// takes one. The step is handed no asker's word: under `log-only` it
-/// takes no ticket back. It reads the pools of the request's own road
-/// ([`road`]).
+/// gateway ([`charge`]). A pair's entry hands it. An encode request's ask
+/// under a controller does not come here: it takes the step by the
+/// asker's word ([`leased`]). The step is handed no asker's word: under
+/// `log-only` it takes no ticket back. It reads the pools of the
+/// request's own road ([`road`]).
 ///
 /// The answer is the shed of a request that a limit in `enforce` refuses.
 /// Such a request is not judged, and takes no step.
@@ -876,20 +876,26 @@ pub(super) fn unleased<const N: usize>(
     refused
 }
 
-/// [`unleased`]'s twin at the entry that issues a lease, over `pools`: an
-/// encode request's three lists, or its pair's two where it carries no
-/// item ([`super::encode`]). The request is charged and judged
-/// ([`judged`]). One whose admission keeps a booking then takes the step
-/// by its own road ([`hold::step`], [`road`]), in either mode. A ticket
-/// or a refusal is its answer, as a pair's is. A part that books is
-/// handed back: its caller keeps it under the pair's lease, behind the
-/// issue ([`hold::Booking::keep_pair`]).
+/// [`unleased`]'s twin at an entry whose pick takes a lease, over `pools`:
+/// an encode request's three lists, or its pair's two where it carries no
+/// item ([`super::encode`]). A host's own process issues that lease at the
+/// entry. A controller files it behind the entry's answer. The request is
+/// charged and judged ([`judged`]). One whose admission keeps a booking
+/// then takes the step by its own road ([`hold::step`], [`road`]), in
+/// either mode. A ticket or a refusal is its answer, as a pair's is. A
+/// part that books is handed back. A host's own process keeps it under
+/// the pair's lease, behind the issue ([`hold::Booking::keep_pair`]). A
+/// controller's entry keeps it under the request's seed, until its thread
+/// files that lease ([`hold::Booking::keep_unfiled`]).
 ///
-/// No asker's word is handed: `late` is the request as the engine's own
-/// call made it, and names the ticket its host hands back with it. A
-/// request whose road holds the encoders' pool passes the step with
-/// nothing booked where that pool holds no worker at all: its decision
-/// sheds it with no endpoint.
+/// An ask states who asks in one of two ways. `late` is the request as
+/// the engine's own call made it, and names the ticket its host hands
+/// back with it. `asker` is what a controller says of the ask
+/// ([`Asker`]): the ticket its gateway hands back, the word a new ticket
+/// is minted under, and whether that gateway holds requests. A request
+/// whose road holds the encoders' pool passes the step with nothing
+/// booked where that pool holds no worker at all: its decision sheds it
+/// with no endpoint.
 ///
 /// The hold is for a request that its decision can place: one whose own
 /// binding states the plan `epd` (`Engine::binds_epd`). A request of a
@@ -904,10 +910,11 @@ pub(super) fn leased<'m, const N: usize>(
     facts: &RequestFacts<'_>,
     pools: &[&'m PoolMembers; N],
     late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> hold::Step<'m> {
-    let (refused, lines) = judged(own, facts, pools, late, None, loads, now);
+    let (refused, lines) = judged(own, facts, pools, late, asker, loads, now);
     if let Some(refused) = refused {
         return hold::Step::Answer(refused);
     }
@@ -915,7 +922,7 @@ pub(super) fn leased<'m, const N: usize>(
     // booking: a request of an `epd` binding then takes the pair's step.
     let epd = || own.document.spec.engine().binds_epd(facts);
     match lines {
-        Some(lines) if epd() => hold::step(own, lines, facts, road::<N>(), late, None, now, true),
+        Some(lines) if epd() => hold::step(own, lines, facts, road::<N>(), late, asker, now, true),
         // Any other is declined behind this ask: no hold takes it, and a
         // booking under `log-only` ends at this value's drop.
         Some(lines) if !lines.hold().enforce => {

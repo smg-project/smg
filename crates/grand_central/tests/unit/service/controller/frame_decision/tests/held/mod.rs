@@ -94,7 +94,7 @@ fn answered(
 }
 
 /// The ticket of a queue answer.
-fn ticket_of(decision: &Decision) -> u64 {
+pub(super) fn ticket_of(decision: &Decision) -> u64 {
     match decision {
         Decision::Queue(queue) => queue.ticket,
         other => panic!("no ticket: {other:?}"),
@@ -261,7 +261,7 @@ fn filed(
 
 /// What the one line of the store's document reads, and how many parts
 /// stand booked under its engine.
-fn booked_on(store: &MemoryStore) -> (Vec<f64>, usize) {
+pub(super) fn booked_on(store: &MemoryStore) -> (Vec<f64>, usize) {
     store.with_snapshot(|world| {
         let mut used = Vec::new();
         world.front().admission_lines(|line| used.push(line.used));

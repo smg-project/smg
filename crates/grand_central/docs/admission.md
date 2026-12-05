@@ -317,8 +317,7 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 - **Under `epd`.**
   A line names `prefill` or `decode` and reads that pool, as a pair's line does.
   A line may name `encode` too, and reads the encoders' pool.
-  An admission holds requests there as under a pair's plan, in a host's own process.
-  The standalone service still refuses `enforce` there.
+  An admission holds requests there as under a pair's plan, in a host's own process and in the standalone service.
 
 - **An encode request.**
   It is judged as its pair is: once, at its call's first decision, with an item or with none.
@@ -635,7 +634,6 @@ It also refuses these:
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a line reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
 | `bindings[N].admission` | A line's side that the binding's plan does not have, and a pair's line that names none. |
-| `bindings[N].admission` | Under the standalone service, an admission with a line under `enforce` on an `epd` binding: no frame with an item takes a ticket there. |
 | `admissions.NAME.lines[N].used` | A `sent.` term in a line of the `encode` side, in an admission that is on: no tally takes an encoder's send. |
 | `bindings[N].admission`, the later binding's | A word of the three below that two bindings state apart. |
 
@@ -1260,8 +1258,9 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - The longest wait runs on the gateway's clock, from the request's first decision.
   Requests outside the held bands are placed by the gateway's own engine, as today.
 
-- **Not built yet: a hold under `epd` at the standalone service.**
-  A frame with an item takes no ticket there, so the service refuses a spec that holds requests on an `epd` binding.
+- **A hold under `epd` at the standalone service.**
+  An encode request's frame takes a ticket there as a pair's does, with an item or with none, and no encoder until its turn.
+  No case of a gateway's own asks it yet.
 
 **With no controller, each gateway holds alone.**
 A fleet of several gateways that each run the spec pays three things:
@@ -1987,7 +1986,7 @@ Pieces 8 to 14 are proposed with their sections, and pieces 11 and 12 are built 
    Built so far: the order, the lines' feed from a controller's load monitor, and the library's hold on a controller's ticket.
    So are the library's ask again with that ticket, and its own ticket for a first ask with no answer.
    So are the gateway's hold and its ask again.
-   The standalone service takes `enforce`, but not on an `epd` binding.
+   The standalone service takes `enforce`, on an `epd` binding too.
 
 7. **A cluster proof.**
    A batch flood beside interactive traffic on a prefill-decode fleet, with the hold and without.

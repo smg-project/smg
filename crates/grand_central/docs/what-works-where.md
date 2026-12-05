@@ -53,7 +53,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | A canary profile whose hash ring differs from its binding's profile: in its form, in `prefix_tokens`, or in having one at all | Yes, on a `single` binding in a spec with no match on the request | No | No | Yes, on a `single` binding in a spec with no match on the request, unless the program hands the engine its own ring and builds its requests itself |
 | An [admission](policy-spec.md#admissions) under `log-only` | Yes | Yes | Yes | Yes |
 | An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
-| An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | No: the controller refuses the spec | No: it refuses the spec | `holding_requests` |
+| An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | The controller holds the request. Not yet proved in a gateway's own case | Yes, for a gateway that holds requests | `holding_requests` |
 | An admission's line of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Not yet proved | No | No | Yes |
 | A rate limit, `log-only` or `enforce` | Yes | Yes under `enforce`. Not yet proved under `log-only` | Yes | Yes |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |

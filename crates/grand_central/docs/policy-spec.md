@@ -429,7 +429,7 @@ At `queue_size` tickets the next request is shed under `admission`.
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
 Such a gateway asks the controller again at the turn the controller tells, with the ticket.
-On an `epd` binding the service still refuses a line under `enforce`: no frame with an item takes a ticket there.
+It holds an encode request of an `epd` binding the same way, with an item or with none: the request takes a ticket, and no encoder until its turn.
 
 A request that passes books its part on the lines until its send is counted.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
@@ -549,9 +549,6 @@ An admission that is on is refused as not in this build in these cases:
 - `mode: enforce`, under a host that does not hold requests.
 
 - A limit's `mode: enforce`, where an amount times the `share` is under 1.
-
-- Through the standalone service, a binding of the `epd` plan that names it, where it has a line under `mode: enforce`.
-  No frame with an item takes a ticket there yet.
 
 - A line of the `encode` pool whose `used` names a `sent.` term.
   No count takes an encoder's send.

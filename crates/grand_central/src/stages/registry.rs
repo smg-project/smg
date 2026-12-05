@@ -1172,12 +1172,6 @@ impl StageRegistry {
     /// own text, a frame that names a profile states that place alone. The
     /// validator takes them as over a catalog that lends no ring, which
     /// the controller's says.
-    ///
-    /// Over this catalog the validator refuses an admission under
-    /// `enforce` with a line, on a binding of the plan `epd`, as it
-    /// refuses a match by the estimate. A frame with an item is decided at
-    /// the entry that issues no lease, which takes no step: no hold would
-    /// take that request.
     #[cfg(feature = "controller")]
     pub(crate) fn stating_places_by_frames(mut self) -> Self {
         self.states_places_by_frames = true;

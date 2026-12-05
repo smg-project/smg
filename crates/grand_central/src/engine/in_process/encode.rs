@@ -1068,8 +1068,14 @@ impl Loaded<'_, '_> {
     /// its frame states of the request's body (`DecideRequest.body_tokens`).
     /// A limit of tokens charges the request that size at its first ask
     /// ([`asked_of_its_admission`]), as a host's own placing call charges
-    /// its own. The word bears no ticket: this entry issues no lease, and
-    /// takes none. A caller that is no controller hands none.
+    /// its own. The word bears the ticket that the frame states, too, and
+    /// says whether its gateway holds requests. A request of a band that
+    /// an admission holds takes the pair's step by that word: a ticket or
+    /// a refusal is its answer, and no encoder is placed. A part that
+    /// books is kept under the request's seed behind the decision
+    /// ([`decided_unfiled`]): the controller files the pick's lease and
+    /// moves the booking under it. A caller that is no controller hands
+    /// none, and its request takes no step under `enforce`.
     ///
     /// # Errors
     ///
@@ -1107,11 +1113,24 @@ impl Loaded<'_, '_> {
                 // lent to no call, and stay where the pass keeps them.
                 let copy = items;
                 let asked = (&copy, Entry::Unleased);
-                let refused =
-                    asked_of_its_admission(self, lists, request, asked, loads, None, asker, now);
-                if let Step::Answer(refused) = refused {
-                    placed.clear();
-                    return refused;
+                match asked_of_its_admission(self, lists, request, asked, loads, None, asker, now) {
+                    Step::Go => {}
+                    // Answered as a pair is: no encoder is placed.
+                    Step::Answer(refused) => {
+                        placed.clear();
+                        return refused;
+                    }
+                    // A part that booked beside an asker's word is kept
+                    // behind the decision, out of line: this pass keeps
+                    // no place for it across its decision.
+                    Step::Booked(booked) => {
+                        let room = sides
+                            .filter(|_| self.document.any_shadow)
+                            .map(|said| (said, lends));
+                        let calls = (token_key, sends_to, encoder, counted);
+                        let (by, of) = ((self, lists, loads, now), (request, items, placed, room));
+                        return decided_unfiled(by, of, calls, booked);
+                    }
                 }
             }
             let room = sides
@@ -1429,8 +1448,9 @@ enum Entry {
     /// The decision that issues no lease
     /// ([`Loaded::decide_encode_without_lease`]).
     Unleased,
-    /// The decision that issues a lease ([`decided`]): its ask alone keeps
-    /// a booking.
+    /// The decision that issues a lease ([`decided`]). Its ask keeps a
+    /// booking. So does the ask of [`Self::Unleased`] where that entry is
+    /// handed an asker's word.
     Leased,
 }
 
@@ -1460,9 +1480,9 @@ enum Entry {
 /// ask reads the admission by the request's model and phase, whatever
 /// plan the binding states, as a pair's ask does. Its limits charge such
 /// a request and its `log-only` lines count it. Lines under `enforce`
-/// take no step for it, so no hold takes it: the entry that issues a
-/// lease holds a request whose own binding states the plan `epd`, and
-/// asks any other as an entry that issues none does
+/// take no step for it, so no hold takes it: the ask that keeps a
+/// booking holds a request whose own binding states the plan `epd`, and
+/// asks any other as an entry with no lease behind it does
 /// ([`admitted::leased`](super::admitted::leased)). Its decision then
 /// declines it under the binding's name
 /// ([`BINDING`](crate::engine::decision::BINDING)). A limit in `enforce`
@@ -1508,14 +1528,23 @@ enum Entry {
 /// issue. The step is the pair's own: no second file of tickets and no
 /// second booking stand here.
 ///
-/// At an entry that issues no lease, no lease's word would end a booking.
-/// The request is asked there in the one body of a pair's ask at such an
-/// entry ([`admitted::unleased`](super::admitted::unleased)). Under
-/// `log-only` it takes the step and its booking ends at once: it is
-/// counted against the room that the kept bookings leave, and no part of
-/// it stays booked. Under `enforce` it takes no step there: the hold is
-/// the entry's that issues a lease. A controller's engine is built at the
-/// whole `share`, so no request of its takes that step.
+/// At an entry that issues no lease, a lease's word ends a booking only
+/// where the entry's host files that lease. A controller does. Its entry
+/// hands the asker's word ([`Loaded::decide_encode_without_lease`]), and
+/// the request takes the step by that word, as at the entry that issues a
+/// lease. A ticket or a refusal is its answer. A part that books is
+/// handed back, and that entry keeps it under the request's seed until
+/// the controller files the pair's lease ([`decided_unfiled`]). A
+/// controller's engine is built at the whole `share`: under `log-only`
+/// the judge counts its request, which takes no step.
+///
+/// An entry that hands no asker's word has no lease behind it: the lists'
+/// own decision, and a caller that is no controller. The request is asked
+/// there in the one body of a pair's ask at such an entry
+/// ([`admitted::unleased`](super::admitted::unleased)). Under `log-only`
+/// it takes the step and its booking ends at once: it is counted against
+/// the room that the kept bookings leave, and no part of it stays booked.
+/// Under `enforce` it takes no step there.
 ///
 /// Three lists with no item that the placing call places are not asked
 /// here: they are placed as their pair
@@ -1526,10 +1555,9 @@ enum Entry {
 /// `late` is that call's request
 /// ([`body_tokens`](super::place::body_tokens)). Elsewhere it is the size
 /// that `asker` states: a controller's deciding thread hands its frame's
-/// (`DecideRequest.body_tokens`) in a word that bears no ticket, since
-/// its entry issues no lease and takes none, and the lists' own decision
-/// hands no word. So a controller charges an encode request what a
-/// gateway that decides alone charges it.
+/// (`DecideRequest.body_tokens`) beside the ticket that the frame states,
+/// and the lists' own decision hands no word. So a controller charges an
+/// encode request what a gateway that decides alone charges it.
 ///
 /// Out of line and cold: a document that turns no admission on runs none
 /// of it.
@@ -1631,13 +1659,15 @@ fn asked_with_encoders<'m>(
 }
 
 /// [`asked_of_its_admission`] over `pools`, the lists of the request's own
-/// road: at the entry that issues a lease (`leased`) the ask that keeps a
-/// booking ([`admitted::leased`](super::admitted::leased)), and at any
-/// other the one body of a pair's ask at an entry that issues none
-/// ([`admitted::unleased`](super::admitted::unleased)). The first hands no
-/// asker's word: a host's own call carries its ticket (`late`). The
-/// second hands on what a controller says of the ask (`asker`), a word
-/// that bears no ticket.
+/// road. An entry whose pick takes a lease asks by the ask that keeps a
+/// booking ([`admitted::leased`](super::admitted::leased)). The entry that
+/// issues that lease (`leased`) hands no asker's word: a host's own call
+/// carries its ticket (`late`). Its ask stands here in line, and reads no
+/// word of an asker. A controller's entry hands what the controller says
+/// of the ask (`asker`), its ticket among it, and the controller files the
+/// lease: it asks out of line ([`asked_beside`]). Any other entry asks in
+/// the one body of a pair's ask at an entry that issues none
+/// ([`admitted::unleased`](super::admitted::unleased)).
 #[inline(always)]
 fn asked_over<'m, const N: usize>(
     own: Loaded<'_, '_>,
@@ -1652,13 +1682,103 @@ fn asked_over<'m, const N: usize>(
     now: Instant,
 ) -> Step<'m> {
     if leased {
-        return super::admitted::leased(own, facts, pools, late, loads, now);
+        debug_assert!(
+            asker.is_none(),
+            "the entry that issues a lease hands no asker's word"
+        );
+        return super::admitted::leased(own, facts, pools, late, None, loads, now);
+    }
+    if asker.is_some() {
+        return asked_beside(own, facts, pools, (late, asker), loads, now);
     }
     // No lease's word would end a booking here.
-    match super::admitted::unleased(own, facts, pools, late, asker, loads, now) {
+    match super::admitted::unleased(own, facts, pools, late, None, loads, now) {
         Some(refused) => Step::Answer(refused),
         None => Step::Go,
     }
+}
+
+/// [`asked_over`] beside an asker's word, at a controller's entry: the ask
+/// that keeps a booking, handed that word
+/// ([`admitted::leased`](super::admitted::leased)).
+///
+/// Out of line and cold, so that the entry that issues a lease reads no
+/// word of an asker in its own ask. In line beside that ask, the word cost
+/// a request under `enforce` at that entry 6 instructions, counted with
+/// Callgrind.
+#[cold]
+#[inline(never)]
+fn asked_beside<'m, const N: usize>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&'m PoolMembers; N],
+    (late, asker): (
+        Option<&super::place::Made<'_, '_>>,
+        Option<&super::hold::Asker>,
+    ),
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Step<'m> {
+    super::admitted::leased(own, facts, pools, late, asker, loads, now)
+}
+
+/// [`Loaded::decide_encode_without_lease`] for an encode request whose
+/// admission's step booked its part beside an asker's word
+/// ([`asked_of_its_admission`]): the decision as that entry makes it, and
+/// then `booking` is kept under the request's seed, as a pair's is at a
+/// controller's entry
+/// ([`Booking::keep_unfiled`](super::hold::Booking::keep_unfiled)). The
+/// controller files the pick's lease and moves the booking under it. A
+/// decision that picks no pair ends the booking here.
+///
+/// Out of line and cold: a request that booked no part runs none of it,
+/// and its pass keeps no place for a booking across its decision. The
+/// closure it hands the decision is this road's own, as at
+/// [`decided_booked`]: the decision is compiled for it apart, and the
+/// copy that stands in line at that entry keeps its one caller.
+#[cold]
+#[inline(never)]
+fn decided_unfiled<'p>(
+    (own, lists, loads, now): (
+        Loaded<'_, '_>,
+        &EncodeLists<'_>,
+        Option<&Arc<LoadSnapshot>>,
+        Instant,
+    ),
+    (request, items, placed, room): (
+        &mut Request<'_>,
+        EncodeItems<'_>,
+        &mut EncodePlaced,
+        Option<Room<'_, '_>>,
+    ),
+    (token_key, sends_to, sends_to_encoder, counted): (
+        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl Fn(&Target) -> bool,
+        impl Fn(u32) -> bool,
+        impl FnOnce() -> SessionCountedUnder,
+    ),
+    booking: super::hold::Booking<'_>,
+) -> Decision {
+    let counted = move || counted();
+    let mut decision = undecided();
+    decide(
+        own,
+        lists,
+        request,
+        items,
+        loads,
+        placed,
+        now,
+        token_key,
+        sends_to,
+        sends_to_encoder,
+        counted,
+        room,
+        &mut decision,
+    );
+    debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
+    booking.keep_unfiled(own, &mut decision);
+    decision
 }
 
 /// [`decided`] for an encode request whose admission's step booked its
