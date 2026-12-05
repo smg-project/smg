@@ -29,7 +29,7 @@ profiles:
 
 A *profile* is one way to choose a worker.
 A *binding* says which models use a profile.
-This spec has no bindings, so every model uses its one profile.
+This spec has no bindings, so its one profile serves every request that takes one worker, whatever its model.
 [Write a policy spec](docs/write-a-spec.md) covers the file's shape, its bindings and how to check a spec before it runs.
 
 ## How a decision works
