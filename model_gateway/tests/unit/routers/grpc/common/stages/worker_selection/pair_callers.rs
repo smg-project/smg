@@ -4,12 +4,12 @@
 //! kept. The spec in force gives one tenant a prefill profile of its own,
 //! and the bands over `default` another.
 //!
-//! The last four cases hold four shapes a `pd-pair` binding takes: labels
+//! The last five cases hold five shapes a `pd-pair` binding takes: labels
 //! of its own beside a match on the prompt's size, a shadow for each side
-//! under a sessions rule, a canary's decode profile chosen by the prompt's
-//! size, and a ring on its decode side beside such a match. Each spec is
-//! checked by the gateway's own check over its own table, and pairs are
-//! placed under it.
+//! beside such a match, such a shadow under a sessions rule, a canary's
+//! decode profile chosen by the prompt's size, and a ring on its decode
+//! side beside such a match. Each spec is checked by the gateway's own
+//! check over its own table, and pairs are placed under it.
 
 use openai_protocol::model_card::ModelCard;
 use smg_grand_central::{
@@ -432,16 +432,18 @@ fn shadowed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
 }
 
 /// What the engine of `stage` counted of the shadows of a pair's two
-/// sides at the pair's first decision, the prefill's first. Each side's
-/// three counts are the shadow decisions that agreed with the live side,
-/// those that named another worker, and every other. The stage decides a
-/// pair once, over its two lists: a count beside any other decision fails
-/// the case.
-fn side_shadows(stage: &WorkerSelectionStage) -> [[u64; 3]; 2] {
+/// sides at the pair's first decision, the prefill's first, under the
+/// binding at `place` of its spec. Each side's three counts are the shadow
+/// decisions that agreed with the live side, those that named another
+/// worker, and every other. The stage decides a pair once, over its two
+/// lists: a count beside any other decision fails the case. The encode
+/// mode's cases read an encode request's pair so too.
+pub(super) fn side_shadows(stage: &WorkerSelectionStage, place: u32) -> [[u64; 3]; 2] {
     let engine = stage.policy_registry.engine().expect("the engine");
     let mut counted = [[0; 3]; 2];
     let _ = engine.shadow_counts(|count| {
         let side = match count.side {
+            _ if count.binding != place => return,
             ShadowSide::Prefill => &mut counted[0],
             ShadowSide::Decode => &mut counted[1],
             other => return assert_eq!(count.count, 0, "{other:?} counts none"),
@@ -456,6 +458,80 @@ fn side_shadows(stage: &WorkerSelectionStage) -> [[u64; 3]; 2] {
     counted
 }
 
+/// A pair stage over two prefills and two decodes of [`MODEL`], under a
+/// spec that splits the model's pairs by the prompt's size: a prompt of
+/// eight token ids or more takes the first `pd-pair` binding, and every
+/// other pair the second. `named` says which of the two names a shadow
+/// for each side, the first then the second. The live profiles and the
+/// shadows' one take their workers in turn.
+fn shadowed_by_size_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let registry = Arc::new(WorkerRegistry::new());
+    register_pd_workers(&registry, MODEL, 2);
+    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let sides = |named: bool| {
+        let shadow = r#","shadow":{"prefill":"twin","decode":"twin"}"#;
+        let shadow = if named { shadow } else { "" };
+        format!(r#""plan":"pd-pair","profiles":{{"prefill":"first","decode":"second"}}{shadow}"#)
+    };
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{"first":{{"pick":"round-robin"}},
+                         "second":{{"pick":"round-robin"}},
+                         "twin":{{"pick":"round-robin"}}}},
+            "bindings":[
+                {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},{long}}},
+                {{"match":{{"model":"*"}},{rest}}}]}}"#,
+        long = sides(named[0]),
+        rest = sides(named[1]),
+    );
+    host(&stage, &text);
+    (stage, registry)
+}
+
+/// Beside a match on the prompt's size, a pair's sides ask the shadows of
+/// the binding its request takes, through the stage, and each word is
+/// counted under that binding's place. Where both bindings name a shadow
+/// for each side, a long prompt's pair and a short prompt's count apart. A
+/// pair of a binding that names none asks none, whichever of the two
+/// names them. A retry states its prompt's size off the plan it kept, and
+/// asks the shadows of the same binding once more. No side's shadow is
+/// counted as skipped.
+#[tokio::test]
+async fn a_pairs_shadows_beside_a_match_are_counted_under_its_own_binding() {
+    let rows = [
+        ([true, true], 8, [1, 0]),
+        ([true, true], 7, [0, 1]),
+        ([true, false], 8, [1, 0]),
+        ([true, false], 7, [0, 0]),
+        ([false, true], 8, [0, 0]),
+        ([false, true], 7, [0, 1]),
+    ];
+    for (named, tokens, asked) in rows {
+        let (stage, registry) = shadowed_by_size_stage(named);
+        let row = format!("{named:?}, {tokens} token ids");
+        let counted = |pairs: u64, what: &str| {
+            for (place, asked) in (0..).zip(asked) {
+                for [agreed, other, rest] in side_shadows(&stage, place) {
+                    let read = (agreed + other, rest);
+                    assert_eq!(read, (asked * pairs, 0), "{row}, {what}, binding {place}");
+                }
+            }
+        };
+        let mut first = pair_ctx(&registry, None, None, false);
+        first.state.preparation = Some(PreparationOutput::Generate {
+            original_text: None,
+            token_ids: vec![7; tokens],
+        });
+        stage.execute(&mut first).await.expect("a pair");
+        counted(1, "the first selection");
+
+        let plan = retained_plan(&vec![7; tokens]);
+        let mut retry = Box::new(first).into_dispatch().expect("the build");
+        stage.reselect(&mut retry, &plan).await.expect("a retry");
+        counted(2, "the retry");
+    }
+}
+
 /// A pair's shadows under a sessions rule are counted by their own word,
 /// through the stage. The first pair of a key finds no pin: each side is
 /// placed by its profile, and its shadow decides by its own stages. The
@@ -467,21 +543,21 @@ fn side_shadows(stage: &WorkerSelectionStage) -> [[u64; 3]; 2] {
 async fn a_pairs_shadows_are_counted_beside_the_sides_its_sessions_rule_places() {
     let (stage, registry) = shadowed_stage();
     let first = placed_pair(&stage, &registry, 3, Some("a")).await;
-    let unpinned = side_shadows(&stage);
+    let unpinned = side_shadows(&stage, 0);
     for [agreed, other, rest] in unpinned {
         assert_eq!((agreed + other, rest), (1, 0), "no pin: {unpinned:?}");
     }
 
     let next = placed_pair(&stage, &registry, 3, Some("a")).await;
     assert_eq!(next, first, "the key's next pair follows its pins");
-    let pinned = side_shadows(&stage);
+    let pinned = side_shadows(&stage, 0);
     for ([agreed, other, rest], [before, others, _]) in pinned.into_iter().zip(unpinned) {
         let grew = (agreed, other, rest) == (before + 1, others, 0);
         assert!(grew, "the pins: {unpinned:?} then {pinned:?}");
     }
 
     placed_pair(&stage, &registry, 3, None).await;
-    let unkeyed = side_shadows(&stage);
+    let unkeyed = side_shadows(&stage, 0);
     for [agreed, other, rest] in unkeyed {
         assert_eq!((agreed + other, rest), (3, 0), "no key: {unkeyed:?}");
     }
