@@ -813,6 +813,267 @@ async fn a_pair_its_controller_refused_takes_no_place_in_the_admission() {
     served.expect("the controller stops clean");
 }
 
+/// The label by which a worker states the prepared-input contract
+/// `contract`.
+fn contract_label(contract: &str) -> (String, String) {
+    use smg_worker::pd::prepared_input::PAIRING_KEY_LABEL;
+
+    (PAIRING_KEY_LABEL.to_owned(), contract.to_owned())
+}
+
+/// [`facts`] of a worker that serves `model` and states the prepared-input
+/// contract `contract`, or none.
+fn contract_facts(url: &str, role: Role, model: &str, contract: Option<&str>) -> WorkerFacts {
+    let mut stated = facts(url, role);
+    stated.models = vec![model.to_owned()];
+    stated.labels.extend(contract.map(contract_label));
+    stated
+}
+
+/// [`hold_here`] for a decode that states the prepared-input contract
+/// `contract`.
+fn hold_decode_stating(router: &PDRouter, url: &str, contract: &str) {
+    let (label, stated) = contract_label(contract);
+    let builder = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new(MODEL))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Http)
+        .health_config(no_health_check())
+        .label(label, stated);
+    let worker: Arc<dyn Worker> = Arc::new(builder.build());
+    worker.set_status(WorkerStatus::Ready);
+    let held = router.worker_registry.register(worker);
+    held.expect("the gateway's registry takes the worker");
+}
+
+/// What one chat through the pair route is answered: the status, the
+/// error's code and message as the client reads them, and the reason the
+/// gateway's own line names where it names another.
+#[derive(Debug, PartialEq)]
+struct Answered {
+    status: StatusCode,
+    code: String,
+    message: String,
+    reason: Option<String>,
+}
+
+/// One chat of `model` through the pair route, its answer read whole
+/// ([`Answered`]).
+async fn answered(router: &PDRouter, model: &str) -> Answered {
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": model,
+        "max_tokens": 50,
+        "messages": [{"role": "user", "content": "hi"}],
+    }))
+    .expect("a chat request");
+    let response = router.route_chat(None, &tenant, Arc::new(chat), model);
+    let response = response.await;
+    let status = response.status();
+    let code = error::extract_error_code_from_response(&response).to_owned();
+    let reason = placement::refusal_reason(&response).map(str::to_owned);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    let body = serde_json::from_slice(&body.expect("the answer's body"));
+    let body: Value = body.unwrap_or_default();
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    Answered {
+        status,
+        code,
+        message: message.to_owned(),
+        reason,
+    }
+}
+
+/// The model of the pin's pair whose two workers state two contracts.
+const TWO_CONTRACTS: &str = "two-contracts";
+
+/// The model of the pin's pair whose prefill alone states a contract.
+const ONE_SIDE: &str = "one-side";
+
+/// A pin, with no red form: under a controller, a pair whose two workers
+/// state different prepared-input contracts never reaches the controller.
+/// The gateway follows its controller's workers with their labels, so its
+/// own pair index reads the contracts and refuses the pair first. The
+/// route asks its controller nothing, and the client reads the index's own
+/// 503, which names the component the two workers differ on. A pair whose
+/// prefill alone states a contract is refused the same way. The gateway's
+/// index held that rule ahead of its controller, so the pin stands under a
+/// controller that compares no contract too.
+///
+/// One contract on both sides pairs as before: the controller places that
+/// pair, and its chat is answered by its workers. The controller holds the
+/// three pairs under three models, and the decodes of the two refused
+/// pairs are sent nothing.
+#[tokio::test]
+async fn pinned_a_pair_of_two_contracts_is_refused_by_the_gateways_own_index_under_a_controller() {
+    let document = PolicySpec::pair_presets("round_robin", "round_robin");
+    let document = document.expect("the pair presets");
+    let (controller, [address, control], _file) = controller_holding(&document).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        // A prefill that states the contract `a` under each model, and a
+        // decode that states `a`, `b` or none.
+        let pairs = [
+            (MODEL, Some("a")),
+            (TWO_CONTRACTS, Some("b")),
+            (ONE_SIDE, None),
+        ];
+        let mut decodes = Vec::new();
+        for (model, contract) in pairs {
+            let (prefill, _) = spawn_recording_stub("{}").await;
+            let (decode, sent) = spawn_recording_stub("{}").await;
+            let prefill = contract_facts(&prefill, Role::Prefill, model, Some("a"));
+            tell(&holder, &store, prefill);
+            let stated = contract_facts(&decode, Role::Decode, model, contract);
+            tell(&holder, &store, stated);
+            decodes.push((decode, sent));
+        }
+        let (app, router) = gateway_following(address).await;
+        let follows = || {
+            let held = app.worker_registry.get_all();
+            held.len() == 6 && held.iter().all(|worker| worker.is_healthy())
+        };
+        until("the six workers the controller told", follows).await;
+        let filed_under = gateway_at(control).await;
+        let booked = || store.live(filed_under);
+
+        // One contract on both sides: the controller places the pair. A
+        // selection whose answer came late is the gateway's own, and is
+        // passed over.
+        let placed = tokio::time::timeout(WITHIN, async {
+            loop {
+                match placed_by_the_controller(&router, &booked).await {
+                    Some(named) => break named,
+                    None => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        });
+        let placed = placed.await.expect("the controller places the pair");
+        assert_eq!(placed, decodes[0].0, "the decode of the prefill's contract");
+        assert_eq!(answered(&router, MODEL).await.status, StatusCode::OK);
+
+        let asking = asking(&router);
+        for model in [TWO_CONTRACTS, ONE_SIDE] {
+            let pairs = router.pd_pairs(model);
+            assert!(!pairs.can_pair(), "{model}: the index pairs nobody");
+            let (inputs, stated) = (PlacementInputs::default(), placement::Stated::nothing());
+            let asked = router.ask_pd_pair(&asking, model, inputs, stated);
+            assert!(asked.is_none(), "{model}: the controller is asked nothing");
+            let read = answered(&router, model).await;
+            let refused = (read.status, read.code.as_str());
+            let incompatible = (StatusCode::SERVICE_UNAVAILABLE, "no_compatible_pd_pair");
+            assert_eq!(refused, incompatible, "{model}");
+            let names = read.message.contains("prepared_input");
+            assert!(names, "{model}: {}", read.message);
+        }
+        let sent = (chats(&decodes[1].1), chats(&decodes[2].1));
+        assert_eq!(sent, (0, 0), "a refused pair's decode is sent nothing");
+        assert!(stands(&app), "the session stood throughout");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// Where the gateway's own index pairs and its controller's lists do not,
+/// the client reads the controller's refusal, and that answer names no
+/// contract. The controller was told a prefill that states the contract `a`
+/// and a decode that states `b`: it pairs the two no more, in any pairing
+/// mode. The gateway holds one more decode, which states `a` and which its
+/// controller was never told. So its own index pairs the prefill with that
+/// decode, and the route asks its controller. The controller sheds the pair
+/// for want of a partner, and its word is the request's answer: the client
+/// reads the 503 of a decode side with no worker open, and the gateway's
+/// line says that its controller shed the pair. Neither names a contract,
+/// and neither names the stage that found no partner: a gateway reads that
+/// stage of its controller's under the one name `controller`.
+///
+/// A gateway under a controller registers no worker of its own. So in a
+/// fleet this state is a window: the controller's list lost the decode of
+/// the prefill's contract, or a contract was written again there, and the
+/// gateway has not followed the change yet. The case makes the window
+/// stand by a decode registered at the gateway alone.
+///
+/// A controller that compares no contract answers the two workers it was
+/// told as a pair. The gateway's own classes let no such pair through, its
+/// own engine places the prefill with the decode it holds, and no chat is
+/// refused: the wait for the refusal runs out there. A pair whose answer
+/// came behind the route's wait is the gateway's own too, so the case asks
+/// until one chat is refused. The decode of the other contract is sent
+/// nothing throughout.
+#[tokio::test]
+async fn a_pair_its_controller_cannot_partner_is_refused_with_no_word_of_a_contract() {
+    let document = PolicySpec::pair_presets("round_robin", "round_robin");
+    let document = document.expect("the pair presets");
+    let (controller, [address, _], _file) = controller_holding(&document).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (prefill, _) = spawn_recording_stub("{}").await;
+        let (other, other_sent) = spawn_recording_stub("{}").await;
+        let (alone, _) = spawn_recording_stub("{}").await;
+        let prefill = contract_facts(&prefill, Role::Prefill, MODEL, Some("a"));
+        tell(&holder, &store, prefill);
+        let other = contract_facts(&other, Role::Decode, MODEL, Some("b"));
+        tell(&holder, &store, other);
+        let (app, router) = pair_gateway(Some(address)).await;
+        let follows = || {
+            let held = app.worker_registry.get_all();
+            held.len() == 2 && held.iter().all(|worker| worker.is_healthy())
+        };
+        until("the two workers the controller told", follows).await;
+        until("the session with the controller", || stands(&app)).await;
+        let pairs = || router.pd_pairs(MODEL).can_pair();
+        assert!(!pairs(), "the two contracts pair nowhere");
+        hold_decode_stating(&router, &alone, "a");
+        assert!(pairs(), "the gateway's own pair");
+
+        let refused = tokio::time::timeout(WITHIN, async {
+            loop {
+                let read = answered(&router, MODEL).await;
+                if read.status != StatusCode::OK {
+                    break read;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let refused = refused
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the controller's refusal"));
+        let words = Answered {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: placement::NO_AVAILABLE_WORKERS_CODE.to_owned(),
+            message: "No available servers: No available decode workers (all circuits open or \
+                      unhealthy)"
+                .to_owned(),
+            reason: Some(
+                "Grand Central shed the pair under controller, answered for its decode side"
+                    .to_owned(),
+            ),
+        };
+        assert_eq!(refused, words, "the controller's word, with no contract");
+        let sent = chats(&other_sent);
+        assert_eq!(sent, 0, "the decode of the other contract is sent nothing");
+        assert!(stands(&app), "the session stood throughout");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
 /// The controller hears the release of a decode call's answer that is not
 /// placed. A controller's pair under a spec that picks the decode after its
 /// prefill, its prefill's send said: the first half of the route's call is
