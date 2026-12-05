@@ -110,6 +110,7 @@ It refuses to start on any of these, and names the field:
 | A `match.priority` range that holds none of the bands 200, 100, 0 and -100 | No request is in such a range. |
 | A spec that reads a priority band, where the gateway cannot read its priority scheduler's settings | The gateway cannot tell a request's band. |
 | An admission in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
+| A profile whose name begins with `audit/` | A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-audit). |
 
 The table is not the whole list.
 For a field's own rules, see [the policy spec's page](policy-spec.md).
