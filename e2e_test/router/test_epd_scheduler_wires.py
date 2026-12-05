@@ -39,6 +39,7 @@ import httpx
 import pytest
 from fixtures.mock_answers import class_workers
 from infra.constants import WorkerType
+from infra.streams import collect_streamed_chat
 
 # The mock engine reads this model's tokenizer and chat template; an image
 # turn needs a template with an image placeholder, so the model is the
@@ -164,6 +165,51 @@ class _EncodePrefillDecodeTurns:
         assert response.usage is not None and response.usage.prompt_tokens > 0
         assert _encodes_served() == encoded_before + 1, (
             "the encode worker served the image turn's encode side"
+        )
+
+    def test_a_streamed_image_turn_runs_through_the_encoder(self, setup_backend, mock_answers):
+        """A streamed image turn goes the image turn's way: the encode
+        worker's count of encode requests rises by one, and the stream joins
+        to the decode side's scripted answer, ends on a stop and closes with
+        a usage chunk.
+
+        The decode worker is held as for the image turn. The thread reads
+        the stream to its end: the client returns the stream once the
+        gateway's response headers arrive, which may come ahead of any
+        decode chunk, so a bare create would end the turn early."""
+        _backend, model, client, _gateway = setup_backend
+        encoded_before = _encodes_served()
+        mock_answers.enqueue(_IMAGE_ANSWER)
+        decode = _class_worker(WorkerType.DECODE)
+
+        def streamed_turn():
+            return collect_streamed_chat(
+                client.chat.completions.create(
+                    model=model,
+                    messages=_IMAGE_QUESTION,
+                    max_tokens=64,
+                    temperature=0,
+                    stream=True,
+                    stream_options={"include_usage": True},
+                )
+            )
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            _engine_hook(decode, "pause")
+            try:
+                turn = pool.submit(streamed_turn)
+                _wait_for_encodes(encoded_before + 1, turn)
+                held = not turn.done()
+            finally:
+                _engine_hook(decode, "resume")
+            streamed = turn.result()
+        assert held, "the paused decode side answered before the encode was counted"
+        assert streamed.content == _IMAGE_ANSWER
+        assert streamed.finish_reason == "stop"
+        usage = streamed.chunks[-1].usage
+        assert usage is not None and usage.prompt_tokens > 0 and usage.completion_tokens > 0
+        assert _encodes_served() == encoded_before + 1, (
+            "the encode worker served the streamed image turn's encode side"
         )
 
 
