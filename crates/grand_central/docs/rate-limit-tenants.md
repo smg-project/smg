@@ -15,7 +15,7 @@ Its [Admissions](policy-spec.md#admissions) section covers the other half of an 
 1. An admission lists up to four limits, and a binding names the admission.
 2. Each limit is a budget for a minute: a count of requests, a count of tokens, or both.
 3. A limit counts for each tenant, or for the admission as a whole.
-4. Each request is charged once, the first time a worker is sought for it; the gateway's own retry of it on another worker is not charged again.
+4. Each request is charged once, the first time a worker is sought for it; the gateway's own retry of it is not charged again.
 5. A request over an enforced budget is refused at once, with the time after which a retry can pass.
 6. Under `log-only`, the default mode, the limit counts what it would refuse, and refuses nothing.
 
@@ -30,7 +30,7 @@ The two differ like this:
 | What it protects | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
 | Whose number | The pool's, against what its workers report. | Yours: no report moves it. |
 | A request over it | Waits, where its priority is one that may wait. | Is refused, with the time to try again. |
-| What frees it | Work that ends, once a report says so. | Time alone: the whole budget refills in a minute. |
+| What frees it | Work that ends, once a report says so. | Time: the whole budget refills in a minute. Where a request's end corrects its count of tokens, it can give some back. |
 | Counted over | One model's pool. | Every model that the admission's bindings match. |
 
 ## A worked example
@@ -88,8 +88,8 @@ That tenant is then counted in the other admission alone: it leaves this one's l
 
 - Each budget is a bucket: it starts full, a charge takes from it, and it refills evenly, the whole amount in a minute.
 - A request takes one request from the budget, and the tokens of its body as the gateway counts them: an estimate on HTTP, the exact count on gRPC.
-- A request with no token count is charged one request and no token.
-- These charge nothing more: the gateway's own retry on another worker, the turn of a request that waited, the decode side of a [prefill-decode pair](policy-spec.md#prefill-and-decode), and a [shadow profile](policy-spec.md#a-shadow-profile)'s decision.
+- A request with no token count is charged one request, and no token the first time a worker is sought for it.
+- These charge nothing more: the gateway's own retry, the turn of a request that waited, the decode side of a [prefill-decode pair](policy-spec.md#prefill-and-decode), and a [shadow profile](policy-spec.md#a-shadow-profile)'s decision.
 - A request that an enforced limit refuses charges no limit.
 - A request that is refused later, by the hold or a profile, keeps its charge.
 - A request with no tenant passes a limit `by: tenant` uncounted.
@@ -98,9 +98,14 @@ A limit counts 65,536 tenants at most.
 Past that, a new tenant passes the limit uncounted, until another tenant's budget has refilled and its counter is dropped.
 A limit `by: admission` still bounds them all.
 
-Today a budget of tokens counts prompt tokens.
-The output's tokens are not charged yet.
+A budget of tokens charges a request's prompt the first time a worker is sought for it.
+A gateway that decides by itself corrects the charge when the request succeeds: it adds the answer's tokens and uses the prompt's true count, where the end states them.
+A request that a controller decides is charged its prompt alone: its output is not charged yet.
 [The rate limit's design](rate-limit.md#build-order) lists what is built and what is not.
+
+Some requests are never given tokens back by that correction, and still pay what they used beyond their stated size.
+A request that the gateway retried is one, and a request that waited in the hold across a change of the spec is another.
+[The design's counter](rate-limit.md#the-counter) names each.
 
 ## The order of one decision
 
@@ -168,6 +173,7 @@ Set the admission's `share` to one over the number of gateways, or together they
 Under a controller, the controller counts once for every gateway, and reads no `share`.
 A gateway there still decides some requests by itself, for example when the controller gives no answer within 5 ms or answers `Busy`.
 It counts those requests itself, by `share`, so set `share` there too.
+A request that an enforced hold covers waits on a ticket instead, and the gateway asks again.
 The last table of this page says what a change of the controller's leader does.
 
 ## Try a limit first in `log-only`
@@ -203,4 +209,4 @@ When `would-refuse` counts the requests you mean to refuse, write `mode: enforce
 | A tenant spends a minute's budget in one burst. | That is allowed; a pressure line of the same admission still protects the pool. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key; a limit `by: admission` bounds them together. |
 | A controller gives no answer. | Each gateway limits alone, by `share`; at a `share` of 1, each hands out a whole budget. |
-| The controller changes leader. | A tenant can spend two budgets in that minute: the new leader does not have the old leader's counts. |
+| The controller changes leader. | A tenant can spend three budgets in that minute: the old leader's, the gateways' own by `share`, and the new leader's full one. |

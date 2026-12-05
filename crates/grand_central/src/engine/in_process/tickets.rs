@@ -558,6 +558,9 @@ struct Ticket {
     stands: Stands,
     /// When it was issued: its wait runs from here.
     issued: Instant,
+    /// The number of the document it was issued under ([`Rooms::number`]):
+    /// that document's limits charged its request.
+    under: u64,
     /// Its end was counted while it stayed on file: at the close, or where
     /// a later document held it no more. No later end of it counts.
     counted: bool,
@@ -979,6 +982,7 @@ impl Tickets {
                 gateway: asked.gateway,
                 stands: Stands::Waiting,
                 issued: now,
+                under: rooms.number(),
                 counted: false,
                 waiter,
             },
@@ -1012,12 +1016,22 @@ impl Tickets {
     /// that had its turn behind an apply that names its admission otherwise
     /// is held by no admission again, and is charged by none again.
     pub(crate) fn turned_for(&self, id: u64, model: &str, pools: u8) -> bool {
+        self.turned_under(id, model, pools).is_some()
+    }
+
+    /// [`Self::turned_for`], answered by the number of the document that
+    /// issued the ticket ([`Rooms::number`]): the limits of that document
+    /// charged its request. The limits' step that keeps the word of a
+    /// charge asks it. A turn under the document that issued the ticket
+    /// is trued up both ways, and a turn behind a pushed document takes
+    /// alone: a limit may have begun to count tokens since the charge.
+    pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
         let file = self.file.lock();
-        file.tickets.get(&id).is_some_and(|ticket| {
-            matches!(ticket.stands, Stands::Turned(..))
-                && *ticket.model == *model
-                && ticket.pools == pools
-        })
+        let ticket = file.tickets.get(&id)?;
+        let own = matches!(ticket.stands, Stands::Turned(..))
+            && *ticket.model == *model
+            && ticket.pools == pools;
+        own.then_some(ticket.under)
     }
 
     /// Whether ticket `id` is the own ticket of a request that `gateway`

@@ -44,6 +44,7 @@ use crate::{
 
 mod drawn;
 mod enforced;
+mod trued;
 
 /// The prompt of each request of these cases: four token ids.
 const PROMPT: [u32; 4] = [7; 4];
@@ -758,11 +759,15 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
 /// And so it is beside a place whose stage takes a word on a lease: the
 /// pick then goes on as a pick of no limit does there, and no request is
 /// made for it.
+///
+/// The limits state requests alone. Under a limit of tokens the place's
+/// request takes its whole decision and a lease, whose end trues it up
+/// (`limits/trued.rs`).
 #[test]
 fn a_plain_request_under_a_limit_alone_is_picked_and_charged() {
     let limits = json!([
         { "by": "admission", "requests_per_minute": 600 },
-        { "by": "tenant", "tokens_per_minute": 600 },
+        { "by": "tenant", "requests_per_minute": 600 },
     ]);
     let alone = limiting(stock("round_robin"), 1, limits.clone());
     picked_and_charged(&alone, SingleFirst::Place);

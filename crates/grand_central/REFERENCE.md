@@ -241,7 +241,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The standalone service charges a request at the ask it decides, by the size the ask states of the request's body.
   It counts each limit's whole amount, once for every gateway, and reads no `share`.
   A gateway under it still counts what it decides alone, by its `share`.
-  No limit counts a response's tokens yet.
+  A limit of tokens counts a response's tokens where a host decides the request in its own process: the request's end settles them, with the prompt's true count.
+  No limit counts the response of a request that the standalone service decides yet.
   A document lists an admission's limits under `limits`, and each is checked for its shape.
   The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).

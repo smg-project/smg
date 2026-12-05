@@ -456,10 +456,11 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - `smg_policy_admission_limit_requests_total{admission,limit,result}` counts the requests at their first decision by a limit's answer.
   `result` is `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
   A limit in `enforce` counts `refused` for a request that it keeps out, and a limit in `log-only` counts `would-refuse`.
+  An end that trues a request up counts no answer.
 
 - `smg_policy_admission_limit_counters{admission,limit}` is the counters the limit holds now.
   A limit by admission holds one.
-  A limit by tenant holds one for each tenant whose budget is not full again, a minute behind its last charge at the most.
+  A limit by tenant holds one for each tenant whose budget is not full again: it spent within the last minute, or an end left it in debt.
 
 - `admission` is the admission's name.
   `band` is `200`, `100`, `0`, `-100` or `other`.
