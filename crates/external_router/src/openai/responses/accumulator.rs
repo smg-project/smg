@@ -76,6 +76,19 @@ impl StreamingResponseAccumulator {
         self.record_event(event_name, Cow::Borrowed(parsed));
     }
 
+    /// Whether the accumulator keeps anything of an event of this kind (the
+    /// name its event line gives, else its payload's type); an event of any
+    /// other kind leaves it as it was.
+    pub(super) fn keeps(event_type: &str) -> bool {
+        matches!(
+            event_type,
+            ResponseEvent::CREATED
+                | ResponseEvent::COMPLETED
+                | OutputItemEvent::DONE
+                | "response.error"
+        )
+    }
+
     /// Consume the accumulator and produce the best-effort final response value.
     pub fn into_final_response(mut self) -> Option<Value> {
         if let Some(mut response) = self.completed_response.take() {

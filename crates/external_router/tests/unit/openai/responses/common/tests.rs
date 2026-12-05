@@ -246,3 +246,50 @@ fn a_blank_line_cut_across_two_chunks_still_ends_its_block() {
     assert_eq!(reader.next_block(), Some("data: b"));
     assert!(reader.next_block().is_none());
 }
+
+/// The type read takes a plain `type` and nothing else of the payload, and
+/// leaves to the whole parse what it cannot settle.
+#[test]
+fn the_type_read_settles_a_plain_type_and_leaves_the_rest_to_the_parse() {
+    let nested = r#"{"type":"response.output_item.done","item":{"content":[{"text":"a"}]}}"#;
+    assert_eq!(
+        read_event_type(nested).ok(),
+        Some(Some("response.output_item.done"))
+    );
+    assert_eq!(read_event_type(r#"{"delta":"a"}"#).ok(), Some(None));
+    assert_eq!(read_event_type(r#"{"type":null}"#).ok(), Some(None));
+    for unsettled in [
+        "not json",
+        r#"{"type":5}"#,
+        r#"{"type":"a","type":"b"}"#,
+        r#"{"type":"response\u002ecreated"}"#,
+    ] {
+        assert!(read_event_type(unsettled).is_err(), "{unsettled}");
+    }
+}
+
+/// A payload the whole parse refuses only past its type is settled by the
+/// type read, which skips the other values without the parse's checks: a
+/// value nested past the depth limit, a number out of range, a lone surrogate.
+#[test]
+fn the_type_read_settles_what_the_parse_refuses_past_the_type() {
+    for payload in [
+        format!(
+            r#"{{"type":"response.output_text.delta","delta":{}{}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        ),
+        r#"{"type":"response.output_text.delta","delta":1e400}"#.to_string(),
+        r#"{"type":"response.output_text.delta","delta":"\ud800"}"#.to_string(),
+    ] {
+        assert_eq!(
+            read_event_type(&payload).ok(),
+            Some(Some("response.output_text.delta")),
+            "{payload}"
+        );
+        assert!(
+            serde_json::from_str::<Value>(&payload).is_err(),
+            "{payload}"
+        );
+    }
+}

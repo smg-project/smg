@@ -143,7 +143,23 @@ pub(super) fn rewrite_streaming_block(
     let mut parsed: Value = serde_json::from_str(&data)
         .map_err(|e| warn!("Failed to parse streaming JSON payload: {}", e))
         .ok()?;
+    rewrite_parsed_block(
+        trimmed,
+        &mut parsed,
+        original_body,
+        original_previous_response_id,
+    )
+}
 
+/// [`rewrite_streaming_block`] past its parse: `parsed` is the data payload of
+/// the trimmed block `trimmed`, and a rewritten lifecycle event is left
+/// rewritten in it.
+pub(super) fn rewrite_parsed_block(
+    trimmed: &str,
+    parsed: &mut Value,
+    original_body: &ResponsesRequest,
+    original_previous_response_id: Option<&str>,
+) -> Option<String> {
     let event_type = parsed
         .get("type")
         .and_then(|v| v.as_str())
@@ -186,7 +202,7 @@ pub(super) fn rewrite_streaming_block(
         return None;
     }
 
-    let new_payload = serde_json::to_string(&parsed)
+    let new_payload = serde_json::to_string(&*parsed)
         .map_err(|e| warn!("Failed to serialize modified streaming payload: {}", e))
         .ok()?;
 
