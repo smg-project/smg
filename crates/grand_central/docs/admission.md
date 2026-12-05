@@ -1526,11 +1526,14 @@ Log lines come at an edge, and none at a request:
   That count frees each side on another thread.
 
 - **Those counts are older than that lock.**
-  It adds two atomic steps to an end for each count of sends, and no cell is counted again yet.
+  It adds two atomic steps to an end for each count of sends.
 
-- **A send and an end under a line read one word more of the worker's row**, for each count of sends: whether a copy took that row.
-  That is one load and one compare, and no cell is counted again yet.
-  A spec with no line runs none of it.
+- **A send and an end under a line test each tally of sends**: whether a push took a copy of it.
+  They read one mark of the tally, and the mark of the worker's row only where a copy was taken.
+
+- **That test costs** a single request 27.8 to 36.0 instructions under a held line, and a pair 39.6 to 63.7.
+  A spec with no line runs none of it: all 24 cells read level.
+  No cell counts a send or an end that is handed on to a copy.
 
 - **The scheduler's words, as proposed.**
   A held band's request reads its entry's limit where it read the line's.
