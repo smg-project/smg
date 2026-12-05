@@ -216,7 +216,7 @@ A gateway's own engine charges the requests that the gateway decides by itself.
 The spec's `share` is the part of each budget that one gateway may hand out by itself.
 The controller ignores `share`: its budget is the limit's full amount.
 So set `share` to one over the number of gateways.
-A caller can then spend two budgets at most: the controller's, and the gateways' together.
+A caller can then spend at most two budgets, the controller's and the gateways' together, or three in the minute of a leader's change: the new leader's counters start full.
 A request can be charged twice, at the controller and at its gateway, when its answer came late or went unused.
 
 [Several gateways](rate-limit-tenants.md#several-gateways) has the rules next to a worked spec, and [the rate limit](rate-limit.md) is the design.
@@ -256,3 +256,4 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
+| Name the amount in a rate limit's refusal | A 429 that the controller decides names none. A gateway names `requests` or `tokens` in the message for a request that it decides by itself. |

@@ -140,7 +140,7 @@ use crate::{
     },
     engine::{
         decision::{
-            Decision, PairSide, Pick, ShedReason, Target, ADMISSION, ADMISSION_CLOSED,
+            Decision, LimitAmount, PairSide, Pick, ShedReason, Target, ADMISSION, ADMISSION_CLOSED,
             ADMISSION_LIMIT, ADMITS, BINDING, BUDGET, ENCODE_ITEMS, MAX_TARGETS, PROFILE_OVERRIDE,
             TARGET_WORKER,
         },
@@ -742,6 +742,12 @@ pub struct PlaceRequest<'a> {
     /// the ticket, not the wait it was issued
     /// ([`RequestHold::stated`](super::request_hold::RequestHold::stated)).
     pub ticket: Option<Ticket>,
+    /// The cell the host lends for the amount that a limit's refusal of
+    /// the request's placing call names ([`Self::refusal_amount`]). The
+    /// call writes there at such a refusal alone, so a request that no
+    /// limit refuses pays nothing for it. `None`, as a request is made:
+    /// the call then writes the amount nowhere, and the host reads none.
+    pub refusal_amount_kept: Option<&'a Cell<Option<LimitAmount>>>,
 }
 
 impl<'a> PlaceRequest<'a> {
@@ -780,7 +786,27 @@ impl<'a> PlaceRequest<'a> {
             admits: None,
             admits_kept: None,
             ticket: None,
+            refusal_amount_kept: None,
         }
+    }
+
+    /// The amount that the refusal of this request's placing call names,
+    /// read in the cell the host lent ([`Self::refusal_amount_kept`]): the
+    /// first with no room. `None` where no limit refused the call, and
+    /// where the host lent no cell.
+    ///
+    /// A caller reads it beside the call's typed refusal, where that says
+    /// a limit's ([`Unplaced::refusal`], [`Refusal::Limit`]): the refusal
+    /// has no field for it. The order is the one a limit tests its
+    /// amounts in ([`LimitAmount`]), over every limit that refused.
+    ///
+    /// The call writes the cell at a limit's refusal alone, and nothing
+    /// clears it: a cell lent to a later call keeps the amount until a
+    /// limit refuses again. `None` too for a refusal that a controller
+    /// made: the protocol's message has no field for the amount.
+    #[must_use]
+    pub fn refusal_amount(&self) -> Option<LimitAmount> {
+        self.refusal_amount_kept.and_then(Cell::get)
     }
 
     /// The phase the request is decided at: a pair is asked at its
@@ -2520,6 +2546,19 @@ impl Made<'_, '_> {
     /// cannot name.
     pub(super) fn arrived(&self) -> bool {
         self.request.ticket.is_none() && !self.request.asked_again
+    }
+
+    /// Writes `amount` in the cell that the call's request lends, as the
+    /// amount that a limit's refusal of it names
+    /// ([`PlaceRequest::refusal_amount_kept`]). The limits' step says it where
+    /// it refuses a made request
+    /// ([`admitted::charge`](super::admitted::charge)). A request that the
+    /// step refuses ahead of a making takes the amount from the step's
+    /// shed ([`names_amount`]).
+    pub(super) fn refused_for(&self, amount: Option<LimitAmount>) {
+        if let Some(kept) = self.request.refusal_amount_kept {
+            kept.set(amount);
+        }
     }
 
     /// Whether the call sends to the worker at `place` of `list`, one
@@ -4415,6 +4454,7 @@ fn charged_ahead(
             let refused = super::admitted::charge(engine, &facts, size, FIRST, None, None, now);
             if let Some(refused) = refused {
                 // The limit's shed, as a whole decision answers it.
+                names_amount(request, &refused);
                 return Ok(picked(&refused).map(|_| Charged::Nobody));
             }
         }
@@ -4422,6 +4462,17 @@ fn charged_ahead(
         Ok(Ok(pick.map_or(Charged::Nobody, Charged::Picked)))
     });
     charged.map_err(Unplaced::Refused)?
+}
+
+/// Writes in the cell that `request` lends the amount that `refused`
+/// names, a limit's shed ([`PlaceRequest::refusal_amount_kept`]): the word of a
+/// request that the limits' step refused ahead of a making. No made
+/// request stood there for the step to write the amount by
+/// ([`Made::refused_for`]), and the shed it answered carries it.
+fn names_amount(request: &PlaceRequest<'_>, refused: &Decision) {
+    if let (Some(kept), Decision::Shed(shed)) = (request.refusal_amount_kept, refused) {
+        kept.set(shed.amount);
+    }
 }
 
 /// The charge of a call's plain request at a place whose draw is charged,
@@ -4476,6 +4527,7 @@ fn charge_ahead_of_draw(
         let refused = super::admitted::charge(engine, facts, size, FIRST, None, None, now);
         if let Some(refused) = refused {
             // The limit's shed, as a whole decision answers it.
+            names_amount(request, &refused);
             if let Err(shed) = picked(&refused) {
                 return ChargedDraw::Refused((Err(shed), profile, now));
             }

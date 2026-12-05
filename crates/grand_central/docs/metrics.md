@@ -232,7 +232,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_cache_aware_prefix_margin_held_total` | — | Open. An embedded successor requires the scorer to report whether the margin held without an extra read. Otherwise the counter ends with classic routing. |
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
-| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_line_use_ratio{admission,model,line}`, `smg_policy_admission_line_workers{admission,model,line}`, `smg_policy_admission_limit_requests_total{admission,limit,result}`, `smg_policy_admission_limit_counters{admission,limit}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
+| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_line_use_ratio{admission,model,line}`, `smg_policy_admission_line_workers{admission,model,line}`, `smg_policy_admission_limit_requests_total{admission,limit,result,amount}`, `smg_policy_admission_limit_counters{admission,limit}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
 | — | — | Planned additions. Embedded writers are pending for `smg_policy_leases{kind,state}`, `smg_policy_spec_generation`, and `smg_policy_spec_apply_total{result}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
@@ -456,10 +456,14 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - The controller counts that request once a frame: the ticket keeps the first ask, and a new frame leaves where that ask ends with nothing decided.
   So one request may show on two pages: `held` on its gateway's, and by its controller's answer on the controller's.
 
-- `smg_policy_admission_limit_requests_total{admission,limit,result}` counts the requests at their first decision by a limit's answer.
+- `smg_policy_admission_limit_requests_total{admission,limit,result,amount}` counts the requests at their first decision by a limit's answer.
   `result` is `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
   A limit in `enforce` counts `refused` for a request that it keeps out, and a limit in `log-only` counts `would-refuse`.
   An end that trues a request up counts no answer.
+
+- `amount` names the first amount that had no room, `requests` or `tokens`, under `refused` and `would-refuse`.
+  Each of those two results has a row for each amount that the limit states or has counted, and their sum is the result's count.
+  Any other result's row bears no label.
 
 - `smg_policy_admission_limit_counters{admission,limit}` is the counters the limit holds now.
   A limit by admission holds one.

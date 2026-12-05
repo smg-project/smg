@@ -292,7 +292,7 @@ fn a_limit_under_log_only_counts_an_encode_request_and_places_it() {
         let mut counts = [0; 5];
         admitted
             .expect("an admission is on")
-            .limit_counts(|_, _, of_the_limit, _| counts = of_the_limit);
+            .limit_counts(|_, _, of_the_limit| counts = of_the_limit.results);
         (counts[0], counts[2])
     };
     place(Some(item));

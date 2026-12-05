@@ -462,7 +462,7 @@ fn a_pair_the_hold_refused_is_answered_for_no_side() {
         ),
     ] {
         let PairFailure { role, verdict } = *pair_unplaced(
-            &registry, &policies, MODEL, &pairs, None, &inputs, &refused, None, None,
+            &registry, &policies, MODEL, &pairs, None, &inputs, &refused, None, None, None,
         );
         assert_eq!(role, WorkerRole::Single);
         let PlacementFailure::Refused(answer) = verdict else {

@@ -4795,11 +4795,27 @@ pub(crate) fn counted_here(app: &AppContext, result: &str) -> Option<u64> {
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
     engine.render_series(&mut page);
+    limit_rows(&page, result)
+}
+
+/// The sum of the rows that `page` tells of the one limit of the admission
+/// `batch` under `result`, and `None` where it tells none. Under `refused`
+/// and `would-refuse` the series holds a row for each amount that the
+/// limit states.
+fn limit_rows(page: &str, result: &str) -> Option<u64> {
     let row = format!(
-        r#"smg_policy_admission_limit_requests_total{{admission="batch",limit="0",result="{result}"}} "#
+        r#"smg_policy_admission_limit_requests_total{{admission="batch",limit="0",result="{result}""#
     );
-    let count = page.lines().find_map(|line| line.strip_prefix(&row))?;
-    Some(count.parse().expect("a count"))
+    let count = |line: &str| -> u64 {
+        let (_, count) = line.rsplit_once(' ').expect("a row's count");
+        count.parse().expect("a count")
+    };
+    let mut rows = page
+        .lines()
+        .filter(|line| line.starts_with(&row))
+        .peekable();
+    rows.peek()?;
+    Some(rows.map(count).sum())
 }
 
 /// The requests that the one limit of a controller's admission `batch`
@@ -4816,11 +4832,7 @@ pub(crate) async fn limit_counted(admin: SocketAddr, result: &str) -> u64 {
         .get(format!("http://{admin}/metrics"));
     let page = page.send().await.expect("the admin listener answers");
     let page = page.text().await.expect("the page's text");
-    let row = format!(
-        r#"smg_policy_admission_limit_requests_total{{admission="batch",limit="0",result="{result}"}} "#
-    );
-    let count = page.lines().find_map(|line| line.strip_prefix(&row));
-    count.map_or(0, |count| count.parse().expect("a count"))
+    limit_rows(&page, result).unwrap_or(0)
 }
 
 /// What a refusal says: its status, its code and its `Retry-After`.

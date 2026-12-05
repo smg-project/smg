@@ -20,9 +20,9 @@ use super::*;
 use crate::{
     document::spec::{Admission, BindingAdmission, Bounds},
     engine::{
-        decision::{ADMISSION, ADMISSION_CLOSED},
+        decision::{LimitAmount, ADMISSION, ADMISSION_CLOSED},
         framework::admission::edges::tests::logged,
-        RequestHold,
+        Refusal, RequestHold,
     },
     service::proto::controller_frame,
     tracking::lease::{LeaseId, ReleaseReason, DISPATCH_TTL},
@@ -2839,4 +2839,58 @@ async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted
     assert_eq!(counted(&host), arrived, "a new arrival's pass");
     drop((first, second, third, fourth));
     assert!(silent(&mut peer), "a placement let go tells nothing");
+}
+
+/// A limit's refusal names its amount in the cell the host lent, where
+/// the host's own engine decides a request under a number of the mint.
+/// The engine is handed a request made for that number, which lends the
+/// host's cell as the host's own does: the host reads the amount beside
+/// the typed refusal, as it does for any request it placed itself.
+#[tokio::test(start_paused = true)]
+async fn a_limits_refusal_under_a_number_of_the_mint_names_its_amount_in_the_hosts_cell() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    // One request a minute, enforced: the first arrival takes it.
+    let mut limited = admitting("enforce");
+    let limit = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
+    let batch = limited.admissions.get_mut("batch").expect("the admission");
+    batch.limits = serde_json::from_value(limit).expect("a limit");
+    let host = Host::of(holds(limited), 2, &peer);
+    // One cell of the host's, lent on every request it makes.
+    let kept = Cell::new(None);
+    let lending = || PlaceRequest {
+        refusal_amount_kept: Some(&kept),
+        ..host.request()
+    };
+    let request = lending();
+    let stating = |ticket: Ticket| PlaceRequest {
+        ticket: Some(ticket),
+        ..lending()
+    };
+    let first = host
+        .engine
+        .place(&request)
+        .expect("the limit's one request");
+    assert_eq!(request.refusal_amount(), None, "no limit refused it");
+
+    // The host's own ticket, then its controller's queue in that place.
+    let again = stating(own_ticket(&host, &mut peer, &request).await);
+    let (_, asked) = host.asked(&mut peer, &again, queued(TICKET)).await;
+    let again = stating(kept_by(asked.place(&again)));
+    // Under a wait of zero nothing is asked: the host's own engine decides
+    // the request under a number of the mint, and its limit has no room.
+    let unasked = host
+        .engine
+        .place_asked(&host.link, &host.objects, &again, Duration::ZERO);
+    let asked = unasked.await;
+    let refused = asked.place(&again).map(drop).expect_err("no room");
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+    let refusal = refused.refusal();
+    assert!(
+        matches!(refusal, Some(Refusal::Limit { .. })),
+        "{refusal:?}"
+    );
+    assert_eq!(again.refusal_amount(), Some(LimitAmount::Requests));
+    drop(first);
+    assert!(silent(&mut peer), "a refusal tells its controller nothing");
 }

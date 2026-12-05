@@ -86,6 +86,7 @@ fn shadow_kind_compares_the_outcome_and_first_target() {
         emptied_by: "healthy",
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: Trace::default(),
     });
@@ -114,6 +115,7 @@ fn shadow_kind_compares_the_outcome_and_first_target() {
                 emptied_by: "not-overloaded",
                 retry_after_secs: 3,
                 wait_allowed: false,
+                amount: None,
                 side: None,
                 trace: Trace::default(),
             }),
@@ -179,6 +181,7 @@ fn the_side_of_a_pair_costs_the_refusal_no_byte() {
         emptied_by: "healthy",
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: Trace::default(),
     });
@@ -186,6 +189,29 @@ fn the_side_of_a_pair_costs_the_refusal_no_byte() {
     assert!(matches!(named, Decision::Shed(shed) if shed.side == Some(PairSide::Decode)));
     let pick = Decision::Pick(Pick::default());
     assert_eq!(pick.of_side(PairSide::Prefill), pick);
+}
+
+/// The amount that a limit's refusal names costs the refusal no byte: it
+/// stands in one the record had spare. The amounts stand in the order a
+/// refusal names them, each under the word its limit states it by, less
+/// `_per_minute`: the word a series labels it by.
+#[test]
+fn the_amount_of_a_limits_refusal_costs_the_refusal_no_byte() {
+    assert_eq!(size_of::<Option<LimitAmount>>(), 1);
+    assert_eq!(size_of::<Shed>(), 96);
+    let order = [
+        (LimitAmount::Requests, "requests"),
+        (LimitAmount::Tokens, "tokens"),
+        (LimitAmount::OutputTokens, "output_tokens"),
+        (LimitAmount::UncachedTokens, "uncached_tokens"),
+        (LimitAmount::CachedTokens, "cached_tokens"),
+    ];
+    for pair in order.windows(2) {
+        assert!(pair[0].0 < pair[1].0, "{pair:?}");
+    }
+    for (amount, word) in order {
+        assert_eq!(amount.as_str(), word);
+    }
 }
 
 /// The overlap costs the pick no byte: it shares the eight bytes the
@@ -597,6 +623,7 @@ fn every_outcome_carries_its_trace_and_only_a_pick_has_targets() {
         emptied_by: "healthy",
         retry_after_secs: 1,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace,
     });

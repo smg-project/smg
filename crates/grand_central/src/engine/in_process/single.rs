@@ -1390,6 +1390,7 @@ pub(super) fn shed(
         emptied_by,
         retry_after_secs: 1,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: Trace {
             seed: request.facts.seed,

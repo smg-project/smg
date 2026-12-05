@@ -126,7 +126,7 @@ use crate::engine::{
     decision::{Decision, Shed, ShedReason, Trace, ADMISSION_LIMIT},
     framework::{
         admission::{AdmissionCount, AdmissionLineUse, Lines, DECODES, ENCODERS, FIRST},
-        limits::{self, Charged},
+        limits::{self, Charged, NoRoom},
     },
     view::{Phase, RequestFacts, WireModes},
 };
@@ -502,9 +502,9 @@ pub(super) fn pair_keeping(
 /// limits that enforce answer together ([`limits::judge`]): a request
 /// that one of them has no room for charges no limit, and is refused
 /// here. Its decision is the shed this step answers ([`limited`]), with
-/// its retry hint, and neither its judge nor its hold is asked. `None`
-/// for a request that goes on. A limit counts a request of every band,
-/// whatever its lines answer.
+/// its retry hint and the first amount with no room, and neither its
+/// judge nor its hold is asked. `None` for a request that goes on. A
+/// limit counts a request of every band, whatever its lines answer.
 ///
 /// The admission's list says in one word whether a limit of it enforces
 /// ([`Admitted::limited_of`]), and the judge is handed that word. Under a
@@ -607,9 +607,9 @@ pub(super) fn charge(
         return None;
     }
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
-    let retry_after_secs = limits::judge(list, enforces, tenant, body_tokens, now_micros)?;
+    let no_room = limits::judge(list, enforces, tenant, body_tokens, now_micros)?;
     let generation = own.document.spec.generation();
-    Some(limited(retry_after_secs, facts.seed, generation))
+    Some(limited(no_room, late, facts.seed, generation))
 }
 
 /// The limits' step under a document that states a limit of tokens: what
@@ -708,24 +708,34 @@ pub(super) fn charge_keeping(
     let now_micros = own.clock.micros(now);
     match limits::judge_marking(list, tenant, body_tokens, now_micros) {
         Ok(charged) => Ok(Charged::first(list, place, charged, tenant, body_tokens)),
-        Err(retry_after_secs) => {
+        Err(no_room) => {
             let generation = own.document.spec.generation();
-            Err(limited(retry_after_secs, facts.seed, generation))
+            Err(limited(no_room, late, facts.seed, generation))
         }
     }
 }
 
 /// The shed of a request that a limit in `enforce` refuses: the reason of
-/// a flow limit under the limits' name, with `retry_after_secs`, the
-/// seconds until every limit that refused has room, and zero where no
-/// retry helps. It names no side, and no host may hold the request. Its
-/// trace bears the request's `seed` and the `generation` in force.
-fn limited(retry_after_secs: u16, seed: u64, generation: u64) -> Decision {
+/// a flow limit under the limits' name, with what `no_room` says of the
+/// refusal. That is its retry hint, the seconds until every limit that
+/// refused has room, and zero where no retry helps; and the first amount
+/// that had no room. It names no side, and no host may hold the request.
+/// Its trace bears the request's `seed` and the `generation` in force.
+///
+/// A placing call's typed refusal has no field for the amount. So where
+/// the request is a placing call's (`late`), the amount is written in the
+/// cell that request lends too, for its host to read beside that refusal
+/// ([`Made::refused_for`]).
+fn limited(no_room: NoRoom, late: Option<&Made<'_, '_>>, seed: u64, generation: u64) -> Decision {
+    if let Some(made) = late {
+        made.refused_for(no_room.amount);
+    }
     Decision::Shed(Shed {
         reason: ShedReason::FlowLimit,
         emptied_by: ADMISSION_LIMIT,
-        retry_after_secs,
+        retry_after_secs: no_room.retry_after_secs,
         wait_allowed: false,
+        amount: no_room.amount,
         side: None,
         trace: Trace {
             seed,

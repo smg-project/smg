@@ -36,6 +36,15 @@ fn a_minute(tokens: u32) -> [Limit; 1] {
     [Limit::new(LimitBy::Admission, None, Some(tokens), 1.0).enforcing(true)]
 }
 
+/// The refusal of a request that a budget of tokens keeps out for `secs`
+/// seconds.
+const fn out_of_tokens(secs: u16) -> NoRoom {
+    NoRoom {
+        retry_after_secs: secs,
+        amount: Some(LimitAmount::Tokens),
+    }
+}
+
 /// The word of the request of `tenant` with `tokens` tokens that `limits`
 /// pass at `now`, its first decision: the request is charged there.
 fn charged(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Charged {
@@ -59,7 +68,7 @@ fn a_good_end_takes_the_output_and_the_prompts_true_count_less_the_charge() {
     true_up(&limits, word, 120, 30, || MINUTE);
     assert_eq!(limits[0].spent(NOBODY), Some(150.0));
     assert_eq!(
-        limits[0].read(),
+        limits[0].tally(),
         ([1, 0, 0, 0, 0], 1),
         "one request passed, and the end counted nothing"
     );
@@ -88,7 +97,7 @@ fn a_give_back_stops_at_a_full_budget() {
     );
     assert_eq!(
         judge_marking(&limits, NOBODY, 1, 13 * MINUTE),
-        Err(1),
+        Err(out_of_tokens(1)),
         "and not a token more"
     );
 }
@@ -105,9 +114,15 @@ fn a_long_answer_leaves_a_debt_that_the_refill_pays() {
     true_up(&limits, word, 80, 120, || MINUTE);
     assert_eq!(limits[0].spent(NOBODY), Some(200.0));
     // One token lacks a hundred and one: 60.6 seconds of refill.
-    assert_eq!(judge_marking(&limits, NOBODY, 1, MINUTE), Err(61));
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 1, MINUTE),
+        Err(out_of_tokens(61))
+    );
     // A minute pays the debt and gives nothing back beyond it.
-    assert_eq!(judge_marking(&limits, NOBODY, 1, 2 * MINUTE), Err(1));
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 1, 2 * MINUTE),
+        Err(out_of_tokens(1))
+    );
     assert_eq!(
         judge_marking(&limits, NOBODY, 100, 12 * MINUTE),
         Ok(1),

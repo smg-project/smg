@@ -422,6 +422,42 @@ pub enum ShedReason {
     Deadline,
 }
 
+/// An amount of a limit: what a budget of an admission's `limits` counts.
+/// A refusal names the first amount that had no room for its request
+/// ([`Shed::amount`]), in the order of the variants: a limit tests its
+/// amounts in that order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum LimitAmount {
+    /// The count of requests: `requests_per_minute`.
+    Requests,
+    /// The tokens of every kind together: `tokens_per_minute`.
+    Tokens,
+    /// The tokens of the answers: a budget of output tokens.
+    OutputTokens,
+    /// The part of the prompts that a worker computes: a budget of
+    /// uncached input tokens.
+    UncachedTokens,
+    /// The part of the prompts that a worker takes from a cache: a budget
+    /// of cached input tokens.
+    CachedTokens,
+}
+
+impl LimitAmount {
+    /// The amount's word, as a series labels it and a log line says it:
+    /// the limit's own word for it, less `_per_minute`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+            Self::OutputTokens => "output_tokens",
+            Self::UncachedTokens => "uncached_tokens",
+            Self::CachedTokens => "cached_tokens",
+        }
+    }
+}
+
 /// How many candidates the filters left, where the decision counted them. A
 /// decision that drew first ([`Trace::drew_first`]) asked the filters about
 /// the rows it drew alone and holds no count of the pool: [`Survivors::get`]
@@ -1103,6 +1139,12 @@ pub struct Shed {
     pub retry_after_secs: u16,
     /// The binding's scale-from-zero budget lets the host hold the request.
     pub wait_allowed: bool,
+    /// The amount that had no room for the request, under
+    /// [`ADMISSION_LIMIT`]: the first in the order of [`LimitAmount`],
+    /// among the limits that refused. `None` under every other name, and
+    /// for a refusal that came over a link: the protocol's message has no
+    /// field for it.
+    pub amount: Option<LimitAmount>,
     /// The side of a pair this refusal is for: the role the gateway's own
     /// pair selection names in the same refusal, for which a host
     /// answers. The prefill side where the prefill's own run declined,
@@ -1598,6 +1640,7 @@ pub(crate) fn shed(
         emptied_by,
         retry_after_secs: 1,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: Trace {
             seed,

@@ -128,8 +128,11 @@ x-smg-error-code: policy_rate_limit_exceeded
 retry-after: 1
 [...]
 
-{"error":{"type":"rate_limit_error","code":"policy_rate_limit_exceeded","message":"A rate limit of the policy spec in force refused this request","param":null}}
+{"error":{"type":"rate_limit_error","code":"policy_rate_limit_exceeded","message":"A rate limit of the policy spec in force refused this request: no room in its requests","param":null}}
 ```
+
+The message ends with the amount that had no room: `requests`, or `tokens`.
+Where a controller refused the request, the message names no amount and ends at `request`.
 
 `Retry-After` is the wait until every limit that refused has room for the request, rounded up to a whole second.
 Where no retry can help, because the request asks more than a whole budget, the gateway sends no `Retry-After`.
@@ -182,7 +185,7 @@ Leave `mode` out, and each limit only counts:
 
 | Series | What it shows |
 |---|---|
-| `smg_policy_admission_limit_requests_total{admission,limit,result}` | Requests by a limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`. |
+| `smg_policy_admission_limit_requests_total{admission,limit,result,amount}` | Requests by a limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`. Under `refused` and `would-refuse`, `amount` says what had no room: `requests` or `tokens`. |
 | `smg_policy_admission_limit_counters{admission,limit}` | The counters a limit holds now: one for a limit `by: admission`, and one for each tenant whose budget has not refilled yet. |
 
 `limit` is the limit's place in its list, from 0.
