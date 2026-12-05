@@ -3,10 +3,10 @@
 //! An image takes the smart resize of the Qwen-VL processors, to multiples
 //! of the patch times the merge size within the config's pixel bounds, then a
 //! bicubic resize with antialias on its bytes whatever filter the config
-//! names (the reference resizes bicubic alone), the fused rescale and
-//! normalization, and patches laid row-major over the patch grid, not in the
-//! merge-block order of the Qwen-VL processors. A patch holds its channels in
-//! turn, each channel's rows repeated over the temporal patch.
+//! names (the reference resizes bicubic alone), the rescale and normalization
+//! the config's flags turn on, and patches laid row-major over the patch
+//! grid, not in the merge-block order of the Qwen-VL processors. A patch holds
+//! its channels in turn, each channel's rows repeated over the temporal patch.
 //! `image_grid_thw` holds each image's grid and `num_image_patches` its patch
 //! count, the name the model of the family reads the count by. An image
 //! takes `(rows / merge) * (columns / merge + 1) + 2` tokens: a token for
@@ -18,10 +18,10 @@ use ndarray::Array2;
 
 use super::{
     qwen2_vl::{CLIP_MEAN, CLIP_STD},
-    qwen_vl_base::{QwenVLConfig, QwenVLProcessorBase, QwenVideoResizeMode},
+    qwen_vl_base::{pixel_norm, QwenVLConfig, QwenVLProcessorBase, QwenVideoResizeMode},
 };
 use crate::{
-    encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
+    encoder_inputs::{ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
@@ -51,6 +51,7 @@ pub(crate) struct HunyuanVlProcessor {
     temporal: usize,
     mean: [f64; 3],
     std: [f64; 3],
+    norm: PixelNorm,
 }
 
 fn three(values: Option<&[f64]>, default: [f64; 3]) -> [f64; 3] {
@@ -98,6 +99,7 @@ impl HunyuanVlProcessor {
             std,
             model_name: "hunyuan_vl",
         });
+        let norm = pixel_norm(config, CLIP_MEAN, CLIP_STD, temporal * patch * patch);
         Ok(Self {
             geometry,
             patch,
@@ -105,6 +107,7 @@ impl HunyuanVlProcessor {
             temporal,
             mean,
             std,
+            norm,
         })
     }
 
@@ -184,7 +187,7 @@ impl VisionPreProcessor for HunyuanVlProcessor {
                     "cannot reserve {patches} hunyuan_vl patches: {error}"
                 ))
             })?;
-        let table = transforms::to_tensor_and_normalize_table(&self.mean, &self.std);
+        let table = self.norm.table_f32();
         for (image, &(rows, columns)) in images.iter().zip(&grids) {
             let resized = transforms::resize_bicubic_torch_aa(
                 image,
@@ -285,6 +288,32 @@ mod tests {
             assert_eq!(centre(patch, 2), table[2][usize::from(value / 2)]);
         }
         assert_eq!(out.feature_token_counts, vec![16 * 17 + 2]);
+    }
+
+    #[test]
+    fn the_rescale_and_normalize_flags_of_the_config_hold() {
+        // 512 x 512 keeps its size, so each value is a byte of the one colour.
+        let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, Rgb([10, 20, 30])));
+        let first_of_each_channel = |config: PreProcessorConfig| {
+            let out = HunyuanVlProcessor::from_config(&config)
+                .unwrap()
+                .preprocess(&[&image])
+                .unwrap();
+            let pixels = out.encoder_input.as_f32();
+            [pixels[[0, 0]], pixels[[0, 256]], pixels[[0, 512]]]
+        };
+        let raw = first_of_each_channel(PreProcessorConfig {
+            do_rescale: Some(false),
+            do_normalize: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(raw, [10.0, 20.0, 30.0]);
+        let rescaled = first_of_each_channel(PreProcessorConfig {
+            do_normalize: Some(false),
+            rescale_factor: Some(0.5),
+            ..Default::default()
+        });
+        assert_eq!(rescaled, [5.0, 10.0, 15.0]);
     }
 
     #[test]
