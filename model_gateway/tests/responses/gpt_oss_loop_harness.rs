@@ -457,11 +457,48 @@ pub(super) async fn serve_chat(turns: &[Turn], body: Value, setup: &Setup<'_>) -
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let headers = headers_of(setup);
     let request = Arc::new(serde_json::from_value(body).unwrap());
+    let response = bed
+        .router
+        .route_chat(headers.as_ref(), &tenant, request, setup.model);
+    answered(&bed, response).await
+}
+
+/// One plain Messages request, `body`, through the router [`serve_request`] builds under
+/// `setup`, as [`serve_chat`] serves a chat request.
+#[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
+pub(super) async fn serve_messages(turns: &[Turn], body: Value, setup: &Setup<'_>) -> Chat {
+    let bed = bed(turns, setup).await;
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let headers = headers_of(setup);
+    let request = Arc::new(serde_json::from_value(body).unwrap());
+    let response = bed
+        .router
+        .route_messages(headers.as_ref(), &tenant, request, setup.model);
+    answered(&bed, response).await
+}
+
+/// One count request of the Messages route, `body`, through the router [`serve_request`]
+/// builds under `setup`: the prompt it counts is the one the Messages route renders.
+#[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
+pub(super) async fn count_messages(body: Value, setup: &Setup<'_>) -> Chat {
+    let bed = bed(&[], setup).await;
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let headers = headers_of(setup);
+    let request = serde_json::from_value(body).unwrap();
+    let response =
+        bed.router
+            .route_messages_count_tokens(headers.as_ref(), &tenant, request, setup.model);
+    answered(&bed, response).await
+}
+
+/// The answer of `response`, a request to `bed`'s router, whatever its status.
+#[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
+async fn answered(
+    bed: &Bed,
+    response: impl std::future::Future<Output = axum::response::Response>,
+) -> Chat {
     let (status, bytes) = timeout(Duration::from_secs(30), async {
-        let response = bed
-            .router
-            .route_chat(headers.as_ref(), &tenant, request, setup.model)
-            .await;
+        let response = response.await;
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         (status, bytes)

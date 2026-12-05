@@ -992,6 +992,8 @@ async fn count_input_tokens_reports_the_rendered_prompt_length() {
         &tools,
         None,
         MediaPartOrder::MediaFirst,
+        &CallTurns::default,
+        &|| false,
     )
     .await
     .unwrap();
@@ -1220,6 +1222,8 @@ async fn count_input_tokens_counts_the_image_placeholder_the_template_writes() {
         &[],
         None,
         MediaPartOrder::MediaFirst,
+        &CallTurns::default,
+        &|| false,
     )
     .await
     .unwrap();
@@ -1229,6 +1233,8 @@ async fn count_input_tokens_counts_the_image_placeholder_the_template_writes() {
         &[],
         Some(&placeholders),
         MediaPartOrder::MediaFirst,
+        &CallTurns::default,
+        &|| false,
     )
     .await
     .unwrap();
@@ -1294,6 +1300,8 @@ async fn count_input_tokens_tells_an_encode_failure_from_a_render_failure() {
         &[],
         None,
         MediaPartOrder::MediaFirst,
+        &CallTurns::default,
+        &|| false,
     )
     .await
     .unwrap_err();

@@ -117,6 +117,25 @@ impl MessagePreparationStage {
                 media.placeholders(),
                 media_order,
                 provider,
+                // The askers of the chat preparation, by the same rule: the
+                // table that reads the model, asked once at most and only
+                // where the turns or the tools need it.
+                &|| {
+                    reading::call_turns(
+                        &ctx.components,
+                        ctx.state.parser,
+                        &ctx.input.model_id,
+                        &request.model,
+                    )
+                },
+                &|| {
+                    reading::needs_tool_descriptions(
+                        &ctx.components,
+                        ctx.state.parser,
+                        &ctx.input.model_id,
+                        &request.model,
+                    )
+                },
             ) {
                 Ok(msgs) => msgs,
                 Err(e) => {

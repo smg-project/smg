@@ -49,6 +49,7 @@ use crate::{
         grpc::{
             context::RequestContext,
             multimodal::{anchor_rendered_markers, PlaceholderTokens},
+            regular::stages::reading,
             ProcessedMessages,
         },
     },
@@ -1250,14 +1251,7 @@ fn process_content_format_keyed(
                             .text
                             .as_deref()
                             .is_some_and(|text| !text.is_empty());
-                    let key = (thought_beside_calls && hands_no_content(obj.get("content")))
-                        .then(|| table.get_or_init(call_turns).thought_key)
-                        .flatten();
-                    if let Some((key, thought)) =
-                        key.and_then(|key| Some((key, obj.remove("reasoning_content")?)))
-                    {
-                        obj.insert(key.to_string(), thought);
-                    }
+                    hand_thought_beside_calls(obj, thought_beside_calls, &table, call_turns);
                 }
             }
 
@@ -1270,36 +1264,53 @@ fn process_content_format_keyed(
     // then handed as one message a call. Only a walk that met such a turn
     // asks.
     if several_calls && table.get_or_init(call_turns).one_call_a_message {
-        return Ok(one_call_a_message(messages, values, content_format));
+        return Ok(one_call_a_message(values, content_format));
     }
     Ok(values)
 }
 
-/// The `values` of `messages` with every assistant turn of several calls
-/// handed as one message a call, in the order of the calls, for a template
-/// that writes the first call of a message and no other
+/// Hands the thought of `turn`, an assistant turn the template is handed, under
+/// the key the table that reads the model names for it
+/// (`Format::thought_key_beside_calls`), where the turn holds calls and a
+/// thought (`thought_beside_calls`, read from the turn's own fields by the
+/// caller) and hands no content, since such a template refuses a content
+/// beside that key. The table is asked once a walk at most (`table`).
+pub(crate) fn hand_thought_beside_calls(
+    turn: &mut serde_json::Map<String, Value>,
+    thought_beside_calls: bool,
+    table: &std::cell::OnceCell<CallTurns>,
+    call_turns: &dyn Fn() -> CallTurns,
+) {
+    let key = (thought_beside_calls && hands_no_content(turn.get("content")))
+        .then(|| table.get_or_init(call_turns).thought_key)
+        .flatten();
+    if let Some((key, thought)) = key.and_then(|key| Some((key, turn.remove("reasoning_content")?)))
+    {
+        turn.insert(key.to_string(), thought);
+    }
+}
+
+/// `values`, the messages a template is handed, with every assistant turn of
+/// several calls handed as one message a call, in the order of the calls, for
+/// a template that writes the first call of a message and no other
 /// (`Format::one_call_a_message`). The first message keeps what the turn holds
 /// beside its calls (a thought, a content); each later one holds its call and
 /// the empty content a turn without content is handed. Of the tool messages
 /// that stand right behind the turn, each follows the message of the call it
 /// names; one that names no call of the turn follows them all, in its order.
-fn one_call_a_message(
-    messages: &[ChatMessage],
+/// It reads the values alone, so the chat and the Messages renders share it.
+pub(crate) fn one_call_a_message(
     values: Vec<Value>,
     content_format: ChatTemplateContentFormat,
 ) -> Vec<Value> {
+    let role_is =
+        |value: &Value, role: &str| value.get("role").and_then(Value::as_str) == Some(role);
     let mut split = Vec::with_capacity(values.len() + 1);
-    let mut values = values.into_iter();
-    let mut messages = messages.iter().peekable();
-    while let (Some(message), Some(mut turn)) = (messages.next(), values.next()) {
-        let (calls, later) = match (message, turn.get_mut("tool_calls")) {
-            (
-                ChatMessage::Assistant {
-                    tool_calls: Some(calls),
-                    ..
-                },
-                Some(Value::Array(handed)),
-            ) if calls.len() > 1 && handed.len() == calls.len() => (calls, handed.split_off(1)),
+    let mut values = values.into_iter().peekable();
+    while let Some(mut turn) = values.next() {
+        let assistant = role_is(&turn, "assistant");
+        let later = match turn.get_mut("tool_calls") {
+            Some(Value::Array(handed)) if assistant && handed.len() > 1 => handed.split_off(1),
             _ => {
                 split.push(turn);
                 continue;
@@ -1307,18 +1318,27 @@ fn one_call_a_message(
         };
         // The tool messages right behind the turn, each under the id it names.
         // Under each id stand the places of its results, in their order, so
-        // that a call finds them without a walk of every result of the turn.
+        // that a call finds them without a walk of every result of the turn;
+        // the first call of an id takes every result that names it.
         let mut results = Vec::new();
-        let mut named: HashMap<&str, Vec<usize>> = HashMap::new();
-        while let Some(ChatMessage::Tool { tool_call_id, .. }) =
-            messages.next_if(|next| matches!(next, ChatMessage::Tool { .. }))
-        {
-            named
-                .entry(tool_call_id.as_str())
-                .or_default()
-                .push(results.len());
-            results.push(values.next());
+        while let Some(result) = values.next_if(|next| role_is(next, "tool")) {
+            results.push(Some(result));
         }
+        let seats: Vec<Option<Vec<usize>>> = {
+            let mut named: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (place, result) in results.iter().enumerate() {
+                if let Some(id) = result
+                    .as_ref()
+                    .and_then(|result| result.get("tool_call_id")?.as_str())
+                {
+                    named.entry(id).or_default().push(place);
+                }
+            }
+            std::iter::once(&turn["tool_calls"][0])
+                .chain(&later)
+                .map(|call| named.remove(call.get("id")?.as_str()?))
+                .collect()
+        };
         let later = later.into_iter().map(|call| {
             json!({
                 "role": "assistant",
@@ -1326,10 +1346,9 @@ fn one_call_a_message(
                 "tool_calls": [call],
             })
         });
-        for (call, message) in calls.iter().zip(std::iter::once(turn).chain(later)) {
+        for (places, message) in seats.into_iter().zip(std::iter::once(turn).chain(later)) {
             split.push(message);
-            // The first call of an id takes every result that names it.
-            for place in named.remove(call.id.as_str()).into_iter().flatten() {
+            for place in places.into_iter().flatten() {
                 #[cfg(test)]
                 count_result_read();
                 split.extend(results.get_mut(place).and_then(Option::take));
@@ -1755,7 +1774,10 @@ pub fn process_chat_messages_with_encoding(
 
 /// Render the chat prompt. The second element says how the tokenize step must
 /// encode it: [`PromptEncoding::FromText`] for every flat renderer, or the
-/// deferred encode a segment-aware renderer prepared.
+/// deferred encode a segment-aware renderer prepared. The caller holds no
+/// worker's cards: what the model's template takes of a turn with calls and
+/// of a tool with no description is read from the table that reads the
+/// model's name alone.
 pub(crate) fn process_chat_messages_with_placeholders(
     request: &ChatCompletionRequest,
     tokenizer: &dyn Tokenizer,
@@ -1769,10 +1791,25 @@ pub(crate) fn process_chat_messages_with_placeholders(
         placeholder_tokens,
         media_order,
         provider,
-        &CallTurns::default,
-        &|| false,
+        &|| reading::call_turns_of_model(&request.model),
+        &|| reading::needs_tool_descriptions_of_model(&request.model),
     )
     .map(|(processed, encoding, _)| (processed, encoding))
+}
+
+/// `tools` with the empty text as the description of each that holds none,
+/// where one holds none and the template the model's table names joins every
+/// description to a text (`needs_tool_descriptions`, asked only then); `None`
+/// where the tools reach the template as declared. The chat and the Messages
+/// renders share it.
+pub(crate) fn described_tools(
+    tools: Option<&[Tool]>,
+    needs_tool_descriptions: &dyn Fn() -> bool,
+) -> Option<Vec<Tool>> {
+    tools
+        .filter(|tools| tools.iter().any(|tool| tool.function.description.is_none()))
+        .filter(|_| needs_tool_descriptions())
+        .map(with_empty_descriptions)
 }
 
 /// `tools` with the empty text as the description of each that holds none.
@@ -2053,14 +2090,14 @@ fn render_or_prepare_chat(
 /// asked once a request at most, and only where the history holds a turn with
 /// calls, a thought and no content, or a turn with several calls. A caller
 /// that holds no worker's cards (the bindings, through the two public
-/// functions) answers the default: its prompt keeps the thought under the
-/// key every template is handed, and every turn as one message.
+/// functions) answers by the table that reads the model's name alone, and
+/// the default for a model no table reads.
 /// `needs_tool_descriptions` answers whether that template joins the
 /// description of every declared tool to a text
 /// (`Format::needs_tool_descriptions`); it is asked only for a request that
 /// declares a tool with no description, which is then handed with the empty
-/// text. A caller that holds no worker's cards says no, and its tools reach
-/// the template as declared.
+/// text. A caller that holds no worker's cards answers by the table that
+/// reads the model's name alone, and no for a model no table reads.
 pub(crate) fn process_chat_messages_with_kept_calls(
     request: &ChatCompletionRequest,
     tokenizer: &dyn Tokenizer,
@@ -2152,12 +2189,7 @@ fn prepare_chat_template(
     }
 
     // Supply the empty description where the selected template requires one.
-    let described = request
-        .tools
-        .as_deref()
-        .filter(|tools| tools.iter().any(|tool| tool.function.description.is_none()))
-        .filter(|_| needs_tool_descriptions())
-        .map(with_empty_descriptions);
+    let described = described_tools(request.tools.as_deref(), needs_tool_descriptions);
     let (tools, forced_calls) = described
         .as_deref()
         .or(request.tools.as_deref())
