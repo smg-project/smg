@@ -125,7 +125,7 @@ use crate::{
         affinity_feed::Feed,
         decision::{Decision, Overlap, Target},
         decision_engine::{TextKey, TokenKey},
-        framework::NamedBy,
+        framework::{undecided, NamedBy},
         lease_events,
         prompt_hashes::PromptHashes,
         view::{
@@ -3743,7 +3743,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
-    mut decide: impl FnMut(&mut S, &[AffinityFacts], &[AffinityFacts]) -> Decision,
+    mut decide: impl FnMut(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
     mut turn: impl FnMut(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
 ) -> Decision {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
@@ -3807,9 +3807,12 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
             Some(decode_workers.get(at)?.url())
         };
         // The decision's scratch goes to the decision and then to what its
-        // caller turns behind it, as on the other road.
+        // caller turns behind it, as on the other road. The decision is
+        // made in a room of this walk, as on the columns' road it is made
+        // in the caller's ([`decide_by_columns`]).
         let mut decide_over = |prefills: &[AffinityFacts], decodes: &[AffinityFacts]| {
-            let mut decision = decide(scratch, prefills, decodes);
+            let mut decision = undecided();
+            decide(scratch, prefills, decodes, &mut decision);
             turn(scratch, &mut decision, prefills, decodes);
             decision
         };
@@ -3904,10 +3907,11 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 /// read at the side's phase and by the side's own profile's word of the
 /// record ([`column()`]), which the list's table read. A side whose phase
 /// reads none pays one test and is shown an empty column ([`Column::rest`]).
-/// `decide` is the decision over the two columns. It is written into
-/// `room`, which the caller lends: the decision is read here, and by its
-/// caller, where it was written. Answered as a value, it was copied out of
-/// this function and out of each one that handed it on.
+/// `decide` is the decision over the two columns. It writes the decision
+/// into `room`, which the caller lends: the decision is read here, and by
+/// its caller, where it was written. Answered as a value, it was copied
+/// out of `decide`, out of this function and out of each one that handed
+/// it on.
 ///
 /// `turn` is what the caller turns in the decision where it stands, by
 /// the two columns and ahead of each side's word and write: a pair
@@ -3954,7 +3958,7 @@ pub(super) fn decide_by_columns<'a, S>(
     columns: &mut [Column; 2],
     scratch: &mut S,
     sends_to: impl Fn(&Target) -> bool,
-    decide: impl FnOnce(&mut S, &[AffinityFacts], &[AffinityFacts]) -> Decision,
+    decide: impl FnOnce(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
     turn: impl FnOnce(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
     room: &mut Decision,
 ) {
@@ -3977,7 +3981,7 @@ pub(super) fn decide_by_columns<'a, S>(
         None
     };
     let (prefill_column, decode_column) = (prefill_column.rows(), decode_column.rows());
-    *room = decide(scratch, prefill_column, decode_column);
+    decide(scratch, prefill_column, decode_column, room);
     turn(scratch, room, prefill_column, decode_column);
     let decision = &*room;
     let told = |side| lease_events::stages_hear(decision, side);

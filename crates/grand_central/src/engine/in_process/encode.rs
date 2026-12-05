@@ -60,7 +60,10 @@ use crate::engine::{
     decision_engine::{DecideOutcome, DecisionRefused, Request},
     demands::{Demands, UnmetDemand},
     explain::shadow::Shadowed,
-    framework::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools, Scratch},
+    framework::{
+        written, EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools, Scratch,
+        UNWRITTEN_ROOM,
+    },
     in_process::lists::LentList,
     records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
     view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
@@ -317,6 +320,7 @@ impl EncodeLists<'_> {
             None,
             &mut decision,
         );
+        debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
         decision
     }
 
@@ -808,11 +812,13 @@ impl EncodeLists<'_> {
             // so the two hold the list by a cell.
             let placed = RefCell::new(&mut *placed);
             // The decision over the two columns of who holds the prompt, on
-            // the scratch its road hands it. The engine keeps a column's
-            // entries beside the rows it admits.
+            // the scratch its road hands it, written where that road keeps
+            // it (`answer`). The engine keeps a column's entries beside the
+            // rows it admits.
             let over_columns = |scratch: &mut Scratch,
                                 prefill_column: &[AffinityFacts],
-                                decode_column: &[AffinityFacts]| {
+                                decode_column: &[AffinityFacts],
+                                answer: &mut Decision| {
                 let pools = PairPools {
                     prefills,
                     decodes,
@@ -838,10 +844,11 @@ impl EncodeLists<'_> {
                 };
                 let mut placed = placed.borrow_mut();
                 let (engine, placed) = (spec.engine(), &mut **placed);
-                let decision = engine.decide_encode_pair_judged(
+                *answer = engine.decide_encode_pair_judged(
                     facts, &pool, pools, encode, items, prefill_cx, decode_cx, encode_cx, unmet,
                     scratch, placed,
                 );
+                let decision = &*answer;
                 // An entry that lent room for its pair's side shadows: each
                 // is asked here, right behind the pass, under the
                 // constraints the pass decided its pair under and on the
@@ -855,13 +862,12 @@ impl EncodeLists<'_> {
                     let sides = (prefill_cx, decode_cx);
                     let asked = scratch.beside_encode_pair(sides, |cx, decode_cx, scratch| {
                         let (request, sides) = ((facts, *lends), (cx, decode_cx));
-                        sides_under(loaded, request, sides, &pool, pools, &decision, scratch)
+                        sides_under(loaded, request, sides, &pool, pools, decision, scratch)
                     });
                     if let Some(asked) = asked {
                         **said = asked;
                     }
                 }
-                decision
             };
             // Behind the pick, each side's record keeps where the prompt
             // went, as behind a pair's: nowhere, where the request's caller
@@ -1117,6 +1123,7 @@ impl Loaded<'_, '_> {
                 self, lists, request, items, loads, placed, now, token_key, sends_to, encoder,
                 counted, room, into,
             );
+            debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
             decision
         })
     }

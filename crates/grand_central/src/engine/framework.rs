@@ -3487,14 +3487,10 @@ fn vision_fits(facts: &RequestFacts<'_>, c: &Candidate) -> bool {
 /// before the halves had names, and one that hands no `first` holds no
 /// test of it.
 ///
-/// `TOP` says whether a pick's trace names its best rows. A pair's decode
-/// side says no ([`run_profile_joined`]): its pick stands under the
-/// prefill side's trace, so nobody reads those rows, and no pass over the
-/// scores runs for them. Such a trace counts its survivors and is whole
-/// in every other field. A shed names its best rows whatever the word: a
-/// side's shed is the pair's own answer.
+/// A side's run answers nothing and writes its caller's room
+/// ([`score_side`]): this half is a pool's own pass's and a shadow's.
 #[inline(always)]
-fn score_survivors<const TOP: bool>(
+fn score_survivors(
     profile: &Profile,
     index: u16,
     facts: &RequestFacts<'_>,
@@ -3504,21 +3500,10 @@ fn score_survivors<const TOP: bool>(
     first: Option<(WorkerId, u16)>,
 ) -> Decision {
     let mut targets = Targets::new();
-    if !first.is_some_and(|first| keep_first(candidates, buf, first, &mut targets)) {
-        score_and_pick(profile, facts, candidates, buf, &mut targets);
-    } else if !profile.scorers.is_empty() {
-        // A kept decode spares the picker's turn alone: the scorers read
-        // the survivors as ahead of a pick, and the trace holds their scores.
-        buf.combine(profile, facts, candidates);
-    }
+    pick_survivors(profile, facts, candidates, buf, first, &mut targets);
     // The trace counts every survivor of the filters; its top rows are of
     // the compared set, which leads the survivors and alone holds scores.
-    let scores = if TOP || targets.is_empty() {
-        buf.traced()
-    } else {
-        &[]
-    };
-    let trace = trace_of(index, facts, pool, candidates, &buf.kept, scores);
+    let trace = trace_of(index, facts, pool, candidates, &buf.kept, buf.traced());
     if targets.is_empty() {
         return shed(ShedReason::PolicyDeclined, profile.picker.name(), trace);
     }
@@ -3527,6 +3512,80 @@ fn score_survivors<const TOP: bool>(
         trace,
         session_verdict: SessionVerdict::None,
     })
+}
+
+/// The picker's turn of the scoring half, into `targets`: the scorers and
+/// the picker ([`score_and_pick`]), or the decode a pair's first decision
+/// named where it is a survivor ([`keep_first`]). Both forms of the half
+/// take it ([`score_survivors`], [`score_side`]).
+#[inline(always)]
+fn pick_survivors(
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    buf: &mut Buffers,
+    first: Option<(WorkerId, u16)>,
+    targets: &mut Targets,
+) {
+    if !first.is_some_and(|first| keep_first(candidates, buf, first, targets)) {
+        score_and_pick(profile, facts, candidates, buf, targets);
+    } else if !profile.scorers.is_empty() {
+        // A kept decode spares the picker's turn alone: the scorers read
+        // the survivors as ahead of a pick, and the trace holds their scores.
+        buf.combine(profile, facts, candidates);
+    }
+}
+
+/// [`score_survivors`] for a side's run ([`run_side`]), into the room its
+/// caller lends: the pick is made where the decision stands, its targets
+/// pushed there and its trace written there. A pick made beside its
+/// decision and moved in had its targets copied.
+///
+/// `TOP` says whether a pick's trace is the side's own. A pair's decode
+/// side says no ([`run_profile_joined`]): its pick stands under the
+/// prefill side's trace, which the pair writes over the pick's
+/// ([`Engine::decide_pair_into`]). Of the pick's own trace the pair keeps
+/// the mark of a lifted veto alone, and this half lifts none. So the run
+/// writes no trace and no pass over the scores runs for one: the pick
+/// holds the trace it was made with, which names no profile. A shed is
+/// traced whatever the word: a side's shed is the pair's own answer.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scoring half's inputs, the decode a pair's first decision named and the room"
+)]
+fn score_side<const TOP: bool>(
+    profile: &Profile,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    candidates: &[Candidate],
+    buf: &mut Buffers,
+    first: Option<(WorkerId, u16)>,
+    room: &mut Decision,
+) {
+    *room = Decision::Pick(Pick {
+        targets: Targets::new(),
+        trace: Trace::default(),
+        session_verdict: SessionVerdict::None,
+    });
+    // The room holds the pick just written, and the picker pushes there.
+    let Decision::Pick(pick) = room else {
+        return;
+    };
+    pick_survivors(profile, facts, candidates, buf, first, &mut pick.targets);
+    // The trace counts every survivor of the filters; its top rows are of
+    // the compared set, which leads the survivors and alone holds scores.
+    if pick.targets.is_empty() {
+        let trace = trace_of(index, facts, pool, candidates, &buf.kept, buf.traced());
+        *room = shed(ShedReason::PolicyDeclined, profile.picker.name(), trace);
+        return;
+    }
+    if TOP {
+        // In line: the trace's fields are written where the pick stands.
+        // Answered by a call, the trace was copied into the pick.
+        pick.trace = trace_by::<false>(index, facts, pool, candidates, &buf.kept, buf.traced());
+    }
 }
 
 /// The scoring half of a whole pass that kept every row of a list under
@@ -3699,7 +3758,12 @@ fn turn_at_rest(
 /// A side its filters emptied ends where the single plan's pool does
 /// ([`single_emptied`]): in the all-vetoed rule's pick where the side's set
 /// carries its binding's word ([`Set::ruled`]) and the rule kept rows, else
-/// in the shed that names the stage.
+/// in the shed that names the stage. The decision is written into `room`
+/// ([`run_side`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a side's run and the room of its decision"
+)]
 fn run_profile(
     profile: &Profile,
     index: u16,
@@ -3708,9 +3772,41 @@ fn run_profile(
     set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
-) -> Decision {
-    run_side::<false, true>(profile, index, facts, pool, set, cx, buf, None)
+    room: &mut Decision,
+) {
+    run_side::<false, true>(profile, index, facts, pool, set, cx, buf, None, room);
 }
+
+/// The stage word of a room that no road has written yet ([`undecided`]).
+/// No stage of the crate bears it, and no decision is refused under it:
+/// it is no name of the engine's own refusals.
+pub(crate) const UNWRITTEN: &str = "unwritten";
+
+/// What a decision's room holds ahead of the road that writes it: a shed
+/// under the word of such a room ([`UNWRITTEN`]). A side's run
+/// ([`run_side`]) and a pair's decision ([`Engine::decide_pair_into`])
+/// write the rooms their callers lend, so a room holds a value first.
+/// Each road writes its room whole, and nobody reads this value
+/// ([`written`]).
+#[inline(always)]
+pub(crate) fn undecided() -> Decision {
+    shed(ShedReason::PolicyDeclined, UNWRITTEN, Trace::default())
+}
+
+/// Whether a road wrote `decision` into its room: it is not the value the
+/// room was made with ([`undecided`]), compared whole. A road that returns
+/// ahead of its write compiles, and that first value reads as a shed. So
+/// a debug build asks this where a decision is read out of the room it
+/// was made in, and a release build runs nothing for it. A host's stage
+/// may bear the room's word: its shed names the profile it ran under,
+/// which the room's first value does not.
+pub(crate) fn written(decision: &Decision) -> bool {
+    *decision != undecided()
+}
+
+/// What a debug build says of a decision read out of a room that no road
+/// wrote ([`written`]).
+pub(crate) const UNWRITTEN_ROOM: &str = "a road of the decision returned ahead of its room's write";
 
 /// [`run_profile`] for a side of a pair's own first decision. Where the
 /// stages run, they are asked by the function that reads the front's word
@@ -3720,6 +3816,10 @@ fn run_profile(
 /// side the one that names no best row ([`run_profile_joined`]). The run
 /// over an encode request's encoders and a decode decided again are
 /// [`run_profile`]'s and [`run_side`]'s own, and read no word.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a side's run and the room of its decision"
+)]
 fn run_pair_side(
     profile: &Profile,
     index: u16,
@@ -3728,16 +3828,22 @@ fn run_pair_side(
     set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
-) -> Decision {
-    run_side::<true, true>(profile, index, facts, pool, set, cx, buf, None)
+    room: &mut Decision,
+) {
+    run_side::<true, true>(profile, index, facts, pool, set, cx, buf, None, room);
 }
 
 /// [`run_pair_side`] for the decode side of a pair's first decision. A pick
 /// of that side is joined under the prefill side's trace, which the pair
 /// keeps whole: of the decode's own it keeps the mark of a lifted veto
 /// alone ([`Engine::decide_pair`]). So the side's pick names no best row
-/// ([`score_survivors`], [`side_emptied`]). Its shed is the pair's answer
-/// and names them.
+/// ([`score_side`], [`side_emptied`]). Its shed is the pair's answer
+/// and names them. The room is the pair's own, where the pick becomes
+/// the pair's.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a side's run and the room of its decision"
+)]
 fn run_profile_joined(
     profile: &Profile,
     index: u16,
@@ -3746,8 +3852,9 @@ fn run_profile_joined(
     set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
-) -> Decision {
-    run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None)
+    room: &mut Decision,
+) {
+    run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, room);
 }
 
 /// The body of [`run_profile`], which hands no `first`. A pair's decode
@@ -3775,13 +3882,19 @@ fn run_profile_joined(
 /// side its fold decides among them.
 ///
 /// `TOP` is the scoring half's word of a pick's best rows
-/// ([`score_survivors`]): a decode decided again says yes, as its trace is
+/// ([`score_side`]): a decode decided again says yes, as its trace is
 /// its answer's. A pair's side hands the word to its home for a name
 /// ([`side_emptied`]), which writes that half's end again.
+///
+/// The decision is written into `room`, which the caller lends, whatever
+/// the room held: the run's caller reads it where it was written.
+/// Answered as a value, a side's pick was made beside its decision and
+/// its targets were copied in: 30 instructions a side, counted with
+/// Callgrind.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a side's run, beside the decode the pair's first decision named"
+    reason = "a side's run, beside the decode the pair's first decision named and the room"
 )]
 fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
     profile: &Profile,
@@ -3792,7 +3905,8 @@ fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     first: Option<(WorkerId, u16)>,
-) -> Decision {
+    room: &mut Decision,
+) {
     let candidates = set.candidates;
     // A set that carries no fold pays this one test of it: the fold's half
     // stands out of line.
@@ -3805,12 +3919,13 @@ fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
         };
         if let Some(emptied_by) = emptied {
             if OF_A_PAIR {
-                return side_emptied::<TOP>(index, facts, pool, candidates, emptied_by, buf);
+                return side_emptied::<TOP>(index, facts, pool, candidates, emptied_by, buf, room);
             }
-            return single_emptied(index, facts, pool, candidates, emptied_by, buf);
+            *room = single_emptied(index, facts, pool, candidates, emptied_by, buf);
+            return;
         }
     }
-    score_survivors::<TOP>(profile, index, facts, pool, candidates, buf, first)
+    score_side::<TOP>(profile, index, facts, pool, candidates, buf, first, room);
 }
 
 /// The word that names a member no list holds, folded behind a set's rows
@@ -3916,6 +4031,7 @@ thread_local! {
 /// `TOP` is the scoring half's word, and this end follows it: the pick of
 /// a decode side joined under the prefill side's trace names no best row
 /// ([`run_profile_joined`]), and a shed names them whatever the word.
+/// The decision is written into the run's room ([`run_side`]).
 #[cold]
 #[inline(never)]
 fn side_emptied<const TOP: bool>(
@@ -3925,9 +4041,11 @@ fn side_emptied<const TOP: bool>(
     candidates: &[Candidate],
     emptied_by: &'static str,
     buf: &mut Buffers,
-) -> Decision {
+    room: &mut Decision,
+) {
     let Some(targets) = TURNLESS_PICK.take() else {
-        return single_emptied(index, facts, pool, candidates, emptied_by, buf);
+        *room = single_emptied(index, facts, pool, candidates, emptied_by, buf);
+        return;
     };
     let scores = if TOP || targets.is_empty() {
         buf.traced()
@@ -3936,13 +4054,14 @@ fn side_emptied<const TOP: bool>(
     };
     let trace = trace_of(index, facts, pool, candidates, &buf.kept, scores);
     if targets.is_empty() {
-        return shed(ShedReason::PolicyDeclined, emptied_by, trace);
+        *room = shed(ShedReason::PolicyDeclined, emptied_by, trace);
+        return;
     }
-    Decision::Pick(Pick {
+    *room = Decision::Pick(Pick {
         targets,
         trace,
         session_verdict: SessionVerdict::None,
-    })
+    });
 }
 
 /// The filter half of a pass over a pair's side by the profile's fold:
@@ -4307,7 +4426,7 @@ fn run_side_lent<'l>(
     }
     let stated = if ahead { stated } else { state() };
     let facts = stated.as_ref().unwrap_or(facts);
-    score_survivors::<true>(profile, index, facts, pool, candidates, buf, first)
+    score_survivors(profile, index, facts, pool, candidates, buf, first)
 }
 
 /// Whether a decode decided again under `profile` keeps the decode its
@@ -4371,7 +4490,7 @@ fn run_single(
     if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
         return single_emptied(index, facts, pool, candidates, emptied_by, buf);
     }
-    score_survivors::<true>(profile, index, facts, pool, candidates, buf, None)
+    score_survivors(profile, index, facts, pool, candidates, buf, None)
 }
 
 /// The whole pass at the decision's own door, and the one a draw widens to
@@ -4540,7 +4659,7 @@ fn whole_pass(
             if by_rank {
                 return rank_survivors(engine, index, facts, pool, candidates, buf);
             }
-            return score_survivors::<true>(profile, index, facts, pool, candidates, buf, None);
+            return score_survivors(profile, index, facts, pool, candidates, buf, None);
         }
     }
     if by_rank {

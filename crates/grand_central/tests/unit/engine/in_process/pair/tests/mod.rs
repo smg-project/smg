@@ -270,7 +270,8 @@ fn unvetoed(places: Option<&[u32]>) -> Beside<'_> {
 /// host states it beside its list. Each side's own constraints are
 /// stated ahead of the decision where either side states a place or a
 /// mask, as the pass states them, and the decision reads them
-/// ([`decide_records`]).
+/// ([`decide_records`]). The decision's room is made here, and a road
+/// that left it unwritten fails the case.
 fn decide_stated(
     engine: &Engine,
     facts: &RequestFacts<'_>,
@@ -286,7 +287,19 @@ fn decide_stated(
         None => [cx, cx],
     };
     let unmet = [prefills.unmet, decodes.unmet];
-    decide_records(engine, facts, (cx, sides), unmet, pool, pools, scratch)
+    let mut decision = undecided();
+    decide_records(
+        engine,
+        facts,
+        (cx, sides),
+        unmet,
+        pool,
+        pools,
+        scratch,
+        &mut decision,
+    );
+    assert!(written(&decision), "{UNWRITTEN_ROOM}");
+    decision
 }
 
 /// The decode asked again over the two lists' records, the decodes as a

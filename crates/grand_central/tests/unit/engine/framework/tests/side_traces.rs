@@ -5,10 +5,10 @@
 use super::*;
 
 /// A pair's decode side is run for a pick that stands under the prefill
-/// side's trace: the pick names no best row of its own, and it is the
-/// side's own run's in every other field and in its targets. A shed of
-/// that run is the pair's own answer: it names its best rows, as the
-/// side's own run does.
+/// side's trace, which the pair writes over the pick's: the run writes no
+/// trace for the pick, which names no best row and no profile, and its
+/// targets are the side's own run's. A shed of that run is the pair's own
+/// answer: it names its best rows, as the side's own run does.
 #[test]
 fn a_joined_sides_pick_names_no_best_row_and_its_shed_names_them() {
     /// Compares every survivor and declines.
@@ -46,11 +46,15 @@ fn a_joined_sides_pick_names_no_best_row_and_its_shed_names_them() {
         let (said, cx) = (PoolFacts::default(), Constraints::default());
         let set = Set::side(&pool, None, None);
         let mut buf = Buffers::default();
+        // The run writes the room it is lent, whatever the room held.
+        let mut decision = undecided();
         if joined {
-            run_profile_joined(profile, 0, &facts, &said, set, &cx, &mut buf)
+            run_profile_joined(profile, 0, &facts, &said, set, &cx, &mut buf, &mut decision);
         } else {
-            run_profile(profile, 0, &facts, &said, set, &cx, &mut buf)
+            run_profile(profile, 0, &facts, &said, set, &cx, &mut buf, &mut decision);
         }
+        assert!(written(&decision), "{UNWRITTEN_ROOM}");
+        decision
     };
     let order = |pick: &Pick| -> Vec<u32> { pick.targets.iter().map(|t| t.position).collect() };
 
@@ -61,14 +65,9 @@ fn a_joined_sides_pick_names_no_best_row_and_its_shed_names_them() {
     assert_eq!(own.trace.top_len, 3, "the side's own run names three");
     assert_eq!(own.trace.top[0].0, WorkerId(101), "its best row first");
     assert_eq!(joined.trace.top_len, 0, "a joined pick names none");
-    assert_eq!(joined.trace.survivors.get(), Some(4), "and counts its rows");
-    // Whole in every other field, with the targets of the side's own run.
-    let bare = Trace {
-        top: joined.trace.top,
-        top_len: 0,
-        ..own.trace
-    };
-    assert_eq!(joined.trace, bare);
+    // The run wrote no trace: the pick holds the one its room was made
+    // with, and the targets of the side's own run.
+    assert_eq!(joined.trace, Trace::default());
     assert_eq!(order(joined), order(own));
     assert_eq!(order(joined), vec![1, 3, 2, 0]);
 
@@ -121,11 +120,32 @@ fn a_joined_sides_pick_under_the_fronts_word_names_no_best_row_either() {
             turnless: true,
             ..Buffers::default()
         };
+        let mut decision = undecided();
         if joined {
-            run_profile_joined(&profile, 0, &facts, &said, set, &cx, &mut buf)
+            run_profile_joined(
+                &profile,
+                0,
+                &facts,
+                &said,
+                set,
+                &cx,
+                &mut buf,
+                &mut decision,
+            );
         } else {
-            run_pair_side(&profile, 0, &facts, &said, set, &cx, &mut buf)
+            run_pair_side(
+                &profile,
+                0,
+                &facts,
+                &said,
+                set,
+                &cx,
+                &mut buf,
+                &mut decision,
+            );
         }
+        assert!(written(&decision), "{UNWRITTEN_ROOM}");
+        decision
     };
     let order = |pick: &Pick| -> Vec<u32> { pick.targets.iter().map(|t| t.position).collect() };
 
