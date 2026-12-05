@@ -2362,7 +2362,7 @@ The validator refuses each of these by its own path:
 - The engine over worker lists draws and decides a canary.
   `Engine::decide`, the call of a host that writes its own rows, runs the binding's own profile for every request.
 
-- No metric counts a canary's decisions yet.
+- No series has a label for a canary: an SMG gateway counts a canary profile's selections as any other profile's, by [The selection's policy label](metrics.md#the-selections-policy-label).
 
 ### A request that names its profile
 
