@@ -4685,3 +4685,46 @@ fn every_catalog_stage_says_no_line_on_what_gateways_report_of_leases() {
         assert!(!applies_first, "a stock stage says no line: {forms:?}");
     }
 }
+
+/// Deserializing `PolicySpec` from a value tree preallocates `filter`,
+/// `score`, and `bindings` to their exact length instead of doubling from
+/// `serde`'s 4 KiB cap, while direct `serde_yaml` (no `size_hint`) still works.
+#[test]
+fn sequence_deserialization_preallocates_exact_length_when_known() {
+    let binding_count = 200;
+    let stage_count = 100;
+    let filters: Vec<serde_json::Value> = vec![serde_json::json!("healthy"); stage_count];
+    let scorers: Vec<serde_json::Value> = vec![serde_json::json!("least-requests"); stage_count];
+    let bindings: Vec<serde_json::Value> = vec![serde_json::json!({}); binding_count];
+    let doc = serde_json::json!({
+        "apiVersion": API_VERSION,
+        "profiles": {
+            "default": {
+                "filter": filters,
+                "score": scorers,
+                "pick": "best",
+            }
+        },
+        "bindings": bindings,
+    });
+    let from_value: PolicySpec =
+        serde_json::from_value(doc).expect("deserializing PolicySpec from Value succeeds");
+    let default_profile = from_value
+        .profiles
+        .get("default")
+        .expect("default profile present");
+    assert_eq!(default_profile.filter.len(), stage_count);
+    assert_eq!(default_profile.filter.capacity(), stage_count);
+    assert_eq!(default_profile.score.len(), stage_count);
+    assert_eq!(default_profile.score.capacity(), stage_count);
+    assert_eq!(from_value.bindings.len(), binding_count);
+    assert_eq!(from_value.bindings.capacity(), binding_count);
+
+    // Direct YAML stream provides no sequence size_hint and still deserializes.
+    let yaml = format!(
+        "apiVersion: {API_VERSION}\nprofiles:\n  default:\n    score: [least-requests, least-load]\n    pick: best\nbindings: [{{}}, {{}}]\n"
+    );
+    let from_yaml: PolicySpec =
+        serde_yaml::from_str(&yaml).expect("deserializing PolicySpec directly from YAML succeeds");
+    assert_eq!(from_yaml.bindings.len(), 2);
+}

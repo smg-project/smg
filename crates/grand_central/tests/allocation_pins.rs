@@ -74,6 +74,7 @@ thread_local! {
     /// destructor, as the count of frees.
     static ASKED: Cell<usize> = const { Cell::new(0) };
     static GIVEN: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The bytes the calling thread holds of the allocator: what it asked less
@@ -81,6 +82,16 @@ thread_local! {
 /// allocator rounds a call up to is none of it.
 fn bytes_held() -> usize {
     ASKED.with(Cell::get).wrapping_sub(GIVEN.with(Cell::get))
+}
+
+/// Record the current live byte count if it exceeds the thread's high-water mark.
+fn record_peak() {
+    let held = bytes_held();
+    PEAK.with(|peak| {
+        if held > peak.get() {
+            peak.set(held);
+        }
+    });
 }
 
 /// `bytes` more stand in `count`, one of the thread's two byte counts.
@@ -101,12 +112,14 @@ struct CountingFrees(Counting);
 unsafe impl GlobalAlloc for CountingFrees {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         stepped(&ASKED, layout.size());
+        record_peak();
         // SAFETY: the same layout contract as the caller's, forwarded to the allocator counted over.
         unsafe { self.0.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         stepped(&ASKED, layout.size());
+        record_peak();
         // SAFETY: the same layout contract as the caller's.
         unsafe { self.0.alloc_zeroed(layout) }
     }
@@ -120,6 +133,7 @@ unsafe impl GlobalAlloc for CountingFrees {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         stepped(&ASKED, new_size);
+        record_peak();
         stepped(&GIVEN, layout.size());
         // SAFETY: `ptr` came from `alloc` with this layout; the caller upholds `new_size`.
         unsafe { self.0.realloc(ptr, layout, new_size) }
@@ -134,6 +148,17 @@ fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = calls();
     let out = work();
     (out, calls() - before)
+}
+
+/// What `work` returns, and the highest live byte balance this thread reached
+/// during `work` relative to its balance on entry.
+#[cfg(feature = "operator")]
+fn peak_bytes_held_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    let base = bytes_held();
+    PEAK.with(|peak| peak.set(base));
+    let out = work();
+    let peak = PEAK.with(Cell::get).saturating_sub(base);
+    (out, peak)
 }
 
 /// A reporting fleet: every sixth row unhealthy, loads spread, as a host
@@ -1773,4 +1798,63 @@ mod row_reads {
         let (built, filled) = (a_row_read(false), a_row_read(true));
         assert_eq!(filled, built, "ids alone against filled cards");
     }
+}
+
+/// The worst-case 128 KiB aliased policy document (99 aliased thousand-scorer
+/// profiles padded with empty bindings to `MAX_DOCUMENT_BYTES`) keeps its
+/// deterministic peak live heap balance well under the 64 MiB apply budget.
+#[cfg(feature = "operator")]
+#[test]
+fn a_max_size_aliased_policy_document_peaks_under_the_heap_budget() {
+    use std::{fmt::Write as _, sync::Arc};
+
+    use smg_grand_central::{
+        document::{
+            operator::{DocumentManager, Format, SpecRejected, MAX_DOCUMENT_BYTES},
+            SpecError,
+        },
+        stages::StageRegistry,
+    };
+
+    // 48 MiB gives ~13 MiB of headroom above the ~35 MiB peak while catching
+    // regressions well before debug-build OS RSS approaches the 64 MiB limit.
+    const HEAP_BUDGET: usize = 48 << 20;
+
+    let len = usize::try_from(MAX_DOCUMENT_BYTES).expect("MAX_DOCUMENT_BYTES fits in usize");
+    let letters = "a,".repeat(1000);
+    let mut yaml = format!(
+        "apiVersion: smg.policy/v1\nprofiles:\n  default: &p {{filter: [healthy], score: [{letters}], pick: best}}\n"
+    );
+    for name in 0..99 {
+        let _ = writeln!(yaml, "  t{name:04}: *p");
+    }
+    yaml.push_str("bindings: [");
+    while yaml.len() + 4 <= len {
+        yaml.push_str("{},");
+    }
+    yaml.pop();
+    yaml.push_str("]\n");
+    while yaml.len() < len {
+        yaml.insert(yaml.len() - 1, ' ');
+    }
+    let bytes = yaml.into_bytes();
+    assert_eq!(bytes.len(), len);
+
+    let store = Arc::new(MemoryStore::new());
+    let door = DocumentManager::new(store, Arc::new(StageRegistry::builtin()), Vec::new());
+
+    let (dry, peak) = peak_bytes_held_during(|| door.dry_run("", &bytes, Format::Yaml));
+    let dry = dry.expect("no expected-digest guard");
+    assert!(
+        matches!(
+            dry.would_run,
+            Err(SpecRejected::Invalid(SpecError::UnknownScorer { .. }))
+        ),
+        "expected UnknownScorer after full parse and digest, got {:?}",
+        dry.would_run
+    );
+    assert!(
+        peak <= HEAP_BUDGET,
+        "peak heap bytes held ({peak}) exceeded deterministic heap budget ({HEAP_BUDGET})"
+    );
 }

@@ -26,7 +26,7 @@ use std::{
 
 use schemars::{JsonSchema, Schema};
 use serde::{
-    de::{self, MapAccess, Visitor},
+    de::{self, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
 
@@ -750,6 +750,40 @@ where
     deserializer.deserialize_map(Once(PhantomData))
 }
 
+/// Deserialize a sequence with exact capacity when the deserializer knows it
+/// (e.g., `serde_json::Value::Array` after the bounded YAML/JSON read),
+/// avoiding `serde::Deserialize for Vec`'s 4 KiB-capped doubling reallocations.
+/// Capped to stay within the node budget of `MAX_DOCUMENT_BYTES` so an
+/// unguarded deserializer's hint cannot force unbounded allocation.
+fn seq_exact<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    const MAX_EXACT_RESERVE: usize = 262_144;
+
+    struct Exact<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Exact<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a sequence")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let cap = seq.size_hint().map_or(0, |len| len.min(MAX_EXACT_RESERVE));
+            let mut items = Vec::with_capacity(cap);
+            while let Some(item) = seq.next_element()? {
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+
+    deserializer.deserialize_seq(Exact(PhantomData))
+}
+
 /// The built-in pickers a document writes with parameters: the keys the
 /// reader reads into [`PickStage`].
 const TYPED_PICKERS: [&str; 2] = ["best", "best-with-temperature"];
@@ -764,10 +798,10 @@ pub struct ProfileSpec {
     /// catalog adds mapped to its parameters. Which workers the hard
     /// filters keep does not turn on their order; a shed's reason does: a
     /// shed names the first filter, in this order, that left nobody.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "seq_exact")]
     pub filter: Vec<FilterSpec>,
     /// The scorers, each a name or a name with its weight and parameters.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "seq_exact")]
     pub score: Vec<ScoreSpec>,
     /// The picker: a name, a built-in mapped to its parameters, or the name
     /// of a picker the catalog adds mapped to its parameters.
@@ -2081,7 +2115,7 @@ pub struct PolicySpec {
     pub plans: PlansSpec,
     /// The bindings in order; the first match wins. Empty binds the first
     /// profile to everything.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "seq_exact")]
     pub bindings: Vec<BindingSpec>,
     /// The sampling rate for explain.
     #[serde(default, skip_serializing_if = "is_default")]
