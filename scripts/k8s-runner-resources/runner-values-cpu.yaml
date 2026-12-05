@@ -61,6 +61,13 @@ template:
       - cp
       image: fra.ocir.io/idqj093njucb/action-runner:2.337.0
       name: init-dind-externals
+      resources:
+        requests:
+          cpu: '1'
+          memory: 128Mi
+        limits:
+          cpu: '1'
+          memory: 128Mi
       volumeMounts:
       - mountPath: /home/runner/tmpDir
         name: dind-externals
@@ -80,8 +87,8 @@ template:
           cpu: '2'
           memory: 4Gi
         requests:
-          cpu: '1'
-          memory: 2Gi
+          cpu: '2'
+          memory: 4Gi
       restartPolicy: Always
       securityContext:
         privileged: true
@@ -330,8 +337,8 @@ template:
         allowPrivilegeEscalation: false
       resources:
         requests:
-          cpu: 50m
-          memory: 32Mi
+          cpu: 250m
+          memory: 128Mi
         limits:
           cpu: 250m
           memory: 128Mi
