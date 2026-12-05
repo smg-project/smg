@@ -412,11 +412,11 @@ impl Shared {
     }
 
     /// This state where the load monitor polls every `every`: a regime
-    /// stream's frames leave no faster ([`watch_regime::least`]). The bind
+    /// stream's frames leave no faster ([`Seats::polled_every`]). The bind
     /// says it once, ahead of the first listener.
     #[must_use]
     pub(crate) fn polling(mut self, every: Duration) -> Self {
-        self.regimes.least = watch_regime::least(every);
+        self.regimes.polled_every(every);
         self
     }
 

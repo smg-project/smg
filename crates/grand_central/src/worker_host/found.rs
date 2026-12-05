@@ -9,7 +9,10 @@ use smg_worker::{
     worker::{ConnectionMode, ConstrainedDecoding, HealthCheckConfig, WorkerSpec},
 };
 
-use super::{membership_writer::Over, object::role};
+use super::{
+    membership_writer::Over,
+    object::{role, KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL},
+};
 use crate::{
     engine::{
         demands::DemandFacts,
@@ -182,16 +185,6 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
     };
     (facts, context_window)
 }
-
-/// The label a worker's KV connector is read from where its spec names
-/// none. A row holds its worker's connector under it ([`labels`]), and a
-/// row's object takes it back into its own field.
-pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
-
-/// The label a row holds its worker's KV transfer engine id under: the id
-/// a handoff to the worker is minted for. A row's object takes it back into
-/// its own field, as it takes the connector.
-pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
 /// The labels a row takes of a worker: the worker's own, and among them
 /// three facts its spec may hold. One is its policy for constrained
