@@ -338,36 +338,48 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 
 - **Where an end takes nothing**, a send counts until a report states the work, or to its time limit.
   That holds for a host that tells no end, under `sent_ttl_ms`, and for a pick kept from its profile.
-  An SMG gateway tells each request's end, where its load guard goes.
+
+- **A place that holds no lease states its send, and no end.**
+  [Cost](#cost) says which place holds none.
+  Its send counts until a report states the work.
+  An SMG gateway tells the end of each request that holds a lease, where its load guard goes.
+
+- **A gateway under a controller reads no worker's load.**
+  There a send whose end takes nothing stays on its line until `sent_ttl_ms`, where the profile sets one, or its worker's next membership change.
+  So its own line reads high by each such send it counted.
 
 - **A send that a report crosses can count on past its end**, and the line reads high until its worker's next report.
   One is decided ahead of the report's sample and sent behind it.
   The other is sent behind it and ends ahead of the report's first read.
 
-- **A push that changes a tally's `sent_report_delay_ms`, or lifts its `sent_ttl_ms`, keeps a line's earlier sends.**
-  Where both specs state a line, the line reads each on the tally before, until that send ends.
-  Under a lifted `sent_ttl_ms` it reads each to that limit.
+- **A push that changes a tally's `sent_report_delay_ms` keeps a line's earlier sends.**
+  Where both specs state a line and neither tally has a time limit, the tally goes on in place.
+  The line reads each earlier send there by the next delay, until that send ends.
 
-- **The tally before takes what belongs to those sends.**
-  A send decided ahead of the push and sent behind it counts there, as the earlier sends do.
-  A send told across the push's end is read there too.
-  A membership change takes a worker's earlier sends out of it.
+- **A raised delay can let a few sends go early**, at the push's own moment.
+  A decision still running under the spec before reads the tally by the old delay, and lets go the sends that the new delay would keep.
 
-- **Two such pushes between one request's decision and its send can lose that send.**
-  It counts on no tally, where the first tally held no send in flight at the second push.
-  The line reads low by that request until its end.
+- **The line reads low by those sends**, and under `enforce` it can pass its limit by as many.
+  That lasts until they end, or to a report sampled at least the difference in delays later.
+  A lowered delay opens nothing.
 
-- **A push can still start a line with no send**, in three places.
-  The spec before stated no line.
-  Another profile of the next spec keeps the tally's settings.
-  Or the next spec has two new tallies and the push leaves one behind: the second starts so.
+- **A push can still start a line with no send.**
+  The spec before stated no line: a first line, or a line stated again behind a spec with none.
+  Or the push lifts the tally's `sent_ttl_ms`.
+
+- **So can a push that changes the delay**, in two places.
+  Another profile of the next spec keeps the old settings.
+  Or two lines of the next spec read two new tallies and the push leaves one behind: the second line's starts so.
 
 - **Such a line reads low by each send decided ahead of the push**, until that send ends or to its worker's next report.
   The report is one sampled at least `sent_report_delay_ms` behind the oldest of them.
   Until then an `enforce` line can admit up to its limit beside them.
 
+- **Nobody knows which of those sends has ended**: no end is told under no line or a time limit, and none reaches a copy.
+  Kept, a send whose end was missed would count until a report, or for good with none.
+  The low read ends with each send.
+
 - **From that report on**, each earlier send that it does not state counts again, past its own end, until a later report states it.
-  A line that kept its earlier sends reads high so too, and a send in flight then counts twice.
 
 - **Under `sent_ttl_ms` a push leaves a line's sends as they stand.**
   Such a tally takes no end, and reads none of its sends as ended at a push.
@@ -1339,7 +1351,8 @@ Log lines come at an edge, and none at a request:
 | The controller is late, gone or replaced. | Only the controller places a held band. The gateway holds such a request and asks again. Other bands are placed as today. |
 | A turn is never taken up. | Its bound is a lease's dispatch deadline. Then the ticket ends and its booking is freed. |
 | A spec is pushed while tickets wait. | [A ticket's life](#a-tickets-life) says each case. A push that ends a hold releases what it held, at once. |
-| A push states the first line while sends run, or changes a tally's settings where another profile keeps them or two new tallies follow one. | The line can start with no send. Under `enforce` it can then admit up to its limit beside those sends, until they end or their worker reports. |
+| A push states a line behind a spec with none, lifts `sent_ttl_ms`, or changes the delay where another profile keeps the old one or two lines' new tallies follow one. | The line can start with no send. Under `enforce` it can then admit up to its limit beside those sends, until they end or their worker reports. |
+| A push raises a tally's `sent_report_delay_ms` in place. | A decision still under the spec before can let a few sends go early. The line reads low by them until they end or a later report. |
 | A proxy ahead of the gateway ends an idle request. | It ends a held one too: no byte moves while a ticket waits. Keep `queue_timeout_ms` under that proxy's idle time. |
 | The estimate reads low: the pick holds less than the deepest holder. | The send counts by what the picked worker holds. A burst can pass by the difference, the whole prompts at most. |
 | A warm long turn lies past the read depth. | It reads as nearly whole. A line holds it longer than it must, and a match sends it to the pool for cold work. Raise `view.max_block_hashes`. |
