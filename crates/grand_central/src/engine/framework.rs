@@ -9656,7 +9656,8 @@ impl Engine {
     /// that host's requests asks by the request. A caller that states a
     /// place by this answer there states it by the first profile's word,
     /// whichever binding takes the request: a controller reads a frame's
-    /// places by the word of the frame's own binding.
+    /// places by the word of the profile that decides it, its own
+    /// binding's or the one it names.
     #[must_use]
     pub fn states_key_place(&self, model: &str, phase: Phase) -> bool {
         self.key_place_of(self.ring_profiles(model, phase))
