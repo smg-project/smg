@@ -150,8 +150,8 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
+use self::side_shadows::ask_sides;
 pub(super) use self::side_shadows::{count_sides, sides_under, Room, SidesSaid};
-use self::side_shadows::{decide_decode_shadowed, decide_shadowed};
 use super::{
     admitted,
     document::PairBeside,
@@ -494,6 +494,20 @@ impl<'a> Beside<'a> {
             held: self.held,
             ..*cx
         }
+    }
+
+    /// [`Self::of`] for a side that states nothing: the request's
+    /// constraints with no place and no mask. A pair's side shadows read
+    /// them where the pass stated no side's own
+    /// ([`side_shadows::ask_sides`]).
+    fn unstated(cx: &Constraints<'a>) -> Constraints<'a> {
+        let nothing = Self {
+            places: None,
+            stalled: &[],
+            held: &[],
+            unmet: None,
+        };
+        nothing.of(cx)
     }
 
     /// The side as its decision of `phase` reads it over `rows`, the
@@ -919,12 +933,17 @@ impl<'a> PairLists<'a> {
     /// entry above, which holds no maker, answers the key's own text.
     ///
     /// `said` is the room an entry lends for its sides' shadows. A
-    /// decision lent one is made out of line and leaves there what its
-    /// shadows said beside it, ahead of the records of sent prefixes,
-    /// which keep the live pick: a first decision each side's
-    /// ([`decide_shadowed`]), and the decode decided again its decode
-    /// side's ([`decide_decode_shadowed`]). A decision lent none asks no
-    /// shadow and pays one test of its room.
+    /// decision lent one leaves there what its shadows said beside it,
+    /// ahead of the records of sent prefixes, which keep the live pick: a
+    /// first decision each side's, and the decode decided again its
+    /// decode side's ([`ask_sides`]). The decision itself is made as one
+    /// lent no room is. Its shadows are asked right behind it, where the
+    /// decision stands, and only where the binding it ran under names a
+    /// side's shadow: one read of the scratch says so
+    /// ([`Scratch::sides_shadowed`]). So a pair whose binding names none
+    /// pays that read and the test of its room, whatever another binding
+    /// of the document names. A decision lent none asks no shadow and
+    /// pays one test of its room.
     ///
     /// `hashed` answers the request's whole list of block hashes where its
     /// making left the list out: the road that asks for the trees asks it
@@ -1381,46 +1400,71 @@ impl<'a> PairLists<'a> {
                 None => prefill_side.written(engine, facts.model, Phase::Prefill, prefills),
                 Some(_) => prefill_side,
             };
-            // The decision over the two columns of who holds the prompt. A
-            // side that walks its lent tree asks it inside the walk, so it
-            // is lent its shadows' room and takes none.
-            let mut said = said;
-            let over_columns = |prefill_column: &[AffinityFacts],
+            // Each side's constraints where a side states a place or a mask
+            // of its own ([`Beside::of`]), and none where the request's
+            // stand for both as they are. They are stated here once, ahead
+            // of the decision. The decision reads them, and its sides'
+            // shadows read them again behind it, by reference. Stated
+            // behind the decision out of the two sides, they had every
+            // pair keep both sides whole through its decision, fourteen
+            // words, for shadows that few pairs ask. A first decision
+            // states both sides' where either states something. The decode
+            // asked again states the decodes' alone: the held prefill ran
+            // already, and its set is read by nobody.
+            let (prefill_own, decode_own);
+            let stated = match held {
+                None if prefill_side.states_nothing() && decode_side.states_nothing() => None,
+                None => {
+                    prefill_own = prefill_side.of(cx);
+                    decode_own = decode_side.of(cx);
+                    Some([&prefill_own, &decode_own])
+                }
+                Some(_) if decode_side.states_nothing() => None,
+                Some(_) => {
+                    decode_own = decode_side.of(cx);
+                    Some([cx, &decode_own])
+                }
+            };
+            // What keeps each side from its records.
+            let unmet = [prefill_side.unmet, decode_side.unmet];
+            // What the pair's pools hold beside the two columns of who
+            // holds the prompt and the classes' two tables. The decision
+            // states its pools over it, and its sides' shadows state theirs
+            // again behind it. Each reads the classes' tables where it
+            // states them: read here once, the tables were kept through
+            // the decision for the shadows, eight words a pair.
+            let lists = PairPools {
+                prefills,
+                decodes,
+                prefill_signal_cells,
+                decode_signal_cells,
+                // A demand left each side the workers that meet it.
+                part,
+                ..PairPools::default()
+            };
+            // The decision over the two columns of who holds the prompt, on
+            // the scratch its road hands it. Each arm is the decision's own
+            // call and nothing behind it: the room an entry lends for the
+            // sides' shadows is not asked for here.
+            let over_columns = |scratch: &mut Scratch,
+                                prefill_column: &[AffinityFacts],
                                 decode_column: &[AffinityFacts]| {
                 let pools = PairPools {
-                    prefills,
-                    decodes,
                     prefill_affinity: prefill_column,
                     decode_affinity: decode_column,
-                    prefill_signal_cells,
-                    decode_signal_cells,
                     table: self.classes.table(),
                     first: self.classes.first(),
-                    // A demand left each side the workers that meet it.
-                    part,
+                    ..lists
                 };
-                let said = said.as_mut().map(|(said, lends)| (&mut **said, *lends));
-                match (held, said) {
-                    (None, None) => {
-                        let sides = (cx, [prefill_side, decode_side]);
-                        decide_records(engine, facts, sides, &prefill_facts, pools, scratch)
+                match held {
+                    None => {
+                        let sides = (cx, stated.unwrap_or([cx, cx]));
+                        decide_records(engine, facts, sides, unmet, &prefill_facts, pools, scratch)
                     }
-                    // An entry that lends room for them is left what each
-                    // side's shadow said beside the pair.
-                    (None, Some(said)) => {
-                        let (sides, pool) = ((cx, [prefill_side, decode_side]), &prefill_facts);
-                        decide_shadowed(loaded, facts, sides, pool, pools, scratch, said)
-                    }
-                    (Some(held), None) => {
-                        let (side, pool) = ((cx, decode_side), &decode_facts);
+                    Some(held) => {
+                        let side = (cx, stated.map_or(cx, |[_, decodes]| decodes), unmet[1]);
+                        let pool = &decode_facts;
                         decide_decode_records(engine, facts, side, pool, pools, held, scratch)
-                    }
-                    // The decode's shadow alone: the prefill ran already.
-                    (Some(held), Some(said)) => {
-                        let (side, pool) = ((cx, decode_side), &decode_facts);
-                        decide_decode_shadowed(
-                            loaded, facts, side, pool, pools, held, scratch, said,
-                        )
                     }
                 }
             };
@@ -1428,7 +1472,46 @@ impl<'a> PairLists<'a> {
             // the records' writes. Handed beside the decision: turned inside
             // the closure that makes it, the decision was copied once more
             // on its way out, for every pair the whole pass decides.
-            let turned = |decision: &mut Decision, prefill_column: &[AffinityFacts]| {
+            let mut said = said;
+            let turned = |scratch: &mut Scratch,
+                          decision: &mut Decision,
+                          prefill_column: &[AffinityFacts],
+                          decode_column: &[AffinityFacts]| {
+                // An entry that lends room for them is left what each
+                // side's shadow said beside the pair, and beside a decode
+                // decided again the decode's alone: its prefill ran
+                // already. They are asked first, beside the decision as
+                // its profiles made it and on the scratch as it left it.
+                // The decision kept its binding's place where that binding
+                // names a side's shadow, and one read of the scratch says
+                // so: a pair of any other binding leaves by that test,
+                // whatever another binding of the document names. The road
+                // on which a side walks its lent tree calls this inside
+                // the walk, so the room is borrowed here and not taken.
+                //
+                // The shadows are handed what the decision read by
+                // reference: the pools stated again over the same lists
+                // and columns, and each side's constraints as they were
+                // stated ahead. Nothing of it is kept for them through
+                // the decision.
+                if let Some((said, lends)) = said.as_mut() {
+                    if scratch.sides_shadowed() {
+                        let pools = PairPools {
+                            prefill_affinity: prefill_column,
+                            decode_affinity: decode_column,
+                            table: self.classes.table(),
+                            first: self.classes.first(),
+                            ..lists
+                        };
+                        let pool = match held {
+                            None => &prefill_facts,
+                            Some(_) => &decode_facts,
+                        };
+                        let (request, sides) = ((facts, *lends), (cx, stated));
+                        let read = (pool, &pools);
+                        ask_sides(loaded, request, sides, read, held, decision, scratch, said);
+                    }
+                }
                 // A pair states what its prefill holds of the request: its
                 // first target is that prefill, and the prefills' column is
                 // the one this decision was given. Stated at a first
@@ -1471,6 +1554,7 @@ impl<'a> PairLists<'a> {
                     first,
                     || listed(decode, decode_records),
                     &mut buffers.columns,
+                    scratch,
                     token_key,
                     hashed,
                     &sends_to,
@@ -1486,6 +1570,7 @@ impl<'a> PairLists<'a> {
                 first,
                 || listed(decode, decode_records),
                 &mut buffers.columns,
+                scratch,
                 &sends_to,
                 over_columns,
                 turned,
@@ -1817,8 +1902,12 @@ pub(super) fn counted_as<'a>(
 /// ([`stamp`]): the engine's pair entry. `pool` holds the prefill list's
 /// facts. The request's constraints are read by both sides, each with
 /// the places its list states and the places its host's vetoes mask and
-/// hold in it (`sides`: the prefills', the decodes'). A side whose mask
-/// was written into its records states none here ([`Beside::written`]).
+/// hold in it: beside the request's own come the prefills' and the
+/// decodes', as the pass stated them ahead ([`Beside::of`]), and they are
+/// the request's own where neither side states a place or a mask. A side
+/// whose mask was written into its records states none
+/// ([`Beside::written`]). Then comes what keeps each side from its
+/// records, the prefills' and the decodes' ([`Unmet`]).
 ///
 /// One side alone is no pair: where either list holds no record the engine
 /// answers over no candidate. A hard demand that reaches the records, or a
@@ -1835,7 +1924,8 @@ pub(super) fn counted_as<'a>(
 fn decide_records(
     engine: &Engine,
     facts: &RequestFacts<'_>,
-    (cx, sides): (&Constraints<'_>, [Beside<'_>; 2]),
+    (cx, [prefill_cx, decode_cx]): (&Constraints<'_>, [&Constraints<'_>; 2]),
+    [prefills, decodes]: [Option<Unmet>; 2],
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
     scratch: &mut Scratch,
@@ -1847,22 +1937,18 @@ fn decide_records(
     if let Some((reason, stage)) = not_decided(cx) {
         return shed(reason, stage, facts.seed, pool.generation);
     }
-    let [prefills, decodes] = sides;
     // What keeps a side from its records: the prefills' first.
-    if let Some(unmet) = prefills.unmet.or(decodes.unmet) {
-        let side = if prefills.unmet.is_some() {
+    if let Some(unmet) = prefills.or(decodes) {
+        let side = if prefills.is_some() {
             PairSide::Prefill
         } else {
             PairSide::Decode
         };
         return unmet.answer(side, facts.seed, pool.generation);
     }
-    if prefills.states_nothing() && decodes.states_nothing() {
-        return engine.decide_pair(facts, pool, pools, cx, cx, scratch);
-    }
-    // Each side's set opens with its own places, under its own mask.
-    let (prefill_cx, decode_cx) = (prefills.of(cx), decodes.of(cx));
-    engine.decide_pair(facts, pool, pools, &prefill_cx, &decode_cx, scratch)
+    // Each side's set opens with its own places, under its own mask, where
+    // a side states any, and else with the request's.
+    engine.decide_pair(facts, pool, pools, prefill_cx, decode_cx, scratch)
 }
 
 /// What a pair's first pick ([`PairLists::decide`]) issues, for a first
@@ -1983,6 +2069,13 @@ fn tell_first(
     }
 }
 
+/// What the decode asked again reads of its side: the request's
+/// constraints, the decodes' own as the pass stated them ahead, which are
+/// the request's where the decodes state no place and no mask
+/// ([`Beside::of`]), and what keeps the decodes from their records
+/// ([`Unmet`]).
+type DecodeSide<'c, 'a> = (&'c Constraints<'a>, &'c Constraints<'a>, Option<Unmet>);
+
 /// The decode asked again over the records of the two lists, stamped
 /// ([`stamp`]): the engine's decode entry over the partners of the prefill
 /// of `held`, the target the pair holds, handed the decode that target
@@ -2014,7 +2107,7 @@ fn tell_first(
 fn decide_decode_records(
     engine: &Engine,
     facts: &RequestFacts<'_>,
-    side: (&Constraints<'_>, Beside<'_>),
+    side: DecodeSide<'_, '_>,
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
     held: Held<'_>,
@@ -2044,7 +2137,7 @@ fn decide_decode_records(
 fn decode_lent(
     engine: &Engine,
     (own, facts): (&RequestFacts<'_>, &RequestFacts<'_>),
-    side: (&Constraints<'_>, Beside<'_>),
+    side: DecodeSide<'_, '_>,
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
     held: Held<'_>,
@@ -2061,7 +2154,7 @@ fn decode_lent(
 fn decode_records(
     engine: &Engine,
     facts: &RequestFacts<'_>,
-    (cx, side): (&Constraints<'_>, Beside<'_>),
+    (cx, decode_cx, unmet): DecodeSide<'_, '_>,
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
     held: Held<'_>,
@@ -2084,15 +2177,13 @@ fn decode_records(
         return shed(reason, stage, facts.seed, pool.generation);
     }
     // What keeps the decodes from their records.
-    if let Some(unmet) = side.unmet.filter(|_| listed()) {
+    if let Some(unmet) = unmet.filter(|_| listed()) {
         return unmet.answer(PairSide::Decode, facts.seed, pool.generation);
     }
     let held = (prefill, first_decode(held), follows);
-    if side.states_nothing() {
-        return engine.decode_again(facts, pool, pools, held, cx, scratch);
-    }
-    let decode_cx = side.of(cx);
-    engine.decode_again(facts, pool, pools, held, &decode_cx, scratch)
+    // The decodes' set opens with their own places, under their own mask,
+    // where they state any, and else with the request's.
+    engine.decode_again(facts, pool, pools, held, decode_cx, scratch)
 }
 
 /// What a decode decided again holds of its pair: the target the pair
@@ -2533,9 +2624,7 @@ impl Loaded<'_, '_> {
     )]
     #[inline]
     pub(crate) fn count_sides(self, said: SidesSaid, again: bool) {
-        if said != [None; 2] {
-            count_sides(self, said, again);
-        }
+        count_sides(self, &said, again);
     }
 }
 
@@ -2760,7 +2849,7 @@ fn decided_beside<'p, 'h>(
         into,
     );
     if shadowed {
-        count_sides(own, said, held.is_some());
+        count_sides(own, &said, held.is_some());
     }
     // A pair's first pick takes a lease where a word of it reaches
     // somebody: a stage or a count of sends of the document, its session
@@ -2840,7 +2929,7 @@ fn decided_holding<'p, 'h>(
         into,
     );
     if shadowed {
-        count_sides(own, said, false);
+        count_sides(own, &said, false);
     }
     let keyed = !request.facts.session_key.is_none();
     let owed = request.constraints.decode_later || own.document.hears_leases_of_pair(keyed);

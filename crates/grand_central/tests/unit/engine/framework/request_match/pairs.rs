@@ -75,9 +75,18 @@ fn paired(engine: &Engine, facts: &RequestFacts<'_>) -> Decision {
 /// place the decision kept in its scratch ([`Engine::shadow_found`]), and
 /// whether it names shadows by side. The decision is a first one, or a
 /// decode call behind its prefill (`again`), over three prefills and
-/// three decodes that all pair, on a scratch of its own.
+/// three decodes that all pair. It is made on `scratch`, which a case
+/// hands to each of its calls in turn: a decision reads no place that the
+/// one before it left there. The scratch's own word says whether a place
+/// is kept, by one read ([`Scratch::sides_shadowed`]): it is held to the
+/// word read at the place.
 #[cfg(feature = "in-process")]
-fn kept_word(engine: &Engine, tokens: u32, again: bool) -> Option<(u32, bool)> {
+fn kept_word(
+    engine: &Engine,
+    scratch: &mut Scratch,
+    tokens: u32,
+    again: bool,
+) -> Option<(u32, bool)> {
     use crate::engine::framework::ShadowRows;
 
     let (prefills, decodes) = (side(3), side(3));
@@ -87,14 +96,15 @@ fn kept_word(engine: &Engine, tokens: u32, again: bool) -> Option<(u32, bool)> {
         ..PairPools::default()
     };
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
-    let (facts, mut scratch) = (sized("m", tokens), Scratch::new());
+    let facts = sized("m", tokens);
     let _decided = if again {
         let held = prefills[0].id;
-        engine.decide_decode(&facts, &pool, pools, held, None, &cx, &mut scratch)
+        engine.decide_decode(&facts, &pool, pools, held, None, &cx, scratch)
     } else {
-        engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch)
+        engine.decide_pair(&facts, &pool, pools, &cx, &cx, scratch)
     };
-    let word = engine.shadow_found(&scratch);
+    let word = engine.shadow_found(scratch);
+    assert_eq!(scratch.sides_shadowed(), word.is_some(), "{tokens} {again}");
     word.map(|(at, rows)| (at, rows == ShadowRows::Sides))
 }
 
@@ -1510,7 +1520,12 @@ fn a_pairs_routing_key_beside_a_match_is_refused_and_its_shadows_stand_by_side()
 /// bindings names the shadows, and none for a request of a binding that
 /// names none. A decode call behind its prefill keeps its own request's
 /// binding too, and the first of the model's pair bindings where none
-/// takes its request. A first decision no binding takes keeps no place.
+/// takes its request. A first decision no binding takes keeps no place,
+/// and neither does a decode call that no binding stands for: each
+/// forgets the place the decision before it kept, on the one scratch the
+/// case makes every decision with. The scratch's own word says by one
+/// read whether a place is kept, and it is kept for a binding that names
+/// a side's shadow alone.
 /// A model one binding takes whole is answered by that binding, whatever
 /// its request states. A document none of whose pair bindings names a
 /// shadow has no word.
@@ -1521,7 +1536,10 @@ fn a_pairs_shadow_word_is_its_requests_bindings() {
     // Short prompts pair under a binding of their own, and a prompt of a
     // size between the two is no binding's.
     const SHORT: &str = r#""match":{"model":"m","prompt_tokens":{"max":99}}"#;
-    let word = kept_word;
+    // One scratch for every call of this case, as a host's thread keeps
+    // one for its decisions.
+    let mut scratch = Scratch::new();
+    let mut word = |engine: &Engine, tokens, again| kept_word(engine, &mut scratch, tokens, again);
 
     // The long prompts' binding names the shadows.
     let long = engine_of(&format!("{{{SIZED},{PAIR},{SHADOW}}},{{{SHORT},{PAIR}}}"));
@@ -1529,12 +1547,20 @@ fn a_pairs_shadow_word_is_its_requests_bindings() {
         assert_eq!(word(&long, 4_096, again), Some((0, true)), "{again}");
         assert_eq!(word(&long, 9, again), None, "{again}");
     }
-    assert_eq!(word(&long, 1_000, false), None);
+    // A first decision that no binding takes forgets the place that the
+    // decision before it kept on the same scratch.
+    assert_eq!(word(&long, 4_096, false), Some((0, true)));
+    assert_eq!(word(&long, 1_000, false), None, "a miss behind a hit");
     assert_eq!(
         word(&long, 1_000, true),
         Some((0, true)),
         "the first binding's"
     );
+    // So does a decode call that no binding stands for: this spec's one
+    // pair binding names another model, and its place is the kept one's.
+    let stranger = format!(r#"{{"match":{{"model":"other"}},{PAIR},{SHADOW}}}"#);
+    let stranger = engine_of(&stranger);
+    assert_eq!(word(&stranger, 1_000, true), None, "a miss behind a hit");
 
     // The short prompts' binding names them.
     let short = engine_of(&format!("{{{SIZED},{PAIR}}},{{{SHORT},{PAIR},{SHADOW}}}"));

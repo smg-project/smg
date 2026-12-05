@@ -3732,18 +3732,19 @@ fn in_table<T>(
     clippy::too_many_arguments,
     reason = "what `decide_by_columns` takes, the request's entry in a tree, and its hashes where its making left them out"
 )]
-pub(super) fn decide_in_trees<'a, 'p, 'h>(
+pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     affinity: &Affinity,
     spec: &AppliedSpec,
     facts: &RequestFacts<'_>,
     prefill: Option<impl Fn() -> SideList<'a>>,
     decode: impl Fn() -> SideList<'a>,
     columns: &mut [Column; 2],
+    scratch: &mut S,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
-    mut decide: impl FnMut(&[AffinityFacts], &[AffinityFacts]) -> Decision,
-    mut turn: impl FnMut(&mut Decision, &[AffinityFacts]),
+    mut decide: impl FnMut(&mut S, &[AffinityFacts], &[AffinityFacts]) -> Decision,
+    mut turn: impl FnMut(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
 ) -> Decision {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
     let [prefill_column, decode_column] = columns;
@@ -3805,9 +3806,11 @@ pub(super) fn decide_in_trees<'a, 'p, 'h>(
             let at = sent_for(decision, Side::Decode)?.pair?.decode_position as usize;
             Some(decode_workers.get(at)?.url())
         };
+        // The decision's scratch goes to the decision and then to what its
+        // caller turns behind it, as on the other road.
         let mut decide_over = |prefills: &[AffinityFacts], decodes: &[AffinityFacts]| {
-            let mut decision = decide(prefills, decodes);
-            turn(&mut decision, prefills);
+            let mut decision = decide(scratch, prefills, decodes);
+            turn(scratch, &mut decision, prefills, decodes);
             decision
         };
         let mut decided = None;
@@ -3907,11 +3910,16 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 /// this function and out of each one that handed it on.
 ///
 /// `turn` is what the caller turns in the decision where it stands, by
-/// the prefills' column and ahead of each side's word and write: a pair
+/// the two columns and ahead of each side's word and write: a pair
 /// states what its prefill holds and names a held decode again. It is
 /// handed beside the decision so that the decision is built where it is
 /// read here: turned inside the closure that made it, a pair's decision
 /// was copied once more on its way out.
+///
+/// `scratch` is the decision's own, handed to `decide` and then to
+/// `turn`: what a caller does right behind its decision, on the scratch
+/// as that decision left it, it does in `turn`. A pair asks its sides'
+/// shadows there, where the decision stands and is read by reference.
 ///
 /// Behind its pick each side's record keeps where the prompt went
 /// ([`record_by_column`]), where that side's profile is told of the side
@@ -3935,18 +3943,19 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what is kept, the request's facts, the two lists and their columns, the target its caller takes, the decision, what its caller turns in it and its room"
+    reason = "what is kept, the request's facts, the two lists and their columns, the decision's scratch, the target its caller takes, the decision, what its caller turns in it and its room"
 )]
-pub(super) fn decide_by_columns<'a>(
+pub(super) fn decide_by_columns<'a, S>(
     affinity: &Affinity,
     spec: &AppliedSpec,
     facts: &RequestFacts<'_>,
     prefill: Option<impl Fn() -> SideList<'a>>,
     decode: impl Fn() -> SideList<'a>,
     columns: &mut [Column; 2],
+    scratch: &mut S,
     sends_to: impl Fn(&Target) -> bool,
-    decide: impl FnOnce(&[AffinityFacts], &[AffinityFacts]) -> Decision,
-    turn: impl FnOnce(&mut Decision, &[AffinityFacts]),
+    decide: impl FnOnce(&mut S, &[AffinityFacts], &[AffinityFacts]) -> Decision,
+    turn: impl FnOnce(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
     room: &mut Decision,
 ) {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
@@ -3968,8 +3977,8 @@ pub(super) fn decide_by_columns<'a>(
         None
     };
     let (prefill_column, decode_column) = (prefill_column.rows(), decode_column.rows());
-    *room = decide(prefill_column, decode_column);
-    turn(room, prefill_column);
+    *room = decide(scratch, prefill_column, decode_column);
+    turn(scratch, room, prefill_column, decode_column);
     let decision = &*room;
     let told = |side| lease_events::stages_hear(decision, side);
     let prefill_read = prefill_read.filter(|_| told(Side::Prefill));

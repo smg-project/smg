@@ -60,7 +60,7 @@ use crate::engine::{
     decision_engine::{DecideOutcome, DecisionRefused, Request},
     demands::{Demands, UnmetDemand},
     explain::shadow::Shadowed,
-    framework::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools},
+    framework::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools, Scratch},
     in_process::lists::LentList,
     records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
     view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
@@ -807,10 +807,11 @@ impl EncodeLists<'_> {
             // word of an encoder reads them behind the pick: one at a time,
             // so the two hold the list by a cell.
             let placed = RefCell::new(&mut *placed);
-            let scratch = &mut buffers.scratch;
-            // The decision over the two columns of who holds the prompt.
-            // The engine keeps a column's entries beside the rows it admits.
-            let over_columns = |prefill_column: &[AffinityFacts],
+            // The decision over the two columns of who holds the prompt, on
+            // the scratch its road hands it. The engine keeps a column's
+            // entries beside the rows it admits.
+            let over_columns = |scratch: &mut Scratch,
+                                prefill_column: &[AffinityFacts],
                                 decode_column: &[AffinityFacts]| {
                 let pools = PairPools {
                     prefills,
@@ -845,8 +846,12 @@ impl EncodeLists<'_> {
                 // is asked here, right behind the pass, under the
                 // constraints the pass decided its pair under and on the
                 // scratch as that decision left it. What each said is left
-                // in the room. A pass that decided no pair asks none.
-                if let Some((said, lends)) = room.as_mut() {
+                // in the room. A pass that decided no pair asks none, and
+                // neither does one whose pair ran under a binding that
+                // names no side's shadow: the pair's decision kept no
+                // place, and one read of the scratch says so.
+                let due = scratch.sides_shadowed();
+                if let Some((said, lends)) = room.as_mut().filter(|_| due) {
                     let sides = (prefill_cx, decode_cx);
                     let asked = scratch.beside_encode_pair(sides, |cx, decode_cx, scratch| {
                         let (request, sides) = ((facts, *lends), (cx, decode_cx));
@@ -887,12 +892,13 @@ impl EncodeLists<'_> {
                     Some(|| listed(prefill, prefill_records)),
                     || listed(decode, decode_records),
                     &mut buffers.columns,
+                    &mut buffers.scratch,
                     token_key,
                     // An encode request is hashed at its making.
                     overlap::no_list,
                     sends,
                     over_columns,
-                    |_, _| {},
+                    |_, _, _, _| {},
                 );
                 return;
             }
@@ -903,10 +909,11 @@ impl EncodeLists<'_> {
                 Some(|| listed(prefill, prefill_records)),
                 || listed(decode, decode_records),
                 &mut buffers.columns,
+                &mut buffers.scratch,
                 sends,
                 over_columns,
                 // An encode request turns nothing in its pick here.
-                |_, _| {},
+                |_, _, _, _| {},
                 into,
             );
         };
@@ -1629,7 +1636,7 @@ pub(super) fn decided<'p>(
         &mut answer.decision,
     );
     if shadowed {
-        count_sides(own, said, false);
+        count_sides(own, &said, false);
     }
     // An encode request's pair always takes its lease.
     issued(own, request, answer, None, now, true);

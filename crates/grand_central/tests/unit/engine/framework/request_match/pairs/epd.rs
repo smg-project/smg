@@ -458,7 +458,8 @@ fn an_epd_bindings_routing_key_beside_a_match_is_refused_and_its_shadows_stand_b
 /// read there. A request is answered its own binding's word, whichever
 /// of the model's `epd` bindings names the shadows. A decode call behind
 /// its prefill that no binding takes is answered by the first of them,
-/// and a first decision no binding takes keeps no place.
+/// and a first decision no binding takes keeps no place: it forgets the
+/// one the decision before it kept, on the case's one scratch.
 #[cfg(feature = "in-process")]
 #[test]
 fn an_encode_requests_shadow_word_is_its_requests_bindings() {
@@ -469,7 +470,10 @@ fn an_encode_requests_shadow_word_is_its_requests_bindings() {
     let profiles = r#"{"encode":"first","prefill":"second","decode":"second"}"#;
     let epd =
         |asks: &str, more: &str| format!(r#"{{{asks},"plan":"epd","profiles":{profiles}{more}}}"#);
-    let word = kept_word;
+    // One scratch for every call of this case, as a host's thread keeps
+    // one for its decisions.
+    let mut scratch = Scratch::new();
+    let mut word = |engine: &Engine, tokens, again| kept_word(engine, &mut scratch, tokens, again);
     for (named, at, [own, other]) in [
         ([SHADOW, ""], 0_u32, [4_096, 9]),
         (["", SHADOW], 1, [9, 4_096]),
@@ -480,6 +484,9 @@ fn an_encode_requests_shadow_word_is_its_requests_bindings() {
             assert_eq!(word(&engine, own, again), Some((at, true)), "{at}");
             assert_eq!(word(&engine, other, again), None, "{at}");
         }
+        // A first decision that no binding takes forgets the place that
+        // the decision before it kept on the same scratch.
+        assert_eq!(word(&engine, own, false), Some((at, true)), "{at}");
         assert_eq!(word(&engine, 1_000, false), None, "{at}");
         // No binding's: the first one answers a decode call.
         let first = (at == 0).then_some((0, true));

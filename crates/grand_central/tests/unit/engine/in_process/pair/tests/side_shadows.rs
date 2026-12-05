@@ -901,6 +901,28 @@ fn a_later_decodes_shadow_is_held_to_the_places_of_its_side() {
     assert_eq!((again_kinds(&host), seen.asks()), ([1, 0, 0, 0], [0, 2]));
 }
 
+/// A side that states no place and no mask is stated no constraints of its
+/// own by the pass, and its shadow then reads the request's with no place
+/// and no mask ([`Beside::unstated`]). They are what the side's own
+/// statement turns the request's into ([`Beside::of`]): the side's places
+/// and mask stand in the place of the request's, and what the request
+/// states else stands.
+#[test]
+fn a_side_that_states_nothing_is_shadowed_under_no_place_and_no_mask() {
+    let cx = Constraints {
+        places: Some(&[1]),
+        stalled: &[0],
+        held: &[0],
+        counted_on_decode: true,
+        ..Constraints::default()
+    };
+    let none: &[u32] = &[];
+    for read in [Beside::unstated(&cx), unvetoed(None).of(&cx)] {
+        assert_eq!((read.places, read.stalled, read.held), (None, none, none));
+        assert!(read.counted_on_decode, "what the request states else");
+    }
+}
+
 /// A side's shadow writes nothing to the records of sent prefixes. Under
 /// `cache_aware` on both sides a prompt goes back to the pair it was sent
 /// to at every draw, never to the workers its shadows took: each side's
