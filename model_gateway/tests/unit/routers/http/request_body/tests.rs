@@ -352,8 +352,9 @@ fn presized_body_capacity_stays_within_slack_of_len() {
 
 #[test]
 fn dp_aware_worker_edits_keep_the_value_pipeline_field_order() {
-    // The rank is appended after the model rewrite and the strip
-    // swap-removes after it, the sequence the Value pipeline runs.
+    // The rank is appended and the strip swap-removes after it, the
+    // sequence the Value pipeline runs; the model swap, in place, commutes
+    // with both.
     let worker = dp_worker();
     let req = generate_request(json!({
         "ignore_eos": false,
@@ -431,6 +432,39 @@ fn a_dp_rank_alone_allocates_only_the_direct_bytes() {
     });
 
     assert_eq!(routed, direct);
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn an_aliased_model_is_swapped_inside_the_direct_bytes() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let worker = worker();
+    let req = generate_request(json!({"text": "word ".repeat(16 << 10)}));
+    let raw_len = Some(serde_json::to_vec(&req).unwrap().len());
+
+    let body = serialize_request_body(&req, Some("canonical-model"), &worker, raw_len).unwrap();
+    assert_eq!(
+        body,
+        value_path_bytes(&req, Some("canonical-model"), &worker)
+    );
+
+    let direct = bytes_allocated_during(|| {
+        serialize_json_sized(&req, raw_len).unwrap();
+    });
+    let routed = bytes_allocated_during(|| {
+        serialize_request_body(&req, Some("canonical-model"), &worker, raw_len).unwrap();
+    });
+
+    // The swap takes the field list and the new id, never a second body.
+    assert!(
+        routed < direct + body.len() as u64,
+        "{routed} bytes allocated against {direct} for the body alone"
+    );
 }
 
 #[test]
