@@ -4045,7 +4045,10 @@ fn video_process_timeout() -> Duration {
     })
 }
 
-fn video_max_decoded_bytes() -> usize {
+/// Bytes the decoded frames of one video may hold, and the most the
+/// `nemotron_omni` processor reserves for one clip's patches
+/// (`SMG_VIDEO_MAX_DECODED_BYTES`).
+pub(crate) fn video_max_decoded_bytes() -> usize {
     env_byte_limit(
         &VIDEO_MAX_DECODED_BYTES,
         "SMG_VIDEO_MAX_DECODED_BYTES",
