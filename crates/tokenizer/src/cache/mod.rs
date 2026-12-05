@@ -37,6 +37,7 @@ use crate::{
     chat_template::{
         ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle,
     },
+    native::NativeEncoder,
     python_chat::PythonChatRenderer,
     traits::{
         AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, Encoder, Encoding,
@@ -271,7 +272,7 @@ impl Encoder for CachedTokenizer {
                     Encoding::Plain(tokens)
                 };
                 match l1.lookup_with_seeds(input, &self.special_tokens, add_special_tokens) {
-                    PrefixLookup::Hit(prefix_tokens, hit, deeper) if hit.end < input.len() => {
+                    PrefixLookup::Hit(prefix_tokens, hit, deeper) if hit.end < input.len() => 'arm: {
                         // The suffix is encoded after the boundary's token (never as segment 0)
                         // straight into the result: one allocation, one copy of the prefix.
                         // Two boundaries deeper than the match are cached on the way, as the
@@ -290,6 +291,42 @@ impl Encoder for CachedTokenizer {
                         // entries it sees, so speculations take up little of the budget and
                         // the deepest entries a next turn waits for live the longer for it.
                         let mut tokens = buffer(&prefix_tokens, hit.end);
+                        // A rest the encoder spreads over its pool goes in one call,
+                        // as a whole text does (a call that ends at the next
+                        // boundary holds a system turn alone and cannot), the two
+                        // prefixes cut from its ids where their tokens stand. A
+                        // rest it would not spread gains nothing by one call and
+                        // would still pay the count of the cut. Elsewhere, and
+                        // where a cut cannot be shown, the segment calls below.
+                        let at = tokens.len();
+                        let cut = deeper.deepest.is_some()
+                            && NativeEncoder::worth_the_pool(&input[hit.end..])
+                            && self
+                                .special_tokens
+                                .encode_segment_into(&hit, input, input.len(), inner, &mut tokens)
+                                .is_ok()
+                            && match self.special_tokens.cut_ends(input, &tokens[at..], &deeper) {
+                                Some((next_end, deepest_end)) => {
+                                    if let (Some(next), Some(end)) = (deeper.next, next_end) {
+                                        l1.insert_prefix_speculative(
+                                            next.digest,
+                                            &tokens[head..at + end],
+                                        );
+                                    }
+                                    if let Some(deepest) = deeper.deepest {
+                                        l1.insert_prefix(
+                                            deepest.digest,
+                                            &tokens[head..at + deepest_end],
+                                        );
+                                    }
+                                    true
+                                }
+                                None => false,
+                            };
+                        if cut {
+                            break 'arm finish(tokens);
+                        }
+                        tokens.truncate(at);
                         let mut from = hit;
                         let mut spliced = Ok(());
                         let learn = [(deeper.next, true), (deeper.deepest, false)];
@@ -943,6 +980,64 @@ mod tests {
         );
         let fresh = SplittingTokenizer::bos().encode(&third, true).unwrap();
         assert_eq!(encoded.token_ids(), fresh.token_ids());
+    }
+
+    #[test]
+    fn a_hit_stores_what_its_segments_store_where_other_text_brings_a_boundary_id() {
+        // On a pool of two threads, a rest the plain encoder would not spread
+        // is encoded segment by segment, a longer one in one call. The test
+        // encoder gives one id per byte, so U+0280 (bytes 0xCA 0x80) brings the
+        // id of `<|im_end|>` into the text of an answer, ahead of the
+        // `<|im_end|>` that ends the next boundary behind the match: the count
+        // of that id refuses the cut, and the rest is encoded segment by
+        // segment after its one call. Each entry holds its prefix as a plain
+        // encode gives it, on every road.
+        let plain = SplittingTokenizer::bos();
+        let turn_one =
+            "<|im_start|>system\nhi<|im_end|><|im_start|>user\nq<|im_end|><|im_start|>assistant\n";
+        let long = "an answer ".repeat(8 << 10);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for (answer, calls) in [
+                ("an answer".to_owned(), 3),
+                (long.clone(), 1),
+                (format!("an \u{280} {long}"), 4),
+            ] {
+                let road = format!("{} bytes, calls {calls}", answer.len());
+                let counting = Arc::new(CountingTokenizer::new());
+                let cached = CachedTokenizer::new(counting.clone(), l1_only_config());
+                cached.encode(turn_one, true).unwrap();
+                let turn_two = format!(
+                    "{turn_one}{answer}<|im_end|><|im_start|>user\nmore<|im_end|><|im_start|>assistant\n"
+                );
+                counting.reset();
+                let encoded = cached.encode(&turn_two, true).unwrap();
+                assert_eq!(counting.encode_calls(), calls, "{road}");
+                assert_eq!(
+                    encoded.token_ids(),
+                    plain.encode(&turn_two, true).unwrap().token_ids(),
+                    "{road}"
+                );
+                let next = turn_one.len() + answer.len() + "<|im_end|>".len();
+                let deepest = turn_two.rfind("<|im_start|>").unwrap() + "<|im_start|>".len();
+                let l1 = cached.l1.as_ref().unwrap();
+                for end in [next, deepest] {
+                    let probe = format!("{}x", &turn_two[..end]);
+                    let (tokens, matched) = l1
+                        .longest_prefix_match(&probe, &TEST_SPECIALS, true)
+                        .unwrap();
+                    assert_eq!(matched, end, "{road}");
+                    assert_eq!(
+                        &tokens[..],
+                        plain.encode(&turn_two[..end], false).unwrap().token_ids(),
+                        "{road}"
+                    );
+                }
+            }
+        });
     }
 
     #[test]
