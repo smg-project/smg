@@ -338,24 +338,27 @@ fn the_load_poll_interval_is_the_gateways_default_and_refuses_zero() {
     assert_eq!(zero.validate(), Err(ConfigError::ZeroLoadPollInterval));
 }
 
-/// The two overload flags are the gateway's by name and default, and by
-/// bounds but for one: a count over the most a load report states is
-/// refused here, which the gateway's flag takes. A start that types
-/// neither states 8 queued requests and a usage of 0.8, and one that
-/// types them states what it typed. A value out of the configuration's
-/// bounds is refused where the command line is read, by the flag's name
+/// A start that omits both flags sets only the default KV usage of 0.8.
+/// A start that sets them keeps its explicit thresholds. A value outside the
+/// configuration's bounds is refused where the command line is read, by the flag's name
 /// beside the value, typed after an equals sign or as the next word: a
 /// count or a usage of zero, a usage over one, a negative number and
 /// one that is no number. The ends are taken.
 #[test]
-fn the_overload_flags_are_the_gateways_and_refuse_a_value_out_of_bounds() {
+fn the_overload_flags_default_to_kv_only_and_refuse_a_value_out_of_bounds() {
     let stating = |waiting, usage| OverloadThresholds {
         waiting_requests: Some(waiting),
         token_usage: Some(usage),
     };
     let default = config(&[]).expect("parsed");
     assert_eq!(default.worker_overload, Config::DEFAULT_WORKER_OVERLOAD);
-    assert_eq!(default.worker_overload, stating(8, 0.8));
+    assert_eq!(
+        default.worker_overload,
+        OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(0.8),
+        }
+    );
     let typed = config(&[
         "--worker-overload-waiting-requests",
         "4",

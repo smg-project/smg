@@ -1262,7 +1262,8 @@ A spec that names a number under `waiting_requests` or `token_usage` is refused 
 - A worker's registration states its thresholds.
 
 - A threshold the registration leaves out takes its program's default.
-  That is 8 queued requests and 0.8 usage, in a gateway or a standalone controller that sets no others.
+  The standalone controller defaults to 0.8 KV usage.
+  Set its `--worker-overload-waiting-requests` flag to add a default queue limit.
 
 - A worker of the `external` runtime takes no default when it registers.
   A standalone controller judges it by its registration's thresholds alone, and a gateway registers it with no threshold.
