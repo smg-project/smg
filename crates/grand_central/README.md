@@ -241,6 +241,8 @@ It still calls the policy spec "the policy document".
 
 ## Not built yet
 
+[What works where](docs/what-works-where.md) sets each feature against the four programs that run a policy spec.
+
 - An SMG gateway that asks a standalone service for an encode request with an item that names its worker.
 
 - An SMG gateway under a standalone service that presents its client certificate to a followed worker.
