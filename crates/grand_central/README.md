@@ -222,6 +222,7 @@ A host can add stages of its own in three ways:
 
 [REFERENCE.md](REFERENCE.md) holds the detail.
 It still calls the policy spec "the policy document".
+[The glossary](docs/glossary.md) lists the words these pages use, each with its meaning.
 
 - [The policy spec](docs/policy-spec.md): its fields, [bindings](docs/policy-spec.md#bindings) and [plans](docs/policy-spec.md#plans)
 - [Prefill and decode pairs](docs/policy-spec.md#prefill-and-decode) and [encode with a pair](docs/policy-spec.md#encode-with-a-pair)
