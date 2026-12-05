@@ -98,8 +98,9 @@ pub(crate) struct SentSettings {
 /// prefill of the profile's `least-load` and never over the whole prompt.
 /// A decode's send, a send of no stated size and a send whose decision
 /// states no holding of its worker count whole. Every reader of the count
-/// reads the remainder: `least-load`, `least-cost`'s `sent.` terms,
-/// `resident-work`, `has-room` and a registered stage. Two profiles that
+/// reads the remainder: `least-load`, the `sent.` terms of `least-cost`
+/// and of `has-room`, and a registered stage. `resident-work` keeps a
+/// count of its own, where each send counts whole. Two profiles that
 /// differ in the word, or in the floor, read two counts.
 ///
 /// Where a new document keeps a profile that reads a count, its engine
