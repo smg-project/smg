@@ -29,6 +29,7 @@
 pub mod deepseek_v41;
 pub(crate) mod gemma4;
 pub(crate) mod glm53_flash;
+pub(crate) mod hunyuan_vl;
 pub mod inkling;
 pub(crate) mod inkling2;
 pub(crate) mod kimi_k25;
@@ -51,6 +52,7 @@ pub mod step3_vl;
 pub use deepseek_v41::DeepseekV41Processor;
 pub use gemma4::Gemma4Processor;
 pub use glm53_flash::Glm53FlashProcessor;
+pub(crate) use hunyuan_vl::HunyuanVlProcessor;
 pub use inkling::InklingImageProcessor;
 pub use inkling2::Inkling2ImageProcessor;
 pub use kimi_k25::KimiK25Processor;
