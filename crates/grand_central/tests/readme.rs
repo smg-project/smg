@@ -34,7 +34,9 @@
 //! - a `yaml` block of the presets' page under `<!-- preset: <name> -->` is
 //!   the crate's preset of that name but for its `generation` line, which
 //!   the page leaves out, and the page shows every preset. The README's
-//!   preset table names every preset too, in the crate's order;
+//!   preset table names every preset too, in the crate's order. A page the
+//!   folder gained that shows a preset under the same mark is held to the
+//!   crate's preset the same way;
 //! - the presets' page's two tables of stages name the scorers and the
 //!   picker each constructor builds, in a file of its own
 //!   (`readme_cases/presets.rs`);
@@ -612,36 +614,46 @@ fn the_stage_tables_name_the_catalogs_stages_and_no_other() {
 
 #[test]
 fn each_preset_document_is_the_crates_preset() {
-    let page = fs::read_to_string(presets()).expect("the presets' page is readable");
-    let blocks = blocks(&page);
-    let shown: Vec<(&str, &Block<'_>)> = blocks
-        .iter()
-        .filter(|block| block.language == "yaml")
-        .filter_map(|block| {
-            let name = block.before.strip_prefix(PRESET)?.strip_suffix(" -->")?;
-            Some((name, block))
-        })
-        .collect();
-    let names: Vec<&str> = shown.iter().map(|(name, _)| *name).collect();
-    assert_eq!(
-        names, PRESETS,
-        "the presets' page shows every preset of the crate once, in the crate's order"
-    );
-    for (name, block) in shown {
-        let preset = PolicySpec::preset(name).expect("a preset of the crate");
-        let mut document: PolicySpec =
-            serde_yaml::from_str(&block.body).expect("a preset's document parses");
-        // A file that writes the line raises it at every change, so the page
-        // leaves it out: the documents are the presets but for that line.
-        assert_eq!(
-            document.generation, 0,
-            "the presets' page's `{name}` document writes no generation line"
-        );
-        document.generation = preset.generation;
-        assert_eq!(
-            document, preset,
-            "the presets' page's `{name}` document is the crate's preset"
-        );
+    // The presets' page shows every preset. A page the folder gained may
+    // show one under the same mark, and that document is held the same way.
+    let mut pages = vec![(String::from("presets' page"), presets(), true)];
+    pages.extend(gained().into_iter().map(|(of, path, _)| (of, path, false)));
+    for (of, path, every) in pages {
+        let page = fs::read_to_string(path).expect("a page that shows a preset is readable");
+        let blocks = blocks(&page);
+        let shown: Vec<(&str, &Block<'_>)> = blocks
+            .iter()
+            .filter(|block| block.language == "yaml")
+            .filter_map(|block| {
+                let name = block.before.strip_prefix(PRESET)?.strip_suffix(" -->")?;
+                Some((name, block))
+            })
+            .collect();
+        if every {
+            let names: Vec<&str> = shown.iter().map(|(name, _)| *name).collect();
+            assert_eq!(
+                names, PRESETS,
+                "the presets' page shows every preset of the crate once, in the crate's order"
+            );
+        }
+        for (name, block) in shown {
+            let preset = PolicySpec::preset(name)
+                .unwrap_or_else(|_| panic!("the {of} marks `{name}`, which is no preset"));
+            let mut document: PolicySpec =
+                serde_yaml::from_str(&block.body).expect("a preset's document parses");
+            // A file that writes the line raises it at every change, so the
+            // page leaves it out: the documents are the presets but for that
+            // line.
+            assert_eq!(
+                document.generation, 0,
+                "the {of}'s `{name}` document writes no generation line"
+            );
+            document.generation = preset.generation;
+            assert_eq!(
+                document, preset,
+                "the {of}'s `{name}` document is the crate's preset"
+            );
+        }
     }
     // The README shows no preset's document: a table names each in a row.
     let first = fs::read_to_string(readme()).expect("the README is readable");

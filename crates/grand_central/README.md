@@ -199,6 +199,7 @@ A *preset* is a complete policy spec under a name.
 
 Each preset has one profile, the same three filters and a binding for every model.
 [Presets](docs/presets.md) shows each preset's spec.
+[Keep a user on one worker](docs/keep-a-user-on-one-worker.md) explains a request's key, a sessions rule and the `manual` preset for an operator.
 
 ## Extend it
 
