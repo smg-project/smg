@@ -286,7 +286,8 @@ impl McpConnectionPool {
         }
     }
 
-    /// Record where `client`'s tool listing stands and the tools it listed.
+    /// Record where `client`'s tool listing stands and, for a successful
+    /// listing, the tools it listed.
     /// The record is the listing connection's: a key the pool no longer
     /// holds, or holds for a connection pooled since (the lister evicted
     /// during its listing), is left alone. `store` puts the listed tools into
@@ -310,8 +311,13 @@ impl McpConnectionPool {
             return false;
         };
         store();
+        // A failed listing (a caller that came while the opener was still
+        // listing) leaves what an earlier listing of this connection
+        // recorded, as the inventory leaves it.
+        if listing == Listing::Listed {
+            cached.tools = tools;
+        }
         cached.listing = listing;
-        cached.tools = tools;
         true
     }
 

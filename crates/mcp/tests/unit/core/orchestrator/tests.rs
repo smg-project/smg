@@ -1186,7 +1186,9 @@ async fn each_connection_to_an_address_lists_its_own_tools() {
     assert_eq!(listed(&one), ["one=one", "lookup=one"]);
     assert_eq!(listed(&two), ["two=two", "lookup=two"]);
     // One session binding the address under two labels, a connection each:
-    // each one's own tools, the first binding's entry for a shared name.
+    // each one's own tools, the first binding's entry for a shared name; a
+    // label lists the address's tools its allowlist admits, and each tool
+    // goes with the binding whose connection listed it.
     let more = McpServerBinding {
         label: "more".to_string(),
         ..two.clone()
@@ -1196,6 +1198,21 @@ async fn each_connection_to_an_address_lists_its_own_tools() {
         described(both.list_tools_for_binding(&more)),
         ["one=one", "lookup=one", "two=two"]
     );
+    assert_eq!(both.resolve_tool_server_label("one"), "tools");
+    assert_eq!(both.resolve_tool_server_label("lookup"), "tools");
+    assert_eq!(both.resolve_tool_server_label("two"), "more");
+    // The first binding admits its own tool alone: the shared name is the
+    // second binding's, with the entry its connection listed.
+    let narrow = McpServerBinding {
+        allowed_tools: Some(vec!["one".to_string()]),
+        ..one.clone()
+    };
+    let split = McpToolSession::new(orchestrator, vec![narrow, more.clone()], "request");
+    assert_eq!(
+        described(split.mcp_tools().to_vec()),
+        ["one=one", "two=two", "lookup=two"]
+    );
+    assert_eq!(split.resolve_tool_server_label("lookup"), "more");
     // The same headers again: the pooled connection, with its own tools.
     let again = connect(&server.url, "one").await;
     assert_eq!(again.pool_key, one.pool_key);
@@ -1206,6 +1223,95 @@ async fn each_connection_to_an_address_lists_its_own_tools() {
     connect(&other.url, "three").await;
     assert_eq!(listed(&two), Vec::<String>::new());
     assert_eq!(listed(&one), ["one=one", "lookup=one"]);
+}
+
+/// A server of a request, pooled with its own account's headers.
+async fn connect_account(orchestrator: &McpOrchestrator, url: &str) -> ConnectedServer {
+    let config = McpServerConfig {
+        transport: McpTransport::Streamable {
+            url: url.to_string(),
+            token: None,
+            headers: HashMap::from([("x-account".to_string(), "one".to_string())]),
+        },
+        ..sse_server("tools", url)
+    };
+    orchestrator.connect_dynamic_server(config).await.unwrap()
+}
+
+/// A caller that came while the opener was still listing lists on the same
+/// connection: its failed listing leaves the tools the opener's listing
+/// recorded.
+#[tokio::test]
+async fn a_failed_listing_leaves_what_its_connection_listed() {
+    let server = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let orchestrator = McpOrchestrator::new(McpConfig::default()).await.unwrap();
+    let key = connect_account(&orchestrator, &server.url).await.pool_key;
+    let names = || {
+        orchestrator
+            .pooled_tools(&key)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.tool_name().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(), ["one", "lookup"]);
+
+    let client = orchestrator.connection_pool.get(&key).unwrap();
+    assert!(orchestrator.connection_pool.set_listing(
+        &key,
+        &client,
+        Listing::Failed("busy".to_string()),
+        Vec::new().into(),
+        || {},
+    ));
+    assert_eq!(names(), ["one", "lookup"]);
+}
+
+/// An alias of a tool that a pooled connection listed is read in the
+/// inventory: registered again with another target, it is refused.
+#[tokio::test]
+async fn an_alias_of_a_pooled_tool_registered_again_with_another_target_is_not_called() {
+    use crate::core::session::{McpServerBinding, McpToolSession};
+
+    let server = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let orchestrator = McpOrchestrator::new(McpConfig::default()).await.unwrap();
+    let connected = connect_account(&orchestrator, &server.url).await;
+    orchestrator
+        .register_alias("find", &connected.server_key, "lookup", None)
+        .unwrap();
+    let session = McpToolSession::new(
+        &orchestrator,
+        vec![McpServerBinding {
+            label: "tools".to_string(),
+            server_key: connected.server_key,
+            allowed_tools: None,
+            list_error: None,
+            pool_key: Some(connected.pool_key),
+        }],
+        "request",
+    );
+    assert!(session.has_exposed_tool("find"));
+
+    orchestrator
+        .tool_inventory()
+        .insert_entry(ToolEntry::from_server_tool(
+            "server2",
+            create_test_tool("search"),
+        ));
+    orchestrator
+        .register_alias("find", "server2", "search", None)
+        .unwrap();
+    let refused = session
+        .execute_tool(ToolExecutionInput {
+            call_id: "call".to_string(),
+            tool_name: "find".to_string(),
+            arguments: serde_json::json!({}),
+        })
+        .await;
+    assert_eq!(
+        refused.error_message.as_deref(),
+        Some("Tool 'find' is not in this session's exposed tool map")
+    );
 }
 
 /// A static server's reconnection lock leaves the map with the last
