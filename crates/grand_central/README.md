@@ -273,7 +273,7 @@ It still calls the policy spec "the policy document".
 
 - Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
 
-- A `pd-pair` binding beside such a match on the HTTP pair router of an SMG gateway under a standalone service: no case checks that road yet.
+- A `pd-pair` binding beside a match on a prompt size or a priority, on an SMG gateway's HTTP pair router under a standalone service: no case checks those yet.
 
 - An `overload` block chosen by the request: not planned.
   A host builds its workers with one default set of thresholds, and an SMG gateway's routes read one shed word for the process.

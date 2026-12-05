@@ -202,8 +202,9 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 - A target source in a routing key of such a document, in any host.
   A request's number is read by the model alone, ahead of the request's facts, so the validator refuses the source by its path (`bindings[N].routing_key.sources[M].target`).
 
-- A `pd-pair` binding in such a document, on the HTTP pair router of an SMG gateway under a controller.
-  No case checks that road yet: the gateway's cases of either plan beside such a match run on its gRPC routes.
+- A `pd-pair` binding beside a match on a prompt size or a priority band in such a document, on the HTTP pair router of an SMG gateway under a controller.
+  No case checks those two there yet: one case places that router's pair by a tenant and by a header.
+  Under a controller, the gateway's other cases of either plan beside such a match run on its gRPC routes.
   The stock controller takes either plan beside any request field but `match.uncached_tokens`, as a host does where the engine runs in its own process.
   It keeps each of a pair's two records under the binding its own frame's facts resolve to.
   `match.tenant` and `match.priority` need a host that states the fact, as on a binding of one profile.
