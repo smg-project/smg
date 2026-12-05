@@ -521,23 +521,35 @@ pub(crate) async fn encode_blocking_in_batch(
 /// the call's [`InPlaceBudget`]; the texts in place are encoded one after
 /// another on the calling thread, the call yielding the worker once per spent
 /// share, and the texts worth the trip run on the pool beside them, started
-/// with the pass's first poll and joined at its end. The encodings in the
-/// texts' order.
+/// with the pass's first poll and joined at its end. A text on the pool is
+/// lent to its job and comes back with its encoding, as [`encode_blocking`]
+/// lends one, so no text is copied; a pass that fails may leave a lent text
+/// empty. The encodings in the texts' order.
 pub(crate) async fn encode_texts_blocking(
     tokenizer: Arc<dyn Tokenizer>,
-    texts: &[String],
+    texts: &mut [String],
     add_special_tokens: bool,
 ) -> anyhow::Result<Vec<Encoding>> {
-    place_all(
-        texts.iter(),
+    let outputs = place_all(
+        texts.iter_mut(),
         |text| text.len(),
-        |text| tokenizer.encode(text.as_str(), add_special_tokens),
+        |text| Ok((tokenizer.encode(text.as_str(), add_special_tokens)?, None)),
         |text| {
-            let (tokenizer, text) = (tokenizer.clone(), text.to_string());
-            Box::new(move || tokenizer.encode(&text, add_special_tokens))
+            let (tokenizer, lent) = (tokenizer.clone(), std::mem::take(text));
+            Box::new(move || Ok((tokenizer.encode(&lent, add_special_tokens)?, Some(lent))))
         },
     )
-    .await
+    .await?;
+    Ok(texts
+        .iter_mut()
+        .zip(outputs)
+        .map(|(text, (encoding, lent))| {
+            if let Some(lent) = lent {
+                *text = lent;
+            }
+            encoding
+        })
+        .collect())
 }
 
 /// Decode a call's prompts given as ids, `lists`, as one pass over them, as
