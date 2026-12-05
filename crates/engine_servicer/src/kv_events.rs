@@ -202,6 +202,22 @@ pub(crate) const HISTORY_BYTES_ENV: &str = "SMG_KV_EVENT_HISTORY_BYTES";
 pub const DEFAULT_HISTORY_BATCHES: usize = 10_000;
 pub const DEFAULT_HISTORY_BYTES: usize = 256 << 20;
 const DEFAULT_REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Silence after a replay page's first batch that ends the page: the engine
+/// sends its buffer in one burst, so a pause this long means the rest was
+/// dropped at its send high-water mark (see [`Replay`]).
+const DEFAULT_REPLAY_IDLE: Duration = Duration::from_millis(250);
+/// Pages one replay asks for at most: a 10,000-batch buffer is about ten
+/// (vLLM walks its whole buffer for each, from its oldest batch), and the
+/// bound only stops a publisher that outpaces the paging.
+const MAX_REPLAY_PAGES: usize = 64;
+/// One replay's time budget over all its pages, in replay timeouts: the
+/// publisher task reads no live batch meanwhile.
+const REPLAY_BUDGET_TIMEOUTS: u32 = 4;
+/// ZMQ's default send high-water mark, which the replay ROUTER of vLLM
+/// releases before v0.33 keeps: a burst past it loses messages, and a page
+/// that brought fewer cannot have lost any. (Later vLLM sets the mark to
+/// twice its replay buffer, so its first page comes whole.)
+const ENGINE_REPLAY_SEND_MARK: usize = 1_000;
 /// How often the start replay is retried while the engine's replay socket
 /// does not answer yet.
 const PRIME_RETRY: Duration = Duration::from_secs(1);
@@ -258,6 +274,9 @@ pub struct RelayConfig {
     pub history_bytes: usize,
     /// How long a replay reply may take before the rest of a gap is lost.
     pub replay_timeout: Duration,
+    /// Silence after a replay page's first batch that ends the page, which
+    /// is then asked again from after its last batch (see `Replay`).
+    pub replay_idle: Duration,
     /// How often a subscriber's stream checks the load record for a change
     /// while no batch flows.
     pub load_tick: Duration,
@@ -283,6 +302,7 @@ impl RelayConfig {
             history_batches: env_usize(HISTORY_BATCHES_ENV, DEFAULT_HISTORY_BATCHES),
             history_bytes: env_usize(HISTORY_BYTES_ENV, DEFAULT_HISTORY_BYTES),
             replay_timeout: DEFAULT_REPLAY_TIMEOUT,
+            replay_idle: DEFAULT_REPLAY_IDLE,
             load_tick: DEFAULT_LOAD_TICK,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
@@ -586,6 +606,9 @@ pub struct RelayCounts {
     pub publisher_restarts: u64,
     /// Subscribers that fell behind the live channel and were refilled.
     pub subscribers_lagged: u64,
+    /// Batches read live that repeat a sequence already relayed (a replay
+    /// got it first), dropped.
+    pub live_duplicates: u64,
 }
 
 /// One rank's record: its window and where its publisher's count stands.
@@ -605,6 +628,51 @@ struct RankRecord {
     /// `AllBlocksCleared`: nothing from before it is live, so the sequences
     /// before the record no longer matter to a snapshot.
     cleared: bool,
+    /// What a replay relayed past the last live batch: the publisher's live
+    /// copies of those sequences may still be queued on the socket (the
+    /// start replay pages on to the engine's newest batch while the socket
+    /// is not read), and are duplicates, not a restart.
+    replayed_ahead: Option<ReplayedAhead>,
+}
+
+/// The sequences a replay relayed past the last live batch of a rank, each
+/// with the digest of its payload, in sequence order: a live batch is the
+/// copy of one only when its payload is that sequence's, byte for byte (by
+/// length and hash), so a publisher that restarted (even between two
+/// replay pages) is not taken for its own echo. The payload carries the
+/// publisher's timestamp, so a new incarnation's batch under an old
+/// sequence differs even when its events match; a payload that does not
+/// decode is told apart by its bytes as well.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ReplayedAhead {
+    digests: Vec<(u64, PayloadDigest)>,
+}
+
+impl ReplayedAhead {
+    /// Whether `seq` was replayed with `payload`.
+    fn holds(&self, seq: u64, payload: &[u8]) -> bool {
+        self.digests
+            .binary_search_by_key(&seq, |(sequence, _)| *sequence)
+            .is_ok_and(|at| self.digests[at].1 == PayloadDigest::of(payload))
+    }
+}
+
+/// A publisher payload's identity: its length and a hash of its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PayloadDigest {
+    len: usize,
+    hash: u64,
+}
+
+impl PayloadDigest {
+    fn of(payload: &[u8]) -> Self {
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hasher::write(&mut hasher, payload);
+        Self {
+            len: payload.len(),
+            hash: std::hash::Hasher::finish(&hasher),
+        }
+    }
 }
 
 /// The state the publisher tasks and the subscribers share.
@@ -670,6 +738,7 @@ impl RankRecord {
             started_at: None,
             unknown_before: 0,
             cleared: false,
+            replayed_ahead: None,
         }
     }
 
@@ -711,6 +780,27 @@ impl RankRecord {
         }
         Admission::Duplicate
     }
+
+    /// [`Self::admit`] for a batch read live off the socket with `payload`:
+    /// a sequence a replay already relayed past the last live batch, with
+    /// the payload that sequence was replayed with, is the live copy of it,
+    /// a duplicate, even where the sequence alone reads as a restart (a
+    /// regression, a startup clear, the counter back at 0 or 1). Any other
+    /// payload is a publisher that restarted since.
+    fn admit_live(&self, seq: u64, startup_clear: bool, payload: &[u8]) -> Admission {
+        let admission = self.admit(seq, startup_clear);
+        match admission {
+            Admission::Restart { .. }
+                if self
+                    .replayed_ahead
+                    .as_ref()
+                    .is_some_and(|ahead| ahead.holds(seq, payload)) =>
+            {
+                Admission::Duplicate
+            }
+            _ => admission,
+        }
+    }
 }
 
 impl Shared {
@@ -724,6 +814,7 @@ impl Shared {
         record.started_at = None;
         record.unknown_before = 0;
         record.cleared = false;
+        record.replayed_ahead = None;
         self.state.clear_rank(dp_rank);
         self.counts.publisher_restarts += 1;
         self.generation
@@ -1682,7 +1773,6 @@ async fn run(
                 continue;
             }
         };
-        primed = true;
         let message = match received {
             Ok(message) => message,
             Err(error) => {
@@ -1710,22 +1800,31 @@ async fn run(
             let record = &shared.ranks[index];
             (
                 record.cursor.is_none(),
-                record.admit(sequence, startup_clear),
+                record.admit_live(sequence, startup_clear, payload),
             )
         };
         if first && admission == Admission::Accept && joined_late(sequence, startup_clear) {
             relay.recover_start(sequence).await;
             // The replay may have given this sequence too.
-            admission = lock(&shared).ranks[index].admit(sequence, startup_clear);
+            admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload);
+        }
+        // A batch that moves the cursor (or restarts the rank) settles the
+        // start; a duplicate, an error or a malformed message does not.
+        if matches!(
+            admission,
+            Admission::Accept | Admission::Gap { .. } | Admission::Restart { .. }
+        ) {
+            primed = true;
         }
         if let Admission::Gap { from, to } = admission {
             relay.recover_gap(from..=to).await;
             // The replay may have run past the live sequence.
-            admission = lock(&shared).ranks[index].admit(sequence, startup_clear);
+            admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload);
         }
         match admission {
             Admission::Accept => relay.relay_live(sequence, decoded),
-            Admission::Gap { .. } | Admission::Duplicate => {}
+            Admission::Duplicate => lock(&shared).counts.live_duplicates += 1,
+            Admission::Gap { .. } => {}
             Admission::Restart { reason, last } => {
                 let (generation, counts) = {
                     let mut shared = lock(&shared);
@@ -1747,7 +1846,7 @@ async fn run(
                 // The SUB re-joins a restarted publisher a moment late too.
                 if joined_late(sequence, startup_clear) {
                     relay.recover_start(sequence).await;
-                    if lock(&shared).ranks[index].admit(sequence, startup_clear)
+                    if lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload)
                         != Admission::Accept
                     {
                         continue;
@@ -1810,13 +1909,22 @@ impl Relaying<'_> {
         if let Some(source) = self.progress.get() {
             source.note_engine_progress();
         }
-        self.relay(sequence, decoded);
+        self.relay_from(sequence, decoded, None);
+    }
+
+    /// [`Self::relay_from`] for a batch the engine's replay gave back as
+    /// `payload`.
+    fn relay(&mut self, sequence: u64, payload: &[u8]) {
+        let decoded = decode(payload, sequence);
+        self.relay_from(sequence, decoded, Some(PayloadDigest::of(payload)));
     }
 
     /// Normalize, remember and broadcast one batch under `sequence`, stamped
     /// with this source's rank (the socket's rank wins over the payload's,
     /// as in the Python relay: it is what the gateway keys its cursors by).
-    fn relay(&mut self, sequence: u64, decoded: Decoded) {
+    /// A replayed batch (its payload's digest `replayed`) extends the rank's
+    /// [`RankRecord::replayed_ahead`]; a live one (none) ends it.
+    fn relay_from(&mut self, sequence: u64, decoded: Decoded, replayed: Option<PayloadDigest>) {
         let (batch, undecodable) = match decoded {
             Decoded::Batch(mut batch) => {
                 batch.dp_rank = Some(self.source.rank);
@@ -1854,6 +1962,14 @@ impl Relaying<'_> {
                 record.started_at = Some(sequence);
             }
             record.cursor = Some(sequence);
+            match replayed {
+                None => record.replayed_ahead = None,
+                Some(digest) => record
+                    .replayed_ahead
+                    .get_or_insert_with(ReplayedAhead::default)
+                    .digests
+                    .push((sequence, digest)),
+            }
             if clears_rank(&batch) {
                 // The engine's cache is empty: nothing the batches before
                 // the record stored is live, so the snapshots cover the
@@ -1896,7 +2012,7 @@ impl Relaying<'_> {
     async fn recover_gap(&mut self, gap: RangeInclusive<u64>) {
         let (from, to) = (*gap.start(), *gap.end());
         lock(self.shared).counts.publisher_gaps += 1;
-        let filled = self.fill(gap).await;
+        let filled = self.fill(gap, false).await;
         let counts = lock(self.shared).counts.clone();
         warn!(
             endpoint = %self.source.endpoint,
@@ -1915,7 +2031,7 @@ impl Relaying<'_> {
     /// ask its replay for everything before, and record what even the replay
     /// no longer had as unknown before the record's start.
     async fn recover_start(&mut self, first_seen: u64) {
-        let filled = self.fill(0..=first_seen - 1).await;
+        let filled = self.fill(0..=first_seen - 1, true).await;
         let counts = {
             let mut shared = lock(self.shared);
             shared.ranks[self.index].unknown_before = filled.unknown_before;
@@ -1951,60 +2067,94 @@ impl Relaying<'_> {
     /// subscription reached it is known even if it never publishes again.
     /// `true` once the replay answered (batches, or an empty buffer: the
     /// engine is up and has nothing yet), `false` when it could not be
-    /// reached or did not finish, to be asked again.
+    /// reached or did not finish, to be asked again. Pages cut short after
+    /// the first (a page that failed or went silent, or the page or time
+    /// budget spent) still settle the start: a later page may come from a
+    /// restarted engine, so the rest is not asked from where the pages
+    /// stopped but filled as the gap before the next live batch.
+    ///
+    /// The trade-off: until that live batch comes, the record ends where
+    /// the pages stopped. An engine that goes idle right after a start
+    /// replay cut short publishes nothing that would expose the tail, so
+    /// the window reads as whole from its first batch and a subscriber from
+    /// zero is served that prefix from the history, without the tail and
+    /// without a mark that it is missing. The engine's next batch fills the
+    /// tail as a gap (live subscribers get it in order). A restart in that
+    /// time is read as usual.
     async fn prime_from_replay(&mut self) -> bool {
-        let Some(endpoint) = &self.source.replay_endpoint else {
+        let Some(endpoint) = self.source.replay_endpoint.clone() else {
             return true;
         };
-        let timeout = self.config.replay_timeout;
-        let (replies, complete) = match tokio::time::timeout(
-            timeout * 2,
-            replay(endpoint, 0, timeout),
-        )
-        .await
-        {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(error)) => {
-                debug!(endpoint = %self.source.endpoint, %error, "KV event replay not answering yet");
-                return false;
+        let mut replay = Replay::new(
+            &endpoint,
+            0,
+            None,
+            self.config.replay_timeout,
+            self.config.replay_idle,
+        );
+        let mut first = None;
+        let mut unknown_before = 0;
+        let (mut expected, mut taken, mut last) = (0u64, 0u64, 0u64);
+        loop {
+            let page = match replay.next_page().await {
+                Ok(Some(page)) => page,
+                Ok(None) => break,
+                Err(error) => {
+                    debug!(endpoint = %self.source.endpoint, %error, "KV event replay not answering yet");
+                    return false;
+                }
+            };
+            if first.is_none() {
+                let Some(&(head, _)) = page.first() else {
+                    continue;
+                };
+                // The publishers count from 0 (vLLM, SGLang) or 1 (the mock
+                // engine).
+                unknown_before = if head <= 1 { 0 } else { head };
+                {
+                    let mut shared = lock(self.shared);
+                    if shared.ranks[self.index].cursor.is_some() {
+                        // A live batch got in first and settled the start.
+                        return true;
+                    }
+                    // Before the first batch is visible: a snapshot taken
+                    // between pages must not read the history as whole.
+                    shared.ranks[self.index].unknown_before = unknown_before;
+                }
+                if unknown_before > 0 {
+                    self.lose(0, head - 1);
+                }
+                first = Some(head);
+                expected = head;
             }
-            Err(_) => return false,
-        };
-        if lock(self.shared).ranks[self.index].cursor.is_some() {
-            // A live batch got in first and settled the start.
-            return true;
+            // Each page is relayed as it comes: the rank's cursor moves and
+            // one page at a time is held.
+            for (sequence, payload) in page {
+                if sequence < expected {
+                    continue;
+                }
+                if expected < sequence {
+                    self.lose(expected, sequence - 1);
+                }
+                self.relay(sequence, &payload);
+                taken += 1;
+                last = sequence;
+                expected = sequence + 1;
+            }
         }
-        if replies.is_empty() {
-            if complete {
+        let Some(first) = first else {
+            if lock(self.shared).ranks[self.index].cursor.is_some() {
+                return true;
+            }
+            if replay.complete() {
                 info!(
                     endpoint = %self.source.endpoint,
                     rank = self.source.rank,
                     "KV event relay asked the publisher's replay at start; it holds nothing yet"
                 );
             }
-            return complete;
-        }
-        let first = replies[0].0;
-        // The publishers count from 0 (vLLM, SGLang) or 1 (the mock engine).
-        let unknown_before = if first <= 1 { 0 } else { first };
-        if unknown_before > 0 {
-            self.lose(0, first - 1);
-        }
-        let mut expected = first;
-        let mut taken = 0u64;
-        let mut last = first;
-        for (sequence, payload) in replies {
-            if sequence < expected {
-                continue;
-            }
-            if expected < sequence {
-                self.lose(expected, sequence - 1);
-            }
-            self.relay(sequence, decode(&payload, sequence));
-            taken += 1;
-            last = sequence;
-            expected = sequence + 1;
-        }
+            return replay.complete();
+        };
         let counts = {
             let mut shared = lock(self.shared);
             shared.ranks[self.index].unknown_before = unknown_before;
@@ -2019,6 +2169,7 @@ impl Relaying<'_> {
                 first,
                 last,
                 batches = taken,
+                complete = replay.complete(),
                 ?counts,
                 "KV event relay primed from the publisher's replay at start"
             );
@@ -2029,6 +2180,7 @@ impl Relaying<'_> {
                 first,
                 last,
                 batches = taken,
+                complete = replay.complete(),
                 unknown_before,
                 ?counts,
                 "KV event relay primed from the publisher's replay at start; the replay no \
@@ -2038,26 +2190,15 @@ impl Relaying<'_> {
         true
     }
 
-    /// Fill `gap` from the engine's replay socket: what it gives back is
-    /// relayed under its sequence (past the gap's end too, when the replay
-    /// ran ahead of the live socket), what it does not becomes holes.
-    async fn fill(&mut self, gap: RangeInclusive<u64>) -> Filled {
+    /// Fill `gap` from the engine's replay socket: what it gives back up to
+    /// the gap's end is relayed under its sequence (what lies past it is the
+    /// live socket's), what it does not becomes holes. At the
+    /// incarnation's start (`at_start`, the gap from 0), what the replay no
+    /// longer reaches is recorded as the rank's `unknown_before` before any
+    /// batch or hole of the gap is visible, so a snapshot taken between pages
+    /// never reads the history as whole.
+    async fn fill(&mut self, gap: RangeInclusive<u64>, at_start: bool) -> Filled {
         let (from, to) = (*gap.start(), *gap.end());
-        let replies = match &self.source.replay_endpoint {
-            Some(endpoint) => match replay(endpoint, from, self.config.replay_timeout).await {
-                Ok((replies, _)) => replies,
-                Err(error) => {
-                    warn!(
-                        endpoint = %self.source.endpoint,
-                        rank = self.source.rank,
-                        %error,
-                        "KV event replay failed; the gap stays"
-                    );
-                    Vec::new()
-                }
-            },
-            None => Vec::new(),
-        };
         let mut expected = from;
         let mut filled = Filled {
             recovered: 0,
@@ -2065,26 +2206,58 @@ impl Relaying<'_> {
             unknown_before: 0,
         };
         let mut first_known = None;
-        for (sequence, payload) in replies {
-            if sequence < expected {
-                continue;
+        if let Some(endpoint) = self.source.replay_endpoint.clone() {
+            let mut replay = Replay::new(
+                &endpoint,
+                from,
+                Some(to),
+                self.config.replay_timeout,
+                self.config.replay_idle,
+            );
+            loop {
+                let page = match replay.next_page().await {
+                    Ok(Some(page)) => page,
+                    Ok(None) => break,
+                    Err(error) => {
+                        warn!(
+                            endpoint = %self.source.endpoint,
+                            rank = self.source.rank,
+                            %error,
+                            "KV event replay failed; the gap stays"
+                        );
+                        break;
+                    }
+                };
+                // Each page is relayed as it comes: the rank's cursor moves
+                // and one page at a time is held.
+                for (sequence, payload) in page {
+                    if sequence < expected {
+                        continue;
+                    }
+                    if first_known.is_none() {
+                        first_known = Some(sequence);
+                        if at_start {
+                            lock(self.shared).ranks[self.index].unknown_before = sequence - from;
+                        }
+                    }
+                    if expected < sequence {
+                        filled.lost += sequence - expected;
+                        self.lose(expected, sequence - 1);
+                    }
+                    self.relay(sequence, &payload);
+                    filled.recovered += 1;
+                    expected = sequence + 1;
+                }
             }
-            if expected < sequence {
-                filled.lost += sequence - expected;
-                self.lose(expected, sequence - 1);
-            }
-            if first_known.is_none() {
-                first_known = Some(sequence);
-            }
-            self.relay(sequence, decode(&payload, sequence));
-            filled.recovered += 1;
-            expected = sequence + 1;
+        }
+        filled.unknown_before = first_known.map_or(to + 1 - from, |first| first - from);
+        if at_start && first_known.is_none() {
+            lock(self.shared).ranks[self.index].unknown_before = filled.unknown_before;
         }
         if expected <= to {
             filled.lost += to + 1 - expected;
             self.lose(expected, to);
         }
-        filled.unknown_before = first_known.map_or(to + 1 - from, |first| first - from);
         lock(self.shared).counts.gap_batches_recovered += filled.recovered;
         filled
     }
@@ -2099,41 +2272,198 @@ impl Relaying<'_> {
     }
 }
 
-/// Ask a publisher's replay ROUTER for its buffered batches from `from`:
+/// A publisher's replay ROUTER asked for its buffered batches from `from`:
 /// `[b"", from as 8 bytes big-endian]` on a DEALER; replies are
 /// `[b"", topic, seq, payload]` (vLLM) or `[b"", seq, payload]` (SGLang),
-/// ending with the all-ones sequence. Returned in arrival order with whether
-/// the end marker arrived; a stop before it returns what arrived.
-async fn replay(
+/// ending with the all-ones sequence. vLLM sends its whole buffer (10,000
+/// batches by default) in one burst, and before v0.33 its ROUTER kept ZMQ's
+/// default send high-water mark of 1,000 messages
+/// ([`ENGINE_REPLAY_SEND_MARK`]): a ROUTER drops what a peer's full pipe
+/// does not take without a word, so one request brings about the oldest
+/// 1,000 batches of a fuller buffer and then silence. So the replay is
+/// asked a page at a time ([`replay_page`]), each from after the last batch
+/// the pages before brought, and the caller relays each page as it comes
+/// ([`Replay::next_page`]), until one of these:
+///
+/// - an end marker on a page under the mark: nothing was dropped, the replay
+///   is complete (a page at the mark or over it may have lost its tail before
+///   a late end marker got in, so the next page confirms it);
+/// - `until` reached (a gap's end: what lies past it the live socket brings);
+/// - a page that brings nothing, a page that fails after the first, the page
+///   bound or the time budget ([`REPLAY_BUDGET_TIMEOUTS`] times `timeout`,
+///   over every connect, send and receive of every page): incomplete.
+struct Replay<'a> {
+    endpoint: &'a str,
+    from: u64,
+    until: Option<u64>,
+    timeout: Duration,
+    idle: Duration,
+    deadline: Instant,
+    next: u64,
+    pages: usize,
+    received: usize,
+    done: bool,
+    complete: bool,
+}
+
+impl<'a> Replay<'a> {
+    fn new(
+        endpoint: &'a str,
+        from: u64,
+        until: Option<u64>,
+        timeout: Duration,
+        idle: Duration,
+    ) -> Self {
+        Self {
+            endpoint,
+            from,
+            until,
+            timeout,
+            idle,
+            deadline: Instant::now() + timeout * REPLAY_BUDGET_TIMEOUTS,
+            next: from,
+            pages: 0,
+            received: 0,
+            done: false,
+            complete: false,
+        }
+    }
+
+    /// The next page's batches in sequence order (possibly none), `None`
+    /// once the replay stopped, or the first page's error.
+    async fn next_page(&mut self) -> Result<Option<Vec<(u64, Vec<u8>)>>, String> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.pages == MAX_REPLAY_PAGES {
+            self.stop("page bound");
+            return Ok(None);
+        }
+        if Instant::now() >= self.deadline {
+            self.stop("time budget");
+            return Ok(None);
+        }
+        self.pages += 1;
+        let (batches, end) = match replay_page(
+            self.endpoint,
+            self.next,
+            self.until,
+            self.deadline,
+            self.timeout,
+            self.idle,
+        )
+        .await
+        {
+            Ok(answer) => answer,
+            // What earlier pages brought stands; the rest is a stop.
+            Err(error) if self.pages > 1 => {
+                warn!(
+                    endpoint = self.endpoint,
+                    from = self.from,
+                    next = self.next,
+                    %error,
+                    "KV event replay page failed"
+                );
+                self.stop("page failure");
+                return Ok(None);
+            }
+            Err(error) => {
+                self.done = true;
+                return Err(error);
+            }
+        };
+        let brought = batches.len();
+        if let Some(&(last, _)) = batches.last() {
+            self.next = last + 1;
+        }
+        self.received += brought;
+        if end && brought < ENGINE_REPLAY_SEND_MARK {
+            self.done = true;
+            self.complete = true;
+            if self.pages > 1 {
+                debug!(
+                    endpoint = self.endpoint,
+                    from = self.from,
+                    pages = self.pages,
+                    received = self.received,
+                    "KV event replay paged"
+                );
+            }
+        } else if self.until.is_some_and(|until| self.next > until) {
+            self.done = true;
+        } else if brought == 0 {
+            self.stop("silence");
+        }
+        Ok(Some(batches))
+    }
+
+    /// Whether the replay ended on its end marker, nothing dropped.
+    fn complete(&self) -> bool {
+        self.complete
+    }
+
+    fn stop(&mut self, reason: &'static str) {
+        self.done = true;
+        warn!(
+            endpoint = self.endpoint,
+            from = self.from,
+            pages = self.pages,
+            received = self.received,
+            stop = reason,
+            "KV event replay ended early"
+        );
+    }
+}
+
+/// One replay request on a fresh DEALER (so a page's stragglers never mix
+/// into the next): the batches from `from` while they come consecutively,
+/// and whether the end marker closed them. The first batch may start past
+/// `from` (the buffer rolled past it); a later one that skips ahead is the
+/// high-water mark dropping mid-burst, and ends the page before it. The first
+/// reply may take `timeout`; after it, `idle` of silence ends the page. The
+/// page also ends at the batch that reaches `until` and at `deadline`, which
+/// bounds the connect, the send and every receive.
+async fn replay_page(
     endpoint: &str,
     from: u64,
+    until: Option<u64>,
+    deadline: Instant,
     timeout: Duration,
+    idle: Duration,
 ) -> Result<(Vec<(u64, Vec<u8>)>, bool), String> {
+    let left = || deadline.saturating_duration_since(Instant::now());
     let mut dealer = DealerSocket::new();
-    dealer
-        .connect(endpoint)
-        .await
-        .map_err(|error| format!("could not connect to replay {endpoint}: {error}"))?;
+    match tokio::time::timeout(timeout.min(left()), dealer.connect(endpoint)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(format!("could not connect to replay {endpoint}: {error}")),
+        Err(_) => return Err(format!("could not connect to replay {endpoint} in time")),
+    }
     let mut request = ZmqMessage::from(Vec::new());
     request.push_back(from.to_be_bytes().to_vec().into());
-    dealer
-        .send(request)
-        .await
-        .map_err(|error| format!("could not send the replay request to {endpoint}: {error}"))?;
-    let mut replies = Vec::new();
+    match tokio::time::timeout(left(), dealer.send(request)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return Err(format!(
+                "could not send the replay request to {endpoint}: {error}"
+            ))
+        }
+        Err(_) => {
+            return Err(format!(
+                "could not send the replay request to {endpoint} in time"
+            ))
+        }
+    }
+    let mut batches: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut expected = from;
     loop {
-        let reply = match tokio::time::timeout(timeout, dealer.recv()).await {
+        let wait = if batches.is_empty() { timeout } else { idle }.min(left());
+        if wait.is_zero() {
+            return Ok((batches, false));
+        }
+        let reply = match tokio::time::timeout(wait, dealer.recv()).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) => return Err(format!("replay from {endpoint} failed: {error}")),
-            Err(_) => {
-                warn!(
-                    endpoint,
-                    from,
-                    received = replies.len(),
-                    "KV event replay timed out"
-                );
-                return Ok((replies, false));
-            }
+            Err(_) => return Ok((batches, false)),
         };
         let (sequence, payload) = match reply.len() {
             3 => (reply.get(1), reply.get(2)),
@@ -2148,12 +2478,29 @@ async fn replay(
             return Err(format!("malformed replay reply from {endpoint}"));
         };
         if sequence.as_ref() == &END_SEQUENCE[..] {
-            return Ok((replies, true));
+            return Ok((batches, true));
         }
         if sequence.len() != 8 {
             return Err(format!("malformed replay sequence from {endpoint}"));
         }
-        replies.push((low64_big_endian(sequence.as_ref()), payload.to_vec()));
+        let sequence = low64_big_endian(sequence.as_ref());
+        if sequence < expected {
+            continue;
+        }
+        if until.is_some_and(|until| sequence > until) {
+            // The buffer rolled past the range's end: what lies past it is
+            // the live socket's.
+            return Ok((batches, false));
+        }
+        if sequence > expected && !batches.is_empty() {
+            // Dropped mid-burst: the next page asks from `expected`.
+            return Ok((batches, false));
+        }
+        batches.push((sequence, payload.to_vec()));
+        expected = sequence + 1;
+        if until.is_some_and(|until| sequence >= until) {
+            return Ok((batches, false));
+        }
     }
 }
 

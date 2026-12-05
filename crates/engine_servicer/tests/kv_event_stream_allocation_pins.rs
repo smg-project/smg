@@ -117,6 +117,7 @@ impl Bed {
             history_batches: DEFAULT_HISTORY_BATCHES,
             history_bytes: DEFAULT_HISTORY_BYTES,
             replay_timeout: Duration::from_secs(2),
+            replay_idle: Duration::from_millis(250),
             load_tick: Duration::from_millis(100),
             heartbeat_interval: Duration::from_secs(1),
             heartbeat_backoff: Duration::from_secs(5),
