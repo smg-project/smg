@@ -190,7 +190,7 @@ impl ListCell {
     ) -> Option<usize> {
         let places = self.1.get_or_init(|| Box::new(Places::of(workers)));
         debug_assert!(
-            Arc::ptr_eq(&places.list, workers),
+            places.are_of(workers),
             "a cell is lent with the list it stands beside"
         );
         places.place_of(workers, worker)
@@ -237,6 +237,13 @@ impl Places {
             list: Arc::clone(workers),
             by_address,
         }
+    }
+
+    /// Whether the places were made of `workers`: of that very list, by its
+    /// address. A cell asks it of the list it is lent with, in a build with
+    /// debug assertions.
+    fn are_of(&self, workers: &Arc<[Arc<dyn Worker>]>) -> bool {
+        Arc::ptr_eq(&self.list, workers)
     }
 
     /// The first place of `worker` in `workers`. The list is asked itself at
