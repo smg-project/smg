@@ -844,9 +844,9 @@ impl EncodeLists<'_> {
                 };
                 let mut placed = placed.borrow_mut();
                 let (engine, placed) = (spec.engine(), &mut **placed);
-                *answer = engine.decide_encode_pair_judged(
+                engine.decide_encode_pair_into(
                     facts, &pool, pools, encode, items, prefill_cx, decode_cx, encode_cx, unmet,
-                    scratch, placed,
+                    scratch, placed, answer,
                 );
                 let decision = &*answer;
                 // An entry that lent room for its pair's side shadows: each
@@ -1088,7 +1088,7 @@ impl Loaded<'_, '_> {
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<Decision, DecisionRefused> {
-        self.over_three(maker, placed, |lists, request, loads, placed| {
+        self.over_three(maker, None, placed, |lists, request, loads, placed| {
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
             let token_key = |page| maker.token_key(page);
@@ -1149,7 +1149,7 @@ impl Loaded<'_, '_> {
         late: Option<&super::place::Made<'_, '_>>,
         whole: &mut Option<(DecideOutcome, bool)>,
     ) -> Result<(), DecisionRefused> {
-        self.over_three(maker, placed, |lists, request, loads, placed| {
+        self.over_three(maker, late, placed, |lists, request, loads, placed| {
             let later = request.constraints.decode_later;
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
@@ -1183,9 +1183,17 @@ impl Loaded<'_, '_> {
     /// reads ([`Self::loads_read`]), under the engine's catch. A request
     /// of another phase than `Prefill`, or other lists, is a side sent on
     /// its own. `placed` is left empty where no decision is made.
+    ///
+    /// `late` is the request as the engine's own call made it, which is
+    /// the maker itself: it lends its lists where they stand
+    /// ([`super::place::Made::lists`]), as it lends a pair's. A maker
+    /// asked for them hands them by value, and the three are read where
+    /// that answer stands. Bound by value, the lists' whole record was
+    /// copied into the pass once more.
     fn over_three<R>(
         self,
         maker: &impl LendsLists,
+        late: Option<&super::place::Made<'_, '_>>,
         placed: &mut EncodePlaced,
         decide: impl FnOnce(
             &EncodeLists<'_>,
@@ -1196,12 +1204,19 @@ impl Loaded<'_, '_> {
     ) -> Result<R, DecisionRefused> {
         let decided = self.caught(|| {
             let mut request = self.made(maker);
-            let asked = (request.facts.phase, maker.workers());
-            let (Phase::Prefill, WorkerLists::Encode(lists)) = asked else {
+            let own;
+            let lent = match late {
+                Some(made) => made.lists(),
+                None => {
+                    own = maker.workers();
+                    &own
+                }
+            };
+            let (Phase::Prefill, WorkerLists::Encode(lists)) = (request.facts.phase, lent) else {
                 return Err(DecisionRefused::PairSide);
             };
             let read = self.loads_read(maker);
-            Ok(decide(&lists, &mut request, read.snapshot(), placed))
+            Ok(decide(lists, &mut request, read.snapshot(), placed))
         });
         // A refusal, and a decision that panicked, leave no key placed.
         if decided.is_err() {

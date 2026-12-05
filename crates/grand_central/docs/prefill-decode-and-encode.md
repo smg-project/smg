@@ -156,7 +156,7 @@ It then picks an encoder for each item, among the encoders that serve that prefi
 A request with no media items needs no encoder, and is placed as its pair alone.
 
 - The gateway states each item's content hash as its key, so an encode profile with `consistent-hash` can place each item by that hash.
-  Where the encoders push their items to the prefill, it can also state one key over all the hashes, which places the items together.
+  Where the encoders push their encoded output to the prefill, it can also state one key over all the hashes, which places the items together.
 - Images and videos need an encoder that accepts images, and a request can also need a decode worker that accepts them.
 - Every choice is made before anything is sent.
 
