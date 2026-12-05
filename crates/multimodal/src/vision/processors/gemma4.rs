@@ -403,7 +403,6 @@ impl Layout {
     }
 }
 
-/// The resized, patchified and padded form of one image or frame.
 /// One image or frame appended to its batch: its patches in reading order,
 /// then the zero padding to `max_patches * patch_pixels` values, onto
 /// `values`, and its `max_patches * 2` positions onto `positions`; the
@@ -496,12 +495,16 @@ fn stack<'a, F: RgbSource + 'a>(
     // Every frame encodes straight into the batch, each element written once
     // into one plain allocation: a zeroed allocation of this size costs the
     // allocator's page faults, and the patches overwrite all of it but the
-    // padding. Reserved before the first resize, so a refusal is the
-    // request's error before that work.
+    // padding. Counted and reserved before the first resize, so a batch too
+    // large to count or to reserve is the request's error before that work.
+    let elements = max_patches
+        .checked_mul(patch_pixels)
+        .and_then(|frame| frame.checked_mul(count))
+        .ok_or_else(|| {
+            TransformError::ReserveRefused("Gemma 4 patch batch size overflow".into())
+        })?;
     let mut values = Vec::new();
-    values
-        .try_reserve_exact(count * max_patches * patch_pixels)
-        .map_err(refused)?;
+    values.try_reserve_exact(elements).map_err(refused)?;
     let mut positions = Vec::with_capacity(count * max_patches * 2);
     let tokens = frames
         .map(|frame| encode(frame, params, pixels, &mut values, &mut positions))
@@ -1228,6 +1231,14 @@ mod tests {
                         .strip_prefix("cannot reserve Gemma 4 patch output: ")
                         .is_some_and(|cause| !cause.is_empty())),
                 "{result:?}"
+            );
+        }
+        for images in [9, 8192] {
+            let result = processor.preprocess(&vec![&image; images]);
+            assert!(
+                matches!(&result, Err(TransformError::ReserveRefused(message))
+                    if message == "Gemma 4 patch batch size overflow"),
+                "{images} images: {result:?}"
             );
         }
         assert!(matches!(
