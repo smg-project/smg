@@ -340,17 +340,20 @@ What the syntax says, and what the assembler does with it:
   call's end the bytes held come first and the one event of no bytes stands after them, before
   `ToolCallEnd`, as `tagged::end_cut_call` has it); a call that started keeps the pairs it read
   and gets no close (nothing at all when it read none, where `{}` closed before), except after
-  a bare `</arg_key>` or `</arg_value>` between pairs, which is refused and counted like the
-  rest but carries no member the client could lose, so the call stays whole (a recorded output
-  writes the last value's close twice); a tag the block's end cut short between pairs is the
-  member the model had begun, refused as cut short, and the call gets no close; and a block
-  that named no call has every byte refused, the marker that closed it included. The attributed
-  assembler (`tagged::attributed`: DSML, XTML, `<parameter name="…">`) refuses the same way
-  everything inside an invoke its syntax cannot read: a word between tags, a tag out of its place
-  or cut short, a tail a tag has no place for, an invoke that named no call (whole, its closing
-  tag included); a call that started keeps the members it read and gets no close, as here (its
-  section below). (A parameter tag written without its
-  `<` and a call's arguments written as JSON and closed with a region of the model's own, both
+  a bare `</arg_key>` or `</arg_value>` between pairs, or a doubled `</arg_key>` immediately after
+  a key's close with only whitespace between, which is refused and counted like the rest but
+  carries no member the client could lose, so the call stays whole (a recorded output writes the
+  last value's close twice; non-whitespace text between a key's close and another `</arg_key>`
+  invalidates the key instead, and a key left without its value after a doubled `</arg_key>` with
+  only whitespace after it still refuses its own tags as `TagCutShort` and withholds the close); a
+  tag the block's end cut short between pairs is the member the model had begun, refused as cut
+  short, and the call gets no close; and a block that named no call has every byte refused, the
+  marker that closed it included. The attributed assembler (`tagged::attributed`: DSML, XTML,
+  `<parameter name="…">`) refuses the same way everything inside an invoke its syntax cannot read:
+  a word between tags, a tag out of its place or cut short, a tail a tag has no place for, an
+  invoke that named no call (whole, its closing tag included); a call that started keeps the
+  members it read and gets no close, as here (its section below). (A parameter tag written without
+  its `<` and a call's arguments written as JSON and closed with a region of the model's own, both
   seen live, reached the client as content with the format's tokens in it before.)
 - **Every byte of the call lands in exactly one event**, with the Qwen assembler's accounting:
   the name's bytes in `ToolCallStart`, each tag's and value's bytes in the fragments they
