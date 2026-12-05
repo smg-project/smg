@@ -3967,12 +3967,16 @@ impl NativeEncoder {
                 // line it costs 16.5 to 18.2 of a token's 155 to 177
                 // instructions. Only its hit is compiled in; a miss is a call
                 // (`tokenize_piece_in_place`): with the whole probe there the
-                // walk kept less of its state in registers around a hit.
+                // walk kept less of its state in registers around a hit. The
+                // closure holds its references by value, so the walk reads
+                // each through one pointer, not through a pointer to it.
+                let (mapped, ids, cache) = (&mut *mapped, &mut *ids, &mut *cache);
+                let fallback = &mut fallback;
                 chain.pieces(
                     text,
                     words,
                     #[inline(always)]
-                    |start, end| {
+                    move |start, end| {
                         if let Err(declined) = self.tokenize_piece_in_place(
                             model,
                             text,
@@ -3981,7 +3985,7 @@ impl NativeEncoder {
                             ids,
                             cache,
                         ) {
-                            fallback = Some(declined);
+                            *fallback = Some(declined);
                         }
                     },
                 );
