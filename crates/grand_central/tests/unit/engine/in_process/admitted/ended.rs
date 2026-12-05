@@ -922,6 +922,64 @@ fn of_two_lines_on_one_count_the_line_whose_delay_changes_starts_with_no_send() 
     drop(pair);
 }
 
+/// One standing count goes on with one count. A pair's two profiles
+/// and a third, which no line reads, stand under one count. A push
+/// changes both sides' report delays, each to its own: two lines' counts
+/// read the standing count, and the third profile keeps its settings.
+/// The first of the two counts goes on with it. The second takes a copy
+/// and its line starts with no send: no two counts share rows under two
+/// delays.
+#[test]
+fn of_two_lines_counts_that_read_one_standing_count_one_goes_on_with_it() {
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
+    ]);
+    let presets = || PolicySpec::pair_presets("least_load", "least_load").expect("presets");
+    let engine = hosted(&admitting(beside_stood(presets()), 1, lines.clone()));
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decodes = side("decode", WorkerType::Decode, 1);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let request = request(0, 0, WorkerLists::Pair(paired(&published, &classes)));
+    let mut pair = engine.place(&request).expect("a placement");
+    pair.sent(Side::Prefill);
+    pair.sent(Side::Decode);
+    assert_eq!(lines_of(engine), [(1.0, 100.0, 1), (1.0, 100.0, 1)]);
+    let mut next = admitting(beside_stood(presets()), 2, lines);
+    for (name, delay_ms) in [("prefill", 60_000), ("decode", 30_000)] {
+        let profile = next.profiles.get_mut(name).expect("a side's profile");
+        profile.sent_report_delay_ms = Some(delay_ms);
+    }
+    let was = engine.document.load_full();
+    engine
+        .apply(applied(&next))
+        .expect("a number above the standing one");
+    let now = engine.document.load_full();
+    let (was, now) = (was.spec.engine(), now.spec.engine());
+    let stands = &was.sent_credits[0];
+    let goes_on = now
+        .sent_credits
+        .iter()
+        .filter(|count| Arc::ptr_eq(count, stands));
+    assert_eq!(
+        goes_on.count(),
+        1,
+        "one count goes on with the standing one"
+    );
+    // The lines read at the placing call: one more pair asks.
+    drop(engine.place(&request).expect("a placement"));
+    swept(engine);
+    let mut reads: Vec<f64> = lines_of(engine).iter().map(|line| line.0).collect();
+    reads.sort_by(f64::total_cmp);
+    assert_eq!(
+        reads,
+        [0.0, 1.0],
+        "one line reads on, one starts with no send"
+    );
+    drop(pair);
+}
+
 /// A line stated again behind a document that states none. No end
 /// reaches a count under that document, so the line's return reads each
 /// send the count holds as ended: a send that ended meanwhile is read by

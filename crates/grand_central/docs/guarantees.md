@@ -976,13 +976,16 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - It shares none.
   It takes a copy of the sends the standing tallies hold: for each rank of a worker, those of the tally that holds the most.
 
+- So a changed `sent_ttl_ms` applies from the next read.
+
 - One tally is the exception, where both specs state an admission's line: a line's tally under another `sent_report_delay_ms`.
-  Under no `sent_ttl_ms` it goes on with a standing tally that the push leaves behind.
+  Under no `sent_ttl_ms` it goes on with a standing tally: the one its line read, or one that the push leaves behind.
 
 - That standing tally has no time limit and no `spill.uncached_credit`.
   The line's tally shares its entries and reads them by its own delay ([the admission step](admission.md)).
 
-- So a changed `sent_ttl_ms` applies from the next read.
+- It takes the one its line read where another tally keeps the old settings and no line reads that tally.
+  That tally then takes a copy, and each profile that reads it is built anew though nothing of its own changed.
 
 - A send that every standing tally has released is in no copy.
   A tally starts empty where no tally stands.
@@ -1078,6 +1081,9 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A stage built again under another name is refused: validation holds every build to the name the stage is registered under.
 
+- A profile is built anew too where a line's tally goes on with the tally that the profile read ([Sends across specs](#sends-across-specs)).
+  Such a push changes the `sent_report_delay_ms` of a profile under a line, and this profile shared that profile's tally.
+
 **A plugin's stage built anew.**
 
 - A plugin outlives the stage that forwards a lease's words to it.
@@ -1106,6 +1112,8 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A tally under settings that no standing tally has is built new, and takes a copy as [Sends across specs](#sends-across-specs) says.
   That section names one exception: a line's tally under another `sent_report_delay_ms` can go on with a standing tally.
+
+- Where a line's tally goes on so with the tally that another profile read, that profile's tally is built new too and takes a copy.
 
 - Profiles under the same `sent_ttl_ms` and `sent_report_delay_ms` read one tally.
   A spec that states neither puts them all under one.

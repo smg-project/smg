@@ -207,7 +207,8 @@
 //!   line reads each earlier send until its end, by the next delay.
 //!   It goes on too where a profile that no line reads keeps the
 //!   settings before: that profile is built anew over a count of its
-//!   own, which takes a copy.
+//!   own, which takes a copy. A line that a later push states on that
+//!   copy reads its earlier sends as ended, as a line reads any copy.
 //!   A raised delay reads low by the sends that a read under the delay
 //!   before let go: those made between a report's sample less the next
 //!   delay and that sample less the delay before. The count let them
