@@ -87,11 +87,14 @@ use crate::{
 
 mod canary;
 mod decode_call;
+#[path = "candidates/demands.rs"]
 mod demands;
 mod encode;
 mod found;
 mod held;
+#[path = "candidates/labelled.rs"]
 mod labelled;
+#[path = "candidates/leaving.rs"]
 mod leaving;
 mod limits;
 mod named;
@@ -100,7 +103,9 @@ mod profiles;
 mod ring;
 mod sessions;
 mod single;
+#[path = "candidates/vetoes.rs"]
 mod vetoes;
+#[path = "candidates/wildcard.rs"]
 mod wildcard;
 
 /// A gateway that is not the cases' own.
