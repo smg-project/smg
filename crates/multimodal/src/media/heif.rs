@@ -121,15 +121,168 @@ pub(super) fn libheif_plane_alloc_bytes(width: u32, height: u32, bytes_per_pixel
     mem_h.saturating_mul(stride).saturating_add(ALIGNMENT - 1)
 }
 
-/// Estimates peak live pixel-buffer bytes during [`decode_into_pool`].
+/// Input geometry and sample layout for [`estimate_peak_decode_bytes_for_layout`].
+#[derive(Clone, Copy)]
+pub(super) struct HeifPeakLayout {
+    /// Pre-transform coded (`ispe`) dimensions (or output dimensions when `ispe` is absent).
+    pub(super) coded_dims: (u32, u32),
+    /// Post-transform (`irot`/`imir`/`clap`) output dimensions.
+    pub(super) out_dims: (u32, u32),
+    pub(super) color_space: ColorSpace,
+    pub(super) color_type: ColorType,
+    pub(super) luma_bpp: usize,
+    pub(super) chroma_bpp: usize,
+    pub(super) has_alpha: bool,
+}
+
+/// Estimates peak live pixel-buffer bytes during [`decode_into_pool`] across all four phases:
 ///
-/// [`decode_into_pool`] runs `LibHeif::decode` before taking the pooled destination buffer, so
-/// the two live peaks are:
-/// 1. Inside `LibHeif::decode`: decoded source planes (at `ispe` dimensions when larger than the
-///    cropped output), any multi-step color-conversion intermediate image, and `libheif`'s padded
-///    output plane (with no pooled destination allocated yet).
-/// 2. During the row copy after `LibHeif::decode` releases its source and intermediate images:
-///    `libheif`'s padded output plane alongside the packed pooled destination buffer.
+/// 1. Primary image transformations (`irot`/`imir`/`clap` in `ImageItem::decode_image`, before
+///    alpha attachment), including pre-crop `4:4:4` upsampling and rotated/cropped `4:4:4` copies
+///    for subsampled YCbCr (`4:2:0` / `4:2:2`) in both coded orientations.
+/// 2. Alpha auxiliary image decode/transform/scale alongside the post-transform primary image.
+/// 3. Multi-step `ColorConversionPipeline::convert_image` (post-transform input + step `in` +
+///    step `out` or final `libheif` output plane).
+/// 4. Pooled row copy after `LibHeif::decode` releases its source and intermediate images.
+pub(super) fn estimate_peak_decode_bytes_for_layout(layout: HeifPeakLayout) -> usize {
+    let (coded_w, coded_h) = layout.coded_dims;
+    let (out_w, out_h) = layout.out_dims;
+    let luma_bpp = layout.luma_bpp;
+    let chroma_bpp = layout.chroma_bpp;
+    let sample_bpp = luma_bpp.max(chroma_bpp);
+    let has_alpha = layout.has_alpha;
+    let color_space = layout.color_space;
+    let out_bpp = usize::from(layout.color_type.bytes_per_pixel());
+
+    let destination_bytes = (out_w as usize)
+        .saturating_mul(out_h as usize)
+        .saturating_mul(out_bpp);
+    let libheif_output_bytes = libheif_plane_alloc_bytes(out_w, out_h, out_bpp);
+
+    // `irot` 90°/270° swaps width and height before `clap`, and stride padding (64-px floor,
+    // 16-byte alignment, 512-byte cache-set bump) can differ across orientations and crop sizes.
+    let plane_max_orient = |w: u32, h: u32, bpp: usize| {
+        libheif_plane_alloc_bytes(w, h, bpp).max(libheif_plane_alloc_bytes(h, w, bpp))
+    };
+    let plane_pre_or_post = |bpp: usize| {
+        plane_max_orient(coded_w, coded_h, bpp).max(libheif_plane_alloc_bytes(out_w, out_h, bpp))
+    };
+    let rgb_or_interleaved_bytes = |w: u32, h: u32, channels: usize, bpp: usize| {
+        libheif_plane_alloc_bytes(w, h, bpp)
+            .saturating_mul(channels)
+            .max(libheif_plane_alloc_bytes(
+                w,
+                h,
+                bpp.saturating_mul(channels),
+            ))
+    };
+
+    // Phase 1: primary image decode and `irot`/`imir`/`clap` transforms (before alpha attachment).
+    let primary_coded_bytes = match color_space {
+        ColorSpace::Monochrome => libheif_plane_alloc_bytes(coded_w, coded_h, luma_bpp),
+        ColorSpace::YCbCr(chroma) => {
+            let y = libheif_plane_alloc_bytes(coded_w, coded_h, luma_bpp);
+            let (cw, ch) = match chroma {
+                Chroma::C420 => (coded_w.div_ceil(2), coded_h.div_ceil(2)),
+                Chroma::C422 => (coded_w.div_ceil(2), coded_h),
+                Chroma::C444 => (coded_w, coded_h),
+            };
+            let cb_cr = libheif_plane_alloc_bytes(cw, ch, chroma_bpp).saturating_mul(2);
+            y.saturating_add(cb_cr)
+        }
+        ColorSpace::Rgb(_) => {
+            let channels = if has_alpha { 4 } else { 3 };
+            rgb_or_interleaved_bytes(coded_w, coded_h, channels, sample_bpp)
+        }
+        _ => rgb_or_interleaved_bytes(coded_w, coded_h, 3, sample_bpp),
+    };
+    let transform_phase_bytes = match color_space {
+        ColorSpace::Monochrome => primary_coded_bytes.saturating_add(plane_pre_or_post(luma_bpp)),
+        ColorSpace::YCbCr(Chroma::C420 | Chroma::C422) => {
+            // `libheif` converts subsampled YCbCr to `4:4:4` at pre-crop dimensions before
+            // `irot`/`imir`/`clap`, keeping the source, `4:4:4` copy, and transformed `4:4:4`
+            // output live simultaneously.
+            let converted_444 =
+                libheif_plane_alloc_bytes(coded_w, coded_h, sample_bpp).saturating_mul(3);
+            let transformed_444 = plane_pre_or_post(sample_bpp).saturating_mul(3);
+            primary_coded_bytes
+                .saturating_add(converted_444)
+                .saturating_add(transformed_444)
+        }
+        ColorSpace::YCbCr(Chroma::C444) => primary_coded_bytes
+            .saturating_add(plane_pre_or_post(luma_bpp))
+            .saturating_add(plane_pre_or_post(chroma_bpp).saturating_mul(2)),
+        ColorSpace::Rgb(_) => {
+            let channels = if has_alpha { 4 } else { 3 };
+            let second = plane_pre_or_post(sample_bpp)
+                .saturating_mul(channels)
+                .max(plane_pre_or_post(sample_bpp.saturating_mul(channels)));
+            primary_coded_bytes.saturating_add(second)
+        }
+        _ => {
+            let converted_444 =
+                libheif_plane_alloc_bytes(coded_w, coded_h, sample_bpp).saturating_mul(3);
+            let transformed_444 = plane_pre_or_post(sample_bpp)
+                .saturating_mul(3)
+                .max(plane_pre_or_post(sample_bpp.saturating_mul(3)));
+            primary_coded_bytes
+                .saturating_add(converted_444)
+                .saturating_add(transformed_444)
+        }
+    };
+
+    // Phase 2: alpha auxiliary image decode/transform/scale alongside post-transform primary.
+    let post_transform_primary_bytes = match color_space {
+        ColorSpace::Monochrome => libheif_plane_alloc_bytes(out_w, out_h, luma_bpp),
+        ColorSpace::Rgb(_) => rgb_or_interleaved_bytes(out_w, out_h, 3, sample_bpp),
+        _ => libheif_plane_alloc_bytes(out_w, out_h, sample_bpp).saturating_mul(3),
+    };
+    let alpha_phase_bytes = if has_alpha {
+        let alpha_coded = libheif_plane_alloc_bytes(coded_w, coded_h, sample_bpp);
+        let alpha_second = plane_pre_or_post(sample_bpp);
+        post_transform_primary_bytes
+            .saturating_add(alpha_coded)
+            .saturating_add(alpha_second)
+    } else {
+        0
+    };
+
+    // Phase 3: `ColorConversionPipeline::convert_image` keeps `input` (post-transform primary +
+    // alpha) live while each step holds both its `in` and `out` images simultaneously.
+    let post_transform_input_bytes = if has_alpha {
+        match color_space {
+            ColorSpace::Rgb(_) => rgb_or_interleaved_bytes(out_w, out_h, 4, sample_bpp),
+            _ => post_transform_primary_bytes
+                .saturating_add(libheif_plane_alloc_bytes(out_w, out_h, sample_bpp)),
+        }
+    } else {
+        post_transform_primary_bytes
+    };
+    let conversion_phase_bytes = if sample_bpp > 1 {
+        let hdr_planar =
+            libheif_plane_alloc_bytes(out_w, out_h, sample_bpp).saturating_mul(out_bpp);
+        post_transform_input_bytes
+            .saturating_add(hdr_planar)
+            .saturating_add(hdr_planar.max(libheif_output_bytes))
+    } else if matches!(color_space, ColorSpace::Monochrome) && !has_alpha {
+        post_transform_input_bytes.saturating_add(libheif_output_bytes)
+    } else {
+        let sdr_planar = libheif_plane_alloc_bytes(out_w, out_h, 1).saturating_mul(out_bpp);
+        post_transform_input_bytes
+            .saturating_add(sdr_planar)
+            .saturating_add(sdr_planar.max(libheif_output_bytes))
+    };
+
+    // Phase 4: pooled row copy after `LibHeif::decode` drops source and intermediate planes.
+    let copy_phase_bytes = libheif_output_bytes.saturating_add(destination_bytes);
+
+    transform_phase_bytes
+        .max(alpha_phase_bytes)
+        .max(conversion_phase_bytes)
+        .max(copy_phase_bytes)
+}
+
+/// Estimates peak live pixel-buffer bytes during [`decode_into_pool`] from an [`ImageHandle`].
 fn estimate_peak_decode_bytes(
     image_handle: &ImageHandle,
     color_space: ColorSpace,
@@ -137,7 +290,7 @@ fn estimate_peak_decode_bytes(
 ) -> usize {
     let out_w = image_handle.width();
     let out_h = image_handle.height();
-    let (coded_w, coded_h) = match (
+    let coded_dims = match (
         u32::try_from(image_handle.ispe_width())
             .ok()
             .filter(|&w| w > 0),
@@ -153,84 +306,16 @@ fn estimate_peak_decode_bytes(
         }
         _ => (out_w, out_h),
     };
-
-    let out_bpp = usize::from(color_type.bytes_per_pixel());
-    let destination_bytes = (out_w as usize)
-        .saturating_mul(out_h as usize)
-        .saturating_mul(out_bpp);
-    let libheif_output_bytes = libheif_plane_alloc_bytes(out_w, out_h, out_bpp);
-
     let sample_bytes = |bits: u8| usize::from(bits.max(8)).div_ceil(8);
-    let luma_bpp = sample_bytes(image_handle.luma_bits_per_pixel());
-    let chroma_bpp = sample_bytes(image_handle.chroma_bits_per_pixel());
-    let has_alpha = image_handle.has_alpha_channel();
-
-    let source_planes_bytes = match color_space {
-        ColorSpace::Monochrome => {
-            let y = libheif_plane_alloc_bytes(coded_w, coded_h, luma_bpp);
-            if has_alpha {
-                y.saturating_add(libheif_plane_alloc_bytes(coded_w, coded_h, luma_bpp))
-            } else {
-                y
-            }
-        }
-        ColorSpace::YCbCr(chroma) => {
-            let y = libheif_plane_alloc_bytes(coded_w, coded_h, luma_bpp);
-            let (cw, ch) = match chroma {
-                Chroma::C420 => (coded_w.div_ceil(2), coded_h.div_ceil(2)),
-                Chroma::C422 => (coded_w.div_ceil(2), coded_h),
-                Chroma::C444 => (coded_w, coded_h),
-            };
-            let cb_cr = libheif_plane_alloc_bytes(cw, ch, chroma_bpp).saturating_mul(2);
-            let alpha = if has_alpha {
-                libheif_plane_alloc_bytes(coded_w, coded_h, luma_bpp)
-            } else {
-                0
-            };
-            y.saturating_add(cb_cr).saturating_add(alpha)
-        }
-        _ => {
-            let channels = if has_alpha { 4 } else { 3 };
-            libheif_plane_alloc_bytes(coded_w, coded_h, luma_bpp).saturating_mul(channels)
-        }
-    };
-
-    // Multi-step color conversions (>8-bit HDR-to-8-bit, 4:2:2/4:4:4 YCbCr via planar RGB, or
-    // unspecified colorspace) keep an intermediate image live alongside the decoded input and
-    // step output inside `ColorConversionPipeline::convert_image`.
-    let color_intermediate_bytes = if luma_bpp > 1 || chroma_bpp > 1 {
-        let hdr_bpp = luma_bpp.max(chroma_bpp);
-        libheif_plane_alloc_bytes(out_w, out_h, hdr_bpp).saturating_mul(out_bpp)
-    } else if matches!(
+    estimate_peak_decode_bytes_for_layout(HeifPeakLayout {
+        coded_dims,
+        out_dims: (out_w, out_h),
         color_space,
-        ColorSpace::YCbCr(Chroma::C422 | Chroma::C444) | ColorSpace::Undefined
-    ) {
-        libheif_plane_alloc_bytes(out_w, out_h, 1).saturating_mul(out_bpp)
-    } else {
-        0
-    };
-    // For 4:2:0 inputs (8-bit or HDR), `irot` with odd coded dimensions or an odd-origin `clap`
-    // crop causes `libheif` to convert the source to 4:4:4 and allocate a transformed 4:4:4 copy
-    // while the source planes stay live. `ImageHandle` does not expose `irot` or `clap` origin,
-    // so apply this bound whenever the input is 4:2:0 and take the max with color conversion.
-    let transform_444_bytes = if matches!(color_space, ColorSpace::YCbCr(Chroma::C420)) {
-        let sample_bpp = luma_bpp.max(chroma_bpp);
-        let planes = if has_alpha { 4 } else { 3 };
-        libheif_plane_alloc_bytes(coded_w, coded_h, sample_bpp)
-            .saturating_mul(planes)
-            .saturating_add(
-                libheif_plane_alloc_bytes(out_w, out_h, sample_bpp).saturating_mul(planes),
-            )
-    } else {
-        0
-    };
-    let intermediate_bytes = color_intermediate_bytes.max(transform_444_bytes);
-
-    let decode_phase_bytes = source_planes_bytes
-        .saturating_add(intermediate_bytes)
-        .saturating_add(libheif_output_bytes);
-    let copy_phase_bytes = libheif_output_bytes.saturating_add(destination_bytes);
-    decode_phase_bytes.max(copy_phase_bytes)
+        color_type,
+        luma_bpp: sample_bytes(image_handle.luma_bits_per_pixel()),
+        chroma_bpp: sample_bytes(image_handle.chroma_bits_per_pixel()),
+        has_alpha: image_handle.has_alpha_channel(),
+    })
 }
 
 /// Chooses the 8-bit [`ColorType`] and preferred [`ColorSpace`] for `image_handle`.

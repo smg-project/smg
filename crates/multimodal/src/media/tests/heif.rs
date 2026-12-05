@@ -532,7 +532,7 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
 fn heif_feature_reserves_padded_libheif_planes_and_conversion_peak() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use libheif_rs::{ColorSpace, DecodingOptions, HeifContext, LibHeif, RgbChroma};
+    use libheif_rs::{Chroma, ColorSpace, DecodingOptions, HeifContext, LibHeif, RgbChroma};
 
     // Verify exact `libheif 1.23.7` `ComponentStorage::alloc` padding & stride rules:
     // - 8x8 and 17x13 RGB8 pad to 64x64 -> stride 192, alloc = 64 * 192 + 15 = 12_303.
@@ -545,6 +545,48 @@ fn heif_feature_reserves_padded_libheif_planes_and_conversion_peak() {
         heif::libheif_plane_alloc_bytes(4096, 4096, 3),
         4096 * (4096 * 3 + 64) + 15
     );
+
+    // Pre-crop rotation/crop transform peaks for subsampled YCbCr:
+    // - 10-bit 1281x961 4:2:0 rotated before a 64x64 `clap` retains the coded 4:2:0 source plus
+    //   two pre-crop 16-bit 4:4:4 copies (taking the wider-stride orientation: 961x1281).
+    let hdr_rotated_cropped_peak =
+        heif::estimate_peak_decode_bytes_for_layout(heif::HeifPeakLayout {
+            coded_dims: (1281, 961),
+            out_dims: (64, 64),
+            color_space: ColorSpace::YCbCr(Chroma::C420),
+            color_type: image::ColorType::Rgb8,
+            luma_bpp: 2,
+            chroma_bpp: 2,
+            has_alpha: false,
+        });
+    assert_eq!(hdr_rotated_cropped_peak, 18_607_783);
+
+    // - 8-bit 1280x960 4:2:0 with an odd-origin `clap` crop (even coded dimensions) converts to
+    //   4:4:4 (9_216_135 B transform peak) and then enters color conversion as 4:4:4
+    //   (11_059_335 B conversion peak).
+    let odd_origin_crop_peak = heif::estimate_peak_decode_bytes_for_layout(heif::HeifPeakLayout {
+        coded_dims: (1280, 960),
+        out_dims: (1279, 960),
+        color_space: ColorSpace::YCbCr(Chroma::C420),
+        color_type: image::ColorType::Rgb8,
+        luma_bpp: 1,
+        chroma_bpp: 1,
+        has_alpha: false,
+    });
+    assert_eq!(odd_origin_crop_peak, 11_059_335);
+
+    // - 8-bit 1280x960 4:2:2 rotated 90 degrees before a 64x64 `clap` also converts to 4:4:4.
+    let c422_rotated_cropped_peak =
+        heif::estimate_peak_decode_bytes_for_layout(heif::HeifPeakLayout {
+            coded_dims: (1280, 960),
+            out_dims: (64, 64),
+            color_space: ColorSpace::YCbCr(Chroma::C422),
+            color_type: image::ColorType::Rgb8,
+            luma_bpp: 1,
+            chroma_bpp: 1,
+            has_alpha: false,
+        });
+    assert_eq!(c422_rotated_cropped_peak, 9_830_535);
 
     let dest_rgb_bytes = 8 * 8 * 3;
     let padded_rgb_plane_bytes = heif::libheif_plane_alloc_bytes(8, 8, 3);
