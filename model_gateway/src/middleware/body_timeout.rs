@@ -236,8 +236,12 @@ pub(super) fn crossed_payload_limit(err: &axum::Error) -> bool {
 struct TimedBody {
     inner: Body,
     stall: Option<Duration>,
-    /// Armed on the first pending poll of a wait, cleared on progress.
+    /// Boxed on the first pending poll of the first wait and held for the
+    /// body: progress disarms it, and the next wait sets it again in place of
+    /// a new box, so a body read in many waits boxes one stall timer.
     stall_timer: Option<Pin<Box<Sleep>>>,
+    /// Whether `stall_timer` times the wait in progress.
+    stall_armed: bool,
     /// When the request timeout ends, read once at the wrap; the timer that
     /// waits for it is built on the first poll that has to wait, as the stall
     /// timer is: a body that arrives whole never waits, and a timer boxed at
@@ -339,6 +343,7 @@ impl TimedBody {
             inner,
             stall: timeouts.stall,
             stall_timer: None,
+            stall_armed: false,
             deadline_at: deadline_from_now(timeouts.total),
             deadline: None,
             outcome,
@@ -375,7 +380,7 @@ impl http_body::Body for TimedBody {
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Pending => {}
             Poll::Ready(frame) => {
-                this.stall_timer = None;
+                this.stall_armed = false;
                 if matches!(&frame, Some(Err(err)) if crossed_payload_limit(err)) {
                     this.outcome.store(TOO_LARGE, Ordering::Release);
                 }
@@ -396,12 +401,21 @@ impl http_body::Body for TimedBody {
         // wait, on the clock read the stall timer of that wait is built on.
         let first_wait = this.upload_wait.pending();
         if let Some(stall) = this.stall {
-            let timer = this.stall_timer.get_or_insert_with(|| {
-                Box::pin(match first_wait {
-                    Some(now) => tokio::time::sleep_until(deadline_after(now, stall)),
-                    None => tokio::time::sleep(stall),
-                })
-            });
+            let rearm = !this.stall_armed;
+            this.stall_armed = true;
+            let stall_at = || match first_wait {
+                Some(now) => deadline_after(now, stall),
+                None => deadline_from_now(stall),
+            };
+            let timer = match &mut this.stall_timer {
+                Some(timer) => {
+                    if rearm {
+                        timer.as_mut().reset(stall_at());
+                    }
+                    timer
+                }
+                empty => empty.insert(Box::pin(tokio::time::sleep_until(stall_at()))),
+            };
             if timer.as_mut().poll(cx).is_ready() {
                 return this.end(
                     STALLED,
