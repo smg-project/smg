@@ -381,7 +381,7 @@ They are a side that reads who holds a prompt and a routing key.
 A routing key is refused since no case of this build holds a pair's two decisions to one key read by its own binding's sources.
 An `epd` binding's `canary` is refused there too: no encode request's pair is decided under one beside such a field yet.
 A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a ring side on such a binding.
-On a binding that names no canary such a side is taken, beside another binding's canary too: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them.
+On a binding that names no canary such a side is taken, beside another binding's canary too: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them, or, where the model's bindings read the ring by two rules, such a profile of the request's own binding.
 A pair that other canary took walks the ring where its decode is decided again under such a binding.
 `override: allowed` is taken there on a binding of either plan, beside a pair's canary too: the profile a request names decides both sides of its pair.
 
@@ -5159,6 +5159,7 @@ Every change to a policy shows its cell before and after, with classic's count b
 
 The engine has run beside classic on a cluster twice: 72 engines, 1,024 clients, single requests in conversations of several turns.
 "Same worker" is the share of a conversation's next turns that went to the worker of the turn before.
+A controller has run on a cluster too, with gateways under it and over mock workers: the last part of this section.
 
 **Through the gateway's option, 2026-11-23.**
 One gateway ran with `--grand-central` off and with it on (section 9.3), over the same fleet.
@@ -5200,7 +5201,7 @@ One measured run of the earlier head is left out of the table.
 Under a supplied `cache_aware` document that head applied no cache event: 397.97 requests a second, same worker 0.8942.
 The merged head applies them, as its rows show.
 
-Not run through the option: a pair, an encode request, bursts, any other policy, a controller in its own process, or any commit of main later than that merge.
+Those runs held no pair, no encode request, no bursts, no other policy and no controller.
 
 **Through the earlier integration, 2026-11-22.**
 One run for each line, through the gateway integration that stage 0 took out.
@@ -5223,6 +5224,80 @@ Classic ran with cache events in every line; its own token tree was not run on t
 
 The two-tree record costs memory: the gateway held 380 to 839 MiB in the steady run with it, against 282 to 476 MiB with the old record, and 283 to 707 MiB against 250 to 425 MiB under bursts.
 It is bounded by the tree's size bound and the time between two eviction passes.
+
+**Under a controller.**
+One controller ran with one gateway under it, and with three where a line says so, over mock workers: no time below is a model's.
+Two builds of main ran: `39b1c1f16` for the limit of 240 requests a minute, `46bd3ac71` for the rest.
+Each result is one run, counted over a measured window after a warm-up.
+
+One tenant flooded a limit of 240 requests a minute by tenant, while three other tenants each asked 119 to 136 a minute.
+
+- One gateway, `enforce`: the flooding tenant got 240 answers in each of four whole minutes.
+  Each of its 1,511 refusals in those minutes was a 429 under `policy_rate_limit_exceeded` with a `Retry-After` of 1 second, and no other tenant was refused.
+  Between the controller's first and last read of those minutes, 239 seconds apart, its counters moved by 2,384 passed and 1,501 refused.
+  The clients' rows of the same seconds count the same.
+- One gateway, `log-only`: nobody was refused, the flooding tenant got 1,298.2 answers a minute, and the controller counted 4,214 requests under `would-refuse`.
+- Three gateways, `enforce`: the tenant got 240 answers across the three in each of three whole minutes: one limit for all three, not one each.
+  With a `share` of 0.333 written it got 240, 241 and 240: the controller's count reads no `share`.
+- Three gateways, `enforce`, the `share` of 0.333, and the controller's pod deleted under the load: every answer of the run was a 200 or the limit's 429.
+  Each gateway decided by its own engine for 18 to 19 seconds, and its own counter passed 143 to 148 requests and refused 13 to 15.
+  The tenant got 653 answers in the whole minute of the change, against 240 in the minute before it and 239 and 241 in the two after it.
+  Three counters passed its requests in that minute: the old controller's, then the gateways' own, then the new controller's, and a counter starts full.
+- A limit of 60 requests a minute, one client: 60 answers in each of two whole minutes.
+  Each of its 118 refusals carried a `Retry-After` of 1 second, and each of the 118 requests it sent after that wait was answered.
+- A limit of 120,000 tokens a minute, eight clients that each asked 2,000 prompt tokens a request: 45 and 47 answers in two whole minutes, and 952 refusals.
+  That is fewer than the 60 a minute that 2,000 tokens a request would give: the run kept no token count, so what a request was charged was not read.
+
+A hold ran over six mock workers that each ran eight requests at a time; the controller read their load every ten seconds.
+One admission held the bands below 0 at a capacity of 8 a worker, over the workers' running and queued requests and the controller's own sends.
+Its longest wait (`queue_timeout_ms`) was 60 seconds, its `queue_size` 500 requests, and its `Retry-After` 10 to 30 seconds.
+A bulk tenant in band -100 sent from 48 clients with no pause between requests.
+An interactive tenant in band 0 sent from 16 clients, 15 with three gateways, that paused one to three seconds.
+
+| The hold | Bulk answers a minute | Bulk refusals | Interactive first token p50 / p95 ms |
+|---|---|---|---|
+| `log-only` | 1,087.0 | 0 | 432.04 / 2,323.77 |
+| `enforce` | 286.7 | 0 | 26.83 / 948.34 |
+| `enforce`, three gateways | 285.0 | 0 | 27.22 / 886.39 |
+| `enforce`, the controller's pod deleted under the load | 258.8 | 4 | 26.87 / 623.53 |
+
+- Under `log-only` the controller refused nobody and counted 2,156 requests under `would-hold`, every one in band -100.
+- Under `enforce` the controller held every bulk request of the window on a ticket: 860 held, none passed at once, and nobody refused.
+  Each of the 813 tickets that ended in the window ended by its turn.
+  A ticket waited 8.09 seconds on average, the waits' sum over the tickets' count, and the bulk tenant's first token came at 8,164.09 ms p50.
+- Three gateways shared one hold: each gateway's bulk requests were answered 94 to 96 times in every whole minute.
+- A longest wait of 2 seconds, the bulk tenant alone: a wait that ran out was refused at the longest wait and not before.
+  The run's 223 refusals were each a 429 under `policy_hold_timeout` after 2,003 to 2,028 ms, with a `Retry-After` of 10 to 30 seconds.
+- A `queue_size` of 4, the bulk tenant alone: a full hold refused at once.
+  The run's 216 refusals were each a 429 under `policy_hold_full` with a `Retry-After` of 10 to 30 seconds.
+  A refusal of the measured window took 2.2 ms at p50, and the controller never held more than 4 tickets.
+- The controller's pod deleted under the load: the gateway decided by its own engine from 2.2 to 15.2 seconds after the delete, and under the controller again at 16.2 seconds.
+  It placed no bulk request by itself in that gap: its own metrics count 48 requests held on tickets of its own.
+  In each of the 14 seconds in which its own engine decided, the requests that began were the interactive tenant's alone.
+  All 126 interactive requests of the gap were answered.
+  Of the 48 bulk requests in flight or waiting at the delete, 44 were answered and 4 got the 429 under `policy_hold_timeout` at the longest wait of 60 seconds.
+  Each of the 4 was answered at its next try.
+
+In each run above but the two that deleted the controller's pod, the controller decided every selection of the measured window.
+
+With no admission, a load tool sent requests for a prefill-decode pair to three gateways under the one controller, at a fixed rate.
+At 63,999 requests a second across the three, no request failed.
+The three gateways' `smg_router_request_duration_seconds` read 0.65 to 0.76 ms at p50 and 1.09 to 1.26 ms at p99.
+That series times a request in a gateway's pair router, from before its placement to its answer, with the ask of the controller and both mock workers' answers in it.
+The controller used 1.11 cores.
+The gateways' own engines decided 646 of the window's 4,060,620 selections; in a run of the same step before it, 4,480 of 4,223,976.
+The controller's `smg_grand_central_decide_busy_total` and `smg_grand_central_decide_budget_outlasted_total` stayed at 0 through both runs, and a gateway keeps no count of why it decided by itself.
+The runs give no cause for those selections.
+
+A limit by tenant of 1,000,000 requests a minute, over 1,024 tenants, was compared with no limit.
+Each side ran two steps at 31,998 requests a second, and no request failed.
+Each cell below holds the two steps.
+The CPU and the bytes are a request's, with the controller's idle use taken off; the bytes are what its network interfaces received and sent.
+
+| The controller | CPU a request, ms | Resident memory, MiB | Bytes received a request | Bytes sent a request |
+|---|---|---|---|---|
+| With no limit | 0.0199, 0.0197 | 49.6, 49.9 | 316.6, 320.93 | 226.33, 226.3 |
+| With the limit | 0.0203, 0.0201 | 50.5, 50.2 | 329.77, 333.65 | 228.59, 229.26 |
 
 ## 14. Status
 
