@@ -523,6 +523,7 @@ Under an index of the kind `tree`, `prefix-affinity` reads these hashes through 
 So it does for a single request whose profile is handed a whole column, as one that shows its rows to a plugin is.
 
 Under those two sources another single text request can be decided inside the string tree its host lends, where the host names the request's entry in that tree.
+A host that holds no text names it in its token tree by the hashes of its windows, as the stock controller does: that match is stated in bytes.
 With no tree lent, or no entry named, the engine names it no holder.
 Under the kind `hash` no tree is asked for.
 

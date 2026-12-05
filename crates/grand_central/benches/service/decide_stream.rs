@@ -62,7 +62,9 @@
 //!   the built-in `cache_aware` document, each request one of 64 prompts
 //!   in turn as 256 hashed blocks of tokens, the depth a
 //!   decision reads by default: the controller's own tree of sent prefixes
-//!   decides it, by the blocks it shares with the prompts sent). A run's
+//!   decides it, by the blocks it shares with the prompts sent). The mode
+//!   `hashed-text` is that cell with each prompt hashed by windows of its
+//!   text, a window of 64 bytes. A run's
 //!   instructions are read from outside it (`perf stat -e instructions:u`): two
 //!   runs of different length give a decision's by their difference. A counted
 //!   run's window holds whole exchanges: it opens before the first measured
@@ -325,12 +327,20 @@ enum Road {
     /// [`Self::Single`] under the built-in `cache_aware` document: each
     /// request carries one of a few prompts as its block hashes.
     Hashed,
+    /// [`Self::Hashed`] with each prompt hashed by windows of its text: a
+    /// window of as many bytes as a block's tokens stand for.
+    HashedText,
 }
 
 impl Road {
     /// Whether the row runs under the pair plan.
     fn pair(self) -> bool {
-        !matches!(self, Self::Single | Self::Hashed)
+        !matches!(self, Self::Single) && !self.hashed()
+    }
+
+    /// Whether a request of the row carries a prompt's hashes.
+    fn hashed(self) -> bool {
+        matches!(self, Self::Hashed | Self::HashedText)
     }
 
     /// Whether a request of the row states that its decode is sent later.
@@ -732,10 +742,11 @@ fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
         "later" => Road::Later,
         "call" => Road::Call,
         "hashed" => Road::Hashed,
+        "hashed-text" => Road::HashedText,
         _ => {
             return writeln!(
                 out,
-                "a count row's mode is stream, pair, later, call or hashed"
+                "a count row's mode is stream, pair, later, call, hashed or hashed-text"
             )
         }
     };
@@ -881,8 +892,8 @@ fn main() -> io::Result<()> {
     if quick && all {
         // A count cell takes any fleet, and one under three members has
         // no third row to trace. A pair's cell, each of its two roads and
-        // the cell of hashed prompts run once: no other row of the bench
-        // asks them.
+        // the two cells of hashed prompts run once: no other row of the
+        // bench asks them.
         let cells = [
             "stream:1:200",
             "stream:2:200",
@@ -890,6 +901,7 @@ fn main() -> io::Result<()> {
             "later:2:200",
             "call:2:200",
             "hashed:2:200",
+            "hashed-text:2:200",
         ];
         for cell in cells {
             count(cell, &mut out)?;

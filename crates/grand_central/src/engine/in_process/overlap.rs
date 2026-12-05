@@ -129,8 +129,8 @@ use crate::{
         lease_events,
         prompt_hashes::PromptHashes,
         view::{
-            blocks_within, fingerprint, AffinityFacts, AffinityHolder, AffinityRows, HashKind,
-            Phase, RequestFacts, TreeMatch, WorkerId,
+            blocks_within, fingerprint, units_within, AffinityFacts, AffinityHolder, AffinityRows,
+            HashKind, Phase, RequestFacts, TreeMatch, WorkerId,
         },
         warm_up::WarmUpState,
     },
@@ -1511,6 +1511,28 @@ fn tokens_behind(
                 behind(found.input_token_count),
             )
         }
+    }
+}
+
+/// The match of a lent token tree as a decision's rows state it
+/// ([`TreeMatch`]), of the two counts [`tokens_behind`] answers. A key of
+/// token ids states them as they are. Under a unit, a request hashed by
+/// its text was named by its windows, a page each, and a page stood for
+/// the window's bytes at the crate's bytes a token: its counts are stated
+/// in bytes again ([`units_within`]), in whole windows. The kind is read
+/// under a unit alone, which no key of token ids states.
+///
+/// The unit is asked first, as [`tokens_behind`] asks it, and each arm
+/// narrows its own counts: a key that states none is answered on that one
+/// test.
+#[inline]
+fn stated_by(key: &TokenKey<'_>, kind: HashKind, matched: usize, of: usize) -> TreeMatch {
+    match key.page_tokens {
+        0 => TreeMatch::new(count(matched), count(of)),
+        _ => TreeMatch::new(
+            units_within(count(matched), kind),
+            units_within(count(of), kind),
+        ),
     }
 }
 
@@ -4406,7 +4428,7 @@ impl Table {
                 sent.match_and_insert_with(&key.tokens, |found| {
                     // The marker is no part of the prompt, nor of its size.
                     let (matched, of) = tokens_behind(sent, &key, found);
-                    let tree = TreeMatch::new(count(matched), count(of));
+                    let tree = stated_by(&key, facts.hash_kind, matched, of);
                     over(&found.matched_tenants, tree, self.blocks_of(matched, facts))
                 });
             };

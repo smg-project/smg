@@ -516,7 +516,8 @@ pub struct TokenKey<'a> {
     /// crate's controller writes each block's hash as one page, behind one
     /// page of the partition's seed that it states as the marker, and
     /// states the block's size as the unit. A match then holds the whole
-    /// blocks two prompts share from their start, and no block more.
+    /// blocks two prompts share from their start, and no block more. It
+    /// names a request hashed by its text the same way, a page a window.
     pub tokens: Cow<'a, [u32]>,
     /// How many of the leading ids are the marker and no part of the
     /// prompt: a match's length has them taken off. Zero with no partition.
@@ -531,6 +532,12 @@ pub struct TokenKey<'a> {
     /// takes that page off with it. A last page the entry's ids do not
     /// fill is no page: the tree holds none of it. A count past what 32
     /// bits hold is read as the most they hold.
+    ///
+    /// For a request hashed by its text the unit is the tokens one window
+    /// stands for, its bytes over
+    /// [`TEXT_BYTES_PER_TOKEN`](crate::engine::TEXT_BYTES_PER_TOKEN), and
+    /// the engine states that request's match in bytes
+    /// ([`TreeMatch`](crate::engine::TreeMatch)).
     ///
     /// A placement map has no page, and its boundaries count token ids: an
     /// entry that states a unit names nobody there.
