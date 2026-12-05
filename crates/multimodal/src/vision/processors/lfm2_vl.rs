@@ -292,6 +292,22 @@ impl Lfm2VlProcessor {
         thumbnail.max(tile)
     }
 
+    /// The patch rows and columns of a tile of `tile_h` by `tile_w` pixels,
+    /// refused where they pass [`Self::max_patches`].
+    fn tile_patches(
+        &self,
+        (tile_h, tile_w): (usize, usize),
+    ) -> Result<(usize, usize), TransformError> {
+        let (rows, columns) = (tile_h / self.patch, tile_w / self.patch);
+        let max_patches = self.max_patches();
+        if rows * columns > max_patches {
+            return Err(TransformError::ShapeError(format!(
+                "a lfm2_vl tile of {rows} x {columns} patches exceeds {max_patches}"
+            )));
+        }
+        Ok((rows, columns))
+    }
+
     /// Appends the patches of the `tile_h` by `tile_w` region at `(top,
     /// left)` of `rgb` (`stride` bytes a row), padded to `max_patches`, and
     /// records its patch grid.
@@ -309,13 +325,8 @@ impl Lfm2VlProcessor {
         values: &mut Vec<f32>,
         shapes: &mut Vec<i64>,
     ) -> Result<(), TransformError> {
-        let (rows, columns) = (tile_h / self.patch, tile_w / self.patch);
+        let (rows, columns) = self.tile_patches((tile_h, tile_w))?;
         let max_patches = self.max_patches();
-        if rows * columns > max_patches {
-            return Err(TransformError::ShapeError(format!(
-                "a lfm2_vl tile of {rows} x {columns} patches exceeds {max_patches}"
-            )));
-        }
         for patch_row in 0..rows {
             for patch_column in 0..columns {
                 for y in 0..self.patch {
@@ -357,6 +368,13 @@ impl VisionPreProcessor for Lfm2VlProcessor {
                 self.checked_layout(width, height)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // A whole image or thumbnail planned past the patches of a tile is
+        // refused here, ahead of the reservation and every resize.
+        for layout in &layouts {
+            if layout.grid.is_none() || layout.thumbnail {
+                self.tile_patches(layout.resized)?;
+            }
+        }
         let tiles: usize = layouts.iter().map(Self::tile_count).sum();
         let features = self.patch * self.patch * 3;
         let mut values = Vec::new();
