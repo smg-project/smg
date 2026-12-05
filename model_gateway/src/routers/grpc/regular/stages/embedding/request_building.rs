@@ -33,12 +33,13 @@ impl EmbeddingRequestBuildingStage {
 #[async_trait]
 impl BuildStage for EmbeddingRequestBuildingStage {
     async fn build(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
-        // Preparation output should have tokenized input
+        // The build is the preparation's last reader: each input's text and
+        // ids move into its engine request.
         let prep_output = stage_output(
-            ctx.state.preparation.as_ref(),
+            ctx.state.preparation.take(),
             "EmbeddingRequestBuildingStage::build",
         )?;
-        let PreparationOutput::Embedding { inputs } = prep_output else {
+        let PreparationOutput::Embedding { mut inputs } = prep_output else {
             error!(
                 function = "EmbeddingRequestBuildingStage::build",
                 "Preparation output is not an embedding's"
@@ -88,7 +89,7 @@ impl BuildStage for EmbeddingRequestBuildingStage {
         // One backend request per input: a single input takes the one id the
         // single-request endpoints mint, a batch the shared id with a
         // per-input sub id, as a batch of completion prompts does.
-        let (plan, id_stamp) = match inputs.as_slice() {
+        let (plan, id_stamp) = match inputs.as_mut_slice() {
             [] => {
                 return Err(error::internal_error(
                     "preparation_not_completed",
@@ -115,7 +116,7 @@ impl BuildStage for EmbeddingRequestBuildingStage {
                     false,
                 );
                 let requests = inputs
-                    .iter()
+                    .iter_mut()
                     .enumerate()
                     .map(|(i, input)| {
                         let request_id =
@@ -166,14 +167,15 @@ pub(super) fn asked_for_base64(request: &EmbeddingRequest) -> bool {
 
 /// The backend's embed request for one input under `request_id`: its text
 /// beside its ids (the ids alone for an input the client sent as ids), on the
-/// wires that serve embeddings.
+/// wires that serve embeddings. The input's text and ids move into the
+/// request.
 fn build_embed_request(
     client: &BackendClient,
     request_id: String,
-    input: &EmbeddingInput,
+    input: &mut EmbeddingInput,
 ) -> Result<ProtoEmbedRequest, Response> {
-    let original_text = input.text.clone();
-    let token_ids = input.token_ids.clone();
+    let original_text = input.text.take();
+    let token_ids = std::mem::take(&mut input.token_ids);
     match client {
         BackendClient::Grpc(GrpcClient::Sglang(c)) => {
             let req = c.build_embed_request(request_id, original_text, token_ids);
@@ -219,3 +221,7 @@ fn build_embed_request(
         )),
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/unit/routers/grpc/regular/stages/embedding/request_building/tests.rs"]
+mod tests;
