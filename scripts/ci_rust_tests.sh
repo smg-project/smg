@@ -11,7 +11,8 @@
 #   ci_rust_tests.sh build <shard>         compile the shard's tests (cargo test --no-run)
 #   ci_rust_tests.sh run <shard>           run the shard's tests
 #   ci_rust_tests.sh lint <leg>            one lint configuration: all-features (clippy with every feature, then
-#                                          the workspace's rustdoc under -D warnings), self-hosted, anthropic-only,
+#                                          Grand Central's rustdoc with its private items and the workspace's,
+#                                          both under -D warnings), self-hosted, anthropic-only,
 #                                          default-build (the default feature set compiles without OpenCV)
 #   ci_rust_tests.sh check                 verify shard ownership of workspace packages and gateway test binaries
 #
