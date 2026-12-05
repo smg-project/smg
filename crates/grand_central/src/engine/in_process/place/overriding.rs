@@ -184,7 +184,10 @@ impl InProcess {
     /// states under `document`: the one that takes the request
     /// ([`Self::named_under`]). A pair its controller placed reads its
     /// name's number under that binding too, the binding's own profile's
-    /// among them ([`InForce::named`]).
+    /// among them ([`InForce::named`]). Where no one binding answers for the
+    /// request's model, the binding is found by the request's facts
+    /// ([`Self::taker_of`]). That lookup is made only under a document that
+    /// matches by a fact of a request and lets one name its profile.
     #[inline]
     pub(super) fn naming_binding(
         &'static self,
