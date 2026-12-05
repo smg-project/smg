@@ -358,9 +358,17 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   Where both specs state a line and neither tally has a time limit, the tally goes on in place.
   The line reads each earlier send there by the next delay, until that send ends.
 
+- **So does a push that changes the delay beside a second line's tally.**
+  Another line keeps the old settings on that tally, or two lines take two new delays and the push leaves one tally behind.
+
+- **One line then keeps the tally, and the other takes a copy of it** where no other tally is left: each send that stands, and each that ended.
+
+- **The copy is told each later send and each end.**
+  The old tally hands on those that a request still decided under the spec before tells it, so the line reads on across the push.
+
 - **A raised delay finds sends already let go.**
   Each read ahead of the push let sends go by the old delay, and a decision still running under the spec before still does.
-  The tally that goes on keeps none of them.
+  The tally that goes on keeps none of them, and neither does a copy.
 
 - **The line reads low by those sends**, and under `enforce` it can pass its limit by as many.
   They were made between a report's sample less the new delay and that sample less the old one.
@@ -369,8 +377,10 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   A lowered delay opens nothing.
 
 - **A push can leave two tallies with no time limit behind.**
-  The line's tally then goes on with the first of them in the order of the spec before, which may be another profile's.
-  The old delay is then that tally's.
+  The line's tally then goes on with the one that the line read.
+
+- **A line that cannot keep the tally it read goes on with the first one left**, in the order of the spec before.
+  That may be another profile's, and the old delay is then that tally's.
 
 - **Where another tally keeps the old settings and no line reads it**, the line's tally still goes on in place.
   The push then builds every profile that reads the other tally anew, though nothing of it changed.
@@ -390,10 +400,6 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   The spec before stated no line: a first line, or a line stated again behind a spec with none.
   Or the push lifts the tally's `sent_ttl_ms`.
 
-- **So can a push that changes the delay**, in two places.
-  Another profile of the next spec keeps the old settings, and a line reads its tally too.
-  Or two lines of the next spec read two new tallies and the push leaves one behind: the second line's starts so.
-
 - **A line that a push states anew beside lines that stood** reads a tally that stood, with its sends.
   It is new under another admission's name, on another pool, or with its first `sent.` term.
 
@@ -405,7 +411,7 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   The report is one sampled at least `sent_report_delay_ms` behind the oldest of them.
   Until then an `enforce` line can admit up to its limit beside them.
 
-- **Nobody knows which of those sends has ended**: no end is told under no line or a time limit, and none reaches a copy.
+- **Nobody knows which of those sends has ended**: no end is told under no line or a time limit, and none reaches such a line's copy.
   Kept, a send whose end was missed would count until a report, or for good with none.
   The low read ends with each send.
 
@@ -1438,10 +1444,10 @@ Log lines come at an edge, and none at a request:
 | The controller is late, gone or replaced. | Only the controller places a held band. The gateway holds such a request and asks again. Other bands are placed as today. |
 | A turn is never taken up. | Its bound is a lease's dispatch deadline. Then the ticket ends and its booking is freed. |
 | A spec is pushed while tickets wait. | [A ticket's life](#a-tickets-life) says each case. A push that ends a hold releases what it held, at once. |
-| A push states a line behind a spec with none, lifts `sent_ttl_ms`, or changes a line's delay beside a second line's tally. | The line can start with no send. Under `enforce` it can then admit up to its limit beside those sends, until they end or their worker reports. |
+| A push states a line behind a spec with none, or lifts `sent_ttl_ms`. | The line can start with no send. Under `enforce` it can then admit up to its limit beside those sends, until they end or their worker reports. |
 | A push states a line anew, under settings that no tally of the spec before has. | It can start with no send too, where the push leaves no tally with no time limit behind. Until those sends end, an `enforce` line admits beside them. |
 | A push changes a line's delay beside a tally that keeps the old one and that no line reads. | The line's tally goes on with its sends. Each profile that reads the other tally is built anew, though nothing of it changed: its stages lose what they hold. |
-| A push raises a tally's `sent_report_delay_ms` in place. | The tally that goes on keeps none of the sends that the old delay let go. The line reads low by them until they end or a later report. |
+| A push raises a line's `sent_report_delay_ms`. | No tally keeps the sends that the old delay let go, in place or as a copy. The line reads low by them until they end or a later report. |
 | A proxy ahead of the gateway ends an idle request. | It ends a held one too: no byte moves while a ticket waits. Keep `queue_timeout_ms` under that proxy's idle time. |
 | The estimate reads low: the pick holds less than the deepest holder. | The send counts by what the picked worker holds. A burst can pass by the difference, the whole prompts at most. |
 | A warm long turn lies past the read depth. | It reads as nearly whole. A line holds it longer than it must, and a match sends it to the pool for cold work. Raise `view.max_block_hashes`. |
@@ -1524,6 +1530,10 @@ Log lines come at an edge, and none at a request:
 
 - **Those counts are older than that lock.**
   It adds two atomic steps to an end for each count of sends, and no cell is counted again yet.
+
+- **A send and an end under a line read one word more of the worker's row**, for each count of sends: whether a copy took that row.
+  That is one load and one compare, and no cell is counted again yet.
+  A spec with no line runs none of it.
 
 - **The scheduler's words, as proposed.**
   A held band's request reads its entry's limit where it read the line's.
