@@ -38,7 +38,6 @@ rand.workspace = true
 reqwest = { workspace = true, features = ["stream", "blocking", "json", "rustls-no-provider", "multipart", "http2"] }
 rmcp = { version = "3.9", features = ["client"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-pemfile = "2.2"
 serde_json = { version = "1.0", default-features = false, features = ["std", "preserve_order", "raw_value"] }
 tempfile = "3.27"
 tokio = { workspace = true, features = ["full", "test-util"] }
