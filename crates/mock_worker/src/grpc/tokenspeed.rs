@@ -8,7 +8,8 @@
 //! ([`TokenSpeedEncoder`]): its `Encode` takes a request's one media item
 //! with its rendezvous room, and its `Generate` is refused as the wrong pool.
 //! A prefill worker checks the rooms a request's `encode_bootstrap_info`
-//! hands it against the request's media items.
+//! hands it against the request's media items, and under
+//! `--encode-ms-per-item` answers behind the encode of each room.
 //! The admin fan-out's flush and profile RPCs are answered by the core, the
 //! same on every wire.
 
@@ -181,6 +182,10 @@ impl TokenSpeedScheduler for MockScheduler {
                 port: info.bootstrap_port,
                 room: info.bootstrap_room,
             });
+        let encode_items = req
+            .encode_bootstrap_info
+            .as_ref()
+            .map_or(0, |info| info.items.len());
         let frames = self
             .generate_frames(GenerateInput {
                 request_id: req.request_id.clone(),
@@ -198,6 +203,7 @@ impl TokenSpeedScheduler for MockScheduler {
                 named_score_ids: req.token_ids_logprob.clone(),
                 pin: req.data_parallel_rank,
                 rendezvous,
+                encode_items,
                 media: Box::new(move || media),
                 asked,
             })
@@ -1160,6 +1166,78 @@ mod tests {
             .generate(Request::new(req))
             .await
             .expect("the roomed item is accepted without its feature");
+    }
+
+    /// A prefill worker given `--encode-ms-per-item` holds a request whose
+    /// `encode_bootstrap_info` names a room that long before it answers, as
+    /// the engine's prefill waits on the embedding the room brings, the
+    /// request counted on its rank meanwhile; a request with no room answers
+    /// at once.
+    #[tokio::test]
+    async fn a_prefill_answers_behind_the_encode_of_its_room() {
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                grpc_dp_size: 2,
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::TokenSpeed,
+                bootstrap_base_port: Some(8998),
+                encode_ms_per_item: 60_000,
+                engine: crate::engine::EngineParams {
+                    timing: crate::engine::TimingModel::linear(),
+                    ..Default::default()
+                },
+                ..Config::default()
+            },
+            65_477,
+        );
+        let held = |service: &MockScheduler| -> usize {
+            service
+                .ranks
+                .iter()
+                .map(|rank| rank.in_flight.load(Ordering::Relaxed))
+                .sum()
+        };
+        let disaggregated = |mut req: ts::GenerateRequest| {
+            req.kv_bootstrap_info = Some(ts::KvBootstrapInfo {
+                bootstrap_host: "127.0.0.1".to_string(),
+                bootstrap_port: 8998,
+                bootstrap_room: 7,
+            });
+            req
+        };
+        let mut roomed = disaggregated(with_items(
+            request("ts-enc-wait", &PROMPT),
+            vec![image_item(1, 2)],
+        ));
+        roomed.encode_bootstrap_info = Some(ts::EncodeBootstrapInfo {
+            items: vec![ts::EncodeItemBootstrapInfo {
+                item_index: 0,
+                bootstrap_host: "127.0.0.1".to_string(),
+                bootstrap_port: 8999,
+                bootstrap_room: 11,
+            }],
+        });
+        let mut answer = Box::pin(prefill.generate(Request::new(roomed)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), answer.as_mut())
+                .await
+                .is_err(),
+            "the room holds the answer one encode long"
+        );
+        assert_eq!(held(&prefill), 1, "the held request counts on its rank");
+        let plain = disaggregated(request("ts-enc-none", &PROMPT));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            prefill.generate(Request::new(plain)),
+        )
+        .await
+        .expect("a request with no room is not held")
+        .expect("the plain prefill request is accepted");
+        drop(answer);
+        assert_eq!(held(&prefill), 0, "a dropped request leaves its rank");
     }
 
     /// The gateway's decode side is the request's pixel-free clone (every

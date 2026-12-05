@@ -291,6 +291,9 @@ impl VllmEngine for MockScheduler {
                 named_score_ids: Vec::new(),
                 pin: req.data_parallel_rank,
                 rendezvous,
+                // The encoder answers before the gateway sends the prefill
+                // its handles: nothing is left to wait for.
+                encode_items: 0,
                 media: Box::new(move || media),
                 asked,
             })

@@ -64,7 +64,11 @@ them an admitted request's media count in the admin API's
 `encode_references` by modality (`image`, `video`, `audio`), and
 `--encode-ms-per-item <ms>` holds its answer that long for each media
 reference it takes (default 0: no wait), so a bench of media processing
-holds a known encode cost per item. On the
+holds a known encode cost per item; a prefill worker on the TokenSpeed or
+SGLang wire given the same value holds its answer that long for each media
+item an encode worker encodes for the request (each room of its encode
+bootstrap info, each item an SGLang prepared control counts), as the
+engine's prefill waits on their embeddings. On the
 vLLM wire the worker advertises `ec_role` ec_producer behind `ec_connector`
 ECCPUConnector (a prefill worker on that wire advertises the consumer side),
 reads as vision-capable with a worker-side media processor (`mm_processor`
