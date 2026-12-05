@@ -75,7 +75,7 @@ impl InProcess {
     ///   `abandoned`. Its controller counts the request once a frame:
     ///   again where a new frame leaves.
     ///
-    /// A limit's two, under a document whose admission that is on states
+    /// A limit's three, under a document whose admission that is on states
     /// a limit:
     ///
     /// - `smg_policy_admission_limit_requests_total{admission,limit,result,amount}`,
@@ -85,17 +85,28 @@ impl InProcess {
     ///   `would-refuse`, `no-tenant` or `past-bound`. No limit refuses a
     ///   request under `log-only`, so `refused` reads zero. A count goes
     ///   on across an applied document where the limit at that place of
-    ///   the admission's list counts by the same key.
+    ///   the admission's list counts by the same key, and states a kind
+    ///   of token as it did or none as it did. A limit that gains its
+    ///   first kind, or loses its last, counts from zero.
     ///
     ///   `amount` names the first amount that had no room for the
-    ///   request, `requests` or `tokens`, under `refused` and
-    ///   `would-refuse`: a row for each amount the limit states, and for
-    ///   one that it counted under a document before. Their sum is the
+    ///   request, under `refused` and `would-refuse`: `requests`,
+    ///   `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`,
+    ///   a row for each amount the limit states, and for one that it
+    ///   counted under a document before. Their sum is the
     ///   result's count. A row of another result bears no such label.
     /// - `smg_policy_admission_limit_counters{admission,limit}`, a gauge:
     ///   the counters the limit holds now. A limit by admission holds
     ///   one, and a limit by tenant one for each tenant whose budget is
     ///   not full again, 65,536 at the most.
+    /// - `smg_policy_admission_limit_tokens_total{admission,limit,kind}`,
+    ///   a counter: the tokens of the requests the limit charged, as
+    ///   their good ends told them. `kind` is `uncached`, `cached` or
+    ///   `output`. A limit that states a kind of token has the three
+    ///   rows, a count of zero too, and a limit that states none has no
+    ///   row. An end that states no count adds nothing, and an end that
+    ///   states its output alone adds to `output`. A count goes on across
+    ///   an applied document as the limit's counters do.
     ///
     /// Each family is written once, with its `# HELP` and its `# TYPE`
     /// line ahead of its rows, and a family with no row is not written.

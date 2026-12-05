@@ -75,10 +75,15 @@ An SMG gateway runs this spec: start it with `--grand-central on --policy-spec F
 |---|---|---|
 | `by` | `tenant` keeps a budget for each tenant; `admission` keeps one for every request of the bindings that name the admission. | `tenant` |
 | `requests_per_minute` | The budget in requests, from 1 to 4294967295. | No budget |
-| `tokens_per_minute` | The budget in tokens, from 1 to 4294967295. | No budget |
+| `tokens_per_minute` | The budget in tokens of every kind together, from 1 to 4294967295. | No budget |
+| `uncached_tokens_per_minute` | The budget in uncached input tokens, from 1 to 4294967295. | No budget of its own |
+| `cached_tokens_per_minute` | The budget in cached input tokens, from 1 to 4294967295. | No budget of its own |
+| `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
 | `mode` | `log-only` checks and counts; `enforce` also refuses. | `log-only` |
 
-A limit sets one amount or both.
+A limit sets one amount at least, of the five, and a request needs room in each.
+[A budget for one kind of token](#a-budget-for-one-kind-of-token) covers the last three.
+
 The admission's `mode`, `priority`, `queue_timeout_ms`, `queue_size` and `retry_after_s` are settings of its hold, and switch no limit.
 To give one tenant a budget of its own, write a binding with `match.tenant` that names another admission.
 Put it ahead of the binding with `model: "*"`: the first binding that matches a request decides it.
@@ -107,6 +112,29 @@ Some requests are never given tokens back by that correction, and still pay what
 A request that the gateway retried is one, and a request that waited in the hold across a change of the spec is another.
 [The design's counter](rate-limit.md#the-counter) names each.
 
+## A budget for one kind of token
+
+A limit can also keep a budget for one kind of token, beside its requests and its tokens of every kind.
+The three kinds cost a fleet differently, so each can have a number of its own:
+
+| Kind | What it is | Field |
+|---|---|---|
+| Uncached input | The part of a prompt that the worker computes. | `uncached_tokens_per_minute` |
+| Cached input | The part of a prompt that the worker takes from its cache. | `cached_tokens_per_minute` |
+| Output | The tokens of the answer. | `output_tokens_per_minute` |
+
+- The first time a worker is sought for a request, its whole prompt is charged to the uncached budget.
+- The other two budgets are charged nothing then, and the request only needs each of them out of debt.
+- When the request succeeds, the counts of the worker's answer correct each budget, where the route reports them: the cached part, the rest of the prompt, and the answer.
+- A long answer can take the output budget into debt, and the next requests are refused until the refill has paid it.
+
+Not every route of the gateway reads a cached part.
+A gRPC generation states it, and so does an HTTP answer with usage, where the worker writes it.
+An HTTP `/generate` answer and an HTTP pair's answer state none: their whole input counts as uncached.
+
+One thing is not built yet.
+A controller refuses a spec that sets one of these budgets in an admission that is on: [What works where](what-works-where.md) lists where each feature runs.
+
 ## The order of one decision
 
 1. The first binding that matches the request picks the admission.
@@ -131,13 +159,13 @@ retry-after: 1
 {"error":{"type":"rate_limit_error","code":"policy_rate_limit_exceeded","message":"A rate limit of the policy spec in force refused this request: no room in its requests","param":null}}
 ```
 
-The message ends with the amount that had no room: `requests`, or `tokens`.
+The message ends with the amount that had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
 Where a controller refused the request, the message names the amount too.
 A controller older than the wire's field for the amount names none, and the message then ends at `request`.
 
 `Retry-After` is the wait until every limit that refused has room for the request, rounded up to a whole second.
 Where no retry can help, because the request asks more than a whole budget, the gateway sends no `Retry-After`.
-The gateway does not retry this 429 on another worker.
+The gateway does not retry this 429.
 
 ## With the gateway's own limiter
 
@@ -186,8 +214,9 @@ Leave `mode` out, and each limit only counts:
 
 | Series | What it shows |
 |---|---|
-| `smg_policy_admission_limit_requests_total{admission,limit,result,amount}` | Requests by a limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`. Under `refused` and `would-refuse`, `amount` says what had no room: `requests` or `tokens`. |
+| `smg_policy_admission_limit_requests_total{admission,limit,result,amount}` | Requests by a limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`. Under `refused` and `would-refuse`, `amount` says what had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`. |
 | `smg_policy_admission_limit_counters{admission,limit}` | The counters a limit holds now: one for a limit `by: admission`, and one for each tenant whose budget has not refilled yet. |
+| `smg_policy_admission_limit_tokens_total{admission,limit,kind}` | The tokens of charged requests at their good ends, by `kind`: `uncached`, `cached` or `output`. Only a limit that sets a kind of token has it. |
 
 `limit` is the limit's place in its list, from 0.
 A request that a `log-only` limit would refuse still charges every other limit that has room, so a limit under trial loosens no enforced one.
@@ -201,6 +230,7 @@ When `would-refuse` counts the requests you mean to refuse, write `mode: enforce
 | `admissions.NAME.limits[N]` | A limit that sets no amount. |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, where the program that runs Grand Central tells it no tenant. An SMG gateway always tells one. |
 | `admissions.NAME.limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
+| `admissions.NAME.limits[N].output_tokens_per_minute`, or the field of another kind | A budget for one kind of token in an admission that is on, where a controller runs the spec. |
 | `admissions.NAME` | An admission that is on, with no pressure line and no limit. |
 | `admissions.NAME.mode`, `admissions.NAME.priority` | A hold setting that is not at its default, in an admission with no pressure line. |
 | `admissions.NAME.queue_timeout_ms`, `admissions.NAME.queue_size`, `admissions.NAME.retry_after_s` | A hold setting that is written, in an admission with no pressure line. |

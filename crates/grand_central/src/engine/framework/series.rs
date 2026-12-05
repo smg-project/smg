@@ -20,7 +20,7 @@ use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 
 use super::{
     admission::{self, AdmissionCount, AdmissionResult, TicketCounts, WAIT_BOUNDS_MICROS},
-    limits::{Counts, RESULTS},
+    limits::{Counts, KINDS, RESULTS},
     Engine,
 };
 
@@ -77,6 +77,14 @@ const LIMIT_COUNTERS: Family = Family {
     name: "smg_policy_admission_limit_counters",
     kind: "gauge",
     help: "The counters a limit holds now.",
+};
+/// The tokens of the requests a limit charged, as their good ends told
+/// them, by `admission`, `limit` and `kind`: under a limit that states a
+/// kind of token.
+const LIMIT_TOKENS: Family = Family {
+    name: "smg_policy_admission_limit_tokens_total",
+    kind: "counter",
+    help: "Tokens of a limit's charged requests at their ends, by kind.",
 };
 
 /// The ends of a ticket, as [`TICKETS`] labels them, in the order the
@@ -158,7 +166,7 @@ fn ratio(used: f64, limit: f64) -> f64 {
     }
 }
 
-/// The rows of the admission's eight families as they are told, a family
+/// The rows of the admission's nine families as they are told, a family
 /// a text.
 #[derive(Default)]
 struct Text {
@@ -170,6 +178,7 @@ struct Text {
     line_workers: String,
     limit_requests: String,
     limit_counters: String,
+    limit_tokens: String,
 }
 
 impl Text {
@@ -254,6 +263,10 @@ impl Text {
     /// ([`Counts::by_amount`]). Every other result names no amount, and
     /// its row bears no such label: a scrape reads a label that is not
     /// written as an empty one.
+    ///
+    /// A limit that states a kind of token has three rows more: the tokens
+    /// its ends told, by `kind` ([`Counts::told`]). A limit that states
+    /// none counts no token by kind, and has no such row.
     fn limit(&mut self, (admission, limit): (&str, usize), counts: &Counts) {
         let admission = escaped(admission);
         let (requests, held) = (LIMIT_REQUESTS.name, LIMIT_COUNTERS.name);
@@ -275,6 +288,13 @@ impl Text {
             self.limit_counters,
             "{held}{{admission=\"{admission}\",limit=\"{limit}\"}} {counters}"
         );
+        let tokens = LIMIT_TOKENS.name;
+        for (kind, count) in KINDS.into_iter().zip(counts.told.into_iter().flatten()) {
+            let _ = writeln!(
+                self.limit_tokens,
+                "{tokens}{{admission=\"{admission}\",limit=\"{limit}\",kind=\"{kind}\"}} {count}"
+            );
+        }
     }
 
     /// The page: each family that has a row, under its two head lines.
@@ -288,6 +308,7 @@ impl Text {
             (LINE_WORKERS, self.line_workers),
             (LIMIT_REQUESTS, self.limit_requests),
             (LIMIT_COUNTERS, self.limit_counters),
+            (LIMIT_TOKENS, self.limit_tokens),
         ] {
             if rows.is_empty() {
                 continue;

@@ -501,6 +501,116 @@ fn each_bound_of_a_limit_is_held_at_its_path() {
     assert_eq!(refused_field(&second), told);
 }
 
+/// A limit may state a budget for each kind of token, alone or beside its
+/// two amounts: the uncached input's, the cached input's and the output's.
+/// Each is an amount: a limit of one kind alone states one, and the
+/// document writes the limit back as it was written. Each is held to the
+/// bounds of an amount, at its own path.
+#[test]
+fn a_limit_states_a_budget_for_each_kind_of_token() {
+    let limits = json!([
+        {
+            "requests_per_minute": 600,
+            "uncached_tokens_per_minute": 3_000_000,
+            "cached_tokens_per_minute": 30_000_000,
+            "output_tokens_per_minute": 400_000,
+            "mode": "enforce"
+        },
+        { "by": "admission", "output_tokens_per_minute": 9 }
+    ]);
+    let alone = holding(json!({ "limits": limits }));
+    assert!(alone.validate().is_ok());
+    let held = &alone.admissions["held"];
+    let (by_tenant, by_admission) = (&held.limits[0], &held.limits[1]);
+    assert_eq!(by_tenant.uncached_tokens_per_minute, Some(3_000_000));
+    assert_eq!(by_tenant.cached_tokens_per_minute, Some(30_000_000));
+    assert_eq!(by_tenant.output_tokens_per_minute, Some(400_000));
+    assert_eq!(by_tenant.tokens_per_minute, None);
+    assert_eq!(by_admission.output_tokens_per_minute, Some(9));
+    assert!(by_tenant.counts_tokens() && by_admission.counts_tokens());
+    assert_eq!(by_tenant.first_kind(), Some("output_tokens_per_minute"));
+    let of_requests: AdmissionLimit =
+        serde_json::from_value(json!({ "requests_per_minute": 1 })).expect("a limit");
+    assert!(!of_requests.counts_tokens() && of_requests.first_kind().is_none());
+    let back = serde_json::to_value(held).expect("JSON");
+    assert_eq!(back, json!({ "limits": limits }));
+
+    let limit = |written: Value| holding(json!({ "limits": [written] }));
+    for amount in [
+        "uncached_tokens_per_minute",
+        "cached_tokens_per_minute",
+        "output_tokens_per_minute",
+    ] {
+        let zero = limit(json!({ "by": "admission", amount: 0 }));
+        let path = format!("admissions.held.limits[0].{amount}");
+        assert_eq!(refused_field(&zero), bad(&path, "0"), "{amount}");
+        let most = limit(json!({ "by": "admission", amount: u32::MAX }));
+        assert!(most.validate().is_ok(), "{amount}");
+        let over = json!({ "limits": [{ amount: u64::from(u32::MAX) + 1 }] });
+        assert!(
+            serde_json::from_value::<Admission>(over).is_err(),
+            "{amount}"
+        );
+    }
+}
+
+/// A kind's budget of a limit that is on is counted where the engine over
+/// worker lists is built. In `enforce` it is held to the rule of every
+/// amount: one that the admission's `share` brings under 1 is told at the
+/// limit's `mode`. A host whose requests are made of frames corrects no
+/// kind at a request's end: it is told of the first kind's word of the
+/// first limit that states one, by its path, as not in this build. A limit
+/// with no kind is counted there as it was.
+#[test]
+fn a_kinds_budget_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
+    let on = |share: f64, limits: &Value| {
+        holding(json!({ "enabled": true, "share": share, "limits": limits }))
+    };
+    let refused = |document: &PolicySpec, catalog: &StageRegistry| {
+        let checked = document.validate_in(catalog, &[]);
+        checked.expect_err("a refused document")
+    };
+    let lacks = |path: &str, what| SpecError::NotInBuild {
+        path: path.to_owned(),
+        what,
+    };
+    let limits = json!([
+        { "by": "admission", "requests_per_minute": 600 },
+        {
+            "by": "admission",
+            "tokens_per_minute": 1000,
+            "cached_tokens_per_minute": 9,
+            "output_tokens_per_minute": 50,
+            "mode": "enforce"
+        }
+    ]);
+    let stock = StageRegistry::builtin();
+    #[cfg(feature = "in-process")]
+    assert!(on(1.0, &limits).validate_in(&stock, &[]).is_ok());
+    // At a tenth of the share nine cached tokens are under one.
+    let told = lacks("admissions.held.limits[1].mode", ENFORCED_UNDER_ONE);
+    assert_eq!(refused(&on(0.1, &limits), &stock), told);
+    #[cfg(feature = "controller")]
+    {
+        let frames = StageRegistry::builtin().stating_places_by_frames();
+        let word = "admissions.held.limits[1].output_tokens_per_minute";
+        assert_eq!(
+            refused(&on(1.0, &limits), &frames),
+            lacks(word, KIND_BY_FRAMES)
+        );
+        let plain = json!([{ "by": "admission", "tokens_per_minute": 1000 }]);
+        #[cfg(feature = "in-process")]
+        assert!(on(1.0, &plain).validate_in(&frames, &[]).is_ok());
+        #[cfg(not(feature = "in-process"))]
+        assert_eq!(
+            refused(&on(1.0, &plain), &frames),
+            lacks("admissions.held.limits", LIMIT_ON)
+        );
+    }
+    // An admission that is off states a kind under any host.
+    assert!(holding(json!({ "limits": limits })).validate().is_ok());
+}
+
 /// An admission states lines, limits or both. With no line the hold's
 /// rules fall away: the longest wait, the cap and the retry range are left
 /// out, and no line names a `sent.` term. An admission that is off may

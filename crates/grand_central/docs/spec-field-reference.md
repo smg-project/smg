@@ -178,7 +178,10 @@ Every other line refuses it.
 |---|---|---|---|---|
 | `by` | string | `tenant` or `admission` | `tenant` | Whose budget the limit is. |
 | `requests_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in requests a minute. |
-| `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens a minute. |
+| `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens of every kind together a minute. |
+| `uncached_tokens_per_minute` | integer | 1 to 4294967295; a controller refuses it in an admission that is on | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |
+| `cached_tokens_per_minute` | integer | 1 to 4294967295; a controller refuses it in an admission that is on | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
+| `output_tokens_per_minute` | integer | 1 to 4294967295; a controller refuses it in an admission that is on | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
 | `mode` | string | `log-only` or `enforce` | `log-only` | Whether the limit refuses, or only judges and counts. |
 
 ## `plans.pd-pair`

@@ -966,10 +966,11 @@ impl Admitted {
     /// ([`limits::true_up`]). Where that side states the request's tokens, a
     /// single's one and a pair's decode, the charge kept under the
     /// request's key is taken, once, and a good end trues its limits up by
-    /// the two counts the outcome states ([`limits::true_up`]). An end
-    /// that failed keeps its charge: the word is dropped untrued. A key
-    /// that keeps no charge settles nothing: a request that no limit of
-    /// tokens charged, and a lease of an earlier document's engine.
+    /// the counts the outcome states ([`limits::true_up`]): its two, and
+    /// under a limit that states a kind the cached part of its input. An
+    /// end that failed keeps its charge: the word is dropped untrued. A
+    /// key that keeps no charge settles nothing: a request that no limit
+    /// of tokens charged, and a lease of an earlier document's engine.
     ///
     /// The word of a decode that a decode call issued is taken where it
     /// waits ([`Self::asked`]): that side ended ahead of its prefill.
@@ -996,8 +997,13 @@ impl Admitted {
             out.or_else(|| kept.asked.remove(&key))
         };
         if let Some(charged) = taken.filter(|_| outcome.class == TransportClass::Ok) {
-            let limits = self.limits_at(charged.admission());
-            limits::true_up(limits, charged, outcome.tokens_in, outcome.tokens_out, now);
+            let (limits, by_kind) = self.trued_at(charged.admission());
+            let counts = limits::EndCounts {
+                tokens_in: outcome.tokens_in,
+                tokens_out: outcome.tokens_out,
+                tokens_cached: outcome.tokens_cached,
+            };
+            limits::true_up(limits, by_kind, charged, counts, now);
         }
     }
 

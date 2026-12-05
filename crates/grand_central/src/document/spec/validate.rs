@@ -2597,6 +2597,7 @@ impl PolicySpec {
             holds_requests: catalog.holds_requests(),
             states_tenants: stated.tenants,
             sizes_by_estimate,
+            asks_by_frames: catalog.states_places_by_frames(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
         // A binding addresses its profile by position in the built vector,

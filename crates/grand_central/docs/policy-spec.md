@@ -474,7 +474,10 @@ A limit is a budget for a minute:
 |---|---|---|
 | `by` | Whose budget it is: each `tenant`'s own, or the `admission`'s as a whole. | `tenant` |
 | `requests_per_minute` | The budget in requests, from 1 to 4294967295. | No budget |
-| `tokens_per_minute` | The budget in tokens, from 1 to 4294967295. | No budget |
+| `tokens_per_minute` | The budget in tokens of every kind together, from 1 to 4294967295. | No budget |
+| `uncached_tokens_per_minute` | The budget in uncached input tokens, from 1 to 4294967295. | No budget of its own |
+| `cached_tokens_per_minute` | The budget in cached input tokens, from 1 to 4294967295. | No budget of its own |
+| `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
 | `mode` | `log-only` judges and counts. `enforce` also refuses. | `log-only` |
 
 - `used` names no value of a request or of a candidate.
@@ -498,8 +501,11 @@ A limit is a budget for a minute:
 
 - With no line, `mode` and `priority` stay at their defaults, and `queue_timeout_ms`, `queue_size` and `retry_after_s` stay unwritten.
 
-- A limit states one amount or both.
+- A limit states one amount at least, of the five.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
+
+- A budget of one kind of token runs in a host's own process.
+  A controller refuses it in an admission that is on: [the rate limit](rate-limit.md#three-kinds-of-tokens) says what each kind is.
 
 - A binding names an admission of the section: `admission: NAME`.
 
@@ -616,7 +622,7 @@ admissions.batch.enabled: an admission that is on, under a host that states no p
 ```
 
 An SMG gateway states each request's band, so it runs such a spec.
-Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the eight families.
+Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the nine families.
 
 The standalone service states bands too.
 Its engine's lines read each publication of its own load monitor, and its metrics page shows the same families.

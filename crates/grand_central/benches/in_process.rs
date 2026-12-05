@@ -89,6 +89,9 @@
 //! each request is charged in its one counter and placed, and trued up at
 //! its end by the tokens that end states. `--limit-tokens 0` has each
 //! limit state its requests alone: no request is trued up.
+//! `--limit-kinds 1` has each limit state a budget for each kind of token
+//! too, of an amount no counted run reaches: a request is charged in a
+//! counter of five numbers, and its end corrects each kind's.
 //! `--end-tokens N` has each end state `N` tokens of its prompt, where it
 //! states 1,024. Under `--end-tokens 0` an end states no count: a request
 //! under a limit of tokens is charged, and its end moves no counter.
@@ -1952,6 +1955,9 @@ struct Run {
     /// Whether each limit the cell's admission states names an amount of
     /// tokens beside its requests: the bench's `admitted` file reads it.
     limit_tokens: bool,
+    /// Whether each limit the cell's admission states names a budget for
+    /// each kind of token too: the bench's `admitted` file reads it.
+    limit_kinds: bool,
     /// Whether a binding of another model names the admission that states
     /// the cell's limit, and the cell's own names none: no limit charges a
     /// request of the run.
@@ -2018,6 +2024,7 @@ fn run() -> Run {
         limit: None,
         limit_mode: admitted::Mode::Counted,
         limit_tokens: true,
+        limit_kinds: false,
         limit_elsewhere: false,
         line: admitted::Term::Requests,
         lists: 1,
@@ -2079,6 +2086,7 @@ fn run() -> Run {
             "--limit" => run.limit = Some(admitted::Limit::named(&value)),
             "--limit-mode" => run.limit_mode = admitted::Mode::named(&value),
             "--limit-tokens" => run.limit_tokens = number() != 0,
+            "--limit-kinds" => run.limit_kinds = number() != 0,
             "--limit-elsewhere" => run.limit_elsewhere = number() != 0,
             "--line" => run.line = admitted::Term::named(&value),
             "--lists" => run.lists = number(),

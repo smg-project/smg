@@ -56,6 +56,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
 | An admission's line of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Not yet proved | No | No | Yes |
 | A rate limit, `log-only` or `enforce` | Yes | Yes under `enforce`. Not yet proved under `log-only` | Yes | Yes |
+| A rate limit's [budget for one kind of token](rate-limit-tenants.md#a-budget-for-one-kind-of-token) | Not yet proved. A route that reads no cached part counts a whole prompt as uncached | No: the controller refuses the spec | No: it refuses the spec | Yes |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
 | An [audit](guarantees.md#an-audit) of a whole spec | No | The controller runs it | Yes | No |
 | A spec change without a restart | No | Yes: the controller pushes its spec | Yes | Yes, by `InProcess::apply` |
@@ -90,6 +91,8 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 
 - A rate limit that counts a response's tokens, where the controller decides the request: such a request is charged its prompt alone.
   A gateway or a library program counts them for a request that it decides by itself, and [the design's counter](rate-limit.md#the-counter) has the exceptions.
+- A rate limit's budget for one kind of token: uncached input, cached input or output.
+  The controller refuses a spec that sets one in an admission that is on, and a gateway alone or a library program runs it.
 - A gateway that presents a certificate of its own to the controller, or a client certificate to a worker.
 - HTTP/2 over clear text to a worker the controller told the gateway about, even under `--upstream-http2`.
   The exception is a worker that the controller's [discovery](service.md#worker-discovery) found at an `http://` address.

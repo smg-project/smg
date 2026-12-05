@@ -78,7 +78,7 @@ These are new with Grand Central:
 |---|---|
 | `smg_policy_faults_total{kind}` | Panics Grand Central caught and counted: `decision`, `event` or `upkeep`. |
 | `smg_policy_shadow_decisions_total{binding,side,kind}` | [Shadow](policy-spec.md#a-shadow-profile) decisions, by the binding's position in the spec, the side of its plan, and the result: `agreed`, `other-target`, `other-outcome` or `skipped`. |
-| `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the eight families. |
+| `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the nine families. |
 
 Most of the gateway's other series keep their names, such as `smg_worker_selection_total{policy}` and `smg_cache_aware_match_ratio`.
 Under a spec of your own, `smg_worker_selection_total` counts a request under its profile's name, or under `controller` where a controller placed it; [the metrics page](metrics.md#the-selections-policy-label) has the other cases.

@@ -45,6 +45,7 @@ use crate::{
 mod amount;
 mod drawn;
 mod enforced;
+mod kinds;
 mod narrowed;
 mod trued;
 

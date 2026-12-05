@@ -7,6 +7,7 @@ use super::*;
 
 mod amounts;
 mod enforced;
+mod kinds;
 mod trued;
 
 /// A second on the engine's clock.
@@ -63,12 +64,11 @@ impl Limit {
 
     /// The slots of the limit's table, over all its shards.
     fn slots(&self) -> usize {
-        let state = self.state.get().map(|state| &state.counters);
-        let Some(Counters::Tenants(tenants)) = state else {
-            return 0;
-        };
-        let slots = |shard: &Shard<2>| slots_of(shard.0.lock().counters.capacity());
-        tenants.shards.iter().map(slots).sum()
+        match self.state.get().map(|state| &state.counters) {
+            Some(Slot::Plain(counters)) => counters.slots(),
+            Some(Slot::ByKind(counters)) => counters.slots(),
+            None => 0,
+        }
     }
 
     /// The causes the limit hands the upkeep's pass now.
@@ -76,6 +76,18 @@ impl Limit {
         let mut said = Vec::new();
         self.unsaid(|cause| said.push(cause));
         said
+    }
+}
+
+impl<const N: usize> Counters<N> {
+    /// The slots of a table by tenant, over all its shards: none for the
+    /// one counter of a limit by admission.
+    fn slots(&self) -> usize {
+        let Self::Tenants(tenants) = self else {
+            return 0;
+        };
+        let slots = |shard: &Shard<N>| slots_of(shard.0.lock().counters.capacity());
+        tenants.shards.iter().map(slots).sum()
     }
 }
 
@@ -305,7 +317,7 @@ fn a_table_gives_its_slots_back_once_its_counters_are_dropped() {
 #[test]
 fn a_slot_takes_thirty_two_bytes_and_a_full_limit_sixty_six_a_tenant() {
     assert_eq!(
-        size_of::<(u64, Counter<2>)>(),
+        size_of::<(u64, Counter<PLAIN>)>(),
         32,
         "a slot holds a tenant's fingerprint and its counter"
     );
@@ -327,17 +339,19 @@ fn begins_in<W, P>(whole: &W, part: &P) -> usize {
 
 #[test]
 fn a_charged_request_writes_one_cache_line_of_its_lock() {
+    // The slot of a limit that states a kind lies in the state too: four
+    // lines, where a state of the plain slot alone took two.
     assert_eq!(
         (size_of::<State>(), align_of::<State>()),
-        (128, 128),
+        (256, 128),
         "the state begins on a cache line of its own and fills its lines"
     );
-    let state = State::new(LimitBy::Admission);
-    let Counters::Admission(lock) = &state.counters else {
-        panic!("a limit by admission keeps one lock");
+    let state = State::new(LimitBy::Admission, false);
+    let Slot::Plain(Counters::Admission(lock)) = &state.counters else {
+        panic!("a limit by admission that states no kind keeps one lock");
     };
     let data = lock.lock();
-    let (counter, judged) = &*data;
+    let (counter, judged, _) = &*data;
     let data_at = begins_in(&state, &*data);
     assert!(
         begins_in(&state, lock) < data_at,
@@ -358,6 +372,25 @@ fn a_charged_request_writes_one_cache_line_of_its_lock() {
     assert!(
         passed <= 64,
         "a shard's pass count lies on its first line: {passed}"
+    );
+}
+
+#[test]
+fn a_charged_request_of_a_kinds_limit_writes_two_cache_lines_at_the_most() {
+    let state = State::new(LimitBy::Admission, true);
+    let Slot::ByKind(Counters::Admission(lock)) = &state.counters else {
+        panic!("a limit by admission that states a kind keeps one lock");
+    };
+    let data = lock.lock();
+    let (counter, judged, _) = &*data;
+    let written = [
+        begins_in(&state, &*data),
+        begins_in(&state, counter) + size_of_val(counter),
+        begins_in(&state, &judged.passed) + size_of_val(&judged.passed),
+    ];
+    assert!(
+        written.iter().all(|&end| end <= 128),
+        "the lock's byte, the longer counter and the pass count lie on two lines: {written:?}"
     );
 }
 

@@ -100,6 +100,11 @@
 //! or a draw decided, the lease, the word of the charge, and the end that
 //! takes it.
 //!
+//! `--limit-kinds 1`: each limit states a budget for the output's tokens,
+//! the uncached input's and the cached input's too. Its counters keep five
+//! numbers, and each end corrects the three kinds. The count beside the
+//! same run without the switch is what a limit by kind costs a request.
+//!
 //! `--limit-elsewhere 1`: a copy of the cell's binding under another
 //! model's name states the limit's admission, ahead of the cell's own
 //! binding, which names none. No request of the run is that model's, so
@@ -281,6 +286,14 @@ impl Limit {
     }
 }
 
+/// The three kinds' budgets as a limit writes them under `--limit-kinds
+/// 1`: of the amount of the limit's tokens, which no counted run reaches.
+const KINDS: &str = concat!(
+    r#""output_tokens_per_minute":4000000000,"#,
+    r#""uncached_tokens_per_minute":4000000000,"#,
+    r#""cached_tokens_per_minute":4000000000,"#,
+);
+
 /// Whether the run's requests each state a tenant: under `--limit tenant`
 /// and `--limit both`.
 pub(super) fn states_tenants(run: &Run) -> bool {
@@ -368,8 +381,11 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         } else {
             ""
         };
+        let kinds = if run.limit_kinds { KINDS } else { "" };
         let one = |by: &&str| {
-            format!(r#"{{"by":"{by}","requests_per_minute":{requests},{tokens}"mode":"{mode}"}}"#)
+            format!(
+                r#"{{"by":"{by}","requests_per_minute":{requests},{tokens}{kinds}"mode":"{mode}"}}"#
+            )
         };
         let limits: Vec<_> = limit.keys().iter().map(one).collect();
         let limits = format!(r#""limits":[{}]"#, limits.join(","));
@@ -543,9 +559,13 @@ pub(super) fn word(run: &Run) -> String {
         Some(_) if !run.limit_tokens => " limit_tokens=0",
         _ => "",
     };
+    let kinds = match run.limit {
+        Some(_) if run.limit_kinds => " limit_kinds=1",
+        _ => "",
+    };
     let at = match run.limit {
         Some(_) if run.limit_elsewhere => " limit_elsewhere=1",
         _ => "",
     };
-    format!("{admission}{line}{limit}{mode}{tokens}{at}")
+    format!("{admission}{line}{limit}{mode}{tokens}{kinds}{at}")
 }

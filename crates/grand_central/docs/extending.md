@@ -111,7 +111,7 @@ This holds there in this build:
   Such a request is judged at the first ask of its own call.
 
 - A limit charges a request ahead of its admission's judge and hold, in the same call and once.
-  `InProcess::render_series` writes a limit's two families beside the others.
+  `InProcess::render_series` writes a limit's three families beside the others.
   The engine's sweep drops the counters that have filled again, and says a limit's warnings.
 
 - A limit of tokens charges the size that the host states of a request's body, `PlaceRequest::body_tokens`.
