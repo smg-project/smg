@@ -869,7 +869,7 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it. A
-/// profile that reads a hash ring has its own cases below. Each of the
+/// profile that reads a hash ring has its own cases ([`rings`]). Each of the
 /// four request fields is such a match, a tenant and a band under a host
 /// that states them. A canary is taken beside such a match. One of one
 /// profile under a pair's plan is still refused by the canary's own word.
@@ -878,8 +878,8 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 /// own word over any other. A sessions rule is taken
 /// beside such a match over a catalog that says its host keys a request by
 /// the request's own binding, and refused by its path over any other. A
-/// routing key and a shadow have their own cases below, and so has a plan
-/// of several sides ([`pairs`]).
+/// routing key has its own cases below, a shadow its own ([`shadows`]),
+/// and so has a plan of several sides ([`pairs`]).
 #[test]
 fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first"}"#;
