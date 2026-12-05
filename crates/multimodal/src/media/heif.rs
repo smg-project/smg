@@ -185,8 +185,8 @@ pub(super) struct HeifPeakEstimate {
     /// Peak live `libheif`-tracked bytes inside `LibHeif::decode` (`pixel_decode_bytes` plus
     /// `coded_item_bytes`).
     pub(super) native_decode_bytes: usize,
-    /// Peak live bytes during the pooled row copy (`libheif` output plane + packed destination),
-    /// after `HeifContext` and `DataExtent` buffers are dropped.
+    /// Peak live bytes during the pooled row copy (`libheif` output plane + packed destination +
+    /// `coded_item_bytes`, since `HeifContext` stays alive until `img` is dropped).
     pub(super) copy_phase_bytes: usize,
 }
 
@@ -389,9 +389,11 @@ pub(super) fn estimate_peak_decode_bytes_for_layout(layout: HeifPeakLayout) -> H
             .saturating_add(sdr_planar.max(libheif_output_bytes))
     };
 
-    // Phase 4: pooled row copy after `LibHeif::decode`, `ImageHandle`, and `HeifContext` drop
-    // source, intermediate, and `DataExtent` buffers.
-    let copy_phase_bytes = libheif_output_bytes.saturating_add(destination_bytes);
+    // Phase 4: pooled row copy after `LibHeif::decode` drops source and intermediate planes;
+    // `HeifContext` (and its cached `DataExtent` input buffer) stays alive until `img` is dropped.
+    let copy_phase_bytes = libheif_output_bytes
+        .saturating_add(destination_bytes)
+        .saturating_add(layout.coded_item_bytes);
 
     let pixel_decode_bytes = transform_phase_bytes
         .max(alpha_phase_bytes)
@@ -665,10 +667,11 @@ pub(super) fn decode_into_pool_with_limits(
     limits.check_dimensions(width, height)?;
     let estimate = estimate_peak_decode_bytes(&image_handle, color_space, color_type, bytes.len());
     let copy_bytes = u64::try_from(estimate.copy_phase_bytes).unwrap_or(u64::MAX);
-    // Verify the caller's budget can cover the copy phase (output plane + packed destination)
-    // without subtracting it from `limits` while `LibHeif::decode` runs — the destination buffer
-    // is allocated only after `LibHeif::decode` returns and `HeifContext` is dropped, so a caller
-    // passing `max_alloc = Some(header.peak_decode_bytes)` keeps the full native decode budget.
+    // Verify the caller's budget can cover the copy phase (output plane + packed destination +
+    // cached `DataExtent` bytes) without subtracting it from `limits` while `LibHeif::decode`
+    // runs — the destination buffer is allocated only after `LibHeif::decode` frees its source
+    // and intermediate planes, so a caller passing `max_alloc = Some(header.peak_decode_bytes)`
+    // keeps the full native decode budget.
     limits.clone().reserve(copy_bytes)?;
     apply_security_limits(
         &mut context,
@@ -679,12 +682,12 @@ pub(super) fn decode_into_pool_with_limits(
         }),
     )?;
 
-    // Run libheif decode and drop `ImageHandle`/`HeifContext` before taking the pooled destination
-    // buffer so source planes, color-conversion intermediates, and `DataExtent` buffers are freed
-    // before the destination is allocated.
+    // Run libheif decode before taking the pooled destination buffer so source planes and
+    // color-conversion intermediates are freed before the destination is allocated. Keep
+    // `HeifContext` alive until `img` is released: libheif accounts `img`'s planes under the
+    // context's address (`sMemoryUsage`), so releasing them after the context is destroyed can
+    // debit an unrelated concurrent context allocated at the same address.
     let img = decode_heif_image(&image_handle, color_type)?;
-    drop(image_handle);
-    drop(context);
 
     limits.reserve(copy_bytes)?;
     let mut pixels = super::buffer_pool::take(expected_bytes);
@@ -693,6 +696,8 @@ pub(super) fn decode_into_pool_with_limits(
         return Err(err);
     }
     drop(img);
+    drop(image_handle);
+    drop(context);
 
     let image = match color_type {
         ColorType::L8 => GrayImage::from_raw(width, height, pixels).map(DynamicImage::ImageLuma8),

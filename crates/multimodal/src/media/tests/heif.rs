@@ -484,8 +484,9 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
             "{label} limit code"
         );
 
-        // A 200 B budget is below the 12_495 B copy-phase requirement (padded 64x64 RGB8 plane +
-        // 192 B destination), so `decode_into_pool_with_limits` rejects it before invoking libheif.
+        // A 200 B budget is below the copy-phase requirement (12_495 B padded RGB8 plane +
+        // destination plus container bytes: 12_967 B HEIC / 12_812 B AVIF), so
+        // `decode_into_pool_with_limits` rejects it before invoking libheif.
         let mut copy_budget_limits = image::Limits::default();
         copy_budget_limits.max_alloc = Some(200);
         let err = heif::decode_into_pool_with_limits(bytes, copy_budget_limits)
@@ -511,9 +512,9 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
         );
 
         if has_codec {
-            // 13_000 B passes the 12_495 B copy-phase check and enters libheif, where live decoded
-            // planes (12_333 B) + output RGB8 plane (12_303 B) exceed `max_total_memory`
-            // (`SecurityLimitExceeded` -> `ImageError::Limits(InsufficientMemory)`).
+            // 13_000 B clears the copy-phase check (12_967 B HEIC / 12_812 B AVIF) and enters
+            // libheif, where live decoded planes (12_333 B) + output RGB8 plane (12_303 B) exceed
+            // `max_total_memory` (`SecurityLimitExceeded` -> `ImageError::Limits`).
             let mut native_cap_limits = image::Limits::default();
             native_cap_limits.max_alloc = Some(13_000);
             let err = heif::decode_into_pool_with_limits(bytes, native_cap_limits)
