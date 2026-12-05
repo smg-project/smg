@@ -1,6 +1,7 @@
 //! Request execution: dispatch one attempt of the retained execution plan.
 
 use std::{
+    collections::{HashMap, VecDeque},
     future::Future,
     pin::Pin,
     sync::{Arc, OnceLock},
@@ -377,6 +378,10 @@ pub(crate) fn execute_plan<'a>(
             workers,
             || match &*clients {
                 ClientSelection::Disaggregated { prefill, .. } => prefill.connected_engines(),
+                ClientSelection::Single { .. } => None,
+            },
+            |rank| match &*clients {
+                ClientSelection::Disaggregated { prefill, .. } => prefill.rank_waiting_tokens(rank),
                 ClientSelection::Single { .. } => None,
             },
             ctx.sticky_key.as_deref(),
@@ -1690,7 +1695,8 @@ fn pin_grouped_dp_rank(
     };
     let rank = match sticky {
         GroupedDpSticky::Off => return,
-        GroupedDpSticky::Hash => hash_rank(key, size),
+        // Balanced places only disaggregated rooms; a single worker keeps the hash.
+        GroupedDpSticky::Hash | GroupedDpSticky::Balanced => hash_rank(key, size),
     };
     if pinnable_ranks.is_none_or(|ranks| rank < ranks) {
         request.set_data_parallel_rank(rank as i32);
@@ -1750,6 +1756,7 @@ fn pin_grouped_dp_prefill_room(
     plan: &mut ExecutionPlan,
     workers: &WorkerSelection,
     prefill_engines: impl FnOnce() -> Option<usize>,
+    rank_load: impl Fn(usize) -> Option<u64>,
     sticky_key: Option<&str>,
     sticky: GroupedDpSticky,
 ) -> Option<RoomResidue> {
@@ -1767,6 +1774,13 @@ fn pin_grouped_dp_prefill_room(
     let rank = match sticky {
         GroupedDpSticky::Off => return None,
         GroupedDpSticky::Hash => hash_rank(key, ranks),
+        GroupedDpSticky::Balanced => {
+            let prompt = match plan {
+                ExecutionPlan::PrefillDecode(request) => request.prompt_len() as u64,
+                _ => 0,
+            };
+            BalancedRanks::global().rank(prefill.url(), key, ranks, prompt, rank_load)
+        }
     };
     let residue = RoomResidue { rank, ranks };
     let unpinned = match plan {
@@ -1782,6 +1796,101 @@ fn pin_grouped_dp_prefill_room(
     };
     note_unpinned_prefill_room(prefill.as_ref(), unpinned);
     None
+}
+
+/// How long a rank's own dispatches count toward its load before its
+/// engine's reports cover them (a prefill step is about a second).
+const BALANCED_BOOKING_TTL: Duration = Duration::from_secs(2);
+/// A key unseen this long is forgotten, and placed afresh if it returns.
+const BALANCED_KEY_TTL: Duration = Duration::from_secs(4 * 3600);
+/// Past this many keys, a placement sweeps out the expired ones.
+const BALANCED_SWEEP_AT: usize = 1 << 18;
+
+/// `--grouped-dp-sticky balanced`: each key's prefill rank on each grouped
+/// prefill worker, chosen once by load and then kept, and the prompt tokens
+/// recently sent to each rank, which its engine has not reported yet.
+#[derive(Default)]
+struct BalancedRanks {
+    inner: parking_lot::Mutex<BalancedRanksInner>,
+}
+
+#[derive(Default)]
+struct BalancedRanksInner {
+    /// (worker url, key) -> (rank, ranks it was chosen among, last use).
+    keys: HashMap<(String, String), (usize, usize, Instant)>,
+    /// (worker url, rank) -> recent (sent at, prompt tokens).
+    booked: HashMap<(String, usize), VecDeque<(Instant, u64)>>,
+}
+
+impl BalancedRanks {
+    fn global() -> &'static Self {
+        static TABLE: OnceLock<BalancedRanks> = OnceLock::new();
+        TABLE.get_or_init(Self::default)
+    }
+
+    /// The rank `key` runs on among `ranks`: its kept rank, or for a new key
+    /// the rank whose reported queue plus recent bookings is least (ties to
+    /// the key's hash order), booked with `prompt` tokens. Without any rank's
+    /// report the key takes its hash rank, still kept.
+    fn rank(
+        &self,
+        worker: &str,
+        key: &str,
+        ranks: usize,
+        prompt: u64,
+        rank_load: impl Fn(usize) -> Option<u64>,
+    ) -> usize {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        let entry_key = (worker.to_string(), key.to_string());
+        if let Some((rank, chosen_among, used)) = inner.keys.get_mut(&entry_key) {
+            if *chosen_among == ranks && *rank < ranks {
+                *used = now;
+                return *rank;
+            }
+        }
+        let start = hash_rank(key, ranks);
+        let mut best: Option<(u64, usize)> = None;
+        let mut reported_any = false;
+        for offset in 0..ranks {
+            let rank = (start + offset) % ranks;
+            let reported = rank_load(rank);
+            reported_any |= reported.is_some();
+            let booked = inner
+                .booked
+                .get_mut(&(worker.to_string(), rank))
+                .map_or(0, |recent| {
+                    while recent
+                        .front()
+                        .is_some_and(|(at, _)| now.duration_since(*at) > BALANCED_BOOKING_TTL)
+                    {
+                        recent.pop_front();
+                    }
+                    recent.iter().map(|(_, tokens)| *tokens).sum::<u64>()
+                });
+            let score = reported.unwrap_or(0).saturating_add(booked);
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, rank));
+            }
+        }
+        let rank = if reported_any {
+            best.map_or(start, |(_, rank)| rank)
+        } else {
+            start
+        };
+        inner
+            .booked
+            .entry((worker.to_string(), rank))
+            .or_default()
+            .push_back((now, prompt.max(1)));
+        if inner.keys.len() >= BALANCED_SWEEP_AT {
+            inner
+                .keys
+                .retain(|_, (_, _, used)| now.duration_since(*used) <= BALANCED_KEY_TTL);
+        }
+        inner.keys.insert(entry_key, (rank, ranks, now));
+        rank
+    }
 }
 
 /// Log, once per gateway process, that `--grouped-dp-sticky` left a sticky
@@ -3838,6 +3947,55 @@ pub(crate) mod tests {
     /// The void rounds of one wait add up to one bound at most: late polls
     /// are void until the wait has spent it, and the late poll after that is
     /// judged, as a poll on time is.
+    #[test]
+    fn balanced_ranks_place_new_keys_on_the_least_loaded_rank_and_keep_them() {
+        let table = BalancedRanks::default();
+        let loads = [9_000_u64, 100, 5_000, 7_000];
+        let first = table.rank("tcp://p0", "conv-a", 4, 2_000, |rank| Some(loads[rank]));
+        assert_eq!(first, 1, "a new key takes the least-loaded rank");
+        // The key keeps its rank however the loads move.
+        let moved = [0_u64, 50_000, 0, 0];
+        assert_eq!(
+            table.rank("tcp://p0", "conv-a", 4, 2_000, |rank| Some(moved[rank])),
+            1
+        );
+        // Another worker places the same key on its own.
+        assert_eq!(
+            table.rank("tcp://p1", "conv-a", 4, 2_000, |rank| Some(loads[rank])),
+            1
+        );
+        // A different rank count places afresh.
+        assert_eq!(
+            table.rank("tcp://p0", "conv-a", 2, 2_000, |rank| Some(moved[rank])),
+            0
+        );
+    }
+
+    #[test]
+    fn balanced_ranks_spread_a_burst_between_load_reports() {
+        let table = BalancedRanks::default();
+        let mut ranks: Vec<usize> = (0..4)
+            .map(|i| table.rank("tcp://p0", &format!("burst-{i}"), 4, 10_000, |_| Some(0)))
+            .collect();
+        ranks.sort_unstable();
+        assert_eq!(
+            ranks,
+            vec![0, 1, 2, 3],
+            "bookings keep one stale report from taking the burst"
+        );
+    }
+
+    #[test]
+    fn balanced_ranks_fall_back_to_the_hash_without_reports() {
+        let table = BalancedRanks::default();
+        for key in ["k0", "k1", "k2", "k3", "k4"] {
+            assert_eq!(
+                table.rank("tcp://p0", key, 4, 1, |_| None),
+                hash_rank(key, 4)
+            );
+        }
+    }
+
     #[test]
     fn the_void_rounds_of_one_wait_add_up_to_one_bound() {
         let bound = Duration::from_secs(1);
@@ -7133,7 +7291,7 @@ pub(crate) mod tests {
             request_id: "pd-2".to_string(),
             mm_inputs: Some(vllm::MultimodalInputs {
                 pixel_values: Some(vllm::TensorData::default()),
-                model_specific_tensors: std::collections::HashMap::from([
+                model_specific_tensors: HashMap::from([
                     ("image_grid_thw".to_string(), grid.clone()),
                     // Payload-less grids and non-grid tensors are dropped.
                     ("video_grid_thw".to_string(), vllm::TensorData::default()),
@@ -7145,7 +7303,7 @@ pub(crate) mod tests {
                     // video timing.
                     ("video_second_per_grid".to_string(), grid),
                 ]),
-                flat_keys: std::collections::HashMap::from([(
+                flat_keys: HashMap::from([(
                     "second_per_grid_ts".to_string(),
                     "ts_sizes".to_string(),
                 )]),
@@ -7202,10 +7360,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             decode_mm.flat_keys,
-            std::collections::HashMap::from([(
-                "second_per_grid_ts".to_string(),
-                "ts_sizes".to_string()
-            )])
+            HashMap::from([("second_per_grid_ts".to_string(), "ts_sizes".to_string())])
         );
         assert_eq!(decode_mm.mm_hashes, vec!["h1".to_string()]);
         assert_eq!(decode_mm.mm_placeholders.len(), 1);
@@ -7265,10 +7420,7 @@ pub(crate) mod tests {
             )),
             mm_inputs: Some(vllm::MultimodalInputs {
                 pixel_values: Some(vllm::TensorData::default()),
-                model_specific_tensors: std::collections::HashMap::from([(
-                    "image_grid_thw".to_string(),
-                    grid,
-                )]),
+                model_specific_tensors: HashMap::from([("image_grid_thw".to_string(), grid)]),
                 im_token_id: Some(151_655),
                 mm_placeholders: vec![vllm::PlaceholderRange {
                     offset: 2,
@@ -7805,7 +7957,8 @@ pub(crate) mod tests {
         let mut request = tokenspeed_request(1, None);
         maybe_inject_pd_rendezvous(&mut request, workers);
         let mut plan = ExecutionPlan::PrefillDecode(request);
-        let residue = pin_grouped_dp_prefill_room(&mut plan, workers, || engines, key, sticky);
+        let residue =
+            pin_grouped_dp_prefill_room(&mut plan, workers, || engines, |_| None, key, sticky);
         let ExecutionPlan::PrefillDecode(request) = &plan else {
             panic!("the plan stays a PD request");
         };
@@ -7896,6 +8049,7 @@ pub(crate) mod tests {
             &mut plan,
             &workers,
             || Some(4),
+            |_| None,
             Some("conv-7"),
             GroupedDpSticky::Hash,
         );
@@ -7981,6 +8135,7 @@ pub(crate) mod tests {
                 &mut plan,
                 &workers,
                 || Some(4),
+                |_| None,
                 Some("conv"),
                 GroupedDpSticky::Hash,
             );

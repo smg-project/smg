@@ -697,7 +697,7 @@ impl RouterConfig {
             policy_spec: self.policy_spec.clone(),
             grouped_dp_sticky: match self.grouped_dp_sticky {
                 GroupedDpSticky::Off => None,
-                pin @ GroupedDpSticky::Hash => Some(pin.as_str()),
+                pin @ (GroupedDpSticky::Hash | GroupedDpSticky::Balanced) => Some(pin.as_str()),
             },
             dp_minimum_tokens_scheduler: self.dp_minimum_tokens_scheduler,
             pd_pairing_mode: match self.pd_pairing_mode {

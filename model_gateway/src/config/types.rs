@@ -1435,6 +1435,16 @@ pub enum GroupedDpSticky {
     /// connection connected): the same engine across requests, gateway
     /// restarts and replicas, however unevenly the keys fall.
     Hash,
+    /// A disaggregated key's first request goes to the prefill rank with the
+    /// least queued prefill work (the uncached prompt tokens each rank last
+    /// reported, plus what this gateway sent it in the last two seconds), and
+    /// every later request of the key follows it there: a conversation keeps
+    /// one rank's prefix cache, while new conversations fill the idle ranks
+    /// of a lockstep data-parallel group instead of the ones their hash names.
+    /// The choice lives in this gateway, so a restart or another replica may
+    /// choose again. A request that is not disaggregated, or a worker whose
+    /// ranks report no load, falls back to the hash.
+    Balanced,
 }
 
 impl GroupedDpSticky {
@@ -1443,6 +1453,7 @@ impl GroupedDpSticky {
         match self {
             Self::Off => "off",
             Self::Hash => "hash",
+            Self::Balanced => "balanced",
         }
     }
 }
@@ -3092,7 +3103,7 @@ mod tests {
             .filter_map(GroupedDpSticky::to_possible_value)
             .map(|value| value.get_name().to_owned())
             .collect();
-        assert_eq!(flag_values, ["off", "hash"]);
+        assert_eq!(flag_values, ["off", "hash", "balanced"]);
         for &sticky in GroupedDpSticky::value_variants() {
             let json = serde_json::to_value(sticky).unwrap();
             assert_eq!(json, sticky.as_str());

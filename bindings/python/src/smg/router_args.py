@@ -1714,7 +1714,7 @@ class RouterArgs:
         routing_group.add_argument(
             f"--{prefix}grouped-dp-sticky",
             type=str,
-            choices=["off", "hash"],
+            choices=["off", "hash", "balanced"],
             default=RouterArgs.grouped_dp_sticky,
             help=(
                 "Pin requests with a routing key to an engine of a grouped ZMQ worker so a"

@@ -159,6 +159,23 @@ impl BackendClient {
         }
     }
 
+    /// A grouped data-parallel rank's queued prefill work as its engine last
+    /// reported it: the prompt tokens still to compute past cached prefixes,
+    /// else its waiting requests at a nominal 4096 tokens each. `None` on a
+    /// gRPC backend, for a rank past `u32`, and before the rank's first report.
+    pub fn rank_waiting_tokens(&self, rank: usize) -> Option<u64> {
+        match self {
+            Self::Grpc(_) => None,
+            Self::Zmq(client) => {
+                let load = client.engine_load(u32::try_from(rank).ok()?)?;
+                Some(
+                    load.num_waiting_uncached_tokens
+                        .unwrap_or_else(|| load.num_waiting.saturating_mul(4096)),
+                )
+            }
+        }
+    }
+
     /// The bootstrap rendezvous the engine behind a direct-ZMQ connection
     /// declared at its handshake (`host`, `port`): where a prefill or encode
     /// engine's bootstrap server listens. `None` on a gRPC backend, whose
