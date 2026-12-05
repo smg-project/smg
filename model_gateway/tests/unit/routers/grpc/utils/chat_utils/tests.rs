@@ -974,6 +974,49 @@ fn the_template_value_leaves_long_media_text_out() {
     assert!(allocated < 1 << 20, "{allocated} bytes allocated");
 }
 
+/// The OpenAI format writes each media part's placeholder where the part
+/// sits and leaves every other part in the message's value: a text part
+/// reaches the template uncopied, so the transform allocates the
+/// placeholders and not the text.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn the_openai_transform_leaves_a_text_part_uncopied() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let text = "A".repeat(1 << 20);
+    let mut content = json!([
+        {"type": "text", "text": text},
+        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+        {"type": "refusal", "refusal": "no"},
+    ]);
+    let allocated = bytes_allocated_during(|| {
+        transform_content_field(
+            &mut content,
+            ChatTemplateContentFormat::OpenAI,
+            None,
+            MediaPartOrder::Authored,
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        content,
+        json!([
+            {"type": "text", "text": text},
+            {"type": "image"},
+            {"type": "text", "text": "no"},
+        ])
+    );
+    assert!(
+        allocated < text.len() as u64 / 16,
+        "{allocated} bytes allocated for a text part of {} bytes",
+        text.len()
+    );
+}
+
 /// The string format with placeholders gives long media text the value short
 /// media text gives, in either media order; without placeholders a media-only
 /// message keeps its URL, long or not.
