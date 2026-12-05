@@ -3,10 +3,13 @@
 //! An image takes the smart resize of the Qwen-VL processors, to multiples
 //! of the patch times the merge size within the config's pixel bounds, then a
 //! bicubic resize with antialias on its bytes whatever filter the config
-//! names (the reference resizes bicubic alone), the rescale and normalization
-//! the config's flags turn on, and patches laid row-major over the patch
-//! grid, not in the merge-block order of the Qwen-VL processors. A patch holds
-//! its channels in turn, each channel's rows repeated over the temporal patch.
+//! names (the reference resizes bicubic alone). With `do_resize` off it keeps
+//! its own size and bytes, and a side that is no multiple of the patch times
+//! the merge size is refused, as the reference's patch layout refuses it.
+//! Then come the rescale and normalization the config's flags turn on, and
+//! patches laid row-major over the patch grid, not in the merge-block order
+//! of the Qwen-VL processors. A patch holds its channels in turn, each
+//! channel's rows repeated over the temporal patch.
 //! `image_grid_thw` holds each image's grid and `num_image_patches` its patch
 //! count, the name the model of the family reads the count by. An image
 //! takes `(rows / merge) * (columns / merge + 1) + 2` tokens: a token for
@@ -49,6 +52,7 @@ pub(crate) struct HunyuanVlProcessor {
     patch: usize,
     merge: usize,
     temporal: usize,
+    do_resize: bool,
     mean: [f64; 3],
     std: [f64; 3],
     norm: PixelNorm,
@@ -63,7 +67,8 @@ fn three(values: Option<&[f64]>, default: [f64; 3]) -> [f64; 3] {
 
 impl HunyuanVlProcessor {
     /// The processor of `config`: the pixel bounds are `min_pixels` /
-    /// `max_pixels`, else the `size` edges, else the family's defaults.
+    /// `max_pixels`, else the `size` edges, else the family's defaults;
+    /// `do_resize` is on unless the config turns it off.
     pub(crate) fn from_config(config: &PreProcessorConfig) -> Result<Self, String> {
         let patch = config.get_patch_size(DEFAULT_PATCH_SIZE);
         let merge = config.merge_size.unwrap_or(DEFAULT_MERGE_SIZE);
@@ -105,17 +110,30 @@ impl HunyuanVlProcessor {
             patch,
             merge,
             temporal,
+            do_resize: config.do_resize.unwrap_or(true),
             mean,
             std,
             norm,
         })
     }
 
-    /// The patch grid, rows then columns, of an image of `width` x `height`.
+    /// The patch grid, rows then columns, of an image of `width` x `height`
+    /// after its smart resize, or as it stands with `do_resize` off.
     fn grid(&self, width: u32, height: u32) -> Result<(usize, usize), TransformError> {
-        let (height, width) = self
-            .geometry
-            .smart_resize(height as usize, width as usize)?;
+        let (height, width) = if self.do_resize {
+            self.geometry
+                .smart_resize(height as usize, width as usize)?
+        } else {
+            let factor = self.geometry.get_factor();
+            let fits = |side: u32| side > 0 && (side as usize).is_multiple_of(factor);
+            if !fits(width) || !fits(height) {
+                return Err(TransformError::ShapeError(format!(
+                    "with do_resize off each side of a hunyuan_vl image must be a positive \
+                     multiple of {factor}, got {width} x {height}"
+                )));
+            }
+            (height as usize, width as usize)
+        };
         Ok((height / self.patch, width / self.patch))
     }
 
@@ -188,13 +206,19 @@ impl VisionPreProcessor for HunyuanVlProcessor {
                 ))
             })?;
         let table = self.norm.table_f32();
-        for (image, &(rows, columns)) in images.iter().zip(&grids) {
-            let resized = transforms::resize_bicubic_torch_aa(
-                image,
-                (columns * self.patch) as u32,
-                (rows * self.patch) as u32,
-            );
-            let (_, _, rgb) = transforms::rgb_bytes(&resized);
+        for (&image, &(rows, columns)) in images.iter().zip(&grids) {
+            let resized;
+            let source = if self.do_resize {
+                resized = transforms::resize_bicubic_torch_aa(
+                    image,
+                    (columns * self.patch) as u32,
+                    (rows * self.patch) as u32,
+                );
+                &resized
+            } else {
+                image
+            };
+            let (_, _, rgb) = transforms::rgb_bytes(source);
             self.push_patches(&rgb, (rows, columns), &table, &mut values);
         }
         let pixel_values = Array2::from_shape_vec((patches, features), values)
@@ -314,6 +338,45 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(rescaled, [5.0, 10.0, 15.0]);
+    }
+
+    #[test]
+    fn with_do_resize_off_an_image_keeps_its_own_size_and_bytes() {
+        let with = |do_resize| {
+            HunyuanVlProcessor::from_config(&PreProcessorConfig {
+                do_resize: Some(do_resize),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        // On, as when the config names no flag: 256 x 192 is raised to the
+        // pixel floor, 608 x 448.
+        assert_eq!(with(true).grid(256, 192).unwrap(), (28, 38));
+        let processor = with(false);
+        assert_eq!(processor.grid(256, 192).unwrap(), (12, 16));
+        assert_eq!(processor.calculate_num_tokens(256, 192).unwrap(), 6 * 9 + 2);
+        let image = RgbImage::from_fn(256, 192, |x, y| Rgb([x as u8, y as u8, (x + y) as u8]));
+        let out = processor
+            .preprocess(&[&DynamicImage::ImageRgb8(image)])
+            .unwrap();
+        let pixels = out.encoder_input.as_f32();
+        assert_eq!(pixels.shape(), &[192, 768]);
+        assert_eq!(out.feature_token_counts, vec![6 * 9 + 2]);
+        let table = transforms::to_tensor_and_normalize_table(&CLIP_MEAN, &CLIP_STD);
+        // Patch 17, the second of the second patch row, holds the bytes of
+        // columns 16 to 31 and rows 16 to 31 as they are.
+        for line in 0..16 {
+            for column in 0..16 {
+                let at = line * 16 + column;
+                assert_eq!(pixels[[17, at]], table[0][16 + column]);
+                assert_eq!(pixels[[17, 256 + at]], table[1][16 + line]);
+                assert_eq!(pixels[[17, 512 + at]], table[2][32 + line + column]);
+            }
+        }
+        // A side that is no multiple of the patch times the merge size, 32,
+        // here 240 and 200, cannot be laid in patches.
+        assert!(processor.calculate_num_tokens(240, 192).is_err());
+        assert!(processor.calculate_num_tokens(256, 200).is_err());
     }
 
     #[test]
