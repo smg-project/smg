@@ -21,7 +21,7 @@ use crate::{
     health::{
         circuit_breaker::{CircuitBreaker, CircuitBreakerConfig},
         overload::OverloadThresholds,
-        resilience::ResolvedResilience,
+        resilience::{ResolvedResilience, StatusTables},
     },
     identity::basic::Worker,
     metrics::writers::WorkerHandles,
@@ -525,6 +525,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: self.connect_signal_tx,
             models_override: Arc::new(ArcSwap::from_pointee(WorkerModels::Wildcard)),
             http_client,
+            status_tables: StatusTables::of(&resilience),
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),
             metric_handles,

@@ -14,9 +14,11 @@
 //!
 //! The member names a call uses are the ones the old crate accepted, `name` or `tool_name` for the
 //! name and `arguments` or `parameters` for the arguments, and `args`, which Inkling's template
-//! writes; the first of each that appears counts. The outline says nothing about whether the name
-//! is a declared tool or whether the arguments are an object; those are the format's decisions,
-//! made with the span in hand.
+//! writes; the first of each that appears counts. Where the shape of an envelope names its two
+//! keys ([`Scanner::keyed`]), the name and the arguments are read at those keys alone and every
+//! other key is another member. The outline says nothing about whether the name is a declared
+//! tool or whether the arguments are an object; those are the format's decisions, made with the
+//! span in hand.
 
 use std::ops::Range;
 
@@ -631,6 +633,24 @@ mod tests {
             outline(text).arguments.expect("arguments").text(text),
             r#"{"a": 1}"#
         );
+    }
+
+    #[test]
+    fn a_keyed_scanner_reads_the_name_and_the_arguments_at_the_shapes_keys_alone() {
+        // The other keys of each kind come first, so a reading of every key would take them.
+        let text = r#"{"name": "g", "args": {"b": 2}, "tool_name": "f", "parameters": {"a": 1}}"#;
+        let mut scanner = Scanner::default().keyed("tool_name", "parameters");
+        scanner.advance(text);
+        let found = scanner.found();
+        assert_eq!(found.name.as_deref(), Some("f"));
+        assert_eq!(
+            found.arguments.as_ref().expect("arguments").text(text),
+            r#"{"a": 1}"#
+        );
+        // A key no call's name stands at leaves every key read, the first of each counting.
+        let mut scanner = Scanner::default().keyed("tool", "parameters");
+        scanner.advance(text);
+        assert_eq!(scanner.found().name.as_deref(), Some("g"));
     }
 
     #[test]

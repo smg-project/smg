@@ -1,4 +1,5 @@
 mod deepseek_v41;
+mod dots_ocr;
 mod gemma4;
 mod glm53_flash;
 mod inkling;
@@ -23,6 +24,7 @@ pub mod transcription;
 
 use deepseek_v41::DeepseekV41VisionSpec;
 pub use deepseek_v41::DEEPSEEK_V41_IMAGE_PLACEHOLDER;
+use dots_ocr::DotsOcrSpec;
 use gemma4::Gemma4Spec;
 use glm53_flash::Glm53FlashSpec;
 use inkling::InklingSpec;
@@ -59,6 +61,8 @@ impl ModelRegistry {
             specs: vec![
                 // DeepSeek-V4.1 matches only its own model_type / id, so it can lead.
                 LazySpec::new(|| Box::new(DeepseekV41VisionSpec)),
+                // dots_ocr matches its own model_type only.
+                LazySpec::new(|| Box::new(DotsOcrSpec)),
                 // Gemma 4 matches its own model_type / id only.
                 LazySpec::new(|| Box::new(Gemma4Spec)),
                 LazySpec::new(|| Box::new(Glm53FlashSpec)),
@@ -267,10 +271,11 @@ mod tests {
         EncoderFieldLayouts, Modality, ModelSpecificValue, PreProcessorConfig, VideoClipOptions,
     };
 
-    /// MiniMax M3 is the one family whose language model reads none of the
-    /// grid tensors its processor emits; every other spec keeps the default.
+    /// MiniMax M3 and dots_ocr are the families whose language model reads
+    /// none of the grid tensors its processor emits; every other spec keeps
+    /// the default.
     #[test]
-    fn only_minimax_m3_says_its_language_model_reads_no_grids() {
+    fn only_the_plain_rope_families_say_their_language_model_reads_no_grids() {
         let registry = ModelRegistry::new();
         let plain_rope: Vec<&str> = registry
             .specs
@@ -279,7 +284,7 @@ mod tests {
             .filter(|spec| !spec.language_model_reads_grids())
             .map(|spec| spec.name())
             .collect();
-        assert_eq!(plain_rope, ["minimax_m3"]);
+        assert_eq!(plain_rope, ["dots_ocr", "minimax_m3"]);
     }
 
     /// A checkpoint of this family resolves to a spec by its `model_type`
@@ -362,6 +367,13 @@ mod tests {
         let preprocessor_config = PreProcessorConfig::default();
         for (model_id, model_type, spec_name, image, video) in [
             ("/models/checkpoint", "llava", "llava", "llava", None),
+            (
+                "/models/checkpoint",
+                "dots_ocr",
+                "dots_ocr",
+                "qwen2-vl",
+                None,
+            ),
             // A LLaVA config under an id that names a LLaVA-NeXT release.
             ("org/llava-v1.6-vicuna-7b", "llava", "llava", "llava", None),
             (

@@ -589,6 +589,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ),
     ("dogr", GenerationPrompt::Plain),
     ("dots.mocr", GenerationPrompt::Plain),
+    ("dots.ocr.base", GenerationPrompt::Plain),
     // Python calls: Olmo 3 has no thought; LFM2.5's template adds nothing to the turn opener in
     // either thinking setting (its render set), and the model writes `<think>` itself or not.
     ("olmo-3-7b-instruct", GenerationPrompt::Plain),
@@ -597,6 +598,13 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // quotes as it is, no escape: the `lfm2.5_quoted` table reads its calls.
     ("lfm2.5-vl-450m", GenerationPrompt::Plain),
     ("lfm2.5-vl-450m-extract", GenerationPrompt::Plain),
+    // The base and small checkpoints write a string argument between single quotes as it is:
+    // the `lfm2.5_single_quoted` table reads their calls.
+    ("lfm2.5-2.6b-base", GenerationPrompt::Plain),
+    ("lfm2.5-230m-base", GenerationPrompt::Plain),
+    ("lfm2.5-8b-a1b-base", GenerationPrompt::Plain),
+    ("lfm2.5-230m", GenerationPrompt::ModelDecides),
+    ("lfm2.5-8b-a1b", GenerationPrompt::ModelDecides),
     // LFM2.5-24B-A2B's template opens the thought in the prompt whatever the request says (`<think>`
     // after the assistant header, no newline, in both thinking settings of its render set).
     ("lfm2.5-24b-a2b", GenerationPrompt::AlwaysOpensTheThought),
@@ -1031,6 +1039,7 @@ impl Recorded for Table {
             | Self::Kimi
             | Self::Lfm2_5
             | Self::Lfm2_5Quoted
+            | Self::Lfm2_5SingleQuoted
             | Self::MinimaxM2
             | Self::Steptml
             | Self::MiniCpm5

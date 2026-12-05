@@ -114,6 +114,14 @@ pub struct Config {
     /// Context length advertised to the gateway (`max_context_length`,
     /// `max_req_input_len`, `max_model_len`).
     pub context_length: u32,
+    /// Prompt tokens each image, audio or video part of an HTTP chat or
+    /// Messages request adds where the part stands among the tokens of its
+    /// text: what the prefill and the usage of a simulated or scripted answer
+    /// count for the item. The HTTP wires otherwise read a
+    /// prompt by its text alone (the gRPC wires get the prompt with its media
+    /// expanded by the gateway), so none is the default. Set, the HTTP
+    /// generate routes also take a body past axum's 2 MiB default.
+    pub media_tokens_per_item: u32,
     /// Largest gRPC message a worker decodes or encodes, in bytes. A gateway
     /// sends a prompt's token ids as one `Generate`, and a million of them are
     /// a few megabytes; tonic's own default (4 MiB) refuses that, while the
@@ -164,6 +172,12 @@ pub struct Config {
     /// workers alone or to its gRPC workers and ZMQ ranks together, the encode
     /// role to the gRPC wire's alone. `None` is a regular worker.
     pub role: Option<Role>,
+    /// How long an encode worker takes for each media reference it encodes,
+    /// in milliseconds (`--encode-ms-per-item`): an admitted request's answer
+    /// waits that long for each reference it takes, on every wire of the
+    /// encode role, so a bench of media processing holds a known engine-side
+    /// cost per item. Zero, the default, answers once the request is admitted.
+    pub encode_ms_per_item: u64,
     /// First bootstrap port of the prefill or encode workers
     /// (`--bootstrap-base-port`): worker `i` binds `base + i` (a ZMQ rank `I`
     /// binds `base + grpc_count + I`, after the gRPC workers), where a
@@ -429,6 +443,7 @@ impl Default for Config {
             admin_port: None,
             drain_timeout: Duration::from_secs(5),
             context_length: 32768,
+            media_tokens_per_item: 0,
             grpc_max_message_bytes: usize::MAX,
             grpc_kv_events: true,
             kv_events_zmq_base_port: None,
@@ -440,6 +455,7 @@ impl Default for Config {
             step_reports: false,
             supports_vision: None,
             role: None,
+            encode_ms_per_item: 0,
             bootstrap_base_port: None,
             prefill_engine: false,
             pairing_protocol: None,
@@ -586,6 +602,9 @@ impl Config {
                 "--context-length" => {
                     cfg.context_length = parse(value(&mut args, &flag)?, &flag)?;
                 }
+                "--media-tokens-per-item" => {
+                    cfg.media_tokens_per_item = parse(value(&mut args, &flag)?, &flag)?;
+                }
                 "--grpc-max-message-bytes" => {
                     cfg.grpc_max_message_bytes = parse(value(&mut args, &flag)?, &flag)?;
                 }
@@ -618,6 +637,9 @@ impl Config {
                 }
                 "--admin-port" => cfg.admin_port = Some(parse(value(&mut args, &flag)?, &flag)?),
                 "--worker-type" => cfg.role = Some(value(&mut args, &flag)?.parse()?),
+                "--encode-ms-per-item" => {
+                    cfg.encode_ms_per_item = parse(value(&mut args, &flag)?, &flag)?;
+                }
                 "--bootstrap-base-port" => {
                     cfg.bootstrap_base_port = Some(parse(value(&mut args, &flag)?, &flag)?);
                 }
@@ -760,6 +782,13 @@ impl Config {
             return Err(
                 "--worker-type encode is the gRPC wire's role: the ZMQ ranks of this mock serve \
                  prefill and decode, not encode"
+                    .to_string(),
+            );
+        }
+        if cfg.encode_ms_per_item > 0 && cfg.role != Some(Role::Encode) {
+            return Err(
+                "--encode-ms-per-item prices the media an encode worker takes: it needs \
+                 --worker-type encode"
                     .to_string(),
             );
         }
@@ -1327,6 +1356,9 @@ pub fn usage() -> String {
        --reserve-full-isl <bool>  admit a prompt only with KV room for all of it beyond its cached\n\
                                 blocks, head-of-line (vLLM's scheduler_reserve_full_isl; default true)\n\
        --context-length <n>     advertised context length (default 32768)\n\
+       --media-tokens-per-item <n>  prompt tokens each image, audio or video part of an HTTP chat\n\
+                                or Messages request adds where it stands; set, the generate\n\
+                                routes take a body past 2 MiB (default 0)\n\
        --kv-events-zmq-base-port <port>  vLLM-wire ZMQ KV-event publishers: worker i publishes\n\
                                 on base+2i (PUB) and replays on base+2i+1 (ROUTER) (default off)\n\
        --kv-events-replay <bool>  serve replay requests on the ROUTER port (default true)\n\
@@ -1362,6 +1394,10 @@ pub fn usage() -> String {
                                 completion, the tokenspeed and sglang wires' encoder service); each\n\
                                 advertises the role in its server info (disaggregation_mode; kv_role and\n\
                                 ec_role behind their connectors on the vllm wire)\n\
+       --encode-ms-per-item <ms>  how long an encode worker takes for each media reference it\n\
+                                encodes (default 0): an admitted request's answer waits that\n\
+                                long for each reference it takes; a nonzero value needs\n\
+                                --worker-type encode\n\
        --bootstrap-base-port <port>  first bootstrap port of the prefill or encode workers: worker\n\
                                 i binds base+i (a ZMQ rank I binds base+grpc_count+I, after the\n\
                                 gRPC workers), accepts and closes each connection (the gateway's\n\
@@ -2246,6 +2282,26 @@ mod tests {
         let default_wire = parse(&[&grpc[..], &["--worker-type", "encode"]].concat())
             .expect("the default wire is tokenspeed, which has an encoder");
         assert_eq!(default_wire.grpc_wire, SchedulerWire::TokenSpeed);
+    }
+
+    /// `--encode-ms-per-item` prices the media of the encode role alone: it
+    /// is taken beside `--worker-type encode`, 0 by default, and a nonzero
+    /// value is refused for any other role and for a regular worker.
+    #[test]
+    fn encode_ms_per_item_needs_the_encode_role() {
+        let grpc = ["--grpc-base-port", "19000", "--grpc-count", "1"];
+        let encode = ["--worker-type", "encode"];
+        let priced = ["--encode-ms-per-item", "25"];
+        let cfg = parse(&[&grpc[..], &encode, &priced].concat()).expect("an encode worker");
+        assert_eq!(cfg.encode_ms_per_item, 25);
+        let cfg = parse(&[&grpc[..], &encode].concat()).expect("an encode worker");
+        assert_eq!(cfg.encode_ms_per_item, 0, "no cost by default");
+        let regular: &[&str] = &[];
+        for role in [&["--worker-type", "prefill"][..], regular] {
+            let err = parse(&[&grpc[..], role, &priced].concat())
+                .expect_err("no encode role, no media to price");
+            assert!(err.contains("needs --worker-type encode"), "{err}");
+        }
     }
 
     /// `--prefill-engine true` is taken only where the process serves

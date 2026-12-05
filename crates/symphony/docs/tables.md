@@ -912,6 +912,19 @@ structural tag of a forced call writes a string between double quotes as it is, 
 `False` and `None` as Python does, and a list as JSON (`["a", "b"]`, `[true, null]`) where the
 template writes Python's repr (`['a', 'b']`, `[True, None]`); the reader takes both.
 
+## LFM2.5, the single-quoted values (`lfm2.5_single_quoted`)
+
+The `lfm2.5_quoted` table with the quotes the other way round, for a template that writes a
+string argument between single quotes as it is, with no escape
+(`[open(path='C:\tmp\', title='the 'draft' copy')]`), and every other value as Python writes it.
+Its calls read in `Dialect::LFM2_5_SINGLE_QUOTED` (`Values::QuotedStrings` with the single
+quote): the text between the single quotes reads as written and is always a string, whatever the
+tool declares, a value that ends in a backslash closes at its quote, a single quote right after
+a backslash is the model's own escaped quote unless the value's end follows it, and a value
+written bare, a double-quoted string included, reads as Python's. The structural tag of a forced
+call writes a string between single quotes as it is, an option that holds a single quote as a
+Python string between double quotes, and every other value as the `lfm2.5_quoted` table's does.
+
 ## Sarashina (`sarashina`)
 
 - **One state, no markers, a list of Python dicts.** As `xlam`, `json` and `llama4`, the output

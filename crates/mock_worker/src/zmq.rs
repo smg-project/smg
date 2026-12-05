@@ -1091,6 +1091,7 @@ async fn scripted_request(
     if !answer.stall.is_zero() {
         tokio::time::sleep(answer.stall).await;
     }
+    let mut top = script::TopTable::new(top_logprobs.map_or(0, |n| n.max(1)));
     for (n, frame) in frames.into_iter().enumerate() {
         if n > 0 && !answer.delay.is_zero() {
             tokio::time::sleep(answer.delay).await;
@@ -1103,7 +1104,7 @@ async fn scripted_request(
             .filter(|_| !frame.ids.is_empty() && frame.logprobs.len() == frame.ids.len())
             .map(|n| Logprobs {
                 positions: answer
-                    .top_logprobs(&frame.ids, &frame.logprobs, n.max(1))
+                    .top_logprobs_in(&mut top, &frame.ids, &frame.logprobs)
                     .into_iter()
                     .map(|position| PositionLogprobs {
                         entries: wire_columns(&position, n),

@@ -705,6 +705,27 @@ thread_local! {
     static RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
 }
 
+/// The scratch bytes the thread's resizer keeps between calls. It grows its
+/// buffers to the largest call it meets, doubling them as they grow, and never
+/// shrinks them, so a thread that resized one large photo would hold that
+/// scratch for good; past this bound the scratch is given back behind the
+/// call. A 4032x3024 photo resized to 1344x1008 takes 12,192,771 bytes, and a
+/// slightly larger photo behind it doubles them and still stays under it.
+const RESIZER_KEEPS: usize = 32 << 20;
+
+/// `resize` on the thread's resizer, its scratch given back behind the call
+/// where it grew past [`RESIZER_KEEPS`].
+fn on_resizer<T>(resize: impl FnOnce(&mut Resizer) -> T) -> T {
+    RESIZER.with(|cell| {
+        let mut resizer = cell.borrow_mut();
+        let out = resize(&mut resizer);
+        if resizer.size_of_internal_buffers() > RESIZER_KEEPS {
+            resizer.reset_internal_buffers();
+        }
+        out
+    })
+}
+
 /// Resize image to exact dimensions using SIMD-accelerated resizer.
 ///
 /// # Arguments
@@ -723,7 +744,7 @@ pub fn resize(image: &DynamicImage, width: u32, height: u32, filter: FilterType)
     };
     let mut dst = fir_destination(width, height, pixel_type);
     let options = ResizeOptions::new().resize_alg(to_fir_algorithm(filter));
-    let ok = RESIZER.with(|r| r.borrow_mut().resize(image, &mut dst, &options).is_ok());
+    let ok = on_resizer(|r| r.resize(image, &mut dst, &options).is_ok());
     if !ok {
         return image.resize_exact(width, height, filter);
     }
@@ -821,8 +842,7 @@ pub(crate) fn resize_rgb_bytes(
         .map_err(|e| TransformError::ShapeError(format!("invalid RGB source image: {e}")))?;
     let mut dst = fir_destination(target_width, target_height, PixelType::U8x3);
     let options = ResizeOptions::new().resize_alg(to_fir_algorithm(filter));
-    RESIZER
-        .with(|r| r.borrow_mut().resize(&src, &mut dst, &options))
+    on_resizer(|r| r.resize(&src, &mut dst, &options))
         .map_err(|e| TransformError::ShapeError(format!("RGB resize failed: {e}")))?;
 
     RgbImage::from_raw(target_width, target_height, dst.into_vec()).ok_or_else(|| {
@@ -4686,6 +4706,24 @@ impl TorchAaBicubicWeights {
         strip: usize,
         full: impl FnMut(&[f32]),
     ) -> Result<Vec<f32>> {
+        self.resize_strips_into(data, strip, full, Vec::new())
+    }
+
+    /// [`Self::resize`] into the storage of `out`: its values are dropped and
+    /// its capacity kept, so a caller that resizes several sources of one
+    /// size allocates the output once.
+    pub(crate) fn resize_into(&self, data: &[u8], out: Vec<f32>) -> Result<Vec<f32>> {
+        self.resize_strips_into(data, self.out_h, |_| (), out)
+    }
+
+    /// [`Self::resize_strips`] into the storage of `out`.
+    fn resize_strips_into(
+        &self,
+        data: &[u8],
+        strip: usize,
+        full: impl FnMut(&[f32]),
+        out: Vec<f32>,
+    ) -> Result<Vec<f32>> {
         let ((in_w, in_h), out_h) = (self.source, self.out_h);
         torch_bicubic_source(data, in_w, in_h)?;
         if strip == 0 || out_h % strip != 0 {
@@ -4701,15 +4739,15 @@ impl TorchAaBicubicWeights {
             bounds: &self.y.0,
             weights: &self.y.1,
         };
-        Ok(torch_aa_resize(
-            data,
-            in_w,
-            &x,
-            y,
-            |_, byte| f32::from(byte),
+        let y = TorchAaRows {
+            axis: y,
             strip,
             full,
-        ))
+            out,
+        };
+        Ok(torch_aa_resize(data, in_w, &x, y, |_, byte| {
+            f32::from(byte)
+        }))
     }
 }
 
@@ -4770,35 +4808,28 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
         bounds: &y_bounds,
         weights: &y_weights,
     };
-    Ok(torch_aa_resize(
-        data,
-        in_w,
-        &x,
-        y,
-        |channel, byte| table[channel][usize::from(byte)],
-        out_h,
-        |_| (),
-    ))
+    let y = TorchAaRows {
+        axis: y,
+        strip: out_h,
+        full: |_: &[f32]| (),
+        out: Vec::new(),
+    };
+    Ok(torch_aa_resize(data, in_w, &x, y, |channel, byte| {
+        table[channel][usize::from(byte)]
+    }))
 }
 
 /// The passes of torch's antialiased resize over `data` (rows of `in_w`
 /// interleaved RGB bytes, each read through `sample` as the float the
 /// reference's tensor holds) on the weights of both axes, on the fused
 /// multiply-add body where the processor has the instruction.
-fn torch_aa_resize(
+fn torch_aa_resize<F: FnMut(&[f32])>(
     data: &[u8],
     in_w: usize,
     x: &TorchAaAxis<'_>,
-    y: TorchAaAxis<'_>,
+    mut y: TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
-    strip: usize,
-    full: impl FnMut(&[f32]),
 ) -> Vec<f32> {
-    let mut y = TorchAaRows {
-        axis: y,
-        strip,
-        full,
-    };
     #[cfg(target_arch = "x86_64")]
     if let Some(out) = torch_aa_passes_with_fma(data, in_w, x, &mut y, sample) {
         return out;
@@ -4819,6 +4850,8 @@ struct TorchAaRows<'a, F> {
     axis: TorchAaAxis<'a>,
     strip: usize,
     full: F,
+    /// The storage the rows go into: its values dropped, its capacity kept.
+    out: Vec<f32>,
 }
 
 /// The two passes of [`resize_bicubic_torch_aa_f32`] and
@@ -4846,6 +4879,7 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
         axis: ref y,
         strip,
         ref mut full,
+        ref mut out,
     } = y;
     let (out_w, out_h) = (x.bounds.len(), y.bounds.len());
     debug_assert_eq!(out_h % strip, 0, "the output is whole strips");
@@ -4853,13 +4887,15 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     // The width pass takes the source rows a band at a time. A tap has one
     // weight and one offset for every row, so with the rows of a band side by
     // side a tap is a few vector steps over all of them, and a byte goes
-    // through `sample` once instead of once a tap. `band` holds one source
-    // pixel of every row, each as RGB and a fourth value that stays zero:
-    // three values a pixel take fewer instructions and less memory, but
-    // measured slower on downscales. A last band of fewer rows leaves the
-    // rows past its own as the band before filled them; those are summed
-    // and never copied out. A value still adds its own taps in the order
-    // above, so no bit moves.
+    // through `sample` once (the first byte of a pixel twice) instead of
+    // once a tap. `band` holds one source pixel of every row as four values:
+    // its RGB and the first value of the next pixel, a zero behind the last,
+    // so four bytes make one group of four; the fourth is summed and never
+    // copied out. Three values a pixel take fewer instructions and less
+    // memory, but measured slower on downscales. A last band of fewer rows
+    // leaves the rows past its own as the band before filled them; those are
+    // summed and never copied out. A value still adds its own taps in the
+    // order above, so no bit moves.
     const BAND: usize = 8;
     // The height pass reads a source row only while the taps of an output
     // row cover it, and an output row's taps never start or end before those
@@ -4886,17 +4922,21 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     let (sums, _) = sums.as_chunks_mut::<BAND>();
     // The first strip pushes each row by its first tap, so no fill runs
     // ahead of the rows; a later strip overwrites them in place.
-    let mut out = Vec::with_capacity(strip * out_w * 3);
+    let mut out = std::mem::take(out);
+    out.clear();
+    out.reserve_exact(strip * out_w * 3);
     // The output rows done, and how many of them the strip holds.
     let (mut written, mut in_strip) = (0, 0);
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
         let dst = &mut rows[(index * BAND % kept) * out_w * 3..][..src.len() / in_w * out_w];
         for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
             let (pixels, _) = src.as_chunks::<3>();
-            for (values, pixel) in band.iter_mut().zip(pixels) {
-                for (channel, (value, &byte)) in values[row].iter_mut().zip(pixel).enumerate() {
-                    *value = sample(channel, byte);
-                }
+            let nexts = pixels.get(1..).unwrap_or_default();
+            for ((values, &[r, g, b]), &[next, _, _]) in band.iter_mut().zip(pixels).zip(nexts) {
+                values[row] = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+            }
+            if let (Some(values), Some(&[r, g, b])) = (band.get_mut(in_w - 1), pixels.last()) {
+                values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
             }
         }
         for (sum, (&(start, count), weights)) in sums.iter_mut().zip(x.bounds.iter().zip(x.weights))
@@ -7320,6 +7360,50 @@ mod tests {
         assert!(matches!(result, Err(TransformError::ShapeError(_))));
     }
 
+    /// A call that grows the thread's resizer scratch past its bound gives it
+    /// back; a call under the bound keeps it for the next one, and a resize
+    /// behind a given-back scratch writes the same bytes.
+    #[test]
+    fn the_resizer_keeps_its_scratch_up_to_its_bound() {
+        std::thread::spawn(|| {
+            let held = || RESIZER.with(|r| r.borrow().size_of_internal_buffers());
+            let photo = lcg_bytes(640 * 480 * 3, 5);
+            let resize_photo =
+                || resize_rgb_bytes(&photo, 640, 480, 320, 200, FilterType::Triangle).unwrap();
+            let before = resize_photo();
+            let kept = held();
+            assert!(kept > 0 && kept <= RESIZER_KEEPS, "{kept}");
+            // 12000 columns to 1000 rows: 36,000,003 bytes of scratch.
+            let wide = lcg_bytes(12000 * 8 * 3, 6);
+            resize_rgb_bytes(&wide, 12000, 8, 6000, 1000, FilterType::Triangle).unwrap();
+            assert_eq!(held(), 0);
+            let after = resize_photo();
+            assert_eq!(held(), kept);
+            assert_eq!(after.as_raw(), before.as_raw());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A scratch past half the bound that grows a little doubles its buffer
+    /// and stays under the bound, so a thread that resizes photos of near sizes
+    /// in turn keeps its scratch.
+    #[test]
+    fn a_scratch_that_doubles_as_it_grows_is_kept() {
+        std::thread::spawn(|| {
+            let held = || RESIZER.with(|r| r.borrow().size_of_internal_buffers());
+            // 4000, then 4100 columns to 1000 rows: 12,000,003 bytes of
+            // scratch, then 12,300,003, which doubles the buffer.
+            let first = lcg_bytes(4000 * 8 * 3, 7);
+            resize_rgb_bytes(&first, 4000, 8, 2000, 1000, FilterType::Triangle).unwrap();
+            let second = lcg_bytes(4100 * 8 * 3, 8);
+            resize_rgb_bytes(&second, 4100, 8, 2050, 1000, FilterType::Triangle).unwrap();
+            assert!(held() >= 12_300_003, "{}", held());
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn test_center_crop() {
         let img = create_test_image(100, 100, Rgb([128, 128, 128]));
@@ -7975,6 +8059,7 @@ mod tests {
                 },
                 strip: out_h as usize,
                 full: |_: &[f32]| (),
+                out: Vec::new(),
             };
             let bytes_as_floats = |_: usize, byte: u8| f32::from(byte);
             #[cfg(target_arch = "x86_64")]
@@ -8015,6 +8100,69 @@ mod tests {
                     hex(&Sha256::digest(&bytes)),
                     digest,
                     "{width}x{height} -> {out_w}x{out_h} through {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_torch_passes_sum_every_value_in_the_reference_order_at_every_width() {
+        // A value by its own taps: the first a product, the plain taps a
+        // rounded product and add each, the rest fused; the width pass first.
+        fn reference(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
+            let plain = torch_aa_plain_until(taps.len());
+            let mut sum = 0.0_f32;
+            for (k, (&weight, value)) in taps.iter().zip(values).enumerate() {
+                sum = match k {
+                    0 => weight * value,
+                    k if k <= plain => sum + weight * value,
+                    _ => weight.mul_add(value, sum),
+                };
+            }
+            sum
+        }
+        let (out_w, out_h) = (5_usize, 4_usize);
+        for (width, height) in [
+            (1_usize, 1_usize),
+            (1, 9),
+            (2, 3),
+            (3, 17),
+            (4, 8),
+            (7, 5),
+            (9, 16),
+        ] {
+            let data: Vec<u8> = (0..width * height * 3)
+                .map(|i| u8::try_from(i * 89 % 256).unwrap())
+                .collect();
+            let got = resize_bicubic_torch_aa_f32(
+                &data,
+                u32::try_from(width).unwrap(),
+                u32::try_from(height).unwrap(),
+                5,
+                4,
+            )
+            .unwrap();
+            assert_eq!(got.len(), out_w * out_h * 3);
+            let (x_bounds, x_weights) = torch_aa_weights(width, out_w, TorchAaFilter::Bicubic);
+            let (y_bounds, y_weights) = torch_aa_weights(height, out_h, TorchAaFilter::Bicubic);
+            let across: Vec<f32> = (0..height * out_w * 3)
+                .map(|i| {
+                    let (y, x, c) = (i / (out_w * 3), i / 3 % out_w, i % 3);
+                    let (start, count) = x_bounds[x];
+                    let row = &data[y * width * 3..][..width * 3];
+                    let values = (start..start + count).map(|j| f32::from(row[j * 3 + c]));
+                    reference(&x_weights[x][..count], values)
+                })
+                .collect();
+            for (i, &value) in got.iter().enumerate() {
+                let (y, at) = (i / (out_w * 3), i % (out_w * 3));
+                let (start, count) = y_bounds[y];
+                let values = (start..start + count).map(|r| across[r * out_w * 3 + at]);
+                let want = reference(&y_weights[y][..count], values);
+                assert_eq!(
+                    value.to_bits(),
+                    want.to_bits(),
+                    "{width}x{height}: value {i}"
                 );
             }
         }
@@ -8229,6 +8377,7 @@ mod tests {
                 },
                 strip: out_h as usize,
                 full: |_: &[f32]| (),
+                out: Vec::new(),
             };
             let bodies = [
                 (
