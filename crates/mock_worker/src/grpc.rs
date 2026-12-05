@@ -37,7 +37,7 @@ use tonic_health::pb::{
 
 use crate::{
     admin_ops::{AdminOps, Media, ProfileOptions},
-    bootstrap::{accept_and_close, bind, handed},
+    bootstrap::{accept_and_close, bind, handed, serve_encode_bootstrap, EncodeRooms},
     config::{Config, Role, SchedulerWire},
     drain::{InFlight, WorkerInFlight},
     engine::{self, Engine, KvEventStream, LoadsLike, NewRequest},
@@ -265,7 +265,18 @@ async fn serve_on(
         stopped: stopped.clone(),
         service: health_service_name(wire, cfg.role),
     };
-    let bootstrap = bootstrap.map(|listener| accept_and_close(listener, stopped.clone()));
+    let encode_rooms = (cfg.role == Some(Role::Encode) && wire == SchedulerWire::TokenSpeed)
+        .then(|| Arc::new(EncodeRooms::new()));
+    let bootstrap = bootstrap.map(|listener| {
+        let rooms = encode_rooms.clone();
+        let stopped = stopped.clone();
+        async move {
+            match rooms {
+                Some(rooms) => serve_encode_bootstrap(listener, rooms, stopped).await,
+                None => accept_and_close(listener, stopped).await,
+            }
+        }
+    });
     let service = MockScheduler {
         cfg,
         name,
@@ -276,6 +287,7 @@ async fn serve_on(
         in_flight: WorkerInFlight::default(),
         overrides,
         bootstrap_port,
+        encode_rooms,
         ops,
     };
     let server = async {
@@ -430,6 +442,8 @@ struct MockScheduler {
     /// The bootstrap port this worker bound and advertises: a prefill
     /// worker's, when it was given one.
     bootstrap_port: Option<u16>,
+    /// Rendezvous rooms completed by a TokenSpeed encode worker.
+    encode_rooms: Option<Arc<EncodeRooms>>,
 }
 
 /// One data-parallel rank of a gRPC worker: its engine, the prefill work in
@@ -1709,6 +1723,7 @@ impl MockScheduler {
             in_flight: WorkerInFlight::default(),
             overrides: overrides_at_start(&cfg, port),
             bootstrap_port: cfg.bootstrap_base_port,
+            encode_rooms: None,
             ops: AdminOps::register(&name),
             name,
             cfg,
