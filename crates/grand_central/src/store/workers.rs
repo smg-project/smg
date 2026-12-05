@@ -254,6 +254,54 @@ impl WorkerFacts {
     }
 }
 
+/// What a registration's facts make of the row that stands under their key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerFactsChange {
+    /// The facts are equal.
+    Unmoved,
+    /// The facts change within the same life.
+    InPlace,
+    /// The facts start another life.
+    Another,
+}
+
+impl WorkerFacts {
+    /// How these facts change a standing registration under the same key.
+    ///
+    /// The facts carry the standing row's incarnation, as a registration
+    /// laid over the row does: the one write that asks this copies it first.
+    /// The facts are compared whole, so facts that state another number are
+    /// never `Unmoved`.
+    ///
+    /// Another life starts where the facts register another worker
+    /// (`same_worker`): its role, its wires or its models moved.
+    /// The store pays a publication at the write of another life, so a
+    /// decision that starts once the write is answered reads none of the old
+    /// life's facts. A decision that loaded its publication before the write
+    /// still decides over the old life.
+    ///
+    /// Every other fact changes in place, and so do the two that say which
+    /// requests the same worker takes: whether it takes images, and what it
+    /// states beside that for a request's hard demands. It is the same
+    /// reachable worker. It keeps its id, and with the id what is kept by
+    /// it: the work that runs on the worker, its health and a gateway's veto.
+    pub fn compare_to_standing(&self, standing: &Self) -> WorkerFactsChange {
+        if self == standing {
+            WorkerFactsChange::Unmoved
+        } else if same_worker(standing, self) {
+            WorkerFactsChange::InPlace
+        } else {
+            WorkerFactsChange::Another
+        }
+    }
+}
+
+/// Whether `new` registers the worker `old` was: its role, its models and
+/// its wires. A registration that differs in one is another worker.
+pub(super) fn same_worker(old: &WorkerFacts, new: &WorkerFacts) -> bool {
+    old.role == new.role && old.same_models(new) && old.wire_modes == new.wire_modes
+}
+
 /// Who made a row: the caller whose registration put it there. A row has
 /// one maker while its registration stands, through every refresh and every
 /// new incarnation of its key. It is what the membership door knows of a
