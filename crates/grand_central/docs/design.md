@@ -3580,6 +3580,7 @@ A side whose answer several readers tell is reported through `reported_unless_fa
 A failure then stands against a good outcome reported behind it.
 
 A document takes an end where one of its stages does, or where one of its admissions states a limit of tokens.
+So does one that keeps a count of sends where one of its admissions states a line.
 Under a document that takes none, a handle is empty and costs nothing: no allocation and no lock.
 Under one that does, a side shares its placement with its handles: one allocation a side.
 The document asked is the one the placement was decided under, whichever is in force when its host splits it.
