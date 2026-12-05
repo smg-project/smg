@@ -676,6 +676,10 @@ impl Checked {
             // field states nothing: its frame reads false, and a prefix
             // ring places it by its key, as before the field.
             session_key_from_rid: facts.session_key_from_rid,
+            // No frame carries what a worker holds of the prompt, and a
+            // decision made for one takes no estimate yet: no binding here
+            // matches by one.
+            held_blocks: 0,
         }
     }
 

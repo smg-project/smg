@@ -1781,6 +1781,17 @@
             }
           ]
         },
+        "uncached_tokens": {
+          "description": "The request's estimated uncached tokens, as a closed range: its\nprompt size less the deepest prefix of the prompt that the host's\nrecord says a worker of the model holds. The whole prompt where\nthe record names no worker for it. The record is read as deep as\na request's block hashes (`view.max_block_hashes`): what lies\ndeeper counts as uncached. An estimate, taken once a request,\nahead of its binding.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Bounds_for_uint32"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "labels": {
           "description": "Registration labels the binding is restricted to.",
           "type": "array",

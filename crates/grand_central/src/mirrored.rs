@@ -226,6 +226,7 @@ pub fn request_facts() -> &'static [&'static str] {
             ring,
             ring_positions,
             decode_ring_positions,
+            held_blocks,
         }
     )
 }

@@ -670,13 +670,14 @@ bindings:
 Here a model whose id starts with `batch-` uses the `batch` profile.
 Every other model uses `chat`.
 
-A binding matches a request on six fields:
+A binding matches a request on seven fields:
 
 | Field | What it takes | Default |
 |---|---|---|
 | `match.model` | An exact id, `prefix*`, `*suffix` or `*`. | `*` |
 | `match.phase` | A list of `single`, `prefill`, `decode` and `encode`. | Empty: every phase |
 | `match.prompt_tokens` | The prompt's size, from `min` to `max`. Write one bound or both. | Unset: every size |
+| `match.uncached_tokens` | The request's estimated uncached tokens, from `min` to `max`. Only a host whose engine takes the estimate takes it. | Unset: every request |
 | `match.header` | The `name` of a header in `view.headers`, and the `values` that match. | Unset: every request |
 | `match.tenant` | One tenant id. Only a host that states tenants takes it. | Unset: every request |
 | `match.priority` | The priority band, from `min` to `max`. Only a host that states bands takes it. | Unset: every band |
@@ -685,7 +686,7 @@ A binding takes a request when every field it states holds.
 The first binding that takes a request decides it, and a later one is not read.
 A request that no binding takes is declined, as a request for a model that no binding names is.
 
-A seventh field, `match.labels`, takes no request.
+An eighth field, `match.labels`, takes no request.
 It holds the binding's requests to the workers that carry labels: see [The workers' labels](#the-workers-labels).
 
 An empty `bindings` list works with one profile.
@@ -694,7 +695,7 @@ That profile then serves every model under the plan `single`.
 Under the SMG gateway a realtime session's set-up is a `single` request of its model, and no word of the spec tells it apart.
 
 A binding holds more than its match.
-The sections below cover the four fields that read the request, a binding's labels, `overload`, `sessions`, `routing_key`, `shadow`, `canary`, `override` and the reserved fields.
+The sections below cover the five fields that read the request, a binding's labels, `overload`, `sessions`, `routing_key`, `shadow`, `canary`, `override` and the reserved fields.
 A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
 
 ### The prompt's size
@@ -729,6 +730,61 @@ Every other `chat-` request uses `short`.
   A request with no prompt has size 0.
 
 - A spec that states the field makes its host read the size of every request.
+
+### The estimated uncached tokens
+
+A binding can take requests by how much of their prompt no worker holds yet.
+
+```text
+bindings:
+  - match: { model: "chat-*", uncached_tokens: { min: 4096 } }
+    profile: cold
+  - match: { model: "chat-*" }
+    profile: warm
+```
+
+Here a `chat-` request whose estimate is 4096 tokens or more uses `cold`.
+Every other `chat-` request uses `warm`: a short prompt, and a long one that a worker holds most of.
+
+- Both bounds are inclusive, and a bound left out is open.
+
+- The estimate is the prompt's size less the deepest prefix that a worker of the request's list holds.
+  The engine reads that prefix in the model's index of cache events, in whole blocks.
+
+- Where the index names no worker of the list, the estimate is the whole prompt.
+  So it is for a prompt of text, and for a model whose host hands no such index.
+  A request with no prompt has the estimate 0.
+
+- The engine takes one estimate for a request, at the call that places it.
+  Every decision of that call reads the same number.
+  A retry is a new call and takes a new estimate.
+
+- The estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: 256 by default.
+  What a worker holds past that depth counts as uncached, so a longer warm prompt reads as nearly whole.
+
+- A spec that states the field at a depth of 256 blocks or fewer gets one warning at its start.
+  The warning says the depth in blocks.
+
+- A spec that states the field makes its engine hash every request's prompt whole and look its deepest holder up.
+
+Only a host whose engine takes the estimate takes the field.
+The engine's placing calls take it, and their sum says so: `StageRegistry::asking_by_placing_calls`.
+An SMG gateway says that sum.
+Every other host refuses the field as not in this build.
+The standalone controller is one: no frame carries an estimate.
+
+In this build the field stands on a `single` binding.
+The validator refuses it by its own path, `bindings[N].match.uncached_tokens`, beside each of these:
+
+| Beside the field | Why |
+|---|---|
+| The `pd-pair` or the `epd` plan, on its own binding. | A pair's later decode is decided in a second call, which holds no number of the first. |
+| An admission under `mode: enforce` that states a line, on its binding or on one the same request can take. | A held request is decided again at its turn. |
+| `override: allowed`, on its binding or on one the same request can take. | The name's lookup finds the request's binding a second time. |
+
+The estimate reads the index of cache events alone in this build.
+It reads no record of sent prefixes and no tree that a host lends.
+Under a hash index whose host lends a placement map, it reads the whole prompt.
 
 ### A header
 
@@ -853,7 +909,7 @@ Four limits stand.
 
 ### What a match on the request changes
 
-Four fields read a fact of the request: `match.prompt_tokens`, `match.tenant`, `match.priority` and `match.header`.
+Five fields read a fact of the request: `match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority` and `match.header`.
 
 - A spec that states none of them costs a request nothing more.
 
@@ -879,7 +935,10 @@ Four fields read a fact of the request: `match.prompt_tokens`, `match.tenant`, `
 - No binding of the second kind states `sessions` or a `routing_key`, and no stage of the spec counts sends or takes a lease's events.
   Its `view` lists no header and it keeps no sample.
 
-In this build a spec that states one of the four is refused where it also holds one of these:
+- Neither kind of spec states `match.uncached_tokens`.
+  The estimate is taken of a request that the engine makes, so every request of a spec with that field gets a whole decision.
+
+In this build a spec that states one of the five is refused where it also holds one of these:
 
 | Beside the field | The refusal names |
 |---|---|
@@ -2451,6 +2510,7 @@ The validator checks each reserved field for shape and refuses its active use.
 |---|---|---|
 | `match.tenant` | Any value, under a host that states no tenant. | A tenant id. |
 | `match.priority` | Any bounds, under a host that states no band. | `min` and `max`. |
+| `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate. | `min` and `max`. |
 | `match.labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Tenant ids, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |

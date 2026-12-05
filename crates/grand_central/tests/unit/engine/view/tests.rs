@@ -101,7 +101,10 @@ fn a_ready_record_can_be_sent_to_and_is_an_engine_of_its_own() {
 /// word that says the request's own id handed its session key is one
 /// byte of what is spare. The match of a lent tree that named the rows
 /// is two counts beside them, one word more
-/// ([`AffinityRows::tree`]). A field the facts gain beyond the spare
+/// ([`AffinityRows::tree`]). The blocks of its prompt that a worker
+/// holds, which the estimate of a request's uncached tokens reads, are
+/// the last two bytes that were spare: a count of blocks, where a count
+/// of tokens would take a word. A field the facts gain beyond the spare
 /// bytes moves this number and carries the decision bench's cells
 /// that copy the facts (`benches/decision.rs`).
 #[test]

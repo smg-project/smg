@@ -896,6 +896,9 @@ The call takes no principal.
 - The controller pushes such a spec too.
   A host whose catalog does not say `stating_tenants` or `stating_priorities` refuses the push by the field's path (`apply_pushes`), and its own engine keeps the spec it ran before.
 
+- No frame states a request's estimated uncached tokens.
+  The controller refuses a spec with a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens), by the field's path.
+
 - A request's session key is the one its frame states (`RequestFacts.session_key`).
   The controller derives none.
   Under a spec that matches on a fact of the request, a [sessions rule](policy-spec.md#sessions) pins a request by that key, under the binding that takes the request.

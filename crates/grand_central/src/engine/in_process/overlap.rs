@@ -1627,7 +1627,15 @@ impl Table {
         };
         // A list of no worker names no holder and writes no prefix, and its
         // model would be the request's own word: nothing is read for it.
-        let Some(first) = workers.first().filter(|_| reads) else {
+        // Under a document a binding of which matches by a request's
+        // estimated uncached tokens the list's own table of a single
+        // request's place is read all the same: the estimate asks it for
+        // the deepest prefix a worker of the list holds
+        // ([`Self::deepest_held`]), whatever the place's stages read. A
+        // decision still passes such a table by ([`Self::decide`]), and a
+        // pair's side fills its column from another, its own phase's.
+        let estimates = !LATER && phase == Phase::Single && engine.matches_by_estimate();
+        let Some(first) = workers.first().filter(|_| reads || estimates) else {
             return table;
         };
         // The index is its workers' model's, by the id they registered
@@ -1878,6 +1886,38 @@ impl Table {
         };
         index.holds_a_block() == self.holds
             && (!self.holds || index.numbers_reused() == self.reused)
+    }
+
+    /// The deepest prefix of the request a worker of the list holds by the
+    /// index, in blocks ([`deepest_held`]): the leading blocks of the
+    /// index's one deepest holder among the rows it speaks for, each of
+    /// the size the request's blocks were counted with. `0` for a request
+    /// hashed by its text and for one that states no block, under a table
+    /// whose index speaks for no row, and behind a lookup under which a
+    /// number of the index changed hands ([`Self::numbered`]).
+    fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u16 {
+        let tokens = !facts.block_hashes.is_empty() && facts.hash_kind == HashKind::Token;
+        let index = self.index.as_deref();
+        let Some(index) = index.filter(|_| tokens && self.heard_any) else {
+            return 0;
+        };
+        // One holder is asked for, the deepest. No draw is made among the
+        // holders of that depth: each of them holds the same blocks.
+        index.deepest_into(
+            facts.block_hashes,
+            facts.block_size,
+            &self.within,
+            1,
+            &mut |_| 0,
+            kept,
+        );
+        if !self.numbered() {
+            return 0;
+        }
+        // A request states 8,190 block hashes at the most
+        // (`MAX_BLOCK_HASHES`), so the count fits the facts' two bytes.
+        let blocks = kept.first().map_or(0, |&(_, blocks)| blocks);
+        u16::try_from(blocks).unwrap_or(u16::MAX)
     }
 
     /// Whom the record of sent prefixes speaks for on a request hashed by
@@ -3534,6 +3574,42 @@ pub(super) fn decide_behind<'p, 'h>(
         now,
         |_| made,
     )
+}
+
+/// The deepest prefix of a single request that a worker of its list holds
+/// by the model's index of cache events, in blocks of the request: what
+/// the estimate of a request's uncached tokens takes off its prompt's size
+/// ([`RequestFacts::held_blocks`], [`RequestFacts::uncached_tokens`]). `0`
+/// where the index names no worker of the list for the request, and where
+/// the list's table holds no index: its host hands none for the model, or
+/// the table took a placement map.
+///
+/// The list's own table is asked, whichever profile's rows a decision of
+/// the request is named from: the index is the model's, one for every
+/// profile of it. The parameters are [`decide`]'s, and `facts` hold the
+/// request's block hashes and its instant. Nothing is allocated once the
+/// calling thread's buffers have grown, but where a table is read.
+pub(super) fn deepest_held(
+    affinity: &Affinity,
+    pool: &PoolAffinity,
+    spec: &AppliedSpec,
+    workers: &[Arc<dyn Worker>],
+    ids: &[WorkerId],
+    facts: &RequestFacts<'_>,
+) -> u16 {
+    debug_assert_eq!(workers.len(), ids.len(), "one id a worker of the list");
+    let asked = Asked {
+        affinity,
+        spec,
+        workers,
+        ids,
+        model: facts.model,
+        phase: facts.phase,
+        now: facts.now_micros,
+    };
+    with_buffers(|buffers| {
+        pool.with_table(&asked, |table| table.deepest_held(facts, &mut buffers.kept))
+    })
 }
 
 /// One list's column for a decision that reads a column in the rows' place:

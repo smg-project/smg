@@ -132,8 +132,17 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 - A binding's labels on two roads of an SMG gateway, which read no binding by design: a provider's request, and a call sent to every worker or to the first.
   Where the gateway serves more than one model, its regular HTTP router states a request that names none under the wildcard `unknown`: a labelled binding that names a model does not take it.
 
+- A match by a request's estimated uncached tokens (`match.uncached_tokens`), beside these things.
+  The engine's placing calls take the estimate, so a host that asks by them takes the field on a `single` binding: `StageRegistry::asking_by_placing_calls`.
+  Every other host refuses the field, the standalone service among them: no frame carries an estimate.
+  A `pd-pair` and an `epd` binding are refused it.
+  So is a binding beside an admission under `enforce` that states a line, and one beside `override: allowed`, where one request can take both.
+  The estimate reads the model's index of cache events alone.
+  It reads no record of sent prefixes and no tree a host lends, and under a lent placement map it reads the whole prompt.
+  The policy spec's page has [the field](docs/policy-spec.md#the-estimated-uncached-tokens).
+
 - A binding that matches on a fact of the request, beside these things.
-  The fields are `match.prompt_tokens`, `match.tenant`, `match.priority` and `match.header`.
+  The fields are `match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority` and `match.header`.
   A document that states one is refused where a binding of it states a target source in its routing key, or a shadow whose profile reads who holds a prompt.
   Such a document's profiles that read a hash ring (`consistent-hash`) read it by one rule for a model's requests: a prompt's heads at one depth, or the routing key.
   A second one of another rule for one model's requests is refused at its own path, the later name.

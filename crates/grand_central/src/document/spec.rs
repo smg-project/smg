@@ -873,6 +873,15 @@ pub struct Match {
     /// four.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<Bounds<u32>>,
+    /// The request's estimated uncached tokens, as a closed range: its
+    /// prompt size less the deepest prefix of the prompt that the host's
+    /// record says a worker of the model holds. The whole prompt where
+    /// the record names no worker for it. The record is read as deep as
+    /// a request's block hashes (`view.max_block_hashes`): what lies
+    /// deeper counts as uncached. An estimate, taken once a request,
+    /// ahead of its binding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncached_tokens: Option<Bounds<u32>>,
     /// Registration labels the binding is restricted to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("uniqueItems" = true))]
@@ -888,6 +897,7 @@ impl Default for Match {
             priority: None,
             header: None,
             prompt_tokens: None,
+            uncached_tokens: None,
             labels: Vec::new(),
         }
     }
@@ -908,6 +918,7 @@ impl Match {
             priority,
             header,
             prompt_tokens,
+            uncached_tokens,
             labels: _,
         } = self;
         model == "*"
@@ -915,6 +926,7 @@ impl Match {
             && priority.is_none()
             && header.is_none()
             && prompt_tokens.is_none()
+            && uncached_tokens.is_none()
     }
 }
 
