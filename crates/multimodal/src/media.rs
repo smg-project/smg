@@ -36,7 +36,7 @@ use crate::{
     data_url::{base64_payload, data_url_payload},
     fetch_policy::{MediaHostPolicy, MediaHostResolver},
     hasher::{hash_audio, hash_image_with_transparency, hash_video_with_config},
-    jpeg_turbo::{decode_jpeg_rgb, end_is_served, header_part, is_jpeg},
+    jpeg_turbo::{decode_jpeg_rgb_beside, end_is_served, header_part, is_jpeg},
     types::{ImageSize, TransparencyPolicy},
     video_seek::{FrameTable, SeekPlan, SeekSegment},
     vision::{orientation::oriented, transforms::resize_catmull_rom_rgb},
@@ -6230,9 +6230,12 @@ pub(crate) fn decode_frame_bytes(
     // (`ico_png_entry`): the entry's own colour type and chunks then drive
     // the rules below, as they do for a PNG on its own.
     let bytes = ico_png_entry(bytes).unwrap_or(bytes);
+    // Either decoder holds a JPEG's coefficients beside its pixels where it
+    // decodes the frame whole, and holds both to its limit.
+    let held = decode_coefficients(bytes);
     // The orientation tag is applied the way the engine's own loader applies
     // it, so a photo stored sideways reaches the model upright on both paths.
-    let mut image = match decode_jpeg_rgb(bytes) {
+    let mut image = match decode_jpeg_rgb_beside(bytes, held) {
         Some(image) => {
             // libjpeg-turbo yields pixels only; the tag comes from the header.
             oriented(
@@ -6281,9 +6284,11 @@ pub(crate) fn decode_frame_bytes(
                     // decodes; `into_decoder` does not, so the reservation is made
                     // here. A file whose header declares more than the limit (a
                     // decompression bomb, or a JPEG the turbojpeg path handed over
-                    // for its size) is refused without the allocation.
+                    // for its size) is refused without the allocation. The
+                    // coefficients a JPEG decode holds beside the buffer are
+                    // reserved with it.
                     let mut limits = image::Limits::default();
-                    limits.reserve(decoder.total_bytes())?;
+                    limits.reserve(decoder.total_bytes().saturating_add(held as u64))?;
                     decoder.set_limits(limits)?;
                     let orientation = decoder
                         .orientation()
@@ -6905,16 +6910,11 @@ fn read_image_header(
             0
         };
         let transform_bytes = orientation_bytes.max(alpha_bytes).max(narrow_bytes);
-        // The coefficients a JPEG decode holds for its whole frame stand
-        // beside the pixels until it ends. Where the walk read no frame of a
-        // JPEG, the most that any frame of its stored size holds stands for
-        // them: the frame is decoded before it is turned. The walk does not
-        // count a frame the JPEG decode reads in its place: the most that
-        // frame holds stands where it is larger.
-        let most = |(width, height): (u32, u32)| JpegFrame::most_coefficient_bytes(width, height);
-        let coefficient_bytes = coefficient_bytes
-            .unwrap_or_else(|| most((stored_width, stored_height)))
-            .max(decode_frame.map_or(0, most));
+        let coefficient_bytes = coefficients_held(
+            coefficient_bytes,
+            (stored_width, stored_height),
+            decode_frame,
+        );
         reserve_input_bytes(
             reserve,
             source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes)),
@@ -6954,6 +6954,38 @@ struct ImageHeader {
     /// not the pixel count: the input charge takes each term at the larger of
     /// the two frames.
     decode_frame: Option<(u32, u32)>,
+}
+
+/// The coefficients a JPEG decode holds for its whole frame beside the pixels
+/// until it ends, from what [`header_of`] read: the walk's count. Where the
+/// walk read no frame of a JPEG, the most that any frame of its stored `size`
+/// holds stands for them: the frame is decoded before it is turned. The walk
+/// does not count a frame the JPEG decode reads in its place: the most that
+/// frame holds stands where it is larger.
+fn coefficients_held(
+    walked: Option<usize>,
+    size: (u32, u32),
+    decode_frame: Option<(u32, u32)>,
+) -> usize {
+    let most = |(width, height): (u32, u32)| JpegFrame::most_coefficient_bytes(width, height);
+    walked
+        .unwrap_or_else(|| most(size))
+        .max(decode_frame.map_or(0, most))
+}
+
+/// [`coefficients_held`] for the decode of `bytes`, as the header read charges
+/// them: none for an image that is not a JPEG, or whose header does not read
+/// (its decoder refuses it).
+fn decode_coefficients(bytes: &[u8]) -> usize {
+    if !is_jpeg(bytes) {
+        return 0;
+    }
+    header_part(bytes)
+        .and_then(|part| header_of(part).ok())
+        .or_else(|| header_of(bytes).ok())
+        .map_or(0, |header| {
+            coefficients_held(header.coefficient_bytes, header.size, header.decode_frame)
+        })
 }
 
 /// The [`ImageHeader`] of an encoded image.

@@ -830,6 +830,13 @@ fn fallback_frame(w: c_int, h: c_int, frame: Option<FrameHeader>) -> Option<(c_i
 /// any failure — including libturbojpeg not being available at runtime — so
 /// the caller can fall back to the pure-Rust decoder.
 pub fn decode_jpeg_rgb(bytes: &[u8]) -> Option<DynamicImage> {
+    decode_jpeg_rgb_beside(bytes, 0)
+}
+
+/// [`decode_jpeg_rgb`] where `held` bytes stand beside the pixel buffer until
+/// the decode ends (the coefficients of a frame decoded whole): the buffer is
+/// held to [`MAX_DECODED_BYTES`] with them.
+pub(crate) fn decode_jpeg_rgb_beside(bytes: &[u8], held: usize) -> Option<DynamicImage> {
     if !is_jpeg(bytes) {
         return None;
     }
@@ -917,8 +924,11 @@ pub fn decode_jpeg_rgb(bytes: &[u8]) -> Option<DynamicImage> {
         };
         let (wu, hu) = (w as usize, h as usize);
         let (pixel_format, channels) = if cmyk { (TJPF_CMYK, 4) } else { (TJPF_RGB, 3) };
-        // Guard against absurd dimensions before allocating.
-        let nbytes = match decoded_buffer_len(wu, hu, channels) {
+        // Guard against absurd dimensions before allocating, with what
+        // stands beside the buffer.
+        let nbytes = match decoded_buffer_len(wu, hu, channels)
+            .filter(|&n| n.saturating_add(held) <= MAX_DECODED_BYTES)
+        {
             Some(n) => n,
             None => {
                 (tj.destroy)(handle);
@@ -990,6 +1000,17 @@ mod tests {
         // 65500 x 65500 is the largest size libjpeg-turbo accepts: ~12 GiB of RGB.
         assert_eq!(decoded_buffer_len(65500, 65500, 3), None);
         assert_eq!(decoded_buffer_len(usize::MAX, 2, 3), None);
+    }
+
+    #[test]
+    fn the_bytes_beside_the_buffer_are_held_with_it() {
+        if !turbojpeg_or_skip("the held bytes test") {
+            return;
+        }
+        let bytes = progressive_jpeg(3);
+        assert!(decode_jpeg_rgb_beside(&bytes, 0).is_some());
+        // The 8 by 8 RGB buffer and the bytes beside it pass the cap by one.
+        assert!(decode_jpeg_rgb_beside(&bytes, MAX_DECODED_BYTES - 8 * 8 * 3 + 1).is_none());
     }
 
     /// An 8x8 grey progressive JPEG of `scans` scans: the DC scan, then scans
