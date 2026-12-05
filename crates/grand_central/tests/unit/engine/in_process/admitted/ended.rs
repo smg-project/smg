@@ -1477,6 +1477,47 @@ fn a_lines_count_goes_on_with_the_count_left_whatever_its_place() {
     );
 }
 
+/// A count that no line reads goes on with no count left. The next
+/// document changes the report delay of a profile beside the line's,
+/// and its line stands as it stood. That profile's count finds no
+/// standing count under its settings, and the push leaves the count it
+/// read behind: both count each send whole under no time limit, as a
+/// line's count and the count it goes on with do. The count is the next
+/// engine's own all the same, and takes a copy: the line's count alone
+/// is a standing one.
+#[test]
+fn a_count_that_no_line_reads_goes_on_with_no_count_left() {
+    let beside = |number: u64, delay_ms: u32| {
+        let mut next = counting(number, None, None);
+        let other = stock("least_load").profiles.get("least_load").cloned();
+        let mut other = other.expect("the preset's profile");
+        other.sent_report_delay_ms = Some(delay_ms);
+        next.profiles.insert("a_other".to_owned(), other);
+        next
+    };
+    let engine = hosted(&beside(1, 30_000));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let early = sent(engine, &members, 0);
+    let was = engine.document.load_full();
+    let next = applied(&beside(2, 45_000));
+    engine.apply(next).expect("a number above the standing one");
+    asked(engine, &members);
+    let now = engine.document.load_full();
+    let (was, now) = (was.spec.engine(), now.spec.engine());
+    assert_eq!((was.sent_credits.len(), now.sent_credits.len()), (2, 2));
+    let kept = |own: &&Arc<_>| was.sent_credits.iter().any(|at| Arc::ptr_eq(own, at));
+    assert_eq!(
+        now.sent_credits.iter().filter(kept).count(),
+        1,
+        "the line's count goes on, and the other profile's is its own"
+    );
+    assert_eq!(lines_of(engine), [(1.0, 200.0, 2)], "the send in flight");
+    drop(early);
+    swept(engine);
+    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)], "and its end");
+}
+
 /// The count that goes on is read by the next document's delay. A send
 /// is in flight at a push that raises the delay, and its worker's
 /// report is sampled behind the send and sooner than the next delay:
@@ -1567,6 +1608,52 @@ fn a_count_that_went_on_is_found_under_the_settings_it_is_read_under() {
     drop(late);
     swept(engine);
     assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
+}
+
+/// At a take-over too, a count that went on under another delay is
+/// found under the settings its document reads it under. The line's
+/// delay changes, and its count goes on with the standing one. The
+/// next document states no admission, and its profile reads a count
+/// under the settings that standing count was made under. No count of
+/// that document goes on with the standing one, so the profile's count
+/// takes a copy of its sends and shares no row with it: a send under
+/// the next document is in that document's count alone.
+#[test]
+fn a_count_under_the_settings_a_count_that_went_on_was_made_under_takes_a_copy() {
+    use crate::tracking::DispatchCredit;
+    let engine = hosted(&counting(1, None, None));
+    // One worker: the later send lands on the row that holds the earlier one.
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let early = sent(engine, &members, 0);
+    let next = applied(&counting(2, None, Some(60_000)));
+    engine.apply(next).expect("a number above the standing one");
+    let was = engine.document.load_full();
+    let mut plain = under(None, None);
+    plain.generation = 3;
+    let next = applied(&plain);
+    engine.apply(next).expect("a number above the standing one");
+    let now = engine.document.load_full();
+    let (was, now) = (was.spec.engine(), now.spec.engine());
+    let (stands, own) = (&was.sent_credits[0], &now.sent_credits[0]);
+    assert!(!Arc::ptr_eq(own, stands), "the next document's own count");
+    let held = |count: &DispatchCredit| {
+        let row = |worker: &Arc<dyn Worker>| Candidate {
+            id: WorkerId::from_address(worker.url()),
+            ..Candidate::default()
+        };
+        let read = |row: Candidate| count.read(&RequestFacts::default(), &row).requests;
+        list.iter().map(row).map(read).sum::<u32>()
+    };
+    assert_eq!((held(stands), held(own)), (1, 1), "the earlier send");
+    let late = sent(engine, &members, 0);
+    assert_eq!(
+        (held(stands), held(own)),
+        (1, 2),
+        "a send under the next document is in its own count alone"
+    );
+    drop(early);
+    drop(late);
 }
 
 /// The stock `cache_aware` under the generation `number`, whose profile
