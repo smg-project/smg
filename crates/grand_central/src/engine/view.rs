@@ -1333,7 +1333,8 @@ pub struct RequestFacts<'a> {
     /// stage places by its own. A controller lends its own lay of its
     /// gateways' ring, by the wire contract's recipe, to a request whose
     /// frame states a place ([`Self::ring_positions`]), under a profile
-    /// that places a routing value by its own text. Both sides of a pair take
+    /// that places a routing value by its own text or a request by its
+    /// heads. Both sides of a pair take
     /// the one ring, each over its own list: a side takes a worker of the
     /// ring only where its list keeps that worker, and a key no kept
     /// worker of the side takes goes by the same rule over that side's
@@ -1363,11 +1364,12 @@ pub struct RequestFacts<'a> {
     /// places of its own ([`Self::decode_ring_positions`]) this is the
     /// prefill side's list.
     ///
-    /// A frame carries a routing value's own entry to a controller
+    /// A frame carries the list to a controller
     /// (`RequestFacts.ring_positions` of the wire contract), where the
-    /// asking host's document places the request by that value's text. No
-    /// frame carries a head's entry: a controller's stage places a request
-    /// of the prefix form by its own ring. A plugin's frame carries none.
+    /// asking host's document places the request by one list: a routing
+    /// value's own entry, or the heads' entries, the first 64 of a longer
+    /// list. A pair's two lists cross in no frame: a controller's stages
+    /// place such a pair by their own rings. A plugin's frame carries none.
     pub ring_positions: &'a [u64],
     /// Where the request stands on the lent ring for a pair's decode side,
     /// where the pair's two sides read that ring by two words: one places

@@ -673,9 +673,9 @@ impl StageRegistry {
     /// placed on the stage's own, which counts in blocks. Under a depth
     /// that holds no whole block it has no key, and the profile's next
     /// stage places it. A controller lends its lay of its gateways' ring
-    /// to a routing value's place alone, and to no head's: under the
-    /// prefix form it keeps its own ring, and its catalog does not say
-    /// the word.
+    /// to a request whose frame states its places, a routing value's or
+    /// its heads'. A frame that states none is placed by the stage's own
+    /// ring, so a controller's catalog does not say the word.
     ///
     /// [`RequestFacts::ring`]: crate::engine::RequestFacts::ring
     /// [`RoutingSettings::policy_document_in`]: crate::document::RoutingSettings::policy_document_in

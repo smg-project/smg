@@ -7,7 +7,7 @@ use super::{
     super::overriding::{naming, spec, DECLINED},
     *,
 };
-use crate::service::protocol::frame_ranges::MAX_NAMED_PROFILE;
+use crate::{document::spec::Override, service::protocol::frame_ranges::MAX_NAMED_PROFILE};
 
 /// A host whose one binding lets a request name its profile. `first`, the
 /// binding's own, takes the first worker of the list, and `turns` the next
@@ -209,5 +209,70 @@ async fn a_pairs_decode_call_states_the_name_its_placement_kept() {
             "{next:?} {turn}: the decode call"
         );
         placement.decode_placed(asked, &request).expect("a decode");
+    }
+}
+
+/// The stock `prefix_hash` preset with the plain ring's profile beside its
+/// own, under a binding whose own profile is `own` and that lets a request
+/// name its profile.
+fn rings_allowed(own: &str) -> PolicySpec {
+    let mut document = PolicySpec::preset("prefix_hash").expect("a built-in preset");
+    document.generation = 1;
+    let plain = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    document.profiles.extend(plain.profiles);
+    let binding = &mut document.bindings[0];
+    binding.profile = Some(own.to_owned());
+    binding.profile_override = Override::Allowed;
+    document
+}
+
+/// The frame of a request that names its profile states no place of its
+/// prompt's heads. Its host cuts the heads by the word of the document in
+/// force, and the request is decided under the named profile's document,
+/// whose word may be another: a controller would walk its ring from places
+/// that profile does not read. So it is for the binding's own profile
+/// named too. A routing value's own place is stated as it was, under a
+/// document in force that places by that text. A request that names no
+/// profile is stated its heads' places.
+#[tokio::test(start_paused = true)]
+async fn the_frame_of_a_request_that_names_its_profile_states_no_heads_place() {
+    // A window of nine: no ask of the case is answered.
+    let mut peer = Peer::speaking(9, 3);
+    peer.read_hello().await;
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let tokens: Vec<u32> = (0..64).collect();
+    let mut asks = 0_u8;
+    // The frame's places for a request that names `name`, under a
+    // binding whose own profile is `own`.
+    let mut places = |own: &str, headers: &dyn HeaderRead, name: &str| {
+        let host = Host::of(naming(&rings_allowed(own)), 3, &peer);
+        // Each ask under an id of its own: an earlier one's stays taken.
+        asks += 1;
+        let id = char::from(asks).to_string();
+        let ring: &dyn LentRing = &ByLength;
+        let request = PlaceRequest {
+            request_id: Some(&id),
+            prompt: Prompt {
+                tokens: Some(&tokens),
+                ..Prompt::NONE
+            },
+            headers,
+            ring: Some(ring),
+            ..host.request()
+        };
+        let sent = frame_naming(&host, &mut peer, &request, name.as_bytes());
+        assert_eq!(sent.named_profile, name.as_bytes(), "the name crosses");
+        sent.facts.expect("the request's facts").ring_positions
+    };
+    let text = "conv-1".len() as u64;
+    let (prefix, plain) = ("prefix_hash", "consistent_hashing");
+    assert!(!places(prefix, &(), "").is_empty(), "the prompt's heads");
+    assert_eq!(places(prefix, &keyed, ""), [2_000 + text], "the key's head");
+    for name in [plain, prefix] {
+        assert!(places(prefix, &(), name).is_empty(), "{name}: no head");
+        assert!(places(prefix, &keyed, name).is_empty(), "{name}: no head");
+    }
+    for name in ["", plain, prefix] {
+        assert_eq!(places(plain, &keyed, name), [text], "{name}: the value");
     }
 }

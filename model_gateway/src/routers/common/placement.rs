@@ -1565,25 +1565,6 @@ pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) struct AskedSingle<'k>(std::convert::Infallible, std::marker::PhantomData<&'k ()>);
 
-/// What a single request's ask of a controller lends the engine
-/// ([`LentRing`]): where a text stands on a ring of this gateway
-/// ([`HashRing::hash_position`]). A text's place is its own, whatever
-/// workers a ring holds, so no ring is read for it. It places no head and
-/// its walk names no worker: the frame states a routing value's place
-/// alone, and the controller's answer places the request.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[derive(Debug)]
-struct TextPlace;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl LentRing for TextPlace {
-    fn position(&self, key: &str) -> u64 {
-        HashRing::hash_position(key)
-    }
-
-    fn walk(&self, _: u64, _: &mut dyn FnMut(&str) -> bool) {}
-}
-
 /// Asks the controller this gateway is under for a single request's worker:
 /// the request is made over the pool's list of `snapshot` and its frame
 /// written, and the wait that is answered holds nothing of the request
@@ -1593,12 +1574,15 @@ impl LentRing for TextPlace {
 /// the frame of a realtime session's set-up states it.
 ///
 /// Under a document that places a single request by a ring, the request
-/// lends where its routing value's text stands on this gateway's rings
-/// ([`TextPlace`]). Under a profile that places by that text the frame
-/// states the place, and the controller gives the value the worker this
-/// gateway's ring does. The document's word is one word, read with no
-/// counted reference of it ([`InProcess::needs_ring`]). No ring crosses in
-/// a frame, and the model's own is read where the answer is placed.
+/// lends a ring of no worker ([`Unfilled`]). It answers where a routing
+/// value's text and each head of a prompt stand on this gateway's rings.
+/// A place is its own, whatever workers a ring holds, so the model's ring
+/// is not read for it, and its walk names no worker. The frame states the
+/// places the request's profile reads, and the controller walks its lay of
+/// the ring from them: a routing value and a prompt keep the worker this
+/// gateway's ring gives them. The document's word is one word, read with
+/// no counted reference of it ([`InProcess::needs_ring`]). No ring crosses
+/// in a frame, and the model's own is read where the answer is placed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
@@ -1617,7 +1601,9 @@ fn single_ask<'k, const REALTIME: bool>(
     let lent = snapshot.lent(pool);
     let named = named_profile(engine, inputs.headers);
     let keyed = engine.needs_ring(&[Phase::Single]);
-    let ring: Option<&dyn LentRing> = if keyed { Some(&TextPlace) } else { None };
+    // A single request's ask lends the lender of no worker too, the one a
+    // model's first requests are lent: the ask reads places and no worker.
+    let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
     let asks = |request: &mut PlaceRequest<'_>| {
         engine.place_asked_overriding(&under.link, &under.objects, request, named, CONTROLLER_WAIT)
     };
@@ -14009,6 +13995,10 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/decode_profile.rs"]
 mod decode_profile;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/head_places.rs"]
+mod head_places;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/holders_by_profile.rs"]
