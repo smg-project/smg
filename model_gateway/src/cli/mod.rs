@@ -507,10 +507,10 @@ struct RoutingArgs {
     disable_worker_overload_protection: bool,
 
     /// Queued (waiting) requests, summed across DP ranks, at or above which a
-    /// worker counts as overloaded. Must be >= 1: the comparison is inclusive,
-    /// so 0 would veto every worker unconditionally
-    #[arg(long, default_value_t = 8, value_parser = parse_positive_usize, help_heading = "Routing Policy")]
-    worker_overload_waiting_requests: usize,
+    /// worker counts as overloaded. Must be >= 1. Omit to leave queue-based
+    /// overload protection off unless a worker sets its own threshold
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Routing Policy")]
+    worker_overload_waiting_requests: Option<usize>,
 
     /// Mean KV-cache token usage across DP ranks at or above which a worker
     /// counts as overloaded: the same signal --balance-token-usage-threshold
@@ -4683,15 +4683,14 @@ mod tests {
         );
     }
 
-    /// Protection is on by default on both signals, steering only, on both
-    /// config paths.
+    /// Both config paths default to KV-only overload steering.
     #[test]
     fn worker_overload_protection_defaults_to_on_and_steering_in_both_configs() {
         let cli = cli_args_from(&[]);
 
         let router_config = cli.to_router_config(vec![], vec![]).unwrap();
         assert!(router_config.worker_overload_protection);
-        assert_eq!(router_config.worker_overload_waiting_requests, Some(8));
+        assert_eq!(router_config.worker_overload_waiting_requests, None);
         assert_eq!(router_config.worker_overload_token_usage, Some(0.8));
         assert!(!router_config.worker_overload_shed);
 
@@ -4699,7 +4698,7 @@ mod tests {
         assert!(server_config.router_config.worker_overload_protection);
         assert_eq!(
             server_config.router_config.worker_overload_waiting_requests,
-            Some(8)
+            None
         );
         assert_eq!(
             server_config.router_config.worker_overload_token_usage,
@@ -4765,8 +4764,8 @@ mod tests {
             router_config.disable_load_monitoring,
             "disable_load_monitoring must reach RouterConfig via to_router_config"
         );
-        // The flag changes nothing: the defaults are already on.
-        assert_eq!(router_config.worker_overload_waiting_requests, Some(8));
+        // The legacy enable flag keeps the same KV-only default.
+        assert_eq!(router_config.worker_overload_waiting_requests, None);
         assert_eq!(router_config.worker_overload_token_usage, Some(0.8));
 
         let server_config = cli.to_server_config(router_config).unwrap();
