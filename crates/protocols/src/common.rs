@@ -362,7 +362,8 @@ pub(crate) fn invalid(
 
 /// The most prompts one batch may hold: a completion's `prompt`, or the
 /// `input` of an embeddings or a classify request, given as an array of
-/// prompts. Each prompt of a batch is one more prompt the workers serve (on
+/// prompts, or a generate request's `input_ids` or `input_embeds` given as a
+/// batch. Each prompt of a batch is one more prompt the workers serve (on
 /// the gRPC router its own request to a worker), so the bound settles how
 /// many prompts one batch can ask of the workers. The public API states the
 /// same bound for an embedding's input.
