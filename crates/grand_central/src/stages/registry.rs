@@ -1168,8 +1168,10 @@ impl StageRegistry {
     /// the frame is made and where it is decided, and its one list is the
     /// deciding profile's, that binding's or the one the request names: no
     /// frame is decided over another profile's list, as a canary's would
-    /// be. The validator takes them as over a catalog that lends no ring,
-    /// which the controller's says.
+    /// be. Under a binding whose own profile places a routing value by its
+    /// own text, a frame that names a profile states that place alone. The
+    /// validator takes them as over a catalog that lends no ring, which
+    /// the controller's says.
     ///
     /// Over this catalog the validator refuses an admission under
     /// `enforce` with a line, on a binding of the plan `epd`, as it

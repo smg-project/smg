@@ -2196,7 +2196,9 @@ It decides over what the binding's own profile is handed:
 
 - A request such a canary takes is placed by the canary profile's place, and every other request by the binding's profile.
   An SMG gateway that decides alone takes such a canary.
-  The standalone service refuses it: a frame states one list of ring places, by the profile that decides it.
+
+- The standalone service refuses such a canary.
+  A frame states one list of ring places, by its binding's own profile or by the one its request names, and none by a canary profile.
 
 - A spec that names such a canary pays one cost: each request's prompt blocks are hashed when the request is made, also where the gateway's ring places it.
 
