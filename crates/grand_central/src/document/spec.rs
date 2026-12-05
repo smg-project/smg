@@ -26,7 +26,7 @@ use std::{
 
 use schemars::{JsonSchema, Schema};
 use serde::{
-    de::{self, MapAccess, Visitor},
+    de::{self, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
 
@@ -749,6 +749,67 @@ where
     }
 
     deserializer.deserialize_map(Once(PhantomData))
+}
+
+/// The size bound of a document in bytes, 128 KiB. The operator's reader
+/// publishes it as `MAX_DOCUMENT_BYTES` and says what sets it. It stands
+/// here because a document's type is built where no reader is.
+pub(crate) const DOCUMENT_BYTES: u64 = 128 << 10;
+
+/// The most bindings a document of the size bound writes: the shortest
+/// binding a file writes takes three bytes, `{},` or an alias as `*b,`.
+const BINDINGS_A_DOCUMENT: usize = DOCUMENT_BYTES as usize / 3;
+
+/// The first block the library's own read of a list takes for bindings: a
+/// mebibyte of them.
+const BINDINGS_FIRST: usize = (1 << 20) / size_of::<BindingSpec>();
+
+/// The document's bindings, read into a block of the length their list
+/// states. The library's own read takes its first block and doubles it as
+/// the list grows, so a long list ends in a block of up to twice its
+/// length, and a binding is wide.
+///
+/// The first block here is the library's too, whatever length the list
+/// states. In the moment that block is full, one reserve takes the rest of
+/// the stated length, held to [`BINDINGS_A_DOCUMENT`]. So a stated length
+/// alone takes no more than the library takes. The values a file is read
+/// into state their length exactly, and their list ends in one block of
+/// it. A list that ends short of that reserve gives the rest back. One
+/// longer than it stated, or than the bound, grows as any list does: no
+/// list is refused here for its length. A list that states no length is
+/// read as the library reads it.
+fn bindings_by_their_length<'de, D>(deserializer: D) -> Result<Vec<BindingSpec>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Bindings;
+
+    impl<'de> Visitor<'de> for Bindings {
+        type Value = Vec<BindingSpec>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a sequence")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let stated = seq.size_hint().unwrap_or(0).min(BINDINGS_A_DOCUMENT);
+            let mut read = Vec::with_capacity(stated.min(BINDINGS_FIRST));
+            let mut reserved = false;
+            while let Some(binding) = seq.next_element()? {
+                if !reserved && read.len() == read.capacity() && read.len() < stated {
+                    reserved = true;
+                    read.reserve_exact(stated - read.len());
+                }
+                read.push(binding);
+            }
+            if reserved && read.len() < read.capacity() {
+                read.shrink_to_fit();
+            }
+            Ok(read)
+        }
+    }
+
+    deserializer.deserialize_seq(Bindings)
 }
 
 /// The built-in pickers a document writes with parameters: the keys the
@@ -2095,7 +2156,7 @@ pub struct PolicySpec {
     /// The bindings in order; the first match wins. Empty binds the spec's one
     /// profile to every request that takes one worker, and to no pair or
     /// encode request. A spec of several profiles needs bindings.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bindings_by_their_length")]
     pub bindings: Vec<BindingSpec>,
     /// The sampling rate for explain.
     #[serde(default, skip_serializing_if = "is_default")]
