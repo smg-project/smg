@@ -260,6 +260,8 @@ An untraced request has none, nor has a decode picked behind its prefill.
 
 - Under a supplied policy document a single request and a pair's side are counted under their profile's own name.
 
+- A request that a controller placed is counted under `controller`, and so is each side of a pair it placed, under any policy document.
+
 - An encoder of an encode request is counted under the name the settings give the encode side's policy, under any policy document.
 
 - An entry with no worker counts no selection.
