@@ -8936,7 +8936,7 @@ impl Engine {
             let under = |at: &usize| standing.sent_settings(*at) == settings;
             let stood = readers.find_map(|at| read(standing, kept[at]?));
             let stood = stood.or_else(|| (0..standing.sent_credits.len()).find(under));
-            let stood = takes[count].or(stood.filter(|_| !gives[count]));
+            let stood = takes[count].or_else(|| stood.filter(|_| !gives[count]));
             let Some(stood) = stood else {
                 lone.push(count);
                 continue;
