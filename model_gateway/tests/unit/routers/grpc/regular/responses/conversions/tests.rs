@@ -1122,6 +1122,35 @@ fn failed_generation_does_not_complete_partial_messages_or_tool_calls() {
     }
 }
 
+/// A generation that fails while it still reasons leaves its reasoning in
+/// progress, as the streamed turn does; text or a call after the reasoning
+/// closed it, and a turn that ends well completes it.
+#[test]
+fn a_generation_that_fails_while_it_reasons_leaves_the_reasoning_in_progress() {
+    let call = serde_json::json!([{"id":"call_weather","type":"function","function":{
+        "name":"weather","arguments":"{}"}}]);
+    for (finish_reason, content, tool_calls, status) in [
+        ("failed", None, None, "in_progress"),
+        ("error", None, None, "in_progress"),
+        ("failed", Some("Partial reply"), None, "completed"),
+        ("error", None, Some(call), "completed"),
+        ("stop", None, None, "completed"),
+        ("length", None, None, "completed"),
+    ] {
+        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
+            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
+            "choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"think",
+                "content":content,"tool_calls":tool_calls},"finish_reason":finish_reason}]
+        }))
+        .unwrap();
+        let response = chat_to_responses(&chat, &ResponsesRequest::default(), None, None).unwrap();
+        let wire = serde_json::to_value(response).unwrap();
+        let reasoning = &wire["output"][0];
+        assert_eq!(reasoning["type"], "reasoning", "{wire}");
+        assert_eq!(reasoning["status"], status, "{finish_reason}: {wire}");
+    }
+}
+
 #[test]
 fn length_truncated_tool_call_preserves_earlier_completed_calls() {
     let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
