@@ -345,12 +345,15 @@ pub(in crate::engine) struct InForce {
     /// admissions state none runs this test alone.
     pub(super) charges: bool,
     /// Whether a line of an admission of the document that is on reads
-    /// the encoders' pool, read once, here: a request that lends three
+    /// the encoders' pool, read once, here. A request that lends three
     /// lists then has the third asked its word
-    /// ([`super::admitted::encoders_asked`]). A decision reads it behind
-    /// its test of [`Self::admits`]. A document whose admissions write no
-    /// such line asks no encoders' list: its encode requests are judged
-    /// over their pair's two lists, and pay this test alone.
+    /// ([`super::admitted::encoders_asked`]) where the lines of its own
+    /// model may read that pool, as its prefills' list says
+    /// ([`PoolMembers::may_gate_encoders`](super::PoolMembers::may_gate_encoders)).
+    /// A decision reads it behind its test of [`Self::admits`]. A
+    /// document whose admissions write no such line asks no encoders'
+    /// list: its encode requests are judged over their pair's two lists,
+    /// and pay this test alone.
     pub(super) lines_encoders: bool,
     /// Whether the first ask of the engine's own call may be answered the
     /// rows a rank left in front, however few ([`super::single::decide`]):

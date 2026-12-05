@@ -5,6 +5,7 @@
 //! alone, with its encoders' list asked its word at this entry. A request
 //! under a pair's binding is asked ahead of its decline. One with no item
 //! is judged over its pair's two lists, its encoders' list asked its word.
+//! One whose own lines read no pool of the encoders asks no list of theirs.
 
 use serde_json::{json, Value};
 
@@ -13,7 +14,7 @@ use crate::{
     document::spec::{Admission, BindingAdmission},
     engine::{
         decision::{ADMISSION_LIMIT, BINDING},
-        framework::admission::AdmissionResult,
+        framework::admission::{AdmissionResult, Lines},
     },
 };
 
@@ -48,6 +49,38 @@ fn admitting_by_its_encoders(encoders: usize) -> Host {
         { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
     ]);
     admitting_over(document, lines, (100, 1.0), encoders)
+}
+
+/// [`admitting_by_its_encoders`]'s admission under another model's name. A
+/// copy of the stock binding, and of each profile it names, stands ahead
+/// of the stock one under the model `model-b` and names the admission.
+/// The stock binding names none: no line that a request of the cases'
+/// model reads counts an encoder.
+fn admitting_another_model_by_its_encoders() -> Host {
+    let mut document = stock();
+    document.view.max_report_age_ms = Some(15_000);
+    let mut other = document.bindings[0].clone();
+    "model-b".clone_into(&mut other.matcher.model);
+    for (side, live) in &mut other.profiles {
+        let copy = format!("{side}-of-model-b");
+        let profile = document.profiles[&*live].clone();
+        document.profiles.insert(copy.clone(), profile);
+        *live = copy;
+    }
+    document.bindings.insert(0, other);
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
+    ]);
+    admitting_over(document, lines, (100, 1.0), 2)
+}
+
+/// Whether the encoders' list of `host`, as it stands now, was asked its
+/// word of its model's admission.
+fn encoders_asked(host: &Host) -> bool {
+    let own = host.engine.loaded();
+    let encoders = own.members_of(host.lists[2].lent());
+    encoders.lines[Lines::ENCODERS].get().is_some()
 }
 
 /// [`admitting_under`] with `lines` as the admission's own, over a host of
@@ -486,4 +519,68 @@ fn a_request_with_no_item_has_its_encoders_list_asked() {
     host.engine
         .admission_lines(|line| counted.push(line.workers));
     assert_eq!(counted, [2, 2], "each line counts its list's two workers");
+}
+
+/// A request whose own lines read no pool of the encoders asks no list of
+/// theirs, whatever another admission of its document writes. Its
+/// prefills' list says so from its first request on, which finds the
+/// model's lines and asks the encoders' list still. Behind it a new list
+/// of the encoders is asked nothing: by a request with an item, by one
+/// with none, and by one that the lists leave to its pair.
+#[test]
+fn a_request_that_reads_no_line_of_the_encoders_asks_no_list_of_theirs() {
+    let mut host = admitting_another_model_by_its_encoders();
+    host.loads = Some(reports(0));
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item")];
+    let mut placed = EncodePlaced::new();
+    let (first, _, _) = host.decide(said, &keys, None, &mut placed);
+    assert!(first.pick().is_some(), "{first:?}");
+    assert!(encoders_asked(&host), "a list's first request asks");
+
+    host.says(2, |_| FixedFacts::default());
+    assert!(!encoders_asked(&host), "a new list of the encoders");
+    let (item, _, _) = host.decide(said, &keys, None, &mut placed);
+    assert!(item.pick().is_some(), "{item:?}");
+    assert!(!encoders_asked(&host), "a request with an item");
+    let (bare, _, _) = host.decide(said, &[], None, &mut placed);
+    assert!(bare.pick().is_some(), "as its pair: {bare:?}");
+    assert!(!encoders_asked(&host), "a request with no item");
+    host.own = [vec![1], Vec::new()];
+    let (left, _, _) = host.decide(said, &keys, None, &mut placed);
+    assert_eq!(declined_under(&left), Some("places"), "{left:?}");
+    assert!(!encoders_asked(&host), "a request left to its pair");
+}
+
+/// A request whose own lines read the encoders' pool has each new list of
+/// the encoders asked. Its prefills' list keeps that word at its first
+/// request, and each later request reads it there: one with an item, one
+/// with none, and one that the lists leave to its pair.
+#[test]
+fn a_request_whose_lines_read_the_encoders_has_each_new_list_of_theirs_asked() {
+    let mut host = admitting_by_its_encoders(2);
+    host.loads = Some(reports(0));
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item")];
+    let mut placed = EncodePlaced::new();
+    let (first, _, _) = host.decide(said, &keys, None, &mut placed);
+    assert!(first.pick().is_some(), "{first:?}");
+    assert!(encoders_asked(&host), "a list's first request asks");
+
+    host.says(2, |_| FixedFacts::default());
+    assert!(!encoders_asked(&host), "a new list of the encoders");
+    let (item, _, _) = host.decide(said, &keys, None, &mut placed);
+    assert!(item.pick().is_some(), "{item:?}");
+    assert!(encoders_asked(&host), "a request with an item");
+
+    host.says(2, |_| FixedFacts::default());
+    let (bare, _, _) = host.decide(said, &[], None, &mut placed);
+    assert!(bare.pick().is_some(), "as its pair: {bare:?}");
+    assert!(encoders_asked(&host), "a request with no item");
+
+    host.says(2, |_| FixedFacts::default());
+    host.own = [vec![1], Vec::new()];
+    let (left, _, _) = host.decide(said, &keys, None, &mut placed);
+    assert_eq!(declined_under(&left), Some("places"), "{left:?}");
+    assert!(encoders_asked(&host), "a request left to its pair");
 }

@@ -75,6 +75,8 @@
 //! `--admission elsewhere` names `unheld`'s at a binding of another model,
 //! ahead of the cell's own, which names none: a single request's cell or
 //! an encode request's.
+//! `--admission elsewhere-encoders` is that run with a line of the other
+//! model's encoders.
 //! `--limit admission` has the cell's binding name an admission that is on
 //! and states one limit by admission, of amounts no run reaches: each
 //! request is charged in its one counter and placed. `--limit tenant`
@@ -1703,6 +1705,8 @@ struct Run {
     /// Whether a binding of another model names the cell's admission, and
     /// the cell's own names none.
     elsewhere: bool,
+    /// Whether that other model's admission keeps a line of its encoders.
+    elsewhere_encoders: bool,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -1775,6 +1779,7 @@ fn run() -> Run {
         ticketed: admitted::Ticketed::No,
         shared: false,
         elsewhere: false,
+        elsewhere_encoders: false,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -1813,12 +1818,14 @@ fn run() -> Run {
                 run.enforced = value.starts_with("enforced");
                 run.ticketed = admitted::ticketed(&value);
                 run.shared = value.starts_with("shared");
-                run.elsewhere = value == "elsewhere";
+                run.elsewhere = value.starts_with("elsewhere");
+                run.elsewhere_encoders = value == "elsewhere-encoders";
                 run.admission = match value.as_str() {
                     "held" | "enforced" | "enforced-issue" | "enforced-turn" | "shared" => {
                         Some(true)
                     }
-                    "unheld" | "enforced-unheld" | "shared-unheld" | "elsewhere" => Some(false),
+                    "unheld" | "enforced-unheld" | "shared-unheld" => Some(false),
+                    "elsewhere" | "elsewhere-encoders" => Some(false),
                     other => panic!("no admission {other}"),
                 };
             }
