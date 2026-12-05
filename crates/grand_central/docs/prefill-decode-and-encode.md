@@ -103,7 +103,7 @@ Under a controller, the gateway uses the `pairing` value of each spec the contro
 
 ### Workers under the controller
 
-The controller pairs workers by what their labels report, and reads the labels as a gateway does, but compares no prepared-input contract.
+The controller pairs workers by what their labels report, and reads the labels as a gateway does, the prepared-input contract among them.
 Its discovery writes the pairing protocol and the KV connector among a found worker's labels.
 A worker registered over the registration RPC takes its runtime from that call's `spec.runtime` field, not from the policy spec.
 For workers whose labels report no transport, use `lenient` or `off`.

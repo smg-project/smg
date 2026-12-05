@@ -120,7 +120,9 @@ under `model_gateway/tests/unit/`, and its parent mounts it from there.
 
 ## A sheet
 
-A sheet is one JSON object: `recorded_from` (the commit its recorder ran in), `policy`, and `rows`. A row is a
+A sheet is one JSON object: `recorded_from` (the commit of main its recorder ran on), `policy`, and `rows`. A
+change that gives a recorder new rows runs that recorder on the main under it: the sheet names that main, where
+the recorder does not hold the new rows yet. A row is a
 pool of workers, what a router knows of each one (the requests it holds on it, and the worker's load report or its
 routing keys), one request shape and what the policy picked for it. There are two kinds of row:
 
@@ -361,13 +363,14 @@ pool, which is the pool's order and no rule of the policy.
 
 - **pair row:** a prefill pool and a decode pool, with what each worker offers a partner as the gateway derives it
   from the worker's registration (its runtime, an operator's protocol, the KV transport, the engine version, the KV
-  layout facts) and the pairing key the gateway names the worker's group by. For each of the gateway's two pair
-  wires and each of its three pairing modes the row records the verdict on every prefill and decode (the component
-  the pair is refused on, or none), each prefill's partners by index in the decode pool, and the refusal the gateway
-  reports when no pair is left. Nothing in a row draws: the recorder builds each row twice and stops if the two
-  builds differ, so a pair row is the same in every recording of one commit and replays whole or not at all. The
-  replay holds a row's refusal to the row's own keys and verdicts, which replay against the crate: the crate keeps no
-  refusal of its own.
+  layout facts) and the pairing key the gateway names the worker's group by. A worker that states a prepared-input
+  contract has it under `prepared`; the field is left out for a worker that states none. For each of the gateway's
+  two pair wires and each of its three pairing modes the row records the verdict on every prefill and decode (the
+  component the pair is refused on, or none), each prefill's partners by index in the decode pool, and the refusal
+  the gateway reports when no pair is left. Nothing in a row draws: the recorder builds each row twice and stops if
+  the two builds differ, so a pair row is the same in every recording of one commit and replays whole or not at all.
+  The replay holds a row's refusal to the row's own keys and verdicts, which replay against the crate: the crate
+  keeps no refusal of its own.
 
 `overload.json` holds a fourth kind, which picks nothing either:
 
@@ -478,7 +481,7 @@ directory. The sha256 is of the file as committed.
 | `manual.json` | manual, under each of its assignment modes | `1b141d03b5ca9097f54f0ebc4b95d72e810a62c3` | 14: 9 sequence, 5 drawn | `d34189025a50a7a31f925c632ce1964a09dac0baab89370e6e87c5c842db9a5a` | `classic_manual_rows.rs` |
 | `prefix_hash.json` | prefix hash: a key from a prompt's prefix, from a routing key and from nothing; the load bound and where a passed key goes; how deep the key reads; the boundaries a prompt is keyed at and the hand-down between their workers | `d92647556e91a3601ef647f12ae5784df2080dc3` | 47: 31 sequence, 16 drawn | `7f64bde829f86aed7615d46a82332eaa4cd55b0cdbf1fff59ef1163b59679296` | `classic_prefix_hash_rows.rs` |
 | `all_vetoed.json` | every policy, over a pool whose every usable worker is over its overload thresholds or doubted by the liveness tracker; a routing key under consistent hashing whose own worker is over them or doubted; a pool behind open circuit breakers | `342e02185362a5f7fc3b1c2faff76e15233b3ae2` | 104: 98 sequence, 6 drawn | `c0d252e295e893e49490172a4a8db218d3800c9c4e684481653261670e015e9f` | `classic_all_vetoed_rows.rs` |
-| `pair_index.json` | the prefill and decode pair index, on both pair wires under each pairing mode | `64ff5a437b5007af5079f0492b46f4e5a712b66f` | 23 pair rows | `383783a8a28bdc3d0753111fbb84df4be2713fe332b448938b9cb75f44dec694` | `classic_pair_rows.rs` |
+| `pair_index.json` | the prefill and decode pair index, on both pair wires under each pairing mode; workers that state a prepared-input contract, another or none | `7b5a2d3dfde8ac24adc01c9a3ad84e39c487f49f` | 31 pair rows | `b6355a4204d2587b2408b0cf55932c16a3c4fef304d08eeb80ab40a9ee063a54` | `classic_pair_rows.rs` |
 | `encode_pair.json` | a request with encode items: the pair, the encoders offered and each item's encoder | `2142b16e83d8fff75dd16c478bb460a24dbb2ed4` | 75: 75 sequence, 0 drawn | `ecc5dcb2549b24e83ee08abd4f661d6d54e58abc9e1a81b777945820c0a5a9bc` | `classic_encode_pair_rows.rs` |
 | `pair_select.json` | the placement of a prefill and decode pair: each side under its policy, a side over its overload thresholds or doubted whole, a decode's rooms, the prefill admission's bound, the least-loaded default's own rules, a role with no worker | `4ba2a6431357be5411a2383cdc4916b41471d722` | 40: 23 sequence, 17 drawn | `bd8426316ae7337ede82b5a931c1d00cd9dee1aca22c528278f32b2671846eb8` | `classic_pair_select_rows.rs` |
 | `pair_bound.json` | the placement of a pair behind the prefill admission's bound: every prefill at its bound with no decode ready, the prefill at its bound with the only open partner, a decode pool over its thresholds or doubted on every worker, with shedding on and off, a prefill with room and an open partner | `7526c6664e4916620fad715f204d35968568e3ee` | 8: 8 sequence, 0 drawn | `a0af115d810052da2c48dc44fdb4bb5961a6c8e24dfb189f5cbdf0714d7ed426` | `classic_pair_bound_rows.rs` |
@@ -605,7 +608,7 @@ fails once the reason no longer holds.
 
 - `power_of_two.json`: none. All 44 rows replay.
 - `all_vetoed.json`: none. All 104 rows replay.
-- `pair_index.json`: none. All 23 rows replay.
+- `pair_index.json`: none. All 31 rows replay.
 - `encode_pair.json`: all 75 rows replay. In the twenty-six that place items by consistent hashing a key's
   encoder is not held to the recorded one on the engine's own ring: two rings place no key alike. There the replay
   holds each key to the encoders it was offered, equal keys to one encoder and the chunks of a spread to an encoder

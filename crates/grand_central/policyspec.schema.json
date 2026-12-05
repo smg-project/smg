@@ -1579,10 +1579,10 @@
       "additionalProperties": false
     },
     "Pairing": {
-      "description": "How strictly a prefill pairs with a decode on their KV-transfer\ndescriptor. A descriptor component an engine does not report is unknown.",
+      "description": "How strictly a prefill pairs with a decode on their KV-transfer\ndescriptor. A descriptor component an engine does not report is unknown.\nA prepared-input contract is no such component and is judged in every\nmode: two workers pair only where both state the same contract or\nneither states one, under `off` too.",
       "oneOf": [
         {
-          "description": "Pair on nothing, as if no descriptor existed.",
+          "description": "Compare nothing of the KV handoff, as if no worker reported any of\nit. Two workers still do not pair where they state different\nprepared-input contracts, or where one alone states a contract.",
           "type": "string",
           "const": "off"
         },
