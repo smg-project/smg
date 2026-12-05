@@ -43,6 +43,7 @@ pub(crate) async fn execute(router: &RouterContext, mut req_ctx: RequestContext)
 
     let mut all_mcp_calls: Vec<mcp::McpToolCall> = Vec::new();
     let mut prior_content_blocks: Vec<ContentBlock> = Vec::new();
+    let mut calls_run = 0;
 
     let mut message = match send_one_request(router, &req_ctx).await {
         Ok(m) => m,
@@ -53,7 +54,7 @@ pub(crate) async fn execute(router: &RouterContext, mut req_ctx: RequestContext)
         Metrics::record_mcp_tool_iteration(&req_ctx.model_id);
 
         let result = mcp::IterationResult::take_from(&mut message);
-        match mcp::process_iteration(&result, &session, &req_ctx.model_id).await {
+        match mcp::process_iteration(&result, &session, &req_ctx.model_id, &mut calls_run).await {
             mcp::ToolLoopAction::Done => {
                 // The final answer's blocks go back where the rebuild reads them.
                 message.content = result.content_blocks;
