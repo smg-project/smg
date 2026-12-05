@@ -29,7 +29,7 @@ The rest of the page names each step and its rules.
 
 A *binding* is a rule that says which requests use which profile.
 Grand Central reads the bindings in order, and the first one that matches decides.
-A binding can match on the model, the phase, the prompt's size, a header, the tenant and the priority.
+A binding can match on the model, the phase, the prompt's size, its estimated uncached tokens, a header, the tenant and the priority.
 A request that no binding takes is refused.
 A spec with one profile and no bindings sends every model to that profile.
 
