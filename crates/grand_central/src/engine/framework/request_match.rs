@@ -167,7 +167,13 @@ impl RequestMatch {
     /// finds a binding with no request made (`Made::matched`, in the
     /// engine's `place` module): a field added here is stated there too.
     /// A debug build asserts at each making that the two find one binding.
-    fn holds(&self, facts: &RequestFacts<'_>) -> bool {
+    ///
+    /// `ESTIMATED` says whether a binding of the document asks the
+    /// estimate ([`ByModel::walk`]). Where none does the estimate is not
+    /// asked and not read: the walk of the bindings that asks it reads its
+    /// two facts once, ahead of the first binding, whatever each binding
+    /// asks.
+    fn holds<const ESTIMATED: bool>(&self, facts: &RequestFacts<'_>) -> bool {
         let Self {
             prompt_size,
             uncached,
@@ -183,7 +189,7 @@ impl RequestMatch {
             && priority.is_none_or(banded)
             && tenant.is_none_or(|tenant| tenant.is(facts.tenant))
             && header.is_none_or(|header| header.carried_by(facts))
-            && uncached.is_none_or(left)
+            && (!ESTIMATED || uncached.is_none_or(left))
     }
 
     /// What a host feeds a request so that the fields can be asked of it:
@@ -208,7 +214,13 @@ impl ByModel {
     /// `asked` says what each binding asks of a request, in the document's
     /// order.
     fn asking(asked: Box<[RequestMatch]>) -> Self {
+        let estimated = asked.iter().any(|asks| asks.uncached.is_some());
         Self {
+            walk: if estimated {
+                Self::walked::<true>
+            } else {
+                Self::walked::<false>
+            },
             asked,
             #[cfg(feature = "in-process")]
             decode_by_first: true,
@@ -245,17 +257,36 @@ impl ByModel {
     /// holds for `facts`. `None` where none does, and under a document
     /// that states no request field.
     ///
-    /// Cold and out of line, as [`Self::unasked`] is.
-    #[cold]
-    #[inline(never)]
+    /// The bindings are walked by the walk the table was made with
+    /// ([`Self::walk`]): with the estimate where a binding asks it, and
+    /// without it under every other document, whose request then reads
+    /// neither of the estimate's facts. The miss stays one call, through
+    /// that word.
+    #[inline(always)]
     pub(super) fn taker(
         &self,
         bindings: &[Entry],
         facts: &RequestFacts<'_>,
         phase: Phase,
     ) -> Option<usize> {
+        (self.walk)(self, bindings, facts, phase)
+    }
+
+    /// One walk of [`Self::taker`]: `ESTIMATED` says whether the bindings
+    /// are asked the estimate too ([`RequestMatch::holds`]).
+    ///
+    /// Cold and out of line, as [`Self::unasked`] is.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn walked<const ESTIMATED: bool>(
+        &self,
+        bindings: &[Entry],
+        facts: &RequestFacts<'_>,
+        phase: Phase,
+    ) -> Option<usize> {
         let takes = |(entry, asks): &(&Entry, &RequestMatch)| {
-            entry.binding.matches_as(&entry.glob, facts.model, phase) && asks.holds(facts)
+            entry.binding.matches_as(&entry.glob, facts.model, phase)
+                && asks.holds::<ESTIMATED>(facts)
         };
         // Under a document that states no request field the list is empty.
         bindings

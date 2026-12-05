@@ -7623,6 +7623,14 @@ struct ByModel {
     /// lookup's miss asks the bindings by this list. Empty under every
     /// other document.
     asked: Box<[RequestMatch]>,
+    /// The walk of `asked` that answers a miss for a request
+    /// ([`Self::taker`]): the one that asks a request's estimated uncached
+    /// tokens where a binding asks them, and the one that reads neither of
+    /// the estimate's two facts under every other document
+    /// ([`Self::walked`]). Chosen once, where the table is made: a miss
+    /// calls through this word, as it called the walk by name, and tests
+    /// nothing.
+    walk: fn(&Self, &[Entry], &RequestFacts<'_>, Phase) -> Option<usize>,
     /// The decode profile of each pair binding where that profile reads
     /// a ring, in the document's order, under a document that states a
     /// request field ([`Engine::match_requests`]): `None` at every other
@@ -7684,6 +7692,7 @@ impl ByModel {
             places: ids.iter().map(|&(_, at)| at).collect(),
             patterns: patterns.into_iter().map(|(at, _)| at).collect(),
             asked: Box::default(),
+            walk: Self::walked::<false>,
             decode_rings: Box::default(),
             #[cfg(feature = "in-process")]
             decode_by_first: false,
