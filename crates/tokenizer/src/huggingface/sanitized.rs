@@ -283,6 +283,109 @@ impl Sanitized {
         }
     }
 
+    /// `value` with every special token its strings spell taken out, one that
+    /// neighbouring pieces spell together (see [`Self::glued`]) as well: the
+    /// request [`Self::marked`] marks, each of its spellings taken out once.
+    pub(super) fn unspelled(&self, value: &Value) -> Value {
+        match value {
+            Value::String(text) => Value::String(self.unspelled_text(text, &[])),
+            Value::Array(items) => {
+                // The part of each piece that a token spelled across
+                // neighbouring pieces covers.
+                let mut cuts = vec![Vec::new(); items.len()];
+                for glued in self.glued(items) {
+                    let (open, close) = (glued.open, glued.close);
+                    for (index, cut) in cuts.iter_mut().enumerate().take(close.0 + 1).skip(open.0) {
+                        let start = if index == open.0 { open.1 } else { 0 };
+                        let end = if index == close.0 {
+                            close.1
+                        } else {
+                            piece(&items[index]).map_or(0, str::len)
+                        };
+                        cut.push(start..end);
+                    }
+                }
+                Value::Array(
+                    items
+                        .iter()
+                        .zip(&cuts)
+                        .map(|(item, cuts)| self.unspelled_piece(item, cuts))
+                        .collect(),
+                )
+            }
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(key, item)| (self.unspelled_text(key, &[]), self.unspelled(item)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// [`Self::unspelled`] of an item of an array, with `cuts` taken out of
+    /// its piece as well.
+    fn unspelled_piece(&self, item: &Value, cuts: &[Range<usize>]) -> Value {
+        match item {
+            Value::String(text) => Value::String(self.unspelled_text(text, cuts)),
+            Value::Object(part) if !cuts.is_empty() => Value::Object(
+                part.iter()
+                    .map(|(key, value)| {
+                        let value = match value {
+                            Value::String(text) if key == "text" => {
+                                Value::String(self.unspelled_text(text, cuts))
+                            }
+                            other => self.unspelled(other),
+                        };
+                        (self.unspelled_text(key, &[]), value)
+                    })
+                    .collect(),
+            ),
+            other => self.unspelled(other),
+        }
+    }
+
+    /// `text` with every special token it spells and every range of `cuts`
+    /// taken out.
+    fn unspelled_text(&self, text: &str, cuts: &[Range<usize>]) -> String {
+        let mut cuts: Vec<Range<usize>> = self
+            .specials
+            .overlapping(text)
+            .into_iter()
+            .map(|(range, _)| range)
+            .chain(cuts.iter().cloned())
+            .collect();
+        if cuts.is_empty() {
+            return text.to_owned();
+        }
+        cuts.sort_unstable_by_key(|cut| cut.start);
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        for cut in cuts {
+            if cut.start > at {
+                out.push_str(&text[at..cut.start]);
+            }
+            at = at.max(cut.end);
+        }
+        out.push_str(&text[at..]);
+        out
+    }
+
+    /// Whether `prompt` holds no special token beyond the ones `other` holds,
+    /// each counted as often as it stands.
+    pub(super) fn specials_within(&self, prompt: &str, other: &str) -> bool {
+        let ids = |text: &str| {
+            let mut ids: Vec<u32> = self.specials.tokens(text).map(|(_, id)| id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let other = ids(other);
+        let mut rest = other.iter().peekable();
+        ids(prompt).into_iter().all(|id| {
+            while rest.next_if(|&&left| left < id).is_some() {}
+            rest.next_if(|&&left| left == id).is_some()
+        })
+    }
+
     /// The control tokens of `text`, the plain render of a request with its
     /// prefill from `prefill_at` on: every special token the matcher finds
     /// there but a spelling of the request, which is one inside the prefill
@@ -292,18 +395,29 @@ impl Sanitized {
     /// the request is left: the flat encode reads every special token as the
     /// template's then. [`Parted`] where `marked` without its marks is not
     /// that render (a mark cut through or altered) but for whitespace a trim
-    /// left beside a mark ([`Self::aligned`]): every special token of the
-    /// prompt reads as text then.
+    /// left beside a mark ([`Self::aligned`]), or where it keeps no mark
+    /// while the request spells one and `reached` answers that a spelling
+    /// stands in the prompt all the same: every special token of the prompt
+    /// reads as text then. `reached` is asked on that path alone.
     pub(super) fn controls(
         &self,
         text: &str,
         marked: Option<&str>,
         spelled: &[u32],
         prefill_at: usize,
+        reached: impl FnOnce() -> bool,
     ) -> Result<Option<Vec<Range<usize>>>, Parted> {
         let found = match marked {
             Some(marked) => {
                 let (unmarked, found) = Marks::of_process().unmark(marked).ok_or(Parted)?;
+                // A render that keeps no mark of a request that spells a
+                // special token tells none of its spellings from the
+                // template's own tokens: where a spelling reached the prompt
+                // all the same, the prompt reads without controls; where the
+                // template printed none, its tokens read as without a mark.
+                if found.is_empty() && !spelled.is_empty() && reached() {
+                    return Err(Parted);
+                }
                 if unmarked == text[..prefill_at] {
                     found
                 } else {
@@ -744,4 +858,23 @@ fn count_aligned_step() {
 #[cfg(test)]
 pub(super) fn aligned_steps() -> u64 {
     ALIGNED_STEPS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The renders of a request with its spellings taken out (see
+    /// `Sanitized::controls`) on this thread.
+    static UNSPELLED_RENDERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one render of a request with its spellings taken out on this thread.
+#[cfg(test)]
+pub(super) fn count_unspelled_render() {
+    UNSPELLED_RENDERS.with(|count| count.set(count.get() + 1));
+}
+
+/// The renders of a request with its spellings taken out on this thread so far.
+#[cfg(test)]
+pub(super) fn unspelled_renders() -> u64 {
+    UNSPELLED_RENDERS.with(std::cell::Cell::get)
 }

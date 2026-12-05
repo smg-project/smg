@@ -2548,7 +2548,7 @@ impl HuggingFaceTokenizer {
         let documents_spell = params.documents.is_some_and(spells);
         // The id of each spelling of the request, by its number.
         let mut spelled = Vec::new();
-        let (marked, (mut text, continued_final_message)) =
+        let (marked, reached, (mut text, continued_final_message)) =
             if messages_spell || tools_spell || documents_spell {
                 // Both renders take one seed for the `random` filter and one
                 // instant for `strftime_now`, so they differ by the marks alone.
@@ -2573,29 +2573,51 @@ impl HuggingFaceTokenizer {
                     prepared_tools: params.prepared_tools.filter(|_| tools.is_none()),
                     ..params
                 };
+                // The fields once more for the render of `reached` below (each
+                // a reference or a flag), as the plain render takes them.
+                let again = ChatTemplateParams { ..params };
                 // The plain render first: its error is the answer.
-                let (plain, marked) = match marked_messages {
-                    Some(marked_messages) => {
-                        let plain = draws_from(seed, || self.apply_jinja(messages, params))?;
-                        let marked_messages = Cow::Owned(marked_messages);
-                        (
-                            plain,
-                            draws_from(seed, || self.apply_jinja(marked_messages, marked_params)),
-                        )
-                    }
-                    None => {
-                        let plain = draws_from(seed, || {
-                            self.apply_jinja(Cow::Borrowed(&*messages), params)
-                        })?;
-                        (
-                            plain,
-                            draws_from(seed, || self.apply_jinja(messages, marked_params)),
-                        )
-                    }
+                let plain =
+                    draws_from(seed, || self.apply_jinja(Cow::Borrowed(&*messages), params))?;
+                let marked_messages = match marked_messages {
+                    Some(marked_messages) => Cow::Owned(marked_messages),
+                    None => Cow::Borrowed(&*messages),
                 };
-                (Some(marked.ok()), plain)
+                let marked = draws_from(seed, || self.apply_jinja(marked_messages, marked_params));
+                // Asked where the marked render keeps no mark (see
+                // `Sanitized::controls`): the request rendered once more with
+                // every spelling taken out, by the same seed and instant, and
+                // whether the prompt holds a special token that render lacks.
+                let reached = move |prompt: &str| {
+                    #[cfg(test)]
+                    sanitized::count_unspelled_render();
+                    let unspell = |values: &[serde_json::Value]| -> Vec<serde_json::Value> {
+                        values
+                            .iter()
+                            .map(|value| sanitized.unspelled(value))
+                            .collect()
+                    };
+                    let tools = again.tools.filter(|_| tools_spell).map(unspell);
+                    let documents = again.documents.filter(|_| documents_spell).map(unspell);
+                    let messages = if messages_spell {
+                        Cow::Owned(unspell(&messages[..]))
+                    } else {
+                        messages
+                    };
+                    let params = ChatTemplateParams {
+                        tools: tools.as_deref().or(again.tools),
+                        documents: documents.as_deref().or(again.documents),
+                        prepared_tools: again.prepared_tools.filter(|_| tools.is_none()),
+                        ..again
+                    };
+                    draws_from(seed, || self.apply_jinja(messages, params))
+                        .map_or(true, |(other, _)| {
+                            !sanitized.specials_within(prompt, &other)
+                        })
+                };
+                (Some(marked.ok()), Some(reached), plain)
             } else {
-                (None, self.apply_jinja(messages, params)?)
+                (None, None, self.apply_jinja(messages, params)?)
             };
         let prefill_at = text.len();
         if let Some(prefix) = assistant_prefix {
@@ -2605,9 +2627,13 @@ impl HuggingFaceTokenizer {
             Some(None) => Err(Parted),
             Some(Some((_, continued))) if *continued != continued_final_message => Err(Parted),
             Some(Some((marked, _))) => {
-                sanitized.controls(&text, Some(marked), &spelled, prefill_at)
+                sanitized.controls(&text, Some(marked), &spelled, prefill_at, || {
+                    reached.is_some_and(|reached| reached(&text[..prefill_at]))
+                })
             }
-            None if prefill_spells => sanitized.controls(&text, None, &spelled, prefill_at),
+            None if prefill_spells => {
+                sanitized.controls(&text, None, &spelled, prefill_at, || false)
+            }
             None => Ok(None),
         };
         // Where the renders part, no mark tells a spelling of the request from

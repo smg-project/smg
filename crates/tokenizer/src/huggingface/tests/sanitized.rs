@@ -8,7 +8,9 @@ use std::{cell::Cell, collections::HashMap, fs};
 use serde_json::json;
 use tempfile::TempDir;
 
-use super::super::sanitized::{aligned_steps, next_mark, seams_of, Found, MarkWalk};
+use super::super::sanitized::{
+    aligned_steps, next_mark, seams_of, unspelled_renders, Found, MarkWalk,
+};
 use crate::{
     chat_template::ChatTemplateParams,
     traits::{Decoder as _, Encoder as _, PromptEncoding, Tokenizer as _},
@@ -426,6 +428,62 @@ fn a_spelling_cut_in_one_copy_of_a_string_reads_as_text_beside_a_whole_copy() {
         assert!(!from_text);
         assert_eq!(ids, as_text(&on, read), "{template}");
     }
+}
+
+/// A request that spells a special token, under a template whose render
+/// keeps no mark of the spelling: the prompt reads as text.
+#[test]
+fn a_spelling_the_render_keeps_no_mark_of_reads_as_text() {
+    let on = checkpoint_of(
+        "{{ messages[0]['content'] | trim('0123456789abcdefghijklmnopqrstuvwxyz') }}",
+        Some(true),
+        false,
+        true,
+    );
+    let (text, ids, _) = render(&on, "<t>");
+    assert_eq!(text, "<t>");
+    assert_eq!(ids, as_text(&on, "<t>"));
+}
+
+/// A template token beside a spelling of the same token that the render
+/// keeps no mark of: the prompt holds that token once more than the render
+/// with the spelling taken out, so the prompt reads as text.
+#[test]
+fn a_template_token_beside_an_unmarked_spelling_of_it_reads_as_text() {
+    let on = checkpoint_of(
+        "<t>{{ messages[0]['content'] | trim('0123456789abcdefghijklmnopqrstuvwxyz') }}",
+        Some(true),
+        false,
+        true,
+    );
+    let (text, ids, _) = render(&on, "<t>");
+    assert_eq!(text, "<t><t>");
+    assert_eq!(ids, as_text(&on, "<t><t>"));
+}
+
+/// A request that spells a special token in a message the template does not
+/// print: the prompt holds no spelling, so the template's own token keeps its
+/// control id; one more render tells it, and none runs for a spelling the
+/// render keeps a mark of.
+#[test]
+fn a_spelling_the_template_does_not_print_leaves_its_tokens_controls() {
+    let on = checkpoint_of("<t>{{ messages[-1]['content'] }}", Some(true), false, true);
+    let unprinted = [
+        json!({"role": "user", "content": "<t>"}),
+        json!({"role": "assistant", "content": "x"}),
+    ];
+    let before = unspelled_renders();
+    let (text, ids, from_text) = encoded(&on, &unprinted, ChatTemplateParams::default());
+    assert_eq!(text, "<t>x");
+    assert!(from_text);
+    assert_eq!(specials(&ids), 1);
+    assert_eq!(unspelled_renders() - before, 1);
+    let printed = [
+        json!({"role": "user", "content": "x"}),
+        json!({"role": "assistant", "content": "<t>"}),
+    ];
+    encoded(&on, &printed, ChatTemplateParams::default());
+    assert_eq!(unspelled_renders() - before, 1);
 }
 
 /// A template that writes the text of the first message up to its first
