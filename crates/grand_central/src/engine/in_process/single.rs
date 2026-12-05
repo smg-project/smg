@@ -646,6 +646,8 @@ pub(super) fn noted(
 /// sixth is the first again, over the bare facts of a request that was
 /// not made ([`Unmade`]). A seventh is the fifth with the shadow of the
 /// binding found behind it (`ShadowByRequest`, in [`super::with_shadow`]).
+/// Any of them runs behind a step where its road states one
+/// ([`BehindStep`]).
 pub(super) trait WholeDecision {
     /// Whether a keyed request is answered by the rows its key names
     /// where they answer, ahead of this decision ([`keys::decide`]). Those
@@ -828,6 +830,96 @@ impl WholeDecision for Unmade {
         cx: &Constraints<'_>,
     ) -> Decision {
         records::decide(engine, records, workers, live, facts, cx)
+    }
+}
+
+/// What the road of a made single request states beside it of a step
+/// taken inside its whole decision: nothing ([`Unstepped`]), or the
+/// admission step of a request that its lines size by its estimate
+/// ([`SteppedBy`]). Each function of that road hands the word on, and the
+/// one that states the form wraps it ([`Self::whole`]). The word is a type
+/// of the road: under [`Unstepped`] each of those functions is the code
+/// it was, and holds no test of a step.
+pub(super) trait Stepped {
+    /// The form `W` as this word leaves it.
+    type Whole<W: WholeDecision>: WholeDecision;
+
+    /// The form the road's last function states, with the step in front.
+    fn whole<W: WholeDecision>(self, whole: W) -> Self::Whole<W>;
+}
+
+/// No step: the form stands as its road states it.
+pub(super) struct Unstepped;
+
+impl Stepped for Unstepped {
+    type Whole<W: WholeDecision> = W;
+
+    #[inline(always)]
+    fn whole<W: WholeDecision>(self, whole: W) -> W {
+        whole
+    }
+}
+
+/// A step taken where the whole decision is handed its rows: the function
+/// is asked with the facts the decision is made over and its constraints,
+/// and answers a decision in the whole decision's place, or none.
+pub(super) struct SteppedBy<F>(pub(super) F);
+
+impl<F> Stepped for SteppedBy<F>
+where
+    F: FnMut(&RequestFacts<'_>, &Constraints<'_>) -> Option<Decision>,
+{
+    type Whole<W: WholeDecision> = BehindStep<F, W>;
+
+    fn whole<W: WholeDecision>(self, whole: W) -> BehindStep<F, W> {
+        BehindStep {
+            step: self.0,
+            whole,
+        }
+    }
+}
+
+/// The form `W` behind a step ([`SteppedBy`]): the step is asked first,
+/// with the rows the request was named in its facts, and the form decides
+/// where the step answers nothing. So a request the step answers has no
+/// stage asked, and the naming around it stores nothing for it, as behind
+/// any decision with no pick.
+///
+/// No key's rows answer ahead ([`WholeDecision::KEYED`]): the keyed entry
+/// renews a pin it follows, and a request the step answers is to leave
+/// nothing but that answer. The form's own decision follows the pin
+/// behind the step. A retry takes no step, so the form says nothing of
+/// one.
+pub(super) struct BehindStep<F, W> {
+    step: F,
+    whole: W,
+}
+
+impl<F, W: WholeDecision> WholeDecision for BehindStep<F, W>
+where
+    F: FnMut(&RequestFacts<'_>, &Constraints<'_>) -> Option<Decision>,
+{
+    const KEYED: bool = false;
+    const BY_REQUEST: bool = W::BY_REQUEST;
+
+    #[inline(always)]
+    fn rows(&self) -> u16 {
+        self.whole.rows()
+    }
+
+    fn decide(
+        &mut self,
+        engine: &Engine,
+        records: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: &records::Live<'_>,
+        facts: &mut RequestFacts<'_>,
+        cx: &Constraints<'_>,
+    ) -> Decision {
+        if let Some(answer) = (self.step)(&*facts, cx) {
+            return answer;
+        }
+        self.whole.decide(engine, records, workers, live, facts, cx)
     }
 }
 

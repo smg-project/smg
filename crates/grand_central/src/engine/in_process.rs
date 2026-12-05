@@ -2325,7 +2325,8 @@ impl Loaded<'_, '_> {
         if self.document.asks_ahead && members.asks_ahead(spec, model, phase) {
             return signals::decide(self, request, members, maker, late, asker, loads, now, said);
         }
-        self.decide_with_loads(request, members, maker, late, loads, now, said)
+        let unstepped = single::Unstepped;
+        self.decide_with_loads(request, members, maker, late, loads, now, said, unstepped)
     }
 
     /// States the place `at` as the calling thread's word over the facts
@@ -2364,12 +2365,17 @@ impl Loaded<'_, '_> {
     /// made of, and hands its maker as a trait object
     /// ([`signals::decide`]). `late` is handed on with it
     /// ([`Self::decide_into`]).
+    ///
+    /// `stepped` is the road's word of a step taken inside the decision
+    /// ([`single::Stepped`]): the form stated here runs behind it. Every
+    /// caller but the hold's states none, and its copy of this function is
+    /// the code it was.
     #[inline]
     #[expect(
         clippy::too_many_arguments,
-        reason = "a made request, its list, its maker and the request its call made, the loads, the instant and the shadow's word"
+        reason = "a made request, its list, its maker and the request its call made, the loads, the instant, the shadow's word and the road's word of a step"
     )]
-    fn decide_with_loads(
+    fn decide_with_loads<S: single::Stepped>(
         self,
         request: &mut Request<'_>,
         members: &PoolMembers,
@@ -2378,6 +2384,7 @@ impl Loaded<'_, '_> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         said: &mut Option<Shadowed>,
+        stepped: S,
     ) -> super::decision::Decision {
         // Under a document that names a shadow or a canary the list's word
         // says whether this binding does. So it says which model's requests
@@ -2396,15 +2403,17 @@ impl Loaded<'_, '_> {
                     // engine's call made the request: one test here, and
                     // the statement stands out of line.
                     return match canary.ring_of_its_own().zip(late) {
-                        None => by_canary::decide(self, request, members, maker, late, loads, now),
+                        None => by_canary::decide(
+                            self, request, members, maker, late, loads, now, stepped,
+                        ),
                         Some((profile, made)) => by_canary::decide_apart(
-                            self, profile, made, request, members, maker, loads, now,
+                            self, profile, made, request, members, maker, loads, now, stepped,
                         ),
                     };
                 }
                 Second::Shadow(Some(binding)) | Second::Canary(_, Some(binding)) => {
                     let (decision, shadow) = with_shadow::decide(
-                        self, request, members, maker, late, loads, now, binding,
+                        self, request, members, maker, late, loads, now, binding, stepped,
                     );
                     *said = shadow;
                     return decision;
@@ -2420,7 +2429,7 @@ impl Loaded<'_, '_> {
             late,
             loads,
             now,
-            single::WithoutShadow,
+            stepped.whole(single::WithoutShadow),
         )
     }
 

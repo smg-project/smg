@@ -76,7 +76,12 @@ use std::{sync::Arc, time::Instant};
 
 use smg_worker::load::state::LoadSnapshot;
 
-use super::{admitted, binding_labels, hold, place::Made, Loaded, PoolMembers};
+use super::{
+    admitted, binding_labels, hold,
+    place::Made,
+    single::{Stepped, Unstepped},
+    Loaded, PoolMembers,
+};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -283,9 +288,13 @@ pub(super) fn decide<'a, 'k>(
                 }
             }
         }
-        return binding_labels::decide(own, request, members, maker, late, loads, now, said);
+        return binding_labels::decide(
+            own, request, members, maker, late, loads, now, said, Unstepped,
+        );
     }
-    lend(own, request, members, maker, late, loads, now, said)
+    lend(
+        own, request, members, maker, late, loads, now, said, Unstepped,
+    )
 }
 
 /// [`decide`] under a document that states a limit of tokens, for each ask
@@ -302,8 +311,9 @@ pub(super) fn decide<'a, 'k>(
 /// and, at the call's first ask, the judge and the hold, as under any
 /// admission. The word is kept behind the request's pick, under its seed:
 /// with its booking where the hold booked its part
-/// ([`hold::single_charged`]), or alone ([`hold::charged`]). The end of
-/// the request's lease trues the limits up by it.
+/// ([`hold::single_charged`]), or alone ([`hold::charged`]), as behind a
+/// booking of lines that read the tokens left to prefill. The end of the
+/// request's lease trues the limits up by it.
 ///
 /// A later ask of a call and a retry charge nothing and take the word
 /// made again, so the request is trued up at the end of whichever of its
@@ -340,7 +350,9 @@ fn decide_settling<'a>(
             );
         }
     }
-    let decision = binding_labels::decide(own, request, members, maker, late, loads, now, said);
+    let decision = binding_labels::decide(
+        own, request, members, maker, late, loads, now, said, Unstepped,
+    );
     hold::charged(own, &decision, Key::Seed(decision.trace().seed), word);
     decision
 }
@@ -365,13 +377,14 @@ fn decide_settling<'a>(
 /// so the copy's decision is no second caller of the decision a request
 /// with no cells takes: as one, it put that decision out of line for every
 /// request. In line at its two callers, each under its own name for the
-/// maker ([`Maker`]).
+/// maker ([`Maker`]). `stepped` is the road's word of a step, handed on
+/// with the copy ([`Stepped`]).
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the decision of a request with no cells takes, and the word its shadow said"
+    reason = "what the decision of a request with no cells takes, the word its shadow said and the road's word of a step"
 )]
-pub(super) fn lend<M: RequestMaker + ?Sized>(
+pub(super) fn lend<M: RequestMaker + ?Sized, S: Stepped>(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
     members: &PoolMembers,
@@ -380,6 +393,7 @@ pub(super) fn lend<M: RequestMaker + ?Sized>(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     said: &mut Option<Shadowed>,
+    stepped: S,
 ) -> Decision {
     let spec = &own.document.spec;
     let live = Live::at(spec.engine(), &own.clock, now, loads, None);
@@ -396,7 +410,8 @@ pub(super) fn lend<M: RequestMaker + ?Sized>(
     // copy: the word names the facts it was stated for, and the copy's
     // are others.
     let _lending = spec.engine().lend_on(&request.facts, &lent.facts);
-    let decision = own.decide_with_loads(&mut lent, members, maker, late, loads, now, said);
+    let decision =
+        own.decide_with_loads(&mut lent, members, maker, late, loads, now, said, stepped);
     hand_back(request, &lent);
     decision
 }

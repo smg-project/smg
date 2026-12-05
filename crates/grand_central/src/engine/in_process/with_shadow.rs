@@ -77,7 +77,7 @@ use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use super::{
     place::Made,
-    single::{self, WholeDecision},
+    single::{self, Stepped, WholeDecision},
     InProcess, Loaded, PoolMembers,
 };
 use crate::engine::{
@@ -328,13 +328,17 @@ impl InProcess {
 /// answer is the one the binding would give with no shadow, and the word
 /// is counted by that binding's position.
 ///
+/// `stepped` is the road's word of a step ([`Stepped`]): each form stated
+/// here runs behind it, and a request the step answers has no shadow
+/// decision, as one refused ahead of the whole decision has none.
+///
 /// Out of line, as [`issued`] is.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the whole decision takes, and the binding's shadow"
+    reason = "what the whole decision takes, the binding's shadow and the road's word of a step"
 )]
-pub(super) fn decide(
+pub(super) fn decide<S: Stepped>(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
     members: &PoolMembers,
@@ -343,6 +347,7 @@ pub(super) fn decide(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     binding: (u32, ShadowRows),
+    stepped: S,
 ) -> (Decision, Option<Shadowed>) {
     let spec = &own.document.spec;
     // One test tells the three words of a model whose requests ask by the
@@ -355,25 +360,28 @@ pub(super) fn decide(
         if binding.0 == Engine::BY_REQUEST.0 {
             // The word says a binding of the phase reads holders: the
             // request's own profile is all that is asked.
-            let whole = single::ByRequest(engine.reads_holders_itself(&request.facts));
+            let own_rows = engine.reads_holders_itself(&request.facts);
+            let whole = stepped.whole(single::ByRequest(own_rows));
             let decision = single::decide(own, request, members, maker, late, loads, now, whole);
             return (decision, None);
         }
         let rows = engine.names_holders(&request.facts);
         if binding.0 == Engine::SHADOW_BY_REQUEST.0 {
-            return by_request(own, request, members, maker, late, loads, now, rows);
+            return by_request(
+                own, request, members, maker, late, loads, now, rows, stepped,
+            );
         }
-        let whole = single::SecondByRequest(rows);
+        let whole = stepped.whole(single::SecondByRequest(rows));
         let decision = single::decide(own, request, members, maker, late, loads, now, whole);
         return (decision, None);
     }
     let mut outcome = Shadow::NotDue;
     let lends = |shadow| maker.shadow_ring(spec, shadow);
-    let whole = WithShadow {
+    let whole = stepped.whole(WithShadow {
         binding: (binding.0, binding.1, &lends),
         host_named: request.facts.named.is_some(),
         outcome: &mut outcome,
-    };
+    });
     let decision = single::decide(own, request, members, maker, late, loads, now, whole);
     (decision, said_by(own, outcome))
 }
@@ -409,9 +417,9 @@ fn said_by(own: Loaded<'_, '_>, outcome: Shadow) -> Option<Shadowed> {
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the whole decision takes, and the request's own word of its holders"
+    reason = "what the whole decision takes, the request's own word of its holders and the road's word of a step"
 )]
-fn by_request(
+fn by_request<S: Stepped>(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
     members: &PoolMembers,
@@ -420,15 +428,16 @@ fn by_request(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     rows: u16,
+    stepped: S,
 ) -> (Decision, Option<Shadowed>) {
     let spec = &own.document.spec;
     let mut outcome = Shadow::NotDue;
     let lends = |shadow| maker.shadow_ring(spec, shadow);
-    let whole = ShadowByRequest {
+    let whole = stepped.whole(ShadowByRequest {
         rows,
         lends: &lends,
         outcome: &mut outcome,
-    };
+    });
     let decision = single::decide(own, request, members, maker, late, loads, now, whole);
     (decision, said_by(own, outcome))
 }

@@ -33,7 +33,9 @@ use std::{cell::Cell, sync::Arc, time::Instant};
 
 use smg_worker::load::state::LoadSnapshot;
 
-use super::{lists::LentList, place::Made, signals, single, InProcess, Loaded, PoolMembers};
+use super::{
+    lists::LentList, place::Made, signals, single, single::Stepped, InProcess, Loaded, PoolMembers,
+};
 use crate::engine::{
     decision::{Decision, ShedReason, BINDING_LABELS},
     decision_engine::{Request, RequestMaker},
@@ -86,12 +88,16 @@ thread_local! {
 /// `maker` is the request's own, handed on with the request or its copy
 /// and taken as a trait object by the trait's own name
 /// ([`signals::Maker`]). `late` is handed on with it.
+///
+/// `stepped` is the road's word of a step taken inside the decision
+/// ([`Stepped`]), handed on to the function that states the decision's
+/// form.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the decision of a made single request takes, and the word its shadow said"
+    reason = "what the decision of a made single request takes, the word its shadow said and the road's word of a step"
 )]
-pub(super) fn decide<'a>(
+pub(super) fn decide<'a, S: Stepped>(
     own: Loaded<'_, '_>,
     request: &mut Request<'a>,
     members: &'a PoolMembers,
@@ -100,6 +106,7 @@ pub(super) fn decide<'a>(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     said: &mut Option<Shadowed>,
+    stepped: S,
 ) -> Decision {
     let spec = &own.document.spec;
     let (mask, at) = spec.engine().labels_lent(&request.facts);
@@ -108,8 +115,12 @@ pub(super) fn decide<'a>(
         // document whose lookup the word spares, its decision takes the
         // binding found here.
         return match at {
-            Some(at) => lent(own, request, at, members, maker, late, loads, now, said),
-            None => behind(own, request, members, maker, late, loads, now, said),
+            Some(at) => lent(
+                own, request, at, members, maker, late, loads, now, said, stepped,
+            ),
+            None => behind(
+                own, request, members, maker, late, loads, now, said, stepped,
+            ),
         };
     }
     let records = members.records(spec, &own.clock);
@@ -122,8 +133,12 @@ pub(super) fn decide<'a>(
         }
         request.constraints.places = Some(cut);
         let decision = match at {
-            Some(at) => lent(own, request, at, members, maker, late, loads, now, said),
-            None => behind(own, request, members, maker, late, loads, now, said),
+            Some(at) => lent(
+                own, request, at, members, maker, late, loads, now, said, stepped,
+            ),
+            None => behind(
+                own, request, members, maker, late, loads, now, said, stepped,
+            ),
         };
         request.constraints.places = None;
         return decision;
@@ -143,8 +158,12 @@ pub(super) fn decide<'a>(
             ..*request
         };
         let decision = match at {
-            Some(at) => lent(own, &mut held, at, members, maker, late, loads, now, said),
-            None => behind(own, &mut held, members, maker, late, loads, now, said),
+            Some(at) => lent(
+                own, &mut held, at, members, maker, late, loads, now, said, stepped,
+            ),
+            None => behind(
+                own, &mut held, members, maker, late, loads, now, said, stepped,
+            ),
         };
         signals::hand_back(request, &held);
         decision
@@ -187,9 +206,9 @@ fn names_the_shed(request: &Request<'_>, members: &PoolMembers) -> bool {
 /// decision.
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the decision behind the road takes, and the place of the request's binding"
+    reason = "what the decision behind the road takes, the place of the request's binding and the road's word of a step"
 )]
-fn lent(
+fn lent<S: Stepped>(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
     at: usize,
@@ -199,9 +218,12 @@ fn lent(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     said: &mut Option<Shadowed>,
+    stepped: S,
 ) -> Decision {
     let _lending = own.document.spec.engine().lend_binding(&request.facts, at);
-    behind(own, request, members, maker, late, loads, now, said)
+    behind(
+        own, request, members, maker, late, loads, now, said, stepped,
+    )
 }
 
 /// The decision behind the labels' road, of the request as it now stands.
@@ -215,9 +237,9 @@ fn lent(
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the decision of a made single request takes, and the word its shadow said"
+    reason = "what the decision of a made single request takes, the word its shadow said and the road's word of a step"
 )]
-fn behind(
+fn behind<S: Stepped>(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
     members: &PoolMembers,
@@ -226,13 +248,16 @@ fn behind(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     said: &mut Option<Shadowed>,
+    stepped: S,
 ) -> Decision {
     let spec = &own.document.spec;
     let (model, phase) = (request.facts.model, request.facts.phase);
     if own.document.signals && members.reads_signal(spec, model, phase) {
-        return with_cells(own, request, members, maker, late, loads, now, said);
+        return with_cells(
+            own, request, members, maker, late, loads, now, said, stepped,
+        );
     }
-    own.decide_with_loads(request, members, maker, late, loads, now, said)
+    own.decide_with_loads(request, members, maker, late, loads, now, said, stepped)
 }
 
 /// [`behind`] for a request whose profile reads a named signal: the copy
@@ -242,9 +267,9 @@ fn behind(
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the decision of a made single request takes, and the word its shadow said"
+    reason = "what the decision of a made single request takes, the word its shadow said and the road's word of a step"
 )]
-fn with_cells(
+fn with_cells<S: Stepped>(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
     members: &PoolMembers,
@@ -253,8 +278,11 @@ fn with_cells(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     said: &mut Option<Shadowed>,
+    stepped: S,
 ) -> Decision {
-    signals::lend(own, request, members, maker, late, loads, now, said)
+    signals::lend(
+        own, request, members, maker, late, loads, now, said, stepped,
+    )
 }
 
 impl InProcess {

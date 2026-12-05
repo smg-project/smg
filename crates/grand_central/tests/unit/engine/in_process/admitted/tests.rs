@@ -1295,3 +1295,44 @@ fn a_rule_that_refuses_a_pick_beside_an_admission_is_answered_by_a_leased_decisi
     placement.sent(Side::Single);
     assert_eq!(lines_of(engine), [(1.0, 400.0, 4)], "the one send");
 }
+
+/// A line that reads the tokens left to prefill holds the send that a
+/// placement owes under no lease, by its worker, as a line of whole sends
+/// does. The place one pick decides states no holding, so its send counts
+/// its whole prompt, and so does the dispatch of the request that the
+/// admission's own binding leases.
+#[test]
+fn a_send_owed_under_no_lease_is_in_a_line_of_the_tokens_left_to_prefill() {
+    use crate::engine::Prompt;
+    // Two workers of 4,096 tokens each: the line's limit is 8,192.
+    let lines = json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 4096 }]);
+    let document = beside_a_plain_model(admitting(stock("round_robin"), 1, lines));
+    let engine = hosted(&document);
+    assert!(engine.loaded().document.owes_sends_unadmitted);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = || WorkerLists::Single(members.lent());
+    let ids = [7_u32; 300];
+    let prompt = Prompt {
+        tokens: Some(&ids),
+        ..Prompt::NONE
+    };
+    let plain = PlaceRequest {
+        prompt,
+        ..PlaceRequest::of("plain", lists())
+    };
+    let mut owed = engine.place(&plain).expect("a placement");
+    assert!(owed.owes_events(), "a send is owed");
+    // A request of the held band is judged: its list staffs the lines.
+    let held = PlaceRequest {
+        prompt,
+        ..request(-100, 0, lists())
+    };
+    let mut judged = engine.place(&held).expect("a placement");
+    assert_eq!(counted(engine, Some(-100)), (1, 0), "sized whole, it fits");
+    assert_eq!(lines_of(engine), [(0.0, 8192.0, 2)]);
+    owed.sent(Side::Single);
+    assert_eq!(lines_of(engine), [(300.0, 8192.0, 2)], "by its worker");
+    judged.sent(Side::Single);
+    assert_eq!(lines_of(engine), [(600.0, 8192.0, 2)], "a dispatch too");
+}

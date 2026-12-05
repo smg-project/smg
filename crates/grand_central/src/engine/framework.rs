@@ -9090,11 +9090,12 @@ impl Engine {
     /// reader built new and a reader kept read one set of entries, a rank
     /// that either engine first hears of behind this call stands once,
     /// and the end of a send finds the row that counted it, whichever
-    /// engine was told the send. A line's count that finds none goes on
-    /// under another report delay: with the standing count its line
-    /// read, where the push leaves that one behind or the count that
-    /// would go on with it is read by no line ([`Self::lines_first`]),
-    /// else with a standing count left behind ([`Self::keep_left`]). A
+    /// engine was told the send. A line's count of whole sends that
+    /// finds none goes on under another report delay: with the standing
+    /// count its line read, where the push leaves that one behind or
+    /// the count that would go on with it is read by no line
+    /// ([`Self::lines_first`]), else with a standing count left behind
+    /// ([`Self::keep_left`]). A
     /// line's count whose line read a count that a second line's count
     /// holds takes a copy of it, and is told each later word
     /// ([`Self::copy_before`]). A count that gives its standing
@@ -9230,9 +9231,11 @@ impl Engine {
     /// under no time limit, as [`Self::keep_left`] asks of a pair. The
     /// standing count is the one the line read: that of the standing
     /// document's line under the same admission's name, on the same
-    /// pool ([`Self::read_before`]). No profile's name is asked: a
-    /// line's count is whole, and no profile reads it where the line's
-    /// own profile credits a send's remainder. A line that the standing
+    /// pool ([`Self::read_before`]). No profile's name is asked: the
+    /// count a line reads here counts each send whole, and no profile
+    /// reads it where the line's own profile credits a send's remainder.
+    /// The count of a line's own term credits one too, and takes no
+    /// part in this walk. A line that the standing
     /// document did not state read none, and takes none here. A count
     /// that a line reads gives nothing up: of two lines on one count,
     /// the line whose delay changed takes a copy, and is told each

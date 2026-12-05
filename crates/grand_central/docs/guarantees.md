@@ -994,6 +994,12 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - Where a second line's tally holds the one its line read, the line's tally takes a copy of it.
   The standing tally hands that copy each later send and end that a request decided under the spec before tells it, so the line reads on.
 
+- The tally that an admission's line of `sent.uncached_tokens` reads is no such tally: it credits a send's remainder.
+  Under settings that no standing tally has it is built new and takes a copy.
+
+- Under no `sent_ttl_ms` that line reads the copy as ended: the term starts with no send.
+  Under `sent_ttl_ms` it reads each send of the copy to that limit, at the size the copied tally gave it: whole, where that tally counts whole.
+
 - A send that every standing tally has released is in no copy.
   A tally starts empty where no tally stands.
 

@@ -124,7 +124,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
 
 - Under a hash index a single request decided inside a placement map its host lends states nothing.
-  Under `spill.uncached_credit` its pick of a worker the request's head names states the head in tokens (`OverlapSource::Map`).
+  Under `spill.uncached_credit`, or an admission's line of `sent.uncached_tokens`, its pick of a worker the request's head names states the head in tokens (`OverlapSource::Map`).
   A host observes no cache series from that source.
 
 - The word on the prefix margin stays `false`.

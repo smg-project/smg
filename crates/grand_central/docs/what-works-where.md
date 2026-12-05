@@ -54,6 +54,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | An [admission](policy-spec.md#admissions) under `log-only` | Yes | Yes | Yes | Yes |
 | An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
 | An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | No: the controller refuses the spec | No: it refuses the spec | `holding_requests` |
+| An admission's line of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Not yet proved | No | No | Yes |
 | A rate limit, `log-only` or `enforce` | Yes | Yes under `enforce`. Not yet proved under `log-only` | Yes | Yes |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
 | An [audit](guarantees.md#an-audit) of a whole spec | No | The controller runs it | Yes | No |

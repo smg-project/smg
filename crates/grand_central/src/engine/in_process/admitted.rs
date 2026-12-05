@@ -322,7 +322,13 @@ pub(super) fn judge<'m, const N: usize>(
     now: Instant,
 ) -> Option<&'m Arc<Lines>> {
     let lines = held_by(own, facts, pools, loads, now)?;
-    if lines.hold().keeps() {
+    // Lines that read the tokens left to prefill size a single request by
+    // its estimate, which its decision's naming makes: the hold's road
+    // judges it there, under an admission that keeps no booking too. A
+    // request of more lists has no estimate. A binding of the `single`
+    // plan that covers its phase asks it of such lines all the same, ahead
+    // of its decline, and the step counts it at its whole prompt.
+    if lines.hold().keeps() || (N == 1 && lines.sized()) {
         return Some(lines);
     }
     let booked_on = road::<N>();

@@ -330,15 +330,24 @@ impl Engine {
         // The holding is read ahead of the loop. A document whose
         // tallies take a send whole hands each count a constant zero
         // there, so its road holds no instruction of a remainder.
+        //
+        // The lines take the send by the holding too, where the tallies
+        // do: a line may read the tokens left to prefill. Each word states
+        // the lines' part itself, so the other word's send runs no test of
+        // a holding.
         let since = since_decision_micros;
         if self.tells == Tells::LinesHolding {
-            let told = (self.generation, stated.holding());
+            let held = stated.holding();
+            let told = (self.generation, held);
             for credit in &self.sent_credits {
                 if credit.ahead(lease) {
                     credit.dispatched_from::<true>(told, lease, target, side, since, present);
                 } else {
                     credit.dispatched_from::<false>(told, lease, target, side, since, present);
                 }
+            }
+            if let Some(admitted) = &self.admitted {
+                Self::lines_take(admitted, lease, target, side, stated, Some(held));
             }
         } else {
             let told = (self.generation, 0);
@@ -349,9 +358,9 @@ impl Engine {
                     credit.dispatched_from::<false>(told, lease, target, side, since, present);
                 }
             }
-        }
-        if let Some(admitted) = &self.admitted {
-            Self::lines_take(admitted, lease, target, side, stated);
+            if let Some(admitted) = &self.admitted {
+                Self::lines_take(admitted, lease, target, side, stated, None);
+            }
         }
     }
 
@@ -370,13 +379,23 @@ impl Engine {
         target: &Target,
         side: Side,
         stated: &impl Stated,
+        held: Option<u32>,
     ) {
         let (worker, rank) = counted_on(target, side);
         let part = super::admission::Part {
-            requests: 1,
             tokens: lease.prompt_size(),
+            uncached: 0,
         };
-        admitted.sent(worker, rank, part);
+        match held {
+            // A decode's send counts whole in every count: a decode
+            // worker prefills nothing. Lines that read no tokens left to
+            // prefill take the send whole, behind one test.
+            Some(held) if admitted.sized() => {
+                let held = if side == Side::Decode { 0 } else { held };
+                admitted.sent_left(worker, rank, part, held);
+            }
+            _ => admitted.sent(worker, rank, part),
+        }
         if let Some(key) = stated.booked() {
             admitted.unbook(key, pool_of(side));
         }
@@ -433,7 +452,8 @@ impl Engine {
         stated: &impl Stated,
     ) {
         admitted.dispatched_untold(lease, target, side, since_decision_micros, present);
-        Self::lines_take(admitted, lease, target, side, stated);
+        // The admissions' own count takes the send whole: so do the lines.
+        Self::lines_take(admitted, lease, target, side, stated, Some(0));
     }
 
     /// The last step of a push, ahead of the store that puts this
@@ -625,13 +645,30 @@ impl Engine {
         for credit in &self.sent_credits {
             credit.sent_from(self.generation, sent, present, holding);
         }
+        if holding {
+            // By the share the send states, as each tally took it.
+            self.lines_sent(sent, Some(sent.held()));
+        } else {
+            self.lines_sent(sent, None);
+        }
+    }
+
+    /// The lines' part of a send that no lease states
+    /// ([`Self::sent_admitted`]), in line at each of its two words: a send
+    /// with no word of a holding runs no test of one.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn lines_sent(&self, sent: RankSend, held: Option<u32>) {
         if let Some(admitted) = &self.admitted {
             let ((worker, rank), tokens) = sent.counted();
             let part = super::admission::Part {
-                requests: 1,
                 tokens,
+                uncached: 0,
             };
-            admitted.sent(worker, rank, part);
+            match held {
+                Some(held) if admitted.sized() => admitted.sent_left(worker, rank, part, held),
+                _ => admitted.sent(worker, rank, part),
+            }
         }
     }
 

@@ -95,8 +95,9 @@ use std::{
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
-    admitted, binding_labels,
+    admitted, binding_labels, overlap,
     place::{first_ask, Made, Ticket},
+    single,
     tickets::{self, Asked},
     Loaded, PoolMembers,
 };
@@ -106,11 +107,14 @@ use crate::{
         decision_engine::{DecideOutcome, Request, RequestMaker},
         explain::shadow::Shadowed,
         framework::{
-            admission::{booked::Key, Judged, Lines, Part, DECODES, ENCODERS, FIRST},
+            admission::{
+                booked::{Booked, Key, Left},
+                Judged, Lines, Part, DECODES, ENCODERS, FIRST,
+            },
             limits::Charged,
         },
         lease_events,
-        view::RequestFacts,
+        view::{Constraints, RequestFacts},
     },
     store::GatewayId,
     tracking::lease::{Lease, LeaseId, Side},
@@ -365,8 +369,10 @@ impl Booking<'_> {
 /// request that is shed or takes a ticket keeps its charge, and no lease
 /// tells its end. A key that keeps a word already keeps its own.
 ///
-/// For a request that books no part: one that does keeps the word with
-/// its booking ([`Booking::keep_charged`]).
+/// For a request that books no part, and for one of lines that read the
+/// tokens left to prefill, whose road keeps its booking itself
+/// ([`single_charged`]). Any other keeps the word with its booking
+/// ([`Booking::keep_charged`]).
 ///
 /// [`Admitted::charged`]: crate::engine::framework::admission::Admitted::charged
 /// [`Admitted::settled`]: crate::engine::framework::admission::Admitted::settled
@@ -469,6 +475,15 @@ pub(super) fn keep_pair_charged(
 /// instruction of that judgment. The road through the file of tickets is
 /// out of line ([`filed`]).
 ///
+/// The request has no estimate of the tokens it leaves to prefill. Lines
+/// that read them ([`Lines::sized`]) count it at its whole prompt
+/// ([`Lines::left`]), so what its booking moves in, its end moves out. A
+/// pair, or a request with an item, that a binding of the `single` plan
+/// covers is asked of such lines ahead of its decline. A single request
+/// of such lines takes the step with its estimate ([`single_sized`]). A
+/// caller that read the lines' word ahead of the step reads it once: the
+/// step is in line there.
+///
 /// [`Hold::keeps`]: crate::engine::framework::admission::Hold::keeps
 #[inline(always)]
 #[expect(
@@ -485,10 +500,41 @@ pub(super) fn step<'m>(
     now: Instant,
     keeps: bool,
 ) -> Step<'m> {
+    let left = lines.sized().then(|| lines.left(facts.prompt_size(), 0));
+    step_as(own, lines, facts, road, late, asker, now, keeps, left)
+}
+
+/// The one body of the step ([`step`]). `left` is the lines' second word
+/// ([`Lines::sized`]), read by the caller as the first is: under lines
+/// that read the tokens left to prefill, the request's estimate of them
+/// ([`estimate`]) or its whole prompt where it has none ([`step`]), and
+/// none under any other lines. In line at each caller, with both words
+/// settled there.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the step reads of a request: its lines, its pools, its call's request, its host's word of the asker and the lines' own two words"
+)]
+fn step_as<'m>(
+    own: Loaded<'_, '_>,
+    lines: &'m Arc<Lines>,
+    facts: &RequestFacts<'_>,
+    road: u8,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+    keeps: bool,
+    left: Option<u32>,
+) -> Step<'m> {
     debug_assert_eq!(
         keeps,
         lines.hold().keeps(),
         "the caller read the lines' word"
+    );
+    debug_assert_eq!(
+        left.is_some(),
+        lines.sized(),
+        "the caller read the lines' second word"
     );
     if facts.attempt != 0 || !first_ask(late) {
         return Step::Go;
@@ -503,16 +549,23 @@ pub(super) fn step<'m>(
         None => late.and_then(Made::ticket).map(|ticket| ticket.id),
     }
     .filter(|_| enforce);
-    let part = Part::of(facts);
+    let part = Part {
+        uncached: left.unwrap_or(0),
+        ..Part::of(facts)
+    };
     // The pools its part books, of those of its road: no request books on
     // a line of the encoders.
     let booked_on = road & (FIRST | DECODES);
     // No line is crossed and no ticket waits: the request books its part
     // where it fits, and takes no lock. An admission that keeps no booking
-    // is judged by the booking's own rule, and writes no sum.
+    // is judged by the booking's own rule, and writes no sum. Lines that
+    // read the tokens left to prefill book by a body of their own.
     if ticket.is_none() && lines.open() {
-        let booked = keeps && lines.book(part, booked_on);
-        if booked || (!keeps && lines.fits(part, booked_on)) {
+        let (booked, fits) = match left {
+            Some(_) => judged(lines, Left(part), booked_on, keeps),
+            None => judged(lines, part, booked_on, keeps),
+        };
+        if fits {
             return passed(lines, facts, true, booked.then_some((part, booked_on)));
         }
     }
@@ -536,6 +589,18 @@ pub(super) fn step<'m>(
         return passed(lines, facts, true, None);
     }
     filed(own, lines, facts, (part, booked_on), late, asker, now)
+}
+
+/// The step's judgment of `part` on the lines of `pools`: whether it
+/// stands booked, and whether it passes. An admission that keeps a
+/// booking books the part where it fits ([`Lines::book`]). One that keeps
+/// none judges it by the same rule and books nothing ([`Lines::fits`]).
+/// The part's type is its lines' word of the tokens left to prefill
+/// ([`Booked`]), so each kind of lines has a body of its own.
+#[inline(always)]
+fn judged(lines: &Lines, part: impl Booked, pools: u8, keeps: bool) -> (bool, bool) {
+    let booked = keeps && lines.book(part, pools);
+    (booked, booked || (!keeps && lines.fits(part, pools)))
 }
 
 /// The step's answer to a request that passes: `booked` is the part that
@@ -719,6 +784,11 @@ fn filed<'m>(
 /// none the request is a host's own: the ticket is the one its placing
 /// call carries ([`Asker::own`]).
 ///
+/// Lines that read the tokens left to prefill size the request by its
+/// estimate, which its decision's naming makes: such a request takes its
+/// step inside that decision ([`single_sized`]), under either kind of
+/// admission. One read of the lines' word says so.
+///
 /// Out of line and cold, behind the judge's answer: a request no admission
 /// holds runs none of it.
 #[cold]
@@ -739,12 +809,20 @@ pub(super) fn single<'a>(
     now: Instant,
     said: &mut Option<Shadowed>,
 ) -> Decision {
+    if lines.sized() {
+        return single_sized(
+            own, lines, request, members, maker, late, asker, loads, now, said,
+        );
+    }
     let booking = match step(own, lines, &request.facts, FIRST, late, asker, now, true) {
         Step::Go => None,
         Step::Answer(decision) => return decision,
         Step::Booked(booking) => Some(booking),
     };
-    let mut decision = binding_labels::decide(own, request, members, maker, late, loads, now, said);
+    let unstepped = single::Unstepped;
+    let mut decision = binding_labels::decide(
+        own, request, members, maker, late, loads, now, said, unstepped,
+    );
     if let Some(booking) = booking {
         let key = Key::Seed(decision.trace().seed);
         booking.keep(own, FIRST, key, &mut decision);
@@ -752,13 +830,122 @@ pub(super) fn single<'a>(
     decision
 }
 
-/// [`single`] under a document that states a limit of tokens: what the
+/// The tokens of its prompt that `lines` take a request to leave to
+/// prefill, ahead of its pick: its prompt's tokens less what its deepest
+/// holder holds of them ([`overlap::deepest`]), by the rule and under the
+/// floor of the count that the lines' own term reads ([`Lines::left`]).
+/// `facts` are the request's as its decision is made over them, with the
+/// rows its binding's profile named, and `cx` its constraints, which
+/// state the workers it can go to.
+///
+/// The whole prompt where no estimate is to be had: the facts name no
+/// holder among those workers, or the request's own profile reads none,
+/// so that its pick states no holding and its send counts whole.
+fn estimate(
+    own: Loaded<'_, '_>,
+    lines: &Lines,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> u32 {
+    let spec = &own.document.spec;
+    let stated = facts.prompt_size();
+    let reads = spec
+        .engine()
+        .profile_reads_affinity(facts.model, facts.phase);
+    let held = if reads {
+        let blocks = facts.blocks(spec.block_size());
+        let deepest = overlap::deepest(facts.feed(), cx.places, blocks);
+        deepest.share().held_of(stated)
+    } else {
+        0
+    };
+    lines.left(stated, held)
+}
+
+/// [`single()`] under lines that read the tokens left to prefill
+/// ([`Lines::sized`]), of an admission that keeps a booking or of one that
+/// keeps none. The request's part is one request and its estimate
+/// ([`estimate`]), so its step is taken where its decision is handed the
+/// rows its binding's profile named: the road is stated the step
+/// ([`single::SteppedBy`]), and the form that decides runs behind it. A
+/// request the step answers has no stage asked, and its naming stores
+/// nothing: it leaves its ticket or its refusal, and its count.
+///
+/// The step is taken once ([`once`]). A decision that reaches no naming,
+/// which declines the request ahead of its rows, takes the step behind it
+/// at the whole prompt, so every first ask is judged and counted once. A
+/// request that is owed no step is decided as ever ([`step`]).
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision of a made single request takes, its lines, its host's word of the step and the word its shadow said"
+)]
+fn single_sized<'a>(
+    own: Loaded<'_, '_>,
+    lines: &Arc<Lines>,
+    request: &mut Request<'a>,
+    members: &'a PoolMembers,
+    maker: &dyn RequestMaker,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Shadowed>,
+) -> Decision {
+    if request.facts.attempt != 0 || !first_ask(late) {
+        let unstepped = single::Unstepped;
+        return binding_labels::decide(
+            own, request, members, maker, late, loads, now, said, unstepped,
+        );
+    }
+    let keeps = lines.hold().keeps();
+    let take = |facts: &RequestFacts<'_>, left: u32| {
+        let left = Some(left);
+        step_as(own, lines, facts, FIRST, late, asker, now, keeps, left)
+    };
+    let mut taken = None;
+    let stepped = single::SteppedBy(|facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
+        once(&mut taken, || take(facts, estimate(own, lines, facts, cx)))
+    });
+    let mut decision = binding_labels::decide(
+        own, request, members, maker, late, loads, now, said, stepped,
+    );
+    let facts = &request.facts;
+    match taken.unwrap_or_else(|| take(facts, lines.left(facts.prompt_size(), 0))) {
+        Step::Answer(answer) => answer,
+        Step::Booked(booking) => {
+            let key = Key::Seed(decision.trace().seed);
+            booking.keep(own, FIRST, key, &mut decision);
+            decision
+        }
+        Step::Go => decision,
+    }
+}
+
+/// What a decision's form is answered at its step ([`single::SteppedBy`]):
+/// `take` makes the step at the form's first ask and `taken` keeps it, so
+/// a form asked again reads the first answer, with nothing judged or
+/// counted a second time. None where the step lets the request go on.
+fn once<'m>(taken: &mut Option<Step<'m>>, take: impl FnOnce() -> Step<'m>) -> Option<Decision> {
+    match taken.get_or_insert_with(take) {
+        Step::Answer(answer) => Some(*answer),
+        Step::Go | Step::Booked(_) => None,
+    }
+}
+
+/// [`single()`] under a document that states a limit of tokens: what the
 /// limits charged the request, `word`, is kept behind the same pick, with
 /// its booking ([`Booking::keep_charged`]) or alone ([`charged`]). The
 /// request is a host's own: it hands the step no asker.
 ///
+/// Lines that read the tokens left to prefill take the request's step
+/// inside its decision ([`single_sized`]), which keeps its booking
+/// itself. The word is then kept alone behind that decision, under the
+/// same key ([`charged`]).
+///
 /// A function of its own, out of line: a document that states no limit of
-/// tokens runs none of it, and runs [`single`] as it stood.
+/// tokens runs none of it, and runs [`single()`] as it stood.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -776,12 +963,22 @@ pub(super) fn single_charged<'a>(
     said: &mut Option<Shadowed>,
     word: Charged,
 ) -> Decision {
+    if lines.sized() {
+        let decision = single_sized(
+            own, lines, request, members, maker, late, None, loads, now, said,
+        );
+        charged(own, &decision, Key::Seed(decision.trace().seed), word);
+        return decision;
+    }
     let booking = match step(own, lines, &request.facts, FIRST, late, None, now, true) {
         Step::Go => None,
         Step::Answer(decision) => return decision,
         Step::Booked(booking) => Some(booking),
     };
-    let mut decision = binding_labels::decide(own, request, members, maker, late, loads, now, said);
+    let unstepped = single::Unstepped;
+    let mut decision = binding_labels::decide(
+        own, request, members, maker, late, loads, now, said, unstepped,
+    );
     let key = Key::Seed(decision.trace().seed);
     match booking {
         Some(booking) => booking.keep_charged(own, FIRST, key, &mut decision, word),

@@ -46,6 +46,8 @@ fn admitted_over(pool: usize) -> (Admitted, Arc<Lines>) {
         reopen: 0.5,
         sent: None,
         untold: None,
+        uncached: 0.0,
+        left: None,
         signals: Box::default(),
         capacity: None,
     };

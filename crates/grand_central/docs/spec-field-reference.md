@@ -169,6 +169,9 @@ The `least-cost` weight is at most 1e15.
 | `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free. |
 | `reopen` | number | Above 0, at most 1 | `0.9` | The share of the limit at which a crossed line clears. |
 
+One value name of `used` is a line's own: `sent.uncached_tokens`, on the `single` side in a host's own process.
+Every other line refuses it.
+
 ### `admissions.<name>.limits[]`
 
 | Field | Type | Bounds | Default | Meaning |

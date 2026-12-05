@@ -445,3 +445,46 @@ fn a_line_that_counts_sends_builds_the_admissions_own_count_of_them() {
     let pair = admitting(presets.expect("the pair presets"), sides);
     assert_eq!(own_counts(&keeps(pair, 0)), 2, "one count a pool");
 }
+
+/// A line that names the tokens left to prefill has the engine keep a
+/// count of its side's sends under a floor: the mean prefill of the
+/// profile that the side's first binding names, and that parameter's
+/// default where the profile writes none. The lines size a request and a
+/// send by it. The document asks its host for the load reports and for
+/// each request's size, as a line that prices its sends by their tokens
+/// does, and its sends are told with what their workers hold. A line of
+/// `sent.tokens` sizes nothing.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_line_of_the_tokens_left_to_prefill_is_built_with_its_sides_floor() {
+    let left = || json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 4000 }]);
+    let lines_of = |applied: &AppliedSpec| {
+        let admitted = applied.engine().admitted();
+        let admitted = admitted.expect("an admission is on");
+        admitted.lines(0, "a-model").expect("the admission's lines")
+    };
+    let sized = validated(&admitting(single(), left())).expect("in this build");
+    assert!(sized.needs().loads && sized.needs().prompt_size);
+    assert!(sized.engine().credits_a_remainder(), "a send's holding");
+    let lines = lines_of(&sized);
+    assert!(lines.sized());
+    assert_eq!(lines.left(4_096, 4_096), 1_024, "never under the floor");
+    assert_eq!(lines.left(4_096, 1_000), 3_096, "less the holding");
+    assert_eq!(lines.left(500, 0), 500, "never over the prompt");
+
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": {
+            "p": { "score": [{ "least-load": { "mean_prefill_tokens": 2048 } }], "pick": "best" }
+        },
+        "bindings": [{ "profile": "p" }]
+    });
+    let written: PolicySpec = serde_json::from_value(written).expect("a well-formed document");
+    let floored = validated(&admitting(written, left())).expect("in this build");
+    assert_eq!(lines_of(&floored).left(4_096, 4_096), 2_048, "its own");
+
+    let by_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity": 4000 }]);
+    let whole = validated(&admitting(single(), by_tokens)).expect("in this build");
+    assert!(!lines_of(&whole).sized());
+    assert!(!whole.engine().credits_a_remainder());
+}
