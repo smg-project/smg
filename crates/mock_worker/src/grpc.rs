@@ -2201,6 +2201,7 @@ fn scripted_stream(
         /// Output tokens sent so far (the chunks' running `completion_tokens`).
         sent: u32,
         started: bool,
+        top: script::TopTable<u32>,
     }
     struct Scripted {
         choices: VecDeque<Choice>,
@@ -2224,6 +2225,7 @@ fn scripted_stream(
             answer,
             sent: 0,
             started: false,
+            top: script::TopTable::new(logprobs.unwrap_or(0)),
         })
         .collect();
     let init = Scripted {
@@ -2243,12 +2245,12 @@ fn scripted_stream(
             {
                 // Every frame of the choice went out: its completion, then
                 // the next choice from its first frame.
-                let choice = st.choices.pop_front()?;
+                let mut choice = st.choices.pop_front()?;
                 let answer = &choice.answer;
                 if answer.left_open() {
                     continue;
                 }
-                let mut logprobs = st.logprobs.and_then(|top| {
+                let mut logprobs = st.logprobs.and_then(|_| {
                     answer
                         .logprobs
                         .as_ref()
@@ -2256,7 +2258,11 @@ fn scripted_stream(
                         .map(|logprobs| LogProbs {
                             token_logprobs: logprobs.clone(),
                             token_ids: answer.output_ids.clone(),
-                            top: answer.top_logprobs(&answer.output_ids, logprobs, top),
+                            top: answer.top_logprobs_in(
+                                &mut choice.top,
+                                &answer.output_ids,
+                                logprobs,
+                            ),
                             scores: Vec::new(),
                         })
                 });
@@ -2324,10 +2330,14 @@ fn scripted_stream(
             let logprobs = st
                 .logprobs
                 .filter(|_| frame.logprobs.len() == frame.ids.len())
-                .map(|top| LogProbs {
+                .map(|_| LogProbs {
                     token_logprobs: frame.logprobs.clone(),
                     token_ids: frame.ids.clone(),
-                    top: choice.answer.top_logprobs(&frame.ids, &frame.logprobs, top),
+                    top: choice.answer.top_logprobs_in(
+                        &mut choice.top,
+                        &frame.ids,
+                        &frame.logprobs,
+                    ),
                     scores: Vec::new(),
                 });
             let chunk = Frame::Chunk(Chunk {
