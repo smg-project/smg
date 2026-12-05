@@ -445,7 +445,8 @@ pub mod bench_support {
     #[inline(never)]
     fn scanned(end: &RequestEnd, policies: &PolicyRegistry) {
         let callers = policies.callers();
-        let scan = StreamUsageObserver::for_readers(None, black_box(USAGE_ROUTE), end, callers);
+        let (route, cached) = (black_box(USAGE_ROUTE), usage::CachedPart::Stated);
+        let scan = StreamUsageObserver::for_readers(None, route, end, callers, cached);
         if let Some(scan) = &scan {
             scan.state(end);
         }
@@ -459,7 +460,8 @@ pub mod bench_support {
     fn read_answer(end: &RequestEnd, policies: &PolicyRegistry) {
         let callers = policies.callers();
         let (route, body) = (black_box(USAGE_ROUTE), black_box(WHOLE_ANSWER));
-        usage::read_whole(route, body, None, end, callers, Some(1));
+        let cached = usage::CachedPart::Stated;
+        usage::read_whole(route, body, None, end, callers, Some(1), cached);
     }
 
     /// Bytes the calling thread has allocated since it started, by the
@@ -859,7 +861,7 @@ pub mod bench_support {
                 }
                 black_box((&guards, &stream, *read));
                 if end == Ended::Stopped {
-                    stream.abort_past_stop(|| (0, 0));
+                    stream.abort_past_stop(|| (0, 0, 0));
                 } else {
                     drop(stream);
                 }

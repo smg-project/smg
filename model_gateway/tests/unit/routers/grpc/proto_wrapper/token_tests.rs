@@ -12,7 +12,8 @@ use smg_grpc_client::{
 use smg_worker::identity::basic::Worker;
 
 use super::{
-    FirstItem, ProtoGenerateComplete, ProtoGenerateResponse, ProtoResponseVariant, ProtoStream,
+    FirstItem, PrefillCachedTokens, ProtoGenerateComplete, ProtoGenerateResponse,
+    ProtoResponseVariant, ProtoStream,
 };
 use crate::routers::{
     common::placement::{
@@ -34,6 +35,20 @@ fn completed(index: u32, prompt_tokens: u32, completion_tokens: u32) -> vllm::Ge
         prompt_tokens,
         completion_tokens,
         ..Default::default()
+    }
+}
+
+/// [`completed`] whose engine says that `cached_tokens` of its prompt came
+/// from its cache.
+fn hit(
+    index: u32,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    cached_tokens: u32,
+) -> vllm::GenerateComplete {
+    vllm::GenerateComplete {
+        cached_tokens,
+        ..completed(index, prompt_tokens, completion_tokens)
     }
 }
 
@@ -262,7 +277,7 @@ async fn a_generation_its_readers_stop_ended_states_its_readers_counts() {
         for _ in 0..read {
             assert!(matches!(stream.next().await, Some(Ok(_))), "{read}");
         }
-        stream.abort_past_stop(|| (7, 3));
+        stream.abort_past_stop(|| (7, 3, 0));
         drop(guard);
         assert_eq!(ends(&heard), ["completed Ok 200 in 7 out 3"], "{read}");
     }
@@ -284,25 +299,214 @@ async fn a_batchs_stream_its_readers_stop_ended_adds_its_readers_part() {
     for _ in 0..2 {
         assert!(matches!(second.next().await, Some(Ok(_))));
     }
-    second.abort_past_stop(|| (7, 2));
+    second.abort_past_stop(|| (7, 2, 0));
     drop((first, shared, guard));
     assert_eq!(ends(&heard), ["completed Ok 200 in 13 out 7"]);
 }
 
+/// A clean end states the cached part of its prompt behind the two
+/// counts, where its engine states one: once, the greatest a choice's
+/// `Complete` reports, as the prompt is counted and as the answer's usage
+/// has it. A `Delta` stream states its `Complete` frames' too. An engine
+/// that states none adds no third count, and a stream that fails states
+/// none.
+#[tokio::test]
+async fn a_clean_end_states_the_cached_part_of_its_prompt() {
+    let completes = [hit(0, 7, 5, 3), hit(1, 7, 4, 4)];
+    let whole: Vec<_> = completes.iter().map(frame).collect();
+    let streamed = vec![chunk(0, "ab"), chunk(0, "c"), frame(&hit(0, 7, 1, 4))];
+    let none = vec![frame(&hit(0, 7, 5, 0))];
+    for (frames, status, said) in [
+        (whole.clone(), "0", "completed Ok 200 in 7 out 9 cached 4"),
+        (streamed, "0", "completed Ok 200 in 7 out 3 cached 4"),
+        (none, "0", "completed Ok 200 in 7 out 5"),
+        (whole, "13", "completed ServerError 500"),
+    ] {
+        let (heard, guard, end) = heard_request();
+        read_through(end, frames, status).await;
+        drop(guard);
+        assert_eq!(ends(&heard), [said]);
+    }
+
+    let wrapped = completes.map(|complete| ProtoGenerateComplete::Vllm(Box::new(complete)));
+    assert_eq!(TokenCounts::of(&wrapped).cached, 4);
+}
+
+/// The stamp a pair's reader makes of its prefill: it reads the stream's
+/// first item, notes a `Complete`, and stops there.
+async fn stamp_read_off(prefill: &mut ProtoStream) -> PrefillCachedTokens {
+    let mut stamp = PrefillCachedTokens::default();
+    if let Some(Ok(response)) = prefill.next().await {
+        if let ProtoResponseVariant::Complete(complete) = response.into_response() {
+            stamp.note(&complete);
+        }
+    }
+    stamp
+}
+
+/// The end of its decode a pair's stage heard.
+fn decode_end(heard: &Heard) -> String {
+    let ends = ends(heard);
+    let decode = ends
+        .iter()
+        .find(|word| word.starts_with("completed Decode"));
+    decode.cloned().unwrap_or_default()
+}
+
+/// A pair states its prefill's cached part on its decode's end, behind
+/// the decode's two counts. The prefill's stream notes the count as its
+/// `Complete` passes: its reader stops there and drops the stream unread.
+/// The decode's own frames state the prefix its engine was handed, and
+/// none of them is read, under the stamp its reader lays or under none. A
+/// prefill that states zero, or that ends with no `Complete`, leaves none
+/// stated. A decode that fails states none. A decode that ends with no
+/// `Complete` states no prompt, and no cached part beside nothing.
+#[tokio::test]
+async fn a_pair_states_its_prefills_cached_part_on_its_decodes_end() {
+    // The decode's engine counts the prefix it was handed: six of seven.
+    let answered = vec![frame(&hit(0, 7, 5, 6))];
+    for (prefill_hit, decode_frames, decode_status, said) in [
+        (
+            Some(4),
+            answered.clone(),
+            "0",
+            "completed Decode Ok 200 in 7 out 5 cached 4",
+        ),
+        (
+            Some(0),
+            answered.clone(),
+            "0",
+            "completed Decode Ok 200 in 7 out 5",
+        ),
+        (
+            None,
+            answered.clone(),
+            "0",
+            "completed Decode Ok 200 in 7 out 5",
+        ),
+        (Some(4), answered, "13", "completed Decode ServerError 500"),
+        (Some(4), Vec::new(), "0", "completed Decode Ok 200"),
+    ] {
+        let (heard, pair) = heard_pair();
+        let guards = (pair.prefill.guard(None), pair.decode.guard(None));
+        let prefill_frames = prefill_hit.map(|cached| frame(&hit(0, 7, 1, cached)));
+        let prefill_frames = prefill_frames.into_iter().collect();
+        let (mut prefill, _prefill) = scripted_stream(prefill_frames, "0").await;
+        let (mut decode, _decode) = scripted_stream(decode_frames, decode_status).await;
+        ProtoStream::report_pair_through(&mut prefill, &mut decode, RequestEnd::of(&guards.1));
+        let stamp = stamp_read_off(&mut prefill).await;
+        drop(prefill);
+        let mut decode = decode.decode_side(stamp);
+        while decode.next().await.is_some() {}
+        drop((decode, guards, pair));
+        assert_eq!(decode_end(&heard), said, "{prefill_hit:?} {decode_status}");
+    }
+}
+
+/// A pair's decode side that comes stamped had its prefill drained ahead
+/// of the layer. The stamp holds the pair's cached part, the greatest its
+/// entries hold, and the decode's end states it. The prefill's stream
+/// takes no layer.
+#[tokio::test]
+async fn a_decode_side_that_comes_stamped_states_its_stamps_cached_part() {
+    let (heard, pair) = heard_pair();
+    let guards = (pair.prefill.guard(None), pair.decode.guard(None));
+    let mut stamp = PrefillCachedTokens::default();
+    for complete in [hit(0, 7, 1, 3), hit(1, 7, 1, 4)] {
+        stamp.note(&ProtoGenerateComplete::Vllm(Box::new(complete)));
+    }
+    let (mut prefill, _prefill) = scripted_stream(Vec::new(), "0").await;
+    let frames = vec![frame(&hit(0, 7, 5, 6)), frame(&hit(1, 7, 4, 6))];
+    let (decode, _decode) = scripted_stream(frames, "0").await;
+    let mut decode = decode.decode_side(stamp);
+    ProtoStream::report_pair_through(&mut prefill, &mut decode, RequestEnd::of(&guards.1));
+    assert!(
+        !matches!(prefill, ProtoStream::Reported(_)),
+        "a drained prefill takes no layer"
+    );
+    while decode.next().await.is_some() {}
+    drop((prefill, decode, guards, pair));
+    assert_eq!(
+        decode_end(&heard),
+        "completed Decode Ok 200 in 7 out 9 cached 4"
+    );
+}
+
+/// A reader's stop states the cached part its reader hands, behind its two
+/// counts. A pair's stop states its prefill's, whatever its reader hands:
+/// a decode's reader with no stamp over its stream read the prefix its
+/// engine was handed.
+#[tokio::test]
+async fn a_stop_states_its_readers_cached_part_and_a_pairs_stop_its_prefills() {
+    let (heard, guard, end) = heard_request();
+    let frames = vec![chunk(0, "ab"), frame(&hit(0, 7, 5, 6))];
+    let (mut stream, _server) = scripted_stream(frames.clone(), "0").await;
+    stream.report_through(end);
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    stream.abort_past_stop(|| (7, 3, 2));
+    drop(guard);
+    assert_eq!(ends(&heard), ["completed Ok 200 in 7 out 3 cached 2"]);
+
+    let (heard, pair) = heard_pair();
+    let guards = (pair.prefill.guard(None), pair.decode.guard(None));
+    let (mut prefill, _prefill) = scripted_stream(vec![frame(&hit(0, 7, 1, 4))], "0").await;
+    let (mut decode, _decode) = scripted_stream(frames, "0").await;
+    ProtoStream::report_pair_through(&mut prefill, &mut decode, RequestEnd::of(&guards.1));
+    assert!(matches!(prefill.next().await, Some(Ok(_))));
+    assert!(matches!(decode.next().await, Some(Ok(_))));
+    decode.abort_past_stop(|| (7, 3, 6));
+    drop((prefill, guards, pair));
+    assert_eq!(
+        decode_end(&heard),
+        "completed Decode Ok 200 in 7 out 3 cached 4"
+    );
+}
+
+/// The streams of a batch each add their cached part through the end they
+/// share: the parts sum, as their prompts do. A pair of a batch adds its
+/// prefill's.
+#[tokio::test]
+async fn a_batchs_streams_each_add_their_cached_part() {
+    let (heard, guard, end) = heard_request();
+    let shared = SharedEnd::among(end);
+    let (single, of_pair) = (shared.reader(), shared.reader());
+    let (mut first, _first) = scripted_stream(vec![frame(&hit(0, 6, 5, 3))], "0").await;
+    first.put_report_layer(RequestEnd::default(), Some(single));
+    let (mut prefill, _prefill) = scripted_stream(vec![frame(&hit(0, 7, 1, 4))], "0").await;
+    let (mut decode, _decode) = scripted_stream(vec![frame(&hit(0, 7, 4, 6))], "0").await;
+    let empty = RequestEnd::default();
+    ProtoStream::put_pair_layers(&mut prefill, &mut decode, empty, Some(of_pair));
+    for stream in [&mut first, &mut prefill, &mut decode] {
+        while stream.next().await.is_some() {}
+    }
+    drop((first, prefill, decode, shared, guard));
+    assert_eq!(ends(&heard), ["completed Ok 200 in 13 out 9 cached 7"]);
+}
+
 /// A request the classic policies placed pays nothing of this: its
 /// stream takes no layer, so no frame of it is looked at, and its guard's
-/// handle is empty, so the call adds nothing.
+/// handle is empty, so the call adds nothing. A classic pair's two
+/// streams take none either.
 #[tokio::test]
 async fn a_classic_stream_takes_no_layer_and_its_handle_adds_nothing() {
     let (mut stream, _server) = scripted_stream(vec![frame(&completed(0, 7, 5))], "0").await;
     let end = RequestEnd::default();
     assert!(end.is_empty());
     end.add_tokens(7, 5);
+    end.add_cached_tokens(4);
     stream.report_through(end);
     assert!(
         !matches!(stream, ProtoStream::Reported(_)),
         "an empty handle puts no layer"
     );
+    let (mut prefill, _prefill) = scripted_stream(Vec::new(), "0").await;
+    ProtoStream::report_pair_through(&mut prefill, &mut stream, RequestEnd::default());
+    for side in [&prefill, &stream] {
+        assert!(
+            !matches!(side, ProtoStream::Reported(_)),
+            "an empty handle puts no layer on a pair's stream"
+        );
+    }
     let shared = SharedEnd::among(RequestEnd::default());
     shared.reader().add_tokens(7, 5);
     assert!(shared.take(false).is_empty());

@@ -173,6 +173,9 @@ struct GatedScheduler {
     gate_after_first: Option<Arc<AtomicBool>>,
     answer_after: Option<Duration>,
     frame_gap: Option<Duration>,
+    /// Each call's frames state that this many of its prompt's tokens came
+    /// from the engine's cache.
+    cached: u32,
     calls: Arc<AtomicUsize>,
     seen_input_ids: Arc<Mutex<Vec<Vec<u32>>>>,
     seen_original_texts: Arc<Mutex<Vec<String>>>,
@@ -194,10 +197,12 @@ impl GatedScheduler {
 }
 
 /// The stub's two frames for `request_id`: one token, then the finish, both counting
-/// `prompt_tokens` as the prompt the request carried, as an engine reports it.
+/// `prompt_tokens` as the prompt the request carried, as an engine reports it, and
+/// `cached_tokens` of them as served from its cache.
 fn generate_frames(
     request_id: &str,
     prompt_tokens: u32,
+    cached_tokens: u32,
 ) -> Vec<Result<ts::GenerateResponse, Status>> {
     use ts::generate_response::Response as GenResp;
     vec![
@@ -207,7 +212,7 @@ fn generate_frames(
                 token_ids: vec![100],
                 prompt_tokens,
                 completion_tokens: 1,
-                cached_tokens: 0,
+                cached_tokens,
                 output_logprobs: None,
                 index: 0,
                 weight_version: None,
@@ -220,7 +225,7 @@ fn generate_frames(
                 finish_reason: "stop".to_string(),
                 prompt_tokens,
                 completion_tokens: 1,
-                cached_tokens: 0,
+                cached_tokens,
                 output_logprobs: None,
                 matched_stop: None,
                 index: 0,
@@ -368,11 +373,12 @@ impl TokenSpeedScheduler for GatedScheduler {
         let fail_mid_stream = self.fail_mid_stream || fail_late;
         let hold_after_first = self.hold_after_first;
         let gate_after_first = self.gate_after_first.clone();
+        let cached = self.cached;
         tokio::spawn(async move {
             if let Some(probe) = probe {
                 Self::await_probe(&probe, &released).await;
             }
-            for (index, frame) in generate_frames(&request_id, prompt_tokens)
+            for (index, frame) in generate_frames(&request_id, prompt_tokens, cached)
                 .into_iter()
                 .enumerate()
             {

@@ -8534,7 +8534,9 @@ pub(crate) mod tests {
         fn on_completed(&self, lease: &Lease, outcome: &Outcome) {
             // An end nobody reported states no status, and is noted by its
             // class alone. One that states tokens is noted with the two
-            // counts behind it (`completed Ok 200 in 7 out 9`).
+            // counts behind it (`completed Ok 200 in 7 out 9`), and one
+            // that states a cached part with that count behind the two
+            // (`completed Ok 200 in 7 out 9 cached 4`).
             let status = match outcome.status {
                 0 => String::new(),
                 status => format!(" {status}"),
@@ -8543,9 +8545,13 @@ pub(crate) mod tests {
                 (0, 0) => String::new(),
                 (tokens_in, tokens_out) => format!(" in {tokens_in} out {tokens_out}"),
             };
+            let cached = match outcome.tokens_cached {
+                0 => String::new(),
+                cached => format!(" cached {cached}"),
+            };
             let side = self.side(lease);
             self.note(format!(
-                "completed{side} {:?}{status}{tokens}",
+                "completed{side} {:?}{status}{tokens}{cached}",
                 outcome.class
             ));
         }

@@ -2893,15 +2893,17 @@ impl PDRouter {
             // Non-streaming response
             // Under a spec that limits tokens, the decode's whole body
             // states the answer's tokens on the decode's end, ahead of the
-            // report below. A pair states them on that end alone. The route
-            // makes the reader's test first, on the handle it holds for
-            // that report.
+            // report below. A pair states them on that end alone, and no
+            // cached part: the decode's answer counts the prefix it was
+            // handed as cached. The route makes the reader's test first, on
+            // the handle it holds for that report.
             let end = RequestEnd::of(&decode_guard);
             let stated = |decode_body: &[u8]| {
                 let callers = self.policy_registry.callers();
                 if status.is_success() && usage::end_takes(&end, callers) {
-                    let samples = Some(context.samples);
-                    usage::read_whole(context.route, decode_body, None, &end, callers, samples);
+                    let (route, samples) = (context.route, Some(context.samples));
+                    let cached = usage::CachedPart::NotRead;
+                    usage::read_whole(route, decode_body, None, &end, callers, samples, cached);
                 }
             };
             let mut response = if context.return_logprob {
@@ -3370,12 +3372,17 @@ impl PDRouter {
         let hook = Self::decode_chunk_hook(prefill_logprobs, return_logprob);
         // The relay tells the decode's end through the handle of its guard,
         // asked here ahead of the guard's move. Under a spec that limits
-        // tokens the stream is scanned for that end's tokens. The route
-        // makes the reader's test first, on the handle it just made.
+        // tokens the stream is scanned for that end's tokens, and for no
+        // cached part: the decode's stream counts the prefix it was handed
+        // as cached. The route makes the reader's test first, on the handle
+        // it just made.
         let end = RequestEnd::of(&decode_guard);
         let callers = self.policy_registry.callers();
         let usage = usage::end_takes(&end, callers)
-            .then(|| usage::StreamUsageObserver::for_readers(None, source.route(), &end, callers))
+            .then(|| {
+                let (route, cached) = (source.route(), usage::CachedPart::NotRead);
+                usage::StreamUsageObserver::for_readers(None, route, &end, callers, cached)
+            })
             .flatten();
         relay_streaming_body(
             stream,
@@ -11200,12 +11207,16 @@ mod tests {
     /// and off the frames of its stream ahead of the stream's end. The
     /// prefill's end states none. Under a spec with no such limit the
     /// decode's answer is not read for its end, which states none either.
+    ///
+    /// The decode's answer counts the prefix its engine was handed as
+    /// cached, six of the prompt's seven tokens here. A pair states no
+    /// cached part of it, whole or streamed.
     #[tokio::test]
     async fn the_engine_hears_a_pairs_tokens_on_its_decodes_end_alone() {
-        const WHOLE: &str = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
+        const WHOLE: &str = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":6}}}"#;
         const STREAMED: &[&str] = &[
             "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
-            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":6}}}\n\n",
             "data: [DONE]\n\n",
         ];
         for (streamed, limited) in [(false, false), (true, false), (false, true), (true, true)] {

@@ -6,7 +6,10 @@
 //! ([`RequestEnd::add_tokens`]), under a spec that limits tokens and under
 //! no other ([`end_reads`]): on those three routes and on
 //! `/v1/completions`, for the regular router and for the disaggregated
-//! router's decode side. One scan of an answer feeds both readers.
+//! router's decode side. One scan of an answer feeds both readers. Where
+//! the answer states a cached part of its prompt, the reading states it
+//! beside the two ([`RequestEnd::add_cached_tokens`]). A pair's decode
+//! answer is read for the two alone ([`CachedPart`]).
 //!
 //! A whole `/generate` answer states its tokens on its request's end too,
 //! read by the tenant rate limiter's own reader ([`usage_from_body`]). A
@@ -102,12 +105,31 @@ pub(crate) struct ReportedUsage {
     pub(crate) cache_write_tokens: Option<u64>,
 }
 
+/// Whether a request's end takes the cached part an answer states
+/// ([`RequestEnd::add_cached_tokens`]). The answer of a pair's decode
+/// states the prefix its engine was handed, whatever the cache held: the
+/// pair's readers take the two counts alone, and the pair states no cached
+/// part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachedPart {
+    /// One worker's answer: the cached part it states is the request's.
+    Stated,
+    /// A pair's decode answer: its cached part is not read.
+    NotRead,
+}
+
 impl ReportedUsage {
     /// States the prompt's tokens and the output's on a request's end, each
-    /// saturating at `u32::MAX`. The cached tokens are part of the prompt's.
-    fn state(&self, end: &RequestEnd) {
+    /// saturating at `u32::MAX`. The cached tokens are part of the prompt's:
+    /// they are stated beside the two where `cached` takes them and the
+    /// answer states a count over zero. A count of zero is stated by no
+    /// call, and the tokens an answer wrote to a cache are no cached part.
+    fn state(&self, end: &RequestEnd, cached: CachedPart) {
         let count = |tokens: u64| u32::try_from(tokens).unwrap_or(u32::MAX);
         end.add_tokens(count(self.input_tokens), count(self.output_tokens));
+        if let (CachedPart::Stated, Some(part @ 1..)) = (cached, self.cached_tokens) {
+            end.add_cached_tokens(count(part));
+        }
     }
 }
 
@@ -210,6 +232,9 @@ impl InterruptedUsage {
 /// and its target's), and calls this behind them: so it asks a guard for
 /// its handle, and builds this call's arguments, only where a reader is
 /// owed.
+///
+/// `cached` says whether the end takes the answer's cached part too: a
+/// pair's decode answer is read for its two counts alone ([`CachedPart`]).
 #[inline(always)]
 pub(crate) fn read_whole(
     route: &str,
@@ -218,23 +243,25 @@ pub(crate) fn read_whole(
     end: &RequestEnd,
     callers: &Callers,
     samples: Option<u32>,
+    cached: CachedPart,
 ) {
     let stated = end_reads(route, end, callers);
     if target.is_some() || stated {
-        read_for(route, body, target, end, stated, samples);
+        read_for(route, body, target, end, stated.then_some(cached), samples);
     }
 }
 
 /// [`read_whole`]'s reading: for a `target`, for an `end` that is `stated`
-/// the answer's tokens, or for both. Out of line: an answer nobody reads
-/// never comes here.
+/// the answer's tokens, or for both. `stated` is `None` where the end takes
+/// none, and else whether it takes the cached part. Out of line: an answer
+/// nobody reads never comes here.
 #[inline(never)]
 fn read_for(
     route: &str,
     body: &[u8],
     target: Option<&TenantUsageTarget>,
     end: &RequestEnd,
-    stated: bool,
+    stated: Option<CachedPart>,
     samples: Option<u32>,
 ) {
     let reported = match target {
@@ -243,8 +270,8 @@ fn read_for(
         None if route == GENERATE_ROUTE => generate_usage(samples, body),
         None => extract_buffered_usage(route, body),
     };
-    if let (true, Some(usage)) = (stated, reported) {
-        usage.state(end);
+    if let (Some(cached), Some(usage)) = (stated, reported) {
+        usage.state(end, cached);
     }
     if let Some(target) = target {
         target.record(reported.map_or(UsageOutcome::Unreported, UsageOutcome::Reported));
@@ -759,8 +786,9 @@ impl SseUsageTracker {
 pub(crate) struct StreamUsageObserver {
     target: Option<TenantUsageTarget>,
     tracker: SseUsageTracker,
-    /// Whether the request's end takes the stream's tokens ([`end_reads`]).
-    states: bool,
+    /// Whether the request's end takes the stream's tokens ([`end_reads`]),
+    /// and with them the cached part or not. `None` where it takes none.
+    states: Option<CachedPart>,
 }
 
 impl StreamUsageObserver {
@@ -769,7 +797,7 @@ impl StreamUsageObserver {
         Self {
             target: Some(target),
             tracker,
-            states: false,
+            states: None,
         }
     }
 
@@ -782,15 +810,20 @@ impl StreamUsageObserver {
     /// them. A route makes the same two tests first, in its own text
     /// ([`end_takes`], and its target's), and builds this call's arguments
     /// behind them.
+    ///
+    /// `cached` says whether the end takes the stream's cached part too: a
+    /// pair's decode stream is read for its two counts alone
+    /// ([`CachedPart`]).
     #[inline(always)]
     pub(crate) fn for_readers(
         target: Option<TenantUsageTarget>,
         route: &'static str,
         end: &RequestEnd,
         callers: &Callers,
+        cached: CachedPart,
     ) -> Option<Self> {
-        let states = end_reads(route, end, callers);
-        if target.is_none() && !states {
+        let states = end_reads(route, end, callers).then_some(cached);
+        if target.is_none() && states.is_none() {
             return None;
         }
         Some(Self::reading(target, route, states))
@@ -800,7 +833,11 @@ impl StreamUsageObserver {
     /// takes the stream's tokens (`states`), or for both. Out of line: a
     /// stream nobody reads never comes here.
     #[inline(never)]
-    fn reading(target: Option<TenantUsageTarget>, route: &'static str, states: bool) -> Self {
+    fn reading(
+        target: Option<TenantUsageTarget>,
+        route: &'static str,
+        states: Option<CachedPart>,
+    ) -> Self {
         match target {
             Some(target) => Self {
                 states,
@@ -823,11 +860,11 @@ impl StreamUsageObserver {
     /// none, and nothing for a stream that reported no usage: zero stays
     /// the word for a count nobody stated.
     pub(crate) fn state(&self, end: &RequestEnd) {
-        if !self.states {
+        let Some(cached) = self.states else {
             return;
-        }
+        };
         if let Some(usage) = self.tracker.reported() {
-            usage.state(end);
+            usage.state(end, cached);
         }
     }
 

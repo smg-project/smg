@@ -81,7 +81,7 @@ Both are counted where the engine decides, so hosts split one `share`, and a con
 
 **Proposed: a token is one of three kinds, and each kind may have a budget of its own.**
 The three cost a fleet differently, so one number for all of them fits none.
-Rows 23 to 29 of [What is new](#what-is-new) are this section's, and no build has it.
+Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 24 and 25 are built, and no build has the rest.
 
 | Kind | What it is |
 |---|---|
@@ -412,7 +412,7 @@ A tenant then gets two budgets at most: the controller's, and the gateways' toge
   It fills a tenant under a spec that reads one (piece 6), and the token counts on the routes that piece 4 names.
 
 - The contract's `Completed` message carries a lease's cached part, and a controller's stages hear it.
-  No route of a gateway states that part yet, so every frame reads none.
+  A gateway states that part where its worker's answer does, as [What a gateway states](#what-a-gateway-states) lists the roads.
   A controller that reads no cached part takes the whole input as uncached.
 
 - Proposed: one field more on the wire, the amount that a shed names.
@@ -458,13 +458,13 @@ So under a limit of tokens the gateway states the body's own size beside the pro
 It is a batch's whole size, ids by their count, and the body's where a header states ids.
 The realtime selection has no prompt to state: its tokens come at its lease's end.
 
-**Proposed: three counts at a request's end.**
+**Three counts at a request's end.**
 A gateway states the counts of its worker's answer: the input, its cached part and the output.
-On main it states the first and the last, and drops the cached part that most roads already read.
+On gRPC it states them wherever a stage hears the end, and on HTTP only under a spec that states a limit of tokens.
 
 | Road | What a worker's answer states |
 |---|---|
-| gRPC, a generation | The three counts, on every frame. A pair's cached part is its prefill's. |
+| gRPC, a generation | The three counts, on every frame. The cached part counts once, as the prompt does: the greatest that a choice states. A pair's cached part is its prefill's. |
 | gRPC, embeddings and classify | The input alone. |
 | HTTP, an answer with usage | The input and the output, and the cached part where the worker writes it. A pair's answer is its decode's, whose cached part is the transfer: none is read. |
 | HTTP, a whole `/generate` answer | The input and the output. Its cached part is not read yet. |
@@ -737,8 +737,8 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 
 10. **The end's third count.**
     Built: the crate's field and its two calls, and the wire's field, which a controller's stages hear.
+    Built too: a gateway's routes state the count, as [What a gateway states](#what-a-gateway-states) lists them.
     A plugin's record of a completed lease does not carry the count yet.
-    No route of a gateway states a cached count yet: every end reads none.
 
 11. **Three budgets**, in a host's own process, on pieces 9 and 10.
     The three words, the counter's slot, the charge and its correction, the answer's amount and the series.
