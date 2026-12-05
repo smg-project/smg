@@ -35,9 +35,10 @@
 //! cell's own binding, which names none. No request of the run is that
 //! model's. The count beside the same run without the switch is what a
 //! document that turns an admission on costs a request whose binding names
-//! none. An encode request's cell alone takes the word. Its admission
-//! writes no third line: the document then writes no line of the encoders,
-//! and the cell counts what such a document pays.
+//! none. A single request's cell takes the word, and an encode request's.
+//! An encode request's admission writes no third line: the document then
+//! writes no line of the encoders, and the cell counts what such a
+//! document pays.
 //!
 //! `--admission enforced-issue` and `enforced-turn` time a ticket. The
 //! admission holds band 0 under `enforce` by one line that a single
@@ -124,8 +125,8 @@ pub(super) fn fits(run: &Run) {
         "--admission enforced-issue and enforced-turn: a single request's cell, one caller, --entry place"
     );
     assert!(
-        !run.elsewhere || run.cell.name.starts_with("encode_"),
-        "--admission elsewhere: an encode request's cell"
+        !run.elsewhere || !run.cell.name.starts_with("pair_"),
+        "--admission elsewhere: a single request's cell or an encode request's"
     );
 }
 

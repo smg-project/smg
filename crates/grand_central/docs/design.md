@@ -1966,6 +1966,10 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Where the session table alone takes a lease's events, no sample is kept and one pick decides every single place for a request that states no key, the call asks first whether its request states one, by the sources its binding names.
    A request that states none is picked there.
    One that states a key is made with the key that word derived, and its rule decides it: no source is read twice.
+   Where the counts of sends, with an admission's lines, are all that take a lease's events and no sample is kept, the call asks that pick ahead of its maker too, and the placement owes its send (section 6).
+   It does so where one pick decides a single place for every request and the request of every other single place is built.
+   So no single place asks a key or is decided with no request built, and no binding matches by a fact of the request.
+   A request of another place has no pick by its list's word, and is asked its decision behind that word.
    Under any other document the call reads a named target, asks a draw of two (step 3) or asks a decision first, and that decision asks the pick, as every other entry's does.
    A request that names its profile (`InProcess::place_overriding`) is asked what the document that decides it asks.
 
@@ -2256,7 +2260,8 @@ Where a count of sends is all that takes one and the document keeps no sample, a
 A count that credits a send's remainder (`spill.uncached_credit`) reads one thing more of a dispatch, what the decision says the worker holds.
 A send owed under no lease states that share too, so a request the call built holds no lease under such a count either, and a count of a later document that credits a remainder counts what is left of it.
 Under an admission whose lines take the sends, the counts and those lines may be all that take a lease event, in a document that keeps no sample.
-There the place one pick decides for a single request the one call places has none either: no binding that names an admission has such a place, and its placement owes its send, which the lines take by its worker.
+There the place one pick decides for a single request the one call places has none either, and neither has a decision of that call with no request made.
+No binding that names an admission has such a place, and the placement owes its send, which the lines take by its worker.
 A request the call built keeps its lease there, as a request whose binding names an admission does.
 Every other pick of a document whose counts alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and the pick of a host that takes its own decisions.
 Where the session table alone takes one, a pick the table is told nothing of has none, a request with no session key among them.

@@ -1479,22 +1479,25 @@ fn leased(
 /// ([`Loaded::decide_bare_at`]), which the engine's own call for a request
 /// alone asks: its answer goes into a placement and nowhere else.
 ///
-/// Under a document where a count of sends is all that takes a word of a
-/// lease, and that keeps no sample ([`InForce::owes_sends_alone`]), the
-/// pick is issued no lease: no id is taken, and nothing of the pick is
+/// Under a document where the counts of sends, with the lines of an
+/// admission where a binding turns one on, are all that take a word of a
+/// lease, and that keeps no sample ([`InForce::owes_sends_unadmitted`]),
+/// the pick is issued no lease: no id is taken, and nothing of the pick is
 /// told. A count reads of a single request's lease its dispatch alone, and
 /// of that the rank, the instant and the size. The placement states the
 /// three itself at its send
 /// ([`Placement::sent`](crate::tracking::Placement::sent)), by what the
 /// call that placed the request states of it (`place::owing`). Such a
 /// place's binding states no sessions rule, so the pick is the profile's
-/// own and its session table has no word for it.
+/// own and its session table has no word for it. It names no admission
+/// either: a request of it books nothing a line would end, and the lines
+/// take its send by its worker.
 ///
 /// Under any other document the decision is issued as every whole
 /// decision is. Either way it is written into `whole`, the room its
 /// caller keeps, once and with no later decode ([`issued_into`]).
 ///
-/// [`InForce::owes_sends_alone`]: super::document::InForce
+/// [`InForce::owes_sends_unadmitted`]: super::document::InForce
 #[inline(always)]
 pub(super) fn issued_bare(
     own: Loaded<'_, '_>,
@@ -1503,7 +1506,7 @@ pub(super) fn issued_bare(
     now: Instant,
     whole: &mut Option<(DecideOutcome, bool)>,
 ) {
-    if !own.document.owes_sends_alone {
+    if !own.document.owes_sends_unadmitted {
         return issued_into(own, decision, request, now, false, whole);
     }
     unleased(decision, false, whole);
@@ -1511,9 +1514,10 @@ pub(super) fn issued_bare(
 
 /// A decision written into `whole` beside `later` with no lease, where
 /// the placement it goes into owes its send: the one over a request's
-/// bare facts ([`issued_bare`]), and the one over the single request the
-/// engine's own call made ([`Loaded::placed_or`]), under a document where
-/// a count of sends is all that takes a word of a lease
+/// bare facts ([`issued_bare`]), beside the lines of an admission too, and
+/// the one over the single request the engine's own call made
+/// ([`Loaded::placed_or`]), under a document where a count of sends is
+/// all that takes a word of a lease
 /// ([`InForce::owes_sends_alone`]). A limit's shed ahead of a charged pick
 /// is written here under any document (`place::charged_made`): a shed is
 /// issued no lease. A request made states in its facts the

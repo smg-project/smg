@@ -346,6 +346,14 @@ type ShadowWord = (u32, ShadowRows);
 /// ahead of that decision ([`AloneAsks`]).
 type AloneWord = (AloneProfile, AloneAsks);
 
+/// Whether a list's word says that one pick, which asks nothing of a
+/// request, decides its model's single place ([`AloneAsks::Nothing`]).
+/// Every other word, and none, leaves the request to a decision or to a
+/// word asked ahead of one.
+const fn picks_alone(word: Option<AloneWord>) -> bool {
+    matches!(word, Some((_, AloneAsks::Nothing)))
+}
+
 /// What a list keeps of its first single request's model
 /// ([`PoolMembers::alone_at`]): the model, the document's word of its
 /// single place, and the place of its binding in the document's order.
@@ -584,6 +592,31 @@ impl PoolMembers {
         } else {
             (Self::alone_found(spec, model), None)
         }
+    }
+
+    /// [`Self::alone`] as the list keeps it, where it keeps the word of
+    /// `model`: a read of what stands, which asks the document nothing and
+    /// keeps nothing. `None` where the list keeps no word yet, and where
+    /// its word is another model's: [`Self::alone`] answers both.
+    #[inline]
+    fn alone_kept(&self, model: &str) -> Option<Option<AloneWord>> {
+        let (named, alone, _) = self.alone.get()?;
+        (**named == *model).then_some(*alone)
+    }
+
+    /// Whether the list keeps a word, of whatever model, that names no
+    /// pick which decides that model's single place by itself
+    /// ([`picks_alone`]). One read of what stands: no name is compared and
+    /// nothing is called. The placing call asks it ahead of everything
+    /// else under a document that asks first for a place that owes its
+    /// send (`place::owing_ahead`), and the request's model is compared
+    /// behind it (`place::behind_word`). False where the list keeps no
+    /// word yet.
+    #[inline]
+    fn keeps_no_pick(&self) -> bool {
+        self.alone
+            .get()
+            .is_some_and(|(_, alone, _)| !picks_alone(*alone))
     }
 
     /// The document's word of the single place of `model`, asked of the
@@ -2290,9 +2323,10 @@ impl Loaded<'_, '_> {
     /// `whole`. It is the decision the request made is given at that seed
     /// and instant ([`Self::decide_made`]): the same pick, the same lease,
     /// and the same word to each stage that takes one. Under a document
-    /// where a count of sends is all that takes a word of a lease, the
-    /// pick is the same and no lease is issued: the placement owes its
-    /// send ([`single::issued_bare`]). It states no later
+    /// where the counts of sends, with the lines of an admission another
+    /// binding names, are all that take a word of a lease, the pick is the
+    /// same and no lease is issued: the placement owes its send
+    /// ([`single::issued_bare`]). It states no later
     /// decode, as a single request over one list states none, and it steps
     /// toward a sample as every whole decision does ([`sample::whole`]).
     ///
