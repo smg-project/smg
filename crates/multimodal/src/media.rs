@@ -3300,8 +3300,8 @@ fn opencv_decode_error(err: opencv::Error) -> MediaConnectorError {
 /// a container claiming no frames at a low rate), the stepped groups pick
 /// none of a clip shorter than one temporal group and none of a clip whose
 /// rate the probe did not state, the rounded even spread picks none of a
-/// container claiming no frames (its loader, holding a count of zero, reads
-/// nothing rather than the stream's own count), and the engine's own loader
+/// clip whose frames neither the container nor the demuxer counts (its
+/// loader, holding a count of zero, reads nothing), and the engine's own loader
 /// hands its processor no frame of such a clip either, so the generic
 /// resampler must not stand in for the family's rule. `None` under any other
 /// rule, when the probe stated no rate for the rate walk or the spread, and
@@ -4758,7 +4758,8 @@ struct VideoMetadata {
     total_frames: Option<usize>,
     /// The frame count the engine's loader reads off the container: `nb_frames`,
     /// else the container's duration (the format's before the stream's) at the
-    /// frame rate; `None` when the container states neither.
+    /// frame rate, else the demuxer's count of the stream's packets; `None`
+    /// when none of them can be had.
     container_frames: Option<usize>,
     /// The values were read from the container's own tables, not from the
     /// probe tool: the size is then the muxer's stated size, which the probe
@@ -4797,7 +4798,35 @@ async fn probe_video_metadata(input_path: &Path) -> Result<VideoMetadata, MediaC
         Ok(Some(container)) => (probed_from_container(&container), true),
         _ => (probe_video_info(input_path).await?, false),
     };
+    // A container that states no frame count (a streamed WebM / Matroska, a
+    // raw H.264 stream) has its frames counted by the demuxer, as the
+    // engine's loader counts them then; a count that cannot be had leaves
+    // the container's statement standing.
+    let info = match info.container_frames {
+        Some(_) => info,
+        None => match probe_demuxed_frame_count(input_path).await {
+            Ok(frames) => info.with_demuxed_frames(frames),
+            Err(_) => info,
+        },
+    };
     video_metadata_from(info, from_container)
+}
+
+impl ProbedVideoInfo {
+    /// The probe with the demuxer's count of `frames` in place of the frame
+    /// count the container does not state, and the duration they make at the
+    /// frame rate: the clip's length as the engine's loader reports it then.
+    fn with_demuxed_frames(self, frames: usize) -> Self {
+        Self {
+            duration_seconds: self
+                .source_fps
+                .map(|fps| frames as f64 / fps)
+                .or(self.duration_seconds),
+            total_frames: Some(frames),
+            container_frames: Some(frames),
+            ..self
+        }
+    }
 }
 
 fn video_metadata_from(
@@ -4901,19 +4930,29 @@ async fn probe_video_info(input_path: &Path) -> Result<ProbedVideoInfo, MediaCon
 /// The frames the video stream decodes to, counted by decoding it: what the
 /// engine's loader finds when it reads a stream to its end.
 async fn probe_decoded_frame_count(input_path: &Path) -> Result<usize, MediaConnectorError> {
+    probe_stream_count(input_path, "-count_frames", "nb_read_frames").await
+}
+
+/// The packets the video stream holds, counted by the demuxer without
+/// decoding anything: the frame count the engine's loader reads (OpenCV's
+/// demuxer-only read) for a container that states none.
+async fn probe_demuxed_frame_count(input_path: &Path) -> Result<usize, MediaConnectorError> {
+    probe_stream_count(input_path, "-count_packets", "nb_read_packets").await
+}
+
+/// The count ffprobe's `count_flag` makes of the first video stream, read off
+/// the stream's `entry`.
+async fn probe_stream_count(
+    input_path: &Path,
+    count_flag: &str,
+    entry: &str,
+) -> Result<usize, MediaConnectorError> {
     let mut command = Command::new("ffprobe");
     command
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-count_frames",
-            "-show_entries",
-            "stream=nb_read_frames",
-            "-of",
-            "json",
-        ])
+        .args(["-v", "error", "-select_streams", "v:0", count_flag])
+        .arg("-show_entries")
+        .arg(format!("stream={entry}"))
+        .args(["-of", "json"])
         .arg(input_path);
     let output =
         run_video_command_checked(command, "ffprobe", 0, VIDEO_COMMAND_TEXT_BYTES, None).await?;
@@ -4925,7 +4964,7 @@ async fn probe_decoded_frame_count(input_path: &Path) -> Result<usize, MediaConn
         .get("streams")
         .and_then(serde_json::Value::as_array)
         .and_then(|streams| streams.first())
-        .and_then(|stream| stream.get("nb_read_frames"))
+        .and_then(|stream| stream.get(entry))
         .and_then(json_uint::<usize>)
         .ok_or_else(|| {
             MediaConnectorError::VideoDecode("ffprobe did not count the video frames".to_string())
@@ -5347,7 +5386,7 @@ impl FrameSelection {
     /// samplings, a frame count. A rule that follows the engine's loader reads
     /// the container instead: the frames it claims, cut down to the stream's
     /// own length where the container runs longer, and, for the generic
-    /// loader, the first frame alone when the container claims none; `None`
+    /// loader, the first frame alone when nothing counts its frames; `None`
     /// as well when the rate walk picks nothing, which its decode refuses
     /// beforehand ([`refused_by_the_familys_rule`]). The generic loader's
     /// budget rule ([`FrameSampling::UpTo`]) needs no rate either: it reads a
