@@ -127,6 +127,7 @@ The [stages page](docs/stages.md) has each stage's rules, defaults and limits.
 Start the SMG gateway with `--grand-central on` to route by Grand Central, in the gateway's own process.
 Add `--policy-spec FILE` to run a policy spec of your own.
 [Try it in five minutes](docs/try-it.md) starts such a gateway over two mock workers and reads a decision back.
+[Run Grand Central inside the gateway](docs/run-in-the-gateway.md) has the three flags, what the start refuses and what changes for your metrics.
 A gateway whose every router is a third-party provider's starts no engine: see [the options](docs/design.md#93-the-options).
 
 A request can name the profile that decides it in the header `x-smg-policy-profile`, where its binding says `override: allowed`.
