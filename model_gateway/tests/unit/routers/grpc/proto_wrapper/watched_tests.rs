@@ -325,7 +325,7 @@ fn a_readers_stop_tells_the_end_under_each_layer_of_its_stream() {
     for (shape, stream) in shapes {
         stream(RequestEnd::default()).abort_past_stop(|| panic!("{shape}: no layer tells"));
         let (heard, guard, end) = heard_request();
-        stream(end).abort_past_stop(|| (7, 3));
+        stream(end).abort_past_stop(|| (7, 3, 0));
         drop(guard);
         assert_eq!(
             *heard.lock().expect("the stage heard"),
@@ -361,7 +361,9 @@ async fn the_layer_goes_under_the_tracked_layer() {
 /// A pair's decode stream comes to the stage stamped where its prefill
 /// reported a prefix-cache hit, and with no stamp where the readers
 /// stamp it behind the stage. The layer lies in one place for both:
-/// under the stamp, and under the tracked layer.
+/// under the stamp, and under the tracked layer. The stamp holds a cached
+/// part here, and the stream ends with no prompt stated: its end states no
+/// cached part beside nothing.
 #[tokio::test]
 async fn the_layer_goes_under_a_decode_sides_stamp_too() {
     use super::FanoutStream;

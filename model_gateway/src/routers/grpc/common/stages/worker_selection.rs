@@ -8670,7 +8670,7 @@ mod tests {
         let (open, _server) = scripted_stream(vec![chunk(0, "a")], "0").await;
         let mut stream = tracked(open, &selection, &guards);
         assert!(matches!(stream.next().await, Some(Ok(_))));
-        stream.abort_past_stop(|| (0, 0));
+        stream.abort_past_stop(|| (0, 0, 0));
         drop(guards);
         assert_eq!(
             said()[9..],
