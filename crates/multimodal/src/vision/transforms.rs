@@ -4591,12 +4591,14 @@ impl TorchAaFilter {
 /// weights in `f32`, and the tap count read from the rounded bounds and
 /// capped at the kernel's weight buffer (`ceil(support) * 2 + 1` taps: the
 /// rounded bounds can count one more). Pillow's `f64` weights shift by up to
-/// ~5e-5 at large output indices, which moves sharp edges by ~0.01.
+/// ~5e-5 at large output indices, which moves sharp edges by ~0.01. The
+/// weights of every output sample go into one buffer of that many values a
+/// sample, so an axis takes one allocation for its weights.
 fn torch_aa_weights(
     in_size: usize,
     out_size: usize,
     filter: TorchAaFilter,
-) -> (Vec<(usize, usize)>, Vec<Vec<f32>>) {
+) -> (Vec<(usize, usize)>, TorchAaWeights) {
     let scale = in_size as f32 / out_size as f32;
     let (support, invscale) = if scale >= 1.0 {
         (filter.support() * scale, 1.0 / scale)
@@ -4605,28 +4607,56 @@ fn torch_aa_weights(
     };
     let max_taps = (support.ceil() as usize) * 2 + 1;
     let mut bounds = Vec::with_capacity(out_size);
-    let mut weights = Vec::with_capacity(out_size);
-    for i in 0..out_size {
+    let mut values = vec![0.0_f32; out_size * max_taps];
+    for (i, row) in values.chunks_exact_mut(max_taps).enumerate() {
         let center = (f64::from(scale) * (i as f64 + 0.5)) as f32;
         let start = (f64::from(center - support) + 0.5).max(0.0) as usize;
         let end = ((f64::from(center + support) + 0.5) as usize).min(in_size);
         let count = end.saturating_sub(start).min(max_taps);
-        let mut w: Vec<f32> = (start..start + count)
-            .map(|j| {
-                let x = (f64::from(j as f32 - center) + 0.5) * f64::from(invscale);
-                filter.weight(x as f32)
-            })
-            .collect();
+        let w = &mut row[..count];
+        for (wx, j) in w.iter_mut().zip(start..) {
+            let x = (f64::from(j as f32 - center) + 0.5) * f64::from(invscale);
+            *wx = filter.weight(x as f32);
+        }
         let total: f32 = w.iter().sum();
         if total != 0.0 {
-            for wx in &mut w {
+            for wx in w {
                 *wx /= total;
             }
         }
         bounds.push((start, count));
-        weights.push(w);
     }
+    let weights = TorchAaWeights {
+        values,
+        stride: max_taps,
+    };
     (bounds, weights)
+}
+
+/// The taps' weights of one axis of the torch-style resize in one buffer:
+/// `stride` values an output sample, its taps' weights first and zeros
+/// behind them. Indexing by an output sample reads its `stride` values, and
+/// iterating reads them sample after sample.
+struct TorchAaWeights {
+    values: Vec<f32>,
+    stride: usize,
+}
+
+impl std::ops::Index<usize> for TorchAaWeights {
+    type Output = [f32];
+
+    fn index(&self, sample: usize) -> &[f32] {
+        &self.values[sample * self.stride..][..self.stride]
+    }
+}
+
+impl<'a> IntoIterator for &'a TorchAaWeights {
+    type Item = &'a [f32];
+    type IntoIter = std::slice::ChunksExact<'a, f32>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.chunks_exact(self.stride)
+    }
 }
 
 /// The taps after the first that torch's compiled loop adds plainly for an
@@ -4663,8 +4693,8 @@ pub(crate) fn resize_bicubic_torch_aa_f32(
 pub(crate) struct TorchAaBicubicWeights {
     source: (usize, usize),
     out_h: usize,
-    x: (Vec<(usize, usize)>, Vec<Vec<f32>>),
-    y: (Vec<(usize, usize)>, Vec<Vec<f32>>),
+    x: (Vec<(usize, usize)>, TorchAaWeights),
+    y: (Vec<(usize, usize)>, TorchAaWeights),
 }
 
 impl TorchAaBicubicWeights {
@@ -4830,7 +4860,7 @@ fn torch_aa_resize(
 /// index and the tap count, and the taps' weights.
 struct TorchAaAxis<'a> {
     bounds: &'a [(usize, usize)],
-    weights: &'a [Vec<f32>],
+    weights: &'a TorchAaWeights,
 }
 
 /// The height axis of the torch-style resize with where its rows go: one

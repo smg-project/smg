@@ -887,6 +887,36 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     );
 }
 
+/// A torch-style resize allocates the weights of an axis at once, not an output
+/// row or column at a time: a step3 view, which that resize writes, takes fewer
+/// allocations than the view has rows.
+#[test]
+fn a_torch_resized_view_takes_fewer_allocations_than_it_has_rows() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let step3 = Step3VLProcessor::new();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    // The first call fills what the thread keeps; the second is counted.
+    drop(step3.preprocess(&[&image]).expect("preprocess"));
+    let (view, count) = counted(|| step3.preprocess(&[&image]).expect("preprocess"));
+    let EncoderInput::F32(array) = &view.encoder_input else {
+        panic!("a float tensor");
+    };
+    let rows = array.shape()[array.ndim() - 2];
+    assert!(
+        count.calls < rows,
+        "a step3 view of {rows} rows took {} allocations: the resize allocates its weights \
+         an output row or column at a time",
+        count.calls
+    );
+}
+
 /// A batch whose crops outweigh its views, behind a sent batch whose returned storage holds
 /// either buffer, gives that storage to its crops: against a call that finds none it
 /// allocates one buffer less, the crops' own, so the buffer it allocates is the smaller.
