@@ -1314,58 +1314,43 @@ impl<'r, 'a> Made<'r, 'a> {
         facts
     }
 
-    /// The call's one value of the prompt's block hashes, as the request's
-    /// first making makes it ([`RequestMaker::make`]) of the prompt's
-    /// `tokens` and `text`: by the block size of the model the request's
-    /// list registered under, and with no block hashed where the lookup
-    /// alone reads the list ([`Self::leaves_hashes`]) or the request's
-    /// caller's ring places it (`placed`, [`Self::keyed_by_no_block`]).
-    /// In line at its one caller, the cell's maker
-    /// ([`Self::hashes_of_call`]).
-    #[inline(always)]
-    fn hashed(
-        &self,
-        spec: &AppliedSpec,
-        (tokens, text): (Option<&[u32]>, Option<&str>),
-        placed: bool,
-    ) -> PromptHashes {
-        let request = self.request;
-        // By the id the list's workers registered under, as their table
-        // finds its index: a request may name the model by another.
-        let listed = match &request.lists {
-            WorkerLists::None => None,
-            WorkerLists::Single(list) => list.workers.first(),
-            WorkerLists::Pair(lists) => lists.prefill.workers.first(),
-            WorkerLists::Encode(lists) => lists.pair.prefill.workers.first(),
-        };
-        let model = listed.map_or(request.model, |worker| worker.model_id());
-        let size = self.engine.affinity.block_size(model);
-        let seeds = request.prompt.seeds;
-        // A list the lookup alone reads is hashed where it is read, and no
-        // stage reads the list of a request its caller's ring places.
-        if self.leaves_hashes(spec) || self.keyed_by_no_block(placed) {
-            PromptHashes::unhashed(spec, size, tokens, text, seeds)
-        } else {
-            PromptHashes::under_document(spec, size, tokens, text, seeds)
-        }
-    }
-
     /// The call's one value of the prompt's block hashes, out of its cell:
     /// the call's own cell where the maker stands in a placing call, else
-    /// this maker's. The cell's first reader makes the value
-    /// ([`Self::hashed`]) and every later one borrows it. The request's
-    /// making and the estimate stated ahead of it ([`Self::estimated`])
-    /// both read the cell here, so its maker stands once in the program:
-    /// the making's cell holds the code it held.
+    /// this maker's. The cell's first reader makes the value of the
+    /// request's prompt, and every later one borrows it: by the block size
+    /// of the model the request's list registered under, and with no block
+    /// hashed where the lookup alone reads the list
+    /// ([`Self::leaves_hashes`]) or the request's caller's ring places it
+    /// (`placed`, [`Self::keyed_by_no_block`]).
+    ///
+    /// The request's making ([`RequestMaker::make`]) and the estimate
+    /// stated ahead of it ([`Self::estimated`]) both read the cell here,
+    /// so the value's maker stands once in the program: the making's cell
+    /// holds the code it held.
     #[inline(always)]
-    fn hashes_of_call(
-        &self,
-        spec: &AppliedSpec,
-        prompt: (Option<&[u32]>, Option<&str>),
-        placed: bool,
-    ) -> &PromptHashes {
+    fn hashes_of_call(&self, spec: &AppliedSpec, placed: bool) -> &PromptHashes {
         let cell = self.of_call.map_or(&self.hashes, |call| &call.hashes);
-        cell.get_or_init(|| self.hashed(spec, prompt, placed))
+        cell.get_or_init(|| {
+            let request = self.request;
+            // By the id the list's workers registered under, as their table
+            // finds its index: a request may name the model by another.
+            let listed = match &request.lists {
+                WorkerLists::None => None,
+                WorkerLists::Single(list) => list.workers.first(),
+                WorkerLists::Pair(lists) => lists.prefill.workers.first(),
+                WorkerLists::Encode(lists) => lists.pair.prefill.workers.first(),
+            };
+            let model = listed.map_or(request.model, |worker| worker.model_id());
+            let size = self.engine.affinity.block_size(model);
+            let prompt = request.prompt;
+            // A list the lookup alone reads is hashed where it is read, and no
+            // stage reads the list of a request its caller's ring places.
+            if self.leaves_hashes(spec) || self.keyed_by_no_block(placed) {
+                PromptHashes::unhashed(spec, size, prompt.tokens, prompt.text, prompt.seeds)
+            } else {
+                PromptHashes::under_document(spec, size, prompt.tokens, prompt.text, prompt.seeds)
+            }
+        })
     }
 
     /// States in `facts`, the facts stated with no request made
@@ -1392,12 +1377,11 @@ impl<'r, 'a> Made<'r, 'a> {
     fn estimated(&self, spec: &AppliedSpec, facts: &mut RequestFacts<'_>) {
         let prompt = self.request.prompt;
         let single = matches!(self.request.lists, WorkerLists::Single(_));
-        if !single || (prompt.tokens.is_none() && prompt.text.is_none()) {
-            return;
+        if single && (prompt.tokens.is_some() || prompt.text.is_some()) {
+            let hashes = self.hashes_of_call(spec, false);
+            facts.block_size = hashes.block_size();
+            facts.held_blocks = self.held_blocks(spec, hashes);
         }
-        let hashes = self.hashes_of_call(spec, (prompt.tokens, prompt.text), false);
-        facts.block_size = hashes.block_size();
-        facts.held_blocks = self.held_blocks(spec, hashes);
     }
 
     /// The leading blocks of the request's prompt that a worker of its
@@ -2182,7 +2166,7 @@ impl RequestMaker for Made<'_, '_> {
                 && !places.is_empty()
                 && decode_places.is_none_or(|places| !places.is_empty());
             // Under the decision's own document, as the keys are.
-            let hashes = self.hashes_of_call(spec, (tokens, text), placed);
+            let hashes = self.hashes_of_call(spec, placed);
             hashes.write_to(&mut facts);
             // Under a document a binding of which matches by a request's
             // estimated uncached tokens, what a worker holds of the hashes
