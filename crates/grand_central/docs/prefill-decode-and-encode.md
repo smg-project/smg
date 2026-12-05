@@ -126,7 +126,7 @@ If the second answer picks no decode, or no answer comes within the wait, the ro
 A controller picks no second decode if the prefill worker's registration changed after the first pick.
 Nor does a controller that became leader after the first pick: it does not know the registration that pick read.
 The route then uses the decode from the first answer, which matched the prefill worker as it was.
-The gateway's own second pick has no such check.
+The gateway's own second pick is held the same way: it picks no second decode if the prefill worker was registered again after the first pick.
 
 The decode is picked a second time only when the route sends the prefill first and waits for its answer.
 A pair whose two sides are sent together stays with its one decision.

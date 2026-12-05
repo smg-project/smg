@@ -936,6 +936,11 @@ These calls belong to a host's own code, not to a spec.
 - An answer a host keeps hands its load guard to the decode call (`Placed::decode_again`).
   The call reads its first decode without the request under the key that guard counts under: the engine's key, or the route's own where the first decision named none.
 
+- A pair's later decode is held to the worker object its placement names as the prefill.
+  Where the prefill list holds another object in its stead, as after the worker registered again, the call is shed `prefill-gone`.
+  The host sends the first decode.
+  Its lists hold each worker once.
+
 - A host derives the client's key with `KeySources::derive_client` and states it as `RequestFacts::client_key`.
 
 - The wire's request facts carry it to a standalone controller as `client_key`.
