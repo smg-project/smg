@@ -340,9 +340,11 @@ What the syntax says, and what the assembler does with it:
   call's end the bytes held come first and the one event of no bytes stands after them, before
   `ToolCallEnd`, as `tagged::end_cut_call` has it); a call that started keeps the pairs it read
   and gets no close (nothing at all when it read none, where `{}` closed before), except after
-  a bare `</arg_key>` or `</arg_value>` between pairs, which is refused and counted like the
-  rest but carries no member the client could lose, so the call stays whole (a recorded output
-  writes the last value's close twice); a tag the block's end cut short between pairs is the
+  a bare `</arg_key>` or `</arg_value>` between pairs, or a doubled `</arg_key>` between a key
+  and its value, which is refused and counted like the rest but carries no member the client
+  could lose, so the call stays whole (a recorded output writes the last value's close twice; a
+  key left without its value after a doubled `</arg_key>` still refuses the close); a tag the
+  block's end cut short between pairs is the
   member the model had begun, refused as cut short, and the call gets no close; and a block
   that named no call has every byte refused, the marker that closed it included. The attributed
   assembler (`tagged::attributed`: DSML, XTML, `<parameter name="…">`) refuses the same way

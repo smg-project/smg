@@ -28,8 +28,8 @@
 //! ([`refuse`]): a `Malformed` event of no bytes with the reason counts the failure
 //! where it stands, the bytes leave as `Dropped { MalformedCall }`, and a call that started keeps
 //! the pairs it read and gets no close, since it is no whole call ([`Assembler::close`]); a bare
-//! closing tag between pairs is the one refusal that costs the call nothing, since it carries no
-//! member the client could lose.
+//! closing tag between pairs (or a doubled `</arg_key>` right after a key's close) is the one
+//! refusal that costs the call nothing, since it carries no member the client could lose.
 //!
 //! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
 
@@ -240,7 +240,8 @@ pub struct Assembler {
     function: Option<String>,
     /// Whether the syntax refused bytes inside the started call (text where it has tags, a tag
     /// out of its place or cut short, an empty key, a key or a value held for its close that the
-    /// call's end cut; not a bare closing tag between pairs, [`Self::release_stray_close`]): the
+    /// call's end cut; not a bare closing tag between pairs or a doubled `</arg_key>` after a
+    /// key's close, [`Self::release_stray_close`]): the
     /// model's call had something in it the client will not get, so it is no whole call, and
     /// nothing is made up for its close ([`Self::close`]).
     refused: bool,
@@ -322,9 +323,14 @@ impl Assembler {
         }
         self.close_open_string(MalformedReason::OpenAtTheMarker, out);
         let held = self.scanner.held().to_string();
-        if self.started() && matches!(self.stage, Stage::Between) && !held.is_empty() {
-            // A tag the end cut short between pairs (`<arg_k`): the whitespace before it is the
-            // template's and leaves as wrapping; the tag is refused below.
+        if self.started()
+            && ((matches!(self.stage, Stage::Between) && !held.is_empty())
+                || (matches!(self.stage, Stage::Keyed { .. })
+                    && self.object.carried.trim().is_empty()))
+        {
+            // A tag the end cut short between pairs (`<arg_k`), or whitespace left in `Keyed`
+            // after an earlier stray close or text between tags already dropped the key's tags:
+            // the whitespace is the template's and leaves as wrapping.
             self.object.drop_carried(out);
         }
         self.object.carried.push_str(&held);
@@ -340,8 +346,12 @@ impl Assembler {
             Stage::Between | Stage::Name if held.is_empty() => {}
             // A key, a value held for its close, or a tag the end cut short, in a pair or between
             // two: its bytes are refused, and its member is never written, since the model had
-            // begun one the client will not get.
-            _ => self.report(MalformedReason::TagCutShort, out),
+            // begun one the client will not get. Even when an earlier stray `</arg_key>` already
+            // dropped the key's tags, abandoning that key still costs the call its close.
+            _ => {
+                self.report(MalformedReason::TagCutShort, out);
+                self.refused |= self.started();
+            }
         }
         if self.refused {
             // No close for a call the syntax refused bytes in: the fragments stand, a strict JSON
@@ -550,13 +560,25 @@ impl Assembler {
                 self.object.carried.push_str(bytes);
                 self.open_value(key, declared);
             }
+            // A doubled `</arg_key>` right after a key's close carries no member: refused and
+            // counted at no cost to the call, and the key stays open for its `<arg_value>`.
+            Stage::Keyed { .. } if tag == KEY_CLOSE => self.release_stray_close(bytes, out),
             Stage::Value(_) if tag == VALUE_CLOSE => self.close_value(bytes, out),
             // Inside a value, the other tags are the value's text.
             Stage::Value(_) => self.text(bytes, out),
             // A tag cuts a key short, or stands where the syntax has another: the bytes so far
-            // are refused, and the tag is read as between keys.
+            // are refused, and the tag is read as between keys. If `Keyed` already dropped its
+            // key tags at an earlier stray close or text between tags, trailing whitespace leaves
+            // as wrapping and the abandoned key still costs the call its close.
             _ => {
-                self.report(MalformedReason::TagCutShort, out);
+                if matches!(self.stage, Stage::Keyed { .. })
+                    && self.object.carried.trim().is_empty()
+                {
+                    self.object.drop_carried(out);
+                } else {
+                    self.report(MalformedReason::TagCutShort, out);
+                }
+                self.refused |= self.started();
                 self.stage = Stage::Between;
                 self.tag_between(tag, out);
             }
@@ -611,11 +633,12 @@ impl Assembler {
         self.refused |= self.started();
     }
 
-    /// A bare closing tag between pairs, `</arg_key>` or `</arg_value>` where the syntax has the
-    /// next key's tag or the call's close: refused and counted like any tag out of its place
-    /// ([`Self::release`]), but the one refusal that costs the call nothing, since the tag carries
-    /// no member the client could lose; the call is as whole after it as before (a recorded
-    /// output writes the last value's close twice).
+    /// A bare closing tag between pairs (`</arg_key>` or `</arg_value>` where the syntax has the
+    /// next key's tag or the call's close), or a doubled `</arg_key>` right after a key's close:
+    /// refused and counted like any tag out of its place ([`Self::release`]), but the one refusal
+    /// that costs the call nothing, since the tag carries no member the client could lose; the
+    /// call is as whole after it as before (a recorded output writes the last value's close
+    /// twice).
     fn release_stray_close(&mut self, bytes: &str, out: &mut Events) {
         self.object.drop_carried(out);
         refuse(bytes.to_string(), MalformedReason::TagOutOfPlace, out);
@@ -1631,5 +1654,224 @@ mod tests {
         assert_eq!(arguments(&events), r#"{"n": 1"#);
         assert_eq!(malformed(&events), [("", MalformedReason::TagCutShort)]);
         assert_eq!(bytes(&events), call);
+        // A stray closing tag between pairs followed by the model's stop still closes whole, with
+        // `OpenAtTheStop` after the stray close.
+        for stray in ["</arg_value>", "</arg_key>"] {
+            let call = format!("f<arg_key>n</arg_key><arg_value>1</arg_value>\n{stray}\n");
+            let events = stopped(&[&call]);
+            assert_eq!(arguments(&events), r#"{"n": 1}"#, "{stray}");
+            assert_eq!(
+                malformed(&events),
+                [
+                    ("", MalformedReason::TagOutOfPlace),
+                    ("", MalformedReason::OpenAtTheStop),
+                ],
+                "{stray}"
+            );
+            assert_eq!(refused(&events), [stray], "{stray}");
+            assert_eq!(bytes(&events), call, "{stray}");
+        }
+    }
+
+    /// A doubled `</arg_key>` right after a key's close (`<arg_key>k</arg_key></arg_key>
+    /// <arg_value>v</arg_value>`) carries no member the client could lose: refused and counted
+    /// like a stray close between pairs, at no cost to the call, so the pair is read and the call
+    /// closes whole (at its closing marker and at the model's stop, across tag spellings, with or
+    /// without whitespace around the stray close, whole, character by character and at every
+    /// two-way cut). If `<arg_value>` never follows after the doubled close, abandoning the key
+    /// still costs the call its close, and trailing whitespace carried since the stray close
+    /// leaves as wrapping rather than a refused cut tag.
+    #[test]
+    fn a_doubled_key_close_before_the_value_costs_nothing_and_an_abandoned_key_still_costs_the_close(
+    ) {
+        for tags in [
+            Tags::PLAIN,
+            Tags::K2_HORIZON,
+            Tags::HY4,
+            Tags::HY_V3,
+            Tags::LONGCAT,
+        ] {
+            let call = format!(
+                "f{end}{k}s{kc}{v}Paris{vc}{k}n{kc}\n{kc}\n{v}3{vc}",
+                end = tags.name_end,
+                k = tags.key_open,
+                kc = tags.key_close,
+                v = tags.value_open,
+                vc = tags.value_close,
+            );
+            let all = format!("{call}{CLOSE}");
+            let mut cuts: Vec<Vec<&str>> = vec![vec![call.as_str()]];
+            cuts.push(
+                call.char_indices()
+                    .map(|(at, c)| &call[at..at + c.len_utf8()])
+                    .collect(),
+            );
+            cuts.extend(
+                (1..call.len())
+                    .filter(|&cut| call.is_char_boundary(cut))
+                    .map(|cut| vec![&call[..cut], &call[cut..]]),
+            );
+            for pieces in cuts {
+                let events = run_with(tags, &pieces, false);
+                nothing_empty(&events);
+                assert_eq!(
+                    arguments(&events),
+                    r#"{"s": "Paris", "n": 3}"#,
+                    "{tags:?} {pieces:?}"
+                );
+                assert_eq!(
+                    malformed(&events),
+                    [("", MalformedReason::TagOutOfPlace)],
+                    "{tags:?} {pieces:?}"
+                );
+                assert_eq!(refused(&events), [tags.key_close], "{tags:?} {pieces:?}");
+                assert_eq!(ends(&events), [CLOSE], "{tags:?} {pieces:?}");
+                assert_eq!(bytes(&events), all, "{tags:?} {pieces:?}");
+            }
+            // Stopped cleanly after the pair's value close: still closes whole with `OpenAtTheStop`.
+            let mut assembler = Assembler::new(0, "call_0", tags);
+            let mut out = Events::new();
+            assembler.feed(&call, &declared(), &mut out);
+            assembler.stop(false, &mut out);
+            let events = out.drain();
+            assert_eq!(arguments(&events), r#"{"s": "Paris", "n": 3}"#, "{tags:?}");
+            assert_eq!(
+                malformed(&events),
+                [
+                    ("", MalformedReason::TagOutOfPlace),
+                    ("", MalformedReason::OpenAtTheStop),
+                ],
+                "{tags:?}"
+            );
+            assert_eq!(refused(&events), [tags.key_close], "{tags:?}");
+            assert_eq!(bytes(&events), call, "{tags:?}");
+        }
+
+        // Direct doubled close without whitespace, and repeated stray closes before `<arg_value>`:
+        // each stray close is refused at no cost to the call.
+        for (call, count) in [
+            (
+                "f<arg_key>s</arg_key></arg_key><arg_value>Paris</arg_value>",
+                1,
+            ),
+            (
+                "f<arg_key>s</arg_key></arg_key> \n </arg_key> \n <arg_value>Paris</arg_value>",
+                2,
+            ),
+        ] {
+            let events = run(&[call], false);
+            nothing_empty(&events);
+            assert_eq!(arguments(&events), r#"{"s": "Paris"}"#, "{call:?}");
+            assert_eq!(
+                malformed(&events),
+                vec![("", MalformedReason::TagOutOfPlace); count],
+                "{call:?}"
+            );
+            assert_eq!(refused(&events), vec!["</arg_key>"; count], "{call:?}");
+            assert_eq!(bytes(&events), format!("{call}{CLOSE}"), "{call:?}");
+        }
+
+        // If no `<arg_value>` follows after the doubled `</arg_key>` (end of call, another key,
+        // a stray value close, or a cut tag), the abandoned key still costs the call its close;
+        // trailing whitespace leaves as wrapping rather than a refused cut tag.
+        for (call, expected_args, expected_reasons, expected_refused) in [
+            (
+                "f<arg_key>s</arg_key><arg_value>Paris</arg_value><arg_key>n</arg_key></arg_key>",
+                r#"{"s": "Paris""#,
+                vec![MalformedReason::TagOutOfPlace],
+                vec!["</arg_key>"],
+            ),
+            (
+                "f<arg_key>s</arg_key><arg_value>Paris</arg_value><arg_key>n</arg_key></arg_key>\n",
+                r#"{"s": "Paris""#,
+                vec![MalformedReason::TagOutOfPlace],
+                vec!["</arg_key>"],
+            ),
+            (
+                "f<arg_key>s</arg_key><arg_value>Paris</arg_value><arg_key>n</arg_key></arg_key>\n<arg_v",
+                r#"{"s": "Paris""#,
+                vec![MalformedReason::TagOutOfPlace, MalformedReason::TagCutShort],
+                vec!["</arg_key>", "<arg_v"],
+            ),
+            (
+                "f<arg_key>n</arg_key></arg_key>\n<arg_key>s</arg_key><arg_value>Paris</arg_value>",
+                r#"{"s": "Paris""#,
+                vec![MalformedReason::TagOutOfPlace],
+                vec!["</arg_key>"],
+            ),
+            (
+                "f<arg_key>s</arg_key><arg_value>Paris</arg_value><arg_key>n</arg_key></arg_key></arg_value>",
+                r#"{"s": "Paris""#,
+                vec![MalformedReason::TagOutOfPlace],
+                vec!["</arg_key>", "</arg_value>"],
+            ),
+        ] {
+            for cut_at in (0..call.len()).filter(|&at| call.is_char_boundary(at)) {
+                let pieces: Vec<&str> = if cut_at == 0 {
+                    vec![call]
+                } else {
+                    vec![&call[..cut_at], &call[cut_at..]]
+                };
+                let events = run(&pieces, false);
+                nothing_empty(&events);
+                assert_eq!(arguments(&events), expected_args, "{call:?} cut {cut_at}");
+                assert!(
+                    serde_json::from_str::<serde_json::Value>(&arguments(&events)).is_err(),
+                    "{call:?} cut {cut_at}: {:?} reads as whole JSON",
+                    arguments(&events)
+                );
+                assert_eq!(reasons(&events), expected_reasons, "{call:?} cut {cut_at}");
+                assert_eq!(refused(&events), expected_refused, "{call:?} cut {cut_at}");
+                assert_eq!(bytes(&events), format!("{call}{CLOSE}"), "{call:?}");
+            }
+            // Stopped at end of output: no `OpenAtTheStop`, no closing brace.
+            let events = stopped(&[call]);
+            nothing_empty(&events);
+            assert_eq!(arguments(&events), expected_args, "stopped {call:?}");
+            assert!(
+                !reasons(&events).contains(&MalformedReason::OpenAtTheStop),
+                "stopped {call:?}: {events:?}"
+            );
+            assert_eq!(bytes(&events), call, "stopped {call:?}");
+        }
+
+        // Stream cut (`finish`) right after a doubled `</arg_key>` keeps the open member prefix,
+        // emits `UnterminatedRegion`, drops any partial tag as wrapping, and conserves bytes.
+        for (call, expected_dropped) in [
+            (
+                "f<arg_key>n</arg_key></arg_key>",
+                vec!["<arg_key>n</arg_key>"],
+            ),
+            (
+                "f<arg_key>n</arg_key></arg_key>\n<arg_v",
+                vec!["<arg_key>n</arg_key>", "<arg_v"],
+            ),
+        ] {
+            let events = run(&[call], true);
+            assert_eq!(arguments(&events), r#"{"n": "#, "{call:?}");
+            assert_eq!(
+                malformed(&events),
+                [
+                    ("", MalformedReason::TagOutOfPlace),
+                    ("", MalformedReason::UnterminatedRegion),
+                ],
+                "{call:?}"
+            );
+            assert_eq!(refused(&events), ["</arg_key>"], "{call:?}");
+            assert_eq!(dropped(&events), expected_dropped, "{call:?}");
+            assert_eq!(ends(&events), [""], "{call:?}");
+            assert_eq!(bytes(&events), call, "{call:?}");
+        }
+
+        // Text between `</arg_key>` and the call's close followed by whitespace drops the trailing
+        // whitespace as wrapping rather than refusing it as a cut tag.
+        let call = "f<arg_key>n</arg_key>junk   ";
+        let events = run(&[call], false);
+        nothing_empty(&events);
+        assert_eq!(arguments(&events), "");
+        assert_eq!(reasons(&events), [MalformedReason::TextBetweenTags]);
+        assert_eq!(refused(&events), ["junk"]);
+        assert_eq!(dropped(&events), ["<arg_key>n</arg_key>", "   "]);
+        assert_eq!(bytes(&events), format!("{call}{CLOSE}"));
     }
 }
