@@ -7,7 +7,8 @@
 //! Under a spec that picks the decode after its prefill, the route asks its
 //! controller for the pair's decode again behind the prefill's answer.
 //! A pair that an admission holds waits in the route under a controller's
-//! address too.
+//! address too. Under a controller's spec that limits tokens, the decode of
+//! a chat stream is asked for its usage frame.
 //!
 //! The cases stand on the two targets that build the controller's client.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1729,6 +1730,82 @@ async fn a_pair_is_charged_once_in_a_limit_its_controller_counts() {
         let counted = counted.await.expect("the chat's pair is charged");
         assert_eq!(counted, behind + 1, "a chat is one request");
         assert!(stands(&app), "the session stood throughout");
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// Under a served controller whose spec limits tokens, the decode of a chat
+/// stream is asked for its usage frame, as under a spec the gateway hosts.
+/// The gateway puts the spec its controller pushes in force on its own
+/// engine and reads it again ahead of its answer to the push. So the
+/// callers' word says the limit of tokens once that answer stands, and the
+/// route's ask reads that word alone, whoever places the pair. The prefill
+/// side is asked nothing. The client asked for no frame, and reads the
+/// stream with none.
+#[tokio::test]
+async fn a_chat_streams_decode_is_asked_for_the_usage_frame_under_a_controllers_token_limit() {
+    use crate::routers::{
+        common::placement::hold::limited_spec,
+        http::router::usage_frame::{stream_of, streaming_worker, Writes},
+    };
+
+    let limits = json!([{ "by": "admission", "tokens_per_minute": 1_000_000, "mode": "enforce" }]);
+    let document = PolicySpec::pair_presets("round_robin", "round_robin");
+    let document = limited_spec(document.expect("the pair presets"), limits);
+    let (controller, [address, control], _file) = controller_holding(&document).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (prefill, prefill_sent) = spawn_recording_stub("{}").await;
+        let (decode, decode_sent) = streaming_worker(Writes::NoMember);
+        let decode = spawn_stub(decode).await;
+        tell_worker(&holder, &store, &prefill, Role::Prefill);
+        tell_worker(&holder, &store, &decode, Role::Decode);
+        let (_app, router) = gateway_following(address).await;
+        // The gateway answers a push behind its read of the pushed spec.
+        let (_, took, refused) = answer_at(control).await;
+        assert!(took, "the gateway takes the pushed spec: {refused}");
+
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let chat: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": MODEL,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .expect("a chat request");
+        let response = router
+            .route_chat(None, &tenant, Arc::new(chat), MODEL)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let read = String::from_utf8(body.expect("the body").to_vec());
+        let unasked = stream_of(Writes::NoMember, false);
+        assert_eq!(read.expect("an event stream"), unasked);
+
+        let options = |body: &Value| body.get("stream_options").cloned();
+        let decode_asked = {
+            let sent = decode_sent.lock().expect("the sent bodies");
+            options(sent.last().expect("the chat reached the decode"))
+        };
+        assert_eq!(decode_asked, Some(json!({"include_usage": true})));
+        let prefill_asked = {
+            let sent = prefill_sent.lock().expect("the sent bodies");
+            let mut chats = sent
+                .iter()
+                .filter(|(path, _)| path == "/v1/chat/completions");
+            let (_, body) = chats.next_back().expect("the chat reached the prefill");
+            options(body)
+        };
+        assert_eq!(prefill_asked, None, "the prefill side is asked nothing");
 
         stop.send(()).expect("the controller still serves");
     };
