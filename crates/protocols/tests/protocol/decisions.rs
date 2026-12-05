@@ -327,6 +327,18 @@ fn validates_documented_text_field_maxima() {
 }
 
 #[test]
+fn validates_the_input_text_maximum_in_every_text_form() {
+    let maximum = "x".repeat(10_485_760);
+    let too_long = format!("{maximum}x");
+    for (text, valid) in [(&maximum, true), (&too_long, false)] {
+        for input in [json!(text), json!([{"role": "user", "content": text}])] {
+            let parsed: DecisionsRequest = serde_json::from_value(request(input)).unwrap();
+            assert_eq!(parsed.validate().is_ok(), valid);
+        }
+    }
+}
+
+#[test]
 fn json_schema_distinguishes_optional_non_null_fields_from_required_nullable_names() {
     let choice = serde_json::to_value(schemars::schema_for!(DecisionChoice)).unwrap();
     assert_eq!(choice["properties"]["description"]["type"], json!("string"));
