@@ -101,9 +101,10 @@ fn layout() -> Layout {
 /// A call's header after ` to=`: the tool's name up to a space or the next marker, whatever else
 /// the header holds (the channel, `<|constrain|>xml`), and `<|message|>`; the parameters as
 /// `<rfl:parameter\b[^>]*?\bname="(?P<key>[^"]+)"[^>]*?>\n?(?P<value>.*?)` finds them, each value
-/// up to `\n</rfl:parameter>` or `</rfl:parameter>`; a value reads as JSON where it is JSON and
-/// otherwise as text without the whitespace at both ends, so the newline the template writes on
-/// either side of a value is not the value's.
+/// up to `\n</rfl:parameter>` or `</rfl:parameter>`, so the newline the template writes on either
+/// side of a value is not the value's. The table names no reader: values read as the tagged tables
+/// read theirs ([`Inferred`](crate::shape::Inferred)), not by the template's parser below, so a
+/// value read as text keeps the rest of its whitespace.
 fn call_shape() -> CallShape {
     let name = Class::new([' ', '\t', '\n', '\x0C', '\r', '<'].map(|c| (c, c)), true);
     let not_gt = || none_of(">");
@@ -189,7 +190,7 @@ mod tests {
 
     /// A turn reads as the template writes it: the thought, then the calls, each a message to
     /// the tool by its bare name with one element a parameter, the values typed where they are
-    /// JSON; or the answer.
+    /// JSON and a text value's blanks at both ends kept; or the answer.
     #[test]
     fn a_turn_reads_as_the_template_writes_it() {
         let call = |name: &str, key: &str, value: &str| {
@@ -230,6 +231,15 @@ mod tests {
                 None,
                 None,
                 vec![("get_weather", r#"{"city": "Paris", "days": 3}"#)],
+            ),
+            (
+                format!(
+                    "<|channel|>analysis<|message|><|end|>{}",
+                    call("write_file", "content", "  eggs and milk \t")
+                ),
+                None,
+                None,
+                vec![("write_file", r#"{"content": "  eggs and milk \t"}"#)],
             ),
             (
                 "<|channel|>analysis<|message|>Think.<|end|><|start|>assistant<|channel|>final\

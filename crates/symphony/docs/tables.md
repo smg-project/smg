@@ -1468,8 +1468,9 @@ before the channel where gpt-oss writes `to=functions.NAME`, on the `analysis` c
 on a line of its own. Parallel calls are consecutive messages, `<|end|><|start|>assistant`
 between two of them.
 
-A value reads as JSON where it is JSON and otherwise as text without the whitespace at both
-ends, so the newline the template writes on either side of it is not the value's. The layout
-writes a forced call as the template renders one. The template closes every message with
+The tag takes the newline the template writes after it and the end the one before
+`</rfl:parameter>`, so neither is the value's. The table names no reader, so a value reads as the
+tagged tables read theirs, not by the parser the template declares: a value read as text keeps
+the rest of its whitespace. The layout writes a forced call as the template renders one. The template closes every message with
 `<|end|>`, the system's and the developer's too, so every generation prompt ends with it and the
 turn's opener.
