@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use rmcp::{service::RunningService, RoleClient};
 
 use super::config::{McpProxyConfig, McpServerConfig, McpTransport};
-use crate::error::McpResult;
+use crate::{error::McpResult, inventory::ToolEntry};
 
 type McpClient = RunningService<RoleClient, ()>;
 type EvictionCallback = Arc<dyn Fn(&PoolKey) + Send + Sync>;
@@ -107,6 +107,9 @@ pub(crate) struct CachedConnection {
     pub client: Arc<McpClient>,
     /// The connection's tool listing. It leaves the pool with the connection.
     pub listing: Listing,
+    /// The tools the connection listed with its own credentials and tenant;
+    /// none until it lists. They leave the pool with the connection.
+    pub tools: Arc<[ToolEntry]>,
 }
 
 impl CachedConnection {
@@ -114,6 +117,7 @@ impl CachedConnection {
         Self {
             client,
             listing: Listing::Pending,
+            tools: Arc::from([]),
         }
     }
 }
@@ -282,18 +286,20 @@ impl McpConnectionPool {
         }
     }
 
-    /// Record where `client`'s tool listing stands. The record is the listing
-    /// connection's: a key the pool no longer holds, or holds for a connection
-    /// pooled since (the lister evicted during its listing), is left alone.
-    /// `store` puts the listed tools into the inventory and runs under the
-    /// pool's lock for that same connection alone: the tools of a connection
-    /// the pool holds no more stay out, since nothing would clear them.
-    /// Answers whether that connection was still pooled (whether `store` ran).
+    /// Record where `client`'s tool listing stands and the tools it listed.
+    /// The record is the listing connection's: a key the pool no longer
+    /// holds, or holds for a connection pooled since (the lister evicted
+    /// during its listing), is left alone. `store` puts the listed tools into
+    /// the inventory and runs under the pool's lock for that same connection
+    /// alone: the tools of a connection the pool holds no more stay out, since
+    /// nothing would clear them. Answers whether that connection was still
+    /// pooled (whether `store` ran).
     pub(crate) fn set_listing(
         &self,
         key: &PoolKey,
         client: &Arc<McpClient>,
         listing: Listing,
+        tools: Arc<[ToolEntry]>,
         store: impl FnOnce(),
     ) -> bool {
         let mut connections = self.connections.lock();
@@ -305,7 +311,17 @@ impl McpConnectionPool {
         };
         store();
         cached.listing = listing;
+        cached.tools = tools;
         true
+    }
+
+    /// The tools the connection pooled under `key` listed; `None` for a key
+    /// the pool does not hold. No promotion.
+    pub(crate) fn listed_tools(&self, key: &PoolKey) -> Option<Arc<[ToolEntry]>> {
+        self.connections
+            .lock()
+            .peek(key)
+            .map(|cached| Arc::clone(&cached.tools))
     }
 
     /// Takes `client` out of the pool when `key` still holds that very

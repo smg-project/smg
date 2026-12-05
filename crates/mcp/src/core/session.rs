@@ -6,7 +6,10 @@
 //! representation), only this struct and its constructor need updating — not every
 //! router function signature.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+};
 
 use futures::stream::{self, StreamExt};
 
@@ -130,7 +133,8 @@ impl<'a> McpToolSession<'a> {
         let request_id = request_id.into();
         let tenant_ctx = TenantContext::default();
         let server_keys: Vec<String> = mcp_servers.iter().map(|b| b.server_key.clone()).collect();
-        let mut mcp_tools = Self::collect_visible_mcp_tools(orchestrator, &server_keys);
+        let mut mcp_tools =
+            Self::collect_visible_mcp_tools(orchestrator, &mcp_servers, &server_keys);
         // A request's own server whose key the pool holds no more: its calls
         // find no server, and its listing says so, where it read as a listing
         // of no tools. Asked after the tools are read: a connection that
@@ -311,11 +315,32 @@ impl<'a> McpToolSession<'a> {
         let exposed = self.exposed_name_map.get(&invoked_name);
         // A session calls what it listed: the entry read here is the one the
         // call runs, and an entry whose alias target is not the listed one is
-        // not this session's tool.
+        // not this session's tool. A binding with a pool key runs the entry
+        // its own connection listed, as the session holds it.
         let entry = exposed.and_then(|binding| {
-            self.orchestrator
-                .tool_inventory()
-                .get_entry(&binding.server_key, &binding.resolved_tool_name)
+            let pooled = binding
+                .binding_index
+                .and_then(|index| self.all_mcp_servers.get(index))
+                .is_some_and(|b| b.pool_key.is_some());
+            // While the inventory still has the name: a call whose connection
+            // left the pool with the address's last key reads it gone.
+            if pooled {
+                self.orchestrator
+                    .tool_inventory()
+                    .has_tool_qualified(&binding.server_key, &binding.resolved_tool_name)
+                    .then(|| {
+                        self.mcp_tools.iter().find(|entry| {
+                            entry.server_key() == binding.server_key
+                                && entry.tool_name() == binding.resolved_tool_name
+                        })
+                    })
+                    .flatten()
+                    .cloned()
+            } else {
+                self.orchestrator
+                    .tool_inventory()
+                    .get_entry(&binding.server_key, &binding.resolved_tool_name)
+            }
         });
         let admitted = exposed.filter(|binding| {
             entry.as_ref().is_none_or(|now| {
@@ -669,11 +694,46 @@ impl<'a> McpToolSession<'a> {
         (exposed_name_map, exposed_name_by_qualified)
     }
 
+    /// `server_keys` are the bindings' keys, in the bindings' order.
     fn collect_visible_mcp_tools(
         orchestrator: &McpOrchestrator,
+        bindings: &[McpServerBinding],
         server_keys: &[String],
     ) -> Vec<ToolEntry> {
-        let direct_tools = orchestrator.list_tools_for_servers(server_keys);
+        // The tools in the order of the bindings: a binding with a pool key
+        // reads the tools its own connection listed, never a listing made
+        // with other credentials or for another tenant, once a key; any other
+        // binding reads the server's entries, once a server. An address bound
+        // before keeps its first binding's entry for a name.
+        let mut bound = HashSet::with_capacity(bindings.len());
+        let bound_again: HashSet<&str> = bindings
+            .iter()
+            .map(|binding| binding.server_key.as_str())
+            .filter(|server_key| !bound.insert(*server_key))
+            .collect();
+        let mut read_keys: HashSet<&PoolKey> = HashSet::new();
+        let mut read_servers: HashSet<&str> = HashSet::new();
+        let mut held: HashSet<QualifiedToolName> = HashSet::new();
+        let mut direct_tools: Vec<ToolEntry> = Vec::new();
+        for binding in bindings {
+            let entries = match &binding.pool_key {
+                Some(key) if !read_keys.insert(key) => continue,
+                Some(key) => orchestrator
+                    .pooled_tools(key)
+                    .map_or_else(Vec::new, |tools| tools.to_vec()),
+                None if !read_servers.insert(binding.server_key.as_str()) => continue,
+                None => {
+                    orchestrator.list_tools_for_servers(std::slice::from_ref(&binding.server_key))
+                }
+            };
+            if bound_again.contains(binding.server_key.as_str()) {
+                append_new_names(&mut direct_tools, &mut held, entries, |entry| {
+                    entry.qualified_name.clone()
+                });
+            } else {
+                direct_tools.extend(entries);
+            }
+        }
         let server_key_set: HashSet<&str> = server_keys.iter().map(String::as_str).collect();
 
         let mut aliases_by_target: HashMap<QualifiedToolName, Vec<ToolEntry>> = HashMap::new();
@@ -812,6 +872,18 @@ fn sanitize_tool_token(input: &str) -> String {
     } else {
         out.to_string()
     }
+}
+
+/// Append each of `entries` whose name `held` does not hold yet, and hold
+/// it: one lookup an entry, so the first entry of a name stays and the order
+/// of the rest is kept.
+fn append_new_names<T, K: Eq + Hash>(
+    tools: &mut Vec<T>,
+    held: &mut HashSet<K>,
+    entries: impl IntoIterator<Item = T>,
+    name: impl Fn(&T) -> K,
+) {
+    tools.extend(entries.into_iter().filter(|entry| held.insert(name(entry))));
 }
 
 #[cfg(test)]
