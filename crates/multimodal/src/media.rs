@@ -1167,6 +1167,12 @@ impl MediaConnector {
             .await
     }
 
+    /// Validate and wrap encoded image bytes into an [`ImageFrame`] for lazy pixel decoding.
+    ///
+    /// Supports the `image` crate formats enabled by default, plus HEIF, HEIC, and AVIF when
+    /// built with the optional `heif` feature (see `crates/multimodal/README.md` for system
+    /// codec dependencies and licensing). Without `heif` or matching codec libraries, HEIF/HEIC/AVIF
+    /// inputs cleanly return [`MediaConnectorError::Image`].
     pub fn decode_image(
         bytes: Bytes,
         detail: ImageDetail,
@@ -6161,6 +6167,9 @@ fn skip_ppm_whitespace_and_comments(bytes: &[u8], pos: &mut usize) {
     }
 }
 
+#[cfg(feature = "heif")]
+mod heif;
+
 #[cfg(test)]
 mod tests;
 
@@ -6179,6 +6188,24 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
             value,
             factor: MAX_LONG_SIDE_PIXEL_FACTOR,
         });
+    }
+    Ok(())
+}
+
+/// Rejects degenerate zero-dimension images before allocating or invoking `read_image`.
+fn reject_zero_dimensions(
+    width: u32,
+    height: u32,
+    format: Option<image::ImageFormat>,
+) -> Result<(), MediaConnectorError> {
+    if width == 0 || height == 0 {
+        let hint = format.map_or(
+            image::error::ImageFormatHint::Unknown,
+            image::error::ImageFormatHint::Exact,
+        );
+        return Err(MediaConnectorError::Image(image::ImageError::Decoding(
+            image::error::DecodingError::new(hint, "image has zero width or height"),
+        )));
     }
     Ok(())
 }
@@ -6212,10 +6239,11 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
 /// the JPEG class of cost); without it, or for an animation, the `image`
 /// crate's decoder takes it, with the same pixels on the files checked.
 /// An icon file is read as the PNG its chosen entry holds, when it holds one
-/// (`ico_png_entry`). AVIF is not decoded: no decoder for it is among the
-/// crate's dependencies, and such a file is refused with a typed error that
-/// names the format. OpenEXR, Radiance HDR and farbfeld are refused the same
-/// way: their decoders are left out of the build.
+/// (`ico_png_entry`). HEIF/HEIC/AVIF decoding requires the optional `heif`
+/// feature (and matching system codec libraries at build time); otherwise such
+/// files are refused with [`MediaConnectorError::Image`]. OpenEXR, Radiance
+/// HDR and farbfeld are refused the same way: their decoders are left out of
+/// the build.
 ///
 /// `header_orientation` is the tag [`read_image_header`] read from these
 /// bytes, when the caller holds it: the JPEG path then applies it without
@@ -6269,48 +6297,54 @@ pub(crate) fn decode_frame_bytes(
                     // metadata chunk, read as the fallback decoder reads it.
                     oriented(image, webp_orientation(bytes))
                 }
-                None => {
-                    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-                        .with_guessed_format()
-                        .map_err(MediaConnectorError::Io)?;
-                    let is_png = reader.format() == Some(image::ImageFormat::Png);
-                    let is_bmp = reader.format() == Some(image::ImageFormat::Bmp);
-                    let mut decoder = reader.into_decoder()?;
-                    // `ImageReader::decode` reserves the decoded buffer against the
-                    // crate's allocation limit (512 MiB by default) before it
-                    // decodes; `into_decoder` does not, so the reservation is made
-                    // here. A file whose header declares more than the limit (a
-                    // decompression bomb, or a JPEG the turbojpeg path handed over
-                    // for its size) is refused without the allocation.
-                    let mut limits = image::Limits::default();
-                    limits.reserve(decoder.total_bytes())?;
-                    decoder.set_limits(limits)?;
-                    let orientation = decoder
-                        .orientation()
-                        .unwrap_or(image::metadata::Orientation::NoTransforms);
-                    // A bitmap of the plain kind is read here, behind the
-                    // decoder's own reading of the header and the reservation
-                    // above; any other one stays with the decoder.
-                    let plain_bmp = if is_bmp {
-                        plain_bmp_into_pool(bytes, decoder.dimensions())
-                    } else {
-                        None
-                    };
-                    let image = if is_png {
-                        // The PNG decoder writes every byte of the image
-                        // it reports.
-                        eight_bit_into_pool(decoder, false)?
-                    } else if let Some(image) = plain_bmp {
-                        image
-                    } else {
-                        // No other decoder is held to that (a GIF pixel
-                        // beyond its colour table is never written): its
-                        // buffer arrives zeroed, as the crate's own vector
-                        // does.
-                        eight_bit_into_pool(decoder, true)?
-                    };
-                    oriented(image, orientation)
-                }
+                None => match decode_heif(bytes) {
+                    Some(result) => result?,
+                    None => {
+                        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+                            .with_guessed_format()
+                            .map_err(MediaConnectorError::Io)?;
+                        let format = reader.format();
+                        let is_png = format == Some(image::ImageFormat::Png);
+                        let is_bmp = format == Some(image::ImageFormat::Bmp);
+                        let mut decoder = reader.into_decoder()?;
+                        let (width, height) = decoder.dimensions();
+                        reject_zero_dimensions(width, height, format)?;
+                        // `ImageReader::decode` reserves the decoded buffer against the
+                        // crate's allocation limit (512 MiB by default) before it
+                        // decodes; `into_decoder` does not, so the reservation is made
+                        // here. A file whose header declares more than the limit (a
+                        // decompression bomb, or a JPEG the turbojpeg path handed over
+                        // for its size) is refused without the allocation.
+                        let mut limits = image::Limits::default();
+                        limits.reserve(decoder.total_bytes())?;
+                        decoder.set_limits(limits)?;
+                        let orientation = decoder
+                            .orientation()
+                            .unwrap_or(image::metadata::Orientation::NoTransforms);
+                        // A bitmap of the plain kind is read here, behind the
+                        // decoder's own reading of the header and the reservation
+                        // above; any other one stays with the decoder.
+                        let plain_bmp = if is_bmp {
+                            plain_bmp_into_pool(bytes, (width, height))
+                        } else {
+                            None
+                        };
+                        let image = if is_png {
+                            // The PNG decoder writes every byte of the image
+                            // it reports.
+                            eight_bit_into_pool(decoder, false)?
+                        } else if let Some(image) = plain_bmp {
+                            image
+                        } else {
+                            // No other decoder is held to that (a GIF pixel
+                            // beyond its colour table is never written): its
+                            // buffer arrives zeroed, as the crate's own vector
+                            // does.
+                            eight_bit_into_pool(decoder, true)?
+                        };
+                        oriented(image, orientation)
+                    }
+                },
             }
         }
     };
@@ -6805,6 +6839,21 @@ fn opaque_lead(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
     lead
 }
 
+/// Decodes a HEIF/HEIC/AVIF container through [`heif::decode_into_pool`] when
+/// the `heif` feature is enabled, returning `None` for non-HEIF inputs.
+fn decode_heif(bytes: &[u8]) -> Option<Result<image::DynamicImage, MediaConnectorError>> {
+    #[cfg(feature = "heif")]
+    {
+        heif::is_heif_container(bytes)
+            .then(|| heif::decode_into_pool(bytes).map_err(MediaConnectorError::Image))
+    }
+    #[cfg(not(feature = "heif"))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
 /// [`decode_frame_bytes`] for bytes whose header nobody read first.
 #[cfg(test)]
 pub(crate) fn decode_image_bytes(
@@ -6828,17 +6877,18 @@ fn read_image_header(
     // so it is handed the part before the first scan, which holds the size
     // and the orientation tag. Where that part does not read, the whole file
     // is read and its answer stands, a refusal too.
-    let header = header_part(bytes).and_then(|part| header_of(part).ok());
+    let header = match header_part(bytes).and_then(|part| header_of(part).ok()) {
+        Some(header) => header,
+        None => header_of(bytes)?,
+    };
     let ImageHeader {
         size: (stored_width, stored_height),
         orientation,
         color,
         coefficient_bytes,
         decode_frame,
-    } = match header {
-        Some(header) => header,
-        None => header_of(bytes)?,
-    };
+        heif_peak_decode_bytes,
+    } = header;
     let (width, height) = if orientation_swaps_axes(orientation) {
         (stored_height, stored_width)
     } else {
@@ -6915,10 +6965,12 @@ fn read_image_header(
         let coefficient_bytes = coefficient_bytes
             .unwrap_or_else(|| most((stored_width, stored_height)))
             .max(decode_frame.map_or(0, most));
-        reserve_input_bytes(
-            reserve,
-            source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes)),
-        )?;
+        let post_decode_bytes =
+            source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes));
+        let peak_bytes = heif_peak_decode_bytes.map_or(post_decode_bytes, |decode_peak| {
+            decode_peak.max(post_decode_bytes)
+        });
+        reserve_input_bytes(reserve, peak_bytes)?;
     }
     let (width, height) = resized.unwrap_or((width, height));
     Ok((ImageSize::new(width, height), orientation))
@@ -6937,8 +6989,9 @@ pub(crate) fn encoded_image_size(
     )
 }
 
-/// What the image decoder reads of an encoded image's header, and what its
-/// decode holds beside the pixels.
+/// What the image decoder reads of an encoded image's header, what its
+/// decode holds beside the pixels, and the optional HEIF decode-peak estimate
+/// returned by [`header_of`].
 struct ImageHeader {
     /// The stored width and height.
     size: (u32, u32),
@@ -6954,13 +7007,30 @@ struct ImageHeader {
     /// not the pixel count: the input charge takes each term at the larger of
     /// the two frames.
     decode_frame: Option<(u32, u32)>,
+    /// Peak live pixel-buffer bytes across `libheif` decoding and pooled row copy,
+    /// or `None` for formats decoded outside `heif`.
+    heif_peak_decode_bytes: Option<usize>,
 }
 
 /// The [`ImageHeader`] of an encoded image.
 fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
+    #[cfg(feature = "heif")]
+    if heif::is_heif_container(bytes) {
+        let info = heif::read_header_info(bytes)?;
+        reject_zero_dimensions(info.dimensions.0, info.dimensions.1, None)?;
+        return Ok(ImageHeader {
+            size: info.dimensions,
+            orientation: image::metadata::Orientation::NoTransforms,
+            color: info.color_type,
+            coefficient_bytes: Some(0),
+            decode_frame: None,
+            heif_peak_decode_bytes: Some(info.peak_decode_bytes),
+        });
+    }
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(MediaConnectorError::Io)?;
+    let format = reader.format();
     // A JPEG's header is walked first. Where every segment of it keeps the
     // rules its decoder parses by, the walk states what that decoder would
     // and the decoder is not built: it copies what it is handed and builds a
@@ -7008,22 +7078,25 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
             color,
             coefficient_bytes,
             decode_frame: decode_frame(size),
+            heif_peak_decode_bytes: None,
         });
     }
     let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    reject_zero_dimensions(width, height, format)?;
     // The decoder has parsed a JPEG's header by now; its own orientation call
     // would parse every table of it a second time.
     let orientation = walked
         .map(|header| header.orientation)
         .or_else(|| decoder.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let size = decoder.dimensions();
     Ok(ImageHeader {
-        size,
+        size: (width, height),
         orientation,
         color: decoder.color_type(),
         coefficient_bytes,
-        decode_frame: decode_frame(size),
+        decode_frame: decode_frame((width, height)),
+        heif_peak_decode_bytes: None,
     })
 }
 
