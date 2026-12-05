@@ -3056,8 +3056,8 @@ impl SchedulerState {
         }
 
         // ---- 4. Completion: release references, emit the terminal event ----
-        let mut still = Vec::with_capacity(self.running.len());
-        for r in std::mem::take(&mut self.running) {
+        let mut running = std::mem::take(&mut self.running);
+        running.retain(|r| {
             if r.finished() || r.events.is_closed() {
                 if r.finished() {
                     sends.push((
@@ -3070,13 +3070,14 @@ impl SchedulerState {
                         },
                     ));
                 }
-                self.release(&r, p);
+                self.release(r, p);
                 Self::forget(&mut self.held_ids, &r.request_id);
+                false
             } else {
-                still.push(r);
+                true
             }
-        }
-        self.running = still;
+        });
+        self.running = running;
         debug_assert_eq!(
             self.held_ids.values().sum::<usize>(),
             self.in_flight(),
@@ -4024,6 +4025,28 @@ mod tests {
             (rate - own).abs() < 1e-6,
             "{rate} vs the pass's own {own}: the first pass's {first} expired by the end"
         );
+    }
+
+    #[test]
+    fn the_requests_that_go_on_stay_in_their_vector_in_order() {
+        let p = EngineParams::default();
+        let mut st = SchedulerState::new();
+        let mut events = Vec::new();
+        for (id, max_new) in [("a", 8), ("b", 2), ("c", 8)] {
+            let (r, rx) = req(id, vec![7; 8], max_new);
+            st.enqueue(r, &p);
+            events.push(rx);
+        }
+        st.step(&p);
+        let buffer = st.running.as_ptr();
+        st.step(&p);
+        assert_eq!(
+            st.running.as_ptr(),
+            buffer,
+            "the requests that go on stay in their vector"
+        );
+        let ids: Vec<&str> = st.running.iter().map(|r| &*r.request_id).collect();
+        assert_eq!(ids, ["a", "c"], "b finished and left, the order held");
     }
 
     /// The snapshot's prefill rate: none before any pass prefilled, then
