@@ -8,7 +8,10 @@ use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -309,15 +312,19 @@ impl ProtoGenerateResponse {
         }
     }
 
-    /// The prompt's and the output's token counts a `Complete` reports.
-    /// `None` for a chunk and for an empty response.
-    pub(crate) fn complete_counts(&self) -> Option<(u32, u32)> {
+    /// The token counts a `Complete` reports: the prompt's, the output's,
+    /// and the part of the prompt its engine served from its prefix cache
+    /// ([`Self::cached_tokens`]). `None` for a chunk and for an empty
+    /// response.
+    pub(crate) fn complete_counts(&self) -> Option<(u32, u32, u32)> {
         macro_rules! of_complete {
             ($wire:ident, $response:expr) => {
                 match &$response.response {
-                    Some($wire::generate_response::Response::Complete(complete)) => {
-                        Some((complete.prompt_tokens, complete.completion_tokens))
-                    }
+                    Some($wire::generate_response::Response::Complete(complete)) => Some((
+                        complete.prompt_tokens,
+                        complete.completion_tokens,
+                        complete.cached_tokens,
+                    )),
                     Some($wire::generate_response::Response::Chunk(_)) | None => None,
                 }
             };
@@ -827,6 +834,19 @@ pub enum ProtoStream {
 /// the engine's tail past the stop too. One of a batch's streams adds its
 /// part through the end the batch shares, and one that states none leaves
 /// the batch's count a lower bound.
+///
+/// A clean end states the cached part of the prompt too, where it is over
+/// zero ([`RequestEnd::add_cached_tokens`]): the count its `Complete`
+/// frames state, counted as the prompt is. A pair's decode side never
+/// states its own frames' count: its engine counts the prefix it was handed
+/// as cached. A pair's cached part is its prefill's. The prefill side's
+/// stream notes it as its `Complete` frames pass and tells nothing, and
+/// the decode side's clean end states what was noted
+/// ([`ProtoStream::report_pair_through`]). A decode side that came stamped
+/// states its stamp's ([`ProtoStream::decode_side`]). A pair's end that
+/// states no prompt states no cached part, and a failure states none. A
+/// stop states the count its reader hands, and a pair's stop what its
+/// clean end states.
 pub struct ReportedStream {
     inner: ProtoStream,
     end: CountedEnd,
@@ -850,22 +870,46 @@ struct CountedEnd {
     handle: RequestEnd,
     tokens_in: u32,
     tokens_out: u32,
+    /// The cached part of the prompt, counted as the prompt is: once, the
+    /// greatest a choice reports. A pair's decode side that came stamped
+    /// holds its stamp's count here, and a pair's prefill side the greatest
+    /// it has noted.
+    tokens_cached: u32,
     /// Whether a chunk of a `Delta` stream passed: the output is then the
     /// chunks' count, and no `Complete` adds to it.
     by_chunks: bool,
+    /// Whether this is a pair's decode side. Its own frames' cached count
+    /// is the prefix its engine was handed, whatever the cache held: none
+    /// of them is read, and a reader's stop hands none either.
+    of_pair: bool,
+    /// Whether this is a pair's prefill side: the layer notes the pair's
+    /// cached part and nothing else, and it tells no end.
+    cached_alone: bool,
+    /// The pair's cached part as its prefill side notes it, where the
+    /// pair's two streams both stand when their layers are put: the
+    /// prefill's layer writes it, and the decode's reads it at its clean
+    /// end.
+    noted: Option<Arc<AtomicU32>>,
 }
 
 impl ReportedStream {
-    /// The stream met `item`. A `Complete` is read for its two counts and
-    /// a chunk of a `Delta` stream for the tokens it carries: no other
+    /// The stream met `item`. A `Complete` is read for its counts and a
+    /// chunk of a `Delta` stream for the tokens it carries: no other
     /// response is looked at. An end is told, a clean one behind the counts
     /// it states.
     #[inline]
     fn met(&mut self, item: Option<&Result<ProtoGenerateResponse, tonic::Status>>) {
         let failure = match item {
             Some(Ok(response)) => {
-                if let Some((prompt, output)) = response.complete_counts() {
+                if let Some((prompt, output, cached)) = response.complete_counts() {
+                    if self.end.cached_alone {
+                        self.note_prefill(cached);
+                        return;
+                    }
                     self.end.tokens_in = self.end.tokens_in.max(prompt);
+                    if !self.end.of_pair {
+                        self.end.tokens_cached = self.end.tokens_cached.max(cached);
+                    }
                     // Behind a `Delta` stream's chunks a `Complete` states
                     // the last chunk's tokens again: the chunks were the count.
                     if !self.end.by_chunks {
@@ -880,13 +924,37 @@ impl ReportedStream {
             Some(Err(status)) => Some(status),
             None => None,
         };
+        if self.end.cached_alone {
+            // A pair's prefill side noted its part as its frames passed.
+            // The end is its decode's to tell.
+            return;
+        }
         let counted = std::mem::take(&mut self.end);
         let mut end = counted.handle;
         let shared = self.among.take();
         if failure.is_none() {
+            // A pair's cached part is what its prefill side noted, or its
+            // stamp's. It is a part of the prompt this end states: an end
+            // that states no prompt states none of it. A part of zero is
+            // stated by no call: nobody stated one.
+            let cached = match &counted.noted {
+                _ if counted.of_pair && counted.tokens_in == 0 => 0,
+                Some(noted) => noted.load(Ordering::Relaxed),
+                None => counted.tokens_cached,
+            };
             match &shared {
-                Some(shared) => shared.add_tokens(counted.tokens_in, counted.tokens_out),
-                None => end.add_tokens(counted.tokens_in, counted.tokens_out),
+                Some(shared) => {
+                    shared.add_tokens(counted.tokens_in, counted.tokens_out);
+                    if cached != 0 {
+                        shared.add_cached_tokens(cached);
+                    }
+                }
+                None => {
+                    end.add_tokens(counted.tokens_in, counted.tokens_out);
+                    if cached != 0 {
+                        end.add_cached_tokens(cached);
+                    }
+                }
             }
         }
         if let Some(shared) = shared {
@@ -895,6 +963,20 @@ impl ReportedStream {
         match failure {
             Some(status) => end.report_with(|| status.end_status()),
             None => end.report(200, || true),
+        }
+    }
+
+    /// A pair's prefill side met a `Complete` that states `cached`. The
+    /// greatest so far is noted at once, for the decode side's clean end:
+    /// the prefill's reader may stop at this frame and drop the stream
+    /// unread. Out of line: one call a prefill sample.
+    #[inline(never)]
+    fn note_prefill(&mut self, cached: u32) {
+        if cached > self.end.tokens_cached {
+            self.end.tokens_cached = cached;
+            if let Some(noted) = &self.end.noted {
+                noted.store(cached, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -1046,6 +1128,13 @@ impl PrefillCachedTokens {
         if let Some(value) = self.for_index(index) {
             *cached = value;
         }
+    }
+
+    /// The greatest cache hit a prefill completion recorded: a pair's
+    /// cached part, counted as a request's prompt is. Zero where none was
+    /// recorded.
+    fn greatest(&self) -> u32 {
+        self.by_index.values().copied().max().unwrap_or(0)
     }
 }
 
@@ -1544,11 +1633,64 @@ impl ProtoStream {
         }
     }
 
+    /// [`Self::report_through`] for a pair's two streams: `end` is the
+    /// handle on its decode's end. An empty handle leaves both streams as
+    /// they are, behind the one test a single stream pays. The decode side
+    /// tells the end, as a single stream does. The prefill side notes the
+    /// pair's cached part and nothing else: it is the side that read the
+    /// prompt against its cache, and the decode's engine counts the prefix
+    /// it was handed as cached ([`PrefillCachedTokens`]).
+    #[inline]
+    pub(crate) fn report_pair_through(prefill: &mut Self, decode: &mut Self, end: RequestEnd) {
+        if !end.is_empty() {
+            Self::put_pair_layers(prefill, decode, end, None);
+        }
+    }
+
+    /// [`Self::report_pair_through`] behind its test of the handle, and for
+    /// a pair of a batch, whose decode side takes `among` as any stream of
+    /// a batch does ([`Self::put_report_layer`]). The prefill's layer notes
+    /// the greatest cached count its `Complete` frames state, and tells
+    /// nothing. The decode's layer states what was noted at its clean end:
+    /// a pair's prefill is read ahead of its decode's end. A failed end
+    /// states none of it.
+    ///
+    /// A decode side that comes stamped had its prefill drained: the stamp
+    /// holds the pair's cached part, the decode's layer states it, and the
+    /// prefill's stream takes no layer.
+    #[inline(never)]
+    pub(crate) fn put_pair_layers(
+        prefill: &mut Self,
+        decode: &mut Self,
+        end: RequestEnd,
+        among: Option<Arc<SharedEnd>>,
+    ) {
+        let mut of_pair = CountedEnd {
+            handle: end,
+            of_pair: true,
+            ..CountedEnd::default()
+        };
+        if !matches!(decode, Self::DecodeSide(_)) {
+            let noted = Arc::new(AtomicU32::new(0));
+            of_pair.noted = Some(Arc::clone(&noted));
+            let cached_alone = CountedEnd {
+                cached_alone: true,
+                noted: Some(noted),
+                ..CountedEnd::default()
+            };
+            // The prefill's first: an item it held is noted ahead of an end
+            // the decode's layer meets where it is put.
+            prefill.put_layer(cached_alone, None);
+        }
+        decode.put_layer(of_pair, among);
+    }
+
     /// [`Self::report_through`] behind its test of the handle: the layer is
     /// made whatever `end` holds. It goes under the stream's tracked layer,
     /// where it has one. A pair's decode side may come stamped
     /// ([`Self::decode_side`]): the layer goes under the stamp too, so it
-    /// lies in one place whichever shape sent the pair. The decision bench
+    /// lies in one place whichever shape sent the pair, and it states the
+    /// stamp's count as the pair's cached part. The decision bench
     /// counts the layer through this, on an empty handle. One of a batch's
     /// streams takes `among`, the end the batch shares, and tells through
     /// it.
@@ -1563,12 +1705,30 @@ impl ProtoStream {
     /// it here.
     #[inline(never)]
     pub(crate) fn put_report_layer(&mut self, end: RequestEnd, among: Option<Arc<SharedEnd>>) {
+        let end = CountedEnd {
+            handle: end,
+            ..CountedEnd::default()
+        };
+        self.put_layer(end, among);
+    }
+
+    /// The layer of [`Self::put_report_layer`], with the handle and the
+    /// part it counts by: a single stream's, or one side's of a pair
+    /// ([`Self::put_pair_layers`]).
+    #[inline]
+    fn put_layer(&mut self, mut end: CountedEnd, among: Option<Arc<SharedEnd>>) {
         debug_assert!(
             !matches!(self, Self::Watched(_)),
             "the layer is put before the stream is watched"
         );
         let over = match self {
-            Self::DecodeSide(side) => &mut side.inner,
+            Self::DecodeSide(side) => {
+                // A stream that comes stamped is a pair's decode side, and
+                // its stamp holds what the prefill's frames stated.
+                end.of_pair = true;
+                end.tokens_cached = side.prefill.greatest();
+                &mut side.inner
+            }
             stream => stream,
         };
         let (over, held) = match over {
@@ -1581,10 +1741,6 @@ impl ProtoStream {
         // Nothing unwinds between the take and the write that follows it.
         let empty = Self::Fanout(FanoutStream::new(Vec::new()));
         let inner = std::mem::replace(over, empty);
-        let end = CountedEnd {
-            handle: end,
-            ..CountedEnd::default()
-        };
         let mut layer = ReportedStream { inner, end, among };
         if let Some(held) = held {
             layer.met(held.as_ref());
@@ -1603,6 +1759,11 @@ impl ProtoStream {
     /// that passed hold the engine's tail past the stop. The stream is then
     /// dropped un-marked, which aborts that tail.
     ///
+    /// `counted` hands a third count behind the two: the cached part of the
+    /// prompt, as the reader read it. It takes the place of the layer's own
+    /// too. A pair's decode side takes none of it: a pair's cached part is
+    /// its prefill's, noted by that side or held off the stamp.
+    ///
     /// A streaming reader's stream over a classic request is the watch for
     /// its client over the tracked layer over its worker's own stream, and
     /// a decode side lays its stamp over that. Such a stream holds no layer
@@ -1610,7 +1771,7 @@ impl ProtoStream {
     /// before. A stream of any other shape walks its layers out of line.
     /// `counted` is asked where a layer tells, and by no other stream.
     #[inline]
-    pub(crate) fn abort_past_stop(mut self, counted: impl Fn() -> (u32, u32)) {
+    pub(crate) fn abort_past_stop(mut self, counted: impl Fn() -> (u32, u32, u32)) {
         let plain = self.has_only_watch_and_tracking()
             || matches!(
                 &self,
@@ -1635,9 +1796,16 @@ impl ProtoStream {
     /// of line: the layers are walked, and the layer tells the good end
     /// behind the reader's counts.
     #[inline(never)]
-    fn tell_stop(&mut self, counted: &dyn Fn() -> (u32, u32)) {
+    fn tell_stop(&mut self, counted: &dyn Fn() -> (u32, u32, u32)) {
         if let Some(reported) = self.reported() {
-            (reported.end.tokens_in, reported.end.tokens_out) = counted();
+            let (tokens_in, tokens_out, tokens_cached) = counted();
+            (reported.end.tokens_in, reported.end.tokens_out) = (tokens_in, tokens_out);
+            // A pair's decode side keeps what it holds: the pair's cached
+            // part is its prefill's, noted by that side or held here off
+            // the stamp.
+            if !reported.end.of_pair {
+                reported.end.tokens_cached = tokens_cached;
+            }
             reported.met(None);
         }
     }

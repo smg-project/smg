@@ -38,7 +38,10 @@ use crate::{
             sse_rechunk::{FlushTiming, RechunkPolicy, SseRechunker},
         },
         grpc::{backend_client::BasicWorkerBuilder, wire::Wire},
-        http::{stream_failure::RelaySource, usage::TenantUsageTarget},
+        http::{
+            stream_failure::RelaySource,
+            usage::{CachedPart, TenantUsageTarget},
+        },
     },
     server::http_client_builder,
 };
@@ -654,6 +657,14 @@ const USAGE_STREAM: [&[u8]; 3] = [
     b"data: [DONE]\n\n",
 ];
 
+/// [`USAGE_STREAM`] whose frame of `usage` says that four of the prompt's
+/// seven tokens were in its engine's cache.
+const HIT_STREAM: [&[u8]; 3] = [
+    USAGE_STREAM[0],
+    b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n",
+    USAGE_STREAM[2],
+];
+
 /// `chunks` as an upstream body that ends cleanly behind them.
 fn upstream_of(
     chunks: &[&'static [u8]],
@@ -680,7 +691,8 @@ fn policies_of(limited: bool) -> PolicyRegistry {
 /// placed: a good SSE head whose end is told through the handle of the
 /// request's own guard. Its observer is the one a route makes for the
 /// stream's readers: `target`, its tenant's, and the request's end where
-/// `limited` says the spec in force limits tokens.
+/// `limited` says the spec in force limits tokens. That end takes the
+/// stream's cached part, as the route of one worker's stream has it.
 fn heard_relay<S>(
     upstream: S,
     route: &'static str,
@@ -693,7 +705,8 @@ where
 {
     let (heard, guard, end) = heard_request();
     let policies = policies_of(limited);
-    let usage = StreamUsageObserver::for_readers(target, route, &end, policies.callers());
+    let (callers, cached) = (policies.callers(), CachedPart::Stated);
+    let usage = StreamUsageObserver::for_readers(target, route, &end, callers, cached);
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://127.0.0.1:1").build());
     let response = relay_streaming_body(
         upstream,
@@ -748,19 +761,29 @@ fn assert_has_line(rendered: &str, expected: &str) {
 /// states the tokens its frames reported, ahead of its good end's report,
 /// on a route the reader reads. A stream that reported none and a stream on
 /// another route state none, and so does every stream under a spec with no
-/// such limit: zero stays the word for a count nobody stated.
+/// such limit: zero stays the word for a count nobody stated. The cached
+/// part a stream's frame of `usage` states goes beside the two.
 #[tokio::test]
 async fn a_stream_states_its_tokens_ahead_of_its_good_ends_report() {
     let no_usage: [&'static [u8]; 2] = [USAGE_STREAM[0], USAGE_STREAM[2]];
     let stated = "completed Ok 200 in 7 out 9";
-    let cases: [(&'static str, &[&'static [u8]], bool, &str); 5] = [
+    let hit = "completed Ok 200 in 7 out 9 cached 4";
+    let cases: [(&'static str, &[&'static [u8]], bool, &str); 8] = [
         ("/v1/chat/completions", &USAGE_STREAM, true, stated),
         ("/v1/completions", &USAGE_STREAM, true, stated),
+        ("/v1/chat/completions", &HIT_STREAM, true, hit),
+        ("/v1/completions", &HIT_STREAM, true, hit),
         ("/v1/chat/completions", &no_usage, true, "completed Ok 200"),
         ("/generate", &USAGE_STREAM, true, "completed Ok 200"),
         (
             "/v1/chat/completions",
             &USAGE_STREAM,
+            false,
+            "completed Ok 200",
+        ),
+        (
+            "/v1/chat/completions",
+            &HIT_STREAM,
             false,
             "completed Ok 200",
         ),
@@ -845,8 +868,9 @@ fn a_classic_streams_tenant_reading_is_recorded_as_before() {
             let target = TenantUsageTarget::new(Arc::from(tenant), "m", route, "chat");
             let end = RequestEnd::default();
             let policies = policies_of(true);
+            let (callers, cached) = (policies.callers(), CachedPart::Stated);
             let usage =
-                StreamUsageObserver::for_readers(Some(target), route, &end, policies.callers());
+                StreamUsageObserver::for_readers(Some(target), route, &end, callers, cached);
             let worker: Arc<dyn Worker> =
                 Arc::new(BasicWorkerBuilder::new("http://127.0.0.1:1").build());
             let response = relay_streaming_body(

@@ -707,7 +707,7 @@ impl<'a> CompletionStream<'a> {
     /// dropping the stream un-marked is the abort path a client disconnect
     /// takes, so the slot goes back to the engine's batch within a step
     /// instead of running to `max_tokens` for nobody. Its end states this
-    /// reader's two counts ([`ProtoStream::abort_past_stop`]). An engine
+    /// reader's three counts ([`ProtoStream::abort_past_stop`]). An engine
     /// that ended on its own is marked completed, so that its drop sends no
     /// abort.
     pub(super) fn release_engine(&self, mut grpc_stream: ProtoStream) {
@@ -722,7 +722,10 @@ impl<'a> CompletionStream<'a> {
             endpoint: metrics_labels::ENDPOINT_COMPLETIONS,
             tail_tokens: self.tail_tokens,
         });
-        grpc_stream.abort_past_stop(|| (self.total_prompt, self.total_completion.total()));
+        grpc_stream.abort_past_stop(|| {
+            let completion = self.total_completion.total();
+            (self.total_prompt, completion, self.total_cached)
+        });
     }
 
     /// The unit's totals for the coordinator. The closed choices are the

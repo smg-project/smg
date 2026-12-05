@@ -162,6 +162,30 @@ async fn the_engine_hears_a_streamed_answers_end_where_its_stream_ends() {
     );
 }
 
+/// An answer whose engine says that a part of its prompt came from its
+/// cache states that part behind its two counts, read whole and streamed.
+#[tokio::test]
+async fn the_engine_hears_the_cached_part_of_an_answers_prompt() {
+    for stream in [false, true] {
+        let scheduler = GatedScheduler {
+            cached: 1,
+            ..Default::default()
+        };
+        let (pipeline, heard, components, _worker) = hearing(scheduler, NO_DEADLINE).await;
+
+        let response = complete(&pipeline, &components, completion_request(stream), None).await;
+        assert_eq!(response.status(), http::StatusCode::OK, "stream {stream}");
+        let client = read_body(response);
+        client.await.expect("the client read the body to its end");
+
+        assert_eq!(
+            said_after(&heard, 3).await,
+            lease("completed Ok 200 in 2 out 1 cached 1"),
+            "stream {stream}"
+        );
+    }
+}
+
 /// A call the worker fails opens no stream, so the execution stage tells
 /// its status. The engine hears that end before the retry's backoff is
 /// over: neither the selection the context keeps nor a stream holds it
