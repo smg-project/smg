@@ -175,6 +175,9 @@ struct CliArgs {
     model: ModelArgs,
     #[command(flatten)]
     integrations: IntegrationArgs,
+    #[cfg(feature = "gateway-api")]
+    #[command(flatten)]
+    gateway_api: crate::gateway_api::GatewayApiArgs,
 }
 
 /// The routing flags a policy document replaces. `--policy-spec` conflicts
