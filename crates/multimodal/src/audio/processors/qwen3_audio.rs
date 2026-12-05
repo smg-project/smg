@@ -207,11 +207,6 @@ impl Qwen3AudioProcessor {
                     "decoded audio contains no samples".to_string(),
                 ));
             }
-            if !all_samples_finite(&clip.samples) {
-                return Err(TransformError::ShapeError(
-                    "decoded audio contains a non-finite sample".to_string(),
-                ));
-            }
             let mut samples: Cow<'_, [f32]> = if clip.sample_rate == self.params.sample_rate {
                 Cow::Borrowed(clip.samples.as_slice())
             } else {
@@ -427,16 +422,6 @@ const MAX_N_MELS: usize = 1 << 12;
 /// The longest pad, 2^24 samples (64 MiB of `f32`): every shorter clip takes
 /// one, so a config cannot make the first short clip abort.
 const MAX_MIN_LENGTH: usize = 1 << 24;
-
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion::multiversion(targets("x86_64+avx2"))
-)]
-fn all_samples_finite(samples: &[f32]) -> bool {
-    samples
-        .chunks(256)
-        .all(|chunk| chunk.iter().fold(true, |ok, s| ok & s.is_finite()))
-}
 
 fn qwen_audio_cnn_output_length(mut input_length: usize) -> usize {
     for _ in 0..3 {

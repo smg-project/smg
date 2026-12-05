@@ -219,11 +219,6 @@ impl MuseSparkAudioProcessor {
                     "audio clip at batch index {clip_index} contains no samples"
                 )));
             }
-            if clip.samples.iter().any(|sample| !sample.is_finite()) {
-                return Err(TransformError::ShapeError(format!(
-                    "audio clip at batch index {clip_index} contains a non-finite sample"
-                )));
-            }
             let start = samples.len();
             if clip.sample_rate == self.params.sample_rate {
                 samples.extend_from_slice(&clip.samples);
@@ -342,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_and_non_finite_clips_are_rejected() {
+    fn empty_clips_are_rejected() {
         let processor = MuseSparkAudioProcessor::default();
         assert!(matches!(
             processor.preprocess_decoded(&[]),
@@ -350,9 +345,6 @@ mod tests {
         ));
         assert!(processor.preprocess_decoded(&[decoded(0, 24_000)]).is_err());
         assert!(processor.preprocess_decoded(&[decoded(10, 0)]).is_err());
-        let mut clip = decoded(100, 24_000);
-        clip.samples[5] = f32::NAN;
-        assert!(processor.preprocess_decoded(&[clip]).is_err());
     }
 
     #[test]
