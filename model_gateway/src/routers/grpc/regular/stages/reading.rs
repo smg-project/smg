@@ -431,6 +431,29 @@ pub(crate) fn needs_tool_descriptions(
     }
 }
 
+/// Whether the chat template of the table that reads `model` takes the
+/// reasoning effort in three tiers alone, `low`, `medium` and `high`: the
+/// gpt-oss table's does ([`Table::GptOss`]), by the rule that reads the
+/// request ([`reading_of`]). `false` where the legacy parsers read the model.
+/// Asked only for an effort outside those three tiers: the chat preparation
+/// asks before it hands the effort to the template, which then takes it
+/// clamped inward.
+///
+/// [`Table::GptOss`]: ::symphony::formats::Table::GptOss
+pub(crate) fn clamps_effort(
+    components: &SharedComponents,
+    parser: Option<ParserChoice>,
+    model_id: &str,
+    model: &str,
+) -> bool {
+    match reading_of(components, parser, model_id, model) {
+        Some(Reading::Table(format, _)) => {
+            format.name() == ::symphony::formats::Table::GptOss.name()
+        }
+        Some(Reading::Legacy | Reading::Fallback(_)) | None => false,
+    }
+}
+
 /// The table that reads `model` by its name alone, for a caller that holds no
 /// worker's cards (the public render functions the bindings call): the table
 /// a part of the name marks (`symphony::formats::table_for_card` with the id

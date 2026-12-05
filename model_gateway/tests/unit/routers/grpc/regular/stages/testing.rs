@@ -4,10 +4,13 @@
 
 use std::sync::Arc;
 
-use llm_tokenizer::{traits::Tokenizer, TokenizerRegistry};
-use openai_protocol::worker::MmProcessingMode;
+use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
+use openai_protocol::{
+    chat::ChatCompletionRequest, model_card::ModelCard, worker::MmProcessingMode,
+};
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use smg_grpc_client::{vllm_proto, VllmEngineClient};
+use smg_worker::identity::basic::WorkerType;
 use tokio::task::JoinHandle;
 use tool_parser::ParserFactory as ToolParserFactory;
 
@@ -16,13 +19,15 @@ use crate::{
     routers::{
         common::snapshot::WorkerRegistry,
         grpc::{
-            backend_client::BackendClient,
+            backend_client::{BackendClient, BasicWorkerBuilder},
             client::GrpcClient,
             common::stages::helpers::{IdStamp, SamplingBaseline, ToolConstraintStamp},
-            context::{AttemptStamp, ExecutionPlan, SharedComponents},
+            context::{
+                AttemptStamp, ExecutionPlan, PreparationOutput, RequestContext, SharedComponents,
+            },
             multimodal::{MultimodalComponents, MultimodalConfigRegistry, MultimodalSettings},
             proto_wrapper::{ProtoGenerateRequest, ProtoRequest},
-            regular::symphony::template::Templates,
+            regular::{stages::chat::ChatPreparationStage, symphony::template::Templates},
             test_engine::mock_engine,
             utils::ParserResolver,
         },
@@ -98,6 +103,42 @@ pub(crate) async fn components_forwarding_media_of(
         ..components
     };
     (dir, Arc::new(components))
+}
+
+/// The prompt the chat preparation renders for `request` over a chat template
+/// that writes the reasoning effort it is handed and nothing else, served by
+/// one worker whose card reports the model type `model_type`, the names of the
+/// model read from its workers as the gateway reads them.
+pub(crate) async fn effort_prompt_of(request: ChatCompletionRequest, model_type: &str) -> String {
+    let tokenizer = MockTokenizer::new()
+        .with_chat_template("{{ reasoning_effort }}")
+        .expect("a chat template");
+    let model = request.model.clone();
+    let (_dir, mut components) = components_forwarding_media_of(&model, Arc::new(tokenizer)).await;
+    let workers = Arc::clone(&components.worker_registry);
+    workers.register(Arc::new(
+        BasicWorkerBuilder::new("grpc://engine:50051")
+            .model(ModelCard::new(&model).with_hf_model_type(model_type))
+            .worker_type(WorkerType::Regular)
+            .build(),
+    ));
+    Arc::get_mut(&mut components)
+        .expect("not shared yet")
+        .parser_resolver = ParserResolver::with_flags(workers, None, None);
+    let mut ctx = RequestContext::for_chat(Arc::new(request), None, model, components);
+    assert!(
+        ChatPreparationStage::new(&[])
+            .prepare(&mut ctx)
+            .await
+            .is_ok(),
+        "the stage takes the request"
+    );
+    match ctx.state.preparation {
+        Some(PreparationOutput::Chat {
+            processed_messages, ..
+        }) => processed_messages.text,
+        _ => panic!("a chat preparation"),
+    }
 }
 
 /// A builder client connected to a mock engine serving `model_id`, with the
