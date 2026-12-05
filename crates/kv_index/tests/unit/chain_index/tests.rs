@@ -729,6 +729,15 @@ fn a_keyed_index_spreads_its_children(index: &ChainIndex, firsts: &[ContentHash]
     }
 }
 
+/// Each index draws its own key word when it is made, so two indexes made one after the
+/// other hold different words.
+#[test]
+fn two_new_indexes_hold_different_key_words() {
+    let first = ChainIndex::with_max_workers(8);
+    let second = ChainIndex::with_max_workers(8);
+    assert_ne!(first.child_key_xor, second.child_key_xor);
+}
+
 /// A run with thousands of children, every one of them unlinked in turn: each unlink lands on
 /// its child's slot by the child's key (its offset under the run and its first hash) in a few
 /// probes and never falls back to the scan of the whole table.
