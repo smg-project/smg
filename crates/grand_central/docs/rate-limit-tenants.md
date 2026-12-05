@@ -15,7 +15,7 @@ Its [Admissions](policy-spec.md#admissions) section covers the other half of an 
 1. An admission lists up to four limits, and a binding names the admission.
 2. Each limit is a budget for a minute: a count of requests, a count of tokens, or both.
 3. A limit counts for each tenant, or for the admission as a whole.
-4. Each request is charged once, the first time a worker is sought for it; a retry is not charged again.
+4. Each request is charged once, the first time a worker is sought for it; the gateway's own retry of it on another worker is not charged again.
 5. A request over an enforced budget is refused at once, with the time after which a retry can pass.
 6. Under `log-only`, the default mode, the limit counts what it would refuse, and refuses nothing.
 
@@ -89,7 +89,7 @@ That tenant is then counted in the other admission alone: it leaves this one's l
 - Each budget is a bucket: it starts full, a charge takes from it, and it refills evenly, the whole amount in a minute.
 - A request takes one request from the budget, and the tokens of its body as the gateway counts them: an estimate on HTTP, the exact count on gRPC.
 - A request with no token count is charged one request and no token.
-- These charge nothing more: a retry, the turn of a request that waited, the decode side of a [prefill-decode pair](policy-spec.md#prefill-and-decode), and a [shadow profile](policy-spec.md#a-shadow-profile)'s decision.
+- These charge nothing more: the gateway's own retry on another worker, the turn of a request that waited, the decode side of a [prefill-decode pair](policy-spec.md#prefill-and-decode), and a [shadow profile](policy-spec.md#a-shadow-profile)'s decision.
 - A request that an enforced limit refuses charges no limit.
 - A request that is refused later, by the hold or a profile, keeps its charge.
 - A request with no tenant passes a limit `by: tenant` uncounted.
@@ -126,7 +126,7 @@ retry-after: 1
 {"error":{"type":"rate_limit_error","code":"policy_rate_limit_exceeded","message":"A rate limit of the policy spec in force refused this request","param":null}}
 ```
 
-`Retry-After` is the seconds until every limit that refused has room for the request.
+`Retry-After` is the wait until every limit that refused has room for the request, rounded up to a whole second.
 Where no retry can help, because the request asks more than a whole budget, the gateway sends no `Retry-After`.
 The gateway does not retry this 429 on another worker.
 
@@ -199,7 +199,7 @@ When `would-refuse` counts the requests you mean to refuse, write `mode: enforce
 
 | What | What happens |
 |---|---|
-| A tenant retries at once against a refusal. | A refusal charges nothing, and a retry sooner than `Retry-After` allows is refused again. |
+| A tenant retries at once against a refusal. | A refusal charges nothing, and a retry is refused until the budget has room; `Retry-After` rounds that wait up to a whole second. |
 | A tenant spends a minute's budget in one burst. | That is allowed; a pressure line of the same admission still protects the pool. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key; a limit `by: admission` bounds them together. |
 | A controller gives no answer. | Each gateway limits alone, by `share`; at a `share` of 1, each hands out a whole budget. |
