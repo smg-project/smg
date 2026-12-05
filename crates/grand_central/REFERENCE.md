@@ -236,7 +236,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   When a session stands, the gateway asks once for each ticket it holds, and a new leader judges such a request as a new arrival.
   The standalone service says that it holds requests too, for the gateways that say they do.
   An ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
-  Under the plan `epd` every build refuses an admission that holds requests and a line of the encoders' pool that names a `sent.` term.
+  Under the plan `epd` the standalone service refuses an admission that holds requests, and every build refuses a line of the encoders' pool that names a `sent.` term.
   Every host runs a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
   The standalone service charges a request at the ask it decides, by the size the ask states of the request's body.
   It counts each limit's whole amount, once for every gateway, and reads no `share`.

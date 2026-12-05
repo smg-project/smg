@@ -283,7 +283,7 @@ It still calls the policy spec "the policy document".
 
 - In the standalone service, a new leader that keeps an older leader's order of held requests: [the admission step](docs/admission.md) is the design.
 
-- Under the `epd` plan, an admission that holds requests, and a `sent.` term on a line of the encoders' pool.
+- Under the `epd` plan, an admission that holds requests through the standalone service, and a `sent.` term on a line of the encoders' pool.
 
 - A limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 

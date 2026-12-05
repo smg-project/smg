@@ -651,7 +651,9 @@ impl Lines {
     pub(crate) const ENCODERS: usize = 2;
 
     /// The lines of `rules` over pools that hold nobody yet: every line
-    /// is crossed until a worker is counted.
+    /// is crossed until a worker is counted. A line of the encoders is
+    /// the one that is not, from the lines' first pass on
+    /// ([`Self::encoders_absent`]).
     fn new(
         name: &str,
         bands: (i32, i32),
@@ -737,10 +739,32 @@ impl Lines {
         &self.name
     }
 
+    /// Whether the encoders' pool holds no list with a worker: none of
+    /// its lists was asked yet, none stands, or the one that stands holds
+    /// no worker. A line of the encoders closes nothing then. No pass
+    /// closes the latch by it ([`Self::latched`]), no judge reads it
+    /// ([`Self::book`], [`Self::fits`]), and no ticket takes its turn by
+    /// it ([`Self::unstaffed`], [`Self::unlisted`]). A host lends the
+    /// encoders' list with a request that states an item. So until one
+    /// comes, and between two lists, a request of the held bands is
+    /// judged by its pair's lines alone.
+    ///
+    /// The state is the pool's count of members alone
+    /// ([`Self::members`]): zero, a list's count under the bit that says
+    /// no list stands, or the one of a list with no worker. Nobody takes
+    /// that bit of this pool at a read.
+    fn encoders_absent(&self) -> bool {
+        let members = self.members[Self::ENCODERS].load(Relaxed);
+        members < 2 || members & UNLISTED != 0
+    }
+
     /// Sets the latch by the lines as they stand: a line is crossed while
     /// it counts no worker, from the moment its use reaches its limit,
-    /// and until its use is at or under its reopen mark. Every restate
-    /// ends here. A request may mark a line while this pass runs
+    /// and until its use is at or under its reopen mark. A line of the
+    /// encoders is not crossed by the first of those while its pool holds
+    /// no list with a worker ([`Self::encoders_absent`]). Its flag clears
+    /// there, so it opens at its next list while its use is under its
+    /// limit. Every restate ends here. A request may mark a line while this pass runs
     /// ([`Self::book`]), and the pass writes neither word over a mark
     /// that set its flag. It stores a line's flag only where its own
     /// word differs from the flag it read: where the two agree it stores
@@ -755,12 +779,16 @@ impl Lines {
             // this read stands.
             let was = sums.crossed.load(Relaxed);
             let (used, limit) = self.used(rule, sums);
-            let mut is = sums.workers.load(Relaxed) == 0
-                || if was {
-                    used > rule.reopen * limit
-                } else {
-                    used >= limit
-                };
+            let mut is = if sums.workers.load(Relaxed) == 0 {
+                // A line that counts no worker is crossed. A line of the
+                // encoders whose pool holds no list with a worker is not:
+                // it closes nothing, and its flag clears with its list.
+                !(rule.pool == Self::ENCODERS && self.encoders_absent())
+            } else if was {
+                used > rule.reopen * limit
+            } else {
+                used >= limit
+            };
             // Beside this pass a request alone writes the flag, and it only
             // sets it: the exchange fails only where the pass sets a flag
             // that a mark set first, and its arm changes nothing then. It
@@ -1679,6 +1707,15 @@ impl Admitted {
     /// Tells `each` every line of each model that was asked: its use, its
     /// limit and the workers it counts.
     pub(crate) fn uses(&self, mut each: impl FnMut(AdmissionLineUse<'_>)) {
+        self.uses_told(|line, _| each(line));
+    }
+
+    /// [`Self::uses`], with the word of a line that closes nothing beside
+    /// each: a line of the encoders whose pool holds no list with a worker
+    /// ([`Lines::encoders_absent`]). The series' page reads that word:
+    /// such a line's ratio reads 0, where every other line that counts no
+    /// worker reads 1.
+    pub(crate) fn uses_told(&self, mut each: impl FnMut(AdmissionLineUse<'_>, bool)) {
         for known in &self.kept.lock().known {
             let Some(admission) = self.admissions.get(known.admission) else {
                 continue;
@@ -1686,14 +1723,17 @@ impl Admitted {
             let lines = &known.lines;
             for (line, (rule, sums)) in lines.rules.iter().zip(&lines.sums).enumerate() {
                 let (used, limit) = lines.used(rule, sums);
-                each(AdmissionLineUse {
+                let workers = sums.workers.load(Relaxed);
+                let idle = workers == 0 && rule.pool == Lines::ENCODERS && lines.encoders_absent();
+                let told = AdmissionLineUse {
                     admission: &admission.name,
                     model: &known.model,
                     line,
                     used,
                     limit,
-                    workers: sums.workers.load(Relaxed),
-                });
+                    workers,
+                };
+                each(told, idle);
             }
         }
     }
@@ -1883,11 +1923,14 @@ pub struct AdmissionLineUse<'a> {
     pub model: &'a str,
     /// The line's place in the admission's list, from zero.
     pub line: usize,
-    /// What the line's workers hold. At `limit` the line is crossed.
+    /// What the line's workers hold. At `limit` the line is crossed. A
+    /// line of the encoders whose pool holds no list with a worker reads
+    /// zero of zero, and closes nothing.
     pub used: f64,
     /// What they can hold: each one's capacity less the headroom.
     pub limit: f64,
-    /// The workers the line counts. Zero says its reports are stale.
+    /// The workers the line counts. Zero says its reports are stale, or
+    /// that the encoders' pool holds no list with a worker.
     pub workers: u32,
 }
 

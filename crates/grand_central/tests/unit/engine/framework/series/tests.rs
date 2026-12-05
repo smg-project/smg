@@ -138,7 +138,7 @@ smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"3600\"} 0
 smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"+Inf\"} 0
 smg_policy_admission_wait_seconds_sum{admission=\"low\"} 0
 smg_policy_admission_wait_seconds_count{admission=\"low\"} 0
-# HELP smg_policy_admission_line_use_ratio A line's use over its limit. At 1 the line is crossed.
+# HELP smg_policy_admission_line_use_ratio A line's use over its limit. At 1 the line is crossed. An encoders' line with no list that holds a worker reads 0.
 # TYPE smg_policy_admission_line_use_ratio gauge
 smg_policy_admission_line_use_ratio{admission=\"low\",model=\"sample-model\",line=\"0\"} 0.25
 # HELP smg_policy_admission_line_workers The workers a line counts. Zero says its reports are stale.

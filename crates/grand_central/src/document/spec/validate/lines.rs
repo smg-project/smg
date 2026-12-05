@@ -14,9 +14,10 @@
 //! What this build does not run is noted by its path, behind the checks
 //! of the admissions' shape and of what they ask of a host
 //! ([`check_admissions`](super::admission::check_admissions)): an
-//! admission under `enforce` with a line under the plan `epd`, a line of
-//! the `encode` pool whose sum names a `sent.` term, and an admission
-//! whose bindings keep two counts of sends on one side.
+//! admission under `enforce` with a line under the plan `epd` where the
+//! host's requests are frames, a line of the `encode` pool whose sum
+//! names a `sent.` term, and an admission whose bindings keep two counts
+//! of sends on one side.
 //!
 //! An admission's limits are built here too, each with its budget by the
 //! admission's `share` and in its own mode. The words of a line are asked
@@ -43,11 +44,12 @@ use crate::{
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
-/// What this build lacks under the plan `epd`: an admission that holds
-/// requests. An encode request's road issues no ticket, and no host's
-/// encode route keeps a request on one. Under `log-only` such a binding's
-/// requests are judged and counted, and a limit charges them in either
-/// mode.
+/// What this build lacks under the plan `epd`, under a host whose
+/// requests are made of frames: an admission that holds requests. Such a
+/// host decides a frame with an item at the entry that issues no lease,
+/// which takes no step and issues no ticket: the request would be neither
+/// held nor counted. Under `log-only` such a binding's requests are judged
+/// and counted, and a limit charges them in either mode.
 const ON_UNDER_EPD: &str = "an admission under `enforce`, under the plan `epd`";
 
 /// What this build lacks under a line of the `encode` side whose sum
@@ -80,6 +82,10 @@ fn names(binding: &BindingSpec, name: &str) -> bool {
 /// host that reads none each hold is built at the whole share, and each
 /// limit's budget with the limit's whole amount, whatever the document
 /// states. Such a host counts for every gateway at once.
+/// `frames` says that the host's requests are made of frames. Such a host
+/// holds no request that states an item, so an admission under `enforce`
+/// with a line is noted on each binding of the plan `epd` that names it.
+/// A host's own process holds such a request, and takes the admission.
 ///
 /// # Errors
 ///
@@ -91,6 +97,7 @@ pub(super) fn admitted_of(
     signals: &[SignalColumn],
     mut sent: impl FnMut(SentSettings) -> Arc<DispatchCredit>,
     reads_share: bool,
+    frames: bool,
     deferred: &mut Deferred,
 ) -> Result<Option<Admitted>, SpecError> {
     let max_age = spec.view.max_report_age_ms;
@@ -111,7 +118,8 @@ pub(super) fn admitted_of(
         for (place, binding) in &named {
             let path = || format!("bindings[{place}].admission");
             // A line under `enforce` holds requests: a limit holds none.
-            if lined && enforce && binding.plan == Some(PlanName::Epd) {
+            // A host whose requests are frames holds none with an item.
+            if frames && lined && enforce && binding.plan == Some(PlanName::Epd) {
                 deferred.note(path(), ON_UNDER_EPD);
             }
             // A line reads one count of sends a side: the first binding's.

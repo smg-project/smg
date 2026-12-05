@@ -421,10 +421,8 @@ pub(super) fn runs(run: &Run) -> bool {
         !elsewhere,
         "an encode cell lists a label at its first binding"
     );
-    // No admission holds a request under the plan `epd`: the validator
-    // refuses the two words of `enforced` there. The cell's requests state
-    // no tenant, and none is counted for a budget that refuses.
-    assert!(!run.enforced, "an encode cell's admission holds no request");
+    // The cell's requests state no tenant, and none is counted for a
+    // budget that refuses.
     assert!(
         !super::admitted::states_tenants(run) && !super::admitted::refuses(run),
         "an encode cell's requests state no tenant, and each is placed"

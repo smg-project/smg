@@ -400,9 +400,10 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - `smg_policy_admission_line_use_ratio{admission,model,line}` is a line's use over its limit in one model's pool.
   At 1 the line is crossed.
   A line that counts no worker reads 1.
+  An encoders' line whose pool has no list that holds a worker reads 0: it closes nothing.
 
 - `smg_policy_admission_line_workers{admission,model,line}` is the workers the line counts.
-  Zero says its reports are stale.
+  Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
 
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
   `end` is `turn`, `waited`, `closed`, `client` or `abandoned`.
@@ -486,6 +487,8 @@ It warns where a line counts no worker, and says where it counts one again.
 Such a line stands crossed from the warning until its clearing is said.
 It says where a line crosses and where it clears, with the use and the limit.
 It warns where a limit by tenant passes requests uncounted, once a spec for each cause: a request that states no tenant, and a new tenant past the limit's 65,536.
+
+An encoders' line with no list that holds a worker gets a warning of its own: it closes nothing.
 
 A request that finds a line at its limit leaves the telling to the next restate, within a second.
 A crossing that is gone at that restate leaves no line.
