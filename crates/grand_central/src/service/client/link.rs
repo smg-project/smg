@@ -7,6 +7,7 @@ use std::{
     collections::{hash_map::Entry, VecDeque},
     hash::{Hash, Hasher},
     mem,
+    ops::Deref,
     pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -520,6 +521,55 @@ impl Link {
         match pending.wait().await? {
             Answer::Decision(decision, encode) => Ok((decision, encode)),
             Answer::Busy(busy) => Err(DecisionUnavailable::Busy(busy)),
+        }
+    }
+
+    /// [`Self::ask_cut`] for an ask whose answer its asker may take behind
+    /// `budget`. The ask is registered for `keep`, the time its frame
+    /// states, and waited for `budget`. With no answer by then the asker
+    /// has not left: the call answers [`DecisionUnavailable::Late`], and
+    /// writes its record of the ask to `kept` ([`Kept`]). An answer that
+    /// comes inside `keep` is delivered to that record, and one behind it
+    /// is released as late, as behind any ask's time. Every other cause
+    /// writes no record: no ask is out for it.
+    pub(crate) async fn ask_keeping(
+        &self,
+        mut request: DecideRequest,
+        left_out: usize,
+        (budget, keep): (Duration, Duration),
+        kept: &mut Option<Kept>,
+    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+        let cut = match fit(&mut request).and_then(|cut| in_range(&request).map(|()| cut)) {
+            Ok(cut) => cut,
+            Err(_) if !self.stands() => return Err(DecisionUnavailable::Ended),
+            Err(error) => return Err(DecisionUnavailable::Unsent(error)),
+        };
+        let now = Instant::now();
+        let (registered, cut) = (now.checked_add(keep), cut + left_out);
+        let (session, id, answer) = self.shared.queued(request, registered, cut)?;
+        // The asker does not leave at `budget`: its record holds the
+        // link's state by count and outlives this wait, which reads the
+        // record's end by reference.
+        let mut pending = Pending {
+            shared: Arc::clone(&self.shared),
+            session,
+            id,
+            deadline: registered,
+            answer,
+        };
+        let end = &mut pending.answer;
+        let answer = match now.checked_add(budget) {
+            Some(at) => timeout_at(at, end).await,
+            None => Ok(end.await),
+        };
+        match answer {
+            Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode)),
+            Ok(Ok(Answer::Busy(busy))) => Err(DecisionUnavailable::Busy(busy)),
+            Ok(Err(_)) => Err(DecisionUnavailable::Ended),
+            Err(_) => {
+                *kept = Some(Kept(pending));
+                Err(DecisionUnavailable::Late)
+            }
         }
     }
 
@@ -2276,12 +2326,38 @@ impl Shared {
         }
     }
 
+    /// [`Self::queued`] for an ask that waits inside its call: its record
+    /// borrows this state. In line: the call is the registration's alone.
+    #[inline(always)]
     fn begin(
+        &self,
+        request: DecideRequest,
+        deadline: Option<Instant>,
+        cut: usize,
+    ) -> Result<Pending<&Self>, DecisionUnavailable> {
+        let (session, id, answer) = self.queued(request, deadline, cut)?;
+        Ok(Pending {
+            shared: self,
+            session,
+            id,
+            deadline,
+            answer,
+        })
+    }
+
+    /// Registers the ask of `request` under `deadline` and queues its
+    /// frame. It answers the session the ask went out on, its id and the
+    /// end its answer comes to. An asker's record keeps the three under
+    /// its own hold of this state ([`Pending`]): a borrow for an ask that
+    /// waits inside its call, and a count of the state for one that
+    /// outlives the call ([`Kept`]). So one body registers an ask under
+    /// either hold.
+    fn queued(
         &self,
         mut request: DecideRequest,
         deadline: Option<Instant>,
         mut cut: usize,
-    ) -> Result<Pending<'_>, DecisionUnavailable> {
+    ) -> Result<(u64, Id, oneshot::Receiver<Answer>), DecisionUnavailable> {
         let mut state = self.state.lock();
         let state = &mut *state;
         let protocol = state.welcome.protocol;
@@ -2348,13 +2424,7 @@ impl Shared {
         );
         // The cut of an ask is counted once the ask is queued.
         state.cut += cut;
-        Ok(Pending {
-            shared: self,
-            session: state.session,
-            id,
-            deadline,
-            answer,
-        })
+        Ok((state.session, id, answer))
     }
 
     #[expect(
@@ -2554,17 +2624,22 @@ impl Shared {
     }
 }
 
-struct Pending<'a> {
-    shared: &'a Shared,
+/// An asker's record of one ask that is out. `S` is its hold of the
+/// link's state: a borrow for an ask that waits inside its call, and a
+/// count of the state for one that outlives the call ([`Kept`]).
+#[derive(Debug)]
+struct Pending<S: Deref<Target = Shared>> {
+    shared: S,
     // The session the ask went out on.
     session: u64,
     id: Id,
-    // The deadline the ask was registered under.
+    // The deadline the ask was registered under, or the earlier one the
+    // asker of a kept ask held its wait to.
     deadline: Option<Instant>,
     answer: oneshot::Receiver<Answer>,
 }
 
-impl Pending<'_> {
+impl<S: Deref<Target = Shared>> Pending<S> {
     /// Waits for the ask's answer, to the deadline it was registered
     /// under. No answer by then is [`DecisionUnavailable::Late`]. A
     /// session's end that the wait sees first is
@@ -2585,7 +2660,7 @@ impl Pending<'_> {
     }
 }
 
-impl Drop for Pending<'_> {
+impl<S: Deref<Target = Shared>> Drop for Pending<S> {
     fn drop(&mut self) {
         self.answer.close();
         let mut state = self.shared.state.lock();
@@ -2606,6 +2681,54 @@ impl Drop for Pending<'_> {
         // A send that won the race with close may still be in the channel.
         if let Ok(Answer::Decision(decision, _)) = self.answer.try_recv() {
             self.shared.release(decision);
+        }
+    }
+}
+
+/// An asker's record of an ask that outlived the wait its asker gave it
+/// ([`Link::ask_keeping`]): the ask is out still, its id is taken, and
+/// its answer comes to this record. It holds the link's state by count
+/// and borrows nothing, so a request keeps it between two calls. Dropped
+/// ahead of its answer, the asker leaves as at any ask's end: the id
+/// stays taken until the answer arrives, and the link gives that answer
+/// back as late.
+#[derive(Debug)]
+pub(crate) struct Kept(Pending<Arc<Shared>>);
+
+impl Kept {
+    /// Holds the kept ask to `left` from this call, where the deadline it
+    /// was registered under comes later: its asker has no longer. The
+    /// wait ends there, and the link takes no answer for the asker behind
+    /// it: one that comes later is given back as late, as behind any
+    /// ask's time. The id stays taken until that answer arrives.
+    pub(crate) fn held_to(&mut self, left: Duration) {
+        let Some(by) = Instant::now().checked_add(left) else {
+            return;
+        };
+        let held = self.0.deadline.map_or(by, |at| at.min(by));
+        self.0.deadline = Some(held);
+        let mut state = self.0.shared.state.lock();
+        // A later session's table holds nothing of this ask.
+        let own = state.session == self.0.session;
+        let open = state.open.as_mut().filter(|_| own);
+        let waiting = open.and_then(|open| open.pending.get_mut(self.0.id.as_slice()));
+        if let Some(waiting) = waiting {
+            waiting.deadline = Some(held);
+        }
+    }
+
+    /// Waits for the kept ask's answer, to the deadline the ask was
+    /// registered under: the time its frame states, or the wait its
+    /// asker held it to ([`Self::held_to`]). No answer by then is
+    /// [`DecisionUnavailable::Late`], and a session's end that the wait
+    /// sees first is [`DecisionUnavailable::Ended`]. The asker leaves at
+    /// every end of the wait ([`Pending::wait`]).
+    pub(crate) async fn wait(
+        self,
+    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+        match self.0.wait().await? {
+            Answer::Decision(decision, encode) => Ok((decision, encode)),
+            Answer::Busy(busy) => Err(DecisionUnavailable::Busy(busy)),
         }
     }
 }

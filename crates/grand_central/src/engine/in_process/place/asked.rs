@@ -39,7 +39,10 @@
 //! lease's dispatch deadline, and one none of whose targets holds. Two
 //! requests with no answer wait on a ticket instead, where a later ask
 //! can mend the cause: one that states a ticket its controller issued,
-//! and a first ask of a band the host's own document holds. A
+//! and a first ask of a band the host's own document holds. That ticket
+//! of the host's own keeps the first ask, whose frame states the
+//! admission's longest wait: the request's next ask sends no frame, and
+//! waits for the first frame's answer. A
 //! controller's shed and its queue are the request's answer, but for an
 //! encode request stated again beside a table of another length than its
 //! list, which the host's own engine declines. A host reads the cause of
@@ -72,6 +75,7 @@ use std::{
     future::Future,
     iter,
     num::NonZeroU16,
+    pin::Pin,
     ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -113,7 +117,7 @@ use crate::{
     },
     store::{EncodeHandoff, GatewayId},
     tracking::{
-        decision_guard::DecodeAnswer,
+        decision_guard::{DecodeAnswer, KeptAsk},
         lease::{LeaseId, ReleaseReason, Said, Side},
         DecisionGuard, Encoders, Placement,
     },
@@ -155,9 +159,14 @@ pub struct Asked<'k, G> {
     /// The controller's answer, held ([`Held`]). Else why there is none,
     /// where the controller was asked or was to be
     /// ([`Self::unavailable`]), and no cause for a request the call asks
-    /// no controller of. The cause stands in the answer's place: the
-    /// value is one word larger for it, and nothing is allocated.
-    answer: Result<Held, Option<DecisionUnavailable>>,
+    /// no controller of. The cause stands in the answer's place, and
+    /// nothing is allocated for it. Beside it stands the end of a held
+    /// band's first ask, where no answer came inside the host's wait and
+    /// the ask is out still ([`KeptAsk`]): the second half hands it to the
+    /// request's ticket of the host's own ([`InProcess::asked_own`]).
+    /// Dropped unplaced, it lets the ask go. An answered request holds
+    /// none.
+    answer: Answered,
     /// The profile the request names, as its host handed it
     /// ([`InProcess::place_asked_overriding`]): empty for a request that
     /// names none, which allocates nothing. The second half decides by it
@@ -172,6 +181,27 @@ pub struct Asked<'k, G> {
     /// ([`Unfiled`]): none for any other answer.
     unfiled: Option<Unfiled>,
 }
+
+/// How the first half asks ([`InProcess::place_asked_overriding`]).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "held by its call's future alone; a boxed frame would allocate at each ask"
+)]
+enum Ask<'k> {
+    /// By its frame, with the instant the frame was made: every ask but
+    /// a kept one's.
+    Frame((proto::DecideRequest, usize), Instant),
+    /// By a road of its own ([`Apart`]): a held band's first ask, which
+    /// its request's ticket may keep ([`keeping`]), and the ask that
+    /// waits on a kept one ([`waiting`]).
+    Apart(Apart<'k>),
+}
+
+/// The road of a kept ask, apart from its call's future: boxed in the
+/// first half, and polled by one call. The future of any other ask holds
+/// none of its code, and nothing beside the ask it held before a ticket
+/// kept one. Only a request of a held band allocates for it.
+type Apart<'k> = Pin<Box<dyn Future<Output = Answered> + Send + 'k>>;
 
 /// The ticket of a queue that an asker read and has not placed yet
 /// ([`Asked::place`]). A queue bears no lease, so its ticket would keep
@@ -222,6 +252,10 @@ type Held = (
     Option<proto::EncodePlaced>,
 );
 
+/// What an ask answers its call ([`Asked`]): the controller's answer,
+/// held, else why there is none, with the end of a kept ask beside it.
+type Answered = Result<Held, (Option<DecisionUnavailable>, Option<Box<KeptAsk>>)>;
+
 impl<G> fmt::Debug for Asked<'_, G> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Asked")
@@ -265,6 +299,21 @@ impl InProcess {
     /// is not taken, and a turn's pick would be lost with it. A pick
     /// that comes more than its lease's dispatch deadline behind its ask
     /// is not placed all the same ([`Asked::place`]).
+    ///
+    /// One ask is kept behind `wait`: the first ask of a request whose
+    /// band the host's own document holds under `enforce`. With no
+    /// answer its host places no such request, so its frame states the
+    /// longest wait of the band's admission, where that is longer than
+    /// `wait`. The call still waits `wait` at most. With no answer by
+    /// then the ask stays out, and the request's ticket of the host's own
+    /// keeps it ([`Asked::place`]). The request's next ask states that
+    /// ticket: it sends no frame, and waits for the first frame's answer
+    /// as long as the ticket has left, and no longer than the time the
+    /// frame states. The two are one wait, but for a spec that changed
+    /// the admission's wait in between. So an answer behind `wait` is
+    /// placed, and its controller's limits charge the request once. A
+    /// request that leaves lets the kept ask go, and the link gives a
+    /// later answer back.
     ///
     /// A single request, a pair's and an encode request's are asked. A
     /// pair is asked at its prefill. Where its request asks its decode
@@ -385,23 +434,43 @@ impl InProcess {
         let names = Names::Stated(profile);
         // An ask that states its controller's ticket waits as long as the
         // ticket has left: an answer behind a shorter wait is not taken.
-        // A wait of zero asks nothing, whatever the request states.
+        // A wait of zero asks nothing, whatever the request states. A
+        // kept ask goes by a road of its own, apart from this future.
+        let mut apart = None;
         let waits = match request.ticket {
             Some(ticket) if !wait.is_zero() => {
                 let left = self.asked_left(ticket.id);
+                // A ticket of the host's own may keep its request's first
+                // ask: the ask then waits on that end, to the wait the
+                // ticket held it to at its mint, and makes no frame.
+                let kept = self.asked_first(ticket.id);
+                apart = kept.map(|kept| Ok(waiting(link, kept)));
                 left.map_or(wait, |left| left.max(wait))
+            }
+            // The first ask of a band the host's own document holds is
+            // kept behind the host's wait, where its admission holds a
+            // request for longer. A host whose document holds no band so
+            // reads one word.
+            None if !wait.is_zero() && self.holds_own() => {
+                apart = keeping(self, link, objects, request, wait, names);
+                wait
             }
             _ => wait,
         };
-        let ask = frame(self, link, objects, request, waits, None, names);
-        let ask = ask.map(|frame| (frame, Instant::now()));
+        let ask = match apart {
+            Some(apart) => apart.map(Ask::Apart),
+            None => {
+                let ask = frame(self, link, objects, request, waits, None, names);
+                ask.map(|frame| Ask::Frame(frame, Instant::now()))
+            }
+        };
         let named = Box::<[u8]>::from(profile);
         // Whether the host's wait lets the call ask at all, read here: the
         // future keeps the one wait it asks with, and this word.
         let asks = !wait.is_zero();
         async move {
             let answer = match ask {
-                Ok((frame, now)) => {
+                Ok(Ask::Frame(frame, now)) => {
                     // Where an encode request's items go is kept as told:
                     // it is read against the items stated again.
                     let mut beside = None;
@@ -415,10 +484,12 @@ impl InProcess {
                     // as the link said it, for its holder too.
                     match held.await {
                         Ok(held) => Ok((Box::new(held), beside)),
-                        Err(cause) => Err(Some(cause)),
+                        Err(cause) => Err((Some(cause), None)),
                     }
                 }
-                Err(unasked) => Err(unasked),
+                // A kept ask's road stands apart: one call from here.
+                Ok(Ask::Apart(apart)) => apart.await,
+                Err(unasked) => Err((unasked, None)),
             };
             // A queue's ticket is read off the answer where it lies, in
             // its box and behind the wait: the answer moves once, as an
@@ -447,6 +518,67 @@ impl InProcess {
     pub(crate) fn own_id(&self) -> LeaseId {
         LeaseId(self.leases.0.fetch_add(1, Ordering::Relaxed) + 1)
     }
+}
+
+/// The road of a held band's first ask, apart from its call's future
+/// ([`Ask::Apart`]). `None` for a request this host's own document does
+/// not hold so, and where the band's admission holds a request no longer
+/// than `wait`: such a request asks by its frame, as every other.
+///
+/// The frame is made as any first ask's, and states the longest wait of
+/// the band's admission. A frame that cannot leave is the call's own
+/// refusal, as on the other road. The road waits `wait` for the answer.
+/// With none by then it answers the cause, and beside it the ask's end,
+/// kept ([`KeptAsk`]).
+#[cold]
+#[inline(never)]
+fn keeping<'k, G: Generation>(
+    engine: &'static InProcess,
+    link: &'k Link,
+    objects: &Objects<G>,
+    request: &PlaceRequest<'_>,
+    wait: Duration,
+    names: Names<'_>,
+) -> Option<Result<Apart<'k>, Option<DecisionUnavailable>>> {
+    let keep = engine.asked_first_wait(request);
+    let keep = keep.filter(|keep| *keep > wait)?;
+    let asked = frame(engine, link, objects, request, keep, None, names);
+    Some(asked.map(|frame| -> Apart<'k> {
+        let now = Instant::now();
+        Box::pin(async move {
+            let (mut beside, mut kept) = (None, None);
+            let read = |told: Option<&proto::EncodePlaced>, _: &Decision| {
+                beside = told.cloned();
+                Ok(())
+            };
+            let waits = (wait, keep);
+            let held = DecisionGuard::answered_keeping(link, frame, now, waits, read, &mut kept);
+            match held.await {
+                Ok(held) => Ok((Box::new(held), beside)),
+                Err(cause) => Err((Some(cause), kept)),
+            }
+        })
+    }))
+}
+
+/// The road of an ask that waits on `kept`, its request's first ask,
+/// apart from its call's future ([`Ask::Apart`]). It makes no frame: the
+/// answer of the first one is waited for to the end of the wait its
+/// ticket held it to at its mint, and read as that frame's.
+#[cold]
+#[inline(never)]
+fn waiting(link: &Link, kept: Box<KeptAsk>) -> Apart<'_> {
+    Box::pin(async move {
+        let mut beside = None;
+        let read = |told: Option<&proto::EncodePlaced>, _: &Decision| {
+            beside = told.cloned();
+            Ok(())
+        };
+        match DecisionGuard::answered_kept(link, *kept, read).await {
+            Ok(held) => Ok((Box::new(held), beside)),
+            Err(cause) => Err((Some(cause), None)),
+        }
+    })
 }
 
 /// The host's own engine's answer for `request`, which names the profile
@@ -632,6 +764,10 @@ fn decided_behind<'a, G: Generation>(
 /// The frame states the size of the request's body as the request does
 /// ([`PlaceRequest::body_tokens`]), over a session of any protocol: a
 /// limit of tokens charges it where the controller counts the request.
+///
+/// In line at each caller: the call that asks takes the frame where it is
+/// made, beside the kept road's own.
+#[inline(always)]
 fn frame<G: Generation>(
     engine: &'static InProcess,
     link: &Link,
@@ -934,6 +1070,10 @@ fn stated_ticket(link: &Link, ticket: Ticket) -> Option<u64> {
 /// record. A tried worker that left the lists, or whose record the holder
 /// does not know, is stated by nothing: the controller holds no such row
 /// either. Nothing is read for a first attempt.
+///
+/// In line at each caller, as the frame's maker is: a first attempt pays
+/// the test of its empty list, and no call.
+#[inline(always)]
 fn tried_rows<'l, G: Generation>(
     objects: &Objects<G>,
     lists: impl Iterator<Item = LentList<'l>>,
@@ -1496,7 +1636,8 @@ impl<G: Generation> Asked<'_, G> {
     /// nothing, and an answered request holds none.
     #[must_use]
     pub fn unavailable(&self) -> Option<&DecisionUnavailable> {
-        self.answer.as_ref().err().and_then(Option::as_ref)
+        let (cause, _) = self.answer.as_ref().err()?;
+        cause.as_ref()
     }
 
     /// Whether the controller's answer is its own refusal of the request:
@@ -1604,12 +1745,17 @@ impl<G: Generation> Asked<'_, G> {
     /// one that kept its ticket, and no word of the ticket crosses the
     /// wire. Its wait ends at the admission's longest wait, with the
     /// admission's retry hint, or at the host's close
-    /// ([`InProcess::turn`]). The admission's cap bounds those tickets in
+    /// ([`InProcess::turn`]). The ticket keeps the request's first ask
+    /// where that ask is out still: its turn then comes at once, and the
+    /// ask that states it waits for the first frame's answer, with no
+    /// second frame ([`InProcess::place_asked`]). The admission's cap
+    /// bounds those tickets in
     /// one host, and a request over it is shed under the admission's
     /// name. The host's engine counts such a request and its ticket in
     /// the admission's series ([`InProcess::render_series`]), and its
-    /// controller counts the request again, as the new arrival it is
-    /// there. A request the call asks no controller of by its own rule is
+    /// controller counts the request once a frame: again where a new
+    /// frame leaves, behind an ask that ended with nothing decided. A
+    /// request the call asks no controller of by its own rule is
     /// decided here as before. So is one that no later ask would mend,
     /// and one asked again behind a send that failed.
     ///
@@ -1722,7 +1868,7 @@ impl<G: Generation> Asked<'_, G> {
         } = self;
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
-            Err(cause) => {
+            Err((cause, first)) => {
                 let again = asks_again(cause.as_ref(), asks);
                 if let Some(stated) = request.ticket {
                     // Its controller may still hold the ticket the request
@@ -1749,7 +1895,9 @@ impl<G: Generation> Asked<'_, G> {
                     // request waits on a ticket of the host's own, and
                     // asks again as one that kept its ticket. A host
                     // whose document holds no band so reads one word.
-                    if let Some(held) = engine.asked_own(link, request, pause) {
+                    // The ticket keeps the request's first ask, where
+                    // that ask is out still.
+                    if let Some(held) = engine.asked_own(link, request, pause, first) {
                         return Err(held);
                     }
                 }

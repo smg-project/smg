@@ -86,6 +86,7 @@ mod link;
 mod pushes;
 pub(crate) mod wire;
 
+pub(crate) use link::Kept;
 pub use link::{DecisionUnavailable, Link, SpecPushes};
 pub use pushes::apply_pushes;
 pub(crate) use pushes::PushReader;

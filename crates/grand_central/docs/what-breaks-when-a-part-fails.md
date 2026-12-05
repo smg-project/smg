@@ -127,7 +127,7 @@ The controller tells the gateway when a request's turn has come, and the gateway
 | What happens | What the gateway does |
 |---|---|
 | The controller does not answer in time, or is not connected, for a request that has a ticket | The request keeps its ticket, and the gateway asks again while the ticket's wait lasts. |
-| The controller does not answer in time, or is not connected, for a new request in a band that the gateway's own spec covers by a hold | The request waits on a ticket of the gateway's own, and the gateway asks again. |
+| The controller does not answer in time, or is not connected, for a new request in a band that the gateway's own spec covers by a hold | The request waits on the gateway's own ticket, which keeps an ask that is out. The gateway asks again where none left, or that ask ends with nothing decided. |
 | The controller answers `Busy` | The gateway keeps a held request waiting, and asks again. |
 | Asking again would not help: for example, the controller's version cannot read a part of the request, or the gateway cannot read the controller's answer | It drops the ticket, and decides the request by itself. |
 | The ticket's wait runs out | The request gets 429 with the code `policy_hold_timeout`, and a `Retry-After` header. |
