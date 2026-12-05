@@ -28,7 +28,10 @@ use tracing::debug;
 
 use crate::{
     error::{MediaConnectorError, TransformError},
-    media::{external_decode_failed, read_decoder_text, read_pipe, VIDEO_COMMAND_TEXT_BYTES},
+    media::{
+        external_decode_failed, ffmpeg_input_command, ffprobe_command, read_decoder_text,
+        read_pipe, VIDEO_COMMAND_TEXT_BYTES,
+    },
 };
 
 const DEFAULT_AUDIO_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -250,24 +253,24 @@ async fn decode_audio_with_ffmpeg(bytes: Bytes) -> Result<DecodedAudio, MediaCon
         .saturating_add(size_of::<f32>())
         .to_string();
 
-    let mut command = Command::new("ffmpeg");
-    command
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
-        .arg(input_file.path())
-        .args([
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-ac",
-            "1",
-            "-fs",
-            &output_limit,
-            "-f",
-            "f32le",
-            "-sample_fmt",
-            "flt",
-            "pipe:1",
-        ]);
+    let mut command = ffmpeg_input_command(
+        &["-hide_banner", "-loglevel", "error", "-nostdin"],
+        input_file.path(),
+    );
+    command.args([
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-ac",
+        "1",
+        "-fs",
+        &output_limit,
+        "-f",
+        "f32le",
+        "-sample_fmt",
+        "flt",
+        "pipe:1",
+    ]);
     let pcm_limit = audio_max_decoded_bytes().saturating_add(size_of::<f32>());
     let output = run_audio_command_checked(command, "ffmpeg", pcm_limit).await?;
     ensure_decoded_byte_limit(output.stdout.len(), audio_max_decoded_bytes())
@@ -374,9 +377,8 @@ fn ensure_sample_rate_within_bounds(sample_rate: usize) -> Result<(), TransformE
 }
 
 async fn probe_audio_sample_rate(input_path: &Path) -> Result<usize, MediaConnectorError> {
-    let mut command = Command::new("ffprobe");
-    command
-        .args([
+    let command = ffprobe_command(
+        &[
             "-v",
             "error",
             "-select_streams",
@@ -385,8 +387,9 @@ async fn probe_audio_sample_rate(input_path: &Path) -> Result<usize, MediaConnec
             "stream=sample_rate",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(input_path);
+        ],
+        input_path,
+    );
     let output = run_audio_command_checked(command, "ffprobe", VIDEO_COMMAND_TEXT_BYTES).await?;
     parse_probed_sample_rate(&String::from_utf8_lossy(&output.stdout)).map_err(audio_decode)
 }
