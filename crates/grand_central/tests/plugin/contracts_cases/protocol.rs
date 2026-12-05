@@ -249,13 +249,14 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "Shed",
             record: shed_record(),
-            host_only: &["amount", "side", "trace"],
+            host_only: &["side", "trace"],
             wire_only: &[],
             wire: &[
                 ("reason", Type::Enum),
                 ("emptied_by", Type::String),
                 ("retry_after_secs", Type::Uint32),
                 ("wait_allowed", Type::Bool),
+                ("amount", Type::Enum),
             ],
             repeated: &[],
             optional: &[],
@@ -519,6 +520,11 @@ fn the_protocol_compiles_and_mirrors_the_engine_record() {
     }
     let found = enum_values(plugin, "ShedReason").expect("ShedReason is an enum");
     assert_eq!(found, proto_enum("SHED_REASON", shed_reasons()));
+    // The amounts of a limit have a proto enum and no WIT counterpart, as
+    // the shed reasons. The enum is marked non-exhaustive, so its list is
+    // the library's.
+    let found = enum_values(plugin, "LimitAmount").expect("LimitAmount is an enum");
+    assert_eq!(found, proto_enum("LIMIT_AMOUNT", mirrored::limit_amount()));
     // The lifted veto: the mark's variants in order, numbered from zero.
     // Its zero is none, a case, on purpose: the enum's comment says why.
     let found = enum_values(plugin, "LiftedVeto").expect("LiftedVeto is an enum");

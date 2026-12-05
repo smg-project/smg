@@ -11,9 +11,9 @@ use std::{
 use crate::{
     engine::{
         decision::{
-            Decision, LiftedVeto, Pair, Pick, Queue, Shed, ShedReason, Survivors, Target, Targets,
-            Trace, ADMISSION, ADMISSION_LIMIT, BINDING, CONTROLLER, DECODE_LATER, MAX_TARGETS,
-            PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
+            Decision, LiftedVeto, LimitAmount, Pair, Pick, Queue, Shed, ShedReason, Survivors,
+            Target, Targets, Trace, ADMISSION, ADMISSION_LIMIT, BINDING, CONTROLLER, DECODE_LATER,
+            MAX_TARGETS, PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
         },
         decision_engine::{DecideOutcome, Leased, Request},
         demands::{Demands, References, UnmetDemand},
@@ -368,9 +368,8 @@ pub(crate) fn decided_asking(
             emptied_by: emptied_by(&shed.emptied_by),
             retry_after_secs: narrow(shed.retry_after_secs, "shed.retry_after_secs")?,
             wait_allowed: shed.wait_allowed,
-            // The message has no field for the amount a limit's refusal
-            // names, and none for the side of a pair.
-            amount: None,
+            amount: limit_amount(shed.amount),
+            // The message has no field for the side of a pair.
             side: None,
             trace,
         }),
@@ -595,6 +594,21 @@ fn shed_reason(number: i32) -> Result<ShedReason, Unread> {
         Ok(proto::ShedReason::Unspecified) | Err(_) => {
             Err(unread("shed.reason", "unknown shed reason"))
         }
+    }
+}
+
+/// The amount a shed names, where its sender wrote one that this build
+/// knows. A sender older than the field writes none. An amount of a newer
+/// sender reads as none too: the shed stands, and its answer says no word
+/// of an amount.
+fn limit_amount(number: i32) -> Option<LimitAmount> {
+    match proto::LimitAmount::try_from(number) {
+        Ok(proto::LimitAmount::Requests) => Some(LimitAmount::Requests),
+        Ok(proto::LimitAmount::Tokens) => Some(LimitAmount::Tokens),
+        Ok(proto::LimitAmount::OutputTokens) => Some(LimitAmount::OutputTokens),
+        Ok(proto::LimitAmount::UncachedTokens) => Some(LimitAmount::UncachedTokens),
+        Ok(proto::LimitAmount::CachedTokens) => Some(LimitAmount::CachedTokens),
+        Ok(proto::LimitAmount::Unspecified) | Err(_) => None,
     }
 }
 

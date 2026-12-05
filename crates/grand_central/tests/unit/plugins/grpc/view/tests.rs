@@ -688,6 +688,41 @@ fn the_plugin_decision_carries_the_no_profile_mark() {
     );
 }
 
+/// A plugin is shown the amount that a limit's shed names, each under the
+/// contract's own number, and the field's zero for a shed that names none.
+#[test]
+fn the_plugin_decision_carries_the_amount_with_no_room() {
+    use crate::{
+        engine::decision::{Decision, LimitAmount, Shed, ShedReason, Trace},
+        plugins::shared::config::Exposure,
+        tracking::lease::Lease,
+    };
+
+    for (amount, number) in [
+        (None, 0),
+        (Some(LimitAmount::Requests), 1),
+        (Some(LimitAmount::Tokens), 2),
+        (Some(LimitAmount::OutputTokens), 3),
+        (Some(LimitAmount::UncachedTokens), 4),
+        (Some(LimitAmount::CachedTokens), 5),
+    ] {
+        let limited = Decision::Shed(Shed {
+            reason: ShedReason::FlowLimit,
+            emptied_by: decision::ADMISSION_LIMIT,
+            retry_after_secs: 9,
+            wait_allowed: false,
+            amount,
+            side: None,
+            trace: Trace::default(),
+        });
+        let shown = super::decision(&limited, &Lease::default(), &Exposure::default());
+        let Some(proto::decision::Outcome::Shed(shed)) = shown.outcome else {
+            panic!("a shed is shown as a shed");
+        };
+        assert_eq!(shed.amount, number, "{amount:?}");
+    }
+}
+
 /// A measurement for the Numbers table, not a check: run in release
 /// with `--ignored measure --nocapture`. What one frame costs before
 /// the stream takes it, with a load row on every candidate: the message

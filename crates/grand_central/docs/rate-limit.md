@@ -1,8 +1,9 @@
 # A rate limit in a policy spec: a design
 
-**Status: pieces 1 to 10 and 13 of the [build order](#build-order) are built, piece 11 is built in part, and pieces 12, 14 and 15 are not.
+**Status: pieces 1 to 10 and 13 of the [build order](#build-order) are built, pieces 11 and 12 are built in part, and pieces 14 and 15 are not.
 Built: a limit counts and refuses in a host's own process and under a controller, and trues up in a host's own process alone.
 Of piece 11 a refusal names the amount with no room, for requests and tokens.
+Of piece 12 the wire's shed carries that amount.
 Proposed and not built: three kinds of tokens with a budget each, the estimate at the decision, and a controller's true-up.**
 
 A named admission of [the admission step](admission.md) states its `limits`, and this page proposes what a limit there does.
@@ -72,7 +73,7 @@ No flag is new.
 | What it guards | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
 | Whose number | The pool's: one worker's capacity times its workers, against what they report. | The operator's. No report moves it. |
 | A request over it | Waits for its turn, where its band may wait. | Is refused, with the time to try again. |
-| What frees it | Work that ends, once a report says so. | Time: the whole budget refills in a minute. In a host's own process a good end that states its counts can give a limit of tokens some back. |
+| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. In a host's own process a good end that states its counts can give a limit of tokens some back. |
 | Counted over | One model's pool. | Every model that the admission's bindings take. |
 
 **One count of requests serves both.**
@@ -85,7 +86,7 @@ Both are counted where the engine decides, so hosts split one `share`, and a con
 
 **Proposed: a token is one of three kinds, and each kind may have a budget of its own.**
 The three cost a fleet differently, so one number for all of them fits none.
-Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 24, 25 and 27 are built, rows 28 and 29 in part, and no build has the rest.
+Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 24, 25, 27 and 28 are built, row 29 in part, and no build has the rest.
 
 | Kind | What it is |
 |---|---|
@@ -419,11 +420,14 @@ The gateway's message carries the word, under the same code.
 A budget in debt has room again once the refill has paid it, and the hint counts to then.
 The amount named and the hint can differ: with no request left and more tokens than a whole budget, the refusal names `requests` and its hint is zero.
 
-That is built in a host's own process, for the two amounts that a limit states today: requests and tokens.
+That is built in a host's own process and under a controller, for the two amounts that a limit states today: requests and tokens.
 The engine's shed carries the amount, as `Shed::amount`.
+A decision record kept by a spec's `explain` sample writes it in JSON as the shed's `amount`, in the contract's word: `LIMIT_AMOUNT_TOKENS` for tokens.
 Where a host lends a cell on its request, `PlaceRequest::refusal_amount_kept`, a placing call writes the amount there, and the host reads it beside the typed refusal: `PlaceRequest::refusal_amount`.
 The gateway's 429 then ends `: no room in its requests`, or `tokens`.
-A refusal that a controller makes names no amount at its gateway yet: the wire's field is proposed.
+
+A refusal that a controller makes names its amount at the gateway too: the wire's shed carries it, as `Shed.amount`.
+A controller older than that field sends none, and its gateway's message then names no amount.
 
 That order is the order of the test: the last two amounts need the estimate, and a request that an earlier one refuses takes none.
 So the hint counts the amounts that were tested, and a retry behind it may still meet one of the last two.
@@ -491,8 +495,9 @@ A leader's change adds a third in its minute: the new leader's counters start fu
   A gateway states that part where its worker's answer does, as [What a gateway states](#what-a-gateway-states) lists the roads.
   A controller that reads no cached part takes the whole input as uncached.
 
-- Proposed: one field more on the wire, the amount that a shed names.
-  An ask carries no estimate: the controller takes one from the block hashes that the ask states.
+- The wire's shed names the amount with no room, as `Shed.amount`: a reader takes a value that it does not know as none.
+
+- Proposed: an ask carries no estimate, and the controller takes one from the block hashes that the ask states.
 
 - A new leader starts each counter full, or as its own earlier lead left it, refilled.
   No counter is replicated.
@@ -912,6 +917,8 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
     Not built: the three words, the counter's slot, the charge and its correction, and the series of tokens.
 
 12. **Three budgets under a controller**, on piece 8.
+    Built: the wire's field of the amount that a shed names, which a gateway under a controller writes in its 429.
+    Not built: the three budgets at a controller, and its estimate of an ask.
 
 13. **The usage frame**, asked of a worker under a limit that counts tokens.
     Built: the ask in the body of a chat or completions stream over HTTP, and the frame kept from a client that did not ask.

@@ -802,8 +802,9 @@ impl<'a> PlaceRequest<'a> {
     ///
     /// The call writes the cell at a limit's refusal alone, and nothing
     /// clears it: a cell lent to a later call keeps the amount until a
-    /// limit refuses again. `None` too for a refusal that a controller
-    /// made: the protocol's message has no field for the amount.
+    /// limit refuses again. A refusal that a controller made names the
+    /// amount its message states (`Shed.amount`): `None` under a controller
+    /// older than that field.
     #[must_use]
     pub fn refusal_amount(&self) -> Option<LimitAmount> {
         self.refusal_amount_kept.and_then(Cell::get)
@@ -4466,9 +4467,10 @@ fn charged_ahead(
 
 /// Writes in the cell that `request` lends the amount that `refused`
 /// names, a limit's shed ([`PlaceRequest::refusal_amount_kept`]): the word of a
-/// request that the limits' step refused ahead of a making. No made
-/// request stood there for the step to write the amount by
-/// ([`Made::refused_for`]), and the shed it answered carries it.
+/// request that the limits' step refused ahead of a making, and of one
+/// that a controller's limit refused. No made request stood under this
+/// engine's own step there to write the amount by
+/// ([`Made::refused_for`]), and the shed that answered carries it.
 fn names_amount(request: &PlaceRequest<'_>, refused: &Decision) {
     if let (Some(kept), Decision::Shed(shed)) = (request.refusal_amount_kept, refused) {
         kept.set(shed.amount);

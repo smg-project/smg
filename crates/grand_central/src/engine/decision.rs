@@ -1150,9 +1150,9 @@ pub struct Shed {
     pub wait_allowed: bool,
     /// The amount that had no room for the request, under
     /// [`ADMISSION_LIMIT`]: the first in the order of [`LimitAmount`],
-    /// among the limits that refused. `None` under every other name, and
-    /// for a refusal that came over a link: the protocol's message has no
-    /// field for it.
+    /// among the limits that refused. `None` under every other name. A
+    /// refusal that came over a link names what its sender wrote: `None`
+    /// from a sender older than the protocol's field for it.
     pub amount: Option<LimitAmount>,
     /// The side of a pair this refusal is for: the role the gateway's own
     /// pair selection names in the same refusal, for which a host

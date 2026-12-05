@@ -97,7 +97,5 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 - A dry run of an audit.
 - A request to the controller that carries its prompt as raw text.
   The controller answers it `Busy`, and an SMG gateway sends hashes of the prompt in its place.
-- The amount in a rate limit's refusal, where the controller decides the request: that 429 names none.
-  A gateway or a library program names it for a request that it decides by itself: `requests` or `tokens`.
 
 [The whole list](../REFERENCE.md#what-is-not-built-yet) describes each case in full, with what refuses it and where it runs.

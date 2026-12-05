@@ -2008,6 +2008,7 @@ async fn a_pair_is_charged_once_in_a_limit_its_controller_counts() {
 /// stream with none.
 #[tokio::test]
 async fn a_chat_streams_decode_is_asked_for_the_usage_frame_under_a_controllers_token_limit() {
+    use super::usage_frame::{chat_stream, prefill_options};
     use crate::routers::{
         common::placement::hold::limited_spec,
         http::router::usage_frame::{stream_of, streaming_worker, Writes},
@@ -2036,36 +2037,16 @@ async fn a_chat_streams_decode_is_asked_for_the_usage_frame_under_a_controllers_
         let (_, took, refused) = answer_at(control).await;
         assert!(took, "the gateway takes the pushed spec: {refused}");
 
-        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-        let chat: ChatCompletionRequest = serde_json::from_value(json!({
-            "model": MODEL,
-            "stream": true,
-            "messages": [{"role": "user", "content": "hi"}],
-        }))
-        .expect("a chat request");
-        let response = router
-            .route_chat(None, &tenant, Arc::new(chat), MODEL)
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
-        let read = String::from_utf8(body.expect("the body").to_vec());
-        let unasked = stream_of(Writes::NoMember, false);
-        assert_eq!(read.expect("an event stream"), unasked);
+        let read = chat_stream(&router, MODEL, None).await;
+        assert_eq!(read, stream_of(Writes::NoMember, false));
 
-        let options = |body: &Value| body.get("stream_options").cloned();
         let decode_asked = {
             let sent = decode_sent.lock().expect("the sent bodies");
-            options(sent.last().expect("the chat reached the decode"))
+            let body = sent.last().expect("the chat reached the decode");
+            body.get("stream_options").cloned()
         };
         assert_eq!(decode_asked, Some(json!({"include_usage": true})));
-        let prefill_asked = {
-            let sent = prefill_sent.lock().expect("the sent bodies");
-            let mut chats = sent
-                .iter()
-                .filter(|(path, _)| path == "/v1/chat/completions");
-            let (_, body) = chats.next_back().expect("the chat reached the prefill");
-            options(body)
-        };
+        let prefill_asked = prefill_options(&prefill_sent);
         assert_eq!(prefill_asked, None, "the prefill side is asked nothing");
 
         stop.send(()).expect("the controller still serves");

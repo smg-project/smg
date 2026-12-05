@@ -100,6 +100,18 @@ enum ShedReason {
   SHED_REASON_DEADLINE = 5;         // 503, the scheduler's queue timeout
 }
 
+// What a budget of a rate limit counts. A limit tests its amounts in this
+// order, and its shed names the first that had no room (`Shed.amount`).
+enum LimitAmount {
+  // No limit refused the request, or the sender predates the field.
+  LIMIT_AMOUNT_UNSPECIFIED = 0;
+  LIMIT_AMOUNT_REQUESTS = 1;         // requests_per_minute
+  LIMIT_AMOUNT_TOKENS = 2;           // tokens_per_minute
+  LIMIT_AMOUNT_OUTPUT_TOKENS = 3;    // a budget of output tokens
+  LIMIT_AMOUNT_UNCACHED_TOKENS = 4;  // a budget of uncached input tokens
+  LIMIT_AMOUNT_CACHED_TOKENS = 5;    // a budget of cached input tokens
+}
+
 enum LeaseKind {
   LEASE_KIND_UNSPECIFIED = 0;
   // Soft load accounting: released by Completed, Released, the dispatch TTL,
@@ -472,6 +484,9 @@ message Shed {
   uint32 retry_after_secs = 3;  // u16
   // The binding's scale-from-zero budget lets the host hold the request.
   bool wait_allowed = 4;
+  // The amount with no room, where a rate limit shed the request. A reader
+  // takes a value it does not know as none.
+  LimitAmount amount = 5;
 }
 
 // Specified in v1; no built-in issues one before the admission step, and a
