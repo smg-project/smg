@@ -7007,10 +7007,12 @@ struct ImageHeader {
     /// not the pixel count: the input charge takes each term at the larger of
     /// the two frames.
     decode_frame: Option<(u32, u32)>,
+    /// Peak live pixel-buffer bytes across `libheif` decoding and pooled row copy,
+    /// or `None` for formats decoded outside `heif`.
     heif_peak_decode_bytes: Option<usize>,
 }
 
-/// Reads the header fields needed by [`read_image_header`] and tests.
+/// The [`ImageHeader`] of an encoded image.
 fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
     #[cfg(feature = "heif")]
     if heif::is_heif_container(bytes) {

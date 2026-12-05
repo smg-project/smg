@@ -198,6 +198,8 @@ fn estimate_peak_decode_bytes(
     // Multi-step color conversions (>8-bit HDR-to-8-bit, 4:2:2/4:4:4 YCbCr via planar RGB, or
     // unspecified colorspace) keep an intermediate image live alongside the decoded input and
     // step output inside `ColorConversionPipeline::convert_image`.
+    // For 8-bit 4:2:0 with odd coded dimensions, `libheif` may apply `irot` by converting the
+    // source planes to 4:4:4 and allocating a rotated 4:4:4 copy while the source stays live.
     let intermediate_bytes = if luma_bpp > 1 || chroma_bpp > 1 {
         let hdr_bpp = luma_bpp.max(chroma_bpp);
         libheif_plane_alloc_bytes(out_w, out_h, hdr_bpp).saturating_mul(out_bpp)
@@ -206,6 +208,12 @@ fn estimate_peak_decode_bytes(
         ColorSpace::YCbCr(Chroma::C422 | Chroma::C444) | ColorSpace::Undefined
     ) {
         libheif_plane_alloc_bytes(out_w, out_h, 1).saturating_mul(out_bpp)
+    } else if matches!(color_space, ColorSpace::YCbCr(Chroma::C420))
+        && (!coded_w.is_multiple_of(2) || !coded_h.is_multiple_of(2))
+    {
+        libheif_plane_alloc_bytes(coded_w, coded_h, 1)
+            .saturating_mul(3)
+            .saturating_add(libheif_plane_alloc_bytes(out_w, out_h, 1).saturating_mul(3))
     } else {
         0
     };
@@ -248,13 +256,14 @@ fn select_color_info(image_handle: &ImageHandle) -> ImageResult<(ColorSpace, Col
     Ok((color_space, color_type))
 }
 
-/// Parses `bytes` under default [`SecurityLimits`] and returns its primary image handle,
+/// Parses `bytes` under `limits` and returns its primary image handle,
 /// preferred [`ColorSpace`], and 8-bit [`ColorType`].
-fn open_heif_bytes(
-    bytes: &[u8],
-) -> ImageResult<(HeifContext<'_>, ImageHandle, ColorSpace, ColorType)> {
+fn open_heif_bytes<'a>(
+    bytes: &'a [u8],
+    limits: &Limits,
+) -> ImageResult<(HeifContext<'a>, ImageHandle, ColorSpace, ColorType)> {
     let mut context = HeifContext::new().map_err(heif_error)?;
-    apply_security_limits(&mut context, &Limits::default())?;
+    apply_security_limits(&mut context, limits)?;
     let total_size = u64::try_from(bytes.len()).map_err(decoding_error)?;
     context
         .read_reader(Box::new(StreamReader::new(Cursor::new(bytes), total_size)))
@@ -266,7 +275,8 @@ fn open_heif_bytes(
 
 /// Reads header metadata and peak pixel-buffer requirements for a HEIF/HEIC/AVIF container.
 pub(super) fn read_header_info(bytes: &[u8]) -> ImageResult<HeifHeaderInfo> {
-    let (_context, image_handle, color_space, color_type) = open_heif_bytes(bytes)?;
+    let (_context, image_handle, color_space, color_type) =
+        open_heif_bytes(bytes, &Limits::default())?;
     let dimensions = (image_handle.width(), image_handle.height());
     let peak_decode_bytes = estimate_peak_decode_bytes(&image_handle, color_space, color_type);
     Ok(HeifHeaderInfo {
@@ -399,7 +409,7 @@ pub(super) fn decode_into_pool_with_limits(
     mut limits: Limits,
 ) -> ImageResult<DynamicImage> {
     limits.check_support(&LimitSupport::default())?;
-    let (mut context, image_handle, _color_space, color_type) = open_heif_bytes(bytes)?;
+    let (mut context, image_handle, _color_space, color_type) = open_heif_bytes(bytes, &limits)?;
     let (width, height) = (image_handle.width(), image_handle.height());
     let (row_size, expected_bytes) = checked_output_layout(width, height, color_type)?;
 
