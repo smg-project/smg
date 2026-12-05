@@ -995,13 +995,13 @@ impl<H: TreeHost> LentTrees<H> {
                 let mut left = Left::default();
                 match events.recv().await {
                     Ok(event) => left.note(&event),
-                    Err(RecvError::Lagged(lost)) => left.unheard += lost,
+                    Err(RecvError::Lagged(lost)) => left.missed(lost),
                     Err(RecvError::Closed) => return,
                 }
                 loop {
                     match events.try_recv() {
                         Ok(event) => left.note(&event),
-                        Err(TryRecvError::Lagged(lost)) => left.unheard += lost,
+                        Err(TryRecvError::Lagged(lost)) => left.missed(lost),
                         Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                     }
                 }
@@ -1072,10 +1072,8 @@ impl<H: TreeHost> LentTrees<H> {
     /// that instant or behind it stays, as one of the registry the purge
     /// stands behind.
     fn forget_the_removed(&self, left: &Left) {
-        if left.unheard > 0 {
-            self.host.says(TreeWord::Unheard {
-                events: left.unheard,
-            });
+        if let Some(events) = left.unheard() {
+            self.host.says(TreeWord::Unheard { events });
         }
         // The stores are copied out and the lock is let go ahead of the
         // purge: a purge makes up to three passes over a tree for every
@@ -1140,6 +1138,18 @@ impl Left {
         if let WorkerEvent::Removed { worker, .. } = event {
             self.addresses.push(worker.url().to_owned());
         }
+    }
+
+    /// Notes that `events` went unheard. A removal may be among them, and
+    /// no event that was heard names the worker it took.
+    fn missed(&mut self, events: u64) {
+        self.unheard += events;
+    }
+
+    /// How many events went unheard, where any did: what the host is told
+    /// ahead of the purge of every address.
+    fn unheard(&self) -> Option<u64> {
+        (self.unheard > 0).then_some(self.unheard)
     }
 
     /// Whether the events ask for a purge: a removal was heard, or events
