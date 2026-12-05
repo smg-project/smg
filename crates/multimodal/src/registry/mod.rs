@@ -15,6 +15,7 @@ mod muse_spark;
 mod nemotron_omni;
 mod nemotron_transcribe;
 mod phi3_v;
+mod qwen2_5_omni;
 pub mod qwen3_asr;
 mod qwen3_omni;
 mod qwen3_vl;
@@ -41,6 +42,7 @@ use nemotron_omni::NemotronOmniSpec;
 use nemotron_transcribe::NemotronTranscribeSpec;
 use once_cell::sync::Lazy;
 use phi3_v::Phi3VisionSpec;
+use qwen2_5_omni::Qwen25OmniSpec;
 use qwen3_asr::Qwen3AsrSpec;
 use qwen3_omni::Qwen3OmniSpec;
 use qwen3_vl::Qwen3VLVisionSpec;
@@ -84,6 +86,8 @@ impl ModelRegistry {
                 // LlavaNext must be registered before Llava so "llava_next" model_type matches first.
                 LazySpec::new(|| Box::new(LlavaNextSpec)),
                 LazySpec::new(|| Box::new(LlavaSpec)),
+                // Qwen2.5-Omni matches its own model_type only.
+                LazySpec::new(|| Box::new(Qwen25OmniSpec)),
                 LazySpec::new(|| Box::new(Qwen3AsrSpec)),
                 LazySpec::new(|| Box::new(Qwen3OmniSpec)),
                 // Qwen3-VL must be registered before QwenVL so "qwen3" matches first.
@@ -393,6 +397,13 @@ mod tests {
                 "qwen_vl",
                 "qwen2-vl",
                 None,
+            ),
+            (
+                "/models/checkpoint",
+                "qwen2_5_omni",
+                "qwen2_5_omni",
+                "qwen2-vl",
+                Some("qwen2-vl"),
             ),
             (
                 "/models/checkpoint",

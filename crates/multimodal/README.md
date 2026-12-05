@@ -66,6 +66,7 @@ the name its `name()` returns, with the processors it builds:
 | `nemotron_transcribe` | | `NemotronTranscribeAudioProcessor` |
 | `llava_next` | `LlavaNextProcessor` (image) | |
 | `llava` | `LlavaProcessor`, or `PixtralProcessor` where the config's vision tower is `pixtral` (image) | |
+| `qwen2_5_omni` | `Qwen2VLProcessor` (image, video) | |
 | `qwen3_asr` | | `Qwen3AudioProcessor` |
 | `qwen3_omni` | `Qwen3OmniVisionProcessor` (image, video) | `Qwen3AudioProcessor` |
 | `qwen3_vl` | `Qwen3VLProcessor` (image, video) | |
