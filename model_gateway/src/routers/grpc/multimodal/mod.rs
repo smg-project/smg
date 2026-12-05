@@ -30,7 +30,7 @@ use axum::response::Response;
 use llm_multimodal::{
     hub::HubFetchError, AudioClip, EncoderFieldLayouts, EncoderInputFormat, ImageFrame,
     MediaConnectorError, MediaErrorCode, MediaFault, Modality, MultiModalError, PlaceholderRange,
-    PreprocessedEncoderInputs, VideoClip,
+    PreprocessedEncoderInputs, TransformError, VideoClip,
 };
 use llm_tokenizer::{Encoding, TokenizerTrait};
 
@@ -187,7 +187,8 @@ pub(crate) fn media_verdict(error: &anyhow::Error) -> Option<&MediaConnectorErro
 /// the same code, so a client can tell what to fix from what to retry, and
 /// terminal for the retry layer (another attempt would meet the same host);
 /// this process's own fault (a scratch file, a decoder it cannot run, a
-/// decode task that died) a 500; a failure with no verdict in its chain (a
+/// decode task that died, a buffer the allocator refused) a 500, as the
+/// worker-side pipeline reports it; a failure with no verdict in its chain (a
 /// part the pipeline does not take, a model it has no spec for) stays a 400
 /// `multimodal_processing_failed`.
 /// An item the engine could never place ([`encoder_budget::ItemOverEncoderBudget`])
@@ -228,6 +229,9 @@ pub(crate) fn processing_failed_response(error: &anyhow::Error) -> Response {
         matches!(
             cause.downcast_ref::<MultiModalError>(),
             Some(MultiModalError::Join(_))
+        ) || matches!(
+            cause.downcast_ref::<TransformError>(),
+            Some(TransformError::ReserveRefused(_))
         ) || cause.downcast_ref::<tokio::task::JoinError>().is_some()
     });
     if ours {
