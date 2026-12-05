@@ -2429,6 +2429,15 @@ impl HashDepths {
     }
 }
 
+/// What the name of each profile an audit adds begins with: `audit/` and
+/// then the profile's name in the audited spec. No document an operator
+/// hands over writes a profile under it
+/// ([`PolicySpec::writes_no_audit_profile`]).
+pub(crate) const AUDIT_PREFIX: &str = "audit/";
+
+const KEPT_NAME: &str =
+    "a profile name under `audit/` is kept for the profiles an audit adds: write another name";
+
 impl PolicySpec {
     /// A document of this version with the given profiles and nothing else
     /// written: one profile binds to everything, more need bindings.
@@ -2546,6 +2555,35 @@ impl PolicySpec {
             return Err(SpecError::NotInBuild { path, what });
         }
         Ok(())
+    }
+
+    /// Whether this document writes no profile under the prefix an audit
+    /// keeps for the profiles it adds (`audit/`). Every document an
+    /// operator hands over passes here. At the operator's door that is a
+    /// file's, an apply's in each mode and a dry run's. At a host that
+    /// reads a document of its own it is that host's start. A document the
+    /// door composed does not pass here, nor one a record states: a spec
+    /// store's at a start, a rollback's, a followed generation's and a
+    /// pushed one's.
+    ///
+    /// The validator does not ask it: an audit's composed document writes
+    /// such profiles, and it passes the validator as every document does.
+    ///
+    /// # Errors
+    ///
+    /// [`SpecError::Reserved`], by the path of the first such profile.
+    pub fn writes_no_audit_profile(&self) -> Result<(), SpecError> {
+        let kept = self
+            .profiles
+            .keys()
+            .find(|name| name.starts_with(AUDIT_PREFIX));
+        match kept {
+            Some(name) => Err(SpecError::Reserved {
+                path: format!("profiles.{name}"),
+                reason: KEPT_NAME,
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Each binding of this document whose sessions rule issues a session
