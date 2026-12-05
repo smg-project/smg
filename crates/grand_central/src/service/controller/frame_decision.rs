@@ -410,7 +410,7 @@ fn decide_at(
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
                     let maker = maker.held_to(held.places, held.stalled, held.held);
-                    let ring = lent_ring((frame, &read), objects, generation, spec, phase);
+                    let ring = lent_ring(world, (frame, &read), objects, generation, spec, phase);
                     let maker = maker.lending(ring);
                     let maker = if hands_reports(spec) {
                         maker.reading(loads)
@@ -509,12 +509,9 @@ fn ring_under<'a, const HEADS: bool>(
 
 /// The ring the replica lends the request of `frame`: its own, where the
 /// frame states a place on its gateway's ring ([`Checked::ring_places`])
-/// and the document reads it ([`ring_under`]). A frame whose request names
-/// its profile states a routing value's own place alone: its gateway cut
-/// the prompt's heads by another document's word than the one that
-/// decides. Such a frame is lent the ring under the value's word alone,
-/// as it was, and the stage's own ring places its prompt under the prefix
-/// form.
+/// and the document that decides reads it ([`ring_under`]): a routing
+/// value's own place, or the heads' places. A frame whose request names
+/// its profile is read by `world`'s own word first ([`named_ring`]).
 ///
 /// In line: a frame that states no place pays one test of its list's
 /// length, and its maker is handed `None` ([`FrameRequest::lending`]).
@@ -522,6 +519,7 @@ fn ring_under<'a, const HEADS: bool>(
 /// Callgrind.
 #[inline(always)]
 fn lent_ring<'a>(
+    world: &StoreSnapshot,
     (frame, read): (&Checked, &FrameLists<'_>),
     objects: &Objects<Members>,
     generation: &'a Members,
@@ -533,6 +531,45 @@ fn lent_ring<'a>(
     }
     let asked = (frame, read);
     if frame.names_profile() {
+        return named_ring(world, objects, generation, spec, asked, phase);
+    }
+    ring_under::<true>(objects, generation, spec, asked, phase)
+}
+
+/// [`lent_ring`] for a frame whose request names its profile, which is
+/// decided under `spec`, the document held for the name or `world`'s own.
+/// Its gateway cut the frame's list by one of two documents' words, and
+/// the frame says nothing of which.
+///
+/// Where the word of `world`'s own document for the request is a routing
+/// value's own place, the gateway stated that place, cut by that
+/// document: the frame is lent the ring under the value's word alone, as
+/// it was. A prompt named to the prefix form there is placed by the
+/// stage's own ring. Under any other word of `world`'s document the
+/// gateway stated the list of the document that decides, and the frame is
+/// lent the ring by that document's word, its heads' places too. A
+/// gateway of an older build states no list there, and is lent no ring.
+///
+/// The word of `world`'s document is asked by the frame's request, as
+/// [`ring_under`] asks the deciding document's: under a document of two
+/// rules for one model the frame's own binding answers, as it answered
+/// its gateway.
+///
+/// Out of line and cold: a frame that names no profile runs none of it.
+#[cold]
+#[inline(never)]
+fn named_ring<'a>(
+    world: &StoreSnapshot,
+    objects: &Objects<Members>,
+    generation: &'a Members,
+    spec: &AppliedSpec,
+    asked: (&Checked, &FrameLists<'_>),
+    phase: Phase,
+) -> Option<&'a dyn LentRing> {
+    let own = world.spec().engine();
+    let (frame, read) = asked;
+    let profiles = own.ring_profiles_of(frame.model(), phase, || frame.facts(read, 0, 0));
+    if own.key_place_of(profiles) {
         return ring_under::<false>(objects, generation, spec, asked, phase);
     }
     ring_under::<true>(objects, generation, spec, asked, phase)
@@ -1101,8 +1138,14 @@ fn decide_sides(
                         let maker = FrameRequest::new(frame, &read, left, lists);
                         // One place is both sides': the document's word
                         // is asked for the pair at its prefill.
-                        let ring =
-                            lent_ring((frame, &read), objects, generation, spec, Phase::Prefill);
+                        let ring = lent_ring(
+                            world,
+                            (frame, &read),
+                            objects,
+                            generation,
+                            spec,
+                            Phase::Prefill,
+                        );
                         let maker = maker.lending(ring);
                         let maker = if hands_reports(spec) {
                             maker.reading(loads)
@@ -1994,7 +2037,14 @@ pub(crate) fn decide_decode(
                     let maker = FrameRequest::new(frame, &read, left, WorkerLists::Pair(pair));
                     // The call states its pair's one place again, and the
                     // word asked is the pair's, at its prefill.
-                    let ring = lent_ring((frame, &read), objects, generation, spec, Phase::Prefill);
+                    let ring = lent_ring(
+                        world,
+                        (frame, &read),
+                        objects,
+                        generation,
+                        spec,
+                        Phase::Prefill,
+                    );
                     let maker = maker.lending(ring);
                     let maker = if hands_reports(spec) {
                         maker.reading(loads)

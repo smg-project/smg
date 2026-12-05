@@ -363,10 +363,13 @@ message RequestFacts {
   // document may hold two words for one request: the controller then reads
   // the first place by its own word. A request that names its profile
   // (`DecideRequest.named_profile`) is decided under that profile, whose
-  // word may be another than its host's document's. Its host states its
-  // routing value's own place alone, and a controller reads the list of
-  // such a request under a profile that places by that text and under no
-  // other.
+  // word may be another than its host's document's. Where the host's own
+  // document places the request by its routing value's own text, the host
+  // states that place alone, and a controller reads the list of such a
+  // request under a profile that places by that text and under no other.
+  // Under any other document the host states the list of the profile that
+  // decides the request, and a controller reads it by that profile's word.
+  // An older host states no list there.
   //
   // The ring: 150 points a worker. Point n of a worker, n from 0 to 149,
   // stands at the position of the text made of the worker's

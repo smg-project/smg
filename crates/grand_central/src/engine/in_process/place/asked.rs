@@ -59,7 +59,9 @@
 //! **A request that names its profile.** Its host hands the name beside
 //! the request ([`InProcess::place_asked_overriding`]). The frame states it
 //! over a session that reads one, and the controller decides the frame
-//! under the document its engine holds for the name. The answer keeps the
+//! under the document its engine holds for the name. The frame states the
+//! request's places on its host's ring by that document's word
+//! ([`named_places`]). The answer keeps the
 //! name for its second half: where the host's own engine decides the
 //! request, it decides it by that name
 //! ([`InProcess::place_overriding`]). A pair's placement keeps the name by
@@ -94,7 +96,8 @@ use crate::{
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         framework::{EncodeItems, EncodePlaced},
         in_process::{
-            encode::EncodeLists, lists::LentList, pair::PairLists, InProcess, WorkerLists,
+            document::InForce, encode::EncodeLists, lists::LentList, pair::PairLists, InProcess,
+            WorkerLists,
         },
         records::worker_id,
         view::{fingerprint, WorkerId},
@@ -732,35 +735,53 @@ fn frame<G: Generation>(
         budget_micros,
         ..Made::new(engine, request, &[])
     };
+    // A second maker of the request, made for a request that names its
+    // profile alone: the places of another document's word are its own.
+    let again;
     let mut stated = made.make(spec);
     stated.facts.tried = &rows;
-    // A frame states the one list of places this document's word for the
-    // request reads: its routing value's own place, or its heads' places,
-    // the deepest head's first. A controller walks its lay of the ring
-    // from them. A pair whose sides read the ring by two words is stated
-    // two lists, and those cross in no frame: a controller places such a
-    // pair by its own ring. One lookup of the binding answers both words.
-    // It is asked by the request, as its making asked it: under a
-    // document of two rules for one model the request's own binding
-    // answers, and the controller asks its frame the same.
+    // A decode call states the name its pair's placement kept, as the
+    // document in force writes the name of that number: a lease keeps none.
+    let name = match profile {
+        Names::Stated(name) => name,
+        Names::Kept(number) => {
+            let kept = number.and_then(|number| document.name_of(number));
+            kept.map_or(&[][..], str::as_bytes)
+        }
+    };
+    // The link holds the same for the session that takes the frame, under
+    // its lock: the read here spares the copy of a name that would not
+    // leave. A request whose name does not cross is decided as one that
+    // names none, and is stated its places as such a request is.
+    //
+    // The link reads the name alone again. A session that falls back to a
+    // protocol older than names between this read and the send has the
+    // name taken out of its frame, and the list stays as the named
+    // document's word cut it: its controller reads that one frame's list
+    // by its own word.
+    let names_profile = !name.is_empty() && reads_names(link.welcome().protocol);
+    // A frame states the one list of places that the word of the document
+    // deciding the request reads: its routing value's own place, or its
+    // heads' places, the deepest head's first. A controller walks its lay
+    // of the ring from them. A pair whose sides read the ring by two words
+    // is stated two lists, and those cross in no frame: a controller
+    // places such a pair by its own ring. One lookup of the binding
+    // answers both words. It is asked by the request, as its making asked
+    // it: under a document of two rules for one model the request's own
+    // binding answers, and the controller asks its frame the same.
     //
     // A request that names a profile is decided under that profile's
-    // document, whose word may cut the prompt at other heads than this
-    // document's. Its frame states a routing value's own place alone, as
-    // it did: a controller places such a prompt by its own ring.
+    // document, whose word may be another than this document's: its list
+    // is that document's ([`named_places`]).
     let places = &mut stated.facts.ring_positions;
-    if !places.is_empty() {
+    if names_profile {
+        again = Made::new(engine, request, &[]);
+        *places = named_places(engine, &document, request, name, &again, places);
+    } else if !places.is_empty() {
         let engine = spec.engine();
         let (model, phase) = (request.model, request.phase());
         let profiles = engine.ring_profiles_of(model, phase, || made.matched(spec));
-        let by_heads = || {
-            let unnamed = match profile {
-                Names::Stated(name) => name.is_empty(),
-                Names::Kept(number) => number.is_none(),
-            };
-            unnamed && engine.head_rule_of(profiles).is_some()
-        };
-        if !engine.key_place_of(profiles) && !by_heads() {
+        if !engine.key_place_of(profiles) && engine.head_rule_of(profiles).is_none() {
             *places = &[];
         }
     }
@@ -802,24 +823,73 @@ fn frame<G: Generation>(
             asked.holds_requests = spec.engine().host_holds();
         }
     }
-    // A decode call states the name its pair's placement kept, as the
-    // document in force writes the name of that number: a lease keeps none.
-    let name = match profile {
-        Names::Stated(name) => name,
-        Names::Kept(number) => {
-            let kept = number.and_then(|number| document.name_of(number));
-            kept.map_or(&[][..], str::as_bytes)
-        }
-    };
-    // The link holds the same for the session that takes the frame, under
-    // its lock: the read here spares the copy of a name that would not
-    // leave.
-    if !name.is_empty() && reads_names(link.welcome().protocol) {
+    if names_profile {
         asked.named_profile = name.to_vec();
     }
     // Zero states none, and writes no byte.
     asked.body_tokens = request.body_tokens;
     Ok((asked, left_out))
+}
+
+/// The places that the frame of a request naming the profile `name`
+/// states: the one list that the word of the document deciding it reads.
+/// `made` are the places its making under `document`, the one in force,
+/// stated, and `again` is a second maker of the request, for the places of
+/// another document's word. A request that is lent no ring states none.
+///
+/// Where the word of `document` for the request is a routing value's own
+/// place, the frame states `made` as it did: that place alone. A
+/// controller reads such a frame by the value's word, whichever build it
+/// is of. The word is asked by the request, as its making asked it
+/// ([`Engine::ring_profiles_of`](crate::engine::Engine::ring_profiles_of)):
+/// under a document of two rules for one model the request's own binding
+/// answers, and the controller asks its frame the same.
+///
+/// Under any other word the frame states the list of the document that
+/// decides the request ([`InProcess::named_under`]). That is the one held
+/// for the name, where the request's binding takes it: the value's own
+/// place or the heads' places by that document's word, made by `again`.
+/// It is `document` itself for a name that counts for nothing and for the
+/// name of the binding's own profile: the heads' places in `made`, as a
+/// request that names no profile is stated them. A name the binding
+/// cannot take states no place: its controller declines the frame.
+///
+/// Out of line and cold: a request that names no profile runs none of it.
+#[cold]
+#[inline(never)]
+fn named_places<'m>(
+    engine: &'static InProcess,
+    document: &'m InForce,
+    request: &PlaceRequest<'_>,
+    name: &[u8],
+    again: &'m Made<'_, '_>,
+    made: &'m [u64],
+) -> &'m [u64] {
+    // A request that is lent no ring has no place under any document's
+    // word: neither document is asked.
+    if request.ring.is_none() {
+        return &[];
+    }
+    let base = document.spec.engine();
+    let (model, phase) = (request.model, request.phase());
+    let profiles = base.ring_profiles_of(model, phase, || again.matched(&document.spec));
+    if base.key_place_of(profiles) {
+        return made;
+    }
+    match engine.named_under(document, request, name) {
+        Ok(None | Some((None, _))) if base.head_rule_of(profiles).is_some() => made,
+        Ok(Some((Some(deciding), _))) => {
+            // A pair whose sides read the ring by two words has no one
+            // list, as under the document in force.
+            let (_, _, places, apart) = again.stated(&deciding.spec);
+            if apart.is_some() {
+                &[]
+            } else {
+                places
+            }
+        }
+        _ => &[],
+    }
 }
 
 /// What a host's controller reads the workers a request is held to by

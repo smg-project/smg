@@ -964,7 +964,9 @@ A ring by the routing key places the key of the binding that takes the request.
 A shadow of another rule than its binding's own profile places by a ring of its own.
 
 An SMG gateway and the standalone service take two such bindings.
-Through the service a frame states one list of ring places, by its own binding's profile: the routing key's place, or the places of its prompt's heads.
+Through the service a frame states one list of ring places, by the profile that decides its request: the routing key's place, or the places of its prompt's heads.
+That profile is the request's own binding's, or the one the request names.
+One binding differs: where its own profile places a routing key by its own text, a named request's frame states that key's place alone.
 
 A `pd-pair` or an `epd` binding that names no canary may name a ring profile on a side.
 A pair's side walks the ring from the place its request states, and an encode side places each item from where the item's text stands.
