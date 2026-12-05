@@ -1264,6 +1264,24 @@ fn test_chat_template_state_set() {
     assert_eq!(state.content_format(), ChatTemplateContentFormat::String);
 }
 
+/// The root and developer steps find a message's role wherever it stands
+/// among the message's entries, not only first.
+#[test]
+fn a_role_after_the_content_still_renders_as_the_system_message() {
+    let template = "{% for m in messages %}{% if m.role == 'system' %}<sys>{{ m.content }}</sys>\
+                    {% elif m.role == 'user' %}<usr>{{ m.content }}</usr>{% endif %}{% endfor %}";
+    let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+    let messages = vec![
+        serde_json::json!({"content": "Rules.", "role": "root"}),
+        serde_json::json!({"content": "Be terse.", "role": "developer"}),
+        serde_json::json!({"content": "hi", "role": "user"}),
+    ];
+    let rendered = state
+        .apply(&messages, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(rendered, "<sys>Rules.\n\nBe terse.</sys><usr>hi</usr>");
+}
+
 #[test]
 fn developer_message_renders_as_system_when_the_template_has_no_developer_branch() {
     // The template names system/user/assistant only: a developer message

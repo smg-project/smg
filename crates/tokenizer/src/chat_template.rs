@@ -3536,6 +3536,18 @@ fn detect_root_role_support(template: &str) -> bool {
     template.contains("\"root\"") || template.contains("'root'")
 }
 
+/// The role of a chat message, found by walking its entries rather than by
+/// the map's lookup, which hashes the key: a message holds a handful of
+/// entries, the role first in the messages a router hands over, and the
+/// rewrite steps below read the role of every message on every render.
+fn message_role(message: &serde_json::Value) -> Option<&str> {
+    let (_, role) = message
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.as_str() == "role")?;
+    role.as_str()
+}
+
 /// The messages with every `developer` message rewritten as a `system`
 /// message without its `tools` field (the engine's `_convert_developer_to_system`),
 /// then the system messages merged into one at the front when a system
@@ -3545,8 +3557,7 @@ fn detect_root_role_support(template: &str) -> bool {
 pub(crate) fn developer_messages_as_system(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
-    let is_developer =
-        |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("developer");
+    let is_developer = |m: &serde_json::Value| message_role(m) == Some("developer");
     if !messages.iter().any(is_developer) {
         return None;
     }
@@ -3579,7 +3590,7 @@ pub(crate) fn developer_messages_as_system(
 pub(crate) fn root_messages_as_system(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
-    let is_root = |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("root");
+    let is_root = |m: &serde_json::Value| message_role(m) == Some("root");
     if !messages.iter().any(is_root) {
         return None;
     }
@@ -3610,8 +3621,7 @@ pub(crate) fn root_messages_as_system(
 /// [`rendered_message_order`] plays this merge over the places of the
 /// messages: the two change together.
 fn consolidate_system_messages(messages: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
-    let is_system =
-        |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("system");
+    let is_system = |m: &serde_json::Value| message_role(m) == Some("system");
     if !system_behind_first(&messages, is_system) {
         return messages;
     }
