@@ -47,7 +47,7 @@ bindings:
 
 | Filter | Side | What it reads |
 |---|---|---|
-| `has-capacity` | Prefill | Whether the worker is under the gateway's limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker`. |
+| `has-capacity` | Prefill | Whether the worker is under the gateway's limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker`, and no older request is queued. With the flag unset, every worker passes. |
 | `has-room` | Decode | Whether the worker can run one more request now, by the window it reports, or already has a place reserved for this request. |
 
 Each of the two filters reads a yes-or-no value that the gateway sets for the worker.
@@ -84,10 +84,10 @@ A worker reports these facts, and the gateway and the controller read them the s
 |---|---|
 | `off` | Nothing: it skips the comparison of these facts. |
 | `lenient` (the default) | A known difference in the runtime, the transport, the pairing protocol or a KV layout fact. |
-| `strict` | Also a missing runtime or transport, a fact that one worker alone reports, and different versions when both report one. |
+| `strict` | Also a missing runtime or transport, a fact other than the version that one worker alone reports, and different versions when both report one. |
 
 The same setting applies to the pair inside `epd`.
-Two workers that set the same pairing protocol pair once their runtimes agree, with no further check.
+Two workers that set the same pairing protocol are compared by their runtimes alone: no transport, KV layout or version fact is read.
 A KV layout fact that neither worker reports is never compared.
 
 Three rules apply under every value:
@@ -103,7 +103,7 @@ Under a controller, the gateway uses the `pairing` value of each spec the contro
 
 ### Workers under the controller
 
-The controller pairs workers by what their labels report, and reads the labels as a gateway does.
+The controller pairs workers by what their labels report, and reads the labels as a gateway does, but compares no prepared-input contract.
 Its discovery writes the pairing protocol and the KV connector among a found worker's labels.
 A worker registered over the registration RPC takes its runtime from that call's `spec.runtime` field, not from the policy spec.
 For workers whose labels report no transport, use `lenient` or `off`.
@@ -115,17 +115,18 @@ For workers whose labels report no transport, use `lenient` or `off`.
 | `decode` | When |
 |---|---|
 | `with-prefill` (the default) | Both sides in one decision. |
-| `after-prefill` | The first decision picks both sides, and the decode is picked a second time, after the prefill was sent. |
+| `after-prefill` | The first decision picks both sides, and the decode is picked a second time, once the prefill has answered. |
 
 The gateway honours `after-prefill` on its HTTP pair router and on its gRPC pair route, with or without a controller.
 Each route asks for that second pick when the prefill has answered.
 Under a controller it asks the controller, and waits 5 ms for the answer.
-With no controller, the gateway makes the second pick itself.
-If the second answer picks no decode, the route uses the decode from the first answer.
+With no controller, or where the gateway's own engine made the first decision, the gateway makes the second pick itself.
+If the second answer picks no decode, or no answer comes within the wait, the route uses the decode from the first answer.
 
 The decode is picked a second time only when the route sends the prefill first and waits for its answer.
 A pair whose two sides are sent together stays with its one decision.
 So does a pair on the HTTP pair router whose KV transport tells the prefill its decode worker up front.
+So do a request that asks for more than one choice on the HTTP pair router, and a batch on the gRPC pair route.
 
 ## Encode with a pair
 
@@ -154,7 +155,8 @@ Grand Central first picks a pair whose prefill can accept the encoders' output.
 It then picks an encoder for each item, among the encoders that serve that prefill.
 A request with no media items needs no encoder, and is placed as its pair alone.
 
-- The gateway states each item's content hash as its key, so an encode profile with `consistent-hash` places an item by that hash.
+- The gateway states each item's content hash as its key, so an encode profile with `consistent-hash` can place each item by that hash.
+  Where the encoders push their items to the prefill, it can also state one key over all the hashes, which places the items together.
 - Images and videos need an encoder that accepts images, and a request can also need a decode worker that accepts them.
 - Every choice is made before anything is sent.
 
