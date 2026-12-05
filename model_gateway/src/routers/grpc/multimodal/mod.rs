@@ -70,6 +70,7 @@ mod inflight;
 mod item_limits;
 mod pixel_cache;
 mod plan;
+mod prefill_prefix;
 mod process;
 mod refs;
 mod resolve;
@@ -106,6 +107,7 @@ pub(crate) use plan::{
     anchor_rendered_markers, prepare_placeholder_tokens, resolve_media_part_order,
     validate_rendered_media_anchors, DeploymentFault, MediaPlan, PlaceholderTokens, RequestRefusal,
 };
+pub(crate) use prefill_prefix::prefill_image_prefix;
 pub(crate) use process::process_multimodal_plan;
 pub(crate) use refs::{
     assemble_media_refs, check_forwarded_references, ensure_selection_supports_media_refs,

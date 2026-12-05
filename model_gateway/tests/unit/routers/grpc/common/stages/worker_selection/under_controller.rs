@@ -1284,6 +1284,7 @@ fn encoders_of(workers: &WorkerSelection) -> Vec<String> {
 /// keeps that id for its decode's call.
 fn routing_of(rid: &str) -> RoutingSnapshot {
     RoutingSnapshot {
+        prefill_image_prefix: None,
         context_requirements: ContextRequirements::default(),
         routing_text: None,
         rid: Some(rid.to_owned()),

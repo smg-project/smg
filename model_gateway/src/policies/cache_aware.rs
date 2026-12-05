@@ -478,6 +478,25 @@ impl CacheAwarePolicy {
         tokens: &'a [u32],
     ) -> (Cow<'a, [u32]>, usize) {
         let page_size = self.config.block_size.max(1);
+        if info.role == WorkerRole::Prefill {
+            if let Ok(Some(marked)) = PREFILL_IMAGE_PREFIX.try_with(|prefix| {
+                let mut marked = tokens.to_vec();
+                for (offset, marker) in prefix.iter() {
+                    marked
+                        .get_mut(*offset..*offset + marker.len())?
+                        .copy_from_slice(marker);
+                }
+                Some(marked)
+            }) {
+                return match info.cache_namespace {
+                    Some(namespace) => (
+                        Cow::Owned(namespace.prefixed_tokens(&marked, page_size)),
+                        CacheNamespace::token_marker_len(page_size),
+                    ),
+                    None => (Cow::Owned(marked), 0),
+                };
+            }
+        }
         CacheNamespace::keyed_tokens(info.cache_namespace, tokens, page_size)
     }
 
@@ -1427,6 +1446,23 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+/// Sparse key substitutions for gateway-processed images, in prompt order.
+pub(crate) type PrefillImagePrefix = Arc<[(usize, [u32; 4])]>;
+
+tokio::task_local! {
+    static PREFILL_IMAGE_PREFIX: PrefillImagePrefix;
+}
+
+pub(crate) fn with_prefill_image_prefix<T>(
+    prefix: Option<&PrefillImagePrefix>,
+    select: impl FnOnce() -> T,
+) -> T {
+    match prefix {
+        Some(prefix) => PREFILL_IMAGE_PREFIX.sync_scope(Arc::clone(prefix), select),
+        None => select(),
     }
 }
 
