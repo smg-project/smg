@@ -98,6 +98,10 @@ pub(crate) struct WireConstraint {
     /// only a worker that applies them may take the plan; the gRPC selection
     /// helpers derive their candidate predicate from it as from the pin.
     pub hints: bool,
+    /// With `requires_media_refs`: the references carry a non-`auto` per-item
+    /// `detail` override, so only a worker that applies `detail`
+    /// (`mm_item_detail` or a prepared-input encoder) may take the plan.
+    pub detail: bool,
 }
 
 /// Which of the workers that process media references a forwarded plan may
@@ -6029,6 +6033,7 @@ pub(crate) mod tests {
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
             hints: false,
+            detail: false,
         });
 
         assert_eq!(
@@ -6149,6 +6154,7 @@ pub(crate) mod tests {
                 requires_media_refs: false,
                 pipeline: PipelinePin::Any,
                 hints: false,
+                detail: false,
             }),
             None,
             PlacementInputs::default(),
@@ -6289,6 +6295,7 @@ pub(crate) mod tests {
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
             hints: false,
+            detail: false,
         });
         let only_p1 = |w: &dyn Worker| w.url() == "grpc://p:1";
         let failure = select_pair(
@@ -9444,6 +9451,7 @@ pub(crate) mod tests {
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
             hints: false,
+            detail: false,
         };
         let mut on_wire = BTreeMap::new();
         let inputs = PlacementInputs::default();
@@ -9526,6 +9534,7 @@ pub(crate) mod tests {
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
             hints: false,
+            detail: false,
         }
     }
 
@@ -10432,6 +10441,7 @@ pub(crate) mod tests {
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
             hints: false,
+            detail: false,
         };
 
         let (mut by_rule, mut on_wire) = (BTreeMap::new(), BTreeMap::new());
@@ -11130,7 +11140,7 @@ pub(crate) mod tests {
 
         let encode = EncodeAsk {
             generation: &held,
-            columns: held.encode_columns(false, |_| Default::default()),
+            columns: held.encode_columns(false, false, |_| Default::default()),
             items: EncodeItems::default(),
             media: MediaCounts::default(),
             references: References::None,
@@ -12867,6 +12877,7 @@ pub(crate) mod tests {
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
             hints: false,
+            detail: false,
         };
         let refuses_one = |worker: &dyn Worker| worker.url() != "grpc://d:2";
         let placed_over = |wire: Option<WireConstraint>, rule: Option<CandidateFilter<'_>>| {
@@ -13117,6 +13128,7 @@ pub(crate) mod tests {
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
             hints: false,
+            detail: false,
         };
         let taken = ["grpc://pv:0", "grpc://dv:0", "grpc://p:12", "grpc://d:12"];
         let takes = |worker: &dyn Worker| taken.contains(&worker.url());
