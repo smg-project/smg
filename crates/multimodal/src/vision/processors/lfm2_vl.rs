@@ -528,7 +528,12 @@ mod tests {
     #[test]
     fn a_split_image_lays_its_tiles_row_major_then_the_thumbnail() {
         let processor = processor();
-        let image = DynamicImage::ImageRgb8(RgbImage::new(1600, 1000));
+        // Each tile of the 3 x 2 grid takes a red shade of its own, so the tiles read in the
+        // order they are laid.
+        let shade = |column: u32, row: u32| (40 * (row * 3 + column)) as u8;
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1600, 1000, |x, y| {
+            Rgb([shade(x * 3 / 1600, y * 2 / 1000), 0, 0])
+        }));
         let out = processor.preprocess(&[&image]).unwrap();
         assert_eq!(ints(&out, NUM_PATCHES), (&[7][..], &[1][..]));
         let (shapes, shape) = ints(&out, SPATIAL_SHAPES);
@@ -536,6 +541,19 @@ mod tests {
         assert_eq!(shapes[..2], [32, 32]);
         assert_eq!(shapes[12..], [24, 40]);
         assert_eq!(out.feature_token_counts, [6 * 256 + 240]);
+        // The red value of the middle patch of each tile, far from the edges the resize blends.
+        let table = transforms::to_tensor_and_normalize_table(&processor.mean, &processor.std);
+        let pixels = out.encoder_input.as_f32();
+        let laid: Vec<f32> = pixels
+            .slice(ndarray::s![..6, 16 * 32 + 16, 0])
+            .iter()
+            .copied()
+            .collect();
+        let row_major: Vec<f32> = [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)]
+            .into_iter()
+            .map(|(column, row)| table[0][usize::from(shade(column, row))])
+            .collect();
+        assert_eq!(laid, row_major);
     }
 
     #[test]
