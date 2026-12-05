@@ -198,9 +198,7 @@ fn estimate_peak_decode_bytes(
     // Multi-step color conversions (>8-bit HDR-to-8-bit, 4:2:2/4:4:4 YCbCr via planar RGB, or
     // unspecified colorspace) keep an intermediate image live alongside the decoded input and
     // step output inside `ColorConversionPipeline::convert_image`.
-    // For 8-bit 4:2:0 with odd coded dimensions, `libheif` may apply `irot` by converting the
-    // source planes to 4:4:4 and allocating a rotated 4:4:4 copy while the source stays live.
-    let intermediate_bytes = if luma_bpp > 1 || chroma_bpp > 1 {
+    let color_intermediate_bytes = if luma_bpp > 1 || chroma_bpp > 1 {
         let hdr_bpp = luma_bpp.max(chroma_bpp);
         libheif_plane_alloc_bytes(out_w, out_h, hdr_bpp).saturating_mul(out_bpp)
     } else if matches!(
@@ -208,15 +206,25 @@ fn estimate_peak_decode_bytes(
         ColorSpace::YCbCr(Chroma::C422 | Chroma::C444) | ColorSpace::Undefined
     ) {
         libheif_plane_alloc_bytes(out_w, out_h, 1).saturating_mul(out_bpp)
-    } else if matches!(color_space, ColorSpace::YCbCr(Chroma::C420))
-        && (!coded_w.is_multiple_of(2) || !coded_h.is_multiple_of(2))
-    {
-        libheif_plane_alloc_bytes(coded_w, coded_h, 1)
-            .saturating_mul(3)
-            .saturating_add(libheif_plane_alloc_bytes(out_w, out_h, 1).saturating_mul(3))
     } else {
         0
     };
+    // For 4:2:0 inputs (8-bit or HDR), `irot` with odd coded dimensions or an odd-origin `clap`
+    // crop causes `libheif` to convert the source to 4:4:4 and allocate a transformed 4:4:4 copy
+    // while the source planes stay live. `ImageHandle` does not expose `irot` or `clap` origin,
+    // so apply this bound whenever the input is 4:2:0 and take the max with color conversion.
+    let transform_444_bytes = if matches!(color_space, ColorSpace::YCbCr(Chroma::C420)) {
+        let sample_bpp = luma_bpp.max(chroma_bpp);
+        let planes = if has_alpha { 4 } else { 3 };
+        libheif_plane_alloc_bytes(coded_w, coded_h, sample_bpp)
+            .saturating_mul(planes)
+            .saturating_add(
+                libheif_plane_alloc_bytes(out_w, out_h, sample_bpp).saturating_mul(planes),
+            )
+    } else {
+        0
+    };
+    let intermediate_bytes = color_intermediate_bytes.max(transform_444_bytes);
 
     let decode_phase_bytes = source_planes_bytes
         .saturating_add(intermediate_bytes)
