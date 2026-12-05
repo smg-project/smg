@@ -1167,41 +1167,54 @@ fn decided<'a>(engine: &'static InProcess, members: &'a PublishedList) -> Placem
 }
 
 /// A send decided ahead of a push that turns the first line on, and
-/// sent behind it. The count takes ends from the next document's leases
-/// on, so the send joins its row's ended sends at its dispatch: the line
-/// reads nothing of it, ahead of its end and behind it, under workers
-/// with no report.
+/// sent behind it. Its place held no lease under the document before,
+/// so its placement states the send and no end, as a plain place's
+/// does beside an admission. Each count records it whole: the line
+/// reads it past its request's end, until its worker's next report
+/// states it.
 #[test]
-fn a_send_decided_ahead_of_the_first_line_and_sent_behind_it_reads_as_nothing() {
+fn a_send_decided_ahead_of_the_first_line_and_sent_behind_it_counts_to_the_next_report() {
     let mut plain = stock("least_load");
     plain.generation = 1;
     let engine = hosted(&plain);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let mut early = decided(engine, &members);
+    assert!(early.owes_events(), "a send is owed, under no lease");
     let next = applied(&admitting(stock("least_load"), 2, sends_alone(100)));
     engine.apply(next).expect("a number above the standing one");
     asked(engine, &members);
     early.sent(Side::Single);
     swept(engine);
-    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)], "ahead of its end");
+    assert_eq!(lines_of(engine), [(1.0, 200.0, 2)], "ahead of its end");
     let late = sent(engine, &members, 0);
     drop(early);
     swept(engine);
     assert_eq!(
         lines_of(engine),
-        [(1.0, 200.0, 2)],
-        "behind it: the send since"
+        [(2.0, 200.0, 2)],
+        "behind it too, and the send since"
     );
     drop(late);
     swept(engine);
-    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
+    assert_eq!(
+        lines_of(engine),
+        [(1.0, 200.0, 2)],
+        "no count takes its end"
+    );
+    reported(engine, &list, 0);
+    assert_eq!(
+        lines_of(engine),
+        [(0.0, 200.0, 2)],
+        "its worker's report states it"
+    );
 }
 
-/// The same at a push that lifts a count's time limit, where the next
-/// count's rows are a copy: a send decided ahead of the push and sent
-/// behind it reads as nothing on the line, ahead of its end and behind
-/// it.
+/// A send under a lease, decided ahead of a push that lifts its count's
+/// time limit and sent behind it. The next count's rows are a copy,
+/// which takes ends from the next document's leases on: the send joins
+/// its row's ended sends at its dispatch, and reads as nothing on the
+/// line, ahead of its end and behind it.
 #[test]
 fn a_send_decided_ahead_of_a_lifted_time_limit_and_sent_behind_it_reads_as_nothing() {
     let engine = hosted(&counting(1, Some(60_000), None));

@@ -424,10 +424,11 @@ impl DispatchCredit {
     /// misses each word told to the standing engine behind its read. So the
     /// count's lines read its sends from here on: they read low by the
     /// sends in flight at the push, until each has ended, and the end of
-    /// none of them takes anything. A send decided ahead of the push and
-    /// sent behind it joins the ended sends at its dispatch
-    /// ([`Self::dispatched_ended`]): a line reads nothing of it either. A count
-    /// under a time limit takes no end, and keeps nothing of this.
+    /// none of them takes anything. A send under a lease that was
+    /// decided ahead of the push and sent behind it joins the ended
+    /// sends at its dispatch ([`Self::dispatched_ended`]): a line reads
+    /// nothing of it either. A count under a time limit takes no end,
+    /// and keeps nothing of this.
     #[cfg(feature = "in-process")]
     pub(crate) fn ends_from(&self, generation: u64) {
         if self.takes_ends() {

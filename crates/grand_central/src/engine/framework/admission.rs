@@ -179,18 +179,20 @@
 //!   and a push that turns it moves no line's.
 //!   The count reads each send as ended, and takes the ends of the next
 //!   document's leases alone ([`DispatchCredit::ends_from`]). A send
-//!   decided ahead of the push and sent behind it joins the ended sends
-//!   at its dispatch. So a line starts empty at such a push and reads
-//!   the sends decided from it on: the use reads low by each earlier
-//!   send, until that send ends or a release through its worker's next
-//!   report. Under `enforce` such a line may pass up to its limit
-//!   beside the earlier sends until then. The other read, each send
-//!   the count holds until a report states it, would keep a send whose
-//!   end the count never takes: one that ended ahead of the line, or
-//!   whose end a copy missed. Under a worker that reports nothing that
-//!   send would stand until the worker leaves, and a line of sends
-//!   alone would hold its requests by it. The low read ends with the
-//!   last earlier send.
+//!   under a lease that was decided ahead of the push and sent behind
+//!   it joins the ended sends at its dispatch. A send that no lease
+//!   states is recorded whole, whichever document decided it, and
+//!   counts to its worker's next report. So a line starts empty at
+//!   such a push and reads the sends decided from it on: the use reads
+//!   low by each earlier send, until that send ends or a release
+//!   through its worker's next report. Under `enforce` such a line may
+//!   pass up to its limit beside the earlier sends until then. The
+//!   other read, each send the count holds until a report states it,
+//!   would keep a send whose end the count never takes: one that ended
+//!   ahead of the line, or whose end a copy missed. Under a worker
+//!   that reports nothing that send would stand until the worker
+//!   leaves, and a line of sends alone would hold its requests by it.
+//!   The low read ends with the last earlier send.
 //!   A release through a report starts the row's ended sends anew: it
 //!   runs where the report is sampled at least the count's report
 //!   delay behind the oldest send the row holds. An earlier send that
