@@ -3559,7 +3559,8 @@ fn fnv_hash_str(s: &str) -> u64 {
 }
 
 /// A map keyed by an FNV digest (a block key, the hash of a request id),
-/// which is hashed already: [`KeyHasher`] takes it as it is.
+/// which is hashed already: [`KeyHasher`] only folds its high half down,
+/// since the map takes its bucket from the low bits.
 type KeyMap<V> = HashMap<u64, V, BuildHasherDefault<KeyHasher>>;
 
 /// The hasher of [`KeyMap`].
@@ -3583,7 +3584,9 @@ impl Hasher for KeyHasher {
     }
 
     fn write_u64(&mut self, key: u64) {
-        self.0 = key;
+        // FNV-1a's low bits see only the low bits of each byte, and the map
+        // takes its bucket from the low bits: fold the mixed high half down.
+        self.0 = key ^ (key >> 32);
     }
 }
 
@@ -5760,6 +5763,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every block of a prompt of one repeated id shares the low bits of its
+    /// FNV digest, and a [`KeyMap`] takes its bucket from the low bits.
+    #[test]
+    fn the_block_keys_of_one_repeated_id_spread_over_the_buckets() {
+        let (keys, _, _) = prompt_blocks(&[42; 16 * 1024], 16);
+        let buckets: BTreeSet<u64> = keys
+            .iter()
+            .map(|&key| {
+                let mut hasher = KeyHasher::default();
+                hasher.write_u64(key);
+                hasher.finish() & 2047
+            })
+            .collect();
+        assert_eq!(keys.len(), 1024);
+        assert!(buckets.len() > 512, "{} of 2048 buckets", buckets.len());
     }
 
     #[test]
