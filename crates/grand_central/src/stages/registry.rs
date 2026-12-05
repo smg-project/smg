@@ -460,10 +460,10 @@ pub struct StageRegistry {
     /// rows (`Self::reading_holders_by_profile`, in a build with the
     /// `in-process` feature).
     reads_holders_by_profile: bool,
-    /// Whether the host's requests state a canary profile's own places on
-    /// a lent ring (`Self::stating_canary_places`, in a build with the
-    /// `in-process` feature).
-    states_canary_places: bool,
+    /// Whether the host's requests state the places of the profile that
+    /// decides them on a lent ring (`Self::stating_deciding_places`, in a
+    /// build with the `in-process` feature).
+    states_deciding_places: bool,
     /// Whether the engine takes each of the host's requests its estimated
     /// uncached tokens itself (`Self::estimating_uncached_tokens`, in a
     /// build with the `in-process` feature).
@@ -577,7 +577,7 @@ impl StageRegistry {
             holds_requests: false,
             follows_first_decisions: false,
             reads_holders_by_profile: false,
-            states_canary_places: false,
+            states_deciding_places: false,
             estimates_uncached_tokens: false,
             states_places_by_frames: false,
             reads_share: true,
@@ -1006,9 +1006,11 @@ impl StageRegistry {
     ///   first decision.
     /// - `Self::reading_holders_by_profile`. Each call names a request who
     ///   holds its prompt from the rows of the profile that decides it.
-    /// - `Self::stating_canary_places`. Each call makes the request itself,
-    ///   and states a request its binding's canary takes the canary
-    ///   profile's own places on a ring the host lends.
+    /// - `Self::stating_deciding_places`. Each call makes the request
+    ///   itself, and states it the places of the profile that decides it
+    ///   on a ring the host lends: a canary profile's own for a request
+    ///   its binding's canary takes, and its own binding's profile's where
+    ///   a fact of the request chooses among bindings of two rules.
     /// - `Self::estimating_uncached_tokens`. Each call makes the request
     ///   itself, and takes its estimated uncached tokens ahead of its
     ///   binding, once a call.
@@ -1031,7 +1033,7 @@ impl StageRegistry {
         self.keying_by_binding()
             .following_first_decisions()
             .reading_holders_by_profile()
-            .stating_canary_places()
+            .stating_deciding_places()
             .estimating_uncached_tokens()
     }
 
@@ -1097,35 +1099,44 @@ impl StageRegistry {
         self.reads_holders_by_profile
     }
 
-    /// The catalog of a host whose requests state a canary profile's own
-    /// places on a lent ring. The placing calls make each request
-    /// themselves and ask its binding's canary of the made request: one
-    /// the canary takes is stated the canary profile's places in the place
-    /// of the binding's own, where that profile reads a hash ring by a
-    /// place of its own. So their sum says the word
+    /// The catalog of a host whose requests state, on a lent ring, the
+    /// places of the profile that decides them. The placing calls make
+    /// each request themselves, in two ways. They ask its binding's canary
+    /// of the made request: one the canary takes is stated the canary
+    /// profile's places in the place of the binding's own, where that
+    /// profile reads a hash ring by a place of its own. And where a fact of
+    /// the request chooses among a model's bindings, they find the
+    /// request's own binding ahead of its making: it is stated that
+    /// binding's profile's places, where two of those bindings read the
+    /// ring by two rules. So their sum says the word
     /// ([`Self::asking_by_placing_calls`]), and no host says it by itself:
     /// a host with a maker of its own states a request one list of places,
-    /// by the word of its binding's own profile.
+    /// by the word of its binding's own profile, or of its model's first
+    /// profile that reads a ring where a fact of the request chooses.
     ///
-    /// The validator takes over this catalog a canary whose profile reads
-    /// a hash ring by a place of its own, on a binding of one profile. It
-    /// takes it too over a catalog that lends no ring
-    /// ([`Self::lending_rings`]), where each ring stage places by its own
-    /// ring. Over a lender that does not say this word it refuses the
-    /// canary as not in this build, by its path. So it does over the
-    /// standalone controller's catalog, which lends its ring to some
-    /// requests alone (`Self::stating_places_by_frames`, in a build with
-    /// the `controller` feature).
+    /// The validator takes two things over this catalog. One is a canary
+    /// whose profile reads a hash ring by a place of its own, on a binding
+    /// of one profile. The other is a second profile that reads a hash
+    /// ring by a rule of its own for one model's requests, in a document
+    /// that matches by a fact of the request: on two bindings, as a shadow
+    /// or as a profile a request names. It takes both too over a catalog
+    /// that lends no ring ([`Self::lending_rings`]), where each ring stage
+    /// places by its own ring. Over a lender that does not say this word it
+    /// refuses each as not in this build, by its path. Over the standalone
+    /// controller's catalog, which lends its ring to some requests alone,
+    /// it refuses the canary so and takes the second profile
+    /// (`Self::stating_places_by_frames`, in a build with the `controller`
+    /// feature).
     #[cfg(feature = "in-process")]
-    pub(crate) fn stating_canary_places(mut self) -> Self {
-        self.states_canary_places = true;
+    pub(crate) fn stating_deciding_places(mut self) -> Self {
+        self.states_deciding_places = true;
         self
     }
 
-    /// Whether the host's requests state a canary profile's own places on
-    /// a lent ring.
-    pub(crate) fn states_canary_places(&self) -> bool {
-        self.states_canary_places
+    /// Whether the host's requests state the places of the profile that
+    /// decides them on a lent ring.
+    pub(crate) fn states_deciding_places(&self) -> bool {
+        self.states_deciding_places
     }
 
     /// The catalog of a host whose requests are made of frames: the
@@ -1135,23 +1146,32 @@ impl StageRegistry {
     /// states one. A request that the binding's canary takes is decided
     /// over that list, and by the stage's own ring where the frame states
     /// none. The placing calls state such a request the canary profile's
-    /// own places ([`Self::stating_canary_places`]), so a host's own
+    /// own places ([`Self::stating_deciding_places`]), so a host's own
     /// process may pick another worker for it.
     ///
     /// So the validator refuses over this catalog a canary whose profile
     /// reads a hash ring by a place of its own, on a binding of one
     /// profile, as not in this build and by its path. The call takes the
-    /// word of a canary's own places off with it: no frame states them.
+    /// word of the deciding profile's places off with it: no frame states
+    /// a canary profile's.
     ///
     /// It takes the word of a request's estimated uncached tokens off too
     /// (`Self::estimating_uncached_tokens`, in a build with the
     /// `in-process` feature): a decision made for a frame takes no
     /// estimate yet. So the validator refuses over this catalog a binding
     /// that matches by the estimate, by the field's path.
+    ///
+    /// Two bindings of one model that read the ring by two rules stand
+    /// over this catalog, in a document that matches by a fact of the
+    /// request. A frame's binding is found by the frame's own facts, where
+    /// the frame is made and where it is decided, and its one list is that
+    /// binding's profile's: no frame is decided over another profile's
+    /// list, as a canary's would be. The validator takes them as over a
+    /// catalog that lends no ring, which the controller's says.
     #[cfg(feature = "controller")]
     pub(crate) fn stating_places_by_frames(mut self) -> Self {
         self.states_places_by_frames = true;
-        self.states_canary_places = false;
+        self.states_deciding_places = false;
         self.estimates_uncached_tokens = false;
         self
     }
@@ -1534,7 +1554,7 @@ impl fmt::Debug for StageRegistry {
             .field("holds_requests", &self.holds_requests)
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
-            .field("states_canary_places", &self.states_canary_places)
+            .field("states_deciding_places", &self.states_deciding_places)
             .field("estimates_uncached_tokens", &self.estimates_uncached_tokens)
             .field("states_places_by_frames", &self.states_places_by_frames)
             .field("reads_share", &self.reads_share)

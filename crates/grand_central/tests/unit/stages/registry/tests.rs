@@ -724,7 +724,7 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         .keying_by_binding()
         .following_first_decisions()
         .reading_holders_by_profile()
-        .stating_canary_places()
+        .stating_deciding_places()
         .estimating_uncached_tokens();
     // A catalog prints every word it holds, so a word that joins the sum
     // or leaves it shows here.
@@ -796,7 +796,7 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     let others = StageRegistry::builtin()
         .keying_by_binding()
         .following_first_decisions()
-        .stating_canary_places()
+        .stating_deciding_places()
         .estimating_uncached_tokens();
     let second = || {
         SpecError::NotInBuild {
@@ -822,7 +822,7 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     .expect("a well-formed document");
     let lender = || StageRegistry::builtin().lending_rings();
     let by_calls = lender().asking_by_placing_calls();
-    let stated = lender().stating_canary_places();
+    let stated = lender().stating_deciding_places();
     assert!(ringed.validate_in(&by_calls, &[]).is_ok());
     assert!(ringed.validate_in(&stated, &[]).is_ok());
     assert_eq!(
@@ -833,6 +833,32 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         })
     );
     assert!(ringed.validate().is_ok());
+    // Two profiles that read a hash ring by two rules for one model's
+    // requests, in a document that matches by a fact of the request, under
+    // a host that lends its ring: the same word opens them, since each
+    // request is stated the places of the profile that decides it. A
+    // lender that says no such word refuses the later profile by its own
+    // path. The stock table lends no ring, and takes them by no word.
+    let two_rules: PolicySpec = serde_json::from_str(concat!(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"#,
+        r#""near":{"filter":["healthy"],"pick":"best","#,
+        r#""score":[{"consistent-hash":{"prefix_tokens":256}}]},"#,
+        r#""wide":{"filter":["healthy"],"pick":"best","#,
+        r#""score":[{"consistent-hash":{"prefix_tokens":512}}]}},"#,
+        r#""bindings":[{"match":{"model":"m","prompt_tokens":{"min":1024}},"profile":"wide"},"#,
+        r#"{"profile":"near"}]}"#
+    ))
+    .expect("a well-formed document");
+    assert!(two_rules.validate_in(&by_calls, &[]).is_ok());
+    assert!(two_rules.validate_in(&stated, &[]).is_ok());
+    assert_eq!(
+        two_rules.validate_in(&lender(), &[]).err(),
+        Some(SpecError::NotInBuild {
+            path: "profiles.wide".to_owned(),
+            what: "a second profile that reads a hash ring by a rule of its own for one model's requests in a document that matches by a fact of the request",
+        })
+    );
+    assert!(two_rules.validate().is_ok());
     // A binding that matches by a request's estimated uncached tokens: the
     // sum's word opens it. A catalog that says the sum's other words alone
     // refuses the field by its path, as the stock table does.
@@ -844,7 +870,7 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         .keying_by_binding()
         .following_first_decisions()
         .reading_holders_by_profile()
-        .stating_canary_places();
+        .stating_deciding_places();
     let lacking = || SpecError::NotInBuild {
         path: "bindings[0].match.uncached_tokens".to_owned(),
         what: "the uncached-tokens matcher",

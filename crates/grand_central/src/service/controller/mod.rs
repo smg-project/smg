@@ -479,6 +479,14 @@ impl Controller {
     /// validator refuses through it a binding that matches by that
     /// estimate (`match.uncached_tokens`).
     ///
+    /// It takes through it two bindings of one model that read a ring by
+    /// two rules, in a document that matches by a fact of the request. A
+    /// frame's binding is found by the frame's own facts, where the frame
+    /// is made and where it is decided, and its one list is that binding's
+    /// profile's. So no frame is decided over another profile's list, as
+    /// a canary's would be. The list is read by that profile's word: a
+    /// routing value's own place, or the places of the prompt's heads.
+    ///
     /// It holds requests, for the gateways that say they do. An ask that
     /// says its host holds requests takes a queue ticket where an
     /// admission under `enforce` holds it, and its turn is told on that

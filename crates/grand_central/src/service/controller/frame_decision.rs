@@ -410,7 +410,8 @@ fn decide_at(
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
                     let maker = maker.held_to(held.places, held.stalled, held.held);
-                    let maker = maker.lending(lent_ring(frame, objects, generation, spec, phase));
+                    let ring = lent_ring((frame, &read), objects, generation, spec, phase);
+                    let maker = maker.lending(ring);
                     let maker = if hands_reports(spec) {
                         maker.reading(loads)
                     } else {
@@ -460,22 +461,30 @@ fn decide_at(
     Ok(booked(decision, said, frame, &read, true))
 }
 
-/// The hash ring the replica lends a decision of a request of `model` at
-/// `phase`: its own lay of its gateways' ring over the workers of
+/// The hash ring the replica lends a decision of the request of `frame`
+/// at `phase`: its own lay of its gateways' ring over the workers of
 /// `generation` ([`Objects::ring`]), so a value keeps under a controller
 /// the worker its gateway's own ring gives it, and so does a prompt. It is
-/// lent where the deciding document's word for such a request is a
-/// value's own place
+/// lent where the deciding document's word for the request is a value's
+/// own place
 /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)),
 /// and under `HEADS` where it is the request's heads' places too
 /// ([`Engine::states_head_places`](crate::engine::Engine::states_head_places)):
 /// a frame states either list, and the stage walks the ring from it. One
-/// lookup of the binding answers both words. `None` under any other
-/// word, where the stage's own ring places as it did, and no ring is laid
-/// for it.
+/// lookup of the binding answers both words
+/// ([`Engine::ring_profiles_of`](crate::engine::Engine::ring_profiles_of)).
+/// `None` under any other word, where the stage's own ring places as it
+/// did, and no ring is laid for it.
 ///
 /// An encode request's items are asked with no `HEADS`: an item states no
 /// head, and the ring would be laid for nothing.
+///
+/// The words are asked by the frame's request, read with the frame's own
+/// lists (`read`), as its gateway asked them of the request it made the
+/// frame of. Under a document whose bindings read a ring by two rules for
+/// one model the request's own binding answers at both ends: a frame is
+/// lent the ring under its own binding's word, whatever the model's first
+/// profile reads.
 ///
 /// Out of line: a frame that states no place calls it nowhere, and an
 /// encode request with no key neither.
@@ -484,10 +493,11 @@ fn ring_under<'a, const HEADS: bool>(
     objects: &Objects<Members>,
     generation: &'a Members,
     spec: &AppliedSpec,
-    (model, phase): (&str, Phase),
+    (frame, read): (&Checked, &FrameLists<'_>),
+    phase: Phase,
 ) -> Option<&'a dyn LentRing> {
     let engine = spec.engine();
-    let profiles = engine.ring_profiles(model, phase);
+    let profiles = engine.ring_profiles_of(frame.model(), phase, || frame.facts(read, 0, 0));
     // The heads' word is asked only where the value's is not the answer.
     let by_heads = || HEADS && engine.head_rule_of(profiles).is_some();
     if !engine.key_place_of(profiles) && !by_heads() {
@@ -512,7 +522,7 @@ fn ring_under<'a, const HEADS: bool>(
 /// Callgrind.
 #[inline(always)]
 fn lent_ring<'a>(
-    frame: &Checked,
+    (frame, read): (&Checked, &FrameLists<'_>),
     objects: &Objects<Members>,
     generation: &'a Members,
     spec: &AppliedSpec,
@@ -521,11 +531,11 @@ fn lent_ring<'a>(
     if frame.ring_places().is_empty() {
         return None;
     }
-    let asked = (frame.model(), phase);
+    let asked = (frame, read);
     if frame.names_profile() {
-        return ring_under::<false>(objects, generation, spec, asked);
+        return ring_under::<false>(objects, generation, spec, asked, phase);
     }
-    ring_under::<true>(objects, generation, spec, asked)
+    ring_under::<true>(objects, generation, spec, asked, phase)
 }
 
 /// The generation of the workers a frame's `model` names, read as the
@@ -1091,7 +1101,8 @@ fn decide_sides(
                         let maker = FrameRequest::new(frame, &read, left, lists);
                         // One place is both sides': the document's word
                         // is asked for the pair at its prefill.
-                        let ring = lent_ring(frame, objects, generation, spec, Phase::Prefill);
+                        let ring =
+                            lent_ring((frame, &read), objects, generation, spec, Phase::Prefill);
                         let maker = maker.lending(ring);
                         let maker = if hands_reports(spec) {
                             maker.reading(loads)
@@ -1104,9 +1115,12 @@ fn decide_sides(
                                 // ring where the encode profile's word is a
                                 // value's own place: its frame carries the
                                 // text, and the engine asks the ring for it.
-                                let encode = (model, Phase::Encode);
+                                let of = (frame, &read);
                                 let ring = keyed
-                                    .then(|| ring_under::<false>(objects, generation, spec, encode))
+                                    .then(|| {
+                                        let at = Phase::Encode;
+                                        ring_under::<false>(objects, generation, spec, of, at)
+                                    })
                                     .flatten();
                                 let items = EncodeItems { ring, ..items };
                                 let room = Some(&mut said);
@@ -1980,7 +1994,7 @@ pub(crate) fn decide_decode(
                     let maker = FrameRequest::new(frame, &read, left, WorkerLists::Pair(pair));
                     // The call states its pair's one place again, and the
                     // word asked is the pair's, at its prefill.
-                    let ring = lent_ring(frame, objects, generation, spec, Phase::Prefill);
+                    let ring = lent_ring((frame, &read), objects, generation, spec, Phase::Prefill);
                     let maker = maker.lending(ring);
                     let maker = if hands_reports(spec) {
                         maker.reading(loads)

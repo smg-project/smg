@@ -656,6 +656,10 @@ The `client` feature turns on `follower` and `controller` together.
 - A prompt whose request names its profile is still placed by the service's own ring.
   Its frame states its routing key's own place alone, which a profile of the plain ring reads.
 
+- A spec may name two ring rules for one model beside a match on the request.
+  Each frame then goes by its own binding's profile.
+  A key ring's frame states its key's place, and a prefix ring's frame states its heads' places at its binding's depth.
+
 - A realtime session's set-up is asked as a `single` request of its model, with the same wait.
   Its lease is dispatched at the set-up and ends with the session, with no outcome.
   A shed or a queue is the set-up's answer.

@@ -652,14 +652,20 @@ impl<'a> BesideAPair<'a> {
     /// ([`Engine::allow_override`]). `canary` holds the places of each
     /// binding's canary profiles.
     ///
-    /// A host states a request's places on a lent ring by what it asks of
-    /// the request's model alone ([`Engine::asked_ring`]): the first
-    /// profile that reads a ring among the bindings the model's requests
-    /// can take. A request that another profile decides or asks is stated
-    /// the same places. So each two profiles that one binding's requests
-    /// reach, or two bindings' that share a request
-    /// ([`Self::share_a_request`]), read the ring alike
-    /// ([`RingRead::alike`]), or the validator refuses the later one.
+    /// It is the rule of a host that states a request's places on a lent
+    /// ring by what it asks of the request's model alone
+    /// ([`Engine::asked_ring`]): the first profile that reads a ring among
+    /// the bindings the model's requests can take. A request that another
+    /// profile decides or asks is stated the same places there. So each
+    /// two profiles that one binding's requests reach, or two bindings'
+    /// that share a request ([`Self::share_a_request`]), read the ring
+    /// alike ([`RingRead::alike`]), or the validator refuses the later
+    /// one.
+    ///
+    /// Under a host whose requests state the deciding profile's places
+    /// the walk refuses nothing. Its answer is the word the engine is told
+    /// (`Engine::rings_by_request`): what makes a request then asks its
+    /// ring profile of the request's own binding.
     ///
     /// A binding's canary profile is not held against the binding's own
     /// here. The canary's own check holds it to the place the binding's
@@ -874,11 +880,14 @@ impl HoldersNamed {
 /// engine's own word of it ([`HeadPlaces`]), or by the routing value's own
 /// text ([`Scorer::places_by_key_text`](super::Scorer::places_by_key_text)).
 ///
-/// A request states its places on the ring once, where it is made, by
-/// what is asked of its model alone. So the profiles one model's requests
-/// can be decided or asked by read the ring alike ([`Self::alike`]), or
-/// the validator refuses the later of two
-/// ([`BesideAPair::second_ring`]).
+/// A request states its places on the ring once, where it is made. Under
+/// a host that states them by what is asked of the request's model alone,
+/// the profiles one model's requests can be decided or asked by read the
+/// ring alike ([`Self::alike`]), or the validator refuses the later of
+/// two ([`BesideAPair::second_ring`]). Under a host whose requests state
+/// the deciding profile's places two such profiles stand, and the engine
+/// is told of them (`Engine::rings_by_request`). Two profiles on the
+/// sides of one binding read alike under that host too.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RingRead {
     /// Every scorer of the profile that reads a ring places by heads cut
@@ -912,7 +921,7 @@ impl RingRead {
 
     /// Whether a request states one list of places for the two profiles:
     /// both cut its heads by one rule, or both read its key's own text.
-    fn alike(&self, other: &Self) -> bool {
+    pub(crate) fn alike(&self, other: &Self) -> bool {
         *self != Self::Apart && self == other
     }
 }
@@ -1088,6 +1097,21 @@ impl Engine {
         if let Some(by_model) = self.by_model.as_deref_mut() {
             by_model.canary_decode_by_request = true;
         }
+    }
+
+    /// Says that the profiles of two bindings one model's requests can
+    /// take read a hash ring by two rules ([`BesideAPair::second_ring`]).
+    /// The validator calls it behind [`Self::match_requests`], as it calls
+    /// [`Self::decode_by_request`], under a host whose requests state the
+    /// places of the profile that decides them. What makes such a request
+    /// then asks its place on a lent ring of the request's own binding
+    /// ([`Self::asked_ring_of`]). An engine it is not called on answers
+    /// for a model by its first profile that reads a ring
+    /// ([`Self::asked_ring`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn rings_by_request(&mut self) {
+        debug_assert!(self.matches_requests(), "told what its bindings ask");
+        self.asks_ring_by_request = true;
     }
 
     /// What a decision of `phase` under `entry` reads, whose profile for
@@ -1603,15 +1627,19 @@ impl Engine {
     /// ([`Self::ring_profiles`]'s miss): the first profile that reads a
     /// ring among the bindings a request of the model can take
     /// ([`Self::takers`]), a pair's decode profile among them where the
-    /// pair is asked at its prefill. The validator holds the profiles one
-    /// model's requests can be decided or asked by to read a ring alike
-    /// ([`BesideAPair::second_ring`]), a pair's two sides among them:
+    /// pair is asked at its prefill. The validator holds the two sides of
+    /// one binding to read a ring alike ([`BesideAPair::second_ring`]):
     /// whichever side names the first, it is the one answer, and no decode
     /// profile stands beside it. One list of places is then both sides' of
-    /// a pair. It is the model's answer and no request's own: a request
-    /// another of those bindings takes is stated the same places, and its
-    /// profile reads them by the same word or reads none. Neither profile
-    /// where none of those bindings reads a ring,
+    /// a pair. It is the model's answer and no request's own. Under a host
+    /// that states a request's places by it, the validator holds every
+    /// profile the model's requests can be decided or asked by to read a
+    /// ring alike: a request another of those bindings takes is stated the
+    /// same places, and its profile reads them by the same word or reads
+    /// none. A host whose requests state the deciding profile's places
+    /// asks by the request, where two of those bindings read by two rules
+    /// (`Self::asked_ring_of`, in a build with the engine over worker
+    /// lists). Neither profile where none of those bindings reads a ring,
     /// under a document that states no request field, and for a model no
     /// binding names.
     ///
@@ -1630,27 +1658,97 @@ impl Engine {
         if !self.matches_requests() {
             return (None, None);
         }
-        let reads = |index: &u16| {
-            let needs = self.profile_needs.get(usize::from(*index));
-            needs.is_some_and(|needs| needs.ring)
-        };
-        let own = |entry: &Entry| profile_index(&entry.binding, phase).filter(reads);
         // A pair asked at its prefill is placed by its decode profile too,
         // where the document's build found one that reads a ring: the
         // build kept that profile at its binding's place. Under any other
         // document the list is empty, and this one test stands ahead of
         // the walk of the bindings' own profiles.
-        let decodes: &[Option<u16>] = match self.by_model.as_deref() {
-            Some(table) if phase == Phase::Prefill => &table.decode_rings,
-            _ => &[],
-        };
+        let decodes = self.decode_rings(phase);
         let found = if decodes.is_empty() {
-            self.takers(model, phase).find_map(|(entry, _)| own(entry))
+            let mut takers = self.takers(model, phase);
+            takers.find_map(|(entry, _)| self.ring_profile_at(entry, phase, || None))
         } else {
             let mut takers = self.takers_placed(model, phase);
-            takers.find_map(|(at, entry, _)| own(entry).or_else(|| *decodes.get(at)?))
+            takers.find_map(|(at, entry, _)| {
+                self.ring_profile_at(entry, phase, || *decodes.get(at)?)
+            })
         };
         (found.map(usize::from), None)
+    }
+
+    /// The decode profiles the document's build kept at their bindings'
+    /// places ([`Self::match_requests`]), for a question asked at `phase`:
+    /// a pair is placed by its decode profile where it is asked at its
+    /// prefill, so the list is empty at every other phase. It is empty
+    /// too where no pair's decode profile reads a ring, and under a
+    /// document that states no request field.
+    #[inline(always)]
+    fn decode_rings(&self, phase: Phase) -> &[Option<u16>] {
+        match self.by_model.as_deref() {
+            Some(table) if phase == Phase::Prefill => &table.decode_rings,
+            _ => &[],
+        }
+    }
+
+    /// The profile a request under `entry` is placed by on a lent ring at
+    /// `phase`: the binding's own where that reads a ring, else its pair's
+    /// decode profile that reads one, which `decode` answers by the word
+    /// the build kept at the binding's place. It is one binding's rule,
+    /// for the model's answer ([`Self::asked_ring`]) and for a request's
+    /// own (`Self::asked_ring_of`, in a build with the engine over worker
+    /// lists): the two answers cannot part. Built into each caller, so a
+    /// walk that reads no decode profile holds no test of it.
+    #[inline(always)]
+    fn ring_profile_at(
+        &self,
+        entry: &Entry,
+        phase: Phase,
+        decode: impl FnOnce() -> Option<u16>,
+    ) -> Option<u16> {
+        let reads = |index: &u16| {
+            let needs = self.profile_needs.get(usize::from(*index));
+            needs.is_some_and(|needs| needs.ring)
+        };
+        let own = profile_index(&entry.binding, phase).filter(reads);
+        own.or_else(decode)
+    }
+
+    /// [`Self::asked_ring`] for one request, whose match facts are `facts`,
+    /// under a host whose requests state the places of the profile that
+    /// decides them, where the engine was told that two bindings one
+    /// model's requests can take read a ring by two rules
+    /// ([`Self::rings_by_request`]). The answer is the request's own
+    /// binding's: its profile where that reads a ring, or its pair's decode
+    /// profile. It is the one profile the model's answer names, and no
+    /// decode profile stands beside it there either. The validator holds
+    /// the sides of one binding to read a ring alike there, so one list of
+    /// places is still both sides' of a pair. A request whose binding reads
+    /// no ring is stated no place: under the model's answer it would be
+    /// stated another binding's.
+    ///
+    /// A request no binding takes is answered as its model is. A pair's
+    /// decode decided again runs under the first of the model's pair
+    /// bindings where none takes its call's request, and that binding is
+    /// the first the model's answer reads.
+    ///
+    /// It is asked on the miss of the model's lookup under that word alone
+    /// ([`Self::ring_profiles_by`]), with the facts its
+    /// caller states there: a request of any other document pays no find
+    /// of its binding ahead of its making. Cold and out of line: what
+    /// makes a request holds none of this in its own frame.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn asked_ring_of(&self, facts: &RequestFacts<'_>, phase: Phase) -> Option<usize> {
+        // The engine holds its table under this word, so the lookup
+        // states the binding's place: the decode profile the build kept
+        // there is read by it.
+        let (Some(entry), Some(at)) = self.lend_of(facts, phase) else {
+            return self.asked_ring(facts.model, phase).0;
+        };
+        let decodes = self.decode_rings(phase);
+        let found = self.ring_profile_at(entry, phase, || *decodes.get(at)?);
+        found.map(usize::from)
     }
 
     /// Whether the request of `facts` is named who holds its prompt, under

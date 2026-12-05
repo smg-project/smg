@@ -339,14 +339,16 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
 }
 
 /// The gateway lends the engine its hash ring, and the start takes a spec
-/// that holds one profile that reads the ring by a prompt's heads beside a
+/// that holds a profile that reads the ring by a prompt's heads beside a
 /// match on the request, over the stock table and over a host's own. A
 /// long prompt is the ring's binding's: on the model's filled ring it
 /// keeps one worker, placed again and again. A short prompt is the other
-/// binding's, whose random pick
-/// spreads it over the workers. A second profile that reads a ring, one
-/// that no binding of the spec names, ends the start by that profile's
-/// path, in the validator's words.
+/// binding's, whose random pick spreads it over the workers. A second
+/// profile that reads a ring stands where a request can reach it: the
+/// case of two rules, below, holds one on each of two bindings. One that
+/// no binding of the spec names, where no binding lets a request name its
+/// profile, ends the start by that profile's path, in the validator's
+/// words.
 #[tokio::test]
 async fn the_start_takes_one_ring_profile_beside_a_match() {
     let ringed = |rings: &[&str]| {
@@ -505,6 +507,93 @@ async fn the_start_takes_a_canary_profile_with_a_ring_place_of_its_own() {
         assert!(
             (0..64).any(|_| placed(&left) != placed(&left)),
             "the binding's own"
+        );
+    }
+}
+
+/// The gateway lends the engine its hash ring and says the sum of the
+/// placing calls, whose requests state the places of the profile that
+/// decides them. So the start takes two profiles that read the ring by two
+/// rules for one model's requests beside a match on the request, over the
+/// stock table and over a host's own. A long prompt is `ring`'s, which
+/// cuts it at 256 tokens, and a short one is `near`'s, which cuts it at
+/// 16. On the model's filled ring each is placed by its own profile's
+/// head. Short prompts that share their first sixteen tokens keep one
+/// worker, whatever follows those. Long prompts that share no more than
+/// those sixteen spread over the workers.
+#[tokio::test]
+async fn the_start_takes_two_ring_rules_for_one_model_beside_a_match() {
+    let document: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "near": {
+                "score": [{ "consistent-hash": { "prefix_tokens": 16 } }],
+                "pick": "best",
+            },
+            "ring": {
+                "score": [{ "consistent-hash": { "prefix_tokens": 256 } }],
+                "pick": "best",
+            },
+        },
+        "bindings": [
+            { "match": { "model": "*", "prompt_tokens": { "min": 256 } }, "profile": "ring" },
+            { "match": { "model": "*" }, "profile": "near" },
+        ],
+    }))
+    .expect("a policy spec");
+    for host in tables() {
+        let config = RouterConfig {
+            grand_central: true,
+            policy_spec: Some(document.clone()),
+            ..RouterConfig::default()
+        };
+        let app = build_app_context(&ServerConfig::minimal(config), host)
+            .await
+            .expect("the gateway's requests state the deciding profile's places");
+        register_workers(&app);
+        // A model's ring follows a registration by one fill of the task
+        // that keeps the rings: until then a head reaches no worker.
+        let filled = async {
+            while !app
+                .policy_registry
+                .hash_rings_are_current(&app.worker_registry)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let filled = tokio::time::timeout(Duration::from_secs(10), filled).await;
+        assert!(filled.is_ok(), "the rings follow the registration");
+        // Where a prompt of `len` tokens goes: its first sixteen are the
+        // same in every prompt, and `tail` fills the rest.
+        let placed = |tail: u32, len: usize| {
+            let mut prompt = vec![7_u32; 16];
+            prompt.resize(len, tail);
+            let inputs = PlacementInputs {
+                tokens: Some(&prompt),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &app.worker_registry,
+                &app.policy_registry,
+                MODEL,
+                RoutingPool::HttpRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            )
+            .expect("a worker takes the request");
+            placed.worker().url().to_owned()
+        };
+        let kept = placed(0, 255);
+        assert!(
+            (1..64).all(|tail| placed(tail, 255) == kept),
+            "short prompts: one head of sixteen"
+        );
+        let first = placed(0, 256);
+        assert!(
+            (1..64).any(|tail| placed(tail, 256) != first),
+            "long prompts: a head of 256 each"
         );
     }
 }

@@ -1056,16 +1056,30 @@ const SECOND_RING_RULE: &str = concat!(
     "requests in a document that matches by a fact of the request"
 );
 
-/// Beside a match on the request, the profiles one model's requests can be
-/// decided or asked by read a hash ring alike: by a request's heads cut
-/// under one rule, or by the routing key's own text. Two models may read
-/// two rules, and one model's bindings may name two profiles of one rule.
-/// A second profile of another rule for one model's requests is refused
-/// by its own path, the later of the two in the names' order, in words of
-/// its own: a binding's own profile, its shadow's, one a request may name,
-/// and a side's of a pair or of an `epd` binding beside its other side's.
+/// Beside a match on the request, a host that lends its ring by a maker of
+/// its own states a request the places of its model's first profile that
+/// reads a ring. Under it the profiles one model's requests can be decided
+/// or asked by read a hash ring alike: by a request's heads cut under one
+/// rule, or by the routing key's own text. Two models may read two rules,
+/// and one model's bindings may name two profiles of one rule. A second
+/// profile of another rule for one model's requests is refused by its own
+/// path, the later of the two in the names' order, in words of its own: a
+/// binding's own profile, its shadow's, one a request may name, and a
+/// side's of a pair or of an `epd` binding beside its other side's.
+///
+/// A host whose requests state the places of the profile that decides them
+/// takes each of those but the last: one that lends no ring, as the stock
+/// table, and one that says so, as the placing calls' sum. The two sides
+/// of one binding stay refused there, the later side by its own path, in
+/// words that name the plan: one request has one list.
+///
 /// A canary's profile of another rule is refused by the canary's own
-/// path, as it was.
+/// path, as it was, over each catalog of this case: the stock table, the
+/// lender with a maker of its own, and the placing calls' sum. A catalog
+/// of frames is none of them: it refuses a canary's own ring place ahead
+/// of this, beside a match or not. So is a side's shadow that reads the
+/// ring, by its own path under the shadow: its note stands ahead of what
+/// a lender says of a second rule.
 #[test]
 fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_match() {
     let (heads, key) = ("prefix_hash", "consistent_hashing");
@@ -1079,77 +1093,141 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
         document.profiles.insert(name.to_owned(), profile);
         document
     };
+    // The stock table lends no ring: its requests are stated no place, and
+    // each ring stage places by its own ring. A lender with a maker of its
+    // own states a request its model's first ring profile's places.
     let stock = StageRegistry::builtin();
-    let lacks = |bindings: &str, profiles: &[(&str, &str)]| {
-        lacks_in(&with_presets(bindings, profiles), &stock)
+    let lender = StageRegistry::builtin().lending_rings();
+    let over = |catalog: &StageRegistry, bindings: &str, profiles: &[(&str, &str)]| {
+        lacks_in(&with_presets(bindings, profiles), catalog)
     };
+    let lacks = |bindings: &str, profiles: &[(&str, &str)]| over(&stock, bindings, profiles);
+    let lent = |bindings: &str, profiles: &[(&str, &str)]| over(&lender, bindings, profiles);
     let refused = |name: &str| Some((format!("profiles.{name}"), SECOND_RING_RULE));
     // Two models, a ring profile each: of one rule, and of two.
     let two_models = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ring"},
         {"match":{"model":"m"},"profile":"first"},
         {"match":{"model":"n"},"profile":"zone"}"#;
-    assert_eq!(lacks(two_models, &[("ring", heads), ("zone", heads)]), None);
-    assert_eq!(lacks(two_models, &[("ring", heads), ("zone", key)]), None);
+    for host in [&stock, &lender] {
+        let alike = [("ring", heads), ("zone", heads)];
+        assert_eq!(over(host, two_models, &alike), None);
+        assert_eq!(
+            over(host, two_models, &[("ring", heads), ("zone", key)]),
+            None
+        );
+    }
     let apart = deep(with_presets(two_models, &[("ring", heads)]), "zone");
     assert_eq!(lacks_in(&apart, &stock), None);
+    assert_eq!(lacks_in(&apart, &lender), None);
     // One model, two bindings told apart by the prompt's size: one rule
-    // of heads or the key's text for both, or the later name is refused.
+    // of heads or the key's text for both stands under either host. Of two
+    // rules the lender refuses the later name, and a host that states a
+    // request its own profile's places takes both.
     let one_model = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ring"},
         {"match":{"model":"m"},"profile":"zone"}"#;
-    assert_eq!(lacks(one_model, &[("ring", heads), ("zone", heads)]), None);
-    assert_eq!(lacks(one_model, &[("ring", key), ("zone", key)]), None);
-    assert_eq!(
-        lacks(one_model, &[("ring", heads), ("zone", key)]),
-        refused("zone")
-    );
-    assert_eq!(
-        lacks(one_model, &[("ring", key), ("zone", heads)]),
-        refused("zone")
-    );
+    for host in [&stock, &lender] {
+        let by_heads = [("ring", heads), ("zone", heads)];
+        assert_eq!(over(host, one_model, &by_heads), None);
+        assert_eq!(over(host, one_model, &[("ring", key), ("zone", key)]), None);
+    }
+    for two in [
+        [("ring", heads), ("zone", key)],
+        [("ring", key), ("zone", heads)],
+    ] {
+        assert_eq!(lent(one_model, &two), refused("zone"), "{two:?}");
+        assert_eq!(lacks(one_model, &two), None, "{two:?}");
+    }
     let apart = deep(with_presets(one_model, &[("ring", heads)]), "zone");
-    assert_eq!(lacks_in(&apart, &stock), refused("zone"));
-    // A binding's shadow reads the place its live profile states.
+    assert_eq!(lacks_in(&apart, &lender), refused("zone"));
+    assert_eq!(lacks_in(&apart, &stock), None);
+    // A binding's shadow reads the place its live profile states. One of
+    // another rule is refused by the lender, and stands where no place is
+    // stated for it.
     let shadowed = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ring",
           "shadow":"zone"},
         {"match":{"model":"m"},"profile":"first"}"#;
     assert_eq!(lacks(shadowed, &[("ring", heads), ("zone", heads)]), None);
-    assert_eq!(
-        lacks(shadowed, &[("ring", heads), ("zone", key)]),
-        refused("zone")
-    );
+    let other = [("ring", heads), ("zone", key)];
+    assert_eq!(lent(shadowed, &other), refused("zone"));
+    assert_eq!(lacks(shadowed, &other), None);
     // A request may name any profile: every one counts for its model. A
     // build without the engine over worker lists has no catalog that
-    // hands names.
+    // hands names, and none that says the placing calls' sum.
     #[cfg(feature = "in-process")]
     {
         let names = StageRegistry::builtin().naming_profiles();
+        let names_lent = StageRegistry::builtin().naming_profiles().lending_rings();
         let named = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ring",
               "override":"allowed"},
             {"match":{"model":"m"},"profile":"first"}"#;
         let taken = with_presets(named, &[("ring", heads), ("zone", heads)]);
         assert_eq!(lacks_in(&taken, &names), None);
         let other = with_presets(named, &[("ring", heads), ("zone", key)]);
-        assert_eq!(lacks_in(&other, &names), refused("zone"));
+        assert_eq!(lacks_in(&other, &names_lent), refused("zone"));
+        assert_eq!(lacks_in(&other, &names), None);
+        // A lender whose requests the placing calls make says their sum:
+        // each request is stated the places of the profile that decides
+        // it, and two rules stand on two bindings.
+        let by_calls = StageRegistry::builtin()
+            .lending_rings()
+            .asking_by_placing_calls();
+        for two in [
+            [("ring", heads), ("zone", key)],
+            [("ring", key), ("zone", heads)],
+        ] {
+            let document = with_presets(one_model, &two);
+            assert_eq!(lacks_in(&document, &by_calls), None, "{two:?}");
+        }
+        let apart = deep(with_presets(one_model, &[("ring", heads)]), "zone");
+        assert_eq!(lacks_in(&apart, &by_calls), None);
     }
     // A canary's profile of the binding's own rule stands. One of another
-    // rule is refused by the canary's own path, in the canary's words.
+    // rule is refused by the canary's own path, in the canary's words,
+    // over each catalog here: the stock table, which is asked nothing of
+    // two rules, the lender with a maker of its own, and the placing
+    // calls' sum. A catalog of frames is none of these: it refuses a
+    // canary's own ring place ahead of this, beside a match or not.
     let canary = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ring",
           "canary":{"profile":"zone","percent":5}},
         {"match":{"model":"m"},"profile":"first"}"#;
     assert_eq!(lacks(canary, &[("ring", heads), ("zone", heads)]), None);
-    let by_canary = lacks(canary, &[("ring", heads), ("zone", key)]);
+    let other = [("ring", heads), ("zone", key)];
+    let by_canary = lacks(canary, &other);
     let own = "a canary profile that reads a hash ring by a place of its own";
     assert_eq!(
         by_canary,
         Some(("bindings[0].canary.profile".to_owned(), own))
     );
+    assert_eq!(lent(canary, &other), by_canary, "the lender");
     // And so is one that cuts a prompt at another depth.
     let deeper = deep(with_presets(canary, &[("ring", heads)]), "zone");
     assert_eq!(lacks_in(&deeper, &stock), by_canary);
+    assert_eq!(lacks_in(&deeper, &lender), by_canary, "the lender");
+    #[cfg(feature = "in-process")]
+    {
+        let by_calls = StageRegistry::builtin()
+            .lending_rings()
+            .asking_by_placing_calls();
+        assert_eq!(over(&by_calls, canary, &other), by_canary, "the sum");
+        assert_eq!(lacks_in(&deeper, &by_calls), by_canary, "the sum");
+    }
     // A pair's two sides, and two of an `epd` binding's three, may each
-    // name one where the binding names no canary: of one rule they stand,
-    // and of two the later name is refused.
+    // name one where the binding names no canary: of one rule they stand.
+    // Of two, a host that states a request its own profile's places
+    // refuses the later side by its own path, in the plan's words, and a
+    // lender with a maker of its own refuses the later name.
+    const PAIRS: &str = concat!(
+        "a pair's side whose profile reads a hash ring by another rule than its other ",
+        "side's in a document that matches by a fact of the request"
+    );
+    const EPDS: &str = concat!(
+        "a side of the epd plan whose profile reads a hash ring by another rule than ",
+        "another side's in a document that matches by a fact of the request"
+    );
     let says = StageRegistry::builtin().following_first_decisions();
+    let lends = StageRegistry::builtin()
+        .following_first_decisions()
+        .lending_rings();
     let sides = |plan: &str, sides: &str| {
         format!(
             r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"{plan}",
@@ -1162,29 +1240,84 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
         "epd",
         r#""encode":"first","prefill":"ring","decode":"zone""#,
     );
-    for bindings in [&pair, &epd] {
-        let lacks = |profiles: &[(&str, &str)]| lacks_in(&with_presets(bindings, profiles), &says);
-        assert_eq!(
-            lacks(&[("ring", heads), ("zone", heads)]),
-            None,
-            "{bindings}"
-        );
-        assert_eq!(lacks(&[("ring", key), ("zone", key)]), None, "{bindings}");
-        let two = lacks(&[("ring", heads), ("zone", key)]);
-        assert_eq!(two, refused("zone"), "{bindings}");
+    for (bindings, words) in [(&pair, PAIRS), (&epd, EPDS)] {
+        let lacks = |host: &StageRegistry, profiles: &[(&str, &str)]| {
+            lacks_in(&with_presets(bindings, profiles), host)
+        };
+        for host in [&says, &lends] {
+            let by_heads = [("ring", heads), ("zone", heads)];
+            assert_eq!(lacks(host, &by_heads), None, "{bindings}");
+            let by_key = [("ring", key), ("zone", key)];
+            assert_eq!(lacks(host, &by_key), None, "{bindings}");
+        }
+        // The sides stand in the names' order: `decode` ahead of `prefill`.
+        let side = Some(("bindings[0].profiles.prefill".to_owned(), words));
+        let two = [("ring", heads), ("zone", key)];
+        assert_eq!(lacks(&says, &two), side, "{bindings}");
+        assert_eq!(lacks(&lends, &two), refused("zone"), "{bindings}");
         let apart = deep(with_presets(bindings, &[("ring", heads)]), "zone");
-        assert_eq!(lacks_in(&apart, &says), refused("zone"), "{bindings}");
+        assert_eq!(lacks_in(&apart, &says), side, "{bindings}");
+        assert_eq!(lacks_in(&apart, &lends), refused("zone"), "{bindings}");
+    }
+    // Two sides that name ONE profile read the ring by one rule, whatever
+    // the profile's word. A profile of two depths states no one list, and
+    // each of its stages places by its own ring on either side: neither
+    // side is refused, under either host.
+    let both = |mut document: PolicySpec| {
+        let profile = serde_json::json!({
+            "score": [
+                { "consistent-hash": { "prefix_tokens": 256 } },
+                { "consistent-hash": { "prefix_tokens": 512 } },
+            ],
+            "pick": "best",
+        });
+        let profile = serde_json::from_value(profile).expect("a profile");
+        document.profiles.insert("both".to_owned(), profile);
+        document
+    };
+    let pair = sides("pd-pair", r#""prefill":"both","decode":"both""#);
+    let epd = sides(
+        "epd",
+        r#""encode":"first","prefill":"both","decode":"both""#,
+    );
+    for bindings in [&pair, &epd] {
+        let one = both(with_presets(bindings, &[]));
+        assert_eq!(lacks_in(&one, &says), None, "{bindings}");
+        assert_eq!(lacks_in(&one, &lends), None, "{bindings}");
+    }
+    // A side's shadow that reads the ring is refused by its own path under
+    // the shadow, beside a ring profile that the binding's own side names:
+    // of one rule or of two, under either host. Its note stands ahead of
+    // what the lender says of a second rule.
+    const SHADOWED: &str = concat!(
+        "a pair's side whose shadow reads a hash ring in a document that matches by a ",
+        "fact of the request"
+    );
+    let own = r#""prefill":"ring","decode":"second""#;
+    let shadowed = format!(
+        r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"pd-pair",
+            "profiles":{{{own}}},"shadow":{{"decode":"zone"}}}},
+           {{"plan":"pd-pair","profiles":{{{own}}}}}"#
+    );
+    let path = Some(("bindings[0].shadow.decode".to_owned(), SHADOWED));
+    for host in [&says, &lends] {
+        for zone in [heads, key] {
+            let document = with_presets(&shadowed, &[("ring", heads), ("zone", zone)]);
+            assert_eq!(lacks_in(&document, host), path, "{zone}");
+        }
     }
 }
 
 /// A document of several hundred models, each under a profile of its own
 /// that reads a hash ring, two rules by turns, is taken beside a match on
 /// the request: no two of its bindings share a request. Where two bindings
-/// of two rules name one model, the later of their two names is refused.
-/// Of two such pairs it is the name that stands first, whichever pair the
-/// bindings' order meets first. The check asks two bindings at a time. One
-/// that asked every two profiles over every two bindings would not come
-/// back from a document of this size.
+/// of two rules name one model, a lender with a maker of its own refuses
+/// the later of their two names. Of two such pairs it is the name that
+/// stands first, whichever pair the bindings' order meets first. The stock
+/// table, which lends no ring, takes each of those documents: the walk
+/// runs there too, for the word the engine is told. The check asks two
+/// bindings at a time. One that asked every two profiles over every two
+/// bindings would not come back from a document of this size.
 #[test]
 fn several_hundred_models_read_a_ring_by_a_profile_each_beside_a_request_match() {
     const MODELS: usize = 512;
@@ -1203,8 +1336,10 @@ fn several_hundred_models_read_a_ring_by_a_profile_each_beside_a_request_match()
         }
         document
     };
+    let lender = StageRegistry::builtin().lending_rings();
     let stock = StageRegistry::builtin();
-    let lacks = |bindings: &[String]| lacks_in(&with_rings(bindings), &stock);
+    let lacks = |bindings: &[String]| lacks_in(&with_rings(bindings), &lender);
+    let stated = |bindings: &[String]| lacks_in(&with_rings(bindings), &stock);
     let refused = |name: &str| Some((format!("profiles.{name}"), SECOND_RING_RULE));
     // A model's sized requests, and the rest of a model's.
     let sized = |model: usize, profile: usize| {
@@ -1220,10 +1355,12 @@ fn several_hundred_models_read_a_ring_by_a_profile_each_beside_a_request_match()
     // against the names'.
     let apart: Vec<String> = (0..MODELS).map(|at| sized(at, MODELS - 1 - at)).collect();
     assert_eq!(lacks(&apart), None);
+    assert_eq!(stated(&apart), None);
     // The first two bindings name one model: the later of their names.
     let mut first = apart.clone();
     first[1] = rest(0, MODELS - 2);
     assert_eq!(lacks(&first), refused("ring-511"));
+    assert_eq!(stated(&first), None);
     // So do the last two.
     let mut last = apart;
     last[MODELS - 1] = rest(MODELS - 2, 0);
@@ -1231,6 +1368,7 @@ fn several_hundred_models_read_a_ring_by_a_profile_each_beside_a_request_match()
     // Both pairs: the name that stands first, of the pair met last.
     last[1] = rest(0, MODELS - 2);
     assert_eq!(lacks(&last), refused("ring-001"));
+    assert_eq!(stated(&last), None);
 }
 
 /// A second profile that reads a hash ring and that no request can be

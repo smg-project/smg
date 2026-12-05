@@ -144,8 +144,18 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 - A binding that matches on a fact of the request, beside these things.
   The fields are `match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority` and `match.header`.
   A document that states one is refused where a binding of it states a target source in its routing key, or a shadow whose profile reads who holds a prompt.
-  Such a document's profiles that read a hash ring (`consistent-hash`) read it by one rule for a model's requests: a prompt's heads at one depth, or the routing key.
-  A second one of another rule for one model's requests is refused at its own path, the later name.
+  Such a document's profiles that read a hash ring (`consistent-hash`) may read it by two rules for one model's requests: a prompt's heads at two depths, or its heads beside the routing key.
+  That holds under a host whose requests state the places of the profile that decides them: one that lends no ring, and one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
+  Each request is then stated the places of its own binding's profile, and a profile a request names is stated its own.
+  A shadow of another rule than its binding's own profile is lent no ring: its stage places by a ring of its own.
+  The standalone service takes two such bindings too: a frame's one list of places is its own binding's profile's, at the gateway that makes the frame and at the service.
+  It reads the places a frame states by the word of the frame's own binding: the routing key's own place, or the places of the prompt's heads.
+  Under a host that lends its ring and makes its own requests, a second one of another rule for one model's requests is refused at its own path, the later name.
+  A host whose own maker states a request's places by the model's answer (`Engine::states_key_place`, `Engine::states_head_places`) says that it lends its ring (`StageRegistry::lending_rings`).
+  One that does not say the word has its requests of a second rule decided by the first rule's places.
+  The two sides of one `pd-pair` or `epd` binding read the ring by one rule in any host, and a canary's profile by its binding's rule: one request has one list of places.
+  A host whose requests state the deciding profile's places refuses the later side of another rule at its own path (`bindings[N].profiles.SIDE`), in words that name the binding's plan.
+  The sides are read in their names' order, `decode`, `encode`, `prefill`, so a pair's later side is its `prefill`.
   A second one that no binding names and no request can name is refused at its own path too, whatever its rule.
   A `pd-pair` or an `epd` binding that names no canary may name such a profile on a side.
   Such a document holds one profile that reads who holds a prompt (`prefix-affinity`, `warmup-slice`) for a model's requests, or several that read the same rows.

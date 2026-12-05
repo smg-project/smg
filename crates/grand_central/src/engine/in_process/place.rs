@@ -1519,6 +1519,22 @@ impl<'r, 'a> Made<'r, 'a> {
         sources.derive_keys_from(session, headers, place)
     }
 
+    /// The profile the request is placed by on a lent ring where no one
+    /// binding answers for its model and the model's bindings read the
+    /// ring by two rules: that of the binding that takes the request,
+    /// found by what a match reads of it ([`Self::matched`]), as its key's
+    /// sources are found ([`Self::sources_by_request`]). The engine says
+    /// where that is, on the miss of the model's lookup
+    /// ([`Engine::ring_profiles_by`](crate::engine::Engine::ring_profiles_by)).
+    ///
+    /// Cold and out of line: a request of any other document runs none of
+    /// it, and its making holds none of these facts in its own frame.
+    #[cold]
+    #[inline(never)]
+    fn ring_by_request(&self, spec: &AppliedSpec, phase: Phase) -> Option<usize> {
+        spec.engine().asked_ring_of(&self.matched(spec), phase)
+    }
+
     /// The request's keys, the ring its decision is lent and where the
     /// request stands on it, by the word of the profile that decides the
     /// request. A stage that places a routing value by its own text
@@ -1537,7 +1553,12 @@ impl<'r, 'a> Made<'r, 'a> {
     /// fact of the request the word is the model's first profile that reads
     /// a ring ([`Engine::ring_profiles`](crate::engine::Engine::ring_profiles)):
     /// a request another profile decides is stated the same places, and
-    /// reads them by the same word or none of them. The lender is asked
+    /// reads them by the same word or none of them. Where two bindings of
+    /// such a model read the ring by two rules, the word is the request's
+    /// own binding's, found by what a match reads of the request
+    /// ([`Self::ring_by_request`]): the request is stated the
+    /// places of the profile that decides it.
+    /// The lender is asked
     /// at the first making
     /// of one ask of the call, and a later making of that ask borrows
     /// what it answered. A call that asks again makes its request anew,
@@ -1555,9 +1576,12 @@ impl<'r, 'a> Made<'r, 'a> {
         let Some(ring) = request.ring else {
             return (self.keys(spec, |_, _| None), None, &[], None);
         };
-        // The two questions are asked of one lookup of the binding.
+        // The two questions are asked of one lookup of the binding. Under
+        // a document of two rules for one model that lookup's miss asks
+        // the request's own binding.
         let engine = spec.engine();
-        let profiles = engine.ring_profiles(model, phase);
+        let asked = move || self.ring_by_request(spec, phase);
+        let profiles = engine.ring_profiles_by(model, phase, asked);
         if engine.key_place_of(profiles) {
             return self.stated_key::<false>(spec, ring);
         }
