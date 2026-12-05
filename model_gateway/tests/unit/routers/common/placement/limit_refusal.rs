@@ -388,7 +388,8 @@ fn turns_under(limits: Option<serde_json::Value>) -> (WorkerRegistry, PolicyRegi
 /// states a limit in `enforce` and no line: four tokens a minute. The
 /// requests the limit passes take the rotation's turns over the two
 /// workers, as the same requests do through a gateway under no admission,
-/// and their placements tell the engine their end as little as those do.
+/// and unlike those their placements tell the engine their end, which trues
+/// the limit up.
 ///
 /// A body over the whole budget is refused for good, and a body over what
 /// is left is refused with a hint. Neither takes a turn of the list: the
@@ -428,7 +429,8 @@ fn a_limit_beside_a_pick_leaves_a_request_to_the_rotations_turn() {
         assert_eq!(turns[..2], turns[2..], "the rotation's turns: {turns:?}");
     }
     let ends = |placed: &[(String, bool)]| placed.iter().map(|(_, end)| *end).collect::<Vec<_>>();
-    assert_eq!(ends(&here), ends(&there), "as under no admission");
+    let told = (ends(&here), ends(&there));
+    assert_eq!(told, (vec![true; 4], vec![false; 4]), "a limit of tokens");
     let counted = counted_as(&limited.1, "refused");
     assert_eq!(counted, [4, 2], "one count a request passed and a refusal");
 }

@@ -60,28 +60,52 @@
 //! taken up.
 //!
 //! `--limit admission|tenant|no-tenant`: the cell's admission states one
-//! limit, of requests and of tokens, in amounts no run reaches. Each
-//! request is charged once: in the admission's one counter, in its
+//! limit, of requests and of tokens. Each request takes its whole
+//! decision and is charged at it: in the admission's one counter, in its
 //! tenant's among the 1,024 the requests of the placing call take turns
 //! among, or in none where the limit counts by tenant and the requests
 //! state none. No request states a size of its body, so each is charged
-//! one request and no token. With no `--admission` the admission states
-//! the limit and no line, and holds no request: the placing call charges
-//! a request of a cell that one pick decides and then picks its place,
-//! one of a cell that a draw of two rows decides and then draws it,
-//! and every other request takes its whole decision and is charged ahead
-//! of it. The count beside the same run without the switch is what a
-//! log-only limit costs the requests of its binding. The admission stands
-//! at the cell's own binding, behind the other models' where the run
-//! states some: under `--other-models 1 --labels N --labels-at 0` the
-//! other model's binding lists a label, so the document mixes the cell's
-//! charged place with a place of another kind.
+//! one request and no token. The limit states tokens, so each request
+//! takes a lease, and a limit that charged it trues it up at its end by
+//! the 1,024 tokens that end states: the word of the charge is kept from
+//! the decision to the end. Each amount is 4,000,000,000 a minute. No run
+//! reaches the requests', and a run reaches the tokens' behind 3,906,250
+//! requests in one minute, far past a counted run. With no `--admission`
+//! the admission states the limit and no line, and holds no request. The
+//! count beside the same run without the switch is what a log-only limit
+//! costs the requests of its binding. The admission stands at the cell's
+//! own binding, behind the other models' where the run states some: under
+//! `--other-models 1 --labels N --labels-at 0` the other model's binding
+//! lists a label, so the document mixes the cell's charged place with a
+//! place of another kind.
+//!
+//! `--limit-tokens 0`: each limit states its requests alone. No request
+//! takes a lease for a limit and none is trued up. With no `--admission`
+//! the placing call then charges a request of a cell that one pick
+//! decides and picks its place, and one of a cell that a draw of two rows
+//! decides and draws it: every other request takes its whole decision and
+//! is charged ahead of it. So the count beside the same run without the
+//! switch is what a limit of tokens adds: the whole decision where a pick
+//! or a draw decided, the lease, the word of the charge, and the end that
+//! takes it.
+//!
+//! `--limit-elsewhere 1`: a copy of the cell's binding under another
+//! model's name states the limit's admission, ahead of the cell's own
+//! binding, which names none. No request of the run is that model's, so
+//! no limit charges one. The count beside the same run with no `--limit`
+//! is what a document that states a limit costs a request whose binding
+//! names no admission. With `--admission` the cell's own binding names the
+//! admission of the lines, which states no limit, and the limit stands in
+//! an admission of its own at the copy. The count beside the same run
+//! under `--limit-tokens 0` is what a limit of tokens costs a request
+//! under an admission that states none.
 //!
 //! `--limit both`: the admission states two such limits, one by admission
 //! and one by tenant, and each request states a tenant.
 //!
 //! `--limit-mode enforce|refused`: each limit is written in `enforce`.
-//! Under `enforce` the amounts are the same, so every request passes: it
+//! Under `enforce` the amounts are the same, so every request passes
+//! while the budget of tokens lasts: it
 //! is looked at in each limit, under their locks held together, and
 //! charged. The count beside the same run without the switch is what the
 //! mode costs a request that passes. Under `refused` a limit holds one
@@ -156,7 +180,7 @@ pub(super) enum Limit {
 pub(super) enum Mode {
     /// `log-only`: a limit counts, and refuses no request.
     Counted,
-    /// `enforce`, in amounts no run reaches: every request passes.
+    /// `enforce`, in amounts no counted run reaches: every request passes.
     Enforced,
     /// `enforce`, with one request a minute: every request behind a
     /// budget's first is refused.
@@ -221,7 +245,9 @@ pub(super) fn refuses(run: &Run) -> bool {
 /// Writes the run's admission into `document` and names it at the cell's
 /// own binding (`--other-models`): nothing where the run asks for none. Under
 /// `elsewhere` a copy of that binding under another model's name states
-/// it, ahead of the cell's own.
+/// it, ahead of the cell's own. Under `--limit-elsewhere 1` that copy
+/// states an admission of the limits alone, and the cell's own binding
+/// keeps the admission of the lines where the run asks for one.
 pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     if run.admission.is_none() && run.limit.is_none() {
         return;
@@ -276,23 +302,45 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             lines.join(",")
         ));
     }
+    // The limits of a run that names them at another model's binding: they
+    // stand in an admission of their own.
+    let mut apart = None;
     if let Some(limit) = run.limit {
-        // Amounts no run reaches, but for a run that a limit refuses: one
-        // request a minute.
+        // Amounts no counted run reaches, but for a run that a limit
+        // refuses: one request a minute. The tokens are left out where the
+        // run states its limits of requests alone.
         let requests: u64 = if refuses(run) { 1 } else { 4_000_000_000 };
         let mode = run.limit_mode.word();
+        let tokens = if run.limit_tokens {
+            r#""tokens_per_minute":4000000000,"#
+        } else {
+            ""
+        };
         let one = |by: &&str| {
-            format!(
-                r#"{{"by":"{by}","requests_per_minute":{requests},"tokens_per_minute":4000000000,"mode":"{mode}"}}"#
-            )
+            format!(r#"{{"by":"{by}","requests_per_minute":{requests},{tokens}"mode":"{mode}"}}"#)
         };
         let limits: Vec<_> = limit.keys().iter().map(one).collect();
-        written.push(format!(r#""limits":[{}]"#, limits.join(",")));
+        let limits = format!(r#""limits":[{}]"#, limits.join(","));
+        if run.limit_elsewhere && !run.elsewhere {
+            apart = Some(limits);
+        } else {
+            written.push(limits);
+        }
     }
-    let written = format!("{{{}}}", written.join(","));
-    let admission = serde_json::from_str(&written).expect("an admission");
-    let named = Some(BindingAdmission::Named("batch".to_owned()));
-    if run.elsewhere {
+    let named = |name: &str| Some(BindingAdmission::Named(name.to_owned()));
+    // The admission `batch` states the run's lines, and its limits where
+    // they stand at the cell's own binding. A run that names its limits
+    // elsewhere and no line writes none.
+    let batch = run.admission.is_some() || apart.is_none();
+    if batch && !run.elsewhere {
+        document.bindings[own].admission = named("batch");
+    }
+    let elsewhere = match (&apart, run.elsewhere) {
+        (Some(_), _) => Some("limited"),
+        (None, true) => Some("batch"),
+        (None, false) => None,
+    };
+    if let Some(name) = elsewhere {
         // A copy of the cell's binding and of each profile it names, under
         // another model's name and ahead of the cell's own.
         let mut other = document.bindings[own].clone();
@@ -303,12 +351,19 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             document.profiles.insert(copy.clone(), profile);
             *live = copy;
         }
-        other.admission = named;
+        other.admission = named(name);
         document.bindings.insert(0, other);
-    } else {
-        document.bindings[own].admission = named;
     }
-    document.admissions.insert("batch".to_owned(), admission);
+    if batch {
+        let written = format!("{{{}}}", written.join(","));
+        let admission = serde_json::from_str(&written).expect("an admission");
+        document.admissions.insert("batch".to_owned(), admission);
+    }
+    if let Some(limits) = apart {
+        let limited = format!(r#"{{"enabled":true,{limits}}}"#);
+        let limited = serde_json::from_str(&limited).expect("an admission");
+        document.admissions.insert("limited".to_owned(), limited);
+    }
     if gated {
         // A line that reads a report needs the view's age limit: the
         // longest the view takes where the cell states none, a millisecond
@@ -427,5 +482,13 @@ pub(super) fn word(run: &Run) -> String {
         (Some(_), Mode::Refused) => " limit_mode=refused",
         (Some(_), Mode::Counted) | (None, _) => "",
     };
-    format!("{admission}{limit}{mode}")
+    let tokens = match run.limit {
+        Some(_) if !run.limit_tokens => " limit_tokens=0",
+        _ => "",
+    };
+    let at = match run.limit {
+        Some(_) if run.limit_elsewhere => " limit_elsewhere=1",
+        _ => "",
+    };
+    format!("{admission}{limit}{mode}{tokens}{at}")
 }

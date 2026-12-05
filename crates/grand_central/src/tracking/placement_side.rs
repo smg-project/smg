@@ -23,12 +23,13 @@
 //! the words above where none was. A host that asks no handle changes
 //! nothing: the end is said at the side's drop.
 //!
-//! A handle reaches a stage only under a document one of whose stages
-//! takes an end
-//! ([`EventKind::Completed`](super::lease::EventKind::Completed)). Under
-//! any other document a side keeps its placement by itself, as it does
-//! with no handle: the handle it hands out is empty, allocates nothing and
-//! takes no lock, and a report through it says nothing. Under a document
+//! A handle is heard only under a document that takes an end
+//! ([`EventKind::Completed`](super::lease::EventKind::Completed)): one of
+//! its stages does, or one of its admissions states a limit of tokens,
+//! which a request's end trues up. Under any other document a side keeps
+//! its placement by itself, as it does with no handle: the handle it hands
+//! out is empty, allocates nothing and takes no lock, and a report through
+//! it says nothing. Under a document
 //! that takes an end, a side shares its placement with its handles: one
 //! allocation a side, and a lock of the side's own at its send, at each
 //! report and at its drop. The document asked is the one the placement
@@ -123,7 +124,7 @@ pub struct PlacementSide {
 
 /// How a side keeps the placement it speaks of.
 enum Kept {
-    /// By itself: no stage takes an end, so no handle reports one.
+    /// By itself: its document takes no end, so no handle reports one.
     Own(Of),
     /// With the handles on its end ([`SideEnd`]), behind the side's lock.
     Told(Arc<Mutex<Told>>),
@@ -361,11 +362,12 @@ impl Placement<'static> {
     /// pair's placement whose decode worker was taken out, and on any other
     /// leased placement that a decode worker was written into.
     ///
-    /// Where a stage of the document the placement was decided under
-    /// takes an end, each side shares the placement with the handles on
-    /// its end ([`PlacementSide::side_end`]): one allocation a side. Under
-    /// any other document a side keeps it by itself. A document put in
-    /// force since the decision changes neither: a word of the placement's
+    /// Where the document the placement was decided under takes an end,
+    /// for a stage or for a limit of tokens, each side shares the
+    /// placement with the handles on its end
+    /// ([`PlacementSide::side_end`]): one allocation a side. Under any
+    /// other document a side keeps it by itself. A document put in force
+    /// since the decision changes neither: a word of the placement's
     /// lease goes to the stages that stood at its issue.
     ///
     /// A placement that still tells its controller a side's end
@@ -385,8 +387,8 @@ impl Placement<'static> {
         let leased = lease.is_some();
         let told = lease.is_some_and(|held| held.takes_end());
         // A tell takes an end as a stage does, and a pair's two sides share
-        // the placement that tells, lease or none. Read where no stage
-        // takes an end: the sides of one that does are those already.
+        // the placement that tells, lease or none. Read where the document
+        // takes no end: the sides of one that does are those already.
         #[cfg(feature = "follower")]
         let (leased, told) = if !told && self.encoders.owes_tell() {
             (true, true)
@@ -458,7 +460,7 @@ impl Placement<'static> {
 
 impl PlacementSide {
     /// `side` of the placement `of`, shared with the handles on its end: a
-    /// side under a document one of whose stages takes an end.
+    /// side under a document that takes an end.
     ///
     /// A side kept by itself is built in [`Placement::sides`] directly, so
     /// that neither a placement nor a side is moved through here.
@@ -495,9 +497,9 @@ impl PlacementSide {
     /// every handle: it is said when the side and the last of them are
     /// gone.
     ///
-    /// The handle is empty under a document none of whose stages takes an
-    /// end, and for a side of a placement that holds no lease: it
-    /// allocates nothing and takes no lock.
+    /// The handle is empty under a document that takes no end, and for a
+    /// side of a placement that holds no lease: it allocates nothing and
+    /// takes no lock.
     #[must_use]
     pub fn side_end(&self) -> SideEnd {
         match &self.kept {
@@ -765,8 +767,8 @@ impl fmt::Debug for PlacementSide {
 /// the words of a side with no handle, with the instant that side was
 /// dropped at.
 ///
-/// The default handle is empty, as is the one a side hands out where no
-/// stage takes an end: a report through it says nothing, and it holds
+/// The default handle is empty, as is the one a side hands out where its
+/// document takes no end: a report through it says nothing, and it holds
 /// nothing.
 #[derive(Clone, Default)]
 pub struct SideEnd(Option<Arc<Mutex<Told>>>);

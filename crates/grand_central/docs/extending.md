@@ -117,6 +117,27 @@ This holds there in this build:
 - A limit of tokens charges the size that the host states of a request's body, `PlaceRequest::body_tokens`.
   A request that states none is charged one request and no token.
 
+- A limit of tokens trues a request up at its lease's end, so under such a spec a pick takes a lease.
+  A good end, `TransportClass::Ok`, that states `Outcome::tokens_in` or `Outcome::tokens_out` settles each limit that charged the request.
+  A pair settles at its decode's end.
+
+- Under such a spec a placement that holds a lease asks its host for the request's end.
+  `Placement::owes_events` answers `true`, and the handle of `RequestEnd::of` is not empty.
+  The host states the request's counts through it, `RequestEnd::add_tokens`, ahead of its report.
+
+- An end gives tokens back only where the engine knows that the limits in force charged its request.
+  It knows so at a later decision of the request's first call.
+  So it is at the first decision of a ticket's turn, under the spec that issued its ticket.
+
+- A retry is given no tokens back, and pays what it used beyond the size it states.
+  So do a ticket's turn behind a pushed spec and an ask that states `PlaceRequest::asked_again`.
+
+- A request whose binding names no admission keeps the place that one pick decides, under a limit of tokens too.
+  It holds no lease for the limit, and pays nothing at its end.
+
+- The charge of a single request is kept under its seed until that end.
+  A host that makes its own requests states a seed of its own for each, `RequestFacts::seed`: two requests under one seed at once share one record.
+
 - A request over a budget in `enforce` is refused at that charge, ahead of the hold: it takes no ticket.
   The placing call answers `Unplaced::Shed` with the reason `FlowLimit`, under the name `admission-limit`.
   Its retry hint is the wait in seconds, and zero says that no retry helps.
@@ -128,6 +149,8 @@ This holds there in this build:
 - `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
   A host that asks one again for the same request states a later attempt, or the request is judged and charged again.
   Under `log-only` at a `share` under 1 the pair is counted and keeps no booking: `PairLists::decide` issues no lease.
+
+- A pair that `PairLists::decide` decides is never trued up: no lease tells its end.
 
 - A host that places a request again at one attempt, with no ticket, states `PlaceRequest::asked_again`.
   That ask is charged, judged, counted and held nowhere, and without the word the request is judged and charged again.
