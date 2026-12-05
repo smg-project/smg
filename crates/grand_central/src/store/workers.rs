@@ -163,7 +163,9 @@ pub struct WorkerFacts {
     /// What the worker offers a prefill-decode partner, when the handshake
     /// learned any of it. A worker host derives its pair classes from it,
     /// with the engine kind as the runtime ([`pairing`](super::pairing)): a
-    /// registration hands no class in, and the store derives none. The
+    /// registration hands no class in, and the store derives none. A host
+    /// that keeps worker objects reads one fact of the worker object in
+    /// its place: the prepared-input contract. The
     /// door drops a blank value and reads a name past its blanks. Behind a
     /// shared pointer: a worker that reports none holds one word for it,
     /// and every copy of a row shares the one its worker reported.

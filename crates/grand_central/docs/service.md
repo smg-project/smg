@@ -885,6 +885,13 @@ The call takes no principal.
 
 - A decode call its lease refuses gives `Busy` under a reason of its own.
 
+- Under `plans.pd-pair.decode: after-prefill` the pair's lease keeps the revision of its prefill worker's row, as the first decision read it.
+  A decode call that finds the row at another revision is shed `NoEndpoints` under `prefill-gone`, and no stage is asked.
+  A status change moves no revision.
+
+- A lease restored from a gateway's page keeps no such revision.
+  Its decode call is shed the same way, and the pair keeps its first decode.
+
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`.
   No lease is issued for an encoder.
 

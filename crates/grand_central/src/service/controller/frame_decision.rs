@@ -96,8 +96,8 @@ use crate::{
     document::{spec::AppliedSpec, KeySources},
     engine::{
         decision::{
-            shed, Decision, DecodePlacing, Overlap, Pair, Pick, ShedReason, Target,
-            PROFILE_OVERRIDE, TARGET_WORKER,
+            shed, Decision, DecodePlacing, Overlap, Pair, PairSide, Pick, ShedReason, Target,
+            PREFILL_GONE, PROFILE_OVERRIDE, TARGET_WORKER,
         },
         decision_engine::{DecisionRefused, DecodeRefused},
         explain::shadow::Shadowed,
@@ -109,7 +109,7 @@ use crate::{
         lease_events,
         records::PoolRecords,
         view::{fingerprint, Identity, Phase, RequestFacts, Role, Session, WorkerId},
-        EncodeLists, PairLists,
+        EncodeLists, LentList, PairLists,
     },
     policies::consistent_hashing::LentRing,
     stages::lifecycle::Lifecycle,
@@ -120,7 +120,7 @@ use crate::{
         StoreSnapshot,
     },
     tracking::lease::{Lease, LeaseId, LeaseKind, Side},
-    worker_host::{reach::ListReach, Members, Objects, OpenAdmission},
+    worker_host::{reach::ListReach, Members, Objects, OpenAdmission, RowLent},
 };
 
 /// A deciding thread's buffers for its frames, kept from frame to frame: a
@@ -173,13 +173,67 @@ pub(crate) struct Booked {
 /// side's session and the prompt's tokens, as the frame's one reader makes
 /// them. Each side of a pair keeps a session of its own. With them, what
 /// each side's shadow said behind the live pair, the prefill's word then
-/// the decode's.
+/// the decode's. Last comes the word of the row of the pair's prefill
+/// ([`row_word`]), for a pick whose decode is asked for later, and `0`
+/// for any other answer: the lease keeps it for the pair's decode call.
 #[derive(Debug)]
 pub(crate) struct PairBooked {
     said: [Option<Shadowed>; 2],
     session: Session,
     decode_session: Session,
     tokens: u32,
+    prefill_row: u64,
+}
+
+/// A pair's lease's word of its prefill's row where that row had moved
+/// under the decision that files it: no row's word equals it, so the
+/// pair's decode call is refused.
+const ROW_MOVED: u64 = u64::MAX;
+
+/// The word of the row of `prefill` as the prefill list of `generation`
+/// lends it: what a pair's first decision files with its lease, and what
+/// the pair's decode call tests that lease's word against. It is one past
+/// the revision of the row the lent object was built from, so no row's
+/// word is `0`, which a lease that says none holds. A row's revision moves
+/// at each write of its stated facts and at no status change, and a
+/// generation's pair classes were derived from the objects it lends. So
+/// two decisions that read one word of a prefill paired it by the same
+/// facts. Where another object stands for the row by now the word is
+/// [`ROW_MOVED`]. `None` where the list lends no worker under the id.
+///
+/// `place` says where its caller holds the prefill to stand in that list,
+/// so the read walks no list: a first decision states the place its pick
+/// names, and a decode call the one the list's records index the id at.
+fn row_word(
+    objects: &Objects<Members>,
+    generation: &Members,
+    prefill: WorkerId,
+    place: impl FnOnce(LentList<'_>) -> Option<u32>,
+) -> Option<u64> {
+    let lent = objects.lent(generation, Role::Prefill);
+    match objects.row_lent(lent, prefill, place(lent)) {
+        RowLent::Absent => None,
+        RowLent::Moved => Some(ROW_MOVED),
+        RowLent::At(revision) => Some(revision.saturating_add(1)),
+    }
+}
+
+/// Whether a pair's decode call is refused for the row of `prefill`. The
+/// pair's lease says the word `sent_under` of it, and the prefill list of
+/// the call's own `generation` lends that prefill under another word
+/// ([`row_word`], which takes `place`), or under one of a row that moved
+/// at either end. A lease that says no word is refused with them: no
+/// row's word is `0`. A prefill the list lends no more is the engine's to
+/// answer.
+fn row_moved(
+    objects: &Objects<Members>,
+    generation: &Members,
+    prefill: WorkerId,
+    sent_under: u64,
+    place: impl FnOnce(LentList<'_>) -> Option<u32>,
+) -> bool {
+    let moved = |word: u64| word != sent_under || word == ROW_MOVED;
+    row_word(objects, generation, prefill, place).is_some_and(moved)
 }
 
 /// The front and the document a frame is decided under: `world`'s own, and
@@ -1036,6 +1090,7 @@ fn decide_sides(
             session: Session::NONE,
             decode_session: Session::NONE,
             tokens: 0,
+            prefill_row: 0,
         };
         return Ok((declined(frame, world), none));
     };
@@ -1239,17 +1294,31 @@ fn decide_sides(
     // the decode phase. What the sides' shadows said goes with a pick and
     // with a shed alike.
     let booked = match decision.pick() {
-        Some(_) => {
+        Some(pick) => {
             let facts = frame.facts(&read, 0, 0);
             let decode = RequestFacts {
                 phase: Phase::Decode,
                 ..facts
             };
+            // A pair whose decode is asked for later takes a decode call.
+            // Its lease keeps the word of its prefill's row, read of the
+            // object this decision's own generation lends at the place
+            // the pick names: every target of a pair's pick names the one
+            // prefill. A row that is not read so had moved under the
+            // decision, and is filed as one no row equals, never as no
+            // word.
+            let prefill = pick.targets.first().filter(|_| frame.decode_later());
+            let prefill_row = prefill.map_or(0, |target| {
+                let (lent, at) = (generation.as_deref(), Some(target.position));
+                let word = lent.and_then(|lent| row_word(objects, lent, target.id, |_| at));
+                word.unwrap_or(ROW_MOVED)
+            });
             PairBooked {
                 said,
                 session: facts.session(),
                 decode_session: decode.session(),
                 tokens: facts.prompt_tokens,
+                prefill_row,
             }
         }
         None => PairBooked {
@@ -1257,6 +1326,7 @@ fn decide_sides(
             session: Session::NONE,
             decode_session: Session::NONE,
             tokens: 0,
+            prefill_row: 0,
         },
     };
     Ok((decision, booked))
@@ -1767,6 +1837,7 @@ pub(crate) fn issue_pair(
         session,
         decode_session,
         tokens,
+        prefill_row,
     } = booked;
     // Each target of a pair's pick names its decode.
     let named = decision.pick().and_then(|pick| {
@@ -1863,9 +1934,10 @@ pub(crate) fn issue_pair(
         stages.on_decision_issued(lease, decision);
     };
     // The file keeps the decision's word of the binding's canary beside
-    // the decode side: a decode call's decision follows it.
-    let canary = chosen.decode_placing.under_canary();
-    let filed = both.and_then(|()| store.issue_decided_pair(record, side, canary, told));
+    // the decode side: a decode call's decision follows it. With it goes
+    // the decision's word of its prefill's row, which that call tests.
+    let words = (chosen.decode_placing.under_canary(), prefill_row);
+    let filed = both.and_then(|()| store.issue_decided_pair(record, side, words, told));
     if booked && filed.is_err() {
         rebooked(stages, pick.trace.seed, None);
     }
@@ -1893,11 +1965,24 @@ pub(crate) fn issue_pair(
 /// whether its sessions rule keeps the side from the profile. The call's
 /// decision keeps that word where it names the same decode.
 ///
-/// Last in `held` comes whether the binding's canary decided the pair, as
-/// that first decision said it. The call's decode follows it and asks the
-/// canary nothing, whatever the call's own frame states: a pair its canary
-/// took runs the canary's decode profile, as the document in force names
-/// it, and a pair the canary left runs the binding's own.
+/// Then comes whether the binding's canary decided the pair, as that first
+/// decision said it. The call's decode follows it and asks the canary
+/// nothing, whatever the call's own frame states: a pair its canary took
+/// runs the canary's decode profile, as the document in force names it,
+/// and a pair the canary left runs the binding's own.
+///
+/// Last in `held` comes that first decision's word of the row of the held
+/// prefill ([`row_word`]), `0` where the lease says none. Where the engine
+/// would be asked and the prefill list lends that prefill under another
+/// word, the row was written again since the prefill was sent: a patch of
+/// its labels, or a registration that moved a fact. Its pair classes are
+/// then no more the ones the pair's first decision paired by. The call
+/// takes no worker and asks no stage. It is shed under the engine's own
+/// name for a held prefill that left its list, and its gateway sends the
+/// decode that first decision named. A lease that says no word is shed
+/// the same way, whatever the row reads. A pair that a new leader laid
+/// from its gateway's page is one: a page states no word of a row, so
+/// nothing says by which facts the pair's first decision paired it.
 ///
 /// The decode side's list alone is the asking gateway's to take, by its
 /// reach, wires and standing vetoes: the held prefill was sent already, and
@@ -1942,7 +2027,7 @@ pub(crate) fn decide_decode(
     world: &StoreSnapshot,
     objects: &Objects<Members>,
     taken: &DecisionCall<'_, Checked>,
-    (prefill, first, claimed, issued_micros, untold, canary): HeldPair,
+    (prefill, first, claimed, issued_micros, untold, canary, sent_under): HeldPair,
     buffers: &mut FrameBuffers,
     loads: &Arc<LoadSnapshot>,
     own: &Part,
@@ -2020,7 +2105,23 @@ pub(crate) fn decide_decode(
             let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
             let list = (reach, records);
+            // The held prefill's place in the list its role lends, as that
+            // list's records index its id: the test of its row walks no
+            // list.
+            let placed = |lent: LentList<'_>| {
+                let prefills = front.members_of(lent).records(spec, front.clock());
+                prefills.place_of(prefill)
+            };
             let decided = match taken_of(decode_places, joins, leaving, list, asking, vetoes) {
+                // The engine would be asked, and the held prefill's row was
+                // written again since the prefill was sent, or the lease
+                // says no word of it. The answer is the engine's own for a
+                // held prefill that left its list, and no stage is asked.
+                Taken::Held(_) if row_moved(objects, generation, prefill, sent_under, placed) => {
+                    let (seed, generation) = (frame.seed(), spec.generation());
+                    let gone = shed(ShedReason::NoEndpoints, PREFILL_GONE, seed, generation);
+                    Ok(gone.of_side(PairSide::Prefill))
+                }
                 Taken::Held(decodes) => {
                     let pair = PairLists {
                         prefill: objects.lent(generation, Role::Prefill),

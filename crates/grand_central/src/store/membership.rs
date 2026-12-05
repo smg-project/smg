@@ -12,10 +12,9 @@ use std::{collections::hash_map::RandomState, fmt, hash::BuildHasher};
 #[cfg(any(test, feature = "worker-host"))]
 use std::{sync::Arc, time::Instant};
 
-pub(super) use super::workers::same_worker;
 pub use super::workers::WorkerFactsChange;
 #[cfg(any(test, feature = "worker-host"))]
-use super::workers::{identity, MembershipChange, WorkerPatch};
+use super::workers::{identity, same_worker, MembershipChange, WorkerPatch};
 use super::workers::{Registrant, WorkerFacts, WorkerRow, WorkerStatus};
 
 /// A write of a row by a caller that did not register it.
@@ -184,7 +183,10 @@ impl WorkerRow {
 impl WorkerPatch {
     /// Writes the patch over `facts`: each fact it names, and no other.
     /// Every field is named: one more stops the build here until it says
-    /// which fact it moves. A patch moves no part of a worker's offer.
+    /// which fact it moves. A patch moves no part of the offer a row
+    /// states. Its labels are another matter: a host that keeps worker
+    /// objects reads pairing facts of them, a prepared-input contract
+    /// among those, so a patch of labels can move whom a worker pairs with.
     pub(crate) fn laid_on(self, facts: &mut WorkerFacts) {
         let Self {
             labels,

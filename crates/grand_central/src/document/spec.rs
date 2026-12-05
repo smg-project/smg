@@ -654,11 +654,16 @@ impl Default for IndexSpec {
 
 /// How strictly a prefill pairs with a decode on their KV-transfer
 /// descriptor. A descriptor component an engine does not report is unknown.
+/// A prepared-input contract is no such component and is judged in every
+/// mode: two workers pair only where both state the same contract or
+/// neither states one, under `off` too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[expect(clippy::exhaustive_enums, reason = "a caller answers every case")]
 pub enum Pairing {
-    /// Pair on nothing, as if no descriptor existed.
+    /// Compare nothing of the KV handoff, as if no worker reported any of
+    /// it. Two workers still do not pair where they state different
+    /// prepared-input contracts, or where one alone states a contract.
     Off,
     /// A known difference in runtime, transport or KV layout refuses the
     /// pair; unknown components pair with anything.
