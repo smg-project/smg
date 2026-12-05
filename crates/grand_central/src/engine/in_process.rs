@@ -1390,7 +1390,7 @@ impl Loaded<'_, '_> {
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
-        pick_by(picker, members, admits, |_| ())
+        pick_by::<false>(picker, members, admits, |_| ())
     }
 
     /// [`Self::pick_over`] ahead of a whole decision over `members`: a
@@ -1398,6 +1398,25 @@ impl Loaded<'_, '_> {
     /// pick keeps nobody, the turn it took of the list is handed back
     /// under a profile whose whole decision draws the list's turn
     /// ([`hand_turn_back`]).
+    ///
+    /// A list whose pass kept nobody is remembered. Where the pass behind
+    /// this pick's refused turn keeps nobody of a list, the list keeps
+    /// the process's word of published states ([`PoolRecords::lose`]).
+    /// While that word stands, a pick whose turn finds its worker refused
+    /// runs no pass ([`among_recorded`]): it keeps nobody, and the whole
+    /// decision behind it reads the list once, not twice.
+    ///
+    /// A pick that finds its worker runs none of this: the list's word is
+    /// read where the pass stood, out of line. A rule that asks every
+    /// worker runs no pass and keeps no word: its own pick reads them, as
+    /// it did.
+    ///
+    /// No answer turns by it. A whole decision stands behind every pick
+    /// of this road that keeps nobody: it reads every worker and places
+    /// by the same rule. So a pass left out that would find a worker by
+    /// now costs its request that decision's road, and never a place.
+    /// [`InProcess::pick`] keeps none of it: no decision stands behind
+    /// that call's pick, and a pass left out could turn its answer.
     #[inline]
     pub(super) fn pick_ahead(
         self,
@@ -1407,7 +1426,7 @@ impl Loaded<'_, '_> {
     ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
         let engine = self.document.spec.engine();
-        pick_by(picker, members, admits, |pool| {
+        pick_by::<true>(picker, members, admits, |pool| {
             hand_turn_back(engine, profile, pool);
         })
     }
@@ -2954,8 +2973,12 @@ fn pick_alone_by(
 /// the pass where that pick left the pool open ([`among_recorded`]).
 /// Where neither keeps a worker, `kept_nobody` is handed the pool as the
 /// pick was handed it.
+///
+/// `AHEAD` is the pick ahead of a whole decision ([`Loaded::pick_ahead`]):
+/// its pass is left out while the list's kept word stands. The pass alone
+/// reads it, so the two picks are one text up to the pass.
 #[inline(always)]
-fn pick_by(
+fn pick_by<const AHEAD: bool>(
     picker: &dyn Picker,
     members: &PoolMembers,
     admits: impl Fn(RoutingState) -> bool + Copy,
@@ -2975,7 +2998,7 @@ fn pick_by(
     let picked = if picker.asks_every_worker() {
         None
     } else {
-        among_recorded(picker, members, admits)
+        among_recorded::<AHEAD>(picker, members, admits)
     };
     if picked.is_none() {
         kept_nobody(&pool);
@@ -3063,16 +3086,52 @@ fn set_at_rest(members: &PoolMembers, places: &[u32]) -> Option<u64> {
 /// ([`among_listed`], [`rows_of`]). The rows are read here and nowhere
 /// ahead: a pick that finds its worker reads no record.
 ///
-/// Out of line: such a pick runs none of it, and pays for none of its
-/// room.
+/// Behind a pick ahead of a whole decision (`AHEAD`,
+/// [`Loaded::pick_ahead`]) the pass is left out while the list's kept
+/// word stands ([`PoolRecords::lost_under`]): a pass under that word kept
+/// nobody, and no published state of the process moved since. A pass
+/// that runs and keeps nobody keeps the word ([`PoolRecords::lose`]). The
+/// word is read ahead of the pass: what the pass leaves under it is never
+/// newer than it says. It is read here, in the pass's own frame: a
+/// refused turn whose pass keeps a worker pays the read and no call for
+/// it, and the pick calls one pass, as it did.
+///
+/// Out of line: a pick that finds its worker runs none of it, and pays
+/// for none of its room.
 #[cold]
 #[inline(never)]
-fn among_recorded(
+fn among_recorded<const AHEAD: bool>(
     picker: &dyn Picker,
     members: &PoolMembers,
     admits: impl Fn(RoutingState) -> bool,
 ) -> Option<usize> {
-    let listed = members.workers.iter().zip(rows_of(members)?).zip(0u32..);
+    if !AHEAD {
+        return among_rows(picker, members, rows_of(members)?, admits);
+    }
+    let records = members.records.get()?;
+    let word = smg_worker::runtime::published_word();
+    if records.lost_under(word) {
+        return None;
+    }
+    let rows = records.fixed();
+    debug_assert_eq!(rows.len(), members.workers.len(), "one row a worker");
+    let picked = among_rows(picker, members, rows, admits);
+    if picked.is_none() {
+        records.lose(word);
+    }
+    picked
+}
+
+/// The pass of [`among_recorded`] over `rows`, the rows of `members`.
+/// Compiled into the pass of each pick.
+#[inline(always)]
+fn among_rows(
+    picker: &dyn Picker,
+    members: &PoolMembers,
+    rows: &[Candidate],
+    admits: impl Fn(RoutingState) -> bool,
+) -> Option<usize> {
+    let listed = members.workers.iter().zip(rows).zip(0u32..);
     let listed = listed.map(|((worker, row), at)| (worker, at, row));
     among_listed(picker, listed, RoundRobin::name_of, admits)
 }

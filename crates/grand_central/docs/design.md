@@ -1893,6 +1893,9 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    | the `manual` picker under a rule of assignment `random`, and `best` behind the hash ring keyed by a key's own text | For a request with no key, the `random` picker's draws: a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the request takes the full path, which draws among the eligible workers: the two together are a uniform draw over them. The list is not read behind the draws. |
 
    Where no worker of the list is eligible, the request takes the full path.
+   Where the engine's one read of the list found no eligible worker, the list remembers it under the process's count of published worker states.
+   While that count stands, about the next 255 picks that would read the list do not, and the full path behind each reads it once.
+   Picks that run at the same moment may take one of the 255 between them, so it can serve more.
    A turn that round robin took of the list's counter is handed back first.
    Where the full path then draws the list's turn, the request takes one turn of its list.
    Where it draws none, the request takes none: a later attempt, and a request the full path declines ahead of its draw.

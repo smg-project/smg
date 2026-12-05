@@ -839,6 +839,15 @@ pub struct PoolRecords {
     /// The claim to ask the list's workers ([`Self::ask`]): taken by one
     /// compare and exchange and never waited for, as the conversion's is.
     asking: Mutex<()>,
+    /// The process's word of published routing states under which the
+    /// pass of a pick ahead of a whole decision last kept nobody of the
+    /// list, shifted left by eight, and in the low eight bits how many
+    /// such picks may still leave their pass out under that word
+    /// ([`Self::lost_under`], [`Self::lose`]). Zero from the list's
+    /// build: the word starts at one. A word of two to the 56th or more
+    /// equals no kept value: every such pick runs its pass.
+    #[cfg(feature = "in-process")]
+    lost: AtomicU64,
     /// The instant on the decision clock, in microseconds, before which
     /// no pair over this list as its prefills is asked by its draws
     /// ([`Self::pair_drawn_now`]). Zero from the list's build: no instant
@@ -1023,6 +1032,8 @@ impl PoolRecords {
             serial: serial(),
             standing: AtomicU64::new(0),
             asking: Mutex::new(()),
+            #[cfg(feature = "in-process")]
+            lost: AtomicU64::new(0),
             no_draw_before: AtomicU64::new(0),
         }
     }
@@ -1096,6 +1107,58 @@ impl PoolRecords {
         self.standing
             .store(word << 1 | u64::from(available), Ordering::Release);
         available
+    }
+
+    /// How many picks ahead of a whole decision leave their pass out
+    /// under one kept word, before one passes over the list again
+    /// ([`Self::lose`]). Picks that take the count at the same moment
+    /// take one of it between them, so it can serve more
+    /// ([`Self::lost_under`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) const LOST_SKIPS: u64 = 0xFF;
+
+    /// Whether a pick ahead of a whole decision whose turn found its
+    /// worker refused may leave its pass over the list out: such a pass
+    /// kept nobody of the list under `word`, a value of the process's
+    /// word of published states the caller read behind that refusal
+    /// ([`published_word`]), and the count kept with the word is not
+    /// spent ([`Self::lose`]). A yes takes one of the count.
+    ///
+    /// One load where the list keeps another word or none. The take is
+    /// one store of what the load read, less one, and no exchange: two
+    /// picks that read one count leave it one lower, and the count holds
+    /// by that much. A store that lands behind a newer word's keeps the
+    /// older word, which stands for no pick: the next pass that keeps
+    /// nobody keeps the word again.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn lost_under(&self, word: u64) -> bool {
+        let lost = self.lost.load(Ordering::Acquire);
+        if lost >> 8 != word || (lost & Self::LOST_SKIPS) == 0 {
+            return false;
+        }
+        self.lost.store(lost - 1, Ordering::Release);
+        true
+    }
+
+    /// Keeps that the pass of a pick ahead of a whole decision kept
+    /// nobody of the list under `word`, a value of the process's word of
+    /// published states, with a full count ([`Self::lost_under`]). It is
+    /// the list's third kept answer of its workers' states, beside
+    /// whether every one stands available ([`Self::stands`]) and the
+    /// window behind a refused draw ([`Self::pair_drawn_now`]).
+    ///
+    /// What it keeps is a matter of speed alone: a whole decision stands
+    /// behind every pick that reads it, reads every worker and places by
+    /// the same rule. Two things end it. The word moves at every
+    /// published state that moves, and a read that moves a state itself
+    /// publishes it. The count ends it for a worker that publishes no
+    /// state: about [`Self::LOST_SKIPS`] picks, then one passes over the
+    /// list again.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn lose(&self, word: u64) {
+        self.lost
+            .store(word << 8 | Self::LOST_SKIPS, Ordering::Release);
     }
 
     /// How many workers the list holds.
