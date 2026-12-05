@@ -255,7 +255,11 @@ pub(super) async fn execute_tool_loop(
 
         // The turn's thought rides ahead of the first call recorded below,
         // where the model's table names a key for it.
-        state.keep_turn_thought(&chat_response, || {
+        let thought = chat_response
+            .choices
+            .first()
+            .and_then(|choice| choice.message.reasoning_content.as_deref());
+        state.keep_turn_thought(thought, || {
             thought_key_beside_calls(&ctx.components, params, &current_request.model)
         });
 
