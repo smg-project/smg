@@ -105,7 +105,7 @@ A request goes elsewhere when its worker is at the rule's cap, when a filter ref
 | `sessions` field | Default | What it does |
 |---|---|---|
 | `sticky_header` | Required without `routing_key` | The header that has the key; list it in `view.headers`. |
-| `headers` | The sticky header alone | The headers read in order. The list includes the sticky header, and each name is unique and listed in `view.headers`. |
+| `headers` | The sticky header alone | The headers the key is read from, in order. The list must include the sticky header, and each name must appear once and be listed in `view.headers`. |
 | `assignment` | `delegate` | How a key seen for the first time finds its worker. |
 | `ttl_s` | 14400 | How many seconds an idle key stays pinned; 4294967295 means never expire. |
 | `sweep_s` | 120 | How many seconds pass between sweeps of idle keys. |
@@ -195,7 +195,7 @@ With `issue_session_id: true`, a request that brings no key is given one.
   A sessions rule's own headers accept them.
 - A request that sends the id back follows the pin.
 - A client that never sends it back leaves one pin a request, which expires at `ttl_s`.
-- A request that brings only a client entry's value is given an id too, so the client entries no longer place it.
+- A request that brings only a client entry's value, such as `x-forwarded-for`, is given an id too, so that value no longer chooses its worker.
   Leave `issue_session_id` out if a client's value should place such requests.
 - A realtime session's set-up is given no id: the gateway sends no response that could carry one.
 
@@ -210,9 +210,11 @@ The id is a key, not a credential: a client that sends another session's id join
 |---|---|
 | `--policy manual` | The `manual` preset, with `sweep_s` from `--eviction-interval`: 120 by default, where the preset says 60. |
 | `--policy consistent_hashing` | The `consistent_hashing` preset. |
-| `--routing-key-override`, with `manual` or `consistent_hashing` | No rule of its own: the key gains the request's own id behind its header, and `strip_lineage: true`. |
+| `--routing-key-override`, with `manual` or `consistent_hashing` | No new sessions rule: the key's sources gain the request's own id after its headers, with `strip_lineage: true`. |
 | `--routing-key-override`, with any other policy | Sticky sessions: the key is the header or the request's own id, pinned by a sessions rule with `rule_placed: untold`. |
 | `--routing-key-headers` | The headers the key is read from, in order: `x-smg-routing-key` alone by default. |
+| `--routing-key-headers`, with `manual` or `consistent_hashing` | A list that leaves `x-smg-routing-key` out gets it added at the end. With `--routing-key-override` as well, the gateway refuses such a list when it starts. |
+| `--routing-key-headers`, with any other policy | Nothing without `--routing-key-override`. With it, the key is read from the list as written, then from the request's own id. |
 
 To see what your own flags write, run the gateway with `--print-policy-spec`.
 
