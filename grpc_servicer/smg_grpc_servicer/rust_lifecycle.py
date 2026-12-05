@@ -667,13 +667,22 @@ def _bindable(port: int) -> bool:
     return True
 
 
-def free_kv_events_endpoint(ranks: int = 1) -> str:
+def free_kv_events_endpoint(ranks: int = 1, exclude: Iterable[int | None] = ()) -> str:
     """``tcp://*:<port>`` for the engine's default KV-event publisher: a port
     drawn at random from below the OS's ephemeral range (``KV_EVENTS_PORT_FLOOR``
     up to ``ip_local_port_range``'s low bound), found free on every interface
     with the ``ranks - 1`` ports after it (rank ``r`` of a data-parallel engine
     publishes on ``port + r``, and the relay dials the same), drawn again until
     a block is.
+
+    ``exclude`` names ports a listener of this process is about to bind (the
+    gRPC port, the metrics port): free while the block is drawn, they would
+    pass the bind check, and the engine would then fail its bind after its
+    model loaded. A block that holds one, at any rank, is drawn again. Ports
+    an engine derives or picks for itself while it starts (SGLang's
+    data-parallel-attention sockets, offset from the gRPC port; a
+    distributed store's) are not named by the launch: a block that lands on
+    one is still caught at the engine's bind, which names the port.
 
     Every engine's own configuration defaults the endpoint to the same fixed
     port, so two engines on one host, or an engine started next to a publisher
@@ -704,14 +713,29 @@ def free_kv_events_endpoint(ranks: int = 1) -> str:
             f"no room for {ranks} consecutive KV event publisher ports between "
             f"{KV_EVENTS_PORT_FLOOR} and {low}; pass --kv-events-config with an endpoint"
         )
+    excluded = {port for port in exclude if port}
     for _ in range(KV_EVENTS_PORT_ATTEMPTS):
         base = _port_draw.randrange(KV_EVENTS_PORT_FLOOR, ceiling + 1)
-        if all(_bindable(base + rank) for rank in range(ranks)):
+        block = range(base, base + ranks)
+        if excluded.isdisjoint(block) and all(_bindable(port) for port in block):
             return f"tcp://*:{base}"
     raise ServicerConfigError(
         f"no block of {ranks} consecutive free ports for the KV event publishers after "
         f"{KV_EVENTS_PORT_ATTEMPTS} draws; pass --kv-events-config with an endpoint"
     )
+
+
+def kv_events_ports(endpoint: str, ranks: int = 1) -> tuple[int, ...]:
+    """The ports a KV event publisher at ``endpoint`` binds, one per rank
+    (``port + r``, as the engines' publishers and the relay offset them):
+    none for a transport other than tcp, or an endpoint with no fixed port."""
+    if not endpoint.startswith("tcp://"):
+        return ()
+    _, sep, port = endpoint.rpartition(":")
+    if not sep or not port.isdigit() or int(port) == 0:
+        return ()
+    base = int(port)
+    return tuple(range(base, base + max(int(ranks), 1)))
 
 
 def kv_events_left_off(reason: str) -> str:
@@ -732,6 +756,7 @@ def apply_kv_events_default(
     environ: Mapping[str, str] | None = None,
     ranks: int = 1,
     unless: Callable[[], str | None] | None = None,
+    exclude: Iterable[int | None] = (),
 ) -> Any | None:
     """Turn the engine's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or ``None``.
@@ -757,7 +782,9 @@ def apply_kv_events_default(
     publisher can serve the model this process loads: a reason it cannot, or
     ``None``; it is asked only once a default would otherwise apply, and a
     reason keeps the publisher off, said once with what turns it on, before
-    any port is drawn.
+    any port is drawn. The draw keeps clear of ``target``'s gRPC port
+    (``target.port``) and of ``exclude``, the other ports this process is
+    about to bind.
     """
     source = os.environ if environ is None else environ
     given = getattr(target, "kv_events_config", None)
@@ -769,7 +796,12 @@ def apply_kv_events_default(
     if reason:
         logger.info("%s", kv_events_left_off(reason))
         return None
-    config = default(free_kv_events_endpoint(ranks))
+    grpc_port = getattr(target, "port", None)
+    config = default(
+        free_kv_events_endpoint(
+            ranks, exclude=(grpc_port if isinstance(grpc_port, int) else None, *exclude)
+        )
+    )
     try:
         target.kv_events_config = config
     except AttributeError:  # frozen server args: left as they are
@@ -1741,10 +1773,11 @@ class RustLauncher:
             with contextlib.suppress(Exception):
                 wire.close()
 
-    def kv_events_default(self, args: Any) -> Any | None:
+    def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> Any | None:
         """Turn the engine's KV event publisher on when the launcher was given
         no ``--kv-events-config``: the configuration applied, or ``None``
-        (``apply_kv_events_default`` with the engine's own default)."""
+        (``apply_kv_events_default`` with the engine's own default, its
+        publisher ports drawn clear of ``exclude``)."""
         raise NotImplementedError
 
     def facts(self, args: Any) -> dict[str, Any]:
@@ -1778,6 +1811,12 @@ class RustLauncher:
             environ=environ,
             flag=self.metrics_port_flag,
         )
+
+    def listener_ports(self, args: Any) -> tuple[int, ...]:
+        """Ports the launcher binds beside the engine once it started, other
+        than the gRPC and metrics ports (``serve`` excludes those itself):
+        kept clear of by the port draws made before them (none by default)."""
+        return ()
 
     def server_extras(self, args: Any, tokenizer_dir: str | None) -> dict[str, Any]:
         """Further keyword arguments of the Rust server (none by default)."""
@@ -1874,7 +1913,29 @@ class RustLauncher:
         servicer = importlib.import_module("smg.servicer")
         self.prepare(args)
         servicer.init_servicer_tracing()
-        if self.kv_events_default(args) is not None:
+        # The metrics endpoint, resolved and checked before the port is
+        # bound and the engine starts (a clash with the gRPC port is refused
+        # here, not by a bind after the engine loaded).
+        metrics_bind_address = self.metrics_bind_address(args)
+        # The gRPC and metrics ports are not bound until the server is built,
+        # so the port draws below (the KV event publishers', the handshake's)
+        # would find them free: each is kept clear of them, and of the ports
+        # the launcher binds beside the engine (``listener_ports``). The
+        # metrics port is read off the resolved address, not the flag: a
+        # launcher may resolve its own (TokenSpeed's `--metrics-port` is the
+        # engine's, and its servicer's comes from the variable).
+        listener_ports = (
+            int(getattr(args, "port", 0) or 0),
+            int(metrics_bind_address.rpartition(":")[2]) if metrics_bind_address else None,
+            *self.listener_ports(args),
+        )
+        # A handshake port given by its knob is bound by the server before
+        # the engine starts, so the publishers keep clear of it too (a drawn
+        # one keeps clear of them below).
+        if (
+            self.kv_events_default(args, exclude=(*listener_ports, knobs.handshake_port))
+            is not None
+        ):
             announce_kv_events_default(self.engine, self.kv_events_env)
         facts = self.facts(args)
         engine_count = facts["data_parallel_size"]
@@ -1895,18 +1956,14 @@ class RustLauncher:
                 knob=self.warmup_env,
                 nonce=warmup_nonce,
             )
-        # The metrics endpoint, resolved and checked before the port is
-        # bound and the engine starts (a clash with the gRPC port is refused
-        # here, not by a bind after the engine loaded).
-        metrics_bind_address = self.metrics_bind_address(args)
-        # The gRPC and metrics ports are not bound yet, so the kernel may hand them out.
-        # The metrics port is read off the resolved address, not the flag: a
-        # launcher may resolve its own (TokenSpeed's `--metrics-port` is the
-        # engine's, and its servicer's comes from the variable).
+        # The KV event publishers bind once the engine starts, after the Rust
+        # server bound the handshake port: the handshake draw keeps clear of
+        # their block too, which can sit inside the OS's ephemeral range on a
+        # host whose range starts low (``free_kv_events_endpoint``).
         handshake_port = knobs.handshake_port or free_port(
             exclude=(
-                int(getattr(args, "port", 0) or 0),
-                int(metrics_bind_address.rpartition(":")[2]) if metrics_bind_address else None,
+                *listener_ports,
+                *kv_events_ports(facts.get("kv_events_endpoint") or "", engine_count),
             )
         )
         server = getattr(servicer, self.server_class)(

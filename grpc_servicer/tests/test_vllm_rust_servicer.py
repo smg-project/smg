@@ -2378,7 +2378,7 @@ def test_the_switch_refuses_a_host_with_no_free_publisher_port_as_the_rust_path_
     monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
     refusal = "no block of 1 consecutive free ports for the KV event publishers"
 
-    def no_block(ranks=1):
+    def no_block(ranks=1, exclude=()):
         raise rust_lifecycle.ServicerConfigError(
             f"{refusal} after 64 draws; pass --kv-events-config with an endpoint"
         )
@@ -2578,3 +2578,77 @@ def test_model_info_advertises_the_encoder_cache_connector():
         "ec_producer",
         [],
     )
+
+
+def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkeypatch):
+    """``serve`` names the ports it is about to bind (the metrics port among
+    them, which ``target.port`` does not cover): the launcher passes them on
+    to the publishers' draw."""
+    asked: list = []
+
+    def endpoint(ranks=1, exclude=()):
+        asked.append(set(exclude))
+        return "tcp://*:20000"
+
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    args = argparse.Namespace(model="org/m", port=50051)
+    assert rust.VllmLauncher().kv_events_default(args, exclude=(29100,)) is not None
+    assert {50051, 29100} <= asked[-1]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "ports"),
+    [
+        ({}, ()),
+        ({"data_parallel_size": 1}, ()),
+        ({"data_parallel_size": 2}, (rust.DEFAULT_DATA_PARALLEL_RPC_PORT,)),
+        ({"data_parallel_size": 2, "data_parallel_rpc_port": 20000}, (20000,)),
+        ({"enable_elastic_ep": True}, (rust.DEFAULT_DATA_PARALLEL_RPC_PORT,)),
+    ],
+    ids=["no-dp", "dp-1", "dp-default-port", "dp-named-port", "elastic-ep"],
+)
+def test_the_engine_handshake_port_is_named_under_data_parallelism(overrides, ports):
+    """vLLM's frontend binds its engine handshake on the data-parallel RPC
+    port over TCP when an engine is off this host or the group is elastic,
+    after the publishers' ports were drawn; without data parallelism the
+    handshake is IPC and nothing is named."""
+    args = argparse.Namespace(model="org/m", port=50051, **overrides)
+    assert rust.engine_handshake_ports(args) == ports
+
+
+def test_the_switch_draws_the_publishers_clear_of_the_engine_handshake(monkeypatch):
+    """Under the Python servicer the switch hands the TCP engine handshake's
+    port to the publishers' draw, beside the gRPC port the rule keeps clear."""
+    from smg_grpc_servicer.vllm import launcher_switch
+
+    asked: list = []
+
+    def endpoint(ranks=1, exclude=()):
+        asked.append(set(exclude))
+        return "tcp://*:20000"
+
+    monkeypatch.setenv(rust.SERVICER_IMPL_ENV, "python")
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    monkeypatch.setattr(rust, "require_python_media_mode", lambda args: None)
+    served = []
+
+    async def serve_grpc(args):
+        served.append(args)
+
+    switched = launcher_switch.with_servicer_switch(serve_grpc)
+    asyncio.run(
+        switched(
+            argparse.Namespace(
+                servicer_impl=None,
+                model="org/m",
+                port=50051,
+                kv_events_config=None,
+                data_parallel_size=2,
+                data_parallel_rpc_port=29550,
+            )
+        )
+    )
+    assert len(served) == 1
+    assert {50051, 29550} <= asked[-1]
