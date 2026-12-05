@@ -301,10 +301,8 @@ impl Gates {
 
     /// A lent tree's match of `matched` units in tokens, for the held
     /// prefix's price ([`TreeMatch`]): its whole blocks of the tree's unit
-    /// at the view's block size, as the classic policy prices a tree's
-    /// match. That policy's block of text is as many characters as a block
-    /// has tokens, where a request's window of text is four times as many
-    /// bytes: the price is the one count of a tree's match still rounded.
+    /// (tokens for a token tree, UTF-8 bytes for a string tree) at the view's
+    /// block size, as the classic policy prices a tree's match.
     fn tokens_in_tree(&self, matched: u32, kind: HashKind) -> f32 {
         let block = self.block_size.max(1);
         tokens_within((matched / block * block) as f32, kind)
@@ -312,8 +310,7 @@ impl Gates {
 }
 
 /// `units` of a request hashed in `kind` in tokens: tokens, and under the
-/// text kind bytes, or a string tree's characters, at
-/// [`TEXT_BYTES_PER_TOKEN`] a token.
+/// text kind UTF-8 bytes at [`TEXT_BYTES_PER_TOKEN`] a token.
 fn tokens_within(units: f32, kind: HashKind) -> f32 {
     match kind {
         HashKind::Token => units,
