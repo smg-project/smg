@@ -23,7 +23,10 @@
 //!
 //! - every fenced `yaml` block of a page is a whole policy document: it
 //!   parses, and the stock catalog validates it (a fragment is fenced as
-//!   text);
+//!   text). A block under the mark `<!-- a host that states tenants -->`
+//!   turns on a limit by tenant: it runs over a catalog that states each
+//!   request's tenant, as an SMG gateway's does, and the stock catalog
+//!   refuses it at the limit's `by`;
 //! - a `yaml` block of any page under the mark `<!-- refused -->` is a
 //!   document the validator refuses, and the fenced text after it ends with
 //!   the validator's words: the guarantees page shows two, and the policy
@@ -186,6 +189,15 @@ const DESIGN: [&str; 3] = ["admission.md", "design.md", "rate-limit.md"];
 /// The mark by which a page the folder gained states the documents it
 /// shows running, up to the count. A page without the mark shows none.
 const SHOWS: &str = "<!-- documents: ";
+
+/// The mark on the line before a document that turns on a limit by tenant.
+/// It runs under a host that states each request's tenant, as an SMG
+/// gateway does, and the stock catalog refuses it at the limit's `by`.
+const TENANTS: &str = "<!-- a host that states tenants -->";
+
+/// The documents the pages show under that mark: the worked example of the
+/// page of a rate limit by tenant.
+const TENANT_DOCUMENTS: usize = 1;
 
 /// The commands the README shows, counted as its documents are.
 const README_COMMANDS: usize = 4;
@@ -496,7 +508,9 @@ fn every_document_of_the_page_runs_over_the_stock_catalog() {
         let blocks = blocks(&page);
         let documents: Vec<&Block<'_>> = blocks
             .iter()
-            .filter(|block| block.language == "yaml" && block.before != REFUSED)
+            .filter(|block| {
+                block.language == "yaml" && block.before != REFUSED && block.before != TENANTS
+            })
             .collect();
         let refused: Vec<String> = documents
             .iter()
@@ -537,6 +551,54 @@ fn every_document_of_the_page_runs_over_the_stock_catalog() {
     assert_eq!(stated("# A page\n\n<!-- documents: 3 -->\n"), 3, "a mark");
     assert_eq!(stated("# A page\n\n<!-- documents: -->\n"), 0, "no number");
     assert_eq!(stated("# A page\n"), 0, "no mark");
+}
+
+#[test]
+fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
+    // A catalog that states each request's tenant, as an SMG gateway's does.
+    let stating = StageRegistry::builtin().stating_tenants();
+    let mut shown = 0;
+    for (name, path, _) in pages() {
+        let page = fs::read_to_string(path).expect("the page is readable");
+        for block in blocks(&page) {
+            if block.language != "yaml" || block.before != TENANTS {
+                continue;
+            }
+            shown += 1;
+            // The stock catalog states no tenant: it refuses the limit at
+            // its `by`.
+            let words = refusal(&block.body);
+            assert!(
+                words.as_deref().is_some_and(|words| words.ends_with(
+                    ".by: a limit by tenant, under a host that states no tenant is not in this build"
+                )),
+                "the stock catalog on a document by tenant of the {name} says {words:?}"
+            );
+            let spec: PolicySpec =
+                serde_yaml::from_str(&block.body).expect("a document by tenant parses");
+            let refused = spec
+                .validate_in(&stating, &[])
+                .err()
+                .map(|error| error.to_string());
+            // The engine over worker lists counts a limit. A build without
+            // it refuses a limit of an admission that is on, at its `limits`.
+            #[cfg(feature = "in-process")]
+            assert_eq!(
+                refused, None,
+                "a document by tenant of the {name}, under a host that states each request's tenant"
+            );
+            #[cfg(not(feature = "in-process"))]
+            assert!(
+                refused.as_deref().is_some_and(|words| words
+                    .ends_with(".limits: a limit of an admission that is on is not in this build")),
+                "a document by tenant of the {name}, in a build without the engine over worker lists, says {refused:?}"
+            );
+        }
+    }
+    assert_eq!(
+        shown, TENANT_DOCUMENTS,
+        "the pages show {TENANT_DOCUMENTS} document by tenant: a mark was lost, or a new one raises the count"
+    );
 }
 
 #[test]

@@ -510,7 +510,7 @@ The request still charges every other limit that has room, so a limit under tria
 
 | What | How this design answers it |
 |---|---|
-| A tenant retries at once against a refusal. | A refusal charges nothing, and a retry ahead of the hint is refused again. The gateway's own limiter still charges each retry. |
+| A tenant retries at once against a refusal. | A refusal charges nothing, and a retry is refused until the budget has room; the hint rounds that wait up to a whole second. The gateway's own limiter still charges each retry. |
 | One tenant fills an admission's hold. | A request is charged when it takes its ticket. An enforced budget bounds a tenant's tickets. |
 | A tenant spends a minute's budget in one burst. | By design, as in the gateway's limiter. A line of the same admission still guards the pool. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key. A limit `by: admission` bounds them together. |
