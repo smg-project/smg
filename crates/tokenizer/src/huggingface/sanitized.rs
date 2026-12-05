@@ -533,9 +533,6 @@ pub(super) struct MarkWalk<'a> {
     /// The id of each spelling by its number.
     spelled: &'a [u32],
     next: usize,
-    /// Whether a close mark of each number stands in the render, read once
-    /// on first need.
-    closed: Option<Vec<bool>>,
     /// Whether each mark pairs with one of its number: a close mark with the
     /// nearest open mark of its number ahead of it that no other close took.
     paired: Vec<bool>,
@@ -559,7 +556,6 @@ impl<'a> MarkWalk<'a> {
             found,
             spelled,
             next: 0,
-            closed: None,
             paired,
             spans: 0,
         }
@@ -572,10 +568,10 @@ impl<'a> MarkWalk<'a> {
     /// or wrote between them (a token the template writes there reads as
     /// text as well); or a mark stands inside it (the matcher of the render
     /// cut a spelling otherwise than the scan that marked it, where special
-    /// tokens overlap at their edges); or an open mark whose number has no
-    /// close mark left in the render stands right at its start and that
-    /// number spelled `id` (the template cut the string behind it, or wrote a
-    /// token of that kind right behind the cut). A close mark whose open is
+    /// tokens overlap at their edges); or an open mark that pairs with no
+    /// close mark stands right at its start and its number spelled `id` (the
+    /// template cut that copy of the string behind it, or wrote a token of
+    /// that kind right behind the cut). A close mark whose open is
     /// lost reads nothing: a template that writes a token of its own right
     /// ahead of the rest of a string it cut there leaves that render as well.
     pub(super) fn spells(&mut self, range: &Range<usize>, id: u32) -> bool {
@@ -593,7 +589,6 @@ impl<'a> MarkWalk<'a> {
         {
             self.pass();
         }
-        let starts = &found[first..self.next];
         let spanned = self.spans > 0;
         let inner = self.next;
         while found.get(self.next).is_some_and(|mark| mark.at < range.end) {
@@ -601,8 +596,9 @@ impl<'a> MarkWalk<'a> {
         }
         spanned
             || self.next > inner
-            || starts.iter().any(|open| {
-                open.open && !self.closed(open.number) && self.spelled_as(open.number, id)
+            || (first..inner).any(|at| {
+                let open = &found[at];
+                open.open && !self.paired[at] && self.spelled_as(open.number, id)
             })
     }
 
@@ -616,22 +612,6 @@ impl<'a> MarkWalk<'a> {
             }
         }
         self.next += 1;
-    }
-
-    /// Whether a close mark of `number` stands in the render.
-    fn closed(&mut self, number: &str) -> bool {
-        let found = self.found;
-        let spelled = self.spelled.len();
-        let closed = self.closed.get_or_insert_with(|| {
-            let mut closed = vec![false; spelled.min(NUMBERS)];
-            for mark in found.iter().filter(|mark| !mark.open) {
-                if let Some(closed) = closed.get_mut(index(mark.number)) {
-                    *closed = true;
-                }
-            }
-            closed
-        });
-        closed.get(index(number)).copied().unwrap_or(true)
     }
 
     /// Whether a spelling of `number` spelled `id` (more than one where the

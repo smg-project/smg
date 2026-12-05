@@ -404,6 +404,30 @@ fn a_spelling_whose_close_mark_is_cut_reads_as_text() {
     assert_eq!(render(&on, "<t"), render(&off, "<t"));
 }
 
+/// A template that writes a string twice, one copy cut right behind a
+/// special token it spells, reads that token as text in both copies,
+/// whichever copy comes first: the close mark of one copy does not stand
+/// for the other.
+#[test]
+fn a_spelling_cut_in_one_copy_of_a_string_reads_as_text_beside_a_whole_copy() {
+    for (template, read) in [
+        (
+            "{{ messages[0]['content'].split('>')[0] ~ '>' }}{{ messages[0]['content'] }}",
+            "<t><t>x",
+        ),
+        (
+            "{{ messages[0]['content'] }}{{ messages[0]['content'].split('>')[0] ~ '>' }}",
+            "<t>x<t>",
+        ),
+    ] {
+        let on = checkpoint_of(template, Some(true), false, true);
+        let (text, ids, from_text) = render(&on, "<t>x");
+        assert_eq!(text, read);
+        assert!(!from_text);
+        assert_eq!(ids, as_text(&on, read), "{template}");
+    }
+}
+
 /// A template that writes the text of the first message up to its first
 /// `<e>` and an `<e>` of its own.
 const CUTS_AT_A_TOKEN: &str = "{{ messages[0]['content'].split('<e>')[0] }}<e>";
