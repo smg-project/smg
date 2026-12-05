@@ -493,7 +493,7 @@ fn ring_under<'a, const HEADS: bool>(
     if !engine.key_place_of(profiles) && !by_heads() {
         return None;
     }
-    let ring: &dyn LentRing = objects.ring(generation);
+    let ring: &dyn LentRing = objects.ring(generation, model);
     Some(ring)
 }
 

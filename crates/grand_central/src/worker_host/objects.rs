@@ -95,6 +95,12 @@ use self::since::Since;
 /// of one status, [`Since::anew`] behind a cut laid whole.
 type Dating = fn(&Since, ObjectStatus, Instant);
 
+/// The models whose last ring the holder keeps ([`Objects::ring`]). A ring
+/// holds 150 points a worker, 16 bytes each: 2.4 megabytes at a thousand
+/// workers. A name past these lays its next ring whole.
+#[cfg(feature = "in-process")]
+const RINGS_KEPT: usize = 8;
+
 /// Says once a process that the host's own client cache built no client,
 /// with the cause the cache returns. Every row asks that cache for the
 /// same client, so a fleet of them is one fact. Each object that dials
@@ -485,6 +491,13 @@ pub struct Objects<G> {
     /// for when it cut the generation's lists ([`Self::unstated`]).
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
+    /// The ring the holder laid last for each of a few models
+    /// ([`Self::ring`]), the latest lay first: a model's next generation
+    /// lays its ring over the one kept here. Behind a lock that is a leaf
+    /// of the holder's order: it is held for a read or a write of this
+    /// list alone, and under it nothing is taken.
+    #[cfg(feature = "in-process")]
+    rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
 }
 
 impl<G> fmt::Debug for Objects<G> {
@@ -603,6 +616,8 @@ impl<G: Generation> Objects<G> {
             leaving: AtomicU32::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
+            #[cfg(feature = "in-process")]
+            rings: Mutex::new(Vec::new()),
         }
     }
 
@@ -1926,12 +1941,34 @@ impl Objects<Members> {
     /// the cut of the generation's lists: a generation none of whose
     /// requests states a place lays none. A membership change publishes
     /// another generation, whose ring is laid anew.
+    ///
+    /// `model` is the name the asking request states. The holder keeps
+    /// the ring it laid last under that name, for [`RINGS_KEPT`] names,
+    /// and lays the name's next ring over it: the workers both generations
+    /// hold keep their points, and only the ones that joined are hashed
+    /// ([`MembersRing`]). So the first keyed decision behind a membership
+    /// change pays one copy of the ring's points. A name's first ring is
+    /// laid whole, and so is the ring of a name the holder keeps no more.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "a controller's deciding thread asks it")
     )]
-    pub(crate) fn ring<'a>(&self, generation: &'a Members) -> &'a MembersRing {
-        generation.ring(|members| self.fixed_facts(members))
+    pub(crate) fn ring<'a>(&self, generation: &'a Members, model: &str) -> &'a MembersRing {
+        let mut laid = false;
+        let before = || {
+            laid = true;
+            let rings = self.rings.lock();
+            let kept = rings.iter().find(|(name, _)| **name == *model);
+            kept.map(|(_, ring)| Arc::clone(ring))
+        };
+        let ring = generation.ring(|members| self.fixed_facts(members), before);
+        if laid {
+            let mut rings = self.rings.lock();
+            rings.retain(|(name, _)| **name != *model);
+            rings.insert(0, (model.into(), Arc::clone(ring)));
+            rings.truncate(RINGS_KEPT);
+        }
+        ring
     }
 
     /// How many of the holder's rows name an engine family, and how many
