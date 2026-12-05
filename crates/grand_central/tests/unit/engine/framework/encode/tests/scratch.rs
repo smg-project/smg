@@ -114,6 +114,72 @@ fn the_entry_clears_what_the_decision_before_placed() {
     assert_eq!((placed.encoders().len(), placed.one()), (1, false));
 }
 
+/// The bed's decision into a room and a `placed` the caller holds, as a
+/// caller that judged no demand asks it
+/// ([`Engine::decide_encode_pair_into`]).
+fn decide_in_room(bed: &Bed, engine: &Engine, placed: &mut EncodePlaced, room: &mut Decision) {
+    let (facts, pool) = bed.asked();
+    let encode = EncodePool {
+        encoders: &bed.encoders,
+        facts: &bed.facts,
+        prefill_classes: &bed.prefill_classes,
+        affinity: &bed.encode_affinity,
+        ..EncodePool::default()
+    };
+    let items = EncodeItems {
+        keys: &bed.keys,
+        one: bed.one,
+        references: bed.references,
+        decode_images: bed.decode_images,
+        ring: None,
+    };
+    let cx = Constraints::default();
+    engine.decide_encode_pair_into(
+        &facts,
+        &pool,
+        bed.pools(),
+        encode,
+        items,
+        &cx,
+        &cx,
+        &cx,
+        None,
+        &mut Scratch::new(),
+        placed,
+        room,
+    );
+}
+
+/// The pass writes its caller's room whole on every road, whatever the
+/// room held. Over a room that holds the decision before, a pick, a shed
+/// behind the pair and a pair's own answer each stand as the entry that
+/// answers a value answers them.
+#[test]
+fn the_pass_writes_its_callers_room_whole_whatever_it_held() {
+    let mut engine = engine();
+    for profile in engine.profiles.iter_mut().map(own) {
+        profile.filters.push(Box::new(RefusesTheKey));
+    }
+    refold(&mut engine);
+    // Both items placed; the second item's stage turns the request away
+    // behind its pair; no item, which is its pair's alone.
+    let mut kept = Bed::new();
+    kept.keys = vec![Identity::hashed(11), Identity::hashed(13)];
+    let mut turned = Bed::new();
+    turned.keys = vec![Identity::hashed(11), Identity::hashed(12)];
+    let mut bare = Bed::new();
+    bare.keys.clear();
+    let mut placed = EncodePlaced::new();
+    let mut room = undecided();
+    for bed in [&kept, &turned, &bare, &turned, &kept] {
+        let valued = decide_into(bed, &engine, &mut placed);
+        decide_in_room(bed, &engine, &mut placed, &mut room);
+        assert_eq!(room, valued, "the room holds a row of another decision");
+    }
+    assert!(room.pick().is_some(), "a pick, not {room:?}");
+    assert_eq!(placed.encoders().len(), 2);
+}
+
 /// The encode side's stages are asked under the encode phase: a stage that
 /// keeps an encoder under that phase alone leaves the item placed.
 #[test]
