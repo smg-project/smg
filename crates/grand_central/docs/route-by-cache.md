@@ -270,7 +270,7 @@ profiles:
 | `kind` | `tree` or `hash`. | `tree` |
 | `max_size` | The size bound of a tree, summed over its workers: tokens, or for text the characters plus 1024 a node. | 67108864 |
 | `sweep_s` | The seconds between two sweeps, which trim the index. | 120 |
-| `ttl_s` | Under `hash`, the seconds an entry lives. | 180 |
+| `ttl_s` | Under `hash`, the seconds a holder lives after its last send in an SMG gateway's own map of where prompts were sent; Grand Central's own record expires no entry. | 180 |
 
 A pattern is an exact id, `prefix*`, `*suffix` or `*`, and the most specific one wins.
 A spec with a `prefix*` and a `*suffix` pattern of the same length is refused.
