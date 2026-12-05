@@ -23,12 +23,6 @@ use crate::{
 /// Default maximum tool loop iterations (safety limit).
 pub const DEFAULT_MAX_ITERATIONS: usize = 10;
 
-/// The error of a call a tool loop did not run because the request's
-/// tool-call allowance was spent before it, in both modes of both relays.
-#[cfg(any(feature = "anthropic", feature = "openai"))]
-pub(crate) const NOT_EXECUTED_AT_TOOL_CALL_LIMIT: &str =
-    "Not executed - response stopped due to limit";
-
 /// Project the T11 `McpAllowedTools` union into the flat name list consumed by
 /// the router-side `McpServerInput` and `McpServerBinding` allowlist paths.
 ///

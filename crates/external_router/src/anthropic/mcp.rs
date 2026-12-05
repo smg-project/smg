@@ -18,9 +18,15 @@ use smg_mcp::{McpToolSession, ToolEntry, ToolExecutionInput};
 use tracing::{debug, info, warn};
 
 use crate::{
-    mcp_utils::{DEFAULT_MAX_ITERATIONS, NOT_EXECUTED_AT_TOOL_CALL_LIMIT},
+    mcp_utils::DEFAULT_MAX_ITERATIONS,
     metrics::{metrics_labels, Metrics},
 };
+
+/// The error of a call the loop did not run because the request's tool-call
+/// allowance was spent before it. The loop goes on: the model reads it as
+/// that call's result and answers again.
+const NOT_EXECUTED_AT_TOOL_CALL_LIMIT: &str =
+    "Not executed - the tool call limit of this request was reached";
 
 // ============================================================================
 // Standard I/O types for processor ↔ MCP layer communication

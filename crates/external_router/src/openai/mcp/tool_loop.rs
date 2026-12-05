@@ -22,7 +22,6 @@ use smg_mcp::{McpServerBinding, McpToolSession, ToolExecutionInput, ToolExecutio
 use tracing::{debug, info, warn};
 
 use super::tool_handler::FunctionCallInProgress;
-pub(crate) use crate::mcp_utils::NOT_EXECUTED_AT_TOOL_CALL_LIMIT;
 use crate::{
     header_utils::ApiProvider,
     mcp_utils::{prepare_hosted_dispatch_args, DEFAULT_MAX_ITERATIONS},
@@ -1320,6 +1319,10 @@ pub(crate) async fn execute_tool_loop(
 /// The `incomplete_details.reason` of a tool loop stopped at the request's
 /// `max_tool_calls` before the model's final answer, in both modes.
 pub(crate) const TOOL_CALL_LIMIT_REASON: &str = "max_tool_calls";
+/// The error of a call the loop did not run because the request's tool-call
+/// allowance was spent before it, in both modes.
+pub(crate) const NOT_EXECUTED_AT_TOOL_CALL_LIMIT: &str =
+    "Not executed - response stopped due to limit";
 /// The error of a call the streamed loop did not run because the upstream
 /// turn's stream broke before the call was complete.
 pub(crate) const NOT_EXECUTED_AT_STREAM_BREAK: &str =

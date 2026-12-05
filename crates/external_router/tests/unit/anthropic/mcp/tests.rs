@@ -25,7 +25,7 @@ use crate::{
         context::{RequestContext, RouterContext},
         non_streaming, streaming,
     },
-    mcp_utils::{DEFAULT_MAX_ITERATIONS, NOT_EXECUTED_AT_TOOL_CALL_LIMIT},
+    mcp_utils::DEFAULT_MAX_ITERATIONS,
     openai_bridge::FormatRegistry,
     tenant::{TenantKey, TenantRequestMeta},
     test_support::{counting_alloc, http_client, text_of, StubWorker, StubWorkers},
@@ -615,9 +615,13 @@ async fn run_turns(turns: &[usize]) -> (usize, Vec<Value>) {
     (calls.load(Ordering::SeqCst), results)
 }
 
+/// The text of a call past the allowance, as the model and the client read it.
+const NOT_RUN_PAST_ALLOWANCE: &str =
+    "Not executed - the tool call limit of this request was reached";
+
 /// Whether `result` is the not-executed error of a call past the allowance.
 fn not_executed(result: &Value) -> bool {
-    result["is_error"] == true && result.to_string().contains(NOT_EXECUTED_AT_TOOL_CALL_LIMIT)
+    result["is_error"] == true && result.to_string().contains(NOT_RUN_PAST_ALLOWANCE)
 }
 
 /// A request whose model asks more MCP tool calls than the request's
@@ -686,7 +690,9 @@ async fn a_streamed_request_keeps_the_allowance() {
     assert_eq!(calls.load(Ordering::SeqCst), DEFAULT_MAX_ITERATIONS);
     let not_run = body
         .split("\n\n")
-        .filter(|frame| frame.contains(NOT_EXECUTED_AT_TOOL_CALL_LIMIT))
+        .filter(|frame| {
+            frame.contains(NOT_RUN_PAST_ALLOWANCE) && frame.contains(r#""is_error":true"#)
+        })
         .count();
     assert_eq!(not_run, 25 - DEFAULT_MAX_ITERATIONS, "{body}");
     assert!(body.contains("event: message_stop"), "{body}");
