@@ -5769,7 +5769,7 @@ mod tests {
     /// FNV digest, and a [`KeyMap`] takes its bucket from the low bits.
     #[test]
     fn the_block_keys_of_one_repeated_id_spread_over_the_buckets() {
-        let (keys, _, _) = prompt_blocks(&[42; 16 * 1024], 16);
+        let keys = prompt_blocks(&[42; 16 * 1024], 16).0;
         let buckets: BTreeSet<u64> = keys
             .iter()
             .map(|&key| {
