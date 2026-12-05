@@ -2782,8 +2782,9 @@ So a prompt under `prefix_hash` keeps one worker in a gateway's own process and 
 A pair's frame states the one list for its two sides, and a decode asked again states it again.
 A pair whose two sides read the ring by two words is stated two lists, and those cross in no frame.
 A gateway and a controller that read two generations of a spec may hold two words for one request: the controller then reads the first place by its own.
-A request that names its profile is decided under that profile's document, so its frame states its routing value's own place alone.
-The controller's own ring places such a prompt under `prefix_hash`.
+A request that names its profile is decided under that profile's document, and its frame states the list of that document's word.
+A document in force that places a routing value by its own text is the one exception: the frame then states that place alone, as a gateway of an older build does.
+The controller's own ring places a prompt that is named to `prefix_hash` there.
 The items of an encode request follow the same ring.
 A key that carries its text is placed by that text on the controller's lay of the ring, where the encode profile is the plain ring.
 A key stated as a hash states no place, and the encode stage's own ring places it.
@@ -5478,7 +5479,8 @@ Option (a) in full:
   For a routing key it lays that ring itself, by the recipe the wire contract spells, and walks it from the place a gateway's frame states (section 8.1, "One ring under a controller").
   So a routing key keeps its worker under a controller, and no code of classic's ring moved for it.
   Under `prefix_hash` the frame states where the prompt's heads stand, and a prompt keeps its worker under a controller too.
-  A frame that states no place is still placed by the controller's own ring, and so is a prompt whose request names its profile.
+  A frame that states no place is still placed by the controller's own ring.
+  So is a prompt named to `prefix_hash` under a spec whose own profile places a routing key by its text.
 
 - **The word.**
   A host that lends its ring to every request a ring places says so in its stage catalog (`StageRegistry::lending_rings`).
