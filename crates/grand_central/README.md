@@ -184,6 +184,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 [The controller's wire test](tests/controller_cases/decisions.rs) shows registration and the decision stream end to end.
 The service page lists every [flag](docs/service.md#start-the-service) and every [call](docs/service.md#a-gateway-that-calls-the-service).
+[What breaks when a part fails](docs/what-breaks-when-a-part-fails.md) says what happens to requests when a controller, a gateway or a worker fails, and what to do.
 
 ## Presets
 
