@@ -407,6 +407,10 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   Where an admission with a line is on, the admissions count such a pick's send in a tally of their own.
   A line reads the two as one sum.
 
+- **A kept pick can miss a push.**
+  Told across the push's end, it lands in the old tally alone where the push changes a profile's `sent_ttl_ms` or `sent_report_delay_ms`, or where it is its worker's first.
+  The line reads low by it until it ends or its worker reports.
+
 - **A request's part.**
   A request adds to a line what its send adds to the line's `sent.` terms: one request, and its prompt's tokens.
   [A request's size](#a-requests-size) proposes a term on which both are the prompt left to prefill.

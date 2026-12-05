@@ -434,11 +434,16 @@ impl Engine {
     /// line. Each count takes over once more what the counts of
     /// `standing` hold, and its ends by the same rule, as
     /// [`Self::succeed`] had it do first (`Engine::succeed_counts`).
+    /// The admissions' own counts take over with them
+    /// ([`Admitted::succeed_untold`]).
     /// Then each count built new hears `list`, the workers that stand,
     /// where the push told one: the second take-over brought back each
     /// row under an id that stands no more. A count kept is the standing
     /// one itself, as each count under a standing count's settings
-    /// is: it takes nothing over and hears no list here.
+    /// is: it takes nothing over and hears no list here. The
+    /// admissions' own counts hear the list here alone: the push's
+    /// first list is told to an engine that holds no admission
+    /// (`Engine::hearing`).
     ///
     /// The engine that stood took words while the push did its own
     /// work behind [`Self::succeed`]. A copy made there lacks each send
@@ -461,12 +466,18 @@ impl Engine {
     /// The list states no instant here. A row it drops is noted at the
     /// instant the row counted its sends through, and the note the
     /// push's first list left stands where it is later.
+    ///
+    /// [`Admitted::succeed_untold`]: super::admission::Admitted::succeed_untold
     #[cfg(feature = "in-process")]
     pub(crate) fn succeed_again(&self, standing: &Engine, list: Option<&Membership<'_>>) {
         if !self.ends_sends() {
             return;
         }
         self.succeed_counts(standing);
+        let own = self.admitted.as_ref();
+        if let Some((own, stood)) = own.zip(standing.admitted.as_ref()) {
+            own.succeed_untold(stood);
+        }
         let Some(list) = list else {
             return;
         };
@@ -477,6 +488,11 @@ impl Engine {
             if !prior.any(|stood| std::sync::Arc::ptr_eq(credit, stood)) {
                 credit.membership(list);
             }
+        }
+        // The push's first list reached none of the admissions' own
+        // counts: each drops here what stands under an id that is gone.
+        if let Some(own) = own {
+            own.membership(list);
         }
     }
 

@@ -225,6 +225,12 @@
 //!   send told to the engine that stood behind that step counts on:
 //!   one part high, to its worker's next report or its next
 //!   membership change. A copy's lines read nothing of such a word.
+//!   The admissions' own counts take over once more at that step too
+//!   ([`Admitted::succeed_untold`]). A pick kept from its profile that
+//!   is told to the engine that stood behind it lands in that engine's
+//!   count alone, where the push changes the count's settings or the
+//!   pick is its worker's first: the use reads low by it until its
+//!   request ends.
 //!
 //! **An admission's limits.** An admission that states limits has them
 //! kept here too, apart from its lines ([`Limited`]): one that states no
@@ -1685,11 +1691,8 @@ impl Admitted {
     /// document is spent under this one, as the standing limits settled
     /// it at the push ([`Self::settle`]).
     ///
-    /// The admissions' own counts of sends go on too, each as a count of
-    /// sends does ([`Engine::succeed`]): one takes over the entries of the
-    /// standing count of its pool under the same two settings, and one
-    /// that finds none takes a copy of the sends that pool's standing
-    /// counts hold.
+    /// The admissions' own counts of sends go on too
+    /// ([`Self::succeed_untold`]).
     pub(crate) fn succeed(&self, standing: &Self) {
         for own in &self.admissions {
             let mut stood = standing.admissions.iter();
@@ -1707,6 +1710,21 @@ impl Admitted {
                 own.succeed(stood);
             }
         }
+        self.succeed_untold(standing);
+    }
+
+    /// The admissions' own counts of sends go on from those of
+    /// `standing`, each as a count of sends does ([`Engine::succeed`]):
+    /// one takes over the entries of the standing count of its pool
+    /// under the same two settings, and one that finds none takes a copy
+    /// of the sends that pool's standing counts hold. A push runs it
+    /// twice, as it runs the counts of sends' part: where the engine
+    /// takes over, and once more as its last step
+    /// ([`Engine::succeed_again`]). The second run takes the same map
+    /// again, or makes the copy anew in the place of the first: a pick
+    /// that the standing engine was told ahead of either run is counted
+    /// once.
+    pub(crate) fn succeed_untold(&self, standing: &Self) {
         for (pool, count) in &self.untold {
             let of_pool = standing.untold.iter().filter(|(of, _)| of == pool);
             let prior: Vec<_> = of_pool.map(|(_, stood)| Arc::clone(stood)).collect();

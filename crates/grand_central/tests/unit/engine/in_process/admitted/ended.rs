@@ -1640,6 +1640,133 @@ fn a_line_reads_the_admissions_own_count_whole_past_a_rows_far_bound() {
     drop(first);
 }
 
+/// The document of [`counting`] under the generation `number` and the
+/// report delay given, whose binding's sessions rule keeps the picks it
+/// places from the profile, as [`keeping`]'s does: a stage of its
+/// profile reads the count of sends, so the profile states a delay.
+fn keeping_under(number: u64, delay_ms: Option<u32>) -> PolicySpec {
+    let mut document = counting(number, None, delay_ms);
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document
+}
+
+/// What the admissions' own count of `spec`'s first pool holds of sends
+/// to the worker at `url(at)`.
+fn own_at(spec: &AppliedSpec, at: usize) -> u32 {
+    let row = Candidate {
+        id: WorkerId::from_address(&url(at)),
+        ..Candidate::default()
+    };
+    let admitted = spec.engine().admitted();
+    admitted.expect("an admission is on").untold_sent(0, &row)
+}
+
+/// One push with picks kept from the profile, to a document under the
+/// report delay given. A key's first request is its profile's. The next
+/// engine takes over, and the engine that still stands is then told the
+/// worker's first pick that the rule places alone. The answer is what
+/// the next document's own count holds of that pick behind the push's
+/// last step.
+fn told_while_a_push_works(delay_ms: Option<u32>) -> u32 {
+    let engine = hosted(&keeping_under(1, None));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let first = talked(engine, &members);
+    let mut next = applied(&keeping_under(2, delay_ms));
+    let standing = engine.document.load_full();
+    next.keep_from(&standing.spec);
+    next.engine().succeed(standing.spec.engine());
+    let kept = talked(engine, &members);
+    assert_eq!(own_at(&standing.spec, 0), 1, "the standing count took it");
+    assert_eq!(own_at(&next, 0), 0, "the first take-over read none");
+    next.engine().succeed_again(standing.spec.engine(), None);
+    let held = own_at(&next, 0);
+    drop(kept);
+    drop(first);
+    held
+}
+
+/// A push under another report delay, with picks kept from the profile.
+/// The admissions' own count is built new and takes a copy where the
+/// next engine takes over, and once more as the push's last step, as a
+/// count of sends does. A pick that the standing engine is told between
+/// the two is in the second copy.
+#[test]
+fn a_kept_pick_told_while_a_push_does_its_work_is_in_the_next_copy() {
+    assert_eq!(told_while_a_push_works(Some(60_000)), 1);
+}
+
+/// A push under the standing settings. The admissions' own count takes
+/// the standing count's table of rows over, and a row that a worker's
+/// first kept pick lays behind that stands in the standing count's
+/// table alone. The own count takes the table once more as the push's
+/// last step: the pick is in the next count.
+#[test]
+fn a_workers_first_kept_pick_told_while_a_push_does_its_work_is_in_the_next_count() {
+    assert_eq!(told_while_a_push_works(None), 1);
+}
+
+/// A pick told ahead of a push's first take-over is counted once behind
+/// its last step. Under another report delay the second copy is made
+/// anew from the standing count and stands in the place of the first.
+/// Under the standing count's settings the own count takes the standing
+/// map over, and takes the same map again.
+#[test]
+fn a_pick_told_ahead_of_a_pushs_first_take_over_is_counted_once_behind_its_last_step() {
+    for delay_ms in [Some(60_000), None] {
+        let engine = hosted(&keeping_under(1, None));
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let first = talked(engine, &members);
+        let early = talked(engine, &members);
+        let mut next = applied(&keeping_under(2, delay_ms));
+        let standing = engine.document.load_full();
+        next.keep_from(&standing.spec);
+        next.engine().succeed(standing.spec.engine());
+        assert_eq!(own_at(&next, 0), 1, "the first take-over holds it");
+        next.engine().succeed_again(standing.spec.engine(), None);
+        assert_eq!(own_at(&next, 0), 1, "and the second holds it once");
+        drop(early);
+        drop(first);
+    }
+}
+
+/// The second copy brings back a row that the standing own count holds
+/// under an id that stands no more: a worker left the registry between
+/// a kept pick's decision and its send. The list told behind that copy
+/// drops the row again, as it drops such a row of a count of sends.
+#[test]
+fn an_own_counts_row_under_an_id_that_stands_no_more_is_dropped_at_a_pushs_last_step() {
+    let engine = hosted(&keeping_under(1, None));
+    let live = registry(2);
+    engine.set_registry(handed(&live));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let first = talked(engine, &members);
+    let gone = usize::from(first.worker.url() == url(1));
+    let again = PlaceRequest {
+        headers: &[("x-talk", "talk-1")],
+        ..request(0, 0, WorkerLists::Single(members.lent()))
+    };
+    let mut late = engine.place(&again).expect("a placement");
+    remove(&live, gone);
+    late.sent(Side::Single);
+    let standing = engine.document.load_full();
+    assert_eq!(own_at(&standing.spec, gone), 1, "the row is entered");
+    let pushed = engine.apply(applied(&keeping_under(2, Some(60_000))));
+    pushed.expect("a number above the standing one");
+    let document = engine.document.load_full();
+    assert_eq!(
+        own_at(&document.spec, gone),
+        0,
+        "the list dropped the row behind the second copy"
+    );
+    drop(late);
+    drop(first);
+}
+
 /// A plain model's send beside another binding's admission. Its place
 /// holds no lease, its placement states its send, and no count takes an
 /// end of it. Each count records it whole, as a count records a send
