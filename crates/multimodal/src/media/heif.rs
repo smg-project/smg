@@ -73,17 +73,17 @@ fn cap_nonzero_limit(current: u64, bound: u64) -> u64 {
     }
 }
 
-/// Applies `image::Limits` memory caps (and an optional `max_total_memory_cap` backstop) to a
+/// Applies `image::Limits` memory caps (and an optional `decode_budget_cap` backstop) to a
 /// [`HeifContext`]'s [`SecurityLimits`].
 ///
 /// Output dimension limits (`max_image_width` / `max_image_height`) are checked separately on
 /// post-transformation output dimensions via [`Limits::check_dimensions`]; `libheif`'s
 /// `max_image_size_pixels` guards pre-crop coded planes (e.g., an HEVC 64×64 coded frame
-/// cropped via `clap` to 8×8) and is bounded only by `max_alloc`.
+/// cropped via `clap` to 8×8) and is bounded by `max_alloc` and any `decode_budget_cap`.
 fn apply_security_limits(
     context: &mut HeifContext<'_>,
     limits: &Limits,
-    max_total_memory_cap: Option<u64>,
+    decode_budget_cap: Option<u64>,
 ) -> ImageResult<()> {
     let mut security = SecurityLimits::default();
     if let Some(max_alloc) = limits.max_alloc {
@@ -97,8 +97,14 @@ fn apply_security_limits(
             max_alloc,
         ));
     }
-    if let Some(cap) = max_total_memory_cap {
+    if let Some(cap) = decode_budget_cap {
         security.set_max_total_memory(cap_nonzero_limit(security.max_total_memory(), cap));
+        // `max_total_memory` only tracks libheif's `MemoryHandle` planes, and the codec plugin
+        // allocates its decoded picture before copying into one. Each decoded pixel takes at least
+        // one tracked byte, so an item (or grid tile) larger than `cap` pixels would fail anyway;
+        // capping `max_image_size_pixels` refuses it at `ispe`/coded-size checks before decoding.
+        security
+            .set_max_image_size_pixels(cap_nonzero_limit(security.max_image_size_pixels(), cap));
     }
     context.set_security_limits(&security).map_err(heif_error)
 }
@@ -271,9 +277,10 @@ fn item_transform_peak(item: HeifItemLayout, embedded_alpha: bool) -> (usize, us
 ///    step `out` or final `libheif` output plane).
 /// 4. Pooled row copy after `LibHeif::decode` releases its source and intermediate images.
 ///
-/// In addition, [`decode_into_pool_with_limits`] enforces this estimate as a hard
-/// `SecurityLimits::max_total_memory` backstop so unmodeled derived-image layouts (such as a
-/// small grid referencing an oversized tile) cannot allocate beyond the reserved budget.
+/// In addition, [`decode_into_pool_with_limits`] enforces this estimate as a decode-time
+/// backstop on both `SecurityLimits::max_image_size_pixels` (refusing oversized items or grid
+/// tiles at `ispe`/coded-size checks before the codec allocates) and
+/// `SecurityLimits::max_total_memory` (capping `libheif`'s own tracked pixel planes).
 pub(super) fn estimate_peak_decode_bytes_for_layout(layout: HeifPeakLayout) -> usize {
     let primary = layout.primary;
     let (out_w, out_h) = primary.out_dims;
