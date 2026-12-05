@@ -7,7 +7,10 @@ use super::{
     super::overriding::{naming, spec, DECLINED},
     *,
 };
-use crate::{document::spec::Override, service::protocol::frame_ranges::MAX_NAMED_PROFILE};
+use crate::{
+    document::spec::{Bounds, Override},
+    service::protocol::frame_ranges::MAX_NAMED_PROFILE,
+};
 
 /// A host whose one binding lets a request name its profile. `first`, the
 /// binding's own, takes the first worker of the list, and `turns` the next
@@ -274,5 +277,88 @@ async fn the_frame_of_a_request_that_names_its_profile_states_no_heads_place() {
     }
     for name in ["", plain, prefix] {
         assert_eq!(places(plain, &keyed, name), [text], "{name}: the value");
+    }
+}
+
+/// [`rings_allowed`]'s two profiles under two bindings told apart by a
+/// prompt's size. Prompts of 32 token ids or more are the first binding's,
+/// whose own profile is `long`, and every other request is the second's,
+/// under `short`. Both let a request name its profile.
+fn two_rings_allowed(long: &str, short: &str) -> PolicySpec {
+    let mut document = rings_allowed(short);
+    let mut first = document.bindings[0].clone();
+    first.profile = Some(long.to_owned());
+    first.matcher.prompt_tokens = Some(Bounds {
+        min: Some(32),
+        max: None,
+    });
+    document.bindings.insert(0, first);
+    document
+}
+
+/// A frame's places are asked by its request's own binding where the
+/// request names its profile too, under a document whose two bindings read
+/// a hash ring by two rules for one model. The case's request is short:
+/// the prefix ring's binding takes it with the plain ring on the long
+/// prompts, and the plain ring's binding with the prefix ring there. Under
+/// the prefix ring's binding its frame states the value's place as a head,
+/// and none where it names a profile: its heads are cut by the document in
+/// force. Under the plain ring's binding its frame states the value's own
+/// place, named or not. Asked of the model's first profile that reads a
+/// ring, the named request's head would cross as a value's place with the
+/// plain ring first, and its value's place would be dropped with the
+/// prefix ring first.
+#[tokio::test(start_paused = true)]
+async fn a_named_requests_frame_is_asked_by_its_own_binding_under_two_ring_rules() {
+    // A window of six: no ask of the case is answered.
+    let mut peer = Peer::speaking(6, 3);
+    peer.read_hello().await;
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let tokens: Vec<u32> = (0..24).collect();
+    let text = "conv-1".len() as u64;
+    let (prefix, plain) = ("prefix_hash", "consistent_hashing");
+    let mut asks = 0_u8;
+    for (long, short) in [(plain, prefix), (prefix, plain)] {
+        // A gateway's catalog: it lends its ring, asks by the placing
+        // calls, which key by the request's binding, and names profiles.
+        let catalog = StageRegistry::builtin()
+            .lending_rings()
+            .asking_by_placing_calls()
+            .naming_profiles();
+        let spec = AppliedSpec::validate_in(&two_rings_allowed(long, short), &catalog, &[]);
+        let host = Host::of(
+            InProcess::new(spec.expect("the document validates")),
+            3,
+            &peer,
+        );
+        // The frame's places for the short request that names `name`. Each
+        // ask goes under an id of its own: an earlier one's stays taken.
+        let mut places = |name: &str| {
+            asks += 1;
+            let id = char::from(asks).to_string();
+            let ring: &dyn LentRing = &ByLength;
+            let request = PlaceRequest {
+                request_id: Some(&id),
+                prompt: Prompt {
+                    tokens: Some(&tokens),
+                    ..Prompt::NONE
+                },
+                headers: &keyed,
+                ring: Some(ring),
+                ..host.request()
+            };
+            let sent = frame_naming(&host, &mut peer, &request, name.as_bytes());
+            sent.facts.expect("the request's facts").ring_positions
+        };
+        if short == prefix {
+            assert_eq!(places(""), [2_000 + text], "{long}: the key's head");
+            for name in [plain, prefix] {
+                assert!(places(name).is_empty(), "{long}: {name}: no head");
+            }
+        } else {
+            for name in ["", plain, prefix] {
+                assert_eq!(places(name), [text], "{long}: {name}: the value");
+            }
+        }
     }
 }

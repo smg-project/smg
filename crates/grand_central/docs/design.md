@@ -180,8 +180,9 @@ pub struct PolicySpec {
     pub profiles: BTreeMap<String, ProfileSpec>, // the profiles (required, as `apiVersion` is)
     pub plans: PlansSpec,                        // rules of the prefill-decode plan
     pub bindings: Vec<BindingSpec>,              // in order; the first match wins; an empty
-                                                 // list binds a lone profile to everything
-                                                 // and is refused beside several profiles
+                                                 // list binds a lone profile under the `single`
+                                                 // plan alone, and is refused beside several
+                                                 // profiles
     pub explain: ExplainSpec,                    // which decisions are kept to be explained:
                                                  // every Nth
 }
@@ -2697,8 +2698,12 @@ pub trait RequestMaker {
     fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w>; // builds the request
     fn shadow_ring<'w>(&'w self, spec: &'w AppliedSpec, shadow: u16) -> Option<(&'w dyn LentRing, &'w [u64])>; // the ring it lends its binding's shadow profile and its places on it, by that profile's word
     fn plain(&self) -> Option<Plain>;                 // what a plain request states, if it is plain
+    fn states_session_key(&self, spec: &AppliedSpec) -> bool; // whether it states a value for its sessions rule's key, asked ahead of its making; `true` from a maker that does not say
+    fn states_client_key(&self, spec: &AppliedSpec) -> bool; // whether it states a client's value, which a hash ring places it by where it states no session's key; `true` from a maker that does not say
     fn prompt_chars(&self) -> u32;                    // the length of its text in characters, asked for a plain request's lease
     fn prompt_bytes(&self) -> u32;                    // the same length in bytes
+    fn request_id<'w>(&'w self, spec: &'w AppliedSpec) -> &'w [u8]; // the request's id, asked under a document that keeps a sample, for a plain request one pick decided
+    fn explain_id(&self) -> &[u8];                    // its host's name for a request that states no id of its own: a kept decision is found by it
     fn session_counted_under(&self) -> SessionCountedUnder; // where a worker object counts its session key's requests
     fn loads(&self) -> Option<&Arc<LoadSnapshot>>;    // a request's snapshot of the host's own; without one the engine reads its own
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>>; // the prompt's entry in the host's token tree or placement map, where the host lends one
@@ -5257,7 +5262,11 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 
 ### What is missing, part by part
 
-- Bindings by a fact of the request: its prompt size, its estimated uncached tokens, tenant, priority or a header (`match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority`, `match.header`): built where the profiles one model's requests can be decided or asked by read a hash ring by one rule, a prompt's heads at one depth or the routing key, no second profile that reads a ring stands unnamed by every binding and by every request, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
+- Bindings by a fact of the request: its prompt size, its estimated uncached tokens, tenant, priority or a header (`match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority`, `match.header`): built where no second profile that reads a ring stands unnamed by every binding and by every request, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
+  two bindings one model's requests can take may read a hash ring by two rules, a prompt's heads at two depths or its heads beside the routing key, and so may a binding's shadow and a profile a request names, under a host whose requests are stated the places of their own binding's profile: one that lends no ring, one that asks by the placing calls, as an SMG gateway does, and a controller, whose frame states one list by its own binding's profile;
+  what makes such a request asks its places on a lent ring of the request's own binding, a gateway keeps a frame's places and a controller reads them by that binding too, and a shadow of another rule than its live profile is lent no ring;
+  a frame states the one list its own binding's word reads, the routing key's own place or the places of the prompt's heads;
+  under a host that lends its ring and makes its own requests the profiles one model's requests can be decided or asked by read a hash ring by one rule, and in every host so do the two sides of one `pd-pair` or `epd` binding and a canary beside its binding's own profile;
   a match by the estimate (`match.uncached_tokens`) is built on a `single` binding, in a host that asks by the placing calls, off the model's index of cache events alone, and is refused under `pd-pair` and `epd`, beside an admission that holds requests, beside `override: allowed` and through a served controller, whose frames carry no estimate;
   built under the `pd-pair` plan and the `epd` plan too, by any other of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, no side of the plan reads who holds a prompt, and a side reads a hash ring only where its binding names no canary;
   two bindings of either plan may name a decode profile each, beside a canary too, two `epd` bindings may name an encode profile each, and a binding of either plan may say `override: allowed`, a `pd-pair` binding beside a pair's canary too;

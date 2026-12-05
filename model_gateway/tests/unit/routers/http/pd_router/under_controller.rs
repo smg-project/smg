@@ -1476,3 +1476,119 @@ async fn a_pair_its_controller_holds_waits_for_its_turn_and_is_placed() {
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
 }
+
+/// A pair is charged once in a limit its controller counts: at its first
+/// ask. The controller's spec picks a pair's decode behind its prefill
+/// ([`later_decode`]), under one limit of its admission's requests in
+/// `enforce` with room for far more pairs than the case asks. The pair
+/// route then asks its controller twice for one pair: for the pair, and for
+/// its decode again behind the prefill's send. The controller's admin page
+/// tells what the limit passed ([`limit_counted`]).
+///
+/// Each ask for a pair is counted there once, whether its answer comes in
+/// time or late, so the count stands between the pairs the controller
+/// placed and the pairs the case asked for. The decode's call, which the
+/// controller answers with the decode it counts the request on, moves the
+/// count nowhere. A whole chat through the route is one request more.
+///
+/// A selection whose answer came late is the gateway's own, and a call that
+/// issued nothing leaves its decode as first decided: both are passed over,
+/// and the next pair asked.
+#[tokio::test]
+async fn a_pair_is_charged_once_in_a_limit_its_controller_counts() {
+    use crate::{
+        app_context::worker_follower_tests::limit_counted,
+        routers::common::placement::hold::limited_spec,
+    };
+
+    let limits = json!([{ "by": "admission", "requests_per_minute": 64, "mode": "enforce" }]);
+    let document = limited_spec(later_decode(), limits);
+    let (controller, [address, control], _file) = controller_holding(&document).await;
+    let admin = controller.addresses().admin;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (prefill, _) = spawn_recording_stub("{}").await;
+        let (decode, _) = spawn_recording_stub("{}").await;
+        tell_worker(&holder, &store, &prefill, Role::Prefill);
+        let decode_row = tell(&holder, &store, facts(&decode, Role::Decode));
+        let (app, router) = gateway_following(address).await;
+        later_in_force(&app).await;
+        let record = ControllersRecord::of(&store, &holder, gateway_at(control).await);
+        let read = || (record.on_file(), record.counts(decode_row));
+        let asking = asking(&router);
+        let pairs = || router.pd_pairs(MODEL);
+        let ask = |first: &Placed| {
+            let inputs = PlacementInputs::default();
+            PDRouter::ask_decode_again(
+                &asking,
+                router.decode_call(MODEL, &pairs, inputs),
+                None,
+                first,
+            )
+        };
+
+        let start = limit_counted(admin, "passed").await;
+        // The pairs the case asked for, and those the controller placed.
+        let (mut asked, mut placed) = (0, 0);
+        let charged = tokio::time::timeout(WITHIN, async {
+            loop {
+                until("the controller's file to stand empty", || read() == (0, 0)).await;
+                asked += 1;
+                let Some((_, guards)) = controllers_pair(&router).await else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                };
+                placed += 1;
+                let first = limit_counted(admin, "passed").await;
+                assert!(
+                    (start + placed..=start + asked).contains(&first),
+                    "each pair is charged once: {first} of {placed} placed and {asked} asked"
+                );
+                let _sent = guards.prefill.sent();
+                let wait = guards.decode.asked(&ask);
+                let answer = wait.expect("the decode stands chosen").await;
+                if read() != (1, 1) {
+                    continue;
+                }
+                // The controller issued the decode by the call.
+                let behind = limit_counted(admin, "passed").await;
+                assert_eq!(behind, first, "the decode's call is charged nowhere");
+                drop(answer);
+                break behind;
+            }
+        });
+        let behind = charged.await;
+        let behind = behind.expect("the controller answers a pair's decode call");
+        until("the pair's end to leave the controller's file", || {
+            read() == (0, 0)
+        })
+        .await;
+
+        // A whole chat asks for its pair and for its decode again: one
+        // request more, whoever decided it.
+        assert_eq!(one_chat(&router).await, StatusCode::OK);
+        let counted = tokio::time::timeout(WITHIN, async {
+            loop {
+                let counted = limit_counted(admin, "passed").await;
+                if counted > behind {
+                    break counted;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let counted = counted.await.expect("the chat's pair is charged");
+        assert_eq!(counted, behind + 1, "a chat is one request");
+        assert!(stands(&app), "the session stood throughout");
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}

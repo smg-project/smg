@@ -4710,8 +4710,14 @@ async fn a_gateway_holds_no_object_of_another_gateways_worker_and_says_no_veto_o
 /// ([`placement::hold::limited_spec`]): `amount` of `unit` a minute by
 /// admission, in `enforce`.
 pub(crate) fn limited_to(unit: &str, amount: u32) -> PolicySpec {
+    limited_by("admission", unit, amount)
+}
+
+/// [`limited_to`], whose limit counts by `by`: `admission` keeps one budget
+/// for every request, and `tenant` one for each tenant.
+fn limited_by(by: &str, unit: &str, amount: u32) -> PolicySpec {
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
-    let limits = serde_json::json!([{ "by": "admission", unit: amount, "mode": "enforce" }]);
+    let limits = serde_json::json!([{ "by": by, unit: amount, "mode": "enforce" }]);
     placement::hold::limited_spec(document, limits)
 }
 
@@ -4731,16 +4737,40 @@ pub(crate) fn counted_here(app: &AppContext, result: &str) -> Option<u64> {
     Some(count.parse().expect("a count"))
 }
 
+/// The requests that the one limit of a controller's admission `batch`
+/// answered `result`, as the controller's admin page tells the series its
+/// engine keeps: `admin` is that listener. Zero while the page holds no such
+/// row. The controller counts each request it judges, whether its answer
+/// reaches the gateway in time or late.
+pub(crate) async fn limit_counted(admin: SocketAddr, result: &str) -> u64 {
+    use crate::server::http_client_builder;
+
+    let client = http_client_builder().no_proxy().build();
+    let page = client
+        .expect("a client")
+        .get(format!("http://{admin}/metrics"));
+    let page = page.send().await.expect("the admin listener answers");
+    let page = page.text().await.expect("the page's text");
+    let row = format!(
+        r#"smg_policy_admission_limit_requests_total{{admission="batch",limit="0",result="{result}"}} "#
+    );
+    let count = page.lines().find_map(|line| line.strip_prefix(&row));
+    count.map_or(0, |count| count.parse().expect("a count"))
+}
+
+/// What a refusal says: its status, its code and its `Retry-After`.
+pub(crate) type Refusal = (StatusCode, String, Option<String>);
+
 /// What one `/generate` request of [`MODEL`] through the gateway's regular
 /// HTTP router is answered: its status, the code of a refusal, and its
-/// `Retry-After`.
-async fn generate_read(router: &Router) -> (StatusCode, String, Option<String>) {
+/// `Retry-After`. The request is `caller`'s, or states no caller.
+async fn generate_read_as(router: &Router, caller: Option<&RouteRequestMeta>) -> Refusal {
     use crate::routers::error::extract_error_code_from_response;
 
     let request: GenerateRequest =
         serde_json::from_value(serde_json::json!({ "text": "hello", "model": MODEL }))
             .expect("a generate request");
-    let route = router.route_typed_request(None, None, request, "/generate", MODEL);
+    let route = router.route_typed_request(None, caller, request, "/generate", MODEL);
     let answer = route.await;
     let code = extract_error_code_from_response(&answer).to_owned();
     let hint = answer.headers().get(http::header::RETRY_AFTER);
@@ -4748,29 +4778,68 @@ async fn generate_read(router: &Router) -> (StatusCode, String, Option<String>) 
     (answer.status(), code, hint)
 }
 
-/// A limit its controller counts refuses a single request of the regular
-/// HTTP router. The controller's spec takes three requests a minute by
-/// admission, in `enforce`, and the controller charges every ask of the
-/// gateway. So its answers place three requests at the most, and an ask
-/// behind its budget is refused: the request is answered the limit's 429
-/// under the limit's own code, with the seconds until the limit has room as
-/// its `Retry-After`, and it is sent to nobody.
+/// Asks `/generate` requests of `caller` ([`generate_read_as`]) until the
+/// gateway's controller refuses one, [`WITHIN`] at most. Answers that
+/// refusal and how many requests were answered ahead of it.
 ///
 /// The gateway's own engine counts what it decides alone, a request whose
 /// answer came behind the wait, against a budget of its own. That is no
 /// fault. The worker answers such a request, or that engine refuses it and
-/// counts the refusal ([`counted_here`]): the case passes it over, waits a
+/// counts the refusal ([`counted_here`]): the loop passes it over, waits a
 /// moment and asks on, since a request that asks nobody never waits. So the
-/// refusal the case reads moved no count of the gateway's own engine: it is
+/// refusal this answers moved no count of the gateway's own engine: it is
 /// the controller's. A wait that runs out says its counts.
-#[tokio::test]
-async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_hint() {
-    const BUDGET: u32 = 3;
-    let file = tempfile::NamedTempFile::new().expect("a spec file");
+async fn generated_until_refused(
+    router: &Router,
+    app: &AppContext,
+    caller: Option<&RouteRequestMeta>,
+) -> (Refusal, u64) {
+    let (mut answered, mut passed_over): (u64, u32) = (0, 0);
+    let asked = async {
+        loop {
+            let refused_here = counted_here(app, "refused");
+            match generate_read_as(router, caller).await {
+                (StatusCode::OK, ..) => answered += 1,
+                // Decided here behind the wait, and refused by this
+                // engine's own budget.
+                _ if counted_here(app, "refused") != refused_here => {
+                    passed_over += 1;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                refusal => break refusal,
+            }
+        }
+    };
+    let refusal = tokio::time::timeout(WITHIN, asked).await;
+    let refusal = refusal.unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for the limit's refusal: {answered} answered, \
+             {passed_over} refused here"
+        )
+    });
+    (refusal, answered)
+}
+
+/// The 429 of a limit's refusal, read for its code and its hint: the
+/// seconds until the limit has room, a minute at the most.
+pub(crate) fn limits_refusal((status, code, hint): Refusal) {
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(code, placement::POLICY_RATE_LIMIT_CODE);
+    let secs = hint.expect("a hint").parse::<u16>();
+    let secs = secs.expect("whole seconds");
+    assert!((1..=60).contains(&secs), "{secs}");
+}
+
+/// A controller that holds `spec`, bound and not served yet, with the
+/// addresses of its gateway scope and of its admin listener, and the file
+/// its spec stands in: a case keeps the file for the controller's time.
+async fn controller_limiting(
+    spec: &PolicySpec,
+) -> (Controller, [SocketAddr; 2], tempfile::NamedTempFile) {
     // The file's reader takes JSON as it takes YAML.
-    let spec = limited_to("requests_per_minute", BUDGET);
-    let spec = serde_json::to_vec(&spec).expect("the spec's text");
-    std::fs::write(file.path(), spec).expect("the spec is written");
+    let written = serde_json::to_vec(spec).expect("the spec's text");
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), written).expect("the spec is written");
     let mut controller = Controller::bind(controller_config())
         .await
         .expect("the controller binds");
@@ -4781,10 +4850,48 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
         .spec_file(file.path())
         .await
         .expect("the controller takes a limit in enforce");
-    let address = controller
-        .addresses()
-        .of(Scope::Gateway)
-        .expect("the gateway scope is mounted");
+    let addresses = controller.addresses();
+    let gateway = addresses.of(Scope::Gateway);
+    let gateway = gateway.expect("the gateway scope is mounted");
+    (controller, [gateway, addresses.admin], file)
+}
+
+/// A gateway that follows the worker at `url` under the controller at
+/// `address`, once its own engine runs the spec that controller pushed,
+/// with its regular HTTP router. The pushed spec runs under the number
+/// behind the one this gateway's own flags mean, where the gateway's check
+/// took it.
+async fn gateway_under_the_limit(address: SocketAddr, url: &str) -> (Arc<AppContext>, Router) {
+    let flags = RouterConfig {
+        grand_central: true,
+        ..RouterConfig::default()
+    };
+    let alone = AppContext::from_config(flags, 60, None, None)
+        .await
+        .expect("a gateway of its own flags starts");
+    let own_number = in_force(&alone).0;
+    let app = gateway_following(address, url).await;
+    until("the controller's spec in force", || {
+        in_force(&app).0 == own_number + 1
+    })
+    .await;
+    let router = Router::new(&app).await.expect("the HTTP router");
+    (app, router)
+}
+
+/// A limit its controller counts refuses a single request of the regular
+/// HTTP router. The controller's spec takes three requests a minute by
+/// admission, in `enforce`, and the controller charges every ask of the
+/// gateway. So its answers place three requests at the most, and an ask
+/// behind its budget is refused: the request is answered the limit's 429
+/// under the limit's own code, with the seconds until the limit has room as
+/// its `Retry-After`, and it is sent to nobody. The refusal the case reads
+/// is the controller's ([`generated_until_refused`]).
+#[tokio::test]
+async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_hint() {
+    const BUDGET: u32 = 3;
+    let spec = limited_to("requests_per_minute", BUDGET);
+    let (controller, [address, _], _file) = controller_limiting(&spec).await;
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
@@ -4794,57 +4901,15 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-        // The number of the spec this gateway's own flags mean: the pushed
-        // spec runs under the next, where the gateway's check took it.
-        let flags = RouterConfig {
-            grand_central: true,
-            ..RouterConfig::default()
-        };
-        let alone = AppContext::from_config(flags, 60, None, None)
-            .await
-            .expect("a gateway of its own flags starts");
-        let own_number = in_force(&alone).0;
-
         let (url, sent) = counting_worker().await;
         tell(&store, &holder, &url, Role::Single, MODEL);
-        let app = gateway_following(address, &url).await;
-        until("the controller's spec in force", || {
-            in_force(&app).0 == own_number + 1
-        })
-        .await;
-        let router = Router::new(&app).await.expect("the HTTP router");
+        let (app, router) = gateway_under_the_limit(address, &url).await;
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let _recording = metrics::set_default_local_recorder(&recorder);
         let series = recorder.handle();
 
-        let (mut answered, mut passed_over): (u64, u32) = (0, 0);
-        let asked = async {
-            loop {
-                let refused_here = counted_here(&app, "refused");
-                match generate_read(&router).await {
-                    (StatusCode::OK, ..) => answered += 1,
-                    // Decided here behind the wait, and refused by this
-                    // engine's own budget.
-                    _ if counted_here(&app, "refused") != refused_here => {
-                        passed_over += 1;
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                    refusal => break refusal,
-                }
-            }
-        };
-        let refusal = tokio::time::timeout(WITHIN, asked).await;
-        let (status, code, hint) = refusal.unwrap_or_else(|_| {
-            panic!(
-                "timed out waiting for the limit's refusal: {answered} answered, \
-                 {passed_over} refused here"
-            )
-        });
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(code, placement::POLICY_RATE_LIMIT_CODE);
-        let secs = hint.expect("a hint").parse::<u16>();
-        let secs = secs.expect("whole seconds");
-        assert!((1..=60).contains(&secs), "{secs}");
+        let (refusal, answered) = generated_until_refused(&router, &app, None).await;
+        limits_refusal(refusal);
 
         // The controller passed its budget and no ask more, and the worker
         // was sent the requests that were answered and no other.
@@ -4857,6 +4922,90 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
         assert!(by_controller <= budget, "and no ask more: {by_controller}");
         let reached = u64::try_from(sent.load(Ordering::SeqCst)).ok();
         assert_eq!(reached, Some(answered), "a refused request is sent nowhere");
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A limit by tenant its controller counts refuses the tenant over it, and
+/// that tenant alone. The controller's spec takes three requests a minute
+/// for each tenant, in `enforce`, and under such a spec the gateway states
+/// each request's tenant in its ask. So the controller counts one tenant's
+/// requests together: an ask behind that tenant's budget is answered the
+/// limit's 429 ([`generated_until_refused`]). The controller's admin page
+/// then counts that budget as passed and no ask more, and the refused
+/// request is sent to nobody. Another tenant's request is answered behind
+/// it: its budget is its own.
+///
+/// A request whose route hands no caller states no tenant. It passes the
+/// limit uncounted, and the controller's admin page counts it under
+/// `no-tenant` ([`limit_counted`]). A gateway that stated no tenant would
+/// have every request pass so, and its controller would refuse nobody.
+#[tokio::test]
+async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alone() {
+    const BUDGET: u32 = 3;
+    let spec = limited_by("tenant", "requests_per_minute", BUDGET);
+    let (controller, [address, admin], _file) = controller_limiting(&spec).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, sent) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let (app, router) = gateway_under_the_limit(address, &url).await;
+        let acme = RouteRequestMeta::new(TenantKey::new("auth:acme"));
+        let other = RouteRequestMeta::new(TenantKey::new("auth:other"));
+
+        // One tenant's requests, until its controller refuses one. The
+        // controller decides a stream's asks in order, so it has counted
+        // every ask of that tenant by then: it passed the tenant's budget
+        // and no ask more. The worker was sent the requests that were
+        // answered and no other.
+        let (refusal, answered) = generated_until_refused(&router, &app, Some(&acme)).await;
+        limits_refusal(refusal);
+        let budget = u64::from(BUDGET);
+        assert!(
+            answered >= budget,
+            "the controller passed the tenant's budget: {answered}"
+        );
+        assert_eq!(
+            limit_counted(admin, "passed").await,
+            budget,
+            "the controller passed the tenant's budget and no ask more"
+        );
+        let reached = u64::try_from(sent.load(Ordering::SeqCst)).ok();
+        assert_eq!(reached, Some(answered), "a refused request is sent nowhere");
+        assert_ne!(
+            limit_counted(admin, "refused").await,
+            0,
+            "the controller refused"
+        );
+
+        // Another tenant's budget is its own, and a request of no tenant
+        // passes uncounted: each is answered behind the first tenant's
+        // refusal, whoever decided it.
+        assert_eq!(generate_as(&router, Some(&other)).await, StatusCode::OK);
+        assert_eq!(limit_counted(admin, "no-tenant").await, 0, "a tenant each");
+        assert_eq!(generate_as(&router, None).await, StatusCode::OK);
+        let uncounted = tokio::time::timeout(WITHIN, async {
+            loop {
+                let uncounted = limit_counted(admin, "no-tenant").await;
+                if uncounted != 0 {
+                    break uncounted;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let uncounted = uncounted.await;
+        let uncounted = uncounted.expect("the controller counts a request of no tenant");
+        assert_eq!(uncounted, 1, "one request stated no tenant");
 
         stop.send(()).expect("the controller still serves");
     };

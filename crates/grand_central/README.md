@@ -29,7 +29,7 @@ profiles:
 
 A *profile* is one way to choose a worker.
 A *binding* says which models use a profile.
-This spec has no bindings, so every model uses its one profile.
+This spec has no bindings, so its one profile serves every request that takes one worker, whatever its model.
 [Write a policy spec](docs/write-a-spec.md) covers the file's shape, its bindings and how to check a spec before it runs.
 
 ## How a decision works
@@ -184,6 +184,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 [The controller's wire test](tests/controller_cases/decisions.rs) shows registration and the decision stream end to end.
 The service page lists every [flag](docs/service.md#start-the-service) and every [call](docs/service.md#a-gateway-that-calls-the-service).
+[What breaks when a part fails](docs/what-breaks-when-a-part-fails.md) says what happens to requests when a controller, a gateway or a worker fails, and what to do.
 
 ## Presets
 
@@ -233,6 +234,7 @@ It still calls the policy spec "the policy document".
 [The reference tables](docs/reference-tables.md) list the built-in stages, the controller's flags and limits, the gateway's answers and the refusal names.
 
 - [The policy spec](docs/policy-spec.md): its fields, [bindings](docs/policy-spec.md#bindings) and [plans](docs/policy-spec.md#plans)
+- [The spec field reference](docs/spec-field-reference.md): every field of a spec in tables, with its type, bounds and default
 - [Prefill and decode pairs](docs/policy-spec.md#prefill-and-decode) and [encode with a pair](docs/policy-spec.md#encode-with-a-pair)
 - [Prefill-decode and encode](docs/prefill-decode-and-encode.md): the three plans, how a pair is picked and how strictly it must match, with a worked example
 - [Overload](docs/policy-spec.md#overload), [sessions](docs/policy-spec.md#sessions), [a request's key](docs/policy-spec.md#the-requests-key), [shadows](docs/policy-spec.md#a-shadow-profile), [canaries](docs/policy-spec.md#a-canary-profile) and [reserved fields](docs/policy-spec.md#reserved-fields)
@@ -262,7 +264,9 @@ It still calls the policy spec "the policy document".
 
 - A match on a prompt size, estimated uncached tokens, a header, a tenant or a priority beside a target source in a routing key.
 
-- Such a match beside a second `consistent-hash` profile of another rule for one model's requests.
+- Such a match beside a second `consistent-hash` profile of another rule for one model's requests, in a host that lends its ring and makes its own requests.
+
+- Such a match beside two sides of one `pd-pair` or `epd` binding with `consistent-hash` of two rules.
 
 - Such a match beside a second `consistent-hash` profile that no binding names, in a spec where no binding says `override: allowed`.
 

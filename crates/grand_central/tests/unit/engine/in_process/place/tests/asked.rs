@@ -2138,6 +2138,203 @@ async fn a_pairs_frame_states_the_one_list_its_two_sides_read() {
     assert!(sent.is_empty(), "two lists cross in no frame");
 }
 
+/// A frame states its places by the rule of its request's own binding,
+/// under a document whose two bindings read a hash ring by two rules for
+/// one model. `ring` places a routing value by its own text, and `near`
+/// places by a head of sixteen tokens. Prompts of 32 token ids or more are
+/// the first binding's and every other request is the second's, with
+/// `ring` on the long prompts and then on the short ones. The frame of
+/// `ring`'s request states the one place its lender answers for the
+/// value's text, and none where it bears no value. The frame of `near`'s
+/// request states its heads' places as its host's own request states
+/// them: the value's as a head, else its prompt's. The host's own request
+/// is made by the request's own binding, and its frame is asked the same
+/// word. Made by the model's first profile that reads a ring, `near`'s
+/// request would state a value's place under `ring` first, and `ring`'s
+/// a head's under `near` first.
+#[tokio::test(start_paused = true)]
+async fn the_frame_states_a_place_by_the_rule_of_its_requests_own_binding() {
+    // A window of eight: no ask of the case is answered.
+    let mut peer = Peer::new(8);
+    peer.read_hello().await;
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let tokens: Vec<u32> = (0..64).collect();
+    let text = "conv-1".len() as u64;
+    let mut asks = 0_u8;
+    for (long, short) in [("ring", "near"), ("near", "ring")] {
+        let by_header = r#""routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#;
+        let document = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{
+                  "near":{{"score":[{{"consistent-hash":{{"prefix_tokens":16}}}}],
+                          "pick":"best"}},
+                  "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}}}},
+                "bindings":[
+                  {{"match":{{"model":"*","prompt_tokens":{{"min":32}}}},"profile":"{long}",
+                    {by_header}}},
+                  {{"match":{{"model":"*"}},"profile":"{short}",{by_header}}}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&document).expect("a well-formed document");
+        // A gateway's catalog: it lends its ring and asks by the placing
+        // calls.
+        let catalog = StageRegistry::builtin()
+            .lending_rings()
+            .asking_by_placing_calls();
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+        let host = Host::of(
+            InProcess::new(spec.expect("the document validates")),
+            3,
+            &peer,
+        );
+        // The places the host's own request of `ids` states, then its
+        // frame's. Each ask goes under an id of its own: an earlier one's
+        // stays taken.
+        let mut places = |ids: &[u32], headers: &dyn HeaderRead| {
+            asks += 1;
+            let id = char::from(asks).to_string();
+            let ring: &dyn LentRing = &ByLength;
+            let request = PlaceRequest {
+                request_id: Some(&id),
+                prompt: Prompt {
+                    tokens: Some(ids),
+                    ..Prompt::NONE
+                },
+                headers,
+                ring: Some(ring),
+                ..host.request()
+            };
+            let made = Made::new(host.engine, &request, &[]);
+            let own = made.make(host.engine.standing_spec()).facts;
+            let own = own.ring_positions.to_vec();
+            let sent = host.frame(&mut peer, &request);
+            let sent = sent.facts.expect("the request's facts").ring_positions;
+            (own, sent)
+        };
+        // `ring`'s prompt and `near`'s: the long one is the first binding's.
+        let (by_key, by_head) = if long == "ring" {
+            (&tokens[..], &tokens[..24])
+        } else {
+            (&tokens[..24], &tokens[..])
+        };
+        assert_eq!(places(by_key, &keyed), (vec![text], vec![text]), "{long}");
+        assert_eq!(places(by_key, &()), (Vec::new(), Vec::new()), "{long}");
+        let head = vec![2_000 + text];
+        let stated = (head.clone(), head);
+        assert_eq!(places(by_head, &keyed), stated, "{long}: the value's head");
+        let (heads, sent) = places(by_head, &());
+        assert!(!heads.is_empty(), "{long}: its own request reads its heads");
+        assert_eq!(sent, heads, "{long}: the heads' places cross as stated");
+    }
+}
+
+/// Each frame states the heads its request's own binding cuts, under a
+/// document whose two bindings place by a prompt's heads at two depths for
+/// one model: `near` by a head of sixteen tokens and `far` by one of
+/// thirty-two. Prompts of 48 token ids or more are the first binding's and
+/// every other request is the second's, with `far` on the long prompts and
+/// then on the short ones. Both prompts hold more than either depth and
+/// begin alike, so each rule cuts them one list: the list a document of
+/// that one profile states. A frame states the list of its own binding's
+/// rule, as its host's own request does. Made by the model's first profile
+/// that reads a ring, both frames would state the first binding's list,
+/// and a controller that decides each by its own binding would walk its
+/// ring from another rule's place.
+#[tokio::test(start_paused = true)]
+async fn each_frame_states_the_heads_its_own_bindings_rule_cuts() {
+    // A window of four: no ask of the case is answered.
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let tokens: Vec<u32> = (0..64).collect();
+    let near = r#""near":{"score":[{"consistent-hash":{"prefix_tokens":16}}],"pick":"best"}"#;
+    let far = r#""far":{"score":[{"consistent-hash":{"prefix_tokens":32}}],"pick":"best"}"#;
+    // An engine over `profiles` and `bindings`, under a gateway's catalog:
+    // it lends its ring and asks by the placing calls.
+    let engine_under = |profiles: &str, bindings: &str| {
+        let document = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{{profiles}}},"bindings":[{bindings}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&document).expect("a well-formed document");
+        let catalog = StageRegistry::builtin()
+            .lending_rings()
+            .asking_by_placing_calls();
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+        InProcess::new(spec.expect("the document validates"))
+    };
+    let mut asks = 0_u8;
+    // The places the host's own request of `ids` states, then its frame's
+    // where one is asked. Each ask goes under an id of its own: an earlier
+    // one's stays taken.
+    let mut places = |host: &Host, ids: &[u32], framed: Option<&mut Peer>| {
+        asks += 1;
+        let id = char::from(asks).to_string();
+        let ring: &dyn LentRing = &ByLength;
+        let request = PlaceRequest {
+            request_id: Some(&id),
+            prompt: Prompt {
+                tokens: Some(ids),
+                ..Prompt::NONE
+            },
+            ring: Some(ring),
+            ..host.request()
+        };
+        let made = Made::new(host.engine, &request, &[]);
+        let own = made.make(host.engine.standing_spec()).facts;
+        let own = own.ring_positions.to_vec();
+        let sent = framed.map(|peer| {
+            let sent = host.frame(peer, &request);
+            sent.facts.expect("the request's facts").ring_positions
+        });
+        (own, sent)
+    };
+    // What each rule alone cuts of the long prompt, and of the short one.
+    let (long, short) = (&tokens[..], &tokens[..40]);
+    let all = |name: &str| format!(r#"{{"match":{{"model":"*"}},"profile":"{name}"}}"#);
+    let alone = Host::of(engine_under(near, &all("near")), 3, &peer);
+    let (by_near, _) = places(&alone, long, None);
+    assert_eq!(
+        places(&alone, short, None).0,
+        by_near,
+        "one head of sixteen"
+    );
+    let alone = Host::of(engine_under(far, &all("far")), 3, &peer);
+    let (by_far, _) = places(&alone, long, None);
+    assert_eq!(
+        places(&alone, short, None).0,
+        by_far,
+        "one head of thirty-two"
+    );
+    assert!(
+        !by_near.is_empty() && !by_far.is_empty(),
+        "each rule cuts a head"
+    );
+    assert_ne!(by_near, by_far, "two rules cut two lists");
+    for (first, second) in [("far", "near"), ("near", "far")] {
+        let bindings = format!(
+            r#"{{"match":{{"model":"*","prompt_tokens":{{"min":48}}}},"profile":"{first}"}},{}"#,
+            all(second)
+        );
+        let both = Host::of(engine_under(&format!("{near},{far}"), &bindings), 3, &peer);
+        let (of_long, of_short) = if first == "far" {
+            (&by_far, &by_near)
+        } else {
+            (&by_near, &by_far)
+        };
+        let stated = (of_long.clone(), Some(of_long.clone()));
+        assert_eq!(
+            places(&both, long, Some(&mut peer)),
+            stated,
+            "{first}: long"
+        );
+        let stated = (of_short.clone(), Some(of_short.clone()));
+        assert_eq!(
+            places(&both, short, Some(&mut peer)),
+            stated,
+            "{first}: short"
+        );
+    }
+}
+
 /// Nothing of a request that is not asked is made in the first half: no
 /// header is read for it, whatever its name, and the host's engine makes
 /// it once, in its own call. So it is while no session stands on the link,

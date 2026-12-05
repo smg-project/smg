@@ -666,8 +666,8 @@ fn upstream_of(
 }
 
 /// A registry's word of the spec in force, as a route reads it: under
-/// `limited` it says the spec limits tokens. No spec that validates states
-/// such a limit yet, so the word is set by hand.
+/// `limited` it says the spec limits tokens. A spec sets that word by an
+/// admission that is on and states such a limit; here it is set by hand.
 fn policies_of(limited: bool) -> PolicyRegistry {
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     if limited {
@@ -691,9 +691,26 @@ fn heard_relay<S>(
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
 {
+    relay_heard(upstream, route, mode, target, limited, false)
+}
+
+/// [`heard_relay`], where `asked` says that the route asked the stream's
+/// worker for its usage frame: the observer then keeps that frame from the
+/// client, as the one a route makes for such a stream does.
+fn relay_heard<S>(
+    upstream: S,
+    route: &'static str,
+    mode: ChunkMode,
+    target: Option<TenantUsageTarget>,
+    limited: bool,
+    asked: bool,
+) -> (Heard, Response)
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+{
     let (heard, guard, end) = heard_request();
     let policies = policies_of(limited);
-    let usage = StreamUsageObserver::for_readers(target, route, &end, policies.callers());
+    let usage = StreamUsageObserver::for_stream(target, route, &end, policies.callers(), asked);
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://127.0.0.1:1").build());
     let response = relay_streaming_body(
         upstream,
@@ -908,4 +925,112 @@ fn one_scan_of_a_stream_feeds_its_tenant_and_its_end() {
     ] {
         assert_has_line(&rendered, expected);
     }
+}
+
+/// The decode side's hook, telling `seen` each chunk it is handed: it
+/// passes every chunk on and ends the relay at the sentinel.
+fn telling_hook(seen: &Arc<std::sync::Mutex<Vec<Bytes>>>) -> ChunkMode {
+    let seen = Arc::clone(seen);
+    ChunkMode::Hook(Box::new(move |bytes: Bytes| {
+        seen.lock().expect("the hook's chunks").push(bytes.clone());
+        ChunkStep {
+            last: bytes.as_ref() == b"data: [DONE]\n\n",
+            rest: Vec::new(),
+            bytes,
+        }
+    }))
+}
+
+/// The route asked the worker for the stream's usage frame, and the client
+/// did not. The client's frames are the worker's chunks but that one, on
+/// the plain path and through the decode side's hook, which is never
+/// handed it. The frame's counts are stated on the request's end all the
+/// same, and the tenant's metrics record them.
+#[test]
+fn an_asked_usage_frame_is_kept_from_the_client_and_read_for_its_readers() {
+    let route = "/v1/chat/completions";
+    let wanted = [
+        Bytes::from_static(USAGE_STREAM[0]),
+        Bytes::from_static(USAGE_STREAM[2]),
+    ];
+    let rendered = rendered_by(async {
+        let target = TenantUsageTarget::new(Arc::from("team-asked"), "m", route, "chat");
+        let plain = upstream_of(&USAGE_STREAM);
+        let (heard, response) =
+            relay_heard(plain, route, ChunkMode::Plain, Some(target), true, true);
+        assert_eq!(frames_of(response.into_body()).await, wanted);
+        assert_eq!(end_heard(&heard).await, "completed Ok 200 in 7 out 9");
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // The upstream stays open behind the chunk the hook ends at.
+        let hooked = upstream_of(&USAGE_STREAM).chain(stream::pending());
+        let (heard, response) = relay_heard(hooked, route, telling_hook(&seen), None, true, true);
+        assert_eq!(frames_of(response.into_body()).await, wanted);
+        assert_eq!(*seen.lock().expect("the hook's chunks"), wanted);
+        assert_eq!(end_heard(&heard).await, "completed Ok 200 in 7 out 9");
+    });
+    for expected in [
+        "smg_tenant_tokens_total{tenant=\"team-asked\",model=\"m\",endpoint=\"chat\",token_type=\"input\"} 7",
+        "smg_tenant_tokens_total{tenant=\"team-asked\",model=\"m\",endpoint=\"chat\",token_type=\"output\"} 9",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"team-asked\",model=\"m\",endpoint=\"chat\",outcome=\"reported\"} 1",
+    ] {
+        assert_has_line(&rendered, expected);
+    }
+}
+
+/// A re-sliced stream keeps the frame too: the re-chunker is never handed
+/// it, and the text it holds leaves as it did.
+#[tokio::test]
+async fn an_asked_usage_frame_is_kept_from_a_re_sliced_stream() {
+    let chunks = vec![
+        Ok(delta("a")),
+        Ok(Bytes::from_static(USAGE_STREAM[1])),
+        Ok(Bytes::from_static(USAGE_STREAM[2])),
+    ];
+    let route = "/v1/chat/completions";
+    let (heard, response) =
+        relay_heard(stream::iter(chunks), route, rechunking(), None, true, true);
+    let events = events_of(&frames_of(response.into_body()).await);
+    assert_eq!(contents(&events).concat(), "a");
+    assert!(
+        events.iter().all(|event| !event.contains("usage")),
+        "{events:?}"
+    );
+    assert_eq!(events.last().map(String::as_str), Some("data: [DONE]"));
+    assert_eq!(end_heard(&heard).await, "completed Ok 200 in 7 out 9");
+}
+
+/// An event the worker left open where its stream ends is the client's, as
+/// it was before the route asked for the frame. It follows the last whole
+/// event at a clean end. Where the worker cuts the stream it goes out
+/// ahead of the typed error event, which then opens a frame of its own.
+#[tokio::test]
+async fn an_event_an_asked_stream_left_open_goes_on_at_its_end() {
+    let route = "/v1/chat/completions";
+    let first = Bytes::from_static(USAGE_STREAM[0]);
+    let open: &'static [u8] = b"data: [DONE]\n";
+    let clean = upstream_of(&[USAGE_STREAM[0], open]);
+    let (_heard, response) = relay_heard(clean, route, ChunkMode::Plain, None, true, true);
+    assert_eq!(
+        frames_of(response.into_body()).await,
+        [first.clone(), Bytes::from_static(open)]
+    );
+
+    let part: &'static [u8] = b"data: {\"cho";
+    let cut = vec![
+        Ok(first.clone()),
+        Ok(Bytes::from_static(part)),
+        Err(upstream_error().await),
+    ];
+    let (_heard, response) =
+        relay_heard(stream::iter(cut), route, ChunkMode::Plain, None, true, true);
+    let frames = frames_of(response.into_body()).await;
+    let [whole, tail, error_event] = frames.as_slice() else {
+        panic!("{frames:?}");
+    };
+    assert_eq!((whole, tail), (&first, &Bytes::from_static(part)));
+    assert!(
+        error_event.starts_with(b"\n\ndata: {\"error\":"),
+        "{error_event:?}"
+    );
 }

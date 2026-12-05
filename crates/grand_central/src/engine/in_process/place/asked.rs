@@ -740,6 +740,9 @@ fn frame<G: Generation>(
     // from them. A pair whose sides read the ring by two words is stated
     // two lists, and those cross in no frame: a controller places such a
     // pair by its own ring. One lookup of the binding answers both words.
+    // It is asked by the request, as its making asked it: under a
+    // document of two rules for one model the request's own binding
+    // answers, and the controller asks its frame the same.
     //
     // A request that names a profile is decided under that profile's
     // document, whose word may cut the prompt at other heads than this
@@ -748,7 +751,8 @@ fn frame<G: Generation>(
     let places = &mut stated.facts.ring_positions;
     if !places.is_empty() {
         let engine = spec.engine();
-        let profiles = engine.ring_profiles(request.model, request.phase());
+        let (model, phase) = (request.model, request.phase());
+        let profiles = engine.ring_profiles_of(model, phase, || made.matched(spec));
         let by_heads = || {
             let unnamed = match profile {
                 Names::Stated(name) => name.is_empty(),
