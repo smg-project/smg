@@ -313,8 +313,9 @@ pub(in crate::engine) struct InForce {
     /// The bands that the document's admissions which keep a booking hold,
     /// as one range, both ends inclusive
     /// ([`Admitted::held_bands`](crate::engine::framework::admission::Admitted::held_bands)):
-    /// an empty range where none does. Read behind [`Self::pair_beside`]
-    /// alone ([`Self::holds_band`]).
+    /// an empty range where none does. Read behind [`Self::pair_beside`],
+    /// and for a first ask its host may hold for its controller alone
+    /// ([`Self::holds_band`]).
     held_bands: (i32, i32),
     /// The generation whose leases the engine tells their words in line
     /// ([`DecisionEngine::say`]): the document's own. A word of a lease

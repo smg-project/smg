@@ -35,9 +35,17 @@
 //!
 //! A request whose first ask gets no answer is not placed by its host
 //! where the host's own document holds its band: only a controller places
-//! such a request. It waits on a ticket of the host's own
-//! ([`InProcess::asked_own`]), filed here. No controller tells its
-//! turn: the request asks again as one that kept its ticket. At its end
+//! such a request. Its first frame states the longest wait of the band's
+//! admission as its budget ([`InProcess::asked_first_wait`]). With no
+//! answer inside its host's wait the request waits on a ticket of the
+//! host's own ([`InProcess::asked_own`]), filed here, and the ticket
+//! keeps that ask: the link gives nothing back yet. The request's next
+//! ask comes at once, states the ticket, sends no frame, and waits for
+//! the first frame's answer as long as the ticket has left
+//! ([`InProcess::asked_first`]). A second frame would be a new arrival
+//! to its controller's limits. No controller tells the ticket's turn:
+//! where the kept ask ends with nothing decided, the request asks again
+//! by a new frame, as one that kept its ticket. At its end
 //! its link forgets it ([`Link::forgets`]): the tickets a link remembers
 //! as let go are its controller's. The host's own engine counts that
 //! ticket whole, by the calls that count its own file's tickets: held at
@@ -74,13 +82,17 @@ use crate::{
             Engine,
         },
         in_process::{
+            document::InForce,
             place::{PlaceRequest, Ticket, Turn, Unplaced},
             InProcess, WorkerLists,
         },
         view::Phase,
     },
     service::client::{wire, Link},
-    tracking::lease::{LeaseId, ReleaseReason, DISPATCH_TTL},
+    tracking::{
+        decision_guard::KeptAsk,
+        lease::{LeaseId, ReleaseReason, DISPATCH_TTL},
+    },
 };
 
 /// The hint of a refusal where the host's own document names no admission
@@ -110,19 +122,26 @@ struct Held {
 
 /// What the file keeps of a ticket it minted itself: the admission whose
 /// cap bounds the ticket and whose counts take its one end, the band of
-/// its request, and the instant of its mint, which its wait is counted
-/// from. The host's own engine counts such a ticket whole, by the calls
-/// that count its own file's tickets: held at its mint
-/// ([`InProcess::asked_own`]), and one end ([`ended`]).
+/// its request, the instant its wait is counted from, and the end of its
+/// request's first ask where the ticket keeps one ([`KeptAsk`]). The wait
+/// counts from the instant that ask's frame left, and from the mint for
+/// a ticket that keeps none: its request's first ask ended inside the
+/// host's wait. The end leaves with the ask that waits on it
+/// ([`InProcess::asked_first`]), or with the ticket: dropped, it lets
+/// the ask go, and the link gives a later answer back. The host's own
+/// engine counts such a ticket whole, by the calls that count its own
+/// file's tickets: held at its mint ([`InProcess::asked_own`]), and one
+/// end ([`ended`]).
 #[derive(Debug)]
 struct Own {
     admission: Arc<str>,
     band: i32,
-    minted: Instant,
+    since: Instant,
+    first: Option<Box<KeptAsk>>,
 }
 
-/// Counts the one end of a ticket the file minted itself, behind the wait
-/// from its mint to `now`: on the counts of its admission's name, as the
+/// Counts the one end of a ticket the file minted itself, behind its wait
+/// to `now` ([`Own`]): on the counts of its admission's name, as the
 /// engine's own file counts a ticket whose lines are gone. The end is
 /// `turn` where its controller's answer took its place, `waited` behind
 /// its longest wait, `closed` at the host's close, and `client` where its
@@ -130,7 +149,7 @@ struct Own {
 /// never `abandoned`.
 fn ended(engine: &Engine, own: &Own, end: TicketEnd, now: Instant) {
     if let Some(admitted) = engine.admitted() {
-        let waited = now.saturating_duration_since(own.minted);
+        let waited = now.saturating_duration_since(own.since);
         admitted.ticket_ended(&own.admission, own.band, end, waited);
     }
 }
@@ -418,19 +437,26 @@ impl InProcess {
     /// gateway's.
     ///
     /// The request waits on a ticket this file mints ([`UNANSWERED`]), the
-    /// admission's longest wait at most. No controller tells its turn: it
-    /// asks again as a request that kept its ticket does, behind `pause`
+    /// admission's longest wait at most. `first` is the end of the
+    /// request's first ask, where no answer came inside its host's wait
+    /// and the ask is out still: the ticket keeps it, and its wait counts
+    /// from the instant that ask's frame left. The request's next ask
+    /// then comes at once and waits on that end, with no frame
+    /// ([`Self::asked_first`]). With no such end the wait counts from
+    /// this call, and no controller tells the ticket's turn: it asks
+    /// again as a request that kept its ticket does, behind `pause`
     /// ([`Self::asked_kept`]), and its frame states no ticket. The
     /// admission's cap bounds how many of the admission's requests wait
     /// so. Behind the host's close the request reads the close's shed.
+    /// A request that is shed here lets its first ask go.
     ///
     /// The host's own engine counts the ticket whole, by the calls that
     /// count its own file's tickets. Among the requests it is `held` at
     /// this mint, and `full` or `closed` where the request is shed here.
-    /// Among the tickets it has one end, with its wait from this mint
-    /// ([`ended`]). The gauge reads the count the cap bounds
-    /// ([`Self::asked_waiting`]). The request is counted again at its
-    /// controller, as the new arrival it is there.
+    /// Among the tickets it has one end, with its wait ([`Own`],
+    /// [`ended`]). The gauge reads the count the cap bounds
+    /// ([`Self::asked_waiting`]). Its controller counts the request once
+    /// a frame: again where a new frame leaves.
     ///
     /// A host that holds no request decides by itself. So does one whose
     /// document names no such admission for the model, or names it by
@@ -444,21 +470,12 @@ impl InProcess {
         link: &Link,
         request: &PlaceRequest<'_>,
         pause: Option<Duration>,
+        first: Option<Box<KeptAsk>>,
     ) -> Option<Unplaced> {
         let document = self.in_force();
-        let engine = document.spec.engine();
-        if request.attempt != 0 || request.asked_again || !engine.host_holds() {
-            return None;
-        }
-        let phase = match request.lists {
-            WorkerLists::Single(_) => Phase::Single,
-            _ => Phase::Prefill,
-        };
-        let (admission, every, _) = engine.admission_for(request.model, phase)?;
-        let lines = engine.admitted()?.lines(admission, request.model)?;
-        if !every || !lines.hold().enforce || !lines.holds(request.priority) {
-            return None;
-        }
+        let (admission, _) = Self::asked_holding(&document, request)?;
+        let admitted = document.spec.engine().admitted()?;
+        let lines = admitted.lines(admission, request.model)?;
         let terms = Room::terms(&*lines);
         let mut file = self.tickets.asked.file.lock();
         file.minted += 1;
@@ -482,8 +499,14 @@ impl InProcess {
             });
         }
         let id = LeaseId::OWN | UNANSWERED | seed;
-        let minted = Instant::now();
-        let until = minted + terms.queue_timeout;
+        let since = first.as_ref().map_or_else(Instant::now, |kept| kept.left());
+        let until = since + terms.queue_timeout;
+        // The ask that waits on a kept end comes at once.
+        let pause = if first.is_some() {
+            Some(Duration::ZERO)
+        } else {
+            pause
+        };
         let name: Arc<str> = Arc::from(lines.name());
         *file.own.entry(Arc::clone(&name)).or_default() += 1;
         let held = Held {
@@ -493,7 +516,8 @@ impl InProcess {
             own: Some(Own {
                 admission: name,
                 band: request.priority,
-                minted,
+                since,
+                first,
             }),
             follows_own: false,
         };
@@ -508,6 +532,50 @@ impl InProcess {
         // The request asks again as one that kept its ticket. Behind a
         // close that came since, its wait reads the close.
         Some(Unplaced::Held(self.asked_kept(id, pause).unwrap_or(ticket)))
+    }
+
+    /// The admission that holds `request` for its controller alone under
+    /// `document` ([`Self::asked_own`]), by its place there, and its
+    /// longest wait: the one that every binding of the request's model
+    /// names, in `enforce`, for the request's band, under a host that
+    /// holds requests. `None` where this host places the request itself.
+    /// A band outside the one range that the document's admissions hold
+    /// leaves ahead of its model's bindings. The document alone is read:
+    /// no line is made, and no lock taken.
+    fn asked_holding(document: &InForce, request: &PlaceRequest<'_>) -> Option<(usize, Duration)> {
+        let engine = document.spec.engine();
+        let asked = request.attempt != 0 || request.asked_again;
+        if asked || !engine.host_holds() || !document.holds_band(request.priority) {
+            return None;
+        }
+        let phase = match request.lists {
+            WorkerLists::Single(_) => Phase::Single,
+            _ => Phase::Prefill,
+        };
+        let (admission, every, _) = engine.admission_for(request.model, phase)?;
+        let wait = engine.admitted()?.held_wait(admission, request.priority)?;
+        every.then_some((admission, wait))
+    }
+
+    /// The budget the first frame of `request` states, where the host's
+    /// own document holds the request's band ([`Self::asked_own`]): its
+    /// admission's longest wait. Only its controller places such a
+    /// request, and the frame's answer is the request's for that long:
+    /// the host's own ticket keeps the ask behind the host's wait
+    /// ([`Self::asked_first`]). A second frame would be a new arrival to
+    /// that controller's limits. `None` for any other request, whose
+    /// frame states its host's wait.
+    ///
+    /// Read at each first ask under a document that may hold a request
+    /// so, and out of line: under any other document a first ask pays one
+    /// test for it ([`Self::holds_own`]).
+    #[inline(never)]
+    pub(in crate::engine::in_process) fn asked_first_wait(
+        &self,
+        request: &PlaceRequest<'_>,
+    ) -> Option<Duration> {
+        let (_, wait) = Self::asked_holding(&self.in_force(), request)?;
+        Some(wait)
     }
 
     /// The ticket of number `id` ended at this host, where the number is
@@ -558,9 +626,9 @@ impl InProcess {
     }
 
     /// [`Self::asked_ended`], where a ticket the file minted itself is
-    /// counted by `end`. Its wait runs from its mint to this call, and to
-    /// its longest wait where that wait ended it. `None` for a number that
-    /// is not this file's. Else the answer is whether the ticket left the
+    /// counted by `end`. Its wait runs to this call ([`Own`]), and to its
+    /// longest wait where that wait ended it. `None` for a number that is
+    /// not this file's. Else the answer is whether the ticket left the
     /// file here as one that followed a ticket the file minted itself.
     fn asked_ended_as(&self, id: u64, said: Option<ReleaseReason>, end: TicketEnd) -> Option<bool> {
         if !asked(id) {
@@ -641,6 +709,20 @@ impl InProcess {
     pub(in crate::engine::in_process) fn asked_left(&self, id: u64) -> Option<Duration> {
         let until = self.tickets.asked.file.lock().held.get(&id)?.until;
         Some(until.saturating_duration_since(Instant::now()))
+    }
+
+    /// The end of its request's first ask that the ticket of number `id`
+    /// keeps ([`Self::asked_own`]), taken off the file: the ask that
+    /// states the ticket waits on it, and sends no frame. `None` for a
+    /// ticket that keeps none: a controller's, which pays one test here,
+    /// one minted behind a refusal, and one whose kept ask was waited on
+    /// already.
+    pub(in crate::engine::in_process) fn asked_first(&self, id: u64) -> Option<Box<KeptAsk>> {
+        if wired(id) {
+            return None;
+        }
+        let mut file = self.tickets.asked.file.lock();
+        file.held.get_mut(&id)?.own.as_mut()?.first.take()
     }
 
     /// What the host of the ticket of number `id` waits on, where the

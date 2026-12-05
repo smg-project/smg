@@ -429,7 +429,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - A gateway under a controller counts a request that it holds on a ticket of its own: one whose first ask got no answer.
   The request counts as `held` when the ticket is issued, and as `full` or `closed` where it is shed there.
 
-- Such a ticket has one end, by its wait from its issue.
+- Such a ticket has one end, by its wait: from its issue, or from its request's first frame where the ticket keeps that ask.
   The end is `turn` where its controller's answer takes its place: a pick, a shed, or a ticket of the controller's.
 
 - It is `turn` too where the gateway's own engine decides the request, because no later ask would reach the controller.
@@ -450,7 +450,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - `smg_policy_admission_held` counts such a ticket while it waits, with the tickets that the gateway's own engine issued.
   `queue_size` bounds each of the two counts, so the gauge can read up to twice that.
 
-- The controller counts that request again, as the new arrival it is there.
+- The controller counts that request once a frame: the ticket keeps the first ask, and a new frame leaves where that ask ends with nothing decided.
   So one request may show on two pages: `held` on its gateway's, and by its controller's answer on the controller's.
 
 - `smg_policy_admission_limit_requests_total{admission,limit,result}` counts the requests at their first decision by a limit's answer.
