@@ -7645,11 +7645,14 @@ dependencies = [
 name = "smg-gateway-api"
 version = "0.1.0"
 dependencies = [
+ "http",
  "k8s-openapi",
  "kube",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
