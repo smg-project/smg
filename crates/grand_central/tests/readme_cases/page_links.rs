@@ -1,0 +1,130 @@
+//! The case of the pages' links: the paths and the headings they name, and
+//! the reading of a heading's anchor and of a link's target on short texts.
+
+use super::*;
+
+/// The anchors of a page's headings, as the forge makes them: the heading
+/// in lower case, its marks dropped, a dash for each space, and a number
+/// behind a name that stands again.
+fn anchors(page: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut anchors: Vec<String> = Vec::new();
+    let mut fenced = false;
+    for line in page.lines() {
+        if fence(line).is_some() {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || !line.starts_with('#') {
+            continue;
+        }
+        let name: String = line
+            .trim_start_matches('#')
+            .trim()
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            .map(|c| if c == ' ' { '-' } else { c })
+            .collect();
+        let again = names.iter().filter(|held| **held == name).count();
+        anchors.push(if again == 0 {
+            name.clone()
+        } else {
+            format!("{name}-{again}")
+        });
+        names.push(name);
+    }
+    anchors
+}
+
+/// The targets of a page's links, each with its line: what stands between
+/// `](` and the next `)`, outside the fenced blocks and the code spans.
+fn links(page: &str) -> Vec<(usize, String)> {
+    let mut links = Vec::new();
+    let mut fenced = false;
+    for (at, line) in page.lines().enumerate() {
+        if fence(line).is_some() {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        // A code span is no text: every second part of a line cut at its
+        // backticks.
+        let text = line.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+        links.extend(
+            text.split("](")
+                .skip(1)
+                .filter_map(|rest| rest.split(')').next())
+                .map(|target| (at + 1, target.to_owned())),
+        );
+    }
+    links
+}
+
+/// The links of the page at `path` that lead nowhere, each with its line: a
+/// path the checkout does not hold, or a heading its page does not hold. A
+/// link to another site is not followed.
+fn dead_links(path: &Path) -> Vec<String> {
+    let Ok(page) = fs::read_to_string(path) else {
+        return vec![format!("{}: the page is not readable", path.display())];
+    };
+    let mut dead = Vec::new();
+    for (line, target) in links(&page) {
+        if target.contains("://") || target.starts_with("mailto:") {
+            continue;
+        }
+        let (file, heading) = match target.split_once('#') {
+            Some((file, heading)) => (file, Some(heading)),
+            None => (target.as_str(), None),
+        };
+        let to = match path.parent() {
+            Some(folder) if !file.is_empty() => folder.join(file),
+            _ => path.to_path_buf(),
+        };
+        if !to.exists() {
+            dead.push(format!(
+                "line {line}: {target}: the checkout holds no such path"
+            ));
+            continue;
+        }
+        let Some(heading) = heading else { continue };
+        if to.extension().is_none_or(|extension| extension != "md") {
+            continue;
+        }
+        let held = fs::read_to_string(&to)
+            .map(|page| anchors(&page))
+            .unwrap_or_default();
+        if !held.iter().any(|anchor| anchor == heading) {
+            dead.push(format!(
+                "line {line}: {target}: the page holds no such heading"
+            ));
+        }
+    }
+    dead
+}
+
+#[test]
+fn every_link_of_a_page_resolves_heading_and_all() {
+    for (name, path, _) in pages() {
+        let dead = dead_links(&path);
+        assert!(
+            dead.is_empty(),
+            "the {name} holds links that lead nowhere:\n{}",
+            dead.join("\n")
+        );
+    }
+    // The reading itself, on short texts: a heading's anchor and a link's
+    // target are what the forge makes of them.
+    assert_eq!(
+        anchors("# One\n## Two words\n```\n# no heading\n```\n## Two words\n### 9.3 The `options` **[partly]**"),
+        ["one", "two-words", "two-words-1", "93-the-options-partly"],
+        "a heading's anchor"
+    );
+    assert_eq!(
+        links("See [one](a.md#b) and `[code](c.md)`.\n```\n[fenced](d.md)\n```\n[two](#e)"),
+        [(1, "a.md#b".to_owned()), (5, "#e".to_owned())],
+        "a link's target"
+    );
+}
