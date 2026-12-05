@@ -22,10 +22,10 @@ impl Limit {
     /// that reaches a limit through the engine read it too.
     pub(crate) fn spent(&self, tenant: u64) -> Option<f64> {
         match &self.state().counters {
-            Counters::Admission(counter) => Some(counter.lock().0.tokens),
+            Counters::Admission(counter) => Some(counter.lock().0.spent[1]),
             Counters::Tenants(tenants) => {
                 let shard = tenants.shard(tenant).0.lock();
-                shard.counters.get(&tenant).map(|counter| counter.tokens)
+                shard.counters.get(&tenant).map(|counter| counter.spent[1])
             }
         }
     }
@@ -447,8 +447,9 @@ fn a_word_takes_sixteen_bytes() {
 /// refunds and a full bucket.
 #[test]
 fn a_counter_settles_by_the_gateway_limiters_rule() {
-    let budget = Budget::of(None, Some(600), 1.0);
-    let left = |counter: &Counter| budget.tokens - counter.tokens;
+    let budget = Budget::of([None, Some(600)], 1.0);
+    let whole = budget.0[1].whole;
+    let left = |counter: &Counter<2>| whole - counter.spent[1];
     let mut counter = Counter::default();
     assert!(counter.charge(&budget, 100.0, 0));
     assert_eq!(left(&counter), 500.0);
@@ -460,13 +461,12 @@ fn a_counter_settles_by_the_gateway_limiters_rule() {
     for spent in [0.0, 50.0, 100.0, 600.0, 700.0] {
         for delta in [-1_000.0, -50.0, 0.0, 50.0, 1_000.0] {
             let mut counter = Counter {
-                requests: 0.0,
-                tokens: spent,
+                spent: [0.0, spent],
                 refilled_at: 0,
             };
             counter.true_up(&budget, delta, 0);
-            let available = budget.tokens - spent;
-            let settled = (available - delta).min(budget.tokens);
+            let available = whole - spent;
+            let settled = (available - delta).min(whole);
             assert_eq!(left(&counter), settled, "spent {spent}, delta {delta}");
         }
     }

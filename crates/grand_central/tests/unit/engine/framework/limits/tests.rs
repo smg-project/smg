@@ -64,7 +64,7 @@ impl Limit {
         let Some(Counters::Tenants(tenants)) = state else {
             return 0;
         };
-        let slots = |shard: &Shard| slots_of(shard.0.lock().counters.capacity());
+        let slots = |shard: &Shard<2>| slots_of(shard.0.lock().counters.capacity());
         tenants.shards.iter().map(slots).sum()
     }
 
@@ -302,7 +302,7 @@ fn a_table_gives_its_slots_back_once_its_counters_are_dropped() {
 #[test]
 fn a_slot_takes_thirty_two_bytes_and_a_full_limit_sixty_six_a_tenant() {
     assert_eq!(
-        size_of::<(u64, Counter)>(),
+        size_of::<(u64, Counter<2>)>(),
         32,
         "a slot holds a tenant's fingerprint and its counter"
     );

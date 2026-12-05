@@ -290,13 +290,12 @@ fn the_look_finds_room_exactly_where_the_charge_does() {
     let (mut with_room, mut without) = (0, 0);
     for (requests, tokens) in [(Some(3), None), (None, Some(20)), (Some(3), Some(20))] {
         // At a share of a half: a request and a half, and ten tokens.
-        let budget = Budget::of(requests, tokens, 0.5);
+        let budget = Budget::of([requests, tokens], 0.5);
         for halves in 0..=4_u32 {
             for quarters in 0..=44_u32 {
                 for asked in [0.0, 0.25, 1.0, 9.75, 10.0, 10.25] {
                     let stood = Counter {
-                        requests: f64::from(halves) / 2.0,
-                        tokens: f64::from(quarters) / 4.0,
+                        spent: [f64::from(halves) / 2.0, f64::from(quarters) / 4.0],
                         refilled_at: 0,
                     };
                     let (mut charged, mut taken) = (stood, stood);
@@ -306,8 +305,8 @@ fn the_look_finds_room_exactly_where_the_charge_does() {
                     if room {
                         taken.take(asked);
                         assert_eq!(
-                            (taken.requests.to_bits(), taken.tokens.to_bits()),
-                            (charged.requests.to_bits(), charged.tokens.to_bits()),
+                            taken.spent.map(f64::to_bits),
+                            charged.spent.map(f64::to_bits),
                             "{stood:?} asked {asked}"
                         );
                         with_room += 1;
