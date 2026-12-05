@@ -584,7 +584,7 @@ pub struct Placement<'a> {
     /// What the pick states of the worker the request goes to
     /// ([`Overlap`]): how much of the request that worker holds, of how
     /// much. The two counts are leading blocks, or inside a lent tree the
-    /// match's tokens or chars. A host observes its cache series from it,
+    /// match's tokens or UTF-8 bytes. A host observes its cache series from it,
     /// once a placement that states one. The head a lent placement map
     /// names is the one statement a host observes no series from
     /// ([`OverlapSource::Map`](crate::engine::OverlapSource::Map)): it

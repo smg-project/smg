@@ -313,7 +313,7 @@ These still differ there, among others:
 
 - A scorer that weighs every holder is named each one, so its pick is never a holder left out.
 
-- Past 65,535 tokens or characters both counts are halved together, as often as it takes the request's to fit 16 bits.
+- Past 65,535 tokens or bytes both counts are halved together, as often as it takes the request's to fit 16 bits.
   A count past 4,294,967,295 is cut to that number first.
 
 ### The tree sizes

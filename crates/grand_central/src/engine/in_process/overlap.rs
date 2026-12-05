@@ -3350,7 +3350,7 @@ struct Asked<'a> {
 ///
 /// A request decided inside a tree's match states the match's own two
 /// numbers for a worker named among its holders: the match's size and the
-/// request's, in the tree's unit, tokens or chars
+/// request's, in the tree's unit, tokens or UTF-8 bytes
 /// ([`OverlapSource::Tree`](crate::engine::OverlapSource::Tree)). Any
 /// other worker is a miss of the request's blocks. A gateway's classic
 /// cache-aware policy observes the same two numbers of such a request,

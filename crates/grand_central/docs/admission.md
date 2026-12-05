@@ -179,7 +179,7 @@ No build takes an estimate from a tree, from the record of sent prefixes or unde
 | Road | Who takes it, and from what | Its unit, turned into tokens | How deep it reads |
 |---|---|---|---|
 | A gateway on gRPC, in its own process | The gateway's engine: the model's index of cache events where it holds a block, else the token tree that the gateway lends. | Whole blocks times the block size, or the tree's tokens. | The index: the request's block hashes. A tree: its host's own bound. |
-| A gateway on HTTP, in its own process | The gateway's engine: the string tree that the gateway lends, or the engine's record of sent prefixes. | Characters or bytes, at four a token: an estimate twice. | The record: the request's hashes. A tree: its host's own bound. |
+| A gateway on HTTP, in its own process | The gateway's engine: the string tree that the gateway lends, or the engine's record of sent prefixes. | UTF-8 bytes, at four a token: an estimate twice. | The record: the request's hashes. A tree: its host's own bound. |
 | A gateway under a controller | The controller, from the ask's frame: the prompt's tokens and its block hashes, against its own index and record. | Whole blocks. | The hashes that a frame carries. |
 | A host that links the library | Its own engine, from what the host lends, else the engine's record of sent prefixes. | As the source gives it. | As the source reads. |
 
