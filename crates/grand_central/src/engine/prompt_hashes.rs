@@ -122,6 +122,10 @@ impl PromptHashes {
     /// length in characters is counted where `sized` says a stage of the
     /// document reads a request's size: the one pass over the text is made
     /// for such a document alone.
+    ///
+    /// It is `#[inline]`: each hashing of a prompt holds this pass in its
+    /// own code.
+    #[inline]
     fn of_text(text: &str, window: u32, depth: usize, sized: bool, seeds: HashSeeds) -> Self {
         let bytes = text.as_bytes();
         let size = window as usize;
@@ -172,7 +176,11 @@ impl PromptHashes {
     /// is hashed nowhere. Of token ids that is their count. Of a text
     /// it is the length in bytes, and the length in characters where a
     /// stage of the document reads a request's size.
+    ///
+    /// It is `#[inline]`: a request's making holds it in its own code,
+    /// beside the placing call's estimate, which states the same call.
     #[cfg(feature = "in-process")]
+    #[inline]
     pub(crate) fn unhashed(
         spec: &AppliedSpec,
         block_size_of_record: Option<u32>,
@@ -299,7 +307,10 @@ impl PromptHashes {
     /// ([`Self::write_to`]): what a decision reads of a request whose
     /// making left its list out ([`Self::unhashed`]), where it reads the
     /// list.
+    ///
+    /// It is `#[inline]`: the decision holds the one copy in its own code.
     #[cfg(feature = "in-process")]
+    #[inline]
     pub(crate) fn over<'a>(&'a self, facts: &RequestFacts<'a>) -> RequestFacts<'a> {
         let mut whole = RequestFacts { ..*facts };
         self.write_to(&mut whole);
