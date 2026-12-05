@@ -77,6 +77,9 @@
 //!   with a bench target of the file and the thresholds read there; and
 //!   its commands name such entries, in a file of its own
 //!   (`readme_cases/benchmarks.rs`);
+//! - the spec field reference writes each field name of the committed
+//!   schema in a code span, in a file of its own
+//!   (`readme_cases/spec_fields.rs`);
 //! - the README and the ten pages cut out stay inside the bounds a person
 //!   reads with ease: no sentence over 30 words, no paragraph over five
 //!   sentences or 100 words, no list item over 50 words, no table cell over
@@ -116,6 +119,9 @@ use smg_grand_central::{
 
 #[path = "readme_cases/benchmarks.rs"]
 mod bench_targets;
+
+#[path = "readme_cases/spec_fields.rs"]
+mod spec_fields;
 
 #[path = "readme_cases/limits.rs"]
 mod limits;
