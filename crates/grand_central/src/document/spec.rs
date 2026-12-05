@@ -33,7 +33,7 @@ use serde::{
 // The crate's own paths through this module still name the type here.
 pub(crate) use crate::document::applied::AppliedSpec;
 use crate::{
-    document::routing_key::KeySources,
+    document::spec::routing_key::KeySources,
     engine::view::{Phase, MAX_LOAD_REPORT_AGE_MS},
     stages::{registry::StageRegistry, scorers::LeastCost},
 };

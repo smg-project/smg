@@ -16,7 +16,7 @@ use parking_lot::{Mutex, MutexGuard};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 
 use super::{Outcome, Placement, PlacementSide, SideEnd, TransportClass};
-use crate::{document::routing_key::ISSUED_BYTES, engine::IssuedSession};
+use crate::{document::spec::routing_key::ISSUED_BYTES, engine::IssuedSession};
 
 /// What a route states of its request for the engine alone: the
 /// facts no classic policy reads, which the host's own inputs do not hold.

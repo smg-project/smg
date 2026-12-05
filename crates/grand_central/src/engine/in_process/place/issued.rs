@@ -26,7 +26,7 @@
 use std::cell::OnceCell;
 
 use super::HeaderRead;
-use crate::document::routing_key::ISSUED_BYTES;
+use crate::document::spec::routing_key::ISSUED_BYTES;
 
 /// The session id a call issues its request, and what it is derived of.
 ///

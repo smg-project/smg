@@ -25,7 +25,7 @@ use super::{
     STOCK,
 };
 use crate::{
-    document::routing_key::{KeySources, ISSUED_BYTES},
+    document::spec::routing_key::{KeySources, ISSUED_BYTES},
     engine::{
         decision::KEPT,
         framework::{
