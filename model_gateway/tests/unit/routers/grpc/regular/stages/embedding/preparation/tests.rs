@@ -87,11 +87,13 @@ async fn an_array_of_structured_members_is_refused_as_not_served_here() {
 }
 
 /// A member of a token-id batch that holds an id past the vocabulary is
-/// refused under its place in the batch, with the code of a token refusal.
+/// refused under its place in the batch, with the code of a token refusal:
+/// the third of three members, whose place the batch itself counts.
 #[tokio::test]
 async fn a_refused_member_of_a_token_id_batch_is_named_by_its_place() {
     let tokenizer = llm_tokenizer::MockTokenizer::new();
-    let Err(refused) = token_input(&tokenizer, vec![2, 424_242], "input[2]", || None) else {
+    let batches = vec![vec![2], vec![2], vec![2, 424_242]];
+    let Err(refused) = token_inputs(&tokenizer, batches, || None) else {
         panic!("an id past the vocabulary is refused");
     };
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
