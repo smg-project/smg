@@ -455,7 +455,7 @@ fn qwen3_audio_output_length(input_length: usize, n_window: usize) -> usize {
         + qwen_audio_cnn_output_length(remainder)
 }
 
-/// Sized so default `power` and `power_cols` fit together inside 32 KiB L1d.
+/// Sized so default `power_cols` fits inside 32 KiB L1d.
 const FRAMES_PER_CHUNK: usize = 16;
 
 /// The least mel power the log takes; silence reads its log.
@@ -489,7 +489,6 @@ impl fmt::Debug for MelFrontend {
 struct MelScratch {
     frames: Vec<Complex32>,
     fft_scratch: Vec<Complex32>,
-    power: Vec<f32>,
     power_cols: Vec<ChunkFrames>,
 }
 
@@ -499,7 +498,6 @@ impl MelScratch {
         Self {
             frames: vec![Complex32::new(0.0, 0.0); FRAMES_PER_CHUNK * params.n_fft],
             fft_scratch: vec![Complex32::new(0.0, 0.0); frontend.fft.get_inplace_scratch_len()],
-            power: vec![0.0_f32; FRAMES_PER_CHUNK * fft_bins],
             power_cols: vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); fft_bins],
         }
     }
@@ -558,7 +556,7 @@ impl MelFrontend {
 
             let chunk_peak = power_and_mel_rows(
                 &scratch.frames[..count * n_fft],
-                (&mut scratch.power, &mut scratch.power_cols),
+                &mut scratch.power_cols,
                 &self.filters,
                 &self.bands,
                 n_fft,
@@ -621,7 +619,7 @@ fn window_chunk(
 )]
 fn power_and_mel_rows(
     frames: &[Complex32],
-    power: (&mut [f32], &mut [ChunkFrames]),
+    power_cols: &mut [ChunkFrames],
     filters: &[f32],
     bands: &[(usize, usize)],
     n_fft: usize,
@@ -631,43 +629,29 @@ fn power_and_mel_rows(
     if n_fft == 0 {
         return f32::NEG_INFINITY;
     }
-    let (power_rows, power_cols) = power;
     let (frame, stride) = span;
     let count = (frames.len() / n_fft).min(FRAMES_PER_CHUNK);
     let fft_bins = n_fft / 2 + 1;
-    debug_assert!(
-        count > 0 && power_cols.len() >= fft_bins && power_rows.len() >= count * fft_bins
-    );
-    let (Some(power_cols), Some(power_rows)) = (
-        power_cols.get_mut(..fft_bins),
-        power_rows.get_mut(..count * fft_bins),
-    ) else {
+    debug_assert!(count > 0 && power_cols.len() >= fft_bins);
+    let Some(power_cols) = power_cols.get_mut(..fft_bins) else {
         return f32::NEG_INFINITY;
     };
 
-    // The power term of each bin once per frame; `mul_add`, as the product reads it,
-    // not `re * re + im * im`, which rounds twice and differs on real spectra (the
+    // The power term of each bin once per frame, written straight into the
+    // bin's column; `mul_add`, as the product reads it, not
+    // `re * re + im * im`, which rounds twice and differs on real spectra (the
     // sibling frontends hoist the unfused form; this one must not copy it).
     let mut all_finite = true;
-    for (row, frame_bins) in power_rows
-        .chunks_exact_mut(fft_bins)
-        .zip(frames.chunks_exact(n_fft).take(count))
-    {
-        for (value, bin) in row.iter_mut().zip(frame_bins) {
+    for (at, frame_bins) in frames.chunks_exact(n_fft).take(count).enumerate() {
+        for (col, bin) in power_cols.iter_mut().zip(frame_bins) {
             let p = bin.re.mul_add(bin.re, bin.im * bin.im);
-            *value = p;
+            col.0[at] = p;
             all_finite &= p.is_finite();
         }
     }
 
-    for (bin, col) in power_cols.iter_mut().enumerate() {
-        for (slot, row) in col.0[..count]
-            .iter_mut()
-            .zip(power_rows.chunks_exact(fft_bins))
-        {
-            *slot = row[bin];
-        }
-        if count < FRAMES_PER_CHUNK {
+    if count < FRAMES_PER_CHUNK {
+        for col in power_cols.iter_mut() {
             col.0[count..].fill(0.0);
         }
     }
