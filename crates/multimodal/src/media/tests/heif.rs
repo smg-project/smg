@@ -442,9 +442,12 @@ fn heif_feature_decodes_monochrome_avif_and_heic() {
 fn heif_feature_enforces_dimension_and_memory_limits() {
     use image::error::LimitErrorKind;
 
-    let (has_hevc, _has_av1) = available_codecs();
+    let (has_hevc, has_av1) = available_codecs();
 
-    for (label, bytes) in [("heic", SAMPLE_HEIC), ("avif", SAMPLE_AVIF)] {
+    for (label, bytes, has_codec) in [
+        ("heic", SAMPLE_HEIC, has_hevc),
+        ("avif", SAMPLE_AVIF, has_av1),
+    ] {
         // Strict dimension limit must fail before decoding regardless of codec availability.
         let mut dim_limits = image::Limits::default();
         dim_limits.max_image_width = Some(4);
@@ -481,22 +484,19 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
             "{label} limit code"
         );
 
-        // A 200 B budget passes the 192 B `limits.reserve` and leaves 8 B, which
-        // `apply_security_limits` also sets as libheif's pixel cap. libheif's `ispe` size
-        // check (4096 / 64 coded pixels) rejects the decode before any plane is allocated, so
-        // this covers the pixel cap, not the memory-block caps
-        // (`SecurityLimitExceeded` -> `ImageError::Limits`).
-        let mut heif_mem_limits = image::Limits::default();
-        heif_mem_limits.max_alloc = Some(200);
-        let err = heif::decode_into_pool_with_limits(bytes, heif_mem_limits)
-            .expect_err("tight libheif security limit must reject decode");
+        // A 200 B budget is below the 12_495 B copy-phase requirement (padded 64x64 RGB8 plane +
+        // 192 B destination), so `decode_into_pool_with_limits` rejects it before invoking libheif.
+        let mut copy_budget_limits = image::Limits::default();
+        copy_budget_limits.max_alloc = Some(200);
+        let err = heif::decode_into_pool_with_limits(bytes, copy_budget_limits)
+            .expect_err("budget below copy phase must reject decode");
         assert!(
             matches!(
                 err,
                 image::ImageError::Limits(ref limit)
                     if limit.kind() == LimitErrorKind::InsufficientMemory
             ),
-            "{label} libheif security limit: expected InsufficientMemory, got {err:?}"
+            "{label} copy-phase budget: expected InsufficientMemory, got {err:?}"
         );
         let mapped = MediaConnectorError::Image(err);
         assert_eq!(
@@ -508,6 +508,89 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
             mapped.code(),
             MediaErrorCode::TooLarge,
             "{label} heif limit code"
+        );
+
+        if has_codec {
+            // 13_000 B passes the 12_495 B copy-phase check and enters libheif, where live decoded
+            // planes (12_333 B) + output RGB8 plane (12_303 B) exceed `max_total_memory`
+            // (`SecurityLimitExceeded` -> `ImageError::Limits(InsufficientMemory)`).
+            let mut native_cap_limits = image::Limits::default();
+            native_cap_limits.max_alloc = Some(13_000);
+            let err = heif::decode_into_pool_with_limits(bytes, native_cap_limits)
+                .expect_err("budget below live libheif planes must fail native max_total_memory");
+            assert!(
+                matches!(
+                    err,
+                    image::ImageError::Limits(ref limit)
+                        if limit.kind() == LimitErrorKind::InsufficientMemory
+                ),
+                "{label} native max_total_memory: expected InsufficientMemory, got {err:?}"
+            );
+
+            // A caller passing the exact header peak estimate must succeed (header estimate and
+            // native decode cap share the same budget without double-charging output bytes).
+            let info = heif::read_header_info(bytes)
+                .unwrap_or_else(|e| panic!("{label} read_header_info failed: {e}"));
+            let mut exact_peak_limits = image::Limits::default();
+            exact_peak_limits.max_alloc = Some(info.peak_decode_bytes as u64);
+            let decoded = heif::decode_into_pool_with_limits(bytes, exact_peak_limits)
+                .unwrap_or_else(|e| panic!("{label} exact header peak must decode: {e}"));
+            assert_eq!((decoded.width(), decoded.height()), (8, 8));
+        }
+    }
+
+    // Codec-backed regression for coded-item `DataExtent` tracking (`codecs/decoder.cc:82`):
+    // append a spec-valid 64 KiB AV1 `OBU_PADDING` OBU to `SAMPLE_AVIF`'s coded item so the
+    // tracked `iloc` extent (65_568 B) exceeds the 49_332 B pixel-only estimate, and compare
+    // against the unpadded `SAMPLE_AVIF` small-item control.
+    const OBU_PADDING_PAYLOAD_LEN: usize = 65_536;
+    const OBU_PADDING_HEADER: [u8; 4] = [0x7A, 0x80, 0x80, 0x04];
+    const OBU_PADDING_ADDED: u32 = 65_540;
+    let mut padded_avif =
+        Vec::with_capacity(SAMPLE_AVIF.len() + OBU_PADDING_HEADER.len() + OBU_PADDING_PAYLOAD_LEN);
+    padded_avif.extend_from_slice(SAMPLE_AVIF);
+    padded_avif.extend_from_slice(&OBU_PADDING_HEADER);
+    padded_avif.resize(padded_avif.len() + OBU_PADDING_PAYLOAD_LEN, 0);
+    let new_iloc_len = (28u32 + OBU_PADDING_ADDED).to_be_bytes();
+    padded_avif[131..135].copy_from_slice(&new_iloc_len);
+    let new_mdat_len = (36u32 + OBU_PADDING_ADDED).to_be_bytes();
+    padded_avif[281..285].copy_from_slice(&new_mdat_len);
+
+    let small_info = heif::read_header_info(SAMPLE_AVIF).expect("small AVIF header");
+    let padded_info = heif::read_header_info(&padded_avif).expect("padded AVIF header");
+    assert_eq!(
+        padded_info.peak_decode_bytes - small_info.peak_decode_bytes,
+        padded_avif.len() - SAMPLE_AVIF.len(),
+        "peak estimate must add coded-item byte length delta"
+    );
+    if has_av1 {
+        let small_decoded =
+            heif::decode_into_pool(SAMPLE_AVIF).expect("small-item AVIF control must decode");
+        assert_eq!((small_decoded.width(), small_decoded.height()), (8, 8));
+
+        let padded_decoded = heif::decode_into_pool(&padded_avif)
+            .expect("AVIF with coded item larger than pixel-only estimate must decode");
+        assert_eq!((padded_decoded.width(), padded_decoded.height()), (8, 8));
+
+        let mut exact_padded_limits = image::Limits::default();
+        exact_padded_limits.max_alloc = Some(padded_info.peak_decode_bytes as u64);
+        let padded_limited = heif::decode_into_pool_with_limits(&padded_avif, exact_padded_limits)
+            .expect("padded AVIF must decode under its exact header peak budget");
+        assert_eq!((padded_limited.width(), padded_limited.height()), (8, 8));
+
+        // Capping `max_alloc` at the small-item (pixel-only) estimate must refuse the 64 KiB
+        // coded extent via libheif's tracked `DataExtent` allocation.
+        let mut pixel_only_limits = image::Limits::default();
+        pixel_only_limits.max_alloc = Some(small_info.peak_decode_bytes as u64);
+        let err = heif::decode_into_pool_with_limits(&padded_avif, pixel_only_limits)
+            .expect_err("pixel-only budget must reject 64 KiB coded item");
+        assert!(
+            matches!(
+                err,
+                image::ImageError::Limits(ref limit)
+                    if limit.kind() == LimitErrorKind::InsufficientMemory
+            ),
+            "padded AVIF pixel-only cap: expected InsufficientMemory, got {err:?}"
         );
     }
 
@@ -561,7 +644,9 @@ fn heif_feature_reserves_padded_libheif_planes_and_conversion_peak() {
             color_type: image::ColorType::Rgb8,
             has_alpha: false,
             alpha: None,
-        });
+            coded_item_bytes: 0,
+        })
+        .peak_bytes();
     assert_eq!(hdr_rotated_cropped_peak, 22_354_484);
 
     // - 1024x1024 8-bit monochrome rotated 90 degrees then cropped to 512x1024 keeps
@@ -577,7 +662,9 @@ fn heif_feature_reserves_padded_libheif_planes_and_conversion_peak() {
         color_type: image::ColorType::L8,
         has_alpha: false,
         alpha: None,
-    });
+        coded_item_bytes: 0,
+    })
+    .peak_bytes();
     assert_eq!(mono_rot_crop_peak, 3_342_381);
 
     // - 514x1024 8-bit monochrome cropped to 512x1024 (+64 stride bump = 589_839 B) before a
@@ -593,7 +680,9 @@ fn heif_feature_reserves_padded_libheif_planes_and_conversion_peak() {
         color_type: image::ColorType::L8,
         has_alpha: false,
         alpha: None,
-    });
+        coded_item_bytes: 0,
+    })
+    .peak_bytes();
     assert_eq!(mono_crop_rot_peak, 1_720_365);
 
     // - 64x64 8-bit 4:2:0 primary paired with an oversized 16384x16384 monochrome alpha auxiliary
@@ -615,7 +704,9 @@ fn heif_feature_reserves_padded_libheif_planes_and_conversion_peak() {
             luma_bpp: 1,
             chroma_bpp: 1,
         }),
-    });
+        coded_item_bytes: 0,
+    })
+    .peak_bytes();
     assert_eq!(oversized_alpha_peak, 808_476_807);
 
     // - 64x64 8-bit 4:2:0 primary paired with a 10-bit monochrome alpha item charges 2-byte
@@ -637,7 +728,9 @@ fn heif_feature_reserves_padded_libheif_planes_and_conversion_peak() {
             luma_bpp: 2,
             chroma_bpp: 2,
         }),
-    });
+        coded_item_bytes: 0,
+    })
+    .peak_bytes();
     assert_eq!(deep_alpha_peak, 86_196);
 
     // - 8-bit 1280x960 4:2:0 with an odd-origin `clap` crop (even coded dimensions) converts to
@@ -653,7 +746,9 @@ fn heif_feature_reserves_padded_libheif_planes_and_conversion_peak() {
         color_type: image::ColorType::Rgb8,
         has_alpha: false,
         alpha: None,
-    });
+        coded_item_bytes: 0,
+    })
+    .peak_bytes();
     assert_eq!(odd_origin_crop_peak, 11_059_380);
 
     // - 8-bit 1280x960 4:2:2 rotated 90 degrees before a 64x64 `clap` also converts to 4:4:4.
@@ -669,7 +764,9 @@ fn heif_feature_reserves_padded_libheif_planes_and_conversion_peak() {
             color_type: image::ColorType::Rgb8,
             has_alpha: false,
             alpha: None,
-        });
+            coded_item_bytes: 0,
+        })
+        .peak_bytes();
     assert_eq!(c422_rotated_cropped_peak, 12_288_180);
 
     let dest_rgb_bytes = 8 * 8 * 3;

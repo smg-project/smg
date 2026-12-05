@@ -73,7 +73,16 @@ fn cap_nonzero_limit(current: u64, bound: u64) -> u64 {
     }
 }
 
-/// Applies `image::Limits` memory caps (and an optional `decode_budget_cap` backstop) to a
+/// Decode-time `libheif` [`SecurityLimits`] caps derived from the header peak estimate.
+#[derive(Clone, Copy)]
+struct DecodeBudgetCap {
+    /// Caps `SecurityLimits::max_total_memory` (tracked `DataExtent` buffers + pixel planes).
+    max_total_memory: u64,
+    /// Caps `SecurityLimits::max_image_size_pixels` before codec frame allocation.
+    max_image_size_pixels: u64,
+}
+
+/// Applies `image::Limits` memory caps (and an optional [`DecodeBudgetCap`] backstop) to a
 /// [`HeifContext`]'s [`SecurityLimits`].
 ///
 /// Output dimension limits (`max_image_width` / `max_image_height`) are checked separately on
@@ -83,7 +92,7 @@ fn cap_nonzero_limit(current: u64, bound: u64) -> u64 {
 fn apply_security_limits(
     context: &mut HeifContext<'_>,
     limits: &Limits,
-    decode_budget_cap: Option<u64>,
+    decode_budget_cap: Option<DecodeBudgetCap>,
 ) -> ImageResult<()> {
     let mut security = SecurityLimits::default();
     if let Some(max_alloc) = limits.max_alloc {
@@ -98,13 +107,19 @@ fn apply_security_limits(
         ));
     }
     if let Some(cap) = decode_budget_cap {
-        security.set_max_total_memory(cap_nonzero_limit(security.max_total_memory(), cap));
-        // `max_total_memory` only tracks libheif's `MemoryHandle` planes, and the codec plugin
+        security.set_max_total_memory(cap_nonzero_limit(
+            security.max_total_memory(),
+            cap.max_total_memory,
+        ));
+        // `max_total_memory` only tracks libheif's `MemoryHandle` buffers, and the codec plugin
         // allocates its decoded picture before copying into one. Each decoded pixel takes at least
-        // one tracked byte, so an item (or grid tile) larger than `cap` pixels would fail anyway;
-        // capping `max_image_size_pixels` refuses it at `ispe`/coded-size checks before decoding.
-        security
-            .set_max_image_size_pixels(cap_nonzero_limit(security.max_image_size_pixels(), cap));
+        // one tracked byte, so an item (or grid tile) larger than `cap.max_image_size_pixels`
+        // would fail anyway; capping `max_image_size_pixels` refuses it at `ispe`/coded-size
+        // checks before decoding.
+        security.set_max_image_size_pixels(cap_nonzero_limit(
+            security.max_image_size_pixels(),
+            cap.max_image_size_pixels,
+        ));
     }
     context.set_security_limits(&security).map_err(heif_error)
 }
@@ -157,6 +172,29 @@ pub(super) struct HeifPeakLayout {
     /// Layout of the separate `auxl` alpha item when present; `None` when alpha is absent or
     /// embedded in the primary image.
     pub(super) alpha: Option<HeifItemLayout>,
+    /// Upper bound on coded-item `DataExtent` input buffers tracked against `max_total_memory`
+    /// while `HeifContext` is live (`codecs/decoder.cc:82`); bounded by the container byte length.
+    pub(super) coded_item_bytes: usize,
+}
+
+/// Breakdown of peak live memory across native `libheif` decoding and pooled row copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeifPeakEstimate {
+    /// Peak live pixel-plane bytes inside `LibHeif::decode` (excluding `DataExtent` buffers).
+    pub(super) pixel_decode_bytes: usize,
+    /// Peak live `libheif`-tracked bytes inside `LibHeif::decode` (`pixel_decode_bytes` plus
+    /// `coded_item_bytes`).
+    pub(super) native_decode_bytes: usize,
+    /// Peak live bytes during the pooled row copy (`libheif` output plane + packed destination),
+    /// after `HeifContext` and `DataExtent` buffers are dropped.
+    pub(super) copy_phase_bytes: usize,
+}
+
+impl HeifPeakEstimate {
+    /// Overall peak live bytes across native decoding and pooled row copy.
+    pub(super) fn peak_bytes(self) -> usize {
+        self.native_decode_bytes.max(self.copy_phase_bytes)
+    }
 }
 
 /// Largest `libheif` plane allocation across both `(w, h)` and swapped `(h, w)` orientations.
@@ -278,10 +316,11 @@ fn item_transform_peak(item: HeifItemLayout, embedded_alpha: bool) -> (usize, us
 /// 4. Pooled row copy after `LibHeif::decode` releases its source and intermediate images.
 ///
 /// In addition, [`decode_into_pool_with_limits`] enforces this estimate as a decode-time
-/// backstop on both `SecurityLimits::max_image_size_pixels` (refusing oversized items or grid
-/// tiles at `ispe`/coded-size checks before the codec allocates) and
-/// `SecurityLimits::max_total_memory` (capping `libheif`'s own tracked pixel planes).
-pub(super) fn estimate_peak_decode_bytes_for_layout(layout: HeifPeakLayout) -> usize {
+/// backstop on both `SecurityLimits::max_image_size_pixels` (from `pixel_decode_bytes`, refusing
+/// oversized items or grid tiles at `ispe`/coded-size checks before the codec allocates) and
+/// `SecurityLimits::max_total_memory` (from `native_decode_bytes`, capping `libheif`'s own
+/// tracked `DataExtent` and pixel-plane allocations).
+pub(super) fn estimate_peak_decode_bytes_for_layout(layout: HeifPeakLayout) -> HeifPeakEstimate {
     let primary = layout.primary;
     let (out_w, out_h) = primary.out_dims;
     let primary_sample_bpp = primary.luma_bpp.max(primary.chroma_bpp);
@@ -350,13 +389,19 @@ pub(super) fn estimate_peak_decode_bytes_for_layout(layout: HeifPeakLayout) -> u
             .saturating_add(sdr_planar.max(libheif_output_bytes))
     };
 
-    // Phase 4: pooled row copy after `LibHeif::decode` drops source and intermediate planes.
+    // Phase 4: pooled row copy after `LibHeif::decode`, `ImageHandle`, and `HeifContext` drop
+    // source, intermediate, and `DataExtent` buffers.
     let copy_phase_bytes = libheif_output_bytes.saturating_add(destination_bytes);
 
-    transform_phase_bytes
+    let pixel_decode_bytes = transform_phase_bytes
         .max(alpha_phase_bytes)
-        .max(conversion_phase_bytes)
-        .max(copy_phase_bytes)
+        .max(conversion_phase_bytes);
+    let native_decode_bytes = pixel_decode_bytes.saturating_add(layout.coded_item_bytes);
+    HeifPeakEstimate {
+        pixel_decode_bytes,
+        native_decode_bytes,
+        copy_phase_bytes,
+    }
 }
 
 /// Extracts pre/post-transform dimensions and sample depths from an [`ImageHandle`].
@@ -403,12 +448,14 @@ fn find_alpha_handle(image_handle: &ImageHandle) -> Option<ImageHandle> {
         .next_back()
 }
 
-/// Estimates peak live pixel-buffer bytes during [`decode_into_pool`] from an [`ImageHandle`].
+/// Estimates peak live memory during [`decode_into_pool`] from an [`ImageHandle`] and container
+/// length.
 fn estimate_peak_decode_bytes(
     image_handle: &ImageHandle,
     color_space: ColorSpace,
     color_type: ColorType,
-) -> usize {
+    coded_item_bytes: usize,
+) -> HeifPeakEstimate {
     let has_alpha = image_handle.has_alpha_channel();
     let alpha = find_alpha_handle(image_handle).map(|handle| {
         let alpha_cs = handle
@@ -421,6 +468,7 @@ fn estimate_peak_decode_bytes(
         color_type,
         has_alpha,
         alpha,
+        coded_item_bytes,
     })
 }
 
@@ -477,7 +525,9 @@ pub(super) fn read_header_info(bytes: &[u8]) -> ImageResult<HeifHeaderInfo> {
     let (_context, image_handle, color_space, color_type) =
         open_heif_bytes(bytes, &Limits::default())?;
     let dimensions = (image_handle.width(), image_handle.height());
-    let peak_decode_bytes = estimate_peak_decode_bytes(&image_handle, color_space, color_type);
+    let peak_decode_bytes =
+        estimate_peak_decode_bytes(&image_handle, color_space, color_type, bytes.len())
+            .peak_bytes();
     Ok(HeifHeaderInfo {
         dimensions,
         color_type,
@@ -613,17 +663,30 @@ pub(super) fn decode_into_pool_with_limits(
     let (row_size, expected_bytes) = checked_output_layout(width, height, color_type)?;
 
     limits.check_dimensions(width, height)?;
-    let total_bytes = u64::from(width)
-        .saturating_mul(u64::from(height))
-        .saturating_mul(u64::from(color_type.bytes_per_pixel()));
-    limits.reserve(total_bytes)?;
-    let peak_decode_bytes = estimate_peak_decode_bytes(&image_handle, color_space, color_type);
-    let peak_cap = u64::try_from(peak_decode_bytes).unwrap_or(u64::MAX);
-    apply_security_limits(&mut context, &limits, Some(peak_cap))?;
+    let estimate = estimate_peak_decode_bytes(&image_handle, color_space, color_type, bytes.len());
+    let copy_bytes = u64::try_from(estimate.copy_phase_bytes).unwrap_or(u64::MAX);
+    // Verify the caller's budget can cover the copy phase (output plane + packed destination)
+    // without subtracting it from `limits` while `LibHeif::decode` runs — the destination buffer
+    // is allocated only after `LibHeif::decode` returns and `HeifContext` is dropped, so a caller
+    // passing `max_alloc = Some(header.peak_decode_bytes)` keeps the full native decode budget.
+    limits.clone().reserve(copy_bytes)?;
+    apply_security_limits(
+        &mut context,
+        &limits,
+        Some(DecodeBudgetCap {
+            max_total_memory: u64::try_from(estimate.native_decode_bytes).unwrap_or(u64::MAX),
+            max_image_size_pixels: u64::try_from(estimate.pixel_decode_bytes).unwrap_or(u64::MAX),
+        }),
+    )?;
 
-    // Run libheif decode before taking the pooled destination buffer so source YCbCr and
-    // color-conversion intermediates are already freed before the destination is allocated.
+    // Run libheif decode and drop `ImageHandle`/`HeifContext` before taking the pooled destination
+    // buffer so source planes, color-conversion intermediates, and `DataExtent` buffers are freed
+    // before the destination is allocated.
     let img = decode_heif_image(&image_handle, color_type)?;
+    drop(image_handle);
+    drop(context);
+
+    limits.reserve(copy_bytes)?;
     let mut pixels = super::buffer_pool::take(expected_bytes);
     if let Err(err) = copy_decoded_plane(&img, width, height, color_type, row_size, &mut pixels) {
         super::buffer_pool::recycle(pixels);
