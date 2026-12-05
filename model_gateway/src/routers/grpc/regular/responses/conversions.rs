@@ -940,6 +940,8 @@ pub(crate) fn chat_to_responses(
 
 /// The assistant's reasoning as the turn's first output item, when it
 /// reasoned: with the opaque encrypted copy when the request asked for it.
+/// Text or a call after it closed it; a generation that failed before
+/// either leaves it in progress, as the streamed turn does.
 fn reasoning_output_item(
     choice: &ChatChoice,
     original_req: &ResponsesRequest,
@@ -952,7 +954,11 @@ fn reasoning_output_item(
     let content = vec![ReasoningText {
         text: reasoning.clone(),
     }];
-    let status = Some("completed".to_string());
+    let message = &choice.message;
+    let followed = message.content.as_deref().is_some_and(|c| !c.is_empty())
+        || message.tool_calls.as_deref().is_some_and(|c| !c.is_empty());
+    let open = matches!(choice.finish_reason.as_deref(), Some("failed" | "error")) && !followed;
+    let status = Some(if open { "in_progress" } else { "completed" }.to_string());
     let include_encrypted = original_req
         .include
         .as_deref()
