@@ -356,12 +356,19 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   Where both specs state a line and neither tally has a time limit, the tally goes on in place.
   The line reads each earlier send there by the next delay, until that send ends.
 
-- **A raised delay can let a few sends go early**, at the push's own moment.
-  A decision still running under the spec before reads the tally by the old delay, and lets go the sends that the new delay would keep.
+- **A raised delay finds sends already let go.**
+  Each read ahead of the push let sends go by the old delay, and a decision still running under the spec before still does.
+  The tally that goes on keeps none of them.
 
 - **The line reads low by those sends**, and under `enforce` it can pass its limit by as many.
-  That lasts until they end, or to a report sampled at least the difference in delays later.
+  They were made between a report's sample less the new delay and that sample less the old one.
+
+- **The low read lasts until they end**, or to a report sampled at least the difference in delays later.
   A lowered delay opens nothing.
+
+- **A push can leave two tallies with no time limit behind.**
+  The line's tally then goes on with the first of them in the order of the spec before, which may be another profile's.
+  The old delay is then that tally's.
 
 - **A push can still start a line with no send.**
   The spec before stated no line: a first line, or a line stated again behind a spec with none.
@@ -371,7 +378,7 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   Another profile of the next spec keeps the old settings.
   Or two lines of the next spec read two new tallies and the push leaves one behind: the second line's starts so.
 
-- **Such a line reads low by each send decided ahead of the push**, until that send ends or to its worker's next report.
+- **Such a line reads low by each send made ahead of the push**, until that send ends or to its worker's next report.
   The report is one sampled at least `sent_report_delay_ms` behind the oldest of them.
   Until then an `enforce` line can admit up to its limit beside them.
 
@@ -380,6 +387,9 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   The low read ends with each send.
 
 - **From that report on**, each earlier send that it does not state counts again, past its own end, until a later report states it.
+
+- **A send decided ahead of such a push and sent behind it** reads as ended from its send on, where it holds a lease.
+  With no lease it counts from its send until a report states the work.
 
 - **Under `sent_ttl_ms` a push leaves a line's sends as they stand.**
   Such a tally takes no end, and reads none of its sends as ended at a push.
@@ -1352,7 +1362,7 @@ Log lines come at an edge, and none at a request:
 | A turn is never taken up. | Its bound is a lease's dispatch deadline. Then the ticket ends and its booking is freed. |
 | A spec is pushed while tickets wait. | [A ticket's life](#a-tickets-life) says each case. A push that ends a hold releases what it held, at once. |
 | A push states a line behind a spec with none, lifts `sent_ttl_ms`, or changes the delay where another profile keeps the old one or two lines' new tallies follow one. | The line can start with no send. Under `enforce` it can then admit up to its limit beside those sends, until they end or their worker reports. |
-| A push raises a tally's `sent_report_delay_ms` in place. | A decision still under the spec before can let a few sends go early. The line reads low by them until they end or a later report. |
+| A push raises a tally's `sent_report_delay_ms` in place. | The tally that goes on keeps none of the sends that the old delay let go. The line reads low by them until they end or a later report. |
 | A proxy ahead of the gateway ends an idle request. | It ends a held one too: no byte moves while a ticket waits. Keep `queue_timeout_ms` under that proxy's idle time. |
 | The estimate reads low: the pick holds less than the deepest holder. | The send counts by what the picked worker holds. A burst can pass by the difference, the whole prompts at most. |
 | A warm long turn lies past the read depth. | It reads as nearly whole. A line holds it longer than it must, and a match sends it to the pool for cold work. Raise `view.max_block_hashes`. |
