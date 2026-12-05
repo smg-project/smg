@@ -731,14 +731,6 @@ impl StreamingProcessor {
         let guards = body_guards(load_guards, reservation.as_ref());
         use bytes::Bytes;
 
-        let stop_params = (
-            chat_request.stop.clone(),
-            chat_request.stop_token_ids.clone(),
-            skip_special_tokens,
-            chat_request.no_stop_trim,
-            chat_request.ignore_eos,
-        );
-
         // A wire that bounds its events' delta sizes (MiniMax's) has the
         // channel re-chunked on its way out by its own numbers: the HTTP
         // relay re-slices the upstream body, here the gateway encodes the
@@ -780,7 +772,7 @@ impl StreamingProcessor {
                         stream,
                         &dispatch,
                         tokenizer_clone,
-                        stop_params,
+                        skip_special_tokens,
                         &mut chat_request,
                         &tx,
                         None,
@@ -817,7 +809,7 @@ impl StreamingProcessor {
                         *decode,
                         &dispatch,
                         tokenizer_clone,
-                        stop_params,
+                        skip_special_tokens,
                         &mut chat_request,
                         &tx,
                         pd_timing,
@@ -885,13 +877,19 @@ impl StreamingProcessor {
         tx: &SseSender,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
+        // The stream reads its stop rules from the spec.
+        let (stop, stop_token_ids, skip_special_tokens, no_stop_trim, ignore_eos) = stop_params;
+        original_request.stop = stop;
+        original_request.stop_token_ids = stop_token_ids;
+        original_request.no_stop_trim = no_stop_trim;
+        original_request.ignore_eos = ignore_eos;
         self.process_streaming_chunks_inner(
             Instant::now(),
             None,
             grpc_stream,
             &dispatch,
             tokenizer,
-            stop_params,
+            skip_special_tokens,
             &mut original_request,
             tx,
             None,
@@ -922,7 +920,7 @@ impl StreamingProcessor {
         mut grpc_stream: ProtoStream,
         dispatch: &context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
-        stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
+        skip_special_tokens: bool,
         original_request: &mut ChatResponseSpec,
         tx: &SseSender,
         pd_timing: Option<context::PdTiming>,
@@ -935,7 +933,7 @@ impl StreamingProcessor {
             self,
             dispatch,
             tokenizer,
-            stop_params,
+            skip_special_tokens,
             original_request,
             tx,
             pd_timing,
@@ -988,7 +986,7 @@ impl StreamingProcessor {
         decode_stream: ProtoStream,
         dispatch: &context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
-        stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
+        skip_special_tokens: bool,
         original_request: &mut ChatResponseSpec,
         tx: &SseSender,
         pd_timing: context::PdTiming,
@@ -1020,7 +1018,7 @@ impl StreamingProcessor {
                 decode_stream,
                 dispatch,
                 tokenizer,
-                stop_params,
+                skip_special_tokens,
                 original_request,
                 tx,
                 Some(pd_timing),
@@ -3847,7 +3845,7 @@ impl<'a> ChatStream<'a> {
         processor: &'a StreamingProcessor,
         dispatch: &'a context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
-        stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
+        skip_special_tokens: bool,
         spec: &'a ChatResponseSpec,
         tx: &'a SseSender,
         pd_timing: Option<context::PdTiming>,
@@ -3856,13 +3854,14 @@ impl<'a> ChatStream<'a> {
         prompt_text: Option<String>,
     ) -> Self {
         let model = &dispatch.model;
-        let (stop, stop_token_ids, skip_special_tokens, no_stop_trim, ignore_eos) = stop_params;
+        // The stop rules are read from the spec the stream borrows: the
+        // request's stop strings and ids are copied once, into the rules.
         let stop_rules = utils::stop_rules(
             &tokenizer,
-            stop.as_ref(),
-            stop_token_ids.as_ref(),
-            no_stop_trim,
-            ignore_eos,
+            spec.stop.as_ref(),
+            spec.stop_token_ids.as_ref(),
+            spec.no_stop_trim,
+            spec.ignore_eos,
         );
 
         // The wire's rules for this stream, decided once here.
