@@ -993,7 +993,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 
 | The spec writes | A request pays |
 |---|---|
-| Neither the match nor a line that reads the new term | In the crate's bench a single request 4 instructions at the most, a pair 10, an encode request 12, or 20 under a lent ring. [Cost](#cost) names the causes. |
+| Neither the match nor a line that reads the new term | In the crate's bench a single request 4 instructions at the most, a pair 10, an encode request 15, or 23 under a lent ring. [Cost](#cost) names the causes. |
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
 | The match on a pair, under profiles that read no holders | The hashes and a lookup where no index names a holder: 5,482 instructions for a prompt of 1,024 tokens, at 8 workers and at 64. |
@@ -1599,8 +1599,10 @@ Log lines come at an edge, and none at a request:
 - **A spec without the field** pays for each copy of a request's facts, which moves the field.
   Each request's maker also sets a field for the count that a pair's decode decided again states, and a pair's ask tests the spec's byte.
 
-- **In the crate's bench at 8 workers** a single request pays 4 instructions at the most, a pair 9, an encode request 12, or 20 under a lent ring.
+- **In the crate's bench at 8 workers** a single request pays 4 instructions at the most, a pair 9, an encode request 15, or 23 under a lent ring.
   A pair beside a decode ring pays 10: the lookup of its binding costs it 1 more.
+
+- **An encode request pays 5 of its 15 in its ask**, where its call is handed to the lookup of its decode's label.
 
 - **Under a lent ring an encode request copies its facts once for each item** whose key it places there.
   The bench's request holds four items, and one that holds more pays more.
