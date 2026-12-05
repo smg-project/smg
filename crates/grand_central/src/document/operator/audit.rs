@@ -118,7 +118,8 @@ fn base(standing: &PolicySpec) -> PolicySpec {
 }
 
 /// The binding a spec of one profile decides by where it writes none: that
-/// profile bound to every request, as its validator builds it.
+/// profile bound to every request that takes one worker, as its validator
+/// builds it.
 fn built(spec: &PolicySpec) -> BindingSpec {
     BindingSpec {
         profile: spec.profiles.keys().next().cloned(),

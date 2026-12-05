@@ -2091,8 +2091,9 @@ pub struct PolicySpec {
     /// The plans' rules.
     #[serde(default, skip_serializing_if = "is_default")]
     pub plans: PlansSpec,
-    /// The bindings in order; the first match wins. Empty binds the first
-    /// profile to everything.
+    /// The bindings in order; the first match wins. Empty binds the spec's one
+    /// profile to every request that takes one worker, and to no pair or
+    /// encode request. A spec of several profiles needs bindings.
     #[serde(default)]
     pub bindings: Vec<BindingSpec>,
     /// The sampling rate for explain.
@@ -2452,7 +2453,8 @@ const KEPT_NAME: &str =
 
 impl PolicySpec {
     /// A document of this version with the given profiles and nothing else
-    /// written: one profile binds to everything, more need bindings.
+    /// written: one profile binds to every request that takes one worker,
+    /// more need bindings.
     #[must_use]
     pub fn new(profiles: BTreeMap<String, ProfileSpec>) -> Self {
         Self {

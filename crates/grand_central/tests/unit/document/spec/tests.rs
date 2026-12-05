@@ -577,8 +577,8 @@ fn every_preset_validates_and_declares_its_needs() {
         assert!(!engine.needs().active_sessions, "{name}");
         assert!(!engine.needs().session_in_flight, "{name}");
         assert!(engine.profile_for("any", Phase::Single).is_some(), "{name}");
-        // One profile bound to every model and phase: the per-phase and
-        // per-binding reads are the summary.
+        // One profile bound to every model and phase under the `single` plan:
+        // the per-phase and per-binding reads are the summary.
         for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
             assert_eq!(engine.needs_for_phase(phase), engine.needs(), "{name}");
             assert_eq!(engine.needs_for("any", phase), engine.needs(), "{name}");
@@ -1243,7 +1243,7 @@ fn a_sampling_picker_without_a_scorer_is_refused() {
 }
 
 #[test]
-fn a_spec_without_bindings_binds_its_first_profile_to_everything() {
+fn a_spec_without_bindings_binds_its_one_profile_to_every_request_that_takes_one_worker() {
     let spec = doc(r#"{ "apiVersion": "smg.policy/v1",
           "profiles": { "only": { "filter": ["healthy"], "pick": "passthrough" } } }"#);
     let engine = spec.validate().expect("validates");
@@ -4201,7 +4201,7 @@ fn a_document_built_in_code_is_this_version_and_validates() {
     profiles.remove("q");
     let spec = PolicySpec::new(profiles);
     assert_eq!(spec.api_version, API_VERSION);
-    spec.validate().expect("one profile binds to everything");
+    spec.validate().expect("one profile needs no binding");
     let text = serde_json::to_string(&spec).expect("serializes");
     assert!(!text.contains("kind"), "{text}");
 }
