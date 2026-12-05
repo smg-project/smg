@@ -250,7 +250,8 @@ fn said_behind(
     let (mut said, now): (SidesSaid, _) = ([None; 2], Instant::now());
     let lends: Lends<'_> = &|_| None;
     let (counted, room) = (SessionCountedUnder::default, Some((&mut said, lends)));
-    let decision = lists.decide_sides::<false>(
+    let mut decision = undecided();
+    lists.decide_sides::<false>(
         own,
         sides,
         None,
@@ -263,6 +264,7 @@ fn said_behind(
         counted,
         room,
         false,
+        &mut decision,
     );
     (decision, said)
 }
@@ -1153,7 +1155,8 @@ fn taken_by_the_call(host: &Host) -> Vec<(usize, Option<WorkerId>)> {
         let (mut said, now): (SidesSaid, _) = ([None; 2], Instant::now());
         let lends: Lends<'_> = &|_| None;
         let (counted, room) = (SessionCountedUnder::default, Some((&mut said, lends)));
-        let decision = lists.decide_sides::<false>(
+        let mut decision = undecided();
+        lists.decide_sides::<false>(
             own,
             sides,
             None,
@@ -1166,6 +1169,7 @@ fn taken_by_the_call(host: &Host) -> Vec<(usize, Option<WorkerId>)> {
             counted,
             room,
             false,
+            &mut decision,
         );
         let shadow = said[PairSide::Decode.index()].expect("the decode's shadow");
         assert_ne!(shadow.kind, ShadowKind::Skipped, "the shadow ran");

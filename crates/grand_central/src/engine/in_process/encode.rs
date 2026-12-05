@@ -48,7 +48,7 @@ use super::{
     overlap,
     pair::{
         count_sides, issued, listed, not_decided, said_apart, sides_under, stamp, tried_engines,
-        Buffers, PairLists, Room, SidesSaid, BUFFERS,
+        unanswered, undecided, Buffers, PairLists, Room, SidesSaid, BUFFERS,
     },
     signals, single, InProcess, LendsLists, Loaded, PoolMembers, WorkerLists,
 };
@@ -299,6 +299,8 @@ impl EncodeLists<'_> {
         }
         let sides = self.asked(engine);
         // No maker names an entry in a tree here: no tree is asked for.
+        // The decision's room is this entry's own, which answers a value.
+        let mut decision = undecided();
         self.decide_over::<false>(
             engine,
             sides,
@@ -313,7 +315,9 @@ impl EncodeLists<'_> {
             |_| true,
             SessionCountedUnder::default,
             None,
-        )
+            &mut decision,
+        );
+        decision
     }
 
     /// The engine's own value of each of the pair's two lists, asked of
@@ -492,9 +496,13 @@ impl EncodeLists<'_> {
     /// mask of its own, or a hard demand that leaves a side nobody, is
     /// answered as its pair alone and counts no side. A pair's own request
     /// there counts each side as skipped.
+    ///
+    /// The decision is written into `into`, which the caller lends, as a
+    /// pair's is into its room ([`PairLists::decide_sides`]): each road
+    /// here writes it once, and the thread's buffers answer nothing.
     #[expect(
         clippy::too_many_arguments,
-        reason = "a pair's inputs and the encode side's"
+        reason = "a pair's inputs, the encode side's and the decision's room"
     )]
     fn decide_over<'p, const TREES: bool>(
         &self,
@@ -511,7 +519,8 @@ impl EncodeLists<'_> {
         sends_to_encoder: impl Fn(u32) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
         mut room: Option<Room<'_, '_>>,
-    ) -> Decision {
+        into: &mut Decision,
+    ) {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
         // The engine as its pair's side shadows take it: the name stands
         // for the document's engine inside the decision below.
@@ -524,7 +533,8 @@ impl EncodeLists<'_> {
         let demanded = !request.constraints.demands.is_none();
         if left_to_its_pair(&request.constraints) {
             placed.clear();
-            return pair.decide_over(engine, (prefill, decode), loads, now, request, None);
+            pair.decide_over(engine, (prefill, decode), loads, now, request, None, into);
+            return;
         }
         // The name each side of the pair reads the count of the key's
         // requests under, as a pair's own decision names it. It is the one
@@ -574,7 +584,7 @@ impl EncodeLists<'_> {
             }
             None => facts,
         };
-        let decide = |buffers: &mut Buffers| {
+        let decide = |buffers: &mut Buffers, into: &mut Decision| {
             // An encode request's trace names its best rows. The thread's
             // scratch keeps the word of its last decision, which a pair's
             // may have been ([`PairLists::decide_sides`]): this one states
@@ -713,8 +723,9 @@ impl EncodeLists<'_> {
                                 placed.clear();
                                 let (seed, generation) = (facts.seed, pool.generation);
                                 let stage = demand.stage();
-                                return shed(ShedReason::NoEndpoints, stage, seed, generation)
+                                *into = shed(ShedReason::NoEndpoints, stage, seed, generation)
                                     .of_side(side);
+                                return;
                             }
                             Some(judged)
                         }
@@ -724,7 +735,8 @@ impl EncodeLists<'_> {
                             let (seed, generation) = (facts.seed, pool.generation);
                             let none =
                                 shed(ShedReason::NoEndpoints, BINDING_LABELS, seed, generation);
-                            return side.map_or(none, |side| none.of_side(side));
+                            *into = side.map_or(none, |side| none.of_side(side));
+                            return;
                         }
                     }
                 };
@@ -777,13 +789,15 @@ impl EncodeLists<'_> {
                         if prefills.is_empty() || decodes.is_empty() {
                             let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
                             let (prefills, own) = (!prefills.is_empty(), &met[0]);
-                            return engine
+                            *into = engine
                                 .decide_over_an_empty_list(facts, &pool, prefills, own, scratch);
+                            return;
                         }
                         let (stage, seed, generation) =
                             (demand.stage(), facts.seed, pool.generation);
-                        return shed(ShedReason::NoEndpoints, stage, seed, generation)
-                            .of_side(side);
+                        *into =
+                            shed(ShedReason::NoEndpoints, stage, seed, generation).of_side(side);
+                        return;
                     }
                     (met.each_ref(), demanded)
                 }
@@ -866,7 +880,7 @@ impl EncodeLists<'_> {
             // The road that asks each side's tree is an instance of this
             // function of its own, as a pair's is.
             if TREES {
-                return overlap::decide_in_trees(
+                *into = overlap::decide_in_trees(
                     &engine.affinity,
                     spec,
                     facts,
@@ -880,6 +894,7 @@ impl EncodeLists<'_> {
                     over_columns,
                     |_, _| {},
                 );
+                return;
             }
             overlap::decide_by_columns(
                 &engine.affinity,
@@ -892,32 +907,30 @@ impl EncodeLists<'_> {
                 over_columns,
                 // An encode request turns nothing in its pick here.
                 |_, _| {},
-            )
+                into,
+            );
         };
-        let decision = BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
+        BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
-                let decision = decide(&mut buffers);
+                decide(&mut buffers, into);
                 // The word that a decision's picks take no turn of a list
                 // goes back with the buffers, as a pair's does
                 // ([`pair::Turnless`]).
                 buffers.scratch.turnless([false; 2]);
-                decision
             }
             // A stage asked for a decision from inside its own, on this
             // thread: that decision takes buffers of its own, and its word
             // of a shed is kept for its call ([`said_apart`]).
             Err(_) => {
                 let mut own = Buffers::default();
-                let decision = decide(&mut own);
+                decide(&mut own, into);
                 said_apart(&own.scratch);
-                decision
             }
         });
         // The thread's list goes back for its next retry.
         if let Some(tried) = tried {
             single::TRIED.set(tried);
         }
-        decision
     }
 }
 
@@ -978,14 +991,38 @@ impl InProcess {
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
     ) -> Result<(DecideOutcome, bool), DecisionRefused> {
+        let mut whole = None;
         let document = self.in_force();
-        self.under(&document)
-            .decide_encode_at(maker, items, placed, clock, None)
+        let decided = self
+            .under(&document)
+            .decide_encode_into(maker, items, placed, clock, None, &mut whole);
+        // The document is let go ahead of the answer's making, as a pair's
+        // entry lets it go ([`Self::decide_at`]).
+        drop(document);
+        decided?;
+        // A decision that was made wrote its answer.
+        let (answer, later) = whole.ok_or(DecisionRefused::Faulted)?;
+        // The value is made of the room's parts: the decision is copied
+        // out of the room once, and the lease's words leave it as values.
+        // Handed on whole, the room was copied whole at each move its host
+        // made of the answer: a host that moved it four times read 61
+        // instructions more a request, counted with Callgrind.
+        let DecideOutcome {
+            decision,
+            lease,
+            decode_session,
+        } = answer;
+        let answer = DecideOutcome {
+            decision,
+            lease,
+            decode_session,
+        };
+        Ok((answer, later))
     }
 }
 
 impl Loaded<'_, '_> {
-    /// [`Self::decide_encode_at`] with nothing its host hears of later: no
+    /// [`InProcess::decide_encode_at`] with nothing its host hears of later: no
     /// lease is issued, no id is taken and no stage is told. For a host
     /// that files a pick's lease itself, as [`Self::decide_without_lease`]
     /// is for a single request and for a pair, under the document this
@@ -1021,7 +1058,7 @@ impl Loaded<'_, '_> {
     ///
     /// # Errors
     ///
-    /// As [`Self::decide_encode_at`].
+    /// As [`InProcess::decide_encode_at`].
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(
@@ -1065,29 +1102,39 @@ impl Loaded<'_, '_> {
             let room = sides
                 .filter(|_| self.document.any_shadow)
                 .map(|said| (said, lends));
+            // The decision's room is this entry's own, which answers a
+            // value.
+            let mut decision = undecided();
+            let into = &mut decision;
             decide(
                 self, lists, request, items, loads, placed, now, token_key, sends_to, encoder,
-                counted, room,
-            )
+                counted, room, into,
+            );
+            decision
         })
     }
 
     /// [`InProcess::decide_encode_at`] under the document this value
-    /// holds: for a caller that reads that document further behind the
-    /// decision, as the call that places a request does.
+    /// holds, for a caller that keeps the answer's room itself and reads
+    /// that document further behind the decision, as the call that places
+    /// a request does. The answer is written into `whole` beside whether
+    /// the request stated the later decode, as a pair's is
+    /// ([`Self::decide_into`]). Its caller hands `whole` empty, and only a
+    /// decision fills it.
     ///
     /// `late` is the request as the engine's own call made it, which names
     /// its call: the request is asked of its admission at that call's
     /// first ask alone ([`asked_of_its_admission`]). A host's own maker
     /// hands none, and its decision is asked.
-    pub(super) fn decide_encode_at(
+    pub(super) fn decide_encode_into(
         self,
         maker: &impl LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
         late: Option<&super::place::Made<'_, '_>>,
-    ) -> Result<(DecideOutcome, bool), DecisionRefused> {
+        whole: &mut Option<(DecideOutcome, bool)>,
+    ) -> Result<(), DecisionRefused> {
         self.over_three(maker, placed, |lists, request, loads, placed| {
             let later = request.constraints.decode_later;
             let sends_to = |target: &_| maker.sends_to(target);
@@ -1096,7 +1143,9 @@ impl Loaded<'_, '_> {
             let counted = || maker.session_counted_under();
             let spec = &self.document.spec;
             let lends = |shadow| maker.shadow_ring(spec, shadow);
-            let decided = decided(
+            // The answer is built in the caller's room, as a pair's is.
+            let answer = &mut whole.insert((unanswered(), later)).0;
+            decided(
                 self,
                 lists,
                 request,
@@ -1110,8 +1159,8 @@ impl Loaded<'_, '_> {
                 counted,
                 &lends,
                 late,
+                answer,
             );
-            (decided, later)
         })
     }
 
@@ -1186,11 +1235,12 @@ impl Loaded<'_, '_> {
 /// prefixes is written for the first target it takes, as a pair's is.
 /// `sends_to_encoder` says whether it sends to an encoder the decision
 /// placed ([`RequestMaker::sends_to_encoder`]): the record is written for
-/// no target where it does not.
+/// no target where it does not. The decision is written into `into`,
+/// which the caller lends.
 #[inline]
 #[expect(
     clippy::too_many_arguments,
-    reason = "an encode request's inputs, and where its caller sends it"
+    reason = "an encode request's inputs, where its caller sends it and its room"
 )]
 pub(super) fn decide<'p>(
     own: Loaded<'_, '_>,
@@ -1205,7 +1255,8 @@ pub(super) fn decide<'p>(
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     room: Option<Room<'_, '_>>,
-) -> Decision {
+    into: &mut Decision,
+) {
     // The engine's own value of each of the pair's lists, asked of the
     // list's cell once. The encoders' is asked where it is read: here
     // for the wires of a request with items whose pair's lists are on its
@@ -1217,19 +1268,21 @@ pub(super) fn decide<'p>(
         encoders = asked;
         if !on_wires {
             placed.clear();
-            return single::declined(own, request, WIRES);
+            *into = single::declined(own, request, WIRES);
+            return;
         }
     }
     if held_from_a_later_decode(request, &items) {
         placed.clear();
-        return single::declined(own, request, DECODE_LATER);
+        *into = single::declined(own, request, DECODE_LATER);
+        return;
     }
     // The pair's side that may be decided inside a token tree its host
     // lends is asked for its tree on a road of its own, as a pair's is.
     let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
     let kind = request.facts.hash_kind;
     if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
-        return lists.decide_over::<true>(
+        lists.decide_over::<true>(
             own,
             sides,
             encoders,
@@ -1243,7 +1296,9 @@ pub(super) fn decide<'p>(
             sends_to_encoder,
             counted,
             room,
+            into,
         );
+        return;
     }
     lists.decide_over::<false>(
         own,
@@ -1259,7 +1314,8 @@ pub(super) fn decide<'p>(
         sends_to_encoder,
         counted,
         room,
-    )
+        into,
+    );
 }
 
 /// Whether these lists leave a request of `cx` to its pair: it states a
@@ -1517,9 +1573,12 @@ fn asked_of_its_admission(
 /// keep its values where a call leaves them. A request its admission
 /// refuses is answered ahead of its shadows: none is asked, and none is
 /// counted.
+///
+/// The answer is written into `answer`, the room its caller lends, around
+/// the room of its decision, as a pair's is ([`super::pair::decided`]).
 #[expect(
     clippy::too_many_arguments,
-    reason = "an encode request's inputs, where its caller sends it and its call's request"
+    reason = "an encode request's inputs, where its caller sends it, its call's request and its answer's room"
 )]
 pub(super) fn decided<'p>(
     own: Loaded<'_, '_>,
@@ -1535,7 +1594,8 @@ pub(super) fn decided<'p>(
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
     late: Option<&super::place::Made<'_, '_>>,
-) -> DecideOutcome {
+    answer: &mut DecideOutcome,
+) {
     if own.document.admits {
         // The ask reads a copy: the decision's own items are lent to no
         // call, and stay where the pass keeps them.
@@ -1545,13 +1605,15 @@ pub(super) fn decided<'p>(
         if let Some(refused) = refused {
             // Answered as a pair's refusal is: no lease, and no encoder.
             placed.clear();
-            return issued(own, request, refused, None, now, false);
+            answer.decision = refused;
+            issued(own, request, answer, None, now, false);
+            return;
         }
     }
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
-    let decision = decide(
+    decide(
         own,
         lists,
         request,
@@ -1564,10 +1626,11 @@ pub(super) fn decided<'p>(
         sends_to_encoder,
         counted,
         room,
+        &mut answer.decision,
     );
     if shadowed {
         count_sides(own, said, false);
     }
     // An encode request's pair always takes its lease.
-    issued(own, request, decision, None, now, true)
+    issued(own, request, answer, None, now, true);
 }

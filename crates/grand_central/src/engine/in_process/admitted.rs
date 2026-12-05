@@ -175,8 +175,7 @@ impl PoolMembers {
             let records = self.records(spec, &own.clock);
             // Under bindings that hold their workers to labels the pool is
             // the list's own cut for their mask.
-            let mut none = Vec::new();
-            let cut = records.carrying_among(labels, None, &mut none);
+            let cut = records.carrying(labels);
             let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
             admitted.staffed(&lines, pool, list, loads, &own.clock, now);
             Some((lines, every))

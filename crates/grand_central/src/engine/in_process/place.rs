@@ -2752,7 +2752,7 @@ const fn declined(stated: &'static str) -> Unplaced {
 /// ([`InProcess::explained`]). A single's ask and a pair's decide here,
 /// three lists with no item
 /// stated among the pairs. An encode request's items are decided with its
-/// pair in one call ([`Loaded::decide_encode_at`]), and a decode decided
+/// pair in one call ([`Loaded::decide_encode_into`]), and a decode decided
 /// again is asked through its guard ([`decode_again`]).
 ///
 /// `plain` is what the ask found the request to state ([`plain_of`]),
