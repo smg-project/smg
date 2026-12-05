@@ -75,6 +75,7 @@ A bare name has weight 1, so `least-load` counts for three quarters here.
 
 A *stage* is one filter, scorer or picker.
 The [stages page](docs/stages.md) has each stage's rules, defaults and limits.
+[Route by load](docs/route-by-load.md) shows the stages that follow a worker's load, with a worked example.
 
 ### Filters
 
@@ -250,7 +251,7 @@ It still calls the policy spec "the policy document".
 
 - Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
 
-- A pair plan beside such a match on the road of an SMG gateway under a standalone service: no case checks that road yet.
+- A `pd-pair` binding beside such a match on the HTTP pair router of an SMG gateway under a standalone service: no case checks that road yet.
 
 - An `overload` block chosen by the request: not planned.
   A host builds its workers with one default set of thresholds, and an SMG gateway's routes read one shed word for the process.
