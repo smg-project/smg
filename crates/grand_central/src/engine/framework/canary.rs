@@ -267,11 +267,12 @@ impl Engine {
     /// makes the host's requests states the canary profile's places for a
     /// request the canary takes ([`Canary::ring_of_its_own`]). Under any
     /// other host a request states one list of places, the binding's own
-    /// profile's, and such a canary is refused. Such a host is a lender
-    /// with a maker of its own, or a controller. It is refused under a
-    /// document that matches by a fact of the request too, whatever the
-    /// host. What answers there for a model's place on a lent ring answers
-    /// for a binding's own profile ([`Self::ring_profiles`]).
+    /// profile's or a named one's, and such a canary is refused. Such a
+    /// host is a lender with a maker of its own, or a controller. It is
+    /// refused under a document that matches by a fact of the request
+    /// too, whatever the host. What answers there for a model's place on
+    /// a lent ring answers for a binding's own profile
+    /// ([`Self::ring_profiles`]).
     ///
     /// # Errors
     ///
