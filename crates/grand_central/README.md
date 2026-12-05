@@ -133,6 +133,8 @@ Add `--policy-spec FILE` to run a policy spec of your own.
 [Run Grand Central inside the gateway](docs/run-in-the-gateway.md) has the three flags, what the start refuses and what changes for your metrics.
 A gateway whose every router is a third-party provider's starts no engine: see [the options](docs/design.md#93-the-options).
 
+[Try a change safely](docs/try-a-change-safely.md) shows how to run a new profile as a shadow or a canary, and how to check a spec before it is applied.
+
 A request can name the profile that decides it in the header `x-smg-policy-profile`, where its binding says `override: allowed`.
 [The policy spec](docs/policy-spec.md#a-request-that-names-its-profile) has the rules.
 
