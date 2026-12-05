@@ -233,6 +233,7 @@ It still calls the policy spec "the policy document".
 [The reference tables](docs/reference-tables.md) list the built-in stages, the controller's flags and limits, the gateway's answers and the refusal names.
 
 - [The policy spec](docs/policy-spec.md): its fields, [bindings](docs/policy-spec.md#bindings) and [plans](docs/policy-spec.md#plans)
+- [The spec field reference](docs/spec-field-reference.md): every field of a spec in tables, with its type, bounds and default
 - [Prefill and decode pairs](docs/policy-spec.md#prefill-and-decode) and [encode with a pair](docs/policy-spec.md#encode-with-a-pair)
 - [Prefill-decode and encode](docs/prefill-decode-and-encode.md): the three plans, how a pair is picked and how strictly it must match, with a worked example
 - [Overload](docs/policy-spec.md#overload), [sessions](docs/policy-spec.md#sessions), [a request's key](docs/policy-spec.md#the-requests-key), [shadows](docs/policy-spec.md#a-shadow-profile), [canaries](docs/policy-spec.md#a-canary-profile) and [reserved fields](docs/policy-spec.md#reserved-fields)
