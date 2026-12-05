@@ -12,6 +12,8 @@ use crate::{
     tracking::dispatch_credit::DispatchCredit,
 };
 
+mod listed;
+
 #[test]
 fn a_parameter_key_written_twice_is_refused_inside_maps_and_lists() {
     let score_yaml = |score: &str| {
