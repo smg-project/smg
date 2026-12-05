@@ -1341,7 +1341,7 @@ The store puts each document it applies in force on it, by `InProcess::apply`, t
 The session table stands across the call.
 So does the record of sent prompts, as a rule: a document that keys a model's record another way can start that record anew, by another kind of the model's index or by other boundaries under a hash index (section 4.5).
 So do the stages of a profile whose name and text did not change, with what they remember, under the rules that follow.
-Nothing is kept unless both documents were validated over one stage table: the stock one, or one table of the host's own that took no stage between the two validations.
+No stage is kept unless both documents were validated over one stage table: the stock one, or one table of the host's own that took no stage between the two validations.
 
 A profile's stages are built from its own block, the document's `view`, its `signals` and the `plugins` entry of each plugin the profile names.
 So a new document that changes `view` or `signals` builds every profile anew, with one exception.
@@ -1370,9 +1370,16 @@ The words to hear and `Lifecycle::keeps_loads` are compared as the two stages an
 A factory of the host's own may build such a stage.
 A stage built again under another name is no such stage: the check refuses its document.
 
-A count of sends stands where a profile that reads it is kept.
-A profile built new beside it reads the same count, and a send is counted once.
-A count none of whose readers is kept is built new, and takes over the sends the standing counts hold (`Engine::succeed`).
+A count of sends stands where the standing document holds one under the same settings, whether a profile that reads it is kept or not.
+A profile built new reads that count, and a send is counted once, whichever of the two engines is told it.
+A count under settings that no standing count has is built new, and takes a copy of the sends the standing counts hold (`Engine::succeed`).
+One count is the exception, where both documents state an admission's line: a line's count under another report delay.
+Under no time limit it goes on with a standing count, one under no time limit that counts each send whole.
+That is the count its line read, where the push leaves it behind or a count that no line reads keeps its settings, else one left behind.
+It reads that count's entries by its own delay (`Engine::keep_from`).
+Where a count that no line reads keeps those settings, that count is built new and takes a copy.
+Where a second line's count holds the count its line read, the line's count takes a copy of it and is told each later word (`DispatchCredit::copy_told`).
+Each profile that reads it is built anew, though its name and text did not change.
 Profiles whose stages read a count under the same `sent_ttl_ms` and `sent_report_delay_ms` read one count.
 A document that states neither, as the one built from the routing settings does, puts them all under one.
 
@@ -4944,7 +4951,7 @@ The trees of the page before are let go whole, a model's token tree and its stri
 A spec of the size in force moves nothing.
 And a push can start a sample (`explain.sample`), and end one.
 A gateway under a controller restates a request's id on the request while the document in force keeps a sample, so a decision kept behind such a push stands under the id the response shows.
-While the document keeps none, a client's own value under that header stays as it came.
+While the document keeps none and issues no session id, a client's own value under that header stays as it came.
 A request that crossed the gateway's edge ahead of a push is decided with what stood under the header then.
 
 The gateway states one name to its controller, made once at the start: its host's name, a dash and its listen port, as `gateway-7c9f4-30000`.

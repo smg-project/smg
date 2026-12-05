@@ -18,7 +18,7 @@ use crate::{
         view::RequestFacts,
     },
     policies::random::Random,
-    stages::registry::StageRegistry,
+    stages::{registry::StageRegistry, Lifecycle},
 };
 
 impl InProcess {

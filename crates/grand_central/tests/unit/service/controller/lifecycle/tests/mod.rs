@@ -1228,12 +1228,15 @@ fn a_lease_above_the_generation_in_force_tells_no_stage_and_its_send_is_counted(
 /// Two sends said inside an apply, between the engine's turn and the
 /// publication of the generation's world: each enters the count of the
 /// generation the standing world holds. `apply` puts the second
-/// generation in force and hands back its count. The answer is what
-/// that count reads, and then what the count before reads, on a worker
-/// sent to before the apply and on one first sent to inside it. No
-/// word of a lease takes a send out of a count, so the ends said
-/// behind the publication leave both counts as they stood.
-fn said_inside_an_apply(apply: impl FnOnce(&MemoryStore) -> Arc<DispatchCredit>) -> [[u32; 2]; 2] {
+/// generation in force and hands back its count. The answer is whether
+/// that count is the count before, what it reads, and then what the
+/// count before reads, on a worker sent to before the apply and on one
+/// first sent to inside it. No word of a lease takes a send out of a
+/// count, so the ends said behind the publication leave both counts as
+/// they stood.
+fn said_inside_an_apply(
+    apply: impl FnOnce(&MemoryStore) -> Arc<DispatchCredit>,
+) -> (bool, [[u32; 2]; 2]) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     let t0 = Instant::now();
@@ -1272,7 +1275,6 @@ fn said_inside_an_apply(apply: impl FnOnce(&MemoryStore) -> Arc<DispatchCredit>)
         }
     });
     let standing = apply(&store);
-    assert!(!Arc::ptr_eq(&first, &standing), "a count built new");
     let reads = |count: &DispatchCredit| [sends(count, known), sends(count, fresh)];
     let read = [reads(&standing), reads(&first)];
     for (id, served) in [(2, known), (3, fresh)] {
@@ -1280,19 +1282,19 @@ fn said_inside_an_apply(apply: impl FnOnce(&MemoryStore) -> Arc<DispatchCredit>)
     }
     let behind_the_ends = [reads(&standing), reads(&first)];
     assert_eq!(behind_the_ends, read, "an end takes no send out");
-    read
+    (Arc::ptr_eq(&first, &standing), read)
 }
 
-/// A count built new under the settings that stood took the entries of
-/// the count before over at the engine's turn and shares them: it
-/// reads a send said inside the apply to a rank that stood there, as
-/// it reads the sends said before the apply. A rank first heard in the
-/// window stands in the count before alone, which no decision reads
-/// behind the publication: the new count is one send short on it.
+/// A generation that builds its profile anew under the settings that
+/// stood goes on with the count before: the count in force is that
+/// count itself. It reads each send said inside the apply as it reads
+/// the sends said before it, on a rank that stood there and on a rank
+/// first heard in the window.
 #[test]
-fn a_send_said_inside_an_apply_is_read_by_the_count_built_for_its_generation() {
-    let read = said_inside_an_apply(|store| counting_and_hearing(store, 2).0);
-    assert_eq!(read, [[2, 0], [2, 1]]);
+fn a_send_said_inside_an_apply_is_read_by_the_count_that_goes_on() {
+    let (same, read) = said_inside_an_apply(|store| counting_and_hearing(store, 2).0);
+    assert!(same, "the count before goes on");
+    assert_eq!(read, [[2, 1], [2, 1]]);
 }
 
 /// A count built new under settings no standing count has shares no
@@ -1302,7 +1304,8 @@ fn a_send_said_inside_an_apply_is_read_by_the_count_built_for_its_generation() {
 /// rank first heard there: the count before holds those alone.
 #[test]
 fn a_send_said_inside_an_apply_is_in_no_copy_of_a_count_under_other_settings() {
-    let read = said_inside_an_apply(|store| counting_under(store, 2, Some(60_000)));
+    let (same, read) = said_inside_an_apply(|store| counting_under(store, 2, Some(60_000)));
+    assert!(!same, "a count built new");
     assert_eq!(read, [[1, 0], [2, 1]]);
 }
 

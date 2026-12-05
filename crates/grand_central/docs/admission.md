@@ -334,18 +334,111 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   The tally takes every send a profile hears of, whichever profile decided it.
   So a line counts a request from its send on.
 
-- **A send counts until a report.**
-  It leaves the tally at a report of its worker, or at `sent_ttl_ms`, and not when its request ends.
-  So between two reports the held bands pass one limit at most, and the sends of every band count against it.
+- **A send leaves a line at its request's end**, where its host tells that end.
+  The line reads the tally less the ended sends, from its worker's next restate on: a second at most.
+  `has-room` and a profile's other stages read the tally whole, and keep their answers.
 
-- **Where requests end sooner than reports come**, a line reads many times the pool's load: about a report's interval over a request's time.
-  A host that reads loads more often narrows it.
-  An SMG gateway reads them every ten seconds by default (`--load-monitor-interval`).
+- **Where an end takes nothing**, a send counts until a report states the work, or to its time limit.
+  That holds for a host that tells no end, under `sent_ttl_ms`, and for a pick kept from its profile.
+
+- **A place that holds no lease states its send, and no end.**
+  [Cost](#cost) says which place holds none.
+  Its send counts until a report states the work.
+  An SMG gateway tells the end of each request that holds a lease, where its load guard goes.
+
+- **A gateway under a controller reads no worker's load.**
+  There a send whose end takes nothing stays on its line until `sent_ttl_ms`, where the profile sets one, or its worker's next membership change.
+  So its own line reads high by each such send it counted.
+
+- **A send that a report crosses can count on past its end**, and the line reads high until its worker's next report.
+  One is decided ahead of the report's sample and sent behind it.
+  The other is sent behind it and ends ahead of the report's first read.
+
+- **A push that changes a tally's `sent_report_delay_ms` keeps a line's earlier sends.**
+  Where both specs state a line and neither tally has a time limit, the tally goes on in place.
+  The line reads each earlier send there by the next delay, until that send ends.
+
+- **So does a push that changes the delay beside a second line's tally.**
+  Another line keeps the old settings on that tally, or two lines take two new delays and the push leaves one tally behind.
+
+- **One line then keeps the tally, and the other takes a copy of it** where no other tally is left: each send that stands, and each that ended.
+
+- **The copy is told each later send and each end.**
+  The old tally hands on those that a request still decided under the spec before tells it, so the line reads on across the push.
+
+- **A raised delay finds sends already let go.**
+  Each read ahead of the push let sends go by the old delay, and a decision still running under the spec before still does.
+  The tally that goes on keeps none of them, and neither does a copy.
+
+- **The line reads low by those sends**, and under `enforce` it can pass its limit by as many.
+  They were made between a report's sample less the new delay and that sample less the old one.
+
+- **The low read lasts until they end**, or to a report sampled at least the difference in delays later.
+  A lowered delay opens nothing.
+
+- **A push can leave two tallies with no time limit behind.**
+  The line's tally then goes on with the one that the line read.
+
+- **A line that cannot keep the tally it read goes on with the first one left**, in the order of the spec before.
+  That may be another profile's, and the old delay is then that tally's.
+
+- **Where another tally keeps the old settings and no line reads it**, the line's tally still goes on in place.
+  The push then builds every profile that reads the other tally anew, though nothing of it changed.
+
+- **Those profiles' stages lose what they hold**, and read a copy of the earlier sends whole.
+  A line that a later push states on that copy reads low by each of those sends, until it ends or to its worker's next report.
+
+- **Five stock stages hold something of their own.**
+  `bucket` loses its split of sizes and its bookings, `round-robin` its turns among the workers that pass, and `warmup-slice` its counts.
+  `resident-work` loses its own count of sends, and `consistent-hash` forgets which workers left a moment ago.
+
+- **Each learns again as requests come.**
+  `bucket` learns its sizes again within one `adjust_interval_s`, and `resident-work` reads a worker low until that worker's next report.
+  Who holds a prompt, the record of sent prompts and the session pins are the engine's, and stand.
+
+- **A push can still start a line with no send.**
+  The spec before stated no line: a first line, or a line stated again behind a spec with none.
+  Or the push lifts the tally's `sent_ttl_ms`.
+
+- **A line that a push states anew beside lines that stood** reads a tally that stood, with its sends.
+  It is new under another admission's name, on another pool, or with its first `sent.` term.
+
+- **Such a line can start with no send too.**
+  It does where no tally of the spec before stands under its `sent_ttl_ms` and `sent_report_delay_ms`, and the push leaves none with no time limit behind.
+  A profile's second count, under `spill.uncached_credit`, is no such tally.
+
+- **Such a line reads low by each send made ahead of the push**, until that send ends or to its worker's next report.
+  The report is one sampled at least `sent_report_delay_ms` behind the oldest of them.
+  Until then an `enforce` line can admit up to its limit beside them.
+
+- **Nobody knows which of those sends has ended**: no end is told under no line or a time limit, and none reaches such a line's copy.
+  Kept, a send whose end was missed would count until a report, or for good with none.
+  The low read ends with each send.
+
+- **From that report on**, each earlier send that it does not state counts again, past its own end, until a later report states it.
+
+- **A send decided ahead of such a push and sent behind it** reads as ended from its send on, where it holds a lease.
+  With no lease it counts from its send until a report states the work.
+
+- **Under `sent_ttl_ms` a push leaves a line's sends as they stand.**
+  Such a tally takes no end, and reads none of its sends as ended at a push.
+  A send told across the end of a push that changes its settings misses it.
+
+- **Two rarer sends count on too.**
+  One is decided ahead of a membership change that names its worker and sent behind it: a leave and a return, or a resize.
+  The other is told across the end of a push that states the first line and keeps the tally's settings.
+
+- **Each of those two stands** until its worker's next report, or its next membership change.
+  A send is told across a push's end where its request is still decided under the spec before, from the push's last step on.
 
 - **A pick kept from its profile.**
   A sessions rule that says `rule_placed: untold` keeps its picks from every profile's tally.
   Where an admission with a line is on, the admissions count such a pick's send in a tally of their own.
   A line reads the two as one sum.
+
+- **A kept pick can miss a push.**
+  Told across the push's end, it lands in the old tally alone where the push changes a profile's `sent_ttl_ms` or `sent_report_delay_ms`, or where it is its worker's first.
+  The line reads low by it until it ends or its worker reports.
 
 - **A request's part.**
   A request adds to a line what its send adds to the line's `sent.` terms: one request, and its prompt's tokens.
@@ -413,6 +506,10 @@ Time has no event, so the engine's upkeep finds the stale reports.
 It runs once a second, and a gate can close that much late.
 Of the four events, only a send's count is on a request's road, for a request of any band.
 For each pool its worker stands in, it adds the request and its tokens to the worker's sums and to the pool's, behind one lookup of the worker.
+
+A request's end is none of the four: it restates nothing.
+It adds the request's part to its worker's ended sends in the tally, behind one lookup of the worker's row.
+Each restate of that worker reads the tally less them, and the first read of its next report starts them anew.
 
 A request of a held band reads its model's latched flag first: whether some line is crossed or a ticket waits.
 Only with the gate open does it read each line's room: one number a line, four at most.
@@ -620,6 +717,7 @@ This section is a host's own process.
 - **Pacing.**
   A turn books its request's part at once, and the tally counts the send behind it.
   So a report's room is never handed out twice, and no timer paces a release.
+  Between two reports, the upkeep's pass finds the room that ended requests free.
 
 - **Turn.**
   A turn is a decision, never a send.
@@ -1331,7 +1429,7 @@ Log lines come at an edge, and none at a request:
 | Several gateways release at once. | Under a controller there is one room. Without one, `share` bounds each gateway. A skew of one round of reports remains. |
 | A gateway shuts down while it holds requests. | It closes the step first and refuses each request at once. The client retries elsewhere. |
 | The load feed stops. | No fresh report closes the gate, for the held bands alone. The step adds no feed of its own. `line_workers` at zero is the alarm. |
-| Reports come slower than requests end. | Not answered in this build. A line counts each send until its worker's next report, and holds a pool that stands idle. Read loads more often. |
+| Requests end sooner than reports come. | A line lets a send go at its request's end, and hands the room out between two reports. With no end told, it holds until the next report. |
 | Workers are replaced under held requests. | Tickets belong to the admission and the model. An empty pool sheds them at once. One engine writes the series, by admission. |
 | A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. `queue_timeout_ms` bounds the wait, and the counts by band show it. [A scheduler by band](#a-scheduler-by-band) proposes ageing for it. |
 | A reserve is set too high, and a pool idles while low bands wait. | Log-only comes first. `line_use_ratio` then stands under one less the reserves, while `would-hold` counts the low bands. |
@@ -1346,6 +1444,10 @@ Log lines come at an edge, and none at a request:
 | The controller is late, gone or replaced. | Only the controller places a held band. The gateway holds such a request and asks again. Other bands are placed as today. |
 | A turn is never taken up. | Its bound is a lease's dispatch deadline. Then the ticket ends and its booking is freed. |
 | A spec is pushed while tickets wait. | [A ticket's life](#a-tickets-life) says each case. A push that ends a hold releases what it held, at once. |
+| A push states a line behind a spec with none, or lifts `sent_ttl_ms`. | The line can start with no send. Under `enforce` it can then admit up to its limit beside those sends, until they end or their worker reports. |
+| A push states a line anew, under settings that no tally of the spec before has. | It can start with no send too, where the push leaves no tally with no time limit behind. Until those sends end, an `enforce` line admits beside them. |
+| A push changes a line's delay beside a tally that keeps the old one and that no line reads. | The line's tally goes on with its sends. Each profile that reads the other tally is built anew, though nothing of it changed: its stages lose what they hold. |
+| A push raises a line's `sent_report_delay_ms`. | No tally keeps the sends that the old delay let go, in place or as a copy. The line reads low by them until they end or a later report. |
 | A proxy ahead of the gateway ends an idle request. | It ends a held one too: no byte moves while a ticket waits. Keep `queue_timeout_ms` under that proxy's idle time. |
 | The estimate reads low: the pick holds less than the deepest holder. | The send counts by what the picked worker holds. A burst can pass by the difference, the whole prompts at most. |
 | A warm long turn lies past the read depth. | It reads as nearly whole. A line holds it longer than it must, and a match sends it to the pool for cold work. Raise `view.max_block_hashes`. |
@@ -1413,6 +1515,25 @@ Log lines come at an edge, and none at a request:
   A line with a `sent.` term makes its side's profiles keep the tally.
   Under `least-load` it exists already.
   Elsewhere every send of such a profile writes one entry more.
+
+- **A request's end under a line.**
+  Where an admission states a line, a single request's completion is told to the engine, under `log-only` too.
+  A pair's was told before.
+  Each end adds its part to its worker's ended sends, under one lock of the worker's row.
+
+- **An end costs** 244.2 to 252.0 instructions for a single request under `log-only`, and 567.9 to 585.8 for a pair.
+  Under `enforce` it costs 277.0 to 282.6 and 549.7 to 556.8.
+  A request outside the held bands pays the same.
+
+- **In a host that keeps each side to its end**, as a gateway does, a single pays 485.6 to 525.9 instructions and a pair 1,122.9 to 1,263.9, in either mode.
+  That count frees each side on another thread.
+
+- **Those counts are older than that lock.**
+  It adds two atomic steps to an end for each count of sends, and no cell is counted again yet.
+
+- **A send and an end under a line read one word more of the worker's row**, for each count of sends: whether a copy took that row.
+  That is one load and one compare, and no cell is counted again yet.
+  A spec with no line runs none of it.
 
 - **The scheduler's words, as proposed.**
   A held band's request reads its entry's limit where it read the line's.
@@ -1485,6 +1606,18 @@ A pair that asks its decode in a later call keeps its booking's record across th
 `pair_round_robin_later` and `pair_sessions_later` then pay 46.0 to 47.1 instructions more a decision by `decide_at`, 0.34 percent at most, and 5.9 to 6.0 by the placing call.
 `pair_round_robin_later_by_size` reads 1.0 less, and with no admission the three cells pay no instruction more.
 The three rows are counted against the engine as it stood before that record was kept, on the same main: three runs under an enforced admission.
+
+The piece that lets a send leave a line at its request's end moved cells too, with no admission on.
+It was counted against its parent:
+
+| Cell | Instructions a decision | The cause |
+|---|---|---|
+| `pair_power_of_two`, `pair_least_load`, `pair_bucket` | 10.6 to 13.1 more by `decide_at`: 0.03 to 0.14 percent. By the placing call `pair_power_of_two` reads 11.4 and 14.8 more, and by a gateway's own calls 16.3 at 8 workers. | The function that tells a lease's words tested each word of a pair for an end: its two dispatch words paid 11.0 there, 12.0 under `bucket`. |
+| `power_of_two`, `least_load` | 1.9 to 2.9 fewer by `decide_at`: 0.01 to 0.09 percent. | That function is laid anew, and a single's two words take 2.0 fewer there. |
+
+Every count of that piece is older than one move in it.
+Its test for an end stood ahead of each word of a pair, and stands at a pair's completion and release alone now.
+The pairs' counts at that form follow.
 
 The cells to count, head against parent:
 
