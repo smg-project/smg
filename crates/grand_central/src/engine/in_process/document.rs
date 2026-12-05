@@ -1522,9 +1522,15 @@ impl InProcess {
     /// hold: how is the count's own rule
     /// ([`Engine::succeed`](crate::engine::Engine::succeed)). One such
     /// count takes no copy, where both documents state an admission's
-    /// line: a line's count under another report delay goes on with a
-    /// standing count that the push leaves behind. Every other stage
-    /// starts empty, a registered one too.
+    /// line: a line's count under another report delay and no time
+    /// limit. It goes on with a standing count under no time limit that
+    /// counts each send whole: the one its line read where a count that
+    /// no line reads keeps that one's settings, else one that the push
+    /// leaves behind. In the first place the count that keeps those
+    /// settings does not stand: it is built new and takes a copy, and
+    /// each profile that reads it is built anew, though its name and
+    /// text did not change. Every other stage starts empty, a
+    /// registered one too.
     ///
     /// The keep stands between two documents validated over the stock
     /// table, or over one table of the host's own as it stood at both

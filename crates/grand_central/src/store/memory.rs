@@ -1025,9 +1025,14 @@ impl MemoryStore {
     /// sends that generation's counts hold, before the publication
     /// ([`Engine::succeed`](crate::engine::Engine::succeed)). One such
     /// count takes no copy, where both generations state an admission's
-    /// line: a line's count under another report delay goes on with a
-    /// standing count that the generation leaves behind, and reads that
-    /// count's entries by its own delay. A build without the
+    /// line: a line's count under another report delay and no time
+    /// limit. It goes on with a standing count under no time limit that
+    /// counts each send whole, and reads that count's entries by its
+    /// own delay: the one its line read where a count that no line
+    /// reads keeps that one's settings, else one that the generation
+    /// leaves behind. In the first place the count that keeps those
+    /// settings does not stand: it is built new and takes such a copy,
+    /// and each profile that reads it is built new. A build without the
     /// `in-process` feature keeps no count: one built new takes over
     /// the standing generation's count under the same settings, or
     /// else such a copy. The take-over is a step of the

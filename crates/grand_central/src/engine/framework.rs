@@ -8725,11 +8725,13 @@ impl Engine {
     /// (`Engine::keep_from`): a count under the settings of a standing
     /// count is that count itself, and takes nothing over here. So is
     /// a line's count that went on with a standing count under another
-    /// report delay. A count that takes a copy there takes it once
-    /// more as the apply's last step, under a document whose admission
-    /// states a line: what the standing engine was told between the
-    /// two is in the copy then, and the limits above stand for a word
-    /// told behind that step.
+    /// report delay. A count of this engine under that standing
+    /// count's settings shares none of its rows then, and takes a
+    /// copy. A count that takes a copy there takes it once more as the
+    /// apply's last step, under a document whose admission states a
+    /// line: what the standing engine was told between the two is in
+    /// the copy then, and the limits above stand for a word told
+    /// behind that step.
     pub fn succeed(&self, standing: &Engine) {
         self.succeed_counts(standing);
         #[cfg(feature = "in-process")]
@@ -8755,8 +8757,13 @@ impl Engine {
             // whatever settings either document reads it. Any other is
             // its build's own, and finds the standing count that is read
             // under its settings.
-            let kept = |at: &usize| Arc::ptr_eq(credit, &prior[*at]);
-            let under = |at: &usize| standing.sent_settings(*at) == credit.settings;
+            let same = |count: &Arc<DispatchCredit>, at: &usize| Arc::ptr_eq(count, &prior[*at]);
+            let kept = |at: &usize| same(credit, at);
+            // A standing count that this engine goes on with in another
+            // place is read there under another delay: this count shares
+            // none of its rows, and takes a copy.
+            let held = |at: &usize| self.sent_credits.iter().any(|count| same(count, at));
+            let under = |at: &usize| standing.sent_settings(*at) == credit.settings && !held(at);
             let stood = (0..prior.len()).find(kept);
             let stood = stood.or_else(|| (0..prior.len()).find(under));
             let stood = stood.map(|at| &prior[at]);
@@ -8833,12 +8840,16 @@ impl Engine {
     /// that either engine first hears of behind this call stands once,
     /// and the end of a send finds the row that counted it, whichever
     /// engine was told the send. A line's count that finds none goes on
-    /// with a standing count left behind, under another report delay
-    /// ([`Self::keep_left`]). Any other count under settings that no
-    /// standing count is read under is this engine's own, and takes a
-    /// copy of what the standing counts hold ([`Self::succeed`]). A
-    /// profile kept keeps the generation its object was made under
-    /// ([`Engine::stood_by`]).
+    /// under another report delay: with the standing count its line
+    /// read, where the count that would go on with that one is read by
+    /// no line ([`Self::lines_first`]), else with a standing count left
+    /// behind ([`Self::keep_left`]). A count that gives its standing
+    /// count up so is this engine's own, and a profile that reads it
+    /// is built new, whatever it was built from. Any other count under
+    /// settings that no standing count is read under is this engine's
+    /// own too. A count of this engine's own takes a copy of what the
+    /// standing counts hold ([`Self::succeed`]). A profile kept keeps
+    /// the generation its object was made under ([`Engine::stood_by`]).
     ///
     /// A stage of a profile that is not kept holds nothing of an earlier
     /// lease, and is told no word of one. What such a stage hears for may
@@ -8895,7 +8906,12 @@ impl Engine {
             like.then_some(stood)
         };
         let profiles = self.profiles.iter().enumerate();
-        let kept: Vec<Option<usize>> = profiles.map(twin).collect();
+        let mut kept: Vec<Option<usize>> = profiles.map(twin).collect();
+        // A line's count first: the standing count its line read stays
+        // with it, and the readers kept of the count that gives it up
+        // are built anew.
+        let named = |at: usize| places.get(self.profiles[at].name.as_str()).copied();
+        let (takes, gives) = self.lines_first(standing, &mut kept, named);
         // A count's readers, by their places. Where one of them is kept,
         // the engine goes on with the standing count that reader holds, and
         // the count the build made follows it: a reader built new reads
@@ -8917,6 +8933,7 @@ impl Engine {
             let under = |at: &usize| standing.sent_settings(*at) == settings;
             let stood = readers.find_map(|at| read(standing, kept[at]?));
             let stood = stood.or_else(|| (0..standing.sent_credits.len()).find(under));
+            let stood = takes[count].or(stood.filter(|_| !gives[count]));
             let Some(stood) = stood else {
                 lone.push(count);
                 continue;
@@ -8941,6 +8958,78 @@ impl Engine {
         }
     }
 
+    /// A line's count first, ahead of the walk of a keep's counts
+    /// ([`Self::keep_from`]). A push changes the report delay of a count
+    /// that a line reads, and another count of this engine keeps the
+    /// settings before: by the walk that count would go on with the
+    /// standing count, and the line's would take a copy and start with
+    /// no send. Where no line reads the other count, the standing count
+    /// stays with the line. The answer says so beside each count of
+    /// this engine: the standing count a line's count takes, and
+    /// whether a count gives the standing one up. A count that gives it
+    /// up is this engine's own and takes a copy
+    /// ([`Self::succeed_counts`]): a stage reads it whole. Its readers
+    /// kept hold the standing count, which the line reads under its own
+    /// delay from here on, so `kept` loses each: the profile is built
+    /// anew over the count its build made.
+    ///
+    /// The line's count and the standing one count each send whole
+    /// under no time limit, as [`Self::keep_left`] asks of a pair. The
+    /// standing count is the one the line read: that of the profile of
+    /// its reader's name, which `named` answers by the reader's place.
+    /// A count that a line reads gives nothing up: of two lines on one
+    /// count, the line whose delay changed takes a copy.
+    #[cfg(feature = "in-process")]
+    fn lines_first(
+        &self,
+        standing: &Engine,
+        kept: &mut [Option<usize>],
+        named: impl Fn(usize) -> Option<usize>,
+    ) -> (Vec<Option<usize>>, Vec<bool>) {
+        let counts = self.sent_credits.len();
+        let (mut takes, mut gives) = (vec![None; counts], vec![false; counts]);
+        let (Some(admitted), true) = (self.admitted.as_ref(), standing.ends_sends()) else {
+            return (takes, gives);
+        };
+        let free = |count: &DispatchCredit| count.takes_ends() && !count.credits_remainder();
+        let read = |of: &Self, at: usize| of.sent_of.get(at).copied().flatten();
+        let places = 0..self.profiles.len();
+        let reads = |at: usize, count: usize| read(self, at) == Some(count);
+        let readers = |count| places.clone().filter(move |&at| reads(at, count));
+        // The standing count the walk finds for a count: a kept
+        // reader's, else the one read under the count's settings.
+        let finds = |count: usize, kept: &[Option<usize>]| {
+            let own = self.sent_credits[count].settings;
+            let read_under = |at: &usize| standing.sent_settings(*at) == own;
+            let stood = readers(count).find_map(|at| read(standing, kept[at]?));
+            stood.or_else(|| (0..standing.sent_credits.len()).find(read_under))
+        };
+        let lined = |count: &usize| admitted.reads(&self.sent_credits[*count]);
+        for line in 0..counts {
+            let own = &self.sent_credits[line];
+            if !free(own) || !lined(&line) || finds(line, kept).is_some() {
+                continue;
+            }
+            let stood = readers(line).find_map(|at| read(standing, named(at)?));
+            // One count goes on with one: a second line's count that
+            // read the same standing count takes a copy.
+            let whole = |at: &usize| free(&standing.sent_credits[*at]);
+            let Some(stood) = stood.filter(|at| whole(at) && !takes.contains(&Some(*at))) else {
+                continue;
+            };
+            let other = (0..counts).find(|&count| finds(count, kept) == Some(stood));
+            let Some(other) = other.filter(|count| !lined(count)) else {
+                continue;
+            };
+            takes[line] = Some(stood);
+            gives[other] = true;
+            for at in readers(other) {
+                kept[at] = None;
+            }
+        }
+        (takes, gives)
+    }
+
     /// This engine goes on with the standing tally at `stood` in the
     /// place of its own at `count`, which follows that one from here on
     /// ([`DispatchCredit::follow`]). The tally keeps the generation its
@@ -8957,10 +9046,11 @@ impl Engine {
     /// The second walk of a keep's counts ([`Self::keep_from`]), where
     /// this engine's document states a line and takes the place of one
     /// that stated a line. `lone` are the places of its counts that
-    /// found no standing count, and `left` those of the standing counts
-    /// that none of its counts goes on with. A count of `lone` that a
-    /// line reads goes on with a count of `left`, the first with the
-    /// first, where both count each send whole under no time limit:
+    /// the walk before left with no standing count, and `left` those
+    /// of the standing counts that none of its counts goes on with. A
+    /// count of `lone` that a line reads goes on with a count of
+    /// `left`, the first with the first, where both count each send
+    /// whole under no time limit:
     /// the two differ in the report delay alone, which a read applies.
     /// So the count built reads the standing rows by its own delay, and
     /// its line reads each earlier send there until that send ends, as
@@ -8971,8 +9061,9 @@ impl Engine {
     /// A count under a time limit took no end, so a push that lifts the
     /// limit leaves nothing to go on with: its count takes a copy and
     /// reads it as ended ([`Self::succeed_counts`]). So does a line's
-    /// count where another profile keeps the settings before, and the
-    /// second of two where one count is left. A document held beside
+    /// count where another line's count keeps the settings before
+    /// ([`Self::lines_first`]), and the second of two where one count
+    /// is left. A document held beside
     /// its generation's whole one, for a profile a request names, keeps
     /// from that one too. Its lines are that one's from its next step on
     /// ([`Self::share_admitted`]), and the engine in force alone is told

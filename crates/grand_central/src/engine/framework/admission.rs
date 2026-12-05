@@ -167,8 +167,8 @@
 //!   the count meanwhile, and which of its sends ended is known to
 //!   nobody. One that lifts the time limit of a line's count: a count
 //!   under a time limit took no end. One that changes the report delay
-//!   of a line's count where another profile of the next document
-//!   keeps the settings before: that profile reads the standing count
+//!   of a line's count where another line's count of the next document
+//!   keeps the settings before: that line reads the standing count
 //!   on, and two counts of a document share no rows under two delays.
 //!   And one that lays two lines' counts anew where one standing count
 //!   is left: the second finds none. In the last three the count's
@@ -204,8 +204,11 @@
 //! - *A push that changes the report delay of a line's count alone*,
 //!   where both documents state a line and the count stands under no
 //!   time limit: the count goes on ([`Engine::keep_from`]), and the
-//!   line reads each earlier send until its end, by the next delay. A
-//!   raised delay reads low by the sends that a read under the delay
+//!   line reads each earlier send until its end, by the next delay.
+//!   It goes on too where a profile that no line reads keeps the
+//!   settings before: that profile is built anew over a count of its
+//!   own, which takes a copy.
+//!   A raised delay reads low by the sends that a read under the delay
 //!   before let go: those made between a report's sample less the next
 //!   delay and that sample less the delay before. The count let them
 //!   go ahead of the push, and a decision still running under the
