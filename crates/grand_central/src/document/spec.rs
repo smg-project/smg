@@ -40,6 +40,7 @@ use crate::{
 
 mod digest;
 mod presets;
+pub(crate) mod routing_key;
 mod stages;
 mod validate;
 mod view_lists;
