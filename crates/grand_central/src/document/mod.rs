@@ -28,16 +28,12 @@ pub(crate) mod routing_settings;
 pub(crate) mod spec;
 
 pub use applied::AppliedSpec;
-pub use routing_key::{
-    strip_lineage, DerivedKey, DerivedKeys, KeySource, KeySources, ISSUED_SESSION,
-};
 pub use routing_settings::{
     ConnectionModeSetting, LeftOut, LoadMetricSetting, ModeSettings, PolicySettings,
     RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError,
 };
-// The crate's own paths through this module still name the module here.
-pub(crate) use spec::routing_key;
 pub use spec::{
+    routing_key::{strip_lineage, DerivedKey, DerivedKeys, KeySource, KeySources, ISSUED_SESSION},
     AcrossRanks, Admission, AdmissionLimit, AdmissionLine, AdmissionMode, AdmissionSpec,
     AffinitySource, Assignment, BestParams, BestWithTemperatureParams, BindingAdmission,
     BindingSpec, BoundedLoadParams, Bounds, BucketParams, CanarySpec, Capacity,

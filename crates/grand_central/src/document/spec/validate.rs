@@ -24,7 +24,7 @@ use super::{
     MAX_LABELS, MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
 use crate::{
-    document::routing_key::{KeySources, ISSUED_BYTES},
+    document::spec::routing_key::{KeySources, ISSUED_BYTES},
     engine::{
         decision::KEPT,
         framework::{

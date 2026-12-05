@@ -132,8 +132,10 @@ use super::{
 };
 use crate::{
     document::{
-        routing_key::{issued_under, KeptName, SourceRead},
-        spec::{AppliedSpec, DecodePick},
+        spec::{
+            routing_key::{issued_under, KeptName, SourceRead},
+            AppliedSpec, DecodePick,
+        },
         DerivedKey, DerivedKeys, KeySource, KeySources,
     },
     engine::{
