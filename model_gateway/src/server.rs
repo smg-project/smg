@@ -262,24 +262,28 @@ async fn generate(
         .await
 }
 
-async fn v1_chat_completions(
+fn v1_chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Extension(tenant_meta): Extension<middleware::TenantRequestMeta>,
     cancel: middleware::scheduler::PreemptionGuard,
     ValidatedJson(body): ValidatedJson<ChatCompletionRequest>,
-) -> Response {
+) -> impl Future<Output = Response> {
     let model = body.model.clone();
     // One allocation holds the parsed request from here on: the router
-    // layers below move its pointer, not the 1 KiB request.
+    // layers below move its pointer, not the 1 KiB request. It is made
+    // before the future is: an async fn would keep the request and its
+    // binding in the future axum boxes for every call.
     let body = Arc::new(body);
-    cancel
-        .guard(
-            state
-                .router
-                .route_chat(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    async move {
+        cancel
+            .guard(
+                state
+                    .router
+                    .route_chat(Some(&headers), &tenant_meta, body, &model),
+            )
+            .await
+    }
 }
 
 async fn v1_completions(
@@ -4293,6 +4297,25 @@ mod tests {
 
     use super::*;
     use crate::config::TenantApiKeyEntry;
+
+    /// The chat handler puts its request in the request's one allocation
+    /// before it builds its future, so the future, which axum keeps in the
+    /// box it makes of every call, holds the pointer and not the request.
+    #[test]
+    fn the_chat_handler_future_is_smaller_than_one_request() {
+        fn future_size<F, A, B, C, D, E, R>(_: &F) -> usize
+        where
+            F: FnOnce(A, B, C, D, E) -> R,
+        {
+            size_of::<R>()
+        }
+        let future = future_size(&v1_chat_completions);
+        let request = size_of::<ChatCompletionRequest>();
+        assert!(
+            future < request,
+            "the chat handler future takes {future} bytes, one request {request}"
+        );
+    }
 
     /// The gateway's start hands its metrics endpoint the Grand Central it
     /// started. A scrape of a gateway whose policy document names a shadow
