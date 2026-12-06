@@ -62,6 +62,46 @@ def run_step(step, tmp_path, **environment):
     )
 
 
+@pytest.mark.parametrize(
+    "name", ["release-docker.yml", "nightly-docker.yml", "_build-engine-image.yml"]
+)
+def test_product_images_build_on_github_hosted_runners(name):
+    assert workflow(name)["jobs"]["build-and-push"]["runs-on"] == "ubuntu-latest"
+
+
+def test_gateway_backfill_builds_the_tagged_source_and_publishes_only_its_version(tmp_path):
+    release = steps("release-docker.yml")
+    checkout = next(s for s in release if s.get("uses", "").startswith("actions/checkout@"))
+    assert "format('refs/tags/{0}', inputs.gateway_release_tag)" in checkout["with"]["ref"]
+    package = tmp_path / "bindings/python/pyproject.toml"
+    package.parent.mkdir(parents=True)
+    package.write_text('[project]\nversion = "1.15.0"\n')
+    by_id = {s["id"]: s for s in release if "id" in s}
+    env = {"GATEWAY_RELEASE_TAG": "v1.15.0", "INPUT_TAG": "", "MIRROR_EXISTING": "false"}
+    result = run_step(by_id["version"], tmp_path, **env)
+    assert result.returncode == 0, result.stderr
+    version = outputs(tmp_path / "output")["version"]
+    assert version == "1.15.0"
+    assert (
+        run_step(by_id["tags"], tmp_path, **env, OWNER="smg-project", VERSION=version).returncode
+        == 0
+    )
+    tags = outputs(tmp_path / "output")
+    assert tags["tags"] == ["lightseekorg/smg:1.15.0", "ghcr.io/smg-project/smg:1.15.0"]
+    assert tags["latest"] == "false"
+    assert by_id["build"]["with"]["platforms"] == "linux/amd64,linux/arm64"
+    for name in ("build-slurm", "build-controller", "build-ol9"):
+        assert "!inputs.gateway_release_tag" in by_id[name]["if"]
+    for incompatible in [
+        {"GATEWAY_RELEASE_TAG": "v1.16.0"},
+        {"GATEWAY_RELEASE_TAG": "main"},
+        {"INPUT_TAG": "1.16.0"},
+        {"MIRROR_EXISTING": "true"},
+    ]:
+        result = run_step(by_id["version"], tmp_path, **(env | incompatible))
+        assert result.returncode != 0
+
+
 @pytest.mark.parametrize("version", ["1.16.0", "1.16.0-rc.1", "1.17.0-dev"])
 def test_release_tags_pair_with_the_router_and_candidates_keep_latest(tmp_path, version):
     step = next(s for s in steps("release-docker.yml") if s.get("id") == "tags")
@@ -102,7 +142,8 @@ def test_ol9_build_uses_its_dockerfile_platform_tags_and_separate_cache(name, ta
     job = workflow(name)["jobs"]["build-and-push"]
     assert job["if"] == "github.repository == 'smg-project/smg'"
     ol9 = next(s for s in job["steps"] if s.get("with", {}).get("file") == "docker/ol9.Dockerfile")
-    assert ol9["if"] == "${{ !cancelled() && steps.build.outcome == 'success' }}"
+    backfill = " && !inputs.gateway_release_tag" if name == "release-docker.yml" else ""
+    assert ol9["if"] == "${{ !cancelled() && steps.build.outcome == 'success'" + backfill + " }}"
     config = ol9["with"]
     assert config["context"] == "." and config["target"] == "router-image"
     assert config["tags"] == "${{ steps.tags.outputs." + tag_output + " }}"
