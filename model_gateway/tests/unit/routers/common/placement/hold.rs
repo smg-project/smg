@@ -32,6 +32,12 @@
 //! The key `"*"` bounds a request of no tenant too, and a pair's band is
 //! cut as a single request's is.
 //!
+//! Three cases are of a band's queue order, under a load limit that sizes
+//! a request by its tokens. Room opens for a small request alone, behind a
+//! large one of its band. Under `fifo` it waits, and under `first-fit` it
+//! is placed while the large one waits. Past the entry's threshold no
+//! request passes the large one.
+//!
 //! Twelve helpers serve the cases of other modules too. [`holding_spec`]
 //! and [`holding_spec_by`] write a spec that holds, [`banded_spec`] gives
 //! one band of such a spec its own words, [`tenant_bound_spec`] holds one
@@ -263,6 +269,17 @@ pub(crate) fn read(refusal: &Response) -> (StatusCode, &str, Option<&str>) {
     let hint = hint.map(|sent| sent.to_str().expect("a number"));
     let code = error::extract_error_code_from_response(refusal);
     (refusal.status(), code, hint)
+}
+
+/// The count that the engine's page of series writes behind `row`: a
+/// series with its labels, and the space ahead of its count. `None` where
+/// the page holds no such row.
+fn counted(policies: &PolicyRegistry, row: &str) -> Option<u64> {
+    let mut page = String::new();
+    let engine = policies.engine().expect("the gateway's engine");
+    engine.render_series(&mut page);
+    let count = page.lines().find_map(|line| line.strip_prefix(row))?;
+    Some(count.parse().expect("a count"))
 }
 
 /// The answer the single judge gives a miss over the cases' worker.
@@ -622,13 +639,8 @@ fn tenant_bound(document: &PolicySpec, tenant: &str, others: bool) -> PolicySpec
 /// The engine's count of the requests whose band it cut to their tenant's
 /// highest, as its page writes it.
 fn cuts(policies: &PolicyRegistry) -> u64 {
-    let mut page = String::new();
-    let engine = policies.engine().expect("the gateway's engine");
-    engine.render_series(&mut page);
     let row = "smg_policy_tenant_priority_cut_total ";
-    let count = page.lines().find_map(|line| line.strip_prefix(row));
-    let count = count.expect("the family of the cuts");
-    count.parse().expect("a count")
+    counted(policies, row).expect("the family of the cuts")
 }
 
 /// The gateway's own engine cuts a request's band to its tenant's highest,
@@ -735,14 +747,10 @@ async fn a_tenants_highest_band_holds_its_pair_that_states_a_higher_one() {
 /// The tickets of the band -100 that the admission `batch` ended under
 /// `end`, as the engine's page of series says it.
 fn ended(policies: &PolicyRegistry, end: &str) -> u64 {
-    let mut page = String::new();
-    let engine = policies.engine().expect("the gateway's engine");
-    engine.render_series(&mut page);
     let row = format!(
         r#"smg_policy_admission_tickets_total{{admission="batch",band="-100",end="{end}"}} "#
     );
-    let count = page.lines().find_map(|line| line.strip_prefix(&row));
-    count.map_or(0, |count| count.parse().expect("a count"))
+    counted(policies, &row).unwrap_or(0)
 }
 
 /// A band's starved ticket is tried first past its threshold. The
@@ -785,6 +793,122 @@ async fn a_starved_ticket_of_a_band_is_tried_first_past_its_threshold() {
     assert!(placed.is_ok(), "the starved request is placed at its turn");
     assert_eq!(ended(&policies, "aged"), 1, "the ticket's end is aged");
     assert_eq!(ended(&policies, "turn"), 0, "and no turn");
+}
+
+/// The token ids that the cases of a band's order state: a request's size
+/// is the count of them that it states.
+static IDS: [u32; 8] = [0; 8];
+
+/// [`banded_spec`] whose load limit sizes a request by its tokens: ten
+/// tokens a worker, in the place of one send. Its entry of the band -100
+/// states a threshold of ten seconds, and `order` as its queue order.
+fn ordered_spec(order: &str) -> PolicySpec {
+    let words = serde_json::json!({
+        "starvation_threshold_ms": 10_000,
+        "queue_order": order,
+    });
+    let mut text = serde_json::to_value(banded_spec(words)).expect("the spec's text");
+    let sized = serde_json::json!([{ "used": { "sent.tokens": 1 }, "capacity": 10 }]);
+    text["admissions"]["batch"]["load_limits"] = sized;
+    serde_json::from_value(text).expect("a spec whose load limit reads tokens")
+}
+
+/// [`single_under`] the spec of [`ordered_spec`] with `order`.
+fn ordered(order: &str) -> (Arc<WorkerRegistry>, PolicyRegistry) {
+    single_under(&ordered_spec(order))
+}
+
+/// The time a case of a band's order sleeps behind room that opens: a
+/// second and a half. The engine's upkeep comes once a second, so one whole
+/// pass of it reads the room ahead of the case's next row.
+const PAST_A_PASS: Duration = Duration::from_millis(1_500);
+
+/// One ask of the gateway's engine for a request of the band -100 whose
+/// prompt is `size` tokens, with `hold` lent.
+fn ask_sized(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    size: usize,
+    hold: Option<&RequestHold>,
+) -> Result<Placed, SingleMiss> {
+    let inputs = PlacementInputs {
+        tokens: Some(&IDS[..size]),
+        hold,
+        ..PlacementInputs::default()
+    };
+    select_single(registry, policies, MODEL, POOL, None, inputs, bulk)
+}
+
+/// A large request and a small one behind it in the queue of the band
+/// -100. Two requests of five and of four tokens are placed, so that one
+/// token of the load limit's ten stays free. A request of eight tokens
+/// then takes a ticket, and one of two tokens takes the next. The answer
+/// is the two placements, and the two waits in the order of their tickets.
+/// The end of the second placement leaves five tokens free: room for the
+/// small request, and none for the large one.
+fn small_behind_large(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+) -> ([Placed; 2], [Turning; 2]) {
+    let stays = ask_sized(registry, policies, 5, None).expect("room for five tokens");
+    let leaves = ask_sized(registry, policies, 4, None).expect("room for four more");
+    let large = RequestHold::default();
+    assert!(ask_sized(registry, policies, 8, Some(&large)).is_err());
+    let large = turn(large, policies).expect("the large request waits");
+    let small = RequestHold::default();
+    assert!(ask_sized(registry, policies, 2, Some(&small)).is_err());
+    let small = turn(small, policies).expect("the small request waits");
+    ([stays, leaves], [large, small])
+}
+
+/// Under `fifo` a small request waits behind a large one of its band. Room
+/// opens for the small request alone, and neither goes: the band's first
+/// ticket does not fit, and no ticket passes it.
+#[tokio::test(start_paused = true)]
+async fn under_fifo_a_small_request_waits_behind_a_large_one_that_does_not_fit() {
+    let (registry, policies) = ordered("fifo");
+    let ([_stays, leaves], [mut large, mut small]) = small_behind_large(&registry, &policies);
+    drop(leaves);
+    tokio::time::sleep(PAST_A_PASS).await;
+    let waits = futures::poll!(&mut small).is_pending();
+    assert!(waits, "the small request waits behind the large one");
+    let waits = futures::poll!(&mut large).is_pending();
+    assert!(waits, "the large request does not fit");
+}
+
+/// Under `first-fit` the small request is placed while the large one
+/// waits. Room opens for the small request alone, under the entry's
+/// threshold: its turn comes past the band's first ticket, and it is
+/// placed with its ticket. The large request still waits.
+#[tokio::test(start_paused = true)]
+async fn under_first_fit_a_small_request_is_placed_while_a_large_one_waits() {
+    let (registry, policies) = ordered("first-fit");
+    let ([_stays, leaves], [mut large, small]) = small_behind_large(&registry, &policies);
+    drop(leaves);
+    let hold = small.await.expect("the small request's turn comes");
+    let waits = futures::poll!(&mut large).is_pending();
+    assert!(waits, "the large request still waits");
+    let placed = ask_sized(&registry, &policies, 2, Some(&hold));
+    assert!(placed.is_ok(), "the small request is placed at its turn");
+}
+
+/// Past the entry's threshold no request passes the large one. The two
+/// requests wait eleven seconds, a second past the threshold: under a
+/// paused clock a ticket's age reads a moment short of the time slept.
+/// Room then opens for the small request alone, and neither goes: the
+/// large request is starved, and under `first-fit` no ticket passes a
+/// starved one.
+#[tokio::test(start_paused = true)]
+async fn past_its_threshold_no_request_passes_a_large_one_under_first_fit() {
+    let (registry, policies) = ordered("first-fit");
+    let ([_stays, leaves], [mut large, mut small]) = small_behind_large(&registry, &policies);
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    drop(leaves);
+    tokio::time::sleep(PAST_A_PASS).await;
+    let waits = futures::poll!(&mut small).is_pending();
+    assert!(waits, "no request passes the starved one");
+    let waits = futures::poll!(&mut large).is_pending();
+    assert!(waits, "the large request does not fit");
 }
 
 /// The policies of a gateway over `registry` under a controller's address,
@@ -1047,15 +1171,11 @@ fn logging_at_a_share(registry: &Arc<WorkerRegistry>) -> PolicyRegistry {
 /// `policies`, as the engine's page of series says it: the requests that
 /// passed, and those it would hold.
 fn logged(policies: &PolicyRegistry) -> [u64; 2] {
-    let mut page = String::new();
-    let engine = policies.engine().expect("the gateway's engine");
-    engine.render_series(&mut page);
     ["passed", "would-hold"].map(|result| {
         let row = format!(
             r#"smg_policy_admission_requests_total{{admission="batch",band="-100",result="{result}"}} "#
         );
-        let count = page.lines().find_map(|line| line.strip_prefix(&row));
-        count.map_or(0, |count| count.parse().expect("a count"))
+        counted(policies, &row).unwrap_or(0)
     })
 }
 
