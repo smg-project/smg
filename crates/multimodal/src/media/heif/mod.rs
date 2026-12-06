@@ -40,7 +40,7 @@ const FTYP_HEADER_LEN: usize = 16;
 #[rustfmt::skip]
 const HEIF_MAJOR_BRANDS: &[[u8; 4]] = &[
     // HEIF
-    *b"mif1", *b"mif2", *b"msf1", *b"jpgs", *b"j2ki",
+    *b"mif1", *b"mif2", *b"mif3", *b"msf1", *b"jpgs", *b"j2ki",
     // HEIC
     *b"heic", *b"heix", *b"hevc", *b"hevx",
     // AVIF
@@ -283,9 +283,19 @@ impl<'a> OpenedHeif<'a> {
 
 /// Returns whether `bytes` begins with an ISOBMFF `ftyp` box naming a HEIF, HEIC, or AVIF brand.
 pub(super) fn is_heif_container(bytes: &[u8]) -> bool {
-    bytes.len() >= FTYP_HEADER_LEN
-        && &bytes[4..8] == b"ftyp"
-        && HEIF_MAJOR_BRANDS.iter().any(|brand| &bytes[8..12] == brand)
+    if bytes.len() < FTYP_HEADER_LEN || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let brand_offset = if u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 1 {
+        16
+    } else {
+        8
+    };
+    // Require both the 4-byte major brand and 4-byte minor version after the box header.
+    bytes.len() >= brand_offset + 8
+        && HEIF_MAJOR_BRANDS
+            .iter()
+            .any(|brand| &bytes[brand_offset..brand_offset + 4] == brand)
 }
 
 /// Reads header metadata and peak pixel-buffer requirements for a HEIF, HEIC, or AVIF container.

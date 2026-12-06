@@ -1171,8 +1171,11 @@ impl MediaConnector {
     ///
     /// Supports the `image` crate formats enabled by default, plus HEIF, HEIC, and AVIF when
     /// built with the optional `heif` feature (see `crates/multimodal/README.md` for system
-    /// codec dependencies and licensing). Without `heif` or matching codec libraries, HEIF/HEIC/AVIF
-    /// inputs cleanly return [`MediaConnectorError::Image`].
+    /// codec dependencies and licensing). When built without `heif`, HEIF/HEIC/AVIF inputs
+    /// cleanly return [`MediaConnectorError::Image`] during header inspection. When built with
+    /// `heif` enabled but without a matching codec library (for example, HEVC or AV1), valid
+    /// container headers may still succeed in `decode_image` and report
+    /// [`MediaConnectorError::Image`] when the caller invokes [`ImageFrame::image`].
     pub fn decode_image(
         bytes: Bytes,
         detail: ImageDetail,

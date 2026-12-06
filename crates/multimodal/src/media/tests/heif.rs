@@ -95,6 +95,16 @@ const SAMPLE_AVIF: &[u8] = &[
     0x00, 0x40, 0x03, 0x50, 0xB6, 0xB1, 0x0D, 0x19, 0x30, 0x8A, 0x1A, 0x87, 0x10,
 ];
 
+/// Valid 8x8 compact `mif3` (`mini` box, no compatible brands) solid-blue (`#2080e0`) AV1 image.
+#[cfg(feature = "heif")]
+const SAMPLE_MIF3_COMPACT: &[u8] = &[
+    0x00, 0x00, 0x00, 0x10, 0x66, 0x74, 0x79, 0x70, 0x6D, 0x69, 0x66, 0x33, 0x61, 0x76, 0x69, 0x66,
+    0x00, 0x00, 0x00, 0x37, 0x6D, 0x69, 0x6E, 0x69, 0x20, 0x08, 0x07, 0x0E, 0x18, 0x5D, 0x8C, 0x0C,
+    0x58, 0x5D, 0x8C, 0x50, 0xC8, 0x00, 0x6C, 0x81, 0x00, 0x0C, 0x00, 0x0A, 0x05, 0x18, 0x08, 0xBF,
+    0x6C, 0x02, 0x32, 0x13, 0x12, 0x80, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x03, 0x50, 0xB6, 0xB1,
+    0x0D, 0x19, 0x30, 0x8A, 0x1A, 0x87, 0x10,
+];
+
 /// Valid 8x8 10-bit bright-yellow (`#ffff20`) HEIC (`ftypheic`, 10-bit HEVC).
 #[cfg(feature = "heif")]
 const SAMPLE_HEIC_10BIT: &[u8] = &[
@@ -954,26 +964,107 @@ fn heif_plane_row_copy_handles_contiguous_and_strided_planes() {
 
 #[cfg(feature = "heif")]
 #[test]
+fn heif_feature_recognizes_mif3_compact_and_extended_ftyp_containers() {
+    let (_has_hevc, has_av1) = available_codecs();
+
+    // Compact `mif3` (`mini` box) image with no compatible brands must be routed to `libheif`.
+    assert!(heif::is_heif_container(SAMPLE_MIF3_COMPACT));
+    let mif3_frame =
+        decode_inline(SAMPLE_MIF3_COMPACT).expect("mif3 compact header inspection must succeed");
+    assert_eq!(mif3_frame.size(), ImageSize::new(8, 8));
+    if has_av1 {
+        let img = mif3_frame
+            .image()
+            .expect("mif3 compact pixel decode must succeed with AV1 codec");
+        assert_eq!((img.width(), img.height()), (8, 8));
+        let [r, g, b] = img.to_rgb8().get_pixel(4, 4).0;
+        assert!(
+            r.abs_diff(0x20) <= 30 && g.abs_diff(0x80) <= 30 && b.abs_diff(0xe0) <= 30,
+            "mif3 compact center pixel: got ({r}, {g}, {b}), expected ~(32, 128, 224)"
+        );
+    } else {
+        let err = mif3_frame
+            .image()
+            .expect_err("missing AV1 codec must return an error cleanly");
+        assert_client_image_error(err, "mif3 compact");
+    }
+
+    // Extended-size `ftyp` box (`size == 1` + 64-bit largesize -> major brand at offset 16).
+    let mut extended_avif = Vec::with_capacity(SAMPLE_AVIF.len() + 8);
+    extended_avif.extend_from_slice(&1u32.to_be_bytes());
+    extended_avif.extend_from_slice(b"ftyp");
+    extended_avif.extend_from_slice(&40u64.to_be_bytes());
+    extended_avif.extend_from_slice(&SAMPLE_AVIF[8..]);
+    // `iloc` extent_offset shifted forward by 8 bytes (from 0x121 to 0x129).
+    extended_avif[135..139].copy_from_slice(&0x0000_0129u32.to_be_bytes());
+
+    assert!(heif::is_heif_container(&extended_avif));
+    assert!(
+        !heif::is_heif_container(&extended_avif[..20]),
+        "truncated extended-size ftyp without minor version must return false"
+    );
+    let ext_frame = MediaConnector::decode_image(
+        Bytes::from(extended_avif),
+        ImageDetail::Auto,
+        None,
+        TransparencyPolicy::KeepAlpha,
+        ImageSource::InlineBytes,
+    )
+    .expect("extended-size ftyp header inspection must succeed");
+    assert_eq!(ext_frame.size(), ImageSize::new(8, 8));
+    if has_av1 {
+        let img = ext_frame
+            .image()
+            .expect("extended-size ftyp AVIF must decode with AV1 codec");
+        assert_eq!((img.width(), img.height()), (8, 8));
+    } else {
+        let err = ext_frame
+            .image()
+            .expect_err("missing AV1 codec must return an error cleanly");
+        assert_client_image_error(err, "extended ftyp avif");
+    }
+}
+
+#[cfg(feature = "heif")]
+#[test]
 fn heif_feature_rejects_corrupt_and_truncated_containers_without_panicking() {
-    let cases: &[(&str, &[u8])] = &[
-        ("truncated heic header", &SAMPLE_HEIC[..24]),
-        ("truncated heic payload", &SAMPLE_HEIC[..120]),
-        ("truncated heif header", &SAMPLE_HEIF[..24]),
-        ("truncated heif payload", &SAMPLE_HEIF[..120]),
-        ("truncated avif header", &SAMPLE_AVIF[..24]),
-        ("truncated avif payload", &SAMPLE_AVIF[..120]),
+    let header_cases: &[(&str, &[u8])] = &[
+        ("truncated heic ftyp", &SAMPLE_HEIC[..24]),
+        ("truncated heic meta", &SAMPLE_HEIC[..120]),
+        ("truncated heif ftyp", &SAMPLE_HEIF[..24]),
+        ("truncated heif meta", &SAMPLE_HEIF[..120]),
+        ("truncated avif ftyp", &SAMPLE_AVIF[..24]),
+        ("truncated avif meta", &SAMPLE_AVIF[..120]),
     ];
 
-    for &(label, bytes) in cases {
-        let result = MediaConnector::decode_image(
-            Bytes::copy_from_slice(bytes),
-            ImageDetail::Auto,
-            None,
-            TransparencyPolicy::KeepAlpha,
-            ImageSource::InlineBytes,
-        )
-        .and_then(|frame| frame.image().map(|_| ()));
-        let err = result.expect_err("corrupt container must fail");
+    for &(label, bytes) in header_cases {
+        let err = decode_inline(bytes).expect_err("truncated container header must fail");
+        assert_client_image_error(err, label);
+    }
+
+    // Intact `ftyp` + `meta` boxes with truncated `mdat` coded payloads: header inspection
+    // succeeds (`decode_image` returns `Ok(frame)`), and pixel decoding fails cleanly.
+    let payload_cases: &[(&str, &[u8])] = &[
+        (
+            "truncated heic payload",
+            &SAMPLE_HEIC[..SAMPLE_HEIC.len() - 16],
+        ),
+        (
+            "truncated heif payload",
+            &SAMPLE_HEIF[..SAMPLE_HEIF.len() - 16],
+        ),
+        (
+            "truncated avif payload",
+            &SAMPLE_AVIF[..SAMPLE_AVIF.len() - 10],
+        ),
+    ];
+
+    for &(label, bytes) in payload_cases {
+        let frame = decode_inline(bytes)
+            .unwrap_or_else(|e| panic!("{label}: intact metadata must pass decode_image: {e}"));
+        let err = frame
+            .image()
+            .expect_err("truncated coded payload must fail pixel decoding");
         assert_client_image_error(err, label);
     }
 }
