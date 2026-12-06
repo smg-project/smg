@@ -188,3 +188,47 @@ async fn a_deadlock_with_no_failed_step_keeps_the_last_attempts_step() {
     assert_eq!(state.status, WorkflowStatus::Failed);
     assert_eq!(state.current_step, Some(last));
 }
+
+#[tokio::test]
+async fn the_first_terminal_update_wins() {
+    for first in [
+        WorkflowStatus::Completed,
+        WorkflowStatus::Failed,
+        WorkflowStatus::Cancelled,
+    ] {
+        let engine = WorkflowEngine::<Data>::new();
+        let id = WorkflowInstanceId::new();
+        engine
+            .state_store
+            .save(WorkflowState::new(id, WorkflowId::new("race"), Data))
+            .await
+            .unwrap();
+        assert!(engine
+            .set_terminal_status_if_active(id, first, None)
+            .await
+            .unwrap());
+        let cancelled = engine.cancel_workflow_if_active(id).await.unwrap();
+        assert!(!cancelled, "a terminal status is never cancelled again");
+        let tracker = Arc::new(RwLock::new(StepTracker::default()));
+        engine
+            .finish(id, &tracker, std::time::Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(engine.get_status(id).await.unwrap().status, first);
+        let (tx, _rx) = mpsc::channel(1);
+        WorkflowEngine::<Data>::settle(&tracker, &tx, &StepId::new("failed"), StepResult::Failure);
+        engine
+            .finish(id, &tracker, std::time::Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(engine.get_status(id).await.unwrap().status, first);
+        engine.fail_blocked(id, &tracker).await.unwrap();
+        assert_eq!(engine.get_status(id).await.unwrap().status, first);
+        engine.cancel_workflow(id).await.unwrap();
+        assert_eq!(
+            engine.get_status(id).await.unwrap().status,
+            WorkflowStatus::Cancelled,
+            "an explicit DELETE's cancellation still owns its selected registration"
+        );
+    }
+}
