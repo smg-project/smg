@@ -230,9 +230,12 @@ impl Phi3VisionProcessor {
     /// An image of `width` x `height` padded to whole tiles high (centered,
     /// white padding), its rows written by `write_rows` straight into the
     /// middle of the canvas; an image already whole tiles high is the canvas
-    /// whole. The canvas is a buffer from the pool's `take` (a plain
-    /// allocation outside the pooled range), which its last reader offers
-    /// back to the pool: `process_single_image`, or the transpose back.
+    /// whole. `write_rows` must write every byte of the slice it is given
+    /// (`width * height * 3` bytes): the canvas is not cleared, and a pooled
+    /// one holds the bytes of an earlier request. The canvas is a buffer from
+    /// the pool's `take` (a plain allocation outside the pooled range), which
+    /// its last reader offers back to the pool: `process_single_image`, or the
+    /// transpose back.
     #[expect(
         clippy::unused_self,
         reason = "method logically belongs to the processor; keeps API consistent"
