@@ -157,7 +157,7 @@ fn a_failed_end_and_a_release_take_the_word_untrued() {
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(100.0), 0));
 
     admitted.charged(Key::Seed(8), charged(&admitted, 100));
-    lent(8, &single, |held| admitted.given_up(held));
+    lent(8, &single, |held| admitted.given_up(held, || MINUTE));
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(200.0), 0));
     let late = good(Side::Single, 120, 30);
     lent(8, &single, |held| admitted.settled(held, &late, || MINUTE));
@@ -198,7 +198,7 @@ fn a_pairs_charge_is_taken_by_its_decodes_end() {
 
     let both = leased(Side::Prefill, 43);
     admitted.charged(Key::Lease(43), charged(&admitted, 100));
-    lent(7, &both, |held| admitted.given_up(held));
+    lent(7, &both, |held| admitted.given_up(held, || MINUTE));
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(350.0), 0));
 }
 
@@ -234,7 +234,7 @@ fn a_chosen_decodes_word_leaves_with_its_prefill_unless_the_side_went() {
     let released = leased(Side::Prefill, 53);
     admitted.charged(Key::Lease(53), charged(&admitted, 100));
     admitted.stands_chosen(Key::Lease(53));
-    lent(7, &released, |held| admitted.given_up(held));
+    lent(7, &released, |held| admitted.given_up(held, || MINUTE));
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(350.0), 0));
 
     admitted.stands_chosen(Key::Lease(54));

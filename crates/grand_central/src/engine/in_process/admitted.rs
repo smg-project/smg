@@ -915,9 +915,13 @@ impl Owed<'_> {
 /// **The word made again.** A ticket's turn takes the cached part that its
 /// ticket kept of the request's first charge
 /// ([`Tickets::turned_charged`]): its end corrects each input budget by
-/// what was charged. A later ask of a call is handed no word of the first
-/// ask's estimate. So the word of such an ask takes alone, as a retry's
-/// does: its end gives nothing back, to any counter.
+/// what was charged. A retry and a later ask of a call are handed no word
+/// of the first ask's estimate, and take the word that [`charge_keeping`]
+/// makes them. The estimate stands in the first word alone. That word
+/// ends untrued ahead of such an ask, by an end that failed or a release,
+/// and its estimated part moves to the uncached budget there
+/// ([`Admitted::untrued`]): the word made again settles against a whole
+/// body charged as uncached, as under any list.
 ///
 /// Out of line: a document whose limits state no input kind calls it
 /// nowhere.
@@ -927,6 +931,7 @@ impl Owed<'_> {
 /// The shed of a request that a limit in `enforce` refuses here.
 ///
 /// [`Admitted::estimates_at`]: crate::engine::framework::admission::Admitted::estimates_at
+/// [`Admitted::untrued`]: crate::engine::framework::admission::Admitted::untrued
 /// [`Engine::profile_reads_affinity`]: crate::engine::Engine::profile_reads_affinity
 /// [`Tickets::turned_charged`]: super::tickets::Tickets::turned_charged
 #[inline(never)]
@@ -966,11 +971,13 @@ pub(super) fn charge_looking<'d>(
     let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
     if facts.attempt != 0 || !first_ask(late) {
         // A retry that names no worker it tried follows a refusal: that
-        // request was never charged. Any other was charged before, maybe
-        // by an estimate that this ask is handed no word of: it takes
-        // alone.
+        // request was never charged. Any other was charged before, and
+        // takes the word made again as under any list ([`charge_at`]). An
+        // estimate stands in the first word alone: where that word ended
+        // untrued, its part went back to the uncached budget.
         let placed = facts.attempt == 0 || !facts.tried.is_empty();
-        let word = if placed { again(false) } else { Charged::NONE };
+        let gives = facts.attempt == 0 && late.is_some_and(Made::arrived);
+        let word = if placed { again(gives) } else { Charged::NONE };
         return Ok(Looked::Kept(word));
     }
     if let Some(ticket) = late.and_then(Made::ticket) {

@@ -30,7 +30,11 @@
 //! such a list has loads to steer by. `--new-keys 1` has each request of
 //! the keyed placing call (`--entry place_keyed`) state a key of its own,
 //! its seed's digits: past the list's untimed first requests each is its
-//! session's first. `--unready N` takes the list's last `N` workers out of
+//! session's first. `--key-body 1` has each request of that call state the
+//! size of its body, as a gateway does under a limit of tokens: a limit
+//! that states an input kind then charges it by an estimate, which reads
+//! the naming that a key's pin spares a request of no stated size.
+//! `--unready N` takes the list's last `N` workers out of
 //! service: the list then holds a worker that publishes a veto, so it does
 //! not rest, and a decision reads every worker it asks about. A single
 //! request's cell alone takes the switch, and a run under an `N` over 0
@@ -1955,6 +1959,9 @@ struct Run {
     /// with no conversation stored; `0` stores every conversation, and the
     /// head for every worker: the bench's `conversations` file reads it.
     holders: usize,
+    /// Whether each request of the keyed placing call states the size of
+    /// its body.
+    key_body: bool,
     /// How many workers of the list share one that carries the label the
     /// cell's binding lists, the first of each so many; `0` lists none.
     labels: usize,
@@ -2037,6 +2044,7 @@ fn run() -> Run {
         engines: 1,
         entry: "decide_at".to_owned(),
         holders: 0,
+        key_body: false,
         labels: 0,
         labels_at: None,
         limit: None,
@@ -2100,6 +2108,7 @@ fn run() -> Run {
             "--engines" => run.engines = number(),
             "--entry" => run.entry = place::named(&value),
             "--holders" => run.holders = number() as usize,
+            "--key-body" => run.key_body = number() != 0,
             "--labels" => run.labels = number() as usize,
             "--labels-at" => run.labels_at = Some(number() as usize),
             "--limit" => run.limit = Some(admitted::Limit::named(&value)),
@@ -2134,6 +2143,10 @@ fn run() -> Run {
     assert!(
         !run.new_keys || run.entry == place::KEYED,
         "--new-keys at the entry `place_keyed`: the key is that call's"
+    );
+    assert!(
+        !run.key_body || (run.entry == place::KEYED && !run.new_keys),
+        "--key-body at the entry `place_keyed`, with its sessions' keys"
     );
     run
 }
@@ -2567,6 +2580,14 @@ fn main() {
             });
             return;
         }
+        if run.entry == place::KEYED && run.key_body {
+            // Each request states its body's size too.
+            measure(&run, &host, upkeep, publish, converted, |seed| {
+                ask(beside);
+                place::keyed_sized(&host, session_key(seed))
+            });
+            return;
+        }
         if run.entry == place::KEYED {
             measure(&run, &host, upkeep, publish, converted, |seed| {
                 ask(beside);
@@ -2790,6 +2811,9 @@ fn measure(
     // timed request is its session's first.
     if run.new_keys {
         print!(" new_keys=1");
+    }
+    if run.key_body {
+        print!(" key_body=1");
     }
     // A run beside other models says so too: its times are of the
     // document that holds them.

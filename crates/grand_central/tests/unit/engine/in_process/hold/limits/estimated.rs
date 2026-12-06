@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::{
-    super::{counted, validated},
+    super::{counted, in_order_spec, validated},
     *,
 };
 use crate::{
@@ -411,41 +411,98 @@ fn a_hold_that_ends_with_no_turn_keeps_its_charge() {
 }
 
 /// A placing call that decides again charges its request once, at its
-/// first ask, inside that decision. A later ask is handed no word of the
-/// first ask's estimate, so its word takes alone: the end of the pick that
-/// is sent gives nothing back, to any counter. A decision names four
-/// workers, and a call makes three.
+/// first ask, inside that decision: here by an estimate, its whole body as
+/// cached, since a worker of the list holds the prompt. That worker cannot
+/// be sent to, and the call gives the pick up. The estimate was confirmed
+/// by no count, and a later ask is handed no word of it: it moves to the
+/// uncached budget there. So the later ask settles as under any limit of
+/// tokens, against a whole body charged as uncached: its end gives back
+/// and takes by the worker's counts. A decision names four workers, and a
+/// call makes three.
 #[test]
-fn a_calls_later_ask_under_an_estimate_is_given_nothing_back() {
+fn a_calls_later_ask_settles_against_a_whole_body_behind_an_estimate() {
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
     let document = holding(stock("cache_aware"), 1, load_limits, 8);
-    let engine = in_order(limited_by(document, &by_kind(12_000)));
+    let spec = in_order_spec(limited_by(document, &by_kind(12_000)));
+    let engine: &'static InProcess = Box::leak(Box::new(lending(spec).0));
     let list = pool(14);
-    for worker in &list[..8] {
-        worker.set_status(WorkerStatus::NotReady);
-    }
     let members = PublishedList::new(Arc::clone(&list));
     let tokens = prompt(0);
     let entry = Entry::of(&tokens);
-    let placed = engine.place(&stating(-100, None, &members, &entry));
-    let mut placed = placed.expect("a placement");
+    let place = || engine.place(&stating(-100, None, &members, &entry));
+    let whole = f64::from(PROMPT);
+    let mut warm = place().expect("a placement");
+    assert!(Arc::ptr_eq(&warm.worker, &list[0]), "the list's first");
+    warm.sent(Side::Single);
+    warm.ended(Side::Single, good(0));
+    stand(engine, whole, 0.0);
+    for worker in &list[..8] {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+
+    let mut placed = place().expect("a placement");
     assert!(
         Arc::ptr_eq(&placed.worker, &list[8]),
         "the third decision's first target"
     );
-    assert_eq!(charged(engine), 1, "one charge a call");
-    let whole = f64::from(PROMPT);
-    stand(engine, whole, 0.0);
+    assert_eq!(charged(engine), 2, "one charge a call");
+    stand(engine, 2.0 * whole, 0.0);
     placed.sent(Side::Single);
-    // A prompt of five tokens and an answer of five: far under the charge.
-    let end = Outcome {
-        tokens_in: 5,
-        tokens_out: 5,
-        ..Outcome::reported(200, TransportClass::Ok)
-    };
-    placed.ended(Side::Single, end);
+    // Its worker read 2,000 tokens of the prompt from a cache.
+    placed.ended(Side::Single, good(2_000));
     assert_eq!(words(engine), 0, "the end took the word");
+    stand(engine, 2.0 * whole - 2_000.0, 2_000.0);
+}
+
+/// An end that failed states no count, and its request keeps its charge.
+/// The part that its decision charged as cached was an estimate, and the
+/// request's retry is handed no word of it: at that end the part moves to
+/// the uncached budget, and the charge stands as with no estimate. The
+/// retry charges nothing. It lands on a worker that holds nothing of the
+/// prompt, and its end moves no budget: the tokens that it read were
+/// charged as uncached. A request that is given up moves its estimate the
+/// same way.
+#[test]
+fn an_end_that_failed_moves_its_estimate_to_the_uncached_budget() {
+    let engine = lent(&limiting(stock("cache_aware"), by_kind(20_000)));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let place = || engine.place(&stating(0, None, &members, &entry));
+    let whole = f64::from(PROMPT);
+    let mut warm = place().expect("a placement");
+    warm.sent(Side::Single);
+    warm.ended(Side::Single, good(0));
     stand(engine, whole, 0.0);
+
+    let mut first = place().expect("its holder's part is charged as cached");
+    stand(engine, whole, whole);
+    first.sent(Side::Single);
+    first.ended(
+        Side::Single,
+        Outcome::reported(502, TransportClass::ServerError),
+    );
+    assert_eq!(words(engine), 0, "the end took the word");
+    stand(engine, 2.0 * whole, 0.0);
+
+    let tried = [first.id()];
+    let retry = PlaceRequest {
+        attempt: 1,
+        tried: &tried,
+        ..stating(0, None, &members, &entry)
+    };
+    let mut again = engine.place(&retry).expect("a retry charges nothing");
+    assert_eq!(charged(engine), 2, "a retry charges nothing");
+    assert!(!Arc::ptr_eq(&again.worker, &first.worker), "another worker");
+    again.sent(Side::Single);
+    again.ended(Side::Single, good(0));
+    stand(engine, 2.0 * whole, 0.0);
+
+    let given_up = place().expect("its holder's part is charged as cached");
+    stand(engine, 2.0 * whole, whole);
+    drop(given_up);
+    stand(engine, 3.0 * whole, 0.0);
 }
 
 /// A decision that reaches no naming charges its request's whole body as
