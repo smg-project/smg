@@ -324,3 +324,80 @@ fn a_split_copies_the_ids_once_a_group_and_never_the_text() {
         "one split allocated {bytes} bytes"
     );
 }
+
+/// A merge reads the batched keys once, one step a key of the list, so its
+/// steps grow with the keys alone. A tensor key that is not listed declines
+/// the merge; a key the list repeats or that holds no tensor changes nothing.
+#[test]
+fn the_key_test_of_a_merge_grows_with_the_keys_alone() {
+    let (request, assignments) = fixture();
+    let answers = |keys: usize| {
+        let mut groups = split(&mut request.clone(), &assignments, 9).unwrap();
+        complete(&mut groups);
+        for group in &mut groups {
+            let ProtoGenerateRequest::Vllm(child) = &mut group.request else {
+                panic!()
+            };
+            let mm = child.mm_inputs.as_mut().unwrap();
+            let rows = mm.mm_hashes.len();
+            for key in 0..keys {
+                let key = format!("key{key}");
+                mm.batched_keys.push(key.clone());
+                mm.model_specific_tensors.insert(
+                    key,
+                    vllm::TensorData {
+                        shape: vec![rows as u32, 1],
+                        dtype: "int64".into(),
+                        payload: Some(vllm::tensor_data::Payload::Inline(vec![0; rows * 8].into())),
+                    },
+                );
+            }
+        }
+        groups
+    };
+    // One tensor key taken off the list declines the merge, of eight tensor
+    // keys as of 65.
+    let declined = |keys: usize| {
+        let mut groups = answers(keys);
+        for group in &mut groups {
+            let ProtoGenerateRequest::Vllm(child) = &mut group.request else {
+                panic!()
+            };
+            child.mm_inputs.as_mut().unwrap().batched_keys.pop();
+        }
+        KEY_TEST_STEPS.set(0);
+        merge(&mut request.clone(), &groups, Some(9)).is_none() && KEY_TEST_STEPS.get() > 0
+    };
+    assert_eq!((declined(7), declined(64)), (true, true));
+    let steps = |keys: usize| {
+        let groups = answers(keys);
+        KEY_TEST_STEPS.set(0);
+        assert!(merge(&mut request.clone(), &groups, Some(9)).is_some());
+        KEY_TEST_STEPS.get()
+    };
+    // The answers hold one key of their own beside the keys added here: every
+    // key of the list takes one step.
+    assert_eq!(
+        (steps(7), steps(31), steps(32), steps(64), steps(512)),
+        (8, 32, 33, 65, 513)
+    );
+    // A key the list repeats and a key of the list that holds no tensor are
+    // passed over: the merged tensors read as without them.
+    let tensors = |groups: &[ImageGroup]| {
+        let Some(ProtoGenerateRequest::Vllm(merged)) = merge(&mut request.clone(), groups, Some(9))
+        else {
+            panic!()
+        };
+        merged.mm_inputs.unwrap().model_specific_tensors
+    };
+    let mut groups = answers(7);
+    for group in &mut groups {
+        let ProtoGenerateRequest::Vllm(child) = &mut group.request else {
+            panic!()
+        };
+        let listed = &mut child.mm_inputs.as_mut().unwrap().batched_keys;
+        listed.extend(["key0".to_owned(), "no tensor".to_owned()]);
+    }
+    assert_eq!(tensors(&groups), tensors(&answers(7)));
+    assert_eq!(tensors(&groups).len(), 8);
+}
