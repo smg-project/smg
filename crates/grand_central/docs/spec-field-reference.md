@@ -191,9 +191,9 @@ A band that no entry names reads the admission's own `queue_size` and `queue_tim
 | `by` | string | `tenant` or `admission` | `tenant` | Whose budget the limit is. |
 | `requests_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in requests a minute. |
 | `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens of every kind together a minute. |
-| `uncached_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on under a controller, or that an `epd` binding names | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |
-| `cached_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on under a controller, or that an `epd` binding names | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
-| `output_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on under a controller, or that an `epd` binding names | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
+| `uncached_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on and that an `epd` binding names, or a `pd-pair` binding under a controller | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |
+| `cached_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on and that an `epd` binding names, or a `pd-pair` binding under a controller | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
+| `output_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on and that an `epd` binding names, or a `pd-pair` binding under a controller | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
 
 ## `tenants.<id>`

@@ -219,7 +219,9 @@ A policy spec can set *rate limits*: budgets of requests or tokens a minute, for
 They work in remote mode.
 The controller keeps one count for all its gateways together, and charges each request that it decides.
 A gateway's own engine charges the requests that the gateway decides by itself.
-A budget for one kind of token does not work there yet: the controller refuses a spec that sets one in an admission that is on.
+
+A budget for one kind of token works there for single requests.
+For a prefill-decode pair it does not work there yet: the controller refuses a spec that sets one in an admission that is on and that a `pd-pair` binding names.
 
 The spec's `share` is the part of each budget that one gateway may hand out by itself.
 The controller ignores `share`: its budget is the limit's full amount.
@@ -260,7 +262,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 |---|---|
 | Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
 | Count a prefill-decode pair's or an encode request's response in a rate limit | The controller charges each its prompt alone. It counts the answer's tokens of a single request, and a gateway those of a request that it decides by itself. |
-| Limit one kind of token | The controller refuses a spec that sets such a budget in an admission that is on. A gateway that runs with no controller keeps one. |
+| Limit one kind of token for a prefill-decode pair | The controller refuses a spec that sets such a budget in an admission that is on and that a `pd-pair` binding names. A gateway with no controller keeps one. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |

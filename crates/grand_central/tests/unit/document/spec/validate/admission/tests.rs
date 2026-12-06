@@ -563,10 +563,9 @@ fn a_limit_states_a_budget_for_each_kind_of_token() {
 /// A kind's budget of a limit that is on is counted where the engine over
 /// worker lists is built. In `enforce` it is held to the rule of every
 /// amount: one that the admission's `share` brings under 1 is told at the
-/// limit's `mode`. A host whose requests are made of frames corrects no
-/// kind at a request's end: it is told of the first kind's word of the
-/// first limit that states one, by its path, as not in this build. A limit
-/// with no kind is counted there as it was.
+/// limit's `mode`. A host whose requests are made of frames counts it too,
+/// in an admission of single requests: such a request's end corrects each
+/// kind there. A limit with no kind is counted there as it was.
 #[test]
 fn a_kinds_budget_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     let on = |share: f64, limits: &Value| {
@@ -599,22 +598,59 @@ fn a_kinds_budget_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     #[cfg(feature = "controller")]
     {
         let frames = StageRegistry::builtin().stating_places_by_frames();
-        let word = "admissions.held.rate_limits[1].output_tokens_per_minute";
-        assert_eq!(
-            refused(&on(1.0, &limits), &frames),
-            lacks(word, KIND_BY_FRAMES)
-        );
         let plain = json!([{ "by": "admission", "tokens_per_minute": 1000 }]);
-        #[cfg(feature = "in-process")]
-        assert!(on(1.0, &plain).validate_in(&frames, &[]).is_ok());
-        #[cfg(not(feature = "in-process"))]
-        assert_eq!(
-            refused(&on(1.0, &plain), &frames),
-            lacks("admissions.held.rate_limits", LIMIT_ON)
-        );
+        for written in [&limits, &plain] {
+            #[cfg(feature = "in-process")]
+            assert!(on(1.0, written).validate_in(&frames, &[]).is_ok());
+            #[cfg(not(feature = "in-process"))]
+            assert_eq!(
+                refused(&on(1.0, written), &frames),
+                lacks("admissions.held.rate_limits", LIMIT_ON)
+            );
+        }
     }
     // An admission that is off states a kind under any host.
     assert!(holding(json!({ "rate_limits": limits })).validate().is_ok());
+}
+
+/// A host whose requests are made of frames trues up a single request
+/// alone, so a pair's end corrects no kind there. An admission that is on
+/// and that a binding of the plan `pd-pair` names is told of the first
+/// kind's word of its first limit that states one, by its path, as not in
+/// this build: beside a single request's binding too. A host's own process
+/// takes that document, and a limit with no kind is counted under a pair's
+/// binding as it was.
+#[cfg(all(feature = "in-process", feature = "controller"))]
+#[test]
+fn a_kinds_budget_is_told_under_a_pairs_binding_where_requests_are_made_of_frames() {
+    let frames = StageRegistry::builtin().stating_places_by_frames();
+    let by_kind = json!([
+        { "by": "admission", "requests_per_minute": 600 },
+        { "by": "admission", "output_tokens_per_minute": 50 }
+    ]);
+    let held = |limits: &Value| json!({ "held": { "enabled": true, "rate_limits": limits } });
+    let pair = json!({
+        "match": { "model": "n" },
+        "plan": "pd-pair",
+        "profiles": { "prefill": "p", "decode": "d" },
+        "admission": "held"
+    });
+    let single = json!({ "profile": "p", "admission": "held" });
+    let told = || SpecError::NotInBuild {
+        path: "admissions.held.rate_limits[1].output_tokens_per_minute".to_owned(),
+        what: KIND_ON_A_PAIR_BY_FRAMES,
+    };
+    for bindings in [json!([pair]), json!([pair, single])] {
+        let checked = document(held(&by_kind), bindings.clone()).validate_in(&frames, &[]);
+        assert_eq!(checked.err(), Some(told()), "{bindings}");
+    }
+    let alone = document(held(&by_kind), json!([single]));
+    assert!(alone.validate_in(&frames, &[]).is_ok());
+    let paired = document(held(&by_kind), json!([pair, single]));
+    assert!(paired.validate_in(&StageRegistry::builtin(), &[]).is_ok());
+    let plain = json!([{ "by": "admission", "tokens_per_minute": 1000 }]);
+    let counted = document(held(&plain), json!([pair, single]));
+    assert!(counted.validate_in(&frames, &[]).is_ok());
 }
 
 /// A request with an item to encode is charged and not trued up, so a
