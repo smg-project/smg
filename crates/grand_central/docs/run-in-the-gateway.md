@@ -33,10 +33,8 @@ Each spec has one binding, which sends every request that one worker answers alo
 The other three values are `cache_aware`, which is the default, `prefix_hash` and `manual`.
 Print each to read its spec.
 
-This shows the rule of the whole page.
 A gateway that Grand Central chooses workers for always runs a spec.
 Either you supply the file, or the gateway builds the spec from its routing flags.
-`--print-policy-spec` shows you the spec it would build, so you can start from it.
 
 ## The three flags
 
@@ -48,10 +46,11 @@ Either you supply the file, or the gateway builds the spec from its routing flag
 
 With `--grand-central off`, the gateway's built-in policies choose, as before.
 The start then refuses `--policy-spec`: a spec runs under `on` alone.
-The print needs neither `--grand-central on` nor the listener flags.
-The command line refuses the print beside `--policy-spec`.
 
-A gateway whose every router is a third-party provider's starts no Grand Central even with `on`, and says so in one log line.
+`--print-policy-spec` needs neither `--grand-central on` nor `--host` and `--port`.
+The command line refuses it together with `--policy-spec`.
+
+A gateway that only forwards to an outside provider (`--backend openai`, `anthropic` or `gemini`) starts no Grand Central even with `on`, and says so in one log line.
 Beside `--policy-spec`, such a gateway refuses to start.
 
 ## Turn it on with no spec
@@ -60,8 +59,7 @@ Add `--grand-central on` to your current start line, and keep your routing flags
 The gateway builds the spec those flags mean, the same one `--print-policy-spec` shows.
 Grand Central then places the gateway's requests.
 
-A worker that registers with a `policy` label can name its model's policy, as with the built-in policies.
-With no spec file, the gateway follows that label: the model's single requests get a profile of their own.
+With no spec file, a worker's `policy` label still names the policy of its model's *single* requests, those that one worker answers alone, as with the built-in policies.
 
 ## Turn it on with your own spec
 
@@ -106,7 +104,7 @@ It refuses to start on any of these, and names the field:
 
 | What the spec holds | Why the start refuses |
 |---|---|
-| Bindings that differ on `overload.enabled` or `overload.shed_when_all_vetoed` | One gateway builds its workers with one set of overload thresholds, and its routes read one shed word. |
+| Bindings that differ on `overload.enabled` or `overload.shed_when_all_vetoed` | One gateway builds its workers with one set of overload thresholds, and its routes read one value of `overload.shed_when_all_vetoed`. |
 | A `match.tenant` that is not of the form `auth:`, `header:`, `ip:` or `anonymous` | No request can have another form. |
 | A `header:` tenant while the trusted tenant header is off | No request has that form then. |
 | A `match.priority` range that holds none of the bands 200, 100, 0 and -100 | No request is in such a range. |
@@ -117,9 +115,10 @@ It refuses to start on any of these, and names the field:
 The table is not the whole list.
 For a field's own rules, see [the policy spec's page](policy-spec.md).
 
-A spec with no binding for single requests starts, and says so in one warning.
-It refuses every single request: the answer is a 501 with the code `no_policy_plan_for_model`.
-In a prefill-decode gateway over HTTP, the token-count request is such a request, and it is refused too.
+The gateway starts with a spec that has no binding for single requests, and says so in one warning.
+It then refuses every single request: the answer is a 501 with the code `no_policy_plan_for_model`.
+A prefill-decode gateway serves a request by a *pair* of workers: one reads the prompt (prefill) and another writes the answer (decode).
+Over HTTP, the token-count request of such a gateway is a single request, and it is refused too.
 
 ## What changes for your metrics
 
@@ -165,4 +164,4 @@ A request whose body states an id of its own, on a route that reads it, is kept 
 [The try-it page](try-it.md) walks through it.
 
 With no key of any kind configured, this route answers anyone who can reach the port that serves it.
-With keys for tenants alone and no shared key, it answers nobody.
+With per-tenant keys alone (`--tenant-api-key`) and no shared key (`--api-key`), it answers nobody.

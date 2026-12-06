@@ -130,6 +130,7 @@ Three other lines look wrong but are not:
   Add `--prometheus-host 127.0.0.1` to keep it on that address.
 
 Wait for both "Activated" lines before you send a request: a request sent sooner meets only one worker.
+
 The gateway reads the spec once, at the start, so every edit needs a restart.
 The path `policy.yaml` is relative to the folder you start the gateway in.
 
@@ -173,7 +174,7 @@ Its main fields, shortened:
 | `decision.trace.top` | The scored workers. Round robin scores nothing, so it lists the chosen one at 0. |
 | `profile_name`, `picker_name`, `scorer_names` | The profile that decided, in the spec's own names. |
 
-Send the same request four more times: they go to 39411, 39412, 39411 and 39412, because round robin takes turns.
+Send the same request four more times, and read each one's decision the same way: they go to 39411, 39412, 39411 and 39412, because round robin takes turns.
 
 ## 6. Change one rule, and watch the decision change
 
@@ -222,7 +223,9 @@ explain:
   sample: 1
 ```
 
-The `consistent-hash` scorer favours the worker that owns the key, and `best` picks the highest score.
+The `consistent-hash` scorer hashes each key to one worker, which *owns* that key, and scores the owner highest.
+The `best` picker takes the highest score.
+
 The `routing_key` block says where the key comes from, and it is needed.
 Without it the gateway starts with no complaint, but every score is 0 and a key keeps no worker.
 The profile keeps its old name, `round_robin`, only to keep the edit small.
