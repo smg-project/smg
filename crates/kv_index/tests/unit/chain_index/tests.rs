@@ -2259,6 +2259,128 @@ fn a_store_whose_moves_forget_the_worker_is_declined_with_nothing_placed() {
     assert_eq!(index.worker_block_count(b), 2);
 }
 
+/// Puts the arena at its end with no table on a free list: a table can come from no word, while
+/// the arrays the free lists keep still give a new run its two arrays.
+fn end_the_arena_keeping_free_arrays(index: &ChainIndex) {
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    for list in &index.arena.free_tables {
+        while list.pop().is_some() {}
+    }
+}
+
+/// A chain under the run of `content(1, 0..4)`: its first two blocks, then two of `stream`, so
+/// each stream is a child of that run at offset 2.
+fn child_of_the_first_run(stream: u64) -> Vec<StoredBlock> {
+    let chain: Vec<ContentHash> = (0..4)
+        .map(|p| content(if p < 2 { 1 } else { stream }, p))
+        .collect();
+    blocks_of(&chain)
+}
+
+/// The hashes of the two blocks a child adds under the first run.
+fn tail_of(blocks: &[StoredBlock]) -> Vec<SequenceHash> {
+    blocks[2..].iter().map(|block| block.seq_hash).collect()
+}
+
+/// A run with no child table takes its first child at the end of the arena, the child's arrays
+/// from a free list: with no words and no free table for a first table, the store is declined
+/// and the index holds what it held.
+#[test]
+fn a_first_child_at_the_end_of_the_arena_is_declined_without_a_table() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    index
+        .apply_stored(a, &blocks_of(&first), None, &mut map_a)
+        .expect("store");
+    // A run of two blocks comes and goes: the free lists keep the two arrays a child of two
+    // blocks takes.
+    let spare: Vec<ContentHash> = (0..2).map(|p| content(9, p)).collect();
+    let spare = blocks_of(&spare);
+    index
+        .apply_stored(b, &spare, None, &mut map_b)
+        .expect("store");
+    let gone: Vec<SequenceHash> = spare.iter().map(|block| block.seq_hash).collect();
+    index.apply_removed(b, &gone, &mut map_b);
+    end_the_arena_keeping_free_arrays(&index);
+    let before = index.debug_blocks();
+    assert!(matches!(
+        index.apply_stored(a, &child_of_the_first_run(2), None, &mut map_a),
+        Err(ApplyError::ArenaCapReached { .. })
+    ));
+    assert_eq!(index.debug_blocks(), before);
+}
+
+/// A child table of 16 slots holds 10 live children and 4 tombstones when the arena reaches its
+/// end: one more child finds the table at its claim bound, with no words to grow it nor to
+/// rebuild it at its size, so the store is declined and the index holds what it held.
+#[test]
+fn a_full_table_with_tombstones_at_the_end_of_the_arena_declines_the_store() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let mut map = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    index
+        .apply_stored(a, &blocks_of(&first), None, &mut map)
+        .expect("store");
+    for stream in 10..22 {
+        index
+            .apply_stored(a, &child_of_the_first_run(stream), None, &mut map)
+            .expect("store");
+    }
+    for stream in 10..14 {
+        index.apply_removed(a, &tail_of(&child_of_the_first_run(stream)), &mut map);
+    }
+    for stream in 22..24 {
+        index
+            .apply_stored(a, &child_of_the_first_run(stream), None, &mut map)
+            .expect("store");
+    }
+    end_the_arena_keeping_free_arrays(&index);
+    let before = index.debug_blocks();
+    assert!(matches!(
+        index.apply_stored(a, &child_of_the_first_run(24), None, &mut map),
+        Err(ApplyError::ArenaCapReached { .. })
+    ));
+    assert_eq!(index.debug_blocks(), before);
+}
+
+/// Five of six children leave a table of 8 slots, the fifth at the end of the arena: the table
+/// is then more than half tombstones with no words to rebuild it, so it stands as it is and the
+/// child left in it is still held.
+#[test]
+fn a_half_dead_table_at_the_end_of_the_arena_stands_at_an_unlink() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let mut map = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    index
+        .apply_stored(a, &blocks_of(&first), None, &mut map)
+        .expect("store");
+    for stream in 10..16 {
+        index
+            .apply_stored(a, &child_of_the_first_run(stream), None, &mut map)
+            .expect("store");
+    }
+    for stream in 10..14 {
+        index.apply_removed(a, &tail_of(&child_of_the_first_run(stream)), &mut map);
+    }
+    end_the_arena_keeping_free_arrays(&index);
+    index.apply_removed(a, &tail_of(&child_of_the_first_run(14)), &mut map);
+    assert_eq!(index.worker_block_count(a), 6);
+    let last = child_of_the_first_run(15);
+    assert!(index
+        .debug_blocks()
+        .iter()
+        .any(|block| block.0 == a && block.3 == last[3].seq_hash));
+}
+
 /// Stores and removals of three workers drawn from a fixed stream, with a few thousand words of
 /// the arena and a few dozen run ids left: once they run out stores are declined and a removal
 /// the index cannot follow forgets the worker, and after every step the index holds no block
