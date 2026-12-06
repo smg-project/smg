@@ -136,6 +136,8 @@ This holds there in this build:
   Its binding names no admission, or one whose limits count no token.
   It keeps its pick or its draw ahead of a request's making, and holds no lease for the limit.
 
+- A request that follows its key's settled pin ahead of its making is one of them: its binding names no admission that is on.
+
 - The charge of a single request is kept under its seed until that end.
   A host that makes its own requests states a seed of its own for each, `RequestFacts::seed`: two requests under one seed at once share one record.
 

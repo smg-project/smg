@@ -676,7 +676,7 @@ The request still charges every other limit that has room, so a limit under tria
 - **A request that no limit of tokens charges** is placed and leased as under a spec that states none.
   Its binding names no admission, or one whose limits count no token.
 
-- It keeps the pick or the draw ahead of its maker, the charge ahead of them under a limit of requests, and the labelled pick.
+- It keeps the pick, the draw or the follow of a pin ahead of its maker, the charge ahead of them under a limit of requests, and the labelled pick.
   Its whole decision takes no lease where its placement states its send itself.
 
 - **Under a spec that states a limit of tokens no lease's word is told in line**, for all its requests.
