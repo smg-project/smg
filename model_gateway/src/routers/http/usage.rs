@@ -380,7 +380,8 @@ fn parse_messages_usage(usage: &UsageCounts) -> Option<ReportedUsage> {
 /// Reads the counts of a usage value from its text: `None` where the value
 /// is not an object. Every value is read whole and checked as a
 /// `serde_json::Value` checks it, so the text a `Value` refuses is refused,
-/// but no tree is built.
+/// but no tree is built. The one exception: an object whose first key is the
+/// private raw-value token of `serde_json` reads here as a plain object.
 fn read_usage(text: &str) -> serde_json::Result<Option<UsageCounts>> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let Usage(counts) = whole::<Usage>().deserialize(&mut deserializer)?;
