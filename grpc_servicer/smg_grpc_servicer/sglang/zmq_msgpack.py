@@ -662,7 +662,7 @@ def control_request(payload: bytes):
     raise ControlError(int(call_id), f"unknown control method {method!r}")
 
 
-def encode(obj: msgspec.Struct) -> bytes:
+def encode(obj: msgspec.Struct | dict[str, Any]) -> bytes:
     return _ENC.encode(obj)
 
 
@@ -1149,7 +1149,7 @@ def connect_msgpack_engine(
     context: zmq.Context,
     handshake_address: str,
     engine_index: int,
-    ready_response: WireEngineCoreReadyResponse,
+    ready_response: WireEngineCoreReadyResponse | dict[str, Any],
     vocab_size: int,
     sender: MsgpackSendSocket,
     load_probe: Callable[[], LoadSnapshot] | None = None,
@@ -1169,9 +1169,12 @@ def connect_msgpack_engine(
     handshake.setsockopt(zmq.IDENTITY, identity)
     handshake.connect(handshake_address)
     logger.info("zmq msgpack handshake: dialing %s", handshake_address)
-    hello = WireReadyMessage(
-        status="HELLO", local=True, headless=True, engine_count=ready_response.data_parallel_size
+    engine_count = (
+        ready_response.get("data_parallel_size", 1)
+        if isinstance(ready_response, dict)
+        else ready_response.data_parallel_size
     )
+    hello = WireReadyMessage(status="HELLO", local=True, headless=True, engine_count=engine_count)
     handshake.send(encode(hello))
     init = decode_init(_recv_init_with_timeout(handshake)[-1])
     handshake.send(encode(msgspec.structs.replace(hello, status="READY")))

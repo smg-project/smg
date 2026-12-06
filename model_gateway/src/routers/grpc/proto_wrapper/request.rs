@@ -1237,10 +1237,11 @@ fn split_prepared_control(
     if p.prepared_control.is_empty() {
         return Ok(None);
     }
-    let control = PrefillStart::decode(p.prepared_control.as_slice())
+    let mut control = PrefillStart::decode(p.prepared_control.as_slice())
         .map_err(|_| Status::invalid_argument("invalid prepared control"))?;
     let binding = control
         .binding
+        .as_ref()
         .ok_or_else(|| Status::invalid_argument("missing prepared binding"))?;
     if control.timeout_ms == 0 {
         return Err(Status::deadline_exceeded("prepared request expired"));
@@ -1251,6 +1252,13 @@ fn split_prepared_control(
         params.min_new_tokens = 0;
     }
     d.request_id.clone_from(&binding.decode_rid);
+    if control.local_encode {
+        control.local_encode = false;
+        control.local_media_items.clear();
+        control.image_count = 0;
+        control.video_count = 0;
+        d.prepared_control = control.encode_to_vec();
+    }
     if let Some(tokens) = &mut d.tokenized {
         tokens.input_ids.clear();
         tokens.original_text.clear();

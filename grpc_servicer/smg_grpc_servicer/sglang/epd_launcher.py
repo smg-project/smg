@@ -152,6 +152,159 @@ def available_cpus():
     return max(1, count)
 
 
+_LANGUAGE_ONLY_SKIPS_VISION_ARCHITECTURES = (
+    "MuseSpark",
+    "KimiVL",
+    "KimiK25",
+    "KimiK3",
+    "DotsVlm",
+    "Dots3",
+    "DotsNote",
+    "Glm5Next",
+)
+
+_LANGUAGE_ONLY_SKIPS_VISION_MODEL_TYPES = (
+    "muse_spark",
+    "kimi_vl",
+    "kimi_k25",
+    "kimi_k3",
+    "dots_vlm",
+    "dots3",
+    "dots_note",
+    "glm5_next",
+)
+
+
+def _load_hf_config_json(args):
+    """Best-effort read of the local or cached HF ``config.json`` without importing heavy runtimes."""
+    import json
+    import logging
+    from pathlib import Path
+
+    raw_path = str(getattr(args, "model_path", "") or "")
+    if not raw_path:
+        return None
+    direct_config = Path(raw_path) / "config.json"
+    if direct_config.is_file():
+        return json.loads(direct_config.read_text(encoding="utf-8"))
+
+    from smg_grpc_servicer.rust_lifecycle import ServicerConfigError, resolve_model_metadata_dir
+    from smg_grpc_servicer.sglang.model_artifacts import (
+        local_metadata_source,
+        prepare_model_metadata,
+    )
+
+    try:
+        prepare_model_metadata(args)
+    except ServicerConfigError as error:
+        logging.getLogger(__name__).warning(
+            "managed prefill could not fetch metadata for local-encode probe: %s", error
+        )
+        return None
+    model_source = local_metadata_source(raw_path)
+    model_dir = resolve_model_metadata_dir(model_source, getattr(args, "revision", None))
+    if model_dir is None:
+        return None
+    cached_config = Path(model_dir) / "config.json"
+    if not cached_config.is_file():
+        return None
+    return json.loads(cached_config.read_text(encoding="utf-8"))
+
+
+def _probe_local_encode_fallback(args) -> bool:
+    """Return True when Managed P keeps a usable local vision tower under ``--language-only``."""
+    import logging
+
+    if not bool(getattr(args, "enable_adaptive_dispatch_to_encoder", False)):
+        return False
+    if bool(getattr(args, "language_model_only", False)):
+        return False
+    try:
+        hf_cfg = _load_hf_config_json(args)
+    except Exception as error:
+        logging.getLogger(__name__).warning(
+            "managed prefill local-encode probe failed reading config.json: %s", error
+        )
+        return False
+    if not isinstance(hf_cfg, dict):
+        logging.getLogger(__name__).warning(
+            "managed prefill local-encode probe disabled: config.json unavailable for %r",
+            getattr(args, "model_path", None),
+        )
+        return False
+    if hf_cfg.get("language_model_only"):
+        return False
+    has_vision = (
+        any(
+            hf_cfg.get(key) is not None
+            for key in ("vision_config", "visual_config", "visual", "vision_tower")
+        )
+        or int(hf_cfg.get("vision_n_layers") or 0) > 0
+    )
+    if not has_vision:
+        return False
+
+    architectures = [str(arch).lower() for arch in (hf_cfg.get("architectures") or ())]
+    model_type = str(hf_cfg.get("model_type") or "").lower()
+    if any(
+        prefix.lower() in arch
+        for arch in architectures
+        for prefix in _LANGUAGE_ONLY_SKIPS_VISION_ARCHITECTURES
+    ) or any(prefix in model_type for prefix in _LANGUAGE_ONLY_SKIPS_VISION_MODEL_TYPES):
+        logging.getLogger(__name__).info(
+            "managed prefill local-encode fallback disabled: model skips vision weights under --language-only"
+        )
+        return False
+    return True
+
+
+def _managed_media_processor_options(args, embedding_dtype):
+    """Build ``smg_media_processor`` kwargs for Managed P local-encode fallback."""
+    import os
+    from pathlib import Path
+
+    from smg_grpc_servicer.mm_item_limits import sglang_item_limits
+    from smg_grpc_servicer.rust_lifecycle import resolve_model_metadata_dir
+    from smg_grpc_servicer.sglang.mm_defaults import configure_threads, encoder_dtype
+    from smg_grpc_servicer.sglang.model_artifacts import (
+        local_metadata_source,
+        prepare_model_metadata,
+    )
+
+    try:
+        concurrency = int(os.environ.get("SMG_SGLANG_MM_MAX_INFLIGHT", "64"))
+    except ValueError as error:
+        raise ValueError("SMG_SGLANG_MM_MAX_INFLIGHT must be positive integer") from error
+    if concurrency <= 0:
+        raise ValueError("SMG_SGLANG_MM_MAX_INFLIGHT must be positive integer")
+
+    raw_path = str(args.model_path)
+    if Path(raw_path).is_dir():
+        model_dir = raw_path
+    else:
+        prepare_model_metadata(args)
+        model_source = local_metadata_source(raw_path)
+        model_dir = (
+            resolve_model_metadata_dir(model_source, getattr(args, "revision", None))
+            or model_source
+        )
+    dtype = encoder_dtype(os.environ.get("SMG_SGLANG_MM_DTYPE"), lambda: embedding_dtype)
+    configure_threads()
+    return {
+        "model_dir": model_dir,
+        "model_id": raw_path,
+        "encoder_dtype": dtype,
+        "source": "env",
+        "max_inflight": concurrency,
+        "engine_item_limits": {
+            modality: int(count)
+            for entry in sglang_item_limits(args).split(",")
+            if entry
+            for modality, count in [entry.split("=", 1)]
+        },
+    }
+
+
 def complete(args, role):
     """Derive native contracts and finite limits instead of requiring duplicated deployment JSON."""
     restricted = (
@@ -219,7 +372,12 @@ def complete(args, role):
             shutdown_timeout_seconds=env_float(DRAIN_SECS_ENV, DEFAULT_DRAIN_SECS, positive=True),
         )
     else:
-        config.update(max_records=16384, max_duration_ms=122000)
+        local_encode_fallback = role == "prefill" and _probe_local_encode_fallback(args)
+        config.update(
+            max_records=16384,
+            max_duration_ms=122000,
+            local_encode_fallback=local_encode_fallback,
+        )
     return config
 
 
@@ -286,11 +444,16 @@ def launcher(config):
                 raise ValueError("managed P/D requires --language-only")
             from .prepared_input import supports_routing_labels
 
-            return {
+            extras = {
                 "managed_config": json.dumps(
                     {**config, "disable_routing_labels": not supports_routing_labels()}
                 )
             }
+            if config.get("role") == "prefill" and config.get("local_encode_fallback"):
+                extras["smg_media_processor"] = _managed_media_processor_options(
+                    args, config["embedding_dtype"]
+                )
+            return extras
 
         def launch(self, args, handshake_port, facts):
             """Attach the managed Prefill bootstrap listener, then delegate to ``SglangLauncher.launch``."""

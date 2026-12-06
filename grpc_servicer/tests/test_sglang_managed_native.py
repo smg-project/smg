@@ -846,3 +846,293 @@ def test_managed_launcher_launch_wires_bootstrap_and_scheduler_metrics(monkeypat
     assert decode_launcher.scheduler_metrics is metrics_sentinel
     assert calls[0] == ("ranks", 5556, None)
     assert calls[1] == ("metrics", args)
+
+
+def test_managed_prefill_local_encode_probe_and_server_extras(tmp_path, monkeypatch):
+    """Auto-detect Managed P local vision fallback and wire smg_media_processor when eligible."""
+    import json
+
+    import smg_grpc_servicer.sglang.epd_launcher as epd_launcher
+    import smg_grpc_servicer.sglang.prepared_input as prepared_input
+
+    monkeypatch.setattr(prepared_input, "supports_routing_labels", lambda: True)
+
+    def _args(model_path, *, adaptive=True, lm_only=False):
+        return SimpleNamespace(
+            host="127.0.0.1",
+            port=30000,
+            dtype="bfloat16",
+            revision="rev1",
+            tp_size=1,
+            dp_size=1,
+            attn_dp_size=1,
+            nnodes=1,
+            pp_size=1,
+            model_path=str(model_path),
+            disaggregation_mode="prefill",
+            language_only=True,
+            language_model_only=lm_only,
+            enable_adaptive_dispatch_to_encoder=adaptive,
+            disaggregation_transfer_backend="mooncake",
+            encoder_transfer_backend="mooncake",
+            disaggregation_bootstrap_port=8998,
+            limit_mm_data_per_request='{"image": 16, "video": 2}',
+        )
+
+    vlm_dir = tmp_path / "qwen3_vl"
+    vlm_dir.mkdir()
+    (vlm_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Qwen3VLForConditionalGeneration"],
+                "model_type": "qwen3_vl",
+                "vision_config": {"hidden_size": 1024},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Adaptive dispatch off -> disabled
+    off_cfg = epd_launcher.complete(_args(vlm_dir, adaptive=False), "prefill")
+    assert off_cfg["local_encode_fallback"] is False
+    off_extras = epd_launcher.launcher(off_cfg).server_extras(
+        _args(vlm_dir, adaptive=False), str(vlm_dir)
+    )
+    assert "smg_media_processor" not in off_extras
+
+    # Adaptive dispatch on + vision tower under --language-only -> enabled
+    on_args = _args(vlm_dir, adaptive=True)
+    on_cfg = epd_launcher.complete(on_args, "prefill")
+    assert on_cfg["local_encode_fallback"] is True
+    on_extras = epd_launcher.launcher(on_cfg).server_extras(on_args, str(vlm_dir))
+    assert on_extras["smg_media_processor"]["model_dir"] == str(vlm_dir)
+    assert on_extras["smg_media_processor"]["encoder_dtype"] == "bfloat16"
+    assert on_extras["smg_media_processor"]["engine_item_limits"] == {"image": 16, "video": 2}
+    assert json.loads(on_extras["managed_config"])["local_encode_fallback"] is True
+
+    # Decode always stays false even with adaptive flag on
+    assert epd_launcher.complete(on_args, "decode")["local_encode_fallback"] is False
+
+    # --language-model-only disables local encode fallback
+    assert (
+        epd_launcher.complete(_args(vlm_dir, lm_only=True), "prefill")["local_encode_fallback"]
+        is False
+    )
+
+    # Text-only model disables local encode fallback
+    text_dir = tmp_path / "text_only"
+    text_dir.mkdir()
+    (text_dir / "config.json").write_text(
+        json.dumps({"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"}),
+        encoding="utf-8",
+    )
+    assert epd_launcher.complete(_args(text_dir), "prefill")["local_encode_fallback"] is False
+
+    # Architectures that skip vision weights under --language-only disable fallback
+    for idx, (arch, mtype) in enumerate(
+        [
+            ("MuseSparkOmniForCausalLM", "muse_spark_omni"),
+            ("KimiK25ForConditionalGeneration", "kimi_k25"),
+            ("Dots3NoteForCausalLM", "dots3_note"),
+            ("Glm5NextForCausalLM", "glm5_next"),
+        ]
+    ):
+        skipped_dir = tmp_path / f"skip_{idx}"
+        skipped_dir.mkdir()
+        (skipped_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "architectures": [arch],
+                    "model_type": mtype,
+                    "vision_config": {"hidden_size": 1024},
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert (
+            epd_launcher.complete(_args(skipped_dir), "prefill")["local_encode_fallback"] is False
+        )
+
+
+def test_plugin_prefill_local_encode_initialized_and_prepare_request(monkeypatch):
+    """Managed P plugin attaches mm_processor on init and normalizes/validates local_encode batches."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("sglang.srt.managers.schedule_batch")
+    import smg_grpc_servicer.sglang.zmq_plugin as zmq_plugin
+    from sglang.srt.managers.schedule_batch import MultimodalDataItem, MultimodalProcessorOutput
+    from sglang.srt.multimodal.modality import Modality
+
+    monkeypatch.setenv(plugin.ROLE_ENV, "prefill")
+    mm_proc = object()
+    scheduler = SimpleNamespace(
+        server_args=SimpleNamespace(enable_adaptive_dispatch_to_encoder=True),
+        _mm_processor=None,
+        mm_receiver=SimpleNamespace(mm_processor=mm_proc),
+        tp_worker=SimpleNamespace(
+            model_runner=SimpleNamespace(model=SimpleNamespace(visual=object()))
+        ),
+    )
+    monkeypatch.setattr(zmq_plugin._state, "sender", None)
+    monkeypatch.setattr(plugin.native, "verify_contract", lambda _s: None)
+    plugin.initialized(None, scheduler)
+    assert scheduler._mm_processor is mm_proc
+
+    pb = plugin.native._proto()
+    binding = pb.InputBinding(prefill_rid="r1", model_revision="rev1", processor_contract="sgl-1")
+    binding.bootstrap.CopyFrom(pb.Bootstrap(host="127.0.0.1", port=8998, room=77))
+
+    def _envelope(**extra):
+        return {"role": "prefill", "binding": binding.SerializeToString().hex(), **extra}
+
+    # Build bundled 2-image item (offsets at 1..5 and 20..24) + 1-video item interleaved at 8..16
+    img_item = MultimodalDataItem(
+        modality=Modality.IMAGE,
+        offsets=[(1, 5), (20, 24)],
+        feature=torch.arange(12 * 4, dtype=torch.float32).reshape(12, 4),
+        model_specific_data={
+            "image_grid_thw": torch.tensor([[1, 2, 2], [2, 2, 2]]),
+            "patches_per_image": torch.tensor([4, 8]),
+        },
+    )
+    vid_item = MultimodalDataItem(
+        modality=Modality.VIDEO,
+        offsets=[(8, 16)],
+        feature=torch.arange(8 * 4, dtype=torch.float32).reshape(8, 4),
+        model_specific_data={
+            "video_grid_thw": torch.tensor([[2, 2, 2]]),
+            "patches_per_video": torch.tensor([8]),
+            "video_second_per_grid": torch.tensor([0.5], dtype=torch.float32),
+        },
+    )
+    req = SimpleNamespace(
+        rid="r1",
+        sampling_params=SimpleNamespace(
+            custom_params={plugin.ENVELOPE: _envelope(local_encode=True)}
+        ),
+        need_wait_for_mm_inputs=False,
+        mm_inputs=MultimodalProcessorOutput(
+            mm_items=[img_item, vid_item], input_ids=list(range(30))
+        ),
+    )
+    seen = []
+    plugin.prepare_request(lambda _s, r, **kw: seen.append((r, kw)), scheduler, req)
+    assert len(seen) == 1 and "mm_input_error" not in seen[0][1]
+    items = req.mm_inputs.mm_items
+    assert [it.modality for it in items] == [Modality.IMAGE, Modality.VIDEO, Modality.IMAGE]
+    assert [it.offsets for it in items] == [[(1, 5)], [(8, 16)], [(20, 24)]]
+    assert items[0].feature.shape == (4, 4) and items[2].feature.shape == (8, 4)
+    assert items[0].model_specific_data["image_grid_thw"].tolist() == [[1, 2, 2]]
+    assert items[2].model_specific_data["image_grid_thw"].tolist() == [[2, 2, 2]]
+    assert "patches_per_image" not in items[0].model_specific_data
+    assert "patches_per_image" not in items[2].model_specific_data
+    assert "patches_per_video" not in items[1].model_specific_data
+    assert "video_second_per_grid" not in items[1].model_specific_data
+    assert items[1].model_specific_data["second_per_grid_ts"].tolist() == [0.5]
+
+    # Refusals: missing adaptive flag, missing visual tower, remote inline pixels
+    no_flag = SimpleNamespace(
+        server_args=SimpleNamespace(enable_adaptive_dispatch_to_encoder=False),
+        tp_worker=scheduler.tp_worker,
+    )
+    seen.clear()
+    plugin.prepare_request(lambda _s, r, **kw: seen.append(kw), no_flag, req)
+    assert "enable-adaptive-dispatch-to-encoder" in seen[0]["mm_input_error"]
+
+    no_tower = SimpleNamespace(
+        server_args=scheduler.server_args,
+        tp_worker=SimpleNamespace(model_runner=SimpleNamespace(model=SimpleNamespace(visual=None))),
+    )
+    seen.clear()
+    plugin.prepare_request(lambda _s, r, **kw: seen.append(kw), no_tower, req)
+    assert "vision tower" in seen[0]["mm_input_error"]
+
+    remote_with_pixels = SimpleNamespace(
+        rid="r2",
+        sampling_params=SimpleNamespace(custom_params={plugin.ENVELOPE: _envelope()}),
+        need_wait_for_mm_inputs=True,
+        mm_inputs=SimpleNamespace(mm_items=[]),
+    )
+    seen.clear()
+    plugin.prepare_request(lambda _s, r, **kw: seen.append(kw), scheduler, remote_with_pixels)
+    assert "refuses inline pixels" in seen[0]["mm_input_error"]
+
+    remote_with_unencoded_pixels = SimpleNamespace(
+        rid="r3",
+        sampling_params=SimpleNamespace(custom_params={plugin.ENVELOPE: _envelope()}),
+        need_wait_for_mm_inputs=False,
+        mm_inputs=SimpleNamespace(
+            mm_items=[SimpleNamespace(precomputed_embeddings=torch.ones(2, 4))]
+        ),
+    )
+    seen.clear()
+    plugin.prepare_request(
+        lambda _s, r, **kw: seen.append(kw), scheduler, remote_with_unencoded_pixels
+    )
+    assert "refuses inline pixels" in seen[0]["mm_input_error"]
+
+    remote_from_receiver = SimpleNamespace(
+        rid="r4",
+        sampling_params=SimpleNamespace(custom_params={plugin.ENVELOPE: _envelope()}),
+        need_wait_for_mm_inputs=True,
+        mm_inputs=SimpleNamespace(
+            mm_items=[SimpleNamespace(precomputed_embeddings=torch.ones(2, 4))]
+        ),
+    )
+    seen.clear()
+    plugin.prepare_request(lambda _s, r, **kw: seen.append(kw), scheduler, remote_from_receiver)
+    assert len(seen) == 1 and "mm_input_error" not in seen[0]
+
+
+def test_connect_msgpack_engine_accepts_dict_ready_response():
+    """Managed EPD advertise() converts WireEngineCoreReadyResponse to dict; handshake must read it."""
+    import smg_grpc_servicer.sglang.zmq_msgpack as zmq_msgpack
+
+    sent_frames = []
+
+    class FakeSocket:
+        def setsockopt(self, *args):
+            pass
+
+        def connect(self, addr):
+            pass
+
+        def poll(self, *args):
+            return 1
+
+        def send(self, payload):
+            sent_frames.append(payload)
+
+        def recv_multipart(self):
+            return [
+                zmq_msgpack.encode(
+                    zmq_msgpack.WireHandshakeInitMessage(
+                        addresses=zmq_msgpack.WireHandshakeAddresses(
+                            inputs=["ipc:///tmp/in"], outputs=["ipc:///tmp/out"]
+                        )
+                    )
+                )
+            ]
+
+        def close(self):
+            pass
+
+    class FakeCtx:
+        def socket(self, _kind):
+            return FakeSocket()
+
+    sender = SimpleNamespace(
+        attach=lambda *args: None,
+        send_terminal_abort=lambda *args: None,
+        send_control_reply=lambda *args: None,
+        pending_aborts={},
+        traces={},
+    )
+    ready_dict = {
+        "max_model_len": 8192,
+        "data_parallel_size": 2,
+        "sglang_managed": {"role": "decode"},
+    }
+    zmq_msgpack.connect_msgpack_engine(FakeCtx(), "ipc:///tmp/hs", 0, ready_dict, 32000, sender)
+    hello = zmq_msgpack.msgspec.msgpack.decode(sent_frames[0])
+    assert hello["engine_count"] == 2
+    assert zmq_msgpack.msgspec.msgpack.decode(sent_frames[2]) == ready_dict

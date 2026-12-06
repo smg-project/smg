@@ -243,7 +243,7 @@ async fn a_system_image_is_refused_where_the_media_were_listed_in_request_order(
                 .ok()
                 .flatten()
                 .expect("a request with media is prepared");
-            ctx.state.encode_outputs = Some(EncodeOutputs::PreparedInput(Box::new(prepared)));
+            ctx.state.encode_outputs = Some(EncodeOutputs::PreparedInput(Arc::new(prepared)));
         }
         let refused_with = ChatPreparationStage::new(&[])
             .prepare(&mut ctx)

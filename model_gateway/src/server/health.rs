@@ -77,7 +77,10 @@
 
 use std::{
     net::SocketAddr,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+    },
     time::Duration,
 };
 
@@ -155,6 +158,10 @@ fn has_first_snapshot(follower: &ListFollower) -> bool {
     match *follower {}
 }
 
+/// Degraded readiness mode string emitted when Managed EPD runs on P-local encode fallback.
+pub(crate) const LOCAL_ENCODE_FALLBACK_DEGRADED_MODE: &str = "local_encode_fallback";
+const DEGRADED_LOG_THROTTLE_SECS: u64 = 60;
+
 /// Result of one readiness evaluation. Field semantics are identical to the
 /// values the `/readiness` handler used to compute inline per probe.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -162,6 +169,9 @@ pub struct ReadinessSnapshot {
     /// Per-mode worker capacity: any healthy worker in IGW/single-pool modes,
     /// or every pipeline role meeting its configured threshold in PD/EPD.
     pub workers_ready: bool,
+    /// Degraded readiness mode (e.g., `Some("local_encode_fallback")` when
+    /// SGLang Managed EPD is serving via P-local vision fallback while E is down).
+    pub degraded_mode: Option<&'static str>,
     /// Tokenizer-autoload gate: every healthy gRPC/ZMQ worker's tokenizer is
     /// registered (`true` when autoload is disabled — the gateway does not
     /// manage tokenizers at all then).
@@ -203,6 +213,9 @@ pub struct ModelReadiness {
     /// decode siblings, `tokenizer_not_ready`); absent on a ready model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
+    /// Non-normal ready mode for this model (omitted when healthy on the normal path).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded_mode: Option<&'static str>,
     pub healthy_workers: usize,
     pub total_workers: usize,
 }
@@ -262,41 +275,71 @@ impl ModelReadiness {
             | RoutingMode::Anthropic { .. }
             | RoutingMode::Gemini { .. } => &[],
         };
-        let reason = if healthy_workers == 0 {
-            if workers
-                .iter()
-                .all(|worker| worker.status() == WorkerStatus::Draining)
-            {
-                Some("draining")
-            } else {
-                Some("no_healthy_worker")
-            }
-        } else if let Some((_, lacking)) = roles_needed
-            .iter()
-            .find(|(role, _)| healthy_of(Some(*role)) == 0)
-        {
-            Some(*lacking)
-        } else if router_config.is_sglang_epd()
+        let epd_ready = router_config.is_sglang_epd()
             && has_encode_worker()
-            && !prepared_pipeline_ready(workers, pairing, shed)
-        {
-            Some("no_compatible_epd_pipeline")
-        } else if !router_config.disable_tokenizer_autoload
+            && healthy_of(Some(WorkerType::Encode)) > 0
+            && prepared_pipeline_ready(workers, pairing, shed);
+        let local_fallback_ready = router_config.is_sglang_epd()
+            && healthy_of(Some(WorkerType::Prefill)) > 0
+            && healthy_of(Some(WorkerType::Decode)) > 0
+            && prepared_local_fallback_ready(workers, pairing, shed);
+        let tokenizer_gate_failed = !router_config.disable_tokenizer_autoload
             && !workers
                 .iter()
                 .filter(|worker| {
                     worker.is_healthy() && worker.connection_mode().uses_grpc_pipeline()
                 })
-                .all(|worker| tokenizer_registered(worker.model_id()))
+                .all(|worker| tokenizer_registered(worker.model_id()));
+
+        let (reason, degraded_mode) = if healthy_workers == 0 {
+            if workers
+                .iter()
+                .all(|worker| worker.status() == WorkerStatus::Draining)
+            {
+                (Some("draining"), None)
+            } else {
+                (Some("no_healthy_worker"), None)
+            }
+        } else if router_config.is_sglang_epd() {
+            let role_missing = if healthy_of(Some(WorkerType::Prefill)) == 0 {
+                Some("no_healthy_prefill_worker")
+            } else if healthy_of(Some(WorkerType::Decode)) == 0 {
+                Some("no_healthy_decode_worker")
+            } else {
+                None
+            };
+            if let Some(lacking) = role_missing {
+                (Some(lacking), None)
+            } else if epd_ready {
+                (tokenizer_gate_failed.then_some("tokenizer_not_ready"), None)
+            } else if local_fallback_ready {
+                (
+                    tokenizer_gate_failed.then_some("tokenizer_not_ready"),
+                    (!tokenizer_gate_failed).then_some(LOCAL_ENCODE_FALLBACK_DEGRADED_MODE),
+                )
+            } else if has_encode_worker() {
+                let reason = if healthy_of(Some(WorkerType::Encode)) == 0 {
+                    "no_healthy_encode_worker"
+                } else {
+                    "no_compatible_epd_pipeline"
+                };
+                (Some(reason), None)
+            } else {
+                (tokenizer_gate_failed.then_some("tokenizer_not_ready"), None)
+            }
+        } else if let Some((_, lacking)) = roles_needed
+            .iter()
+            .find(|(role, _)| healthy_of(Some(*role)) == 0)
         {
-            Some("tokenizer_not_ready")
+            (Some(*lacking), None)
         } else {
-            None
+            (tokenizer_gate_failed.then_some("tokenizer_not_ready"), None)
         };
         Self {
             model,
             ready: reason.is_none(),
             reason,
+            degraded_mode,
             healthy_workers,
             total_workers: workers.len(),
         }
@@ -345,6 +388,8 @@ pub struct ProbeState {
     /// mode in force is read off ([`Self::pairing_in_force`]). It is held
     /// weakly, as the follower is.
     policies: Option<Weak<PolicyRegistry>>,
+    /// Unix timestamp (seconds) of the last degraded-readiness warning log for throttling.
+    degraded_log_secs: AtomicU64,
 }
 
 impl std::fmt::Debug for ProbeState {
@@ -380,6 +425,7 @@ impl ProbeState {
             inflight_tracker,
             follower: follower.map(Arc::downgrade),
             policies: policies.map(Arc::downgrade),
+            degraded_log_secs: AtomicU64::new(0),
         })
     }
 
@@ -568,6 +614,21 @@ impl ProbeState {
                 })
             })
             .collect();
+        let has_degraded_model = router_config.is_sglang_epd()
+            && models
+                .iter()
+                .any(|m| m.ready && m.degraded_mode == Some(LOCAL_ENCODE_FALLBACK_DEGRADED_MODE));
+        let degraded_mode = has_degraded_model.then_some(LOCAL_ENCODE_FALLBACK_DEGRADED_MODE);
+        let epd_roles_ok = roles.as_ref().is_some_and(|r| {
+            r.prefill.ready
+                && r.decode.ready
+                && (r.encode.is_none_or(|e| e.ready) || has_degraded_model)
+        });
+        let final_workers_ready = if router_config.is_sglang_epd() {
+            epd_roles_ok && models.iter().any(|m| m.ready)
+        } else {
+            workers_ready
+        };
         {
             let previous = self.readiness.load();
             if media_unserved != previous.models_without_media_processing {
@@ -588,11 +649,46 @@ impl ProbeState {
                     );
                 }
             }
+            if let Some(mode) = degraded_mode {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
+                    .max(1);
+                let prev_secs = self.degraded_log_secs.load(Ordering::Relaxed);
+                if previous.degraded_mode != degraded_mode
+                    || now_secs.saturating_sub(prev_secs) >= DEGRADED_LOG_THROTTLE_SECS
+                {
+                    self.degraded_log_secs.store(now_secs, Ordering::Relaxed);
+                    let degraded_models: Vec<&str> = models
+                        .iter()
+                        .filter(|m| m.degraded_mode == Some(mode))
+                        .map(|m| m.model.as_str())
+                        .collect();
+                    warn!(
+                        degraded_mode = mode,
+                        models = ?degraded_models,
+                        "SGLang Managed EPD readiness degraded: no healthy compatible encode \
+                         pipeline; serving multimodal requests via Prefill local encode fallback"
+                    );
+                }
+            } else if previous.degraded_mode.is_some() && final_workers_ready {
+                self.degraded_log_secs.store(0, Ordering::Relaxed);
+                info!(
+                    previous_degraded_mode = ?previous.degraded_mode,
+                    "SGLang Managed EPD readiness recovered: healthy encode pipeline available"
+                );
+            } else if previous.degraded_mode.is_some() {
+                self.degraded_log_secs.store(0, Ordering::Relaxed);
+                warn!(
+                    previous_degraded_mode = ?previous.degraded_mode,
+                    "SGLang Managed EPD readiness degraded fallback lost: no healthy encode or local-encode fallback pipeline available"
+                );
+            }
         }
 
         self.readiness.store(Arc::new(ReadinessSnapshot {
-            workers_ready: workers_ready
-                && (!router_config.is_sglang_epd() || models.iter().any(|m| m.ready)),
+            workers_ready: final_workers_ready,
+            degraded_mode,
             tokenizers_ready,
             healthy_workers: healthy_workers.len(),
             total_workers: workers.len(),
@@ -654,6 +750,10 @@ impl ProbeState {
                 "healthy_workers": snapshot.healthy_workers,
                 "total_workers": snapshot.total_workers
             });
+            if let Some(degraded_mode) = snapshot.degraded_mode {
+                body["degraded"] = json!(true);
+                body["degraded_mode"] = json!(degraded_mode);
+            }
             if let Some(roles) = snapshot.roles {
                 body["roles"] = json!(roles);
             }
@@ -890,6 +990,28 @@ pub fn start_probe_listener(
     Ok(local_addr)
 }
 
+/// Collect healthy (or overload-vetoed when shedding is off) PreparedInput workers.
+fn admitted_prepared_workers(workers: &[Arc<dyn Worker>], overload_shed: bool) -> Vec<&dyn Worker> {
+    workers
+        .iter()
+        .map(|w| w.as_ref())
+        .filter(|w| w.is_available() || (!overload_shed && overload::vetoed_by_overload_alone(*w)))
+        .filter(|w| w.prepared_input().is_some())
+        .collect()
+}
+
+/// Filter admitted workers belonging to `pool`.
+fn collect_prepared_pool<'a>(
+    admitted: &[&'a dyn Worker],
+    pool: RoutingPool,
+) -> Vec<&'a dyn Worker> {
+    admitted
+        .iter()
+        .copied()
+        .filter(|w| pool.matches(*w))
+        .collect()
+}
+
 /// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill
 /// and a decode under the contracts, the pairing rule and the overload fallback that
 /// request placement applies.
@@ -898,23 +1020,27 @@ pub(crate) fn prepared_pipeline_ready(
     mode: PdPairingMode,
     overload_shed: bool,
 ) -> bool {
-    let admitted: Vec<&dyn Worker> = workers
-        .iter()
-        .map(|w| w.as_ref())
-        .filter(|w| w.is_available() || (!overload_shed && overload::vetoed_by_overload_alone(*w)))
-        .filter(|w| w.prepared_input().is_some())
-        .collect();
-    let of = |pool: RoutingPool| -> Vec<&dyn Worker> {
-        admitted
-            .iter()
-            .copied()
-            .filter(|w| pool.matches(*w))
-            .collect()
-    };
+    let admitted = admitted_prepared_workers(workers, overload_shed);
     prepared_input::pipeline_ready(
-        &of(RoutingPool::GrpcEncode),
-        &of(RoutingPool::GrpcPrefill),
-        &of(RoutingPool::GrpcDecode),
+        &collect_prepared_pool(&admitted, RoutingPool::GrpcEncode),
+        &collect_prepared_pool(&admitted, RoutingPool::GrpcPrefill),
+        &collect_prepared_pool(&admitted, RoutingPool::GrpcDecode),
+        mode,
+    )
+}
+
+/// Whether the admitted Prefill + Decode workers hold at least one compatible
+/// local-encode fallback pair (Managed P advertising `local_encode_fallback` +
+/// matching Managed D) when no compatible Encode pipeline is available.
+pub(crate) fn prepared_local_fallback_ready(
+    workers: &[Arc<dyn Worker>],
+    mode: PdPairingMode,
+    overload_shed: bool,
+) -> bool {
+    let admitted = admitted_prepared_workers(workers, overload_shed);
+    prepared_input::local_encode_pipeline_ready(
+        &collect_prepared_pool(&admitted, RoutingPool::GrpcPrefill),
+        &collect_prepared_pool(&admitted, RoutingPool::GrpcDecode),
         mode,
     )
 }

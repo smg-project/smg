@@ -534,6 +534,13 @@ impl<G: Generation> Asked<'_, G> {
     pub fn refused(&self) -> bool {
         match self.never {}
     }
+
+    /// Whether the controller's shed answered `NoEndpoints`. Never called: no
+    /// answer stands on this build.
+    #[must_use]
+    pub fn is_no_endpoints_shed(&self) -> bool {
+        match self.never {}
+    }
 }
 
 /// Whether the route's own rule admits `worker` ([`PlaceRequest::admits`]):

@@ -844,6 +844,7 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
                 ));
             }
             if control.image_count.saturating_add(control.video_count) > 0
+                && !control.local_encode
                 && control.encoder_receive_endpoint.is_empty()
             {
                 return Err(Status::invalid_argument(
@@ -3138,5 +3139,57 @@ mod tests {
             .await
             .expect("the priced answer comes")
             .expect("accepted");
+    }
+
+    /// On the local-encode fallback road, a prepared prefill request carries no
+    /// encoder endpoints and instead supplies its prompt-ordered `LocalMediaItem`s
+    /// inside `PrefillStart`; invalid or empty `local_media_items` are still refused
+    /// by `validate_encode_plan`.
+    #[tokio::test]
+    async fn a_prefill_worker_takes_local_encode_fallback_and_refuses_bad_items() {
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::Sglang,
+                bootstrap_base_port: Some(8995),
+                ..Config::default()
+            },
+            65_395,
+        );
+        let mut local_start = prepared_start("sw-local", "");
+        local_start.local_encode = true;
+        local_start.image_count = 1;
+        local_start.local_media_items = vec![epd::LocalMediaItem {
+            url: "https://example.com/a.png".to_string(),
+            modality: "image".to_string(),
+            detail: Some("high".to_string()),
+        }];
+
+        let mut ok_req = disaggregated(request("sw-local-p", &[1, 2, 3], false), 8995);
+        ok_req.prepared_control = local_start.clone().encode_to_vec();
+        let frames = read_frames(&prefill, ok_req).await;
+        let first = frames
+            .first()
+            .expect("local encode fallback exports layout");
+        let layout = epd::PreparedDecodeInput::decode(first.prepared_input.as_slice())
+            .expect("the layout decodes");
+        assert_eq!(layout.unpadded_ids, [1, 2, 3]);
+        assert_eq!(
+            layout.binding.as_ref().expect("the binding").decode_rid,
+            "sw-local-d"
+        );
+
+        let mut missing_items = disaggregated(request("sw-local-p", &[1, 2, 3], false), 8995);
+        missing_items.prepared_control = epd::PrefillStart {
+            local_media_items: Vec::new(),
+            ..local_start
+        }
+        .encode_to_vec();
+        let err = prefill
+            .generate(Request::new(missing_items))
+            .await
+            .err()
+            .expect("local_encode without local_media_items is refused");
+        assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
     }
 }

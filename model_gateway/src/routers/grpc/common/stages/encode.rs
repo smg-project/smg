@@ -37,6 +37,7 @@ use axum::response::Response;
 use futures::future::try_join_all;
 use llm_multimodal::{ImageDetail, MediaContentPart};
 use sha2::{Digest, Sha256};
+use smg_grand_central::engine::MediaCounts;
 #[cfg(test)]
 use smg_grpc_client::sglang_managed::proto;
 use smg_grpc_client::{
@@ -51,7 +52,7 @@ use smg_grpc_client::{
 use smg_worker::identity::basic::WorkerType;
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard},
-    pd::prepared_input,
+    pd::prepared_input::{self, PreparedInputCapability},
 };
 use tracing::error;
 use uuid::Uuid;
@@ -699,10 +700,124 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
+/// Resolved Managed Prefill and Decode workers with their reported capabilities.
+struct PdSides<'a> {
+    prefill: &'a Arc<dyn Worker>,
+    p: &'a PreparedInputCapability,
+    decode: &'a Arc<dyn Worker>,
+}
+
 impl PreparedInputPlan {
     /// Per-item routing hashes in prompt occurrence order.
     pub(crate) fn hashes(&self) -> &[Vec<u8>] {
         &self.digests
+    }
+
+    /// Absolute handoff deadline anchored when this prepared request was built.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+
+    /// Item counts carried by this prepared plan (for Grand Central statements).
+    pub(crate) fn media_counts(&self) -> MediaCounts {
+        let mut images = 0usize;
+        let mut video = 0usize;
+        for item in &self.refs.items {
+            if item.modality == common_proto::Modality::Video as i32 {
+                video = video.saturating_add(1);
+            } else {
+                images = images.saturating_add(1);
+            }
+        }
+        let mut counts = MediaCounts::NONE;
+        counts.images = u16::try_from(images).unwrap_or(u16::MAX);
+        counts.video = u16::try_from(video).unwrap_or(u16::MAX);
+        counts
+    }
+
+    /// Extract Prefill and Decode workers and verify both report Managed EPD capabilities.
+    fn pd_sides(workers: &WorkerSelection) -> Result<PdSides<'_>, tonic::Status> {
+        let prefill = workers
+            .prefill_worker()
+            .ok_or_else(|| tonic::Status::internal("missing P"))?;
+        let decode = workers
+            .decode_worker()
+            .ok_or_else(|| tonic::Status::internal("missing D"))?;
+        let p = prefill
+            .prepared_input()
+            .ok_or_else(|| tonic::Status::unavailable("missing P capability"))?;
+        decode
+            .prepared_input()
+            .ok_or_else(|| tonic::Status::unavailable("missing D capability"))?;
+        Ok(PdSides { prefill, p, decode })
+    }
+
+    /// Derive remaining deadline budget and fresh PD rendezvous identifiers for an attempt.
+    fn start_attempt(
+        deadline: Instant,
+        generation: &sglang_proto::GenerateRequest,
+    ) -> Result<
+        (
+            Duration,
+            i32,
+            String,
+            String,
+            sglang_proto::DisaggregatedParams,
+        ),
+        tonic::Status,
+    > {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| tonic::Status::deadline_exceeded("prepared request expired"))?;
+        let attempt = Uuid::now_v7().to_string();
+        let rendezvous = generation
+            .disaggregated_params
+            .clone()
+            .ok_or_else(|| tonic::Status::internal("missing shared PD rendezvous"))?;
+        let bootstrap_room = rendezvous.bootstrap_room;
+        Ok((
+            remaining,
+            bootstrap_room,
+            format!("{attempt}-p"),
+            format!("{attempt}-d"),
+            rendezvous,
+        ))
+    }
+
+    /// Convert prompt-ordered references and details into prepared wire media items.
+    fn into_wire_media(self) -> Result<(Instant, Vec<PreparedMedia>), tonic::Status> {
+        if self.refs.items.is_empty() {
+            return Err(tonic::Status::invalid_argument(
+                "prepared input has no media items",
+            ));
+        }
+        // The wire module takes each item as an image or a video: a reference
+        // that is not a video is an image here.
+        let media = self
+            .refs
+            .items
+            .into_iter()
+            .zip(self.details)
+            .map(|(item, detail)| {
+                if item.modality == common_proto::Modality::Video as i32 {
+                    PreparedMedia::Video {
+                        url: item.url,
+                        detail: detail.map(to_prepared_detail),
+                    }
+                } else {
+                    PreparedMedia::Image {
+                        url: item.url,
+                        detail: detail.map(to_prepared_detail),
+                    }
+                }
+            })
+            .collect();
+        Ok((self.deadline, media))
     }
 
     /// Freeze the workers already chosen by the common EPD policies and populate prepared metadata.
@@ -711,22 +826,11 @@ impl PreparedInputPlan {
         generation: &mut sglang_proto::GenerateRequest,
         workers: &WorkerSelection,
     ) -> Result<PreparedInputJob, tonic::Status> {
-        let prefill = workers
-            .prefill_worker()
-            .ok_or_else(|| tonic::Status::internal("missing P"))?;
-        let decode = workers
-            .decode_worker()
-            .ok_or_else(|| tonic::Status::internal("missing D"))?;
+        let PdSides { prefill, p, decode } = Self::pd_sides(workers)?;
         let assignments = workers
             .encode_assignments()
             .filter(|a| !a.is_empty())
             .ok_or_else(|| tonic::Status::unavailable("missing E"))?;
-        let p = prefill
-            .prepared_input()
-            .ok_or_else(|| tonic::Status::unavailable("missing P capability"))?;
-        decode
-            .prepared_input()
-            .ok_or_else(|| tonic::Status::unavailable("missing D capability"))?;
         // Deduplicate selected encoders while preserving assignment order and verify every
         // encoder's managed contract against P and D.
         let mut seen_urls = HashSet::with_capacity(assignments.len());
@@ -752,43 +856,9 @@ impl PreparedInputPlan {
             encoder_receive_endpoints.push(e.receive_endpoint.clone());
             encoders.push(Arc::clone(&assignment.worker));
         }
-        let remaining = self
-            .deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| tonic::Status::deadline_exceeded("prepared request expired"))?;
-        let attempt = Uuid::now_v7().to_string();
-        let rendezvous = generation
-            .disaggregated_params
-            .clone()
-            .ok_or_else(|| tonic::Status::internal("missing shared PD rendezvous"))?;
-        let bootstrap_room = rendezvous.bootstrap_room;
-        let prefill_rid = format!("{attempt}-p");
-        let decode_rid = format!("{attempt}-d");
-        if self.refs.items.is_empty() {
-            return Err(tonic::Status::invalid_argument(
-                "prepared input has no media items",
-            ));
-        }
-        // The wire module takes each item as an image or a video: a reference
-        // that is not a video is an image here.
-        let media = self
-            .refs
-            .items
-            .into_iter()
-            .zip(self.details)
-            .map(|(item, detail)| {
-                if item.modality == common_proto::Modality::Video as i32 {
-                    PreparedMedia::Video {
-                        url: item.url,
-                        detail: detail.map(to_prepared_detail),
-                    }
-                } else {
-                    PreparedMedia::Image {
-                        url: item.url,
-                        detail: detail.map(to_prepared_detail),
-                    }
-                }
-            });
+        let (deadline, media) = self.into_wire_media()?;
+        let (remaining, bootstrap_room, prefill_rid, decode_rid, rendezvous) =
+            Self::start_attempt(deadline, generation)?;
         let parts: Vec<PreparedInputPart> = PreparedAttempt {
             prefill_rid: &prefill_rid,
             decode_rid: &decode_rid,
@@ -829,7 +899,50 @@ impl PreparedInputPlan {
         Ok(PreparedInputJob {
             parts,
             timeout: remaining,
-            deadline: tokio::time::Instant::from_std(self.deadline),
+            deadline: tokio::time::Instant::from_std(deadline),
+        })
+    }
+
+    /// Freeze a P-local encode fallback attempt (no external encoder RPCs) and lay its
+    /// prompt-ordered media references onto `generation` so P runs local vision encoding.
+    pub(crate) fn job_local(
+        self,
+        generation: &mut sglang_proto::GenerateRequest,
+        workers: &WorkerSelection,
+    ) -> Result<PreparedInputJob, tonic::Status> {
+        let PdSides { prefill, p, decode } = Self::pd_sides(workers)?;
+        if !prepared_input::local_encode_compatible(prefill.as_ref(), decode.as_ref()) {
+            return Err(tonic::Status::failed_precondition(
+                "selected prefill/decode pair cannot run local encode fallback",
+            ));
+        }
+        let (deadline, media) = self.into_wire_media()?;
+        let (remaining, bootstrap_room, prefill_rid, decode_rid, rendezvous) =
+            Self::start_attempt(deadline, generation)?;
+        let num_items = media.len();
+        PreparedAttempt {
+            prefill_rid: &prefill_rid,
+            decode_rid: &decode_rid,
+            timeout: remaining,
+            rendezvous,
+            model_revision: p.model_revision.clone(),
+            processor_contract: p.processor_contract.clone(),
+            prefill_host: &p.bootstrap_host,
+            encoder_receive_endpoints: Vec::new(),
+        }
+        .lay_on_local(generation, media);
+        tracing::debug!(
+            logical_request_id = %generation.request_id,
+            prefill_rid = %prefill_rid,
+            decode_rid = %decode_rid,
+            num_items,
+            bootstrap_room,
+            "Prepared EPD P-local encode fallback request mapping"
+        );
+        Ok(PreparedInputJob {
+            parts: Vec::new(),
+            timeout: remaining,
+            deadline: tokio::time::Instant::from_std(deadline),
         })
     }
 }
@@ -861,6 +974,11 @@ impl PreparedInputJob {
     /// Return the absolute handoff deadline anchored when this prepared request was built.
     pub(crate) fn deadline(&self) -> tokio::time::Instant {
         self.deadline
+    }
+
+    /// Whether this prepared job runs P-local vision encoding without external encode RPCs.
+    pub(crate) fn is_local(&self) -> bool {
+        self.parts.is_empty()
     }
 
     /// Send all modality/chunk encode parts concurrently to their assigned SGLang encoders.

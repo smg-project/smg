@@ -310,6 +310,7 @@ pub(crate) fn execute_plan<'a>(
         // consumed it). Taking it transfers a rendezvous plan's encode jobs and
         // their SHM Drop guards here: dispatch consumes them, while an early
         // error before dispatch drops them and reclaims the SHM.
+        let local_encode_fallback = ctx.local_encode_fallback;
         let encode = ctx.encode_outputs.take();
         // The watch on a rendezvous plan's encode dispatch: made by the first
         // attempt's launch, read by its replays (see `prepare_epd_attempt`).
@@ -486,6 +487,7 @@ pub(crate) fn execute_plan<'a>(
                         ledger,
                         behind.take(),
                         language_model_reads_grids,
+                        local_encode_fallback,
                     ))
                     .await
                 }
@@ -1097,25 +1099,42 @@ fn attribute_pd_sides(result: ExecutionResult, workers: &WorkerSelection) -> Exe
     }
 }
 
+/// Build one prepared native job (remote encoder RPCs or P-local fallback).
+fn build_prepared_job(
+    input: PreparedInputPlan,
+    generation: &mut ProtoGenerateRequest,
+    workers: &WorkerSelection,
+    local_encode_fallback: bool,
+) -> Result<PreparedInputJob, Response> {
+    let ProtoGenerateRequest::Sglang(sglang_req) = generation else {
+        return Err(error::internal_error(
+            "prepared_input",
+            "expected SGLang request",
+        ));
+    };
+    let job = if local_encode_fallback {
+        input.job_local(sglang_req, workers)
+    } else {
+        input.job(sglang_req, workers)
+    };
+    job.map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))
+}
+
 /// Build per-sample native encoder jobs from an n>1 fan-out's sub-requests.
 fn build_fanout_prepared_encodes(
     subs: &mut [ProtoGenerateRequest],
     input: PreparedInputPlan,
     workers: &WorkerSelection,
+    local_encode_fallback: bool,
 ) -> Result<Vec<PreparedInputJob>, Response> {
     let mut jobs = Vec::with_capacity(subs.len());
     for sub in subs {
-        let ProtoGenerateRequest::Sglang(sglang_sub) = sub else {
-            return Err(error::internal_error(
-                "prepared_input",
-                "expected SGLang request",
-            ));
-        };
-        let job = input
-            .clone()
-            .job(sglang_sub, workers)
-            .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
-        jobs.push(job);
+        jobs.push(build_prepared_job(
+            input.clone(),
+            sub,
+            workers,
+            local_encode_fallback,
+        )?);
     }
     Ok(jobs)
 }
@@ -1135,7 +1154,7 @@ async fn execute_fanout_pd(
     ledger: &AttemptLedger,
     room_residue: Option<RoomResidue>,
     encode: Option<EncodeWatch>,
-    prepared: Option<PreparedInputPlan>,
+    prepared: Option<(PreparedInputPlan, bool)>,
 ) -> Result<ExecutionResult, Response> {
     let mut subs = pd_fanout_requests(&proto_request, n, workers, room_residue);
     debug!(
@@ -1144,12 +1163,13 @@ async fn execute_fanout_pd(
         "PD fan-out: one single-sample pair per sample, each with its own room"
     );
     let child_encodes: Vec<(Option<EncodeWatch>, Option<tokio::time::Instant>)> =
-        if let Some(input) = prepared {
-            build_fanout_prepared_encodes(&mut subs, input, workers)?
+        if let Some((input, local_encode_fallback)) = prepared {
+            build_fanout_prepared_encodes(&mut subs, input, workers, local_encode_fallback)?
                 .into_iter()
                 .map(|job| {
                     let deadline = job.deadline();
-                    (Some(launch_prepared_encode(job.dispatch())), Some(deadline))
+                    let watch = (!job.is_local()).then(|| launch_prepared_encode(job.dispatch()));
+                    (watch, Some(deadline))
                 })
                 .collect()
         } else {
@@ -1245,7 +1265,10 @@ async fn execute_epd_dispatch(
     ledger: &AttemptLedger,
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
+    local_encode_fallback: bool,
 ) -> Result<ExecutionResult, Response> {
+    let prepared_remote_encode =
+        !local_encode_fallback && matches!(encode, Some(EncodeOutputs::PreparedInput(_)));
     let non_retryable_encode = matches!(
         encode,
         Some(EncodeOutputs::Push(_) | EncodeOutputs::PreparedInput(_))
@@ -1266,14 +1289,20 @@ async fn execute_epd_dispatch(
                     ledger,
                     None,
                     None,
-                    Some(*input),
+                    Some((Arc::unwrap_or_clone(input), local_encode_fallback)),
                 )
                 .await?;
                 return Ok(attribute_pd_sides(result, workers));
             }
         }
-        let (mut cleanup, prepared_deadline) =
-            prepare_epd_attempt(&mut proto_request, workers, encode, encode_watch).await?;
+        let (mut cleanup, prepared_deadline) = prepare_epd_attempt(
+            &mut proto_request,
+            workers,
+            encode,
+            encode_watch,
+            local_encode_fallback,
+        )
+        .await?;
         // An EPD request's room is left as minted: no sticky prefill rank.
         let result = execute_pd_dispatch(
             proto_request,
@@ -1300,8 +1329,18 @@ async fn execute_epd_dispatch(
     }
     .await;
     outcome.map_err(|mut response| {
+        if prepared_remote_encode
+            && response
+                .extensions()
+                .get::<NonClientEncodeDispatchFailure>()
+                .is_some()
+        {
+            response.extensions_mut().insert(PreparedEncodeRetryable);
+        }
         // A push or prepared-input handoff already bound encoder work to this
-        // attempt and consumed `encode_outputs`, so a retry cannot replay it.
+        // attempt and consumed `encode_outputs`, so generic retry backoff
+        // cannot replay it; prepared-input E failures instead trigger the
+        // dedicated two-stage fallback in `RequestPipeline`.
         if non_retryable_encode {
             mark_non_retryable(&mut response);
         }
@@ -1326,20 +1365,20 @@ async fn prepare_epd_attempt(
     workers: &WorkerSelection,
     encode: Option<EncodeOutputs>,
     carried: &mut Option<EncodeWatch>,
+    local_encode_fallback: bool,
 ) -> Result<(Option<Vec<PushCleanup>>, Option<tokio::time::Instant>), Response> {
     match encode {
         Some(EncodeOutputs::PreparedInput(input)) => {
-            let ProtoGenerateRequest::Sglang(request) = proto_request else {
-                return Err(error::internal_error(
-                    "prepared_input",
-                    "expected SGLang request",
-                ));
-            };
-            let job = input
-                .job(request, workers)
-                .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
+            let job = build_prepared_job(
+                Arc::unwrap_or_clone(input),
+                proto_request,
+                workers,
+                local_encode_fallback,
+            )?;
             let deadline = job.deadline();
-            *carried = Some(launch_prepared_encode(job.dispatch()));
+            if !job.is_local() {
+                *carried = Some(launch_prepared_encode(job.dispatch()));
+            }
             Ok((None, Some(deadline)))
         }
         Some(EncodeOutputs::Push(plan)) => Ok((Some(plan.encode(proto_request).await?), None)),
@@ -3348,19 +3387,37 @@ fn encode_dispatch_failure_response_for(status: &tonic::Status) -> Response {
     encode_dispatch_failure_response()
 }
 
+/// Response extension: a Managed EPD attempt failed in encoder RPC dispatch
+/// with a non-client error (any dispatch failure or encoder status not
+/// classified by `is_client_media_encode_status`) before client tokens began, so
+/// the pipeline may fail over once to another healthy encoder and then fall back
+/// to Prefill-local vision encoding within the request deadline.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreparedEncodeRetryable;
+
+/// Internal marker distinguishing genuine encoder infra/dispatch failures from
+/// client media validation faults preserved from the encoder.
+#[derive(Clone, Copy, Debug)]
+struct NonClientEncodeDispatchFailure;
+
 /// The client answer for a failed encode dispatch: a 502 under its own
 /// error code with one fixed message, final for the retry layer. The
 /// failure's own words name the encode worker's address as registered, so
 /// they stay in the log, where the dispatch was supervised and the verdict
 /// was logged; the client learns that the embedding is not coming and
-/// nothing about the worker. The plan's encode jobs are spent (their items
-/// and SHM went with them), so a replay on another prefill worker would
-/// wait for the same embedding; the client retries with the request.
+/// nothing about the worker. For Push/Rendezvous paths, the plan's encode
+/// jobs are spent (their items and SHM went with them), so a replay on
+/// another prefill worker cannot proceed; for Managed EPD (`PreparedInput`)
+/// attempts tagged with [`PreparedEncodeRetryable`], two-stage failover runs
+/// before this 502 is surfaced. Otherwise the client retries with the request.
 pub(crate) fn encode_dispatch_failure_response() -> Response {
     let mut response = error::bad_gateway(
         "encode_dispatch_failed",
         "Encode dispatch failed: the request's encode dispatch was not taken, so its embedding is not coming; the request can be retried",
     );
+    response
+        .extensions_mut()
+        .insert(NonClientEncodeDispatchFailure);
     mark_non_retryable(&mut response);
     response
 }
@@ -5303,7 +5360,7 @@ pub(crate) mod tests {
         let mut carried = Some(first_attempts_watch);
         let mut request = tokenspeed_request(1, None);
         let (cleanups, deadline) =
-            prepare_epd_attempt(&mut request, &tokenspeed_pair(), None, &mut carried)
+            prepare_epd_attempt(&mut request, &tokenspeed_pair(), None, &mut carried, false)
                 .await
                 .expect("nothing to encode");
         assert!(cleanups.is_none(), "no push plan, nothing to disarm");
@@ -5639,7 +5696,7 @@ pub(crate) mod tests {
         let mut request = tokenspeed_request(1, None);
         for _attempt in 0..2 {
             let (cleanups, deadline) =
-                prepare_epd_attempt(&mut request, &tokenspeed_pair(), None, &mut carried)
+                prepare_epd_attempt(&mut request, &tokenspeed_pair(), None, &mut carried, false)
                     .await
                     .expect("nothing to encode");
             assert!(cleanups.is_none());
@@ -5707,7 +5764,7 @@ pub(crate) mod tests {
         let n = pd_fanout_width(&proto_request, sglang_protocol).unwrap();
         assert_eq!(n, 3);
         let mut subs = pd_fanout_requests(&proto_request, n, &workers, None);
-        let jobs = build_fanout_prepared_encodes(&mut subs, prepared, &workers).unwrap();
+        let jobs = build_fanout_prepared_encodes(&mut subs, prepared, &workers, false).unwrap();
         assert_eq!(jobs.len(), 3);
         let mut rooms = HashSet::new();
         let mut prefill_rids = HashSet::new();
@@ -8449,11 +8506,12 @@ pub(crate) mod tests {
             &mut clients,
             &workers,
             "m",
-            Some(EncodeOutputs::PreparedInput(Box::new(prepared))),
+            Some(EncodeOutputs::PreparedInput(Arc::new(prepared))),
             &mut watch,
             ahead,
             &ledger,
             None,
+            false,
             false,
         )
         .await

@@ -1671,6 +1671,21 @@ impl<G: Generation> Asked<'_, G> {
         matches!(&self.answer, Ok((held, _)) if picked(held.decision()).is_err())
     }
 
+    /// Whether the controller's shed answered `NoEndpoints` rather than a
+    /// policy/capacity refusal (used so SGLang Managed EPD can fall back to
+    /// Prefill-local vision encoding when the controller has no encode endpoints).
+    #[must_use]
+    pub fn is_no_endpoints_shed(&self) -> bool {
+        matches!(
+            &self.answer,
+            Ok((held, _))
+                if matches!(
+                    held.decision(),
+                    Decision::Shed(shed) if shed.reason == crate::engine::ShedReason::NoEndpoints
+                )
+        )
+    }
+
     /// Places the request the controller was asked about: the second half
     /// of the call [`InProcess::place_asked`] began. `request` is the
     /// request stated again, over its lists as they stand now, and

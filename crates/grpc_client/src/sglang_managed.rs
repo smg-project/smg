@@ -30,6 +30,7 @@ pub const LAYOUT: &str = prepared_input::LAYOUT;
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub manifest_bytes: usize,
+    pub local_control_bytes: usize,
     pub tokens: usize,
     pub images: usize,
 }
@@ -38,6 +39,9 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             manifest_bytes: 32 * 1024 * 1024,
+            // Match the normal encoder control allowance (256 MiB) when
+            // local-encode fallback carries `data:` media payloads in `PrefillStart`.
+            local_control_bytes: 256 * 1024 * 1024,
             tokens: 1_048_576,
             images: 1024,
         }
@@ -54,6 +58,7 @@ pub fn normalized_capabilities(mut cap: proto::Capabilities, ready: bool) -> pro
     cap.version = VERSION;
     cap.layout_contract = LAYOUT.into();
     cap.ready = ready;
+    cap.local_encode_fallback &= cap.role == "prefill";
     cap
 }
 
@@ -84,24 +89,41 @@ pub fn validate_capabilities(cap: &proto::Capabilities) -> Result<(), Status> {
     Ok(())
 }
 
+/// Common contract equality checked across E→P, E→D, and P→D local encode.
+fn capabilities_contracts_align(a: &proto::Capabilities, b: &proto::Capabilities) -> bool {
+    a.version == VERSION
+        && b.version == VERSION
+        && is_valid_topology(a.tp_size, &a.topology_contract)
+        && is_valid_topology(b.tp_size, &b.topology_contract)
+        && a.model_revision == b.model_revision
+        && a.processor_contract == b.processor_contract
+        && a.layout_contract == LAYOUT
+        && b.layout_contract == LAYOUT
+        && a.embedding_dtype == b.embedding_dtype
+}
+
 /// Check contract compatibility between an encoder and a prefill/decode worker.
 pub fn capabilities_compatible(
     encoder: &proto::Capabilities,
     worker: &proto::Capabilities,
     expected_worker_role: &str,
 ) -> bool {
-    encoder.version == VERSION
-        && worker.version == VERSION
-        && is_valid_topology(encoder.tp_size, &encoder.topology_contract)
-        && is_valid_topology(worker.tp_size, &worker.topology_contract)
-        && encoder.role == "encoder"
+    encoder.role == "encoder"
         && worker.role == expected_worker_role
-        && encoder.model_revision == worker.model_revision
-        && encoder.processor_contract == worker.processor_contract
-        && encoder.layout_contract == LAYOUT
-        && worker.layout_contract == LAYOUT
-        && encoder.embedding_dtype == worker.embedding_dtype
+        && capabilities_contracts_align(encoder, worker)
         && (worker.role == "decode" || encoder.embedding_backend == worker.embedding_backend)
+}
+
+/// Check contract compatibility for prefill-local vision encoding fallback to a decode worker.
+pub fn capabilities_local_encode_compatible(
+    prefill: &proto::Capabilities,
+    decode: &proto::Capabilities,
+) -> bool {
+    prefill.role == "prefill"
+        && prefill.local_encode_fallback
+        && decode.role == "decode"
+        && capabilities_contracts_align(prefill, decode)
+        && prefill.kv_backend == decode.kv_backend
 }
 
 /// Stable PD pairing key so managed and unmanaged workers never mix even when pairing is off.
@@ -243,6 +265,73 @@ fn partition_counts(num_items: usize, num_chunks: usize) -> Vec<usize> {
 }
 
 impl PreparedAttempt<'_> {
+    /// Construct the shared SGLang Managed EPD `InputBinding` for this attempt.
+    fn build_binding(&self) -> proto::InputBinding {
+        proto::InputBinding {
+            prefill_rid: self.prefill_rid.to_owned(),
+            decode_rid: self.decode_rid.to_owned(),
+            bootstrap: Some(proto::Bootstrap {
+                host: self.rendezvous.bootstrap_host.clone(),
+                port: self.rendezvous.bootstrap_port as u32,
+                room: i64::from(self.rendezvous.bootstrap_room),
+            }),
+            model_revision: self.model_revision.clone(),
+            processor_contract: self.processor_contract.clone(),
+            layout_contract: LAYOUT.into(),
+        }
+    }
+
+    /// Lay a prefill-local encode fallback attempt onto `generation`.
+    ///
+    /// Preserves all prompt-order media items and `detail` hints inside
+    /// `PrefillStart` so the Managed Prefill worker runs multimodal preprocessing
+    /// and local ViT encoding while still exporting `PreparedDecodeInput` to Decode.
+    pub fn lay_on_local(
+        self,
+        generation: &mut GenerateRequest,
+        media: impl IntoIterator<Item = PreparedMedia>,
+    ) {
+        let mut local_media_items = Vec::new();
+        let mut image_count = 0u32;
+        let mut video_count = 0u32;
+        for item in media {
+            match item {
+                PreparedMedia::Image { url, detail } => {
+                    image_count = image_count.saturating_add(1);
+                    local_media_items.push(proto::LocalMediaItem {
+                        url,
+                        modality: "image".into(),
+                        detail: detail.map(|d| d.word().to_owned()),
+                    });
+                }
+                PreparedMedia::Video { url, detail } => {
+                    video_count = video_count.saturating_add(1);
+                    local_media_items.push(proto::LocalMediaItem {
+                        url,
+                        modality: "video".into(),
+                        detail: detail.map(|d| d.word().to_owned()),
+                    });
+                }
+            }
+        }
+        generation.prepared_control = proto::PrefillStart {
+            version: VERSION,
+            timeout_ms: self.timeout.as_millis() as u64,
+            binding: Some(self.build_binding()),
+            encoder_receive_endpoint: String::new(),
+            image_count,
+            video_count,
+            encoder_receive_endpoints: Vec::new(),
+            encoder_image_counts: Vec::new(),
+            encoder_video_counts: Vec::new(),
+            local_encode: true,
+            local_media_items,
+        }
+        .encode_to_vec();
+        generation.mm_inputs = None;
+        generation.extra_mm_inputs.clear();
+    }
+
     /// Lay the attempt on its generate request and return its encode parts.
     ///
     /// `generation` gets the control of the attempt (this [`VERSION`], the
@@ -401,27 +490,19 @@ impl PreparedAttempt<'_> {
             .or_else(|| self.encoder_receive_endpoints.first().map(String::as_str))
             .unwrap_or_default()
             .to_owned();
+        let encoding_binding = self.build_binding();
         generation.prepared_control = proto::PrefillStart {
             version: VERSION,
             timeout_ms: self.timeout.as_millis() as u64,
-            binding: Some(proto::InputBinding {
-                prefill_rid: self.prefill_rid.to_owned(),
-                decode_rid: self.decode_rid.to_owned(),
-                bootstrap: Some(proto::Bootstrap {
-                    host: self.rendezvous.bootstrap_host,
-                    port: self.rendezvous.bootstrap_port as u32,
-                    room: i64::from(self.rendezvous.bootstrap_room),
-                }),
-                model_revision: self.model_revision,
-                processor_contract: self.processor_contract,
-                layout_contract: LAYOUT.into(),
-            }),
+            binding: Some(encoding_binding),
             encoder_receive_endpoint,
             image_count: total_images as u32,
             video_count: total_videos as u32,
             encoder_receive_endpoints,
             encoder_image_counts,
             encoder_video_counts,
+            local_encode: false,
+            local_media_items: Vec::new(),
         }
         .encode_to_vec();
         generation.mm_inputs = None;
@@ -482,6 +563,41 @@ pub fn validate_prepared_request(request: &GenerateRequest) -> Result<(), Status
 pub fn validate_encode_plan(control: &proto::PrefillStart) -> Result<(), Status> {
     let refused = || Status::invalid_argument("invalid prepared encode plan");
     let total_items = control.image_count.saturating_add(control.video_count);
+    if control.local_encode {
+        if !control.encoder_receive_endpoint.is_empty()
+            || !control.encoder_receive_endpoints.is_empty()
+            || !control.encoder_image_counts.is_empty()
+            || !control.encoder_video_counts.is_empty()
+            || total_items == 0
+            || control.local_media_items.len() != total_items as usize
+        {
+            return Err(refused());
+        }
+        let mut images = 0u32;
+        let mut videos = 0u32;
+        for item in &control.local_media_items {
+            if item.url.is_empty() {
+                return Err(refused());
+            }
+            match item.modality.as_str() {
+                "image" => images = images.saturating_add(1),
+                "video" => videos = videos.saturating_add(1),
+                _ => return Err(refused()),
+            }
+            if let Some(detail) = item.detail.as_deref() {
+                if !detail.is_empty() && !matches!(detail, "low" | "high" | "auto") {
+                    return Err(refused());
+                }
+            }
+        }
+        if images != control.image_count || videos != control.video_count {
+            return Err(refused());
+        }
+        return Ok(());
+    }
+    if !control.local_media_items.is_empty() {
+        return Err(refused());
+    }
     if control.encoder_receive_endpoints.is_empty() {
         if !control.encoder_image_counts.is_empty()
             || !control.encoder_video_counts.is_empty()
@@ -743,6 +859,7 @@ mod tests {
             receive_endpoint,
             tp_size,
             ready,
+            local_encode_fallback,
         } = cap;
         *version == typed.version
             && *role == typed.role
@@ -758,6 +875,7 @@ mod tests {
             && *receive_endpoint == typed.receive_endpoint
             && *tp_size == typed.tp_size
             && *ready == typed.ready
+            && *local_encode_fallback == typed.local_encode_fallback
     }
 
     /// The pair rule over two capability messages, asked both ways: of this
@@ -1517,5 +1635,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn local_encode_capability_and_control_round_trip() {
+        let prefill_cap = normalized_capabilities(
+            Capabilities {
+                role: "prefill".into(),
+                model_revision: "rev-1".into(),
+                processor_contract: "proc-1".into(),
+                embedding_dtype: "bfloat16".into(),
+                kv_backend: "mooncake".into(),
+                embedding_backend: "mooncake".into(),
+                topology_contract: "single-host-tp1".into(),
+                tp_size: 1,
+                local_encode_fallback: true,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(prefill_cap.local_encode_fallback);
+        let decode_cap = normalized_capabilities(
+            Capabilities {
+                role: "decode".into(),
+                local_encode_fallback: true,
+                ..prefill_cap.clone()
+            },
+            true,
+        );
+        assert!(!decode_cap.local_encode_fallback);
+        assert!(capabilities_local_encode_compatible(
+            &prefill_cap,
+            &decode_cap
+        ));
+
+        let mut req = GenerateRequest::default();
+        PreparedAttempt {
+            prefill_rid: "p-rid",
+            decode_rid: "d-rid",
+            timeout: Duration::from_secs(5),
+            rendezvous: DisaggregatedParams {
+                bootstrap_host: "10.0.0.1".into(),
+                bootstrap_port: 8998,
+                bootstrap_room: 7,
+            },
+            model_revision: "rev-1".into(),
+            processor_contract: "proc-1".into(),
+            prefill_host: "10.0.0.1",
+            encoder_receive_endpoints: vec![],
+        }
+        .lay_on_local(
+            &mut req,
+            [
+                PreparedMedia::Image {
+                    url: "https://example.com/a.png".into(),
+                    detail: Some(PreparedDetail::High),
+                },
+                PreparedMedia::Video {
+                    url: "https://example.com/b.mp4".into(),
+                    detail: Some(PreparedDetail::Low),
+                },
+            ],
+        );
+        let control = PrefillStart::decode(req.prepared_control.as_slice()).unwrap();
+        assert!(control.local_encode);
+        assert_eq!(control.image_count, 1);
+        assert_eq!(control.video_count, 1);
+        assert_eq!(control.local_media_items.len(), 2);
+        assert_eq!(control.local_media_items[0].detail.as_deref(), Some("high"));
+        assert_eq!(control.local_media_items[1].detail.as_deref(), Some("low"));
+        assert!(validate_encode_plan(&control).is_ok());
     }
 }

@@ -51,7 +51,7 @@ use smg::routers::grpc::worker_media::{
     PixelFormat, WorkerMediaError, WorkerMediaItem, WorkerMediaPipeline, WorkerMediaSettings,
     SCHEMES,
 };
-use smg_grpc_client::vllm_proto as vllm;
+use smg_grpc_client::{sglang_managed, vllm_proto as vllm};
 use tokio::sync::oneshot;
 
 fn to_py_err(error: ServicerError) -> PyErr {
@@ -644,15 +644,13 @@ struct SmgSglangMediaProcessor {
     admission: Arc<tokio::sync::Semaphore>,
 }
 
-impl SglangMediaProcessor for SmgSglangMediaProcessor {
-    fn identity_key(&self) -> Option<&str> {
-        self.pipeline.sglang_identity_key()
-    }
-
-    /// Bound preprocessing concurrency through cancellation and preserve typed media errors.
-    fn process(
+impl SmgSglangMediaProcessor {
+    /// Bound preprocessing concurrency, keep the permit across blocking decode
+    /// on client cancellation, and run SGLang local media preprocessing.
+    fn run_pipeline(
         &self,
         mut request: smg_grpc_client::sglang_proto::GenerateRequest,
+        items: Vec<WorkerMediaItem>,
     ) -> BoxFuture<Result<smg_grpc_client::sglang_proto::GenerateRequest, tonic::Status>> {
         let pipeline = Arc::clone(&self.pipeline);
         let admission = Arc::clone(&self.admission);
@@ -669,35 +667,141 @@ impl SglangMediaProcessor for SmgSglangMediaProcessor {
                 clippy::disallowed_methods,
                 reason = "keep the processing slot until a cancelled caller's decoder actually finishes"
             )]
-            tokio::spawn(tracing::Instrument::instrument(async move {
-                let _permit = permit;
-
-                let mm = request.mm_inputs.take()
-                    .ok_or_else(|| tonic::Status::invalid_argument("missing media references"))?;
-                if mm.pixel_values.is_some() || !mm.model_specific_tensors.is_empty()
-                    || !mm.image_data.is_empty() || !mm.video_data.is_empty()
-                    || !mm.audio_urls.is_empty() || !mm.audio_data.is_empty()
-                    || !request.extra_mm_inputs.is_empty() {
-                    return Err(tonic::Status::invalid_argument("SGLang references require images or videos without tensors or raw media"));
-                }
-                // The shared pipeline matches anchors per modality, preserving URL order.
-                let items = mm.image_urls.into_iter().map(|url| (Modality::Image, url))
-                    .chain(mm.video_urls.into_iter().map(|url| (Modality::Video, url)))
-                    .map(|(modality, url)| WorkerMediaItem::new(modality, url))
-                    .collect::<Vec<_>>();
-                let tokenized = request.tokenized.as_mut()
-                    .ok_or_else(|| tonic::Status::invalid_argument("media references require tokenized input"))?;
-                let (tokens, inputs, extras) = pipeline
-                    .process_sglang(std::mem::take(&mut tokenized.input_ids), items)
-                    .await
-                    .map_err(worker_media_error_to_status)?;
-                tokenized.input_ids = tokens;
-                request.mm_inputs = Some(Box::new(inputs));
-                request.extra_mm_inputs = extras;
-                Ok(request)
-            }, span)).await.map_err(|error| tonic::Status::internal(format!("media task: {error}")))?
+            tokio::spawn(tracing::Instrument::instrument(
+                async move {
+                    let _permit = permit;
+                    let tokenized = request.tokenized.as_mut().ok_or_else(|| {
+                        tonic::Status::invalid_argument("media references require tokenized input")
+                    })?;
+                    let (tokens, inputs, extras) = pipeline
+                        .process_sglang(std::mem::take(&mut tokenized.input_ids), items)
+                        .await
+                        .map_err(worker_media_error_to_status)?;
+                    tokenized.input_ids = tokens;
+                    request.mm_inputs = Some(Box::new(inputs));
+                    request.extra_mm_inputs = extras;
+                    Ok(request)
+                },
+                span,
+            ))
+            .await
+            .map_err(|error| tonic::Status::internal(format!("media task: {error}")))?
         })
     }
+}
+
+impl SglangMediaProcessor for SmgSglangMediaProcessor {
+    fn identity_key(&self) -> Option<&str> {
+        self.pipeline.sglang_identity_key()
+    }
+
+    /// Bound preprocessing concurrency through cancellation and preserve typed media errors.
+    fn process(
+        &self,
+        mut request: smg_grpc_client::sglang_proto::GenerateRequest,
+    ) -> BoxFuture<Result<smg_grpc_client::sglang_proto::GenerateRequest, tonic::Status>> {
+        let mm = match request.mm_inputs.take() {
+            Some(mm) => mm,
+            None => {
+                return Box::pin(std::future::ready(Err(tonic::Status::invalid_argument(
+                    "missing media references",
+                ))));
+            }
+        };
+        if mm.pixel_values.is_some()
+            || !mm.model_specific_tensors.is_empty()
+            || !mm.image_data.is_empty()
+            || !mm.video_data.is_empty()
+            || !mm.audio_urls.is_empty()
+            || !mm.audio_data.is_empty()
+            || !request.extra_mm_inputs.is_empty()
+        {
+            return Box::pin(std::future::ready(Err(tonic::Status::invalid_argument(
+                "SGLang references require images or videos without tensors or raw media",
+            ))));
+        }
+        // The shared pipeline matches anchors per modality, preserving URL order.
+        let items = mm
+            .image_urls
+            .into_iter()
+            .map(|url| (Modality::Image, url))
+            .chain(mm.video_urls.into_iter().map(|url| (Modality::Video, url)))
+            .map(|(modality, url)| WorkerMediaItem::new(modality, url))
+            .collect::<Vec<_>>();
+        self.run_pipeline(request, items)
+    }
+
+    /// Validate Managed Prefill local-encode media items and dispatch through the shared pipeline.
+    fn process_local_media(
+        &self,
+        request: smg_grpc_client::sglang_proto::GenerateRequest,
+        items: &[sglang_managed::proto::LocalMediaItem],
+    ) -> BoxFuture<Result<smg_grpc_client::sglang_proto::GenerateRequest, tonic::Status>> {
+        let converted = items
+            .iter()
+            .map(|item| {
+                let modality = match item.modality.as_str() {
+                    "image" | "" => Modality::Image,
+                    "video" => Modality::Video,
+                    other => {
+                        return Err(tonic::Status::invalid_argument(format!(
+                            "managed prefill supports image and video modalities only, got {other:?}"
+                        )));
+                    }
+                };
+                build_sglang_worker_item(modality, item.url.clone(), item.detail.as_deref())
+            })
+            .collect::<Result<Vec<_>, _>>();
+        match converted {
+            Ok(worker_items) => self.run_pipeline(request, worker_items),
+            Err(status) => Box::pin(std::future::ready(Err(status))),
+        }
+    }
+}
+
+/// Build an [`SmgSglangMediaProcessor`] from `smg_media_processor` launcher options.
+fn build_sglang_media_processor(
+    tokenizer_dir: Option<&String>,
+    native: NativeMediaOptions,
+    enforce_legacy_specs: bool,
+) -> PyResult<Arc<SmgSglangMediaProcessor>> {
+    if !matches!(
+        native.settings.encoder_dtype.as_str(),
+        "float32" | "bfloat16" | "float16"
+    ) {
+        return Err(PyValueError::new_err(
+            "SGLang media dtype must be float32, bfloat16 or float16",
+        ));
+    }
+    if native.max_inflight > tokio::sync::Semaphore::MAX_PERMITS {
+        return Err(PyValueError::new_err(
+            "media max_inflight exceeds the semaphore limit",
+        ));
+    }
+    let dir = tokenizer_dir
+        .ok_or_else(|| PyValueError::new_err("smg media processing requires tokenizer_dir"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    let pipeline = runtime
+        .block_on(async {
+            let tokenizer = llm_tokenizer::factory::create_tokenizer_async(dir).await?;
+            let mut settings = native.settings;
+            settings.tokenizer_dir = Some(dir.clone());
+            WorkerMediaPipeline::new_sglang(settings, tokenizer).await
+        })
+        .map_err(|error| PyValueError::new_err(format!("{error:#}")))?;
+    if enforce_legacy_specs && !matches!(pipeline.spec_name(), "glm53_flash" | "minimax_m3") {
+        return Err(PyValueError::new_err(format!(
+            "SGLang smg media processing currently supports GLM-5.3-Flash and MiniMax-M3; got {}",
+            pipeline.spec_name()
+        )));
+    }
+    Ok(Arc::new(SmgSglangMediaProcessor {
+        pipeline: Arc::new(pipeline),
+        admission: Arc::new(tokio::sync::Semaphore::new(native.max_inflight)),
+    }))
 }
 
 /// The settings the launcher passes as `smg_media_processor`, by key; the
@@ -1979,55 +2083,37 @@ impl PySglangGrpcServer {
         };
         let inner = py.detach(|| -> PyResult<SglangServicerServer> {
             if let Some(json) = managed_config {
-                if native.is_some() {
+                let managed: engine_servicer::managed::ManagedConfig = serde_json::from_str(&json)
+                    .map_err(|e| {
+                        PyValueError::new_err(format!("invalid managed configuration: {e}"))
+                    })?;
+                if managed.capabilities.role == "prefill"
+                    && managed.capabilities.local_encode_fallback
+                {
+                    let Some(native) = native else {
+                        return Err(PyValueError::new_err(
+                            "managed prefill local_encode_fallback requires smg_media_processor",
+                        ));
+                    };
+                    let processor = build_sglang_media_processor(
+                        config.servicer.tokenizer_dir.as_ref(),
+                        native,
+                        false,
+                    )?;
+                    config.media_processor = Some(processor);
+                } else if native.is_some() {
                     return Err(PyValueError::new_err(
                         "managed P/D cannot use legacy media preprocessing",
                     ));
                 }
-                let managed = serde_json::from_str(&json).map_err(|e| {
-                    PyValueError::new_err(format!("invalid managed configuration: {e}"))
-                })?;
                 return SglangServicerServer::start_managed(config, managed).map_err(to_py_err);
             }
             if let Some(native) = native {
-                if !matches!(
-                    native.settings.encoder_dtype.as_str(),
-                    "float32" | "bfloat16" | "float16"
-                ) {
-                    return Err(PyValueError::new_err(
-                        "SGLang media dtype must be float32, bfloat16 or float16",
-                    ));
-                }
-                if native.max_inflight > tokio::sync::Semaphore::MAX_PERMITS {
-                    return Err(PyValueError::new_err(
-                        "media max_inflight exceeds the semaphore limit",
-                    ));
-                }
-                let dir = config.servicer.tokenizer_dir.as_ref().ok_or_else(|| {
-                    PyValueError::new_err("smg media processing requires tokenizer_dir")
-                })?;
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-                let pipeline = runtime
-                    .block_on(async {
-                        let tokenizer = llm_tokenizer::factory::create_tokenizer_async(dir).await?;
-                        let mut settings = native.settings;
-                        settings.tokenizer_dir = Some(dir.clone());
-                        WorkerMediaPipeline::new_sglang(settings, tokenizer).await
-                    })
-                    .map_err(|error| PyValueError::new_err(format!("{error:#}")))?;
-                if !matches!(pipeline.spec_name(), "glm53_flash" | "minimax_m3") {
-                    return Err(PyValueError::new_err(format!(
-                        "SGLang smg media processing currently supports GLM-5.3-Flash and MiniMax-M3; got {}",
-                        pipeline.spec_name()
-                    )));
-                }
-                config.media_processor = Some(Arc::new(SmgSglangMediaProcessor {
-                    pipeline: Arc::new(pipeline),
-                    admission: Arc::new(tokio::sync::Semaphore::new(native.max_inflight)),
-                }));
+                config.media_processor = Some(build_sglang_media_processor(
+                    config.servicer.tokenizer_dir.as_ref(),
+                    native,
+                    true,
+                )?);
             }
             SglangServicerServer::start(config).map_err(to_py_err)
         })?;
@@ -2120,6 +2206,19 @@ impl PySglangGrpcServer {
     }
 }
 
+/// Build a normalized [`WorkerMediaItem`] with optional image detail.
+fn build_sglang_worker_item(
+    modality: Modality,
+    url: String,
+    detail: Option<&str>,
+) -> Result<WorkerMediaItem, tonic::Status> {
+    let detail = parse_image_detail(detail)?;
+    Ok(WorkerMediaItem {
+        detail,
+        ..WorkerMediaItem::new(modality, url)
+    })
+}
+
 /// Convert managed encoder proto items into `WorkerMediaItem`s, forwarding validated image detail.
 fn encoder_items_to_worker_items(
     modality: EncoderModality,
@@ -2131,13 +2230,7 @@ fn encoder_items_to_worker_items(
     };
     encoder_items
         .into_iter()
-        .map(|item| {
-            let detail = parse_image_detail(item.detail.as_deref())?;
-            Ok(WorkerMediaItem {
-                detail,
-                ..WorkerMediaItem::new(target_modality, item.url)
-            })
-        })
+        .map(|item| build_sglang_worker_item(target_modality, item.url, item.detail.as_deref()))
         .collect()
 }
 

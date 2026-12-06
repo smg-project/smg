@@ -4923,6 +4923,7 @@ async fn prepared_decode_cancel_sends_abort_and_quarantines_silent_scheduler() {
                 request: generate_request(rid, true, Vec::new()),
                 external: None,
                 manifest: None,
+                local_media: None,
                 deadline: Instant::now() + Duration::from_secs(60),
             },
             registration,
@@ -5011,6 +5012,7 @@ async fn prepared_decode_continues_streaming_past_handoff_deadline_after_first_o
                 request: generate_request(rid, true, Vec::new()),
                 external: None,
                 manifest: None,
+                local_media: None,
                 deadline: Instant::now() + Duration::from_millis(200),
             },
             registration,
@@ -5064,6 +5066,7 @@ async fn prepared_decode_continues_streaming_past_handoff_deadline_after_first_o
                 request: generate_request(buffered_rid, false, Vec::new()),
                 external: None,
                 manifest: None,
+                local_media: None,
                 deadline: Instant::now() + Duration::from_millis(200),
             },
             registration,
@@ -5120,6 +5123,7 @@ async fn prepared_decode_retains_terminal_error_until_slow_reader_drains_full_qu
                 request: generate_request(rid, true, Vec::new()),
                 external: None,
                 manifest: None,
+                local_media: None,
                 deadline: Instant::now() + Duration::from_secs(60),
             },
             registration,
@@ -5189,6 +5193,7 @@ async fn prepared_decode_rejects_expired_admission_before_submit() {
                 request: generate_request(rid, true, Vec::new()),
                 external: None,
                 manifest: None,
+                local_media: None,
                 deadline: Instant::now() - Duration::from_millis(10),
             },
             registration,
@@ -5229,6 +5234,7 @@ async fn prepared_full_queue_delivers_quarantine_error_after_buffered_chunks() {
                 request: generate_request(rid, true, Vec::new()),
                 external: None,
                 manifest: None,
+                local_media: None,
                 deadline: Instant::now() + Duration::from_secs(5),
             },
             registration,
@@ -5312,6 +5318,7 @@ async fn prepared_prefill_abort_before_layout_and_decode_generate_roundtrip() {
                     0,
                 )),
                 manifest: None,
+                local_media: None,
                 deadline: Instant::now() + Duration::from_secs(60),
             },
             registration,
@@ -5427,6 +5434,7 @@ async fn prepared_publish_layout_ignores_mismatched_binding_and_cancels_matching
                     0,
                 )),
                 manifest: None,
+                local_media: None,
                 deadline: Instant::now() + Duration::from_secs(60),
             },
             registration,
@@ -5535,6 +5543,7 @@ async fn prepared_read_metadata_drops_malformed_frames_without_failing_runtime()
                     0,
                 )),
                 manifest: None,
+                local_media: None,
                 deadline: Instant::now() + Duration::from_secs(60),
             },
             registration,
@@ -5803,5 +5812,404 @@ async fn prepared_prefill_refuses_a_request_the_road_does_not_carry_before_the_e
     );
     assert_scheduler_idle(&mut engine_in).await;
     wait_until(|| server.state.shared.registry.active() == 0).await;
+    server.stop(Duration::from_secs(5)).unwrap();
+}
+
+#[tokio::test]
+async fn managed_prefill_local_encode_fallback_processes_media_and_exports_layout() {
+    use bytes::Bytes;
+    use engine_zmq_client::{codec::OpaqueValue, protocol::handshake::ManagedSglangHandshake};
+    use prost::Message;
+    use smg_grpc_client::sglang_managed::{proto, LAYOUT, VERSION};
+    use zeromq::{PushSocket, Socket, SocketSend, ZmqMessage};
+
+    struct LocalOptionCheckingProcessor;
+
+    impl SglangMediaProcessor for LocalOptionCheckingProcessor {
+        fn process(
+            &self,
+            request: sg::GenerateRequest,
+        ) -> crate::BoxFuture<Result<sg::GenerateRequest, tonic::Status>> {
+            Box::pin(async move { Ok(request) })
+        }
+
+        fn process_local_media(
+            &self,
+            mut request: sg::GenerateRequest,
+            items: &[proto::LocalMediaItem],
+        ) -> crate::BoxFuture<Result<sg::GenerateRequest, tonic::Status>> {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].modality, "image");
+            assert_eq!(items[0].detail.as_deref(), Some("high"));
+            assert_eq!(items[1].modality, "video");
+            assert_eq!(items[1].detail.as_deref(), Some("low"));
+            request.tokenized.as_mut().unwrap().input_ids = vec![1, 7, 7, 8, 8, 2];
+            request.mm_inputs = Some(Box::new(sg::MultimodalInputs {
+                modalities: vec!["image".into()],
+                pixel_values: Some(sg::TensorData {
+                    data: vec![1; 16].into(),
+                    shape: vec![1, 4],
+                    dtype: "float32".into(),
+                }),
+                im_token_id: Some(7),
+                mm_placeholders: vec![sg::PlaceholderRange {
+                    offset: 1,
+                    length: 2,
+                }],
+                ..Default::default()
+            }));
+            request.extra_mm_inputs = vec![sg::MultimodalInputs {
+                modalities: vec!["video".into()],
+                pixel_values: Some(sg::TensorData {
+                    data: vec![2; 16].into(),
+                    shape: vec![1, 4],
+                    dtype: "float32".into(),
+                }),
+                im_token_id: Some(8),
+                mm_placeholders: vec![sg::PlaceholderRange {
+                    offset: 3,
+                    length: 2,
+                }],
+                ..Default::default()
+            }];
+            Box::pin(async move { Ok(request) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut managed = managed_test_config("prefill");
+    managed.capabilities.local_encode_fallback = true;
+    managed.metadata_endpoint = Some(format!("ipc://{}", dir.path().join("layout.ipc").display()));
+    let mut ready = default_ready_response();
+    ready.sglang_managed = Some(ManagedSglangHandshake {
+        version: 1,
+        role: "prefill".into(),
+        layout: LAYOUT.into(),
+    });
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.media_processor = Some(Arc::new(LocalOptionCheckingProcessor));
+    let server = SglangServicerServer::start_managed(cfg, managed).unwrap();
+    let (mut engine_in, mut engine_out) =
+        connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready)
+            .await
+            .unwrap()
+            .split();
+    wait_until(|| server.engine_ready()).await;
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+
+    let info = client
+        .get_server_info(sg::GetServerInfoRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let fields = info.server_args.unwrap().fields;
+    assert_eq!(
+        fields["mm_processor"].kind,
+        Some(Kind::StringValue("smg".into()))
+    );
+    let Some(Kind::StringValue(cap_json)) = &fields["sglang_prepared"].kind else {
+        panic!("expected sglang_prepared capability label");
+    };
+    let cap: serde_json::Value = serde_json::from_str(cap_json).unwrap();
+    assert_eq!(cap["local_encode_fallback"], true);
+
+    let rid = "prefill-local-fallback-ok";
+    let binding = prepared_binding(rid, "decode-rid");
+    let control = PrefillStart {
+        version: VERSION,
+        timeout_ms: 30_000,
+        binding: Some(binding.clone()),
+        image_count: 1,
+        video_count: 1,
+        local_encode: true,
+        local_media_items: vec![
+            proto::LocalMediaItem {
+                url: "https://example.com/a.png".into(),
+                modality: "image".into(),
+                detail: Some("high".into()),
+            },
+            proto::LocalMediaItem {
+                url: "https://example.com/v.mp4".into(),
+                modality: "video".into(),
+                detail: Some("low".into()),
+            },
+        ],
+        ..Default::default()
+    };
+    let mut request = prefill_request(rid, control);
+    request.tokenized.as_mut().unwrap().input_ids = vec![1, 7, 2];
+
+    let mut stream = client.generate(request).await.unwrap().into_inner();
+    let add = recv_add(&mut engine_in).bounded().await;
+    assert_eq!(add.rid, rid);
+    assert_eq!(add.input_ids, vec![1, 7, 7, 8, 8, 2]);
+    assert_eq!(add.need_wait_for_mm_inputs, Some(false));
+    assert_eq!(add.encoder_urls, None);
+    assert!(add.mm_inputs.is_some());
+    let OpaqueValue::Map(custom_fields) = add.sampling_params.custom_params.unwrap() else {
+        panic!("expected custom_params map");
+    };
+    let env = custom_fields
+        .iter()
+        .find(|(k, _)| k.as_str() == Some("__smg_managed_epd_v1"))
+        .unwrap();
+    let OpaqueValue::Map(env_fields) = &env.1 else {
+        panic!("expected envelope map");
+    };
+    assert!(env_fields
+        .iter()
+        .any(|(k, v)| k.as_str() == Some("local_encode") && *v == OpaqueValue::from(true)));
+
+    let endpoint = format!("ipc://{}", dir.path().join("layout.ipc").display());
+    let mut push = PushSocket::new();
+    push.connect(&endpoint).await.unwrap();
+    let manifest = proto::PreparedDecodeInput {
+        version: VERSION,
+        binding: Some(binding),
+        unpadded_ids: vec![1, 7, 7, 7, 2],
+        padded_ids: vec![1, 1_000_001, 1_000_002, 1_000_003, 2],
+        images: vec![proto::ImageMetadata {
+            occurrence: 0,
+            full_identity: vec![7; 32],
+            pad_values: vec![1_000_001],
+            offsets: vec![proto::Offset { start: 1, end: 3 }],
+            native_format: 1,
+            grid_thw: vec![1, 1, 1],
+            native_hash: 1,
+            modality: 2,
+            ..Default::default()
+        }],
+        video_token_id: 7,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let mut layout_msg = ZmqMessage::from(rid.as_bytes().to_vec());
+    layout_msg.push_back(Bytes::from(manifest.clone()));
+    push.send(layout_msg).await.unwrap();
+
+    let first_resp = tokio::time::timeout(Duration::from_secs(2), stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_resp.prepared_input, manifest);
+
+    send(
+        &mut engine_out,
+        &batch(rid, vec![99], 1, Some("stop"), None),
+    )
+    .await;
+    let _ = stream.message().bounded().await;
+    let _ = stream.message().bounded().await;
+    wait_until(|| server.state.shared.registry.active() == 0).await;
+    drop(push);
+    server.stop(Duration::from_secs(5)).unwrap();
+}
+
+#[tokio::test]
+async fn managed_prefill_without_local_encode_fallback_rejects_local_encode_request() {
+    use smg_grpc_client::sglang_managed::proto;
+
+    let Harness {
+        server,
+        mut engine_in,
+        mut client,
+        _dir,
+        ..
+    } = managed_harness("prefill").await;
+    let plan = PrefillStart {
+        image_count: 1,
+        local_encode: true,
+        local_media_items: vec![proto::LocalMediaItem {
+            url: "https://example.com/a.png".into(),
+            modality: "image".into(),
+            detail: None,
+        }],
+        ..Default::default()
+    };
+    let status = client
+        .generate(prefill_request("prefill-local-disabled", plan))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_scheduler_idle(&mut engine_in).await;
+    wait_until(|| server.state.shared.registry.active() == 0).await;
+    server.stop(Duration::from_secs(5)).unwrap();
+}
+
+#[tokio::test]
+async fn managed_prefill_local_encode_allows_256mib_media_while_bounding_metadata() {
+    use engine_zmq_client::protocol::handshake::ManagedSglangHandshake;
+    use smg_grpc_client::sglang_managed::{proto, Limits, LAYOUT, VERSION};
+    use tonic::Status;
+
+    struct LargeMediaProcessor;
+    impl SglangMediaProcessor for LargeMediaProcessor {
+        fn process(
+            &self,
+            request: sg::GenerateRequest,
+        ) -> crate::BoxFuture<Result<sg::GenerateRequest, Status>> {
+            Box::pin(async move { Ok(request) })
+        }
+
+        fn process_local_media(
+            &self,
+            mut request: sg::GenerateRequest,
+            items: &[proto::LocalMediaItem],
+        ) -> crate::BoxFuture<Result<sg::GenerateRequest, Status>> {
+            assert_eq!(items.len(), 1);
+            assert!(items[0].url.len() > Limits::default().manifest_bytes);
+            request.tokenized.as_mut().unwrap().input_ids = vec![1, 7, 2];
+            request.mm_inputs = Some(Box::new(sg::MultimodalInputs {
+                modalities: vec!["video".into()],
+                pixel_values: Some(sg::TensorData {
+                    data: vec![1; 16].into(),
+                    shape: vec![1, 4],
+                    dtype: "float32".into(),
+                }),
+                im_token_id: Some(7),
+                mm_placeholders: vec![sg::PlaceholderRange {
+                    offset: 1,
+                    length: 1,
+                }],
+                ..Default::default()
+            }));
+            Box::pin(async move { Ok(request) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut managed = managed_test_config("prefill");
+    managed.capabilities.local_encode_fallback = true;
+    managed.metadata_endpoint = Some(format!("ipc://{}", dir.path().join("layout.ipc").display()));
+    let mut ready = default_ready_response();
+    ready.sglang_managed = Some(ManagedSglangHandshake {
+        version: 1,
+        role: "prefill".into(),
+        layout: LAYOUT.into(),
+    });
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.media_processor = Some(Arc::new(LargeMediaProcessor));
+    let server = SglangServicerServer::start_managed(cfg, managed).unwrap();
+    let (mut engine_in, mut engine_out) =
+        connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready)
+            .await
+            .unwrap()
+            .split();
+    wait_until(|| server.engine_ready()).await;
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+
+    let limits = Limits::default();
+    let large_data_url = format!(
+        "data:video/mp4;base64,{}",
+        "A".repeat(limits.manifest_bytes + 1024)
+    );
+
+    // 1. Non-local control above `manifest_bytes` (32 MiB) is rejected.
+    let non_local_control = PrefillStart {
+        version: VERSION,
+        timeout_ms: 30_000,
+        binding: Some(prepared_binding("non-local-over-manifest", "d-over")),
+        encoder_receive_endpoint: "a".repeat(limits.manifest_bytes + 1024),
+        ..Default::default()
+    };
+    let non_local_req = prefill_request("non-local-over-manifest", non_local_control);
+    let err = client.generate(non_local_req).await.unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+
+    // 2. Local-encode control whose non-media metadata itself exceeds 32 MiB is rejected.
+    let rid_meta_over = "prefill-local-over-metadata";
+    let meta_over_control = PrefillStart {
+        version: VERSION,
+        timeout_ms: 30_000,
+        binding: Some(prepared_binding(rid_meta_over, "decode-meta-over")),
+        video_count: 1,
+        local_encode: true,
+        local_media_items: vec![proto::LocalMediaItem {
+            url: "https://example.com/v.mp4".into(),
+            modality: "video".into(),
+            detail: None,
+        }],
+        encoder_receive_endpoint: "a".repeat(limits.manifest_bytes + 1024),
+        ..Default::default()
+    };
+    let meta_over_req = prefill_request(rid_meta_over, meta_over_control);
+    let err = client.generate(meta_over_req).await.unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+
+    // 3. Local-encode control > 32 MiB due to embedded data URL is accepted up to 256 MiB.
+    use bytes::Bytes;
+    use prost::Message;
+    use zeromq::{PushSocket, Socket, SocketSend, ZmqMessage};
+
+    let rid = "prefill-local-large-media";
+    let binding = prepared_binding(rid, "decode-rid");
+    let control = PrefillStart {
+        version: VERSION,
+        timeout_ms: 30_000,
+        binding: Some(binding.clone()),
+        video_count: 1,
+        local_encode: true,
+        local_media_items: vec![proto::LocalMediaItem {
+            url: large_data_url,
+            modality: "video".into(),
+            detail: None,
+        }],
+        ..Default::default()
+    };
+    let mut req = prefill_request(rid, control);
+    req.tokenized.as_mut().unwrap().input_ids = vec![1, 7, 2];
+    let mut stream = client.generate(req).await.unwrap().into_inner();
+    let add = recv_add(&mut engine_in).bounded().await;
+    assert_eq!(add.rid, rid);
+    assert!(add.mm_inputs.is_some());
+
+    let endpoint = format!("ipc://{}", dir.path().join("layout.ipc").display());
+    let mut push = PushSocket::new();
+    push.connect(&endpoint).await.unwrap();
+    let manifest = proto::PreparedDecodeInput {
+        version: VERSION,
+        binding: Some(binding),
+        unpadded_ids: vec![1, 7, 2],
+        padded_ids: vec![1, 1_000_001, 2],
+        images: vec![proto::ImageMetadata {
+            occurrence: 0,
+            full_identity: vec![7; 32],
+            pad_values: vec![1_000_001],
+            offsets: vec![proto::Offset { start: 1, end: 1 }],
+            native_format: 1,
+            grid_thw: vec![1, 1, 1],
+            native_hash: 1,
+            modality: 2,
+            ..Default::default()
+        }],
+        video_token_id: 7,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let mut layout_msg = ZmqMessage::from(rid.as_bytes().to_vec());
+    layout_msg.push_back(Bytes::from(manifest.clone()));
+    push.send(layout_msg).await.unwrap();
+    let first_resp = stream.message().bounded().await.unwrap().unwrap();
+    assert_eq!(first_resp.prepared_input, manifest);
+
+    send(
+        &mut engine_out,
+        &batch(rid, vec![99], 1, Some("stop"), None),
+    )
+    .await;
+    let _ = stream.message().bounded().await;
+    let _ = stream.message().bounded().await;
+    wait_until(|| server.state.shared.registry.active() == 0).await;
+    drop(push);
+
+    // 4. Oversized control above `local_control_bytes` (256 MiB) is rejected.
+    let mut over_local = prefill_request("over-local-limit", PrefillStart::default());
+    over_local.prepared_control = vec![0; limits.local_control_bytes + 1];
+    let err = client.generate(over_local).await.unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+
     server.stop(Duration::from_secs(5)).unwrap();
 }
