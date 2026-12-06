@@ -29,7 +29,7 @@ use crate::{
             decision_slots::{tests as bed, Job, TERM_MARK},
             election::{self, ElectionObservation, LeasePlace},
             gateways::tests::PATIENT,
-            generations::{tests::LEAST_LOAD, Format, Unanswered},
+            policy::generations::{tests::LEAST_LOAD, Format, Unanswered},
             principal::{
                 gateway_id,
                 tests::{stating, told, NO_PRINCIPAL},

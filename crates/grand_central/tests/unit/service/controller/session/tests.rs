@@ -50,12 +50,12 @@ use crate::{
                 tests::{lease, PATIENT},
                 Gateways, Refused, SpecAnswer, ANSWER_ERROR_MAX, KINDS_MAX,
             },
-            generations::{tests::switched, Format},
             hello_pages::{
                 tests::{keyed_document, page, pin, single},
                 LEASES_MAX,
             },
             lifecycle::tests::{a_completed, a_dispatched, a_released, worker},
+            policy::generations::{tests::switched, Format},
             principal::{tests::told, Layer, ENTRY},
             replication::journaled_at,
             service::{Service, Shared},

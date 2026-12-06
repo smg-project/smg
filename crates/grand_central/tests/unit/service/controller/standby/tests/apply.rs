@@ -622,7 +622,7 @@ fn sent(documents: &Generations, entry: &Entry) -> proto::ReplicationBatch {
 #[test]
 fn a_standby_applies_its_leaders_generations_through_its_own_door() {
     use crate::service::controller::{
-        generations::{
+        policy::generations::{
             tests::{LEAST_LOAD, RANDOM},
             Format,
         },
@@ -666,7 +666,7 @@ fn a_standby_applies_its_leaders_generations_through_its_own_door() {
 #[test]
 fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
     use crate::service::controller::{
-        generations::{tests::LEAST_LOAD, Format},
+        policy::generations::{tests::LEAST_LOAD, Format},
         wire::spec_document,
     };
 
@@ -721,7 +721,7 @@ fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
 /// it on with the cut.
 #[test]
 fn a_snapshot_of_one_part_hands_on_the_generation_its_part_states() {
-    use crate::service::controller::generations::{tests::LEAST_LOAD, Format};
+    use crate::service::controller::policy::generations::{tests::LEAST_LOAD, Format};
 
     let (leader, _, _) = pair();
     let leading = door(&leader);
@@ -797,7 +797,7 @@ const PAST_THE_FIRST: (&str, &str) = (
 /// first part alone.
 #[test]
 fn a_generation_stated_again_past_the_first_part_is_refused_by_its_path() {
-    use crate::service::controller::generations::{tests::LEAST_LOAD, Format};
+    use crate::service::controller::policy::generations::{tests::LEAST_LOAD, Format};
 
     let (leader, _, _) = pair();
     let leading = door(&leader);
@@ -827,7 +827,7 @@ fn a_generation_stated_again_past_the_first_part_is_refused_by_its_path() {
 /// none, whether the first stated one or not, and whatever its number.
 #[test]
 fn a_generation_first_stated_past_the_first_part_is_refused_by_its_path() {
-    use crate::service::controller::generations::{tests::LEAST_LOAD, Format};
+    use crate::service::controller::policy::generations::{tests::LEAST_LOAD, Format};
 
     let (leader, _, _) = pair();
     let leading = door(&leader);
@@ -866,7 +866,7 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
         worker::WorkerStatus as ObjectStatus,
     };
 
-    use crate::service::controller::generations::{
+    use crate::service::controller::policy::generations::{
         tests::{election, switched},
         Format,
     };

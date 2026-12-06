@@ -37,7 +37,7 @@ use crate::{
             decide::{Streams, MAX_STREAMS},
             election::LeasePlace,
             gateways::{tests::leading, Gateways, SpecAnswer},
-            generations::{tests::LEAST_LOAD, Format, Generations},
+            policy::generations::{tests::LEAST_LOAD, Format, Generations},
             replication::tests::journaled_from,
             watch_workers::{fill_within, PAGE_BYTES},
             worker_wire,
