@@ -79,6 +79,13 @@ const BY_TENANT_WITH_NO_TENANT: &str = "a limit by tenant, under a host that sta
 const KIND_BY_FRAMES: &str =
     "a limit's budget of one kind of token, under a host whose requests are made of frames";
 
+/// What this build lacks for an admission that a binding of the plan `epd`
+/// names: a request with an item to encode is charged and not trued up, so
+/// a kind's budget would be charged its body whole and take nothing of
+/// what its end tells.
+const KIND_ON_EPD: &str =
+    "a limit's budget of one kind of token, in an admission that a binding of the plan `epd` names";
+
 /// What a word of the hold that has no default is held to in an admission
 /// with no line: such an admission holds no request.
 const HOLD_WORD_WITH_NO_LINE: &str =
@@ -130,9 +137,10 @@ pub(super) struct Host {
 /// Checks the admissions `spec` lists: their count, each name, which is
 /// written as a signal's, and each field by its path. `signals` are the
 /// document's, resolved. An admission that is on is noted in `deferred`
-/// by what `host` says, then by a limit in `enforce` whose budget is under
-/// one request or one token, then by a limit where the build counts none,
-/// and last by the lack of a build without the engine over worker lists.
+/// by what `host` says, by a kind's budget that no end corrects, then by a
+/// limit in `enforce` whose budget is under one request or one token,
+/// then by a limit where the build counts none, and last by the lack of a
+/// build without the engine over worker lists.
 pub(super) fn check_admissions(
     spec: &PolicySpec,
     signals: &[SignalColumn],
@@ -171,15 +179,24 @@ pub(super) fn check_admissions(
             let path = format!("{}.limits[{index}].by", at.0);
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
         }
-        // A kind's budget is corrected at each request's end, and a host of
-        // frames corrects no kind there: the first such word is named.
+        // A kind's budget is corrected at each request's end. A host of
+        // frames corrects no kind there, and no host trues up a request
+        // with an item to encode, which a binding of the plan `epd` takes:
+        // the first such word is named.
         let kinds = admission.limits.iter().map(AdmissionLimit::first_kind);
         let unheard = kinds
             .enumerate()
             .find_map(|(index, kind)| Some((index, kind?)));
-        if let Some((index, kind)) = unheard.filter(|_| host.asks_by_frames) {
-            let path = format!("{}.limits[{index}].{kind}", at.0);
-            deferred.note(path, KIND_BY_FRAMES);
+        if let Some((index, kind)) = unheard {
+            let lacks = if host.asks_by_frames {
+                Some(KIND_BY_FRAMES)
+            } else {
+                named_by_epd(spec, name).then_some(KIND_ON_EPD)
+            };
+            if let Some(lacks) = lacks {
+                let path = format!("{}.limits[{index}].{kind}", at.0);
+                deferred.note(path, lacks);
+            }
         }
         // A limit in `enforce` refuses the request it has no room for. One
         // whose budget in this host is under one request, or under one
@@ -204,6 +221,18 @@ pub(super) fn check_admissions(
         }
     }
     Ok(())
+}
+
+/// Whether a binding of the plan `epd` names the admission `name`: such a
+/// binding takes the requests with an item to encode.
+fn named_by_epd(spec: &PolicySpec, name: &str) -> bool {
+    spec.bindings.iter().any(|binding| {
+        let names = matches!(
+            &binding.admission,
+            Some(BindingAdmission::Named(named)) if named == name
+        );
+        names && binding.plan == Some(PlanName::Epd)
+    })
 }
 
 /// One admission's fields, in the order the policy spec page lists them.

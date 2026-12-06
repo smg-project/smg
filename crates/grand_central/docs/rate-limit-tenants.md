@@ -128,12 +128,18 @@ The three kinds cost a fleet differently, so each can have a number of its own:
 - When the request succeeds, the counts of the worker's answer correct each budget, where the route reports them: the cached part, the rest of the prompt, and the answer.
 - A long answer can take the output budget into debt, and the next requests are refused until the refill has paid it.
 
+Size the uncached budget for whole prompts, cached or not.
+A prompt over `uncached_tokens_per_minute` times the admission's `share` is refused each time, with no time to retry.
+Until their ends correct it, the requests in flight hold their whole prompts on that budget.
+
 Not every route of the gateway reads a cached part.
 A gRPC generation states it, and so does an HTTP answer with usage, where the worker writes it.
 An HTTP `/generate` answer and an HTTP pair's answer state none: their whole input counts as uncached.
 
-One thing is not built yet.
-A controller refuses a spec that sets one of these budgets in an admission that is on: [What works where](what-works-where.md) lists where each feature runs.
+Two things are not built yet.
+A controller refuses a spec that sets one of these budgets in an admission that is on.
+Every program refuses one in an admission that an `epd` binding names: a request with an item to encode is charged and not corrected at its end.
+[What works where](what-works-where.md) lists where each feature runs.
 
 ## The order of one decision
 
@@ -230,7 +236,7 @@ When `would-refuse` counts the requests you mean to refuse, write `mode: enforce
 | `admissions.NAME.limits[N]` | A limit that sets no amount. |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, where the program that runs Grand Central tells it no tenant. An SMG gateway always tells one. |
 | `admissions.NAME.limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
-| `admissions.NAME.limits[N].output_tokens_per_minute`, or the field of another kind | A budget for one kind of token in an admission that is on, where a controller runs the spec. |
+| `admissions.NAME.limits[N].output_tokens_per_minute`, or the field of another kind | A budget for one kind of token in an admission that is on, where a controller runs the spec or an `epd` binding names the admission. |
 | `admissions.NAME` | An admission that is on, with no pressure line and no limit. |
 | `admissions.NAME.mode`, `admissions.NAME.priority` | A hold setting that is not at its default, in an admission with no pressure line. |
 | `admissions.NAME.queue_timeout_ms`, `admissions.NAME.queue_size`, `admissions.NAME.retry_after_s` | A hold setting that is written, in an admission with no pressure line. |

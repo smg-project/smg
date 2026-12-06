@@ -506,6 +506,7 @@ A limit is a budget for a minute:
 
 - A budget of one kind of token runs in a host's own process.
   A controller refuses it in an admission that is on: [the rate limit](rate-limit.md#three-kinds-of-tokens) says what each kind is.
+  Every host refuses it in an admission that is on and that an `epd` binding names.
 
 - A binding names an admission of the section: `admission: NAME`.
 

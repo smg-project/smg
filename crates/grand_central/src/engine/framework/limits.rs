@@ -546,8 +546,9 @@ impl<const N: usize> Default for Counted<N> {
 }
 
 /// The tokens that the ends of a lock's requests told, by kind, in the
-/// order of [`KINDS`]. A limit that states no kind writes none of them:
-/// three words a lock, which a shard holds inside its own line.
+/// order of [`KINDS`]. A limit that states no kind writes none of them,
+/// beside a limit by kind too: three words a lock, which a shard holds
+/// inside its own line.
 type Told = [u64; KINDS.len()];
 
 /// Adds the tokens of `end` to `told`, kind by kind. The end of a list
@@ -697,7 +698,10 @@ impl<const N: usize> Tenants<N> {
             told,
             ..
         } = &mut *shard;
-        tell(told, end);
+        // As a limit by admission does: the plain slot writes no kind.
+        if N == EVERY {
+            tell(told, end);
+        }
         if again && *past_bound != 0 {
             self.settle_taking(counters, tenant, budget, end, now);
         } else {
@@ -1162,7 +1166,12 @@ impl Limit {
             Counters::Admission(counter) => {
                 let mut held = counter.lock();
                 let (counter, _, told) = &mut *held;
-                tell(told, end);
+                // The slot of a limit that states no kind keeps no tokens
+                // by kind: the end of a list that holds a limit by kind
+                // hands it the kinds too, and it writes none.
+                if N == EVERY {
+                    tell(told, end);
+                }
                 counter.true_up(&self.budget, end, now);
             }
             Counters::Tenants(tenants) if tenant != 0 => {

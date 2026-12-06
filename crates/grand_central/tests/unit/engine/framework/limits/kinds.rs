@@ -400,6 +400,27 @@ fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
     assert_eq!((tokens, uncached, cached), (100.0, 20.0, 80.0));
     assert_eq!(limits[0].read().told, None);
     assert_eq!(limits[1].read().told, Some([20, 80, 0]));
+    // The limit with no kind writes no tokens by kind under its lock,
+    // though the end hands it the kinds: by admission, and by tenant.
+    let Slot::Plain(Counters::Admission(lock)) = &limits[0].state().counters else {
+        panic!("a limit by admission that states no kind keeps one lock");
+    };
+    assert_eq!(lock.lock().2, [0; KINDS.len()]);
+    let by_tenant = [
+        Limit::new(LimitBy::Tenant, None, Some(1_000), 1.0),
+        by_kind(
+            LimitBy::Admission,
+            (None, None),
+            [None, Some(1_000), Some(1_000)],
+        ),
+    ];
+    let word = charged(&by_tenant, 7, 100, MINUTE);
+    ended(&by_tenant, word, (100, 80, 0), MINUTE);
+    assert_eq!(by_tenant[1].read().told, Some([20, 80, 0]));
+    let Slot::Plain(Counters::Tenants(table)) = &by_tenant[0].state().counters else {
+        panic!("a limit by tenant that states no kind keeps one table");
+    };
+    assert_eq!(table.shard(7).0.lock().told, [0; KINDS.len()]);
 
     let plain = [Limit::new(LimitBy::Admission, None, Some(1_000), 1.0)];
     let word = charged(&plain, NOBODY, 100, MINUTE);

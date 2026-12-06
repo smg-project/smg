@@ -237,6 +237,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A `sent.` term on a line of the encoders' pool.
   Under a controller, a limit that counts a response's tokens, and a limit's budget of one kind of token.
+  In an admission that an `epd` binding names, a limit's budget of one kind of token: a request with an item to encode is not trued up yet.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states pressure lines, rate limits or both.
   An SMG gateway, the standalone service and a host that links the library run one that is on.
@@ -265,6 +266,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A limit of tokens counts a response's tokens where a host decides the request in its own process: the request's end settles them, with the prompt's true count.
   No limit counts the response of a request that the standalone service decides yet.
   A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service refuses it.
+  Every host refuses it in an admission that an `epd` binding names.
   A document lists an admission's limits under `limits`, and each is checked for its shape.
   The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).

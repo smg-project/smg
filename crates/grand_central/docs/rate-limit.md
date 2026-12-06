@@ -166,6 +166,7 @@ The validator refuses these, each by its path:
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant, as `match.tenant` is refused there today. |
 | `admissions.NAME.limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
 | `admissions.NAME.limits[N]`, at its first kind's word | A kind's budget in an admission that is on, under a controller: it trues no request up yet, so it would correct no kind. |
+| `admissions.NAME.limits[N]`, at its first kind's word | A kind's budget in an admission that is on and that an `epd` binding names: a request with an item to encode is not trued up yet. |
 | `admissions.NAME` | An admission that is on with no line and no limit. |
 | `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `mode`, `priority` | A hold's word with no line: the first three where written, the last two where not at their default. |
 

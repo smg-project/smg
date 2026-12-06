@@ -93,6 +93,7 @@ A gateway's start refuses some more specs for what its own settings are: [What t
   A gateway or a library program counts them for a request that it decides by itself, and [the design's counter](rate-limit.md#the-counter) has the exceptions.
 - A rate limit's budget for one kind of token: uncached input, cached input or output.
   The controller refuses a spec that sets one in an admission that is on, and a gateway alone or a library program runs it.
+  Each refuses one in an admission that an `epd` binding names.
 - A gateway that presents a certificate of its own to the controller, or a client certificate to a worker.
 - HTTP/2 over clear text to a worker the controller told the gateway about, even under `--upstream-http2`.
   The exception is a worker that the controller's [discovery](service.md#worker-discovery) found at an `http://` address.

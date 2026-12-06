@@ -611,6 +611,57 @@ fn a_kinds_budget_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     assert!(holding(json!({ "limits": limits })).validate().is_ok());
 }
 
+/// A request with an item to encode is charged and not trued up, so a
+/// kind's budget would take its body whole and nothing of what its end
+/// tells. An admission that is on and that a binding of the plan `epd`
+/// names is told of the first kind's word of its first limit that states
+/// one, by its path, as not in this build: beside a binding of another
+/// plan too. One that bindings of other plans alone name states a kind,
+/// and a limit with no kind is counted under such a binding as it was.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_kinds_budget_is_told_under_a_binding_of_the_plan_epd() {
+    let stock = StageRegistry::builtin();
+    let by_kind = json!([
+        { "by": "admission", "requests_per_minute": 600 },
+        { "by": "admission", "output_tokens_per_minute": 50 }
+    ]);
+    let held = |limits: &Value| json!({ "held": { "enabled": true, "limits": limits } });
+    let epd = json!({
+        "match": { "model": "m" },
+        "plan": "epd",
+        "profiles": { "encode": "p", "prefill": "p", "decode": "d" },
+        "admission": "held"
+    });
+    let pair = json!({
+        "match": { "model": "n" },
+        "plan": "pd-pair",
+        "profiles": { "prefill": "p", "decode": "d" },
+        "admission": "held"
+    });
+    let single = json!({ "profile": "p", "admission": "held" });
+    let told = || SpecError::NotInBuild {
+        path: "admissions.held.limits[1].output_tokens_per_minute".to_owned(),
+        what: KIND_ON_EPD,
+    };
+    for bindings in [
+        json!([epd]),
+        json!([epd, single]),
+        json!([pair, epd, single]),
+    ] {
+        let checked = document(held(&by_kind), bindings.clone()).validate_in(&stock, &[]);
+        assert_eq!(checked.err(), Some(told()), "{bindings}");
+    }
+    let others = document(held(&by_kind), json!([pair, single]));
+    assert!(others.validate_in(&stock, &[]).is_ok());
+    let plain = json!([{ "by": "admission", "tokens_per_minute": 1000 }]);
+    let counted = document(held(&plain), json!([epd, single]));
+    assert!(counted.validate_in(&stock, &[]).is_ok());
+    // An admission that is off states a kind under such a binding too.
+    let off = json!({ "held": { "limits": by_kind } });
+    assert!(document(off, json!([epd, single])).validate().is_ok());
+}
+
 /// An admission states lines, limits or both. With no line the hold's
 /// rules fall away: the longest wait, the cap and the retry range are left
 /// out, and no line names a `sent.` term. An admission that is off may
