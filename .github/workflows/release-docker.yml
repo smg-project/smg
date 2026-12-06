@@ -326,10 +326,10 @@ jobs:
                 echo "The Grand Central image was **not** published (outcome: \`${CONTROLLER_OUTCOME}\`, digest: \`${CONTROLLER_DIGEST:-none}\`)."
               fi
             } >> "$GITHUB_STEP_SUMMARY"
-            if [[ "${SLURM_PUBLISHED}" != "true" ]]; then
+            if [[ -z "${GATEWAY_RELEASE_TAG}" && "${SLURM_PUBLISHED}" != "true" ]]; then
               echo "::warning::The -slurm variant of ${IMAGE} was not published (outcome: ${SLURM_OUTCOME}, digest: ${SLURM_DIGEST:-none})."
             fi
-            if [[ "${CONTROLLER_PUBLISHED}" != "true" ]]; then
+            if [[ -z "${GATEWAY_RELEASE_TAG}" && "${CONTROLLER_PUBLISHED}" != "true" ]]; then
               echo "::warning::The Grand Central image ${IMAGE}-grand-central was not published (outcome: ${CONTROLLER_OUTCOME}, digest: ${CONTROLLER_DIGEST:-none})."
             fi
           elif [[ "${PUBLISH_OUTCOME}" == "success" ]]; then
