@@ -263,6 +263,12 @@ impl Encoder for MockTokenizer {
 }
 
 impl Decoder for MockTokenizer {
+    fn skips_special_token(&self, id: u32) -> bool {
+        self.reverse_vocab
+            .get(&id)
+            .is_some_and(|token| token == "<eos>" || token == "<bos>")
+    }
+
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         let tokens: Vec<String> = token_ids
             .iter()
