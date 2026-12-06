@@ -4670,6 +4670,18 @@ impl Table {
         }
     }
 
+    /// [`Self::named_rows`] with a match's two numbers beside them
+    /// ([`AffinityRows::tree`]): the rows of a decision made inside a lent
+    /// tree's match ([`Self::decide_in_tree`]) or a lent map
+    /// ([`Self::decide_in_map`]), as the decision is handed them and as
+    /// its pick is stated by them.
+    fn named_with<'b>(&self, buffers: &'b Buffers, tree: Option<TreeMatch>) -> AffinityRows<'b> {
+        AffinityRows {
+            tree,
+            ..self.named_rows(buffers)
+        }
+    }
+
     /// States the pick of a decision made over `named` rows: its first
     /// target's entry of them ([`state`]), where the request's own profile
     /// reads affinity. One function for the two paths that name rows, the
@@ -4744,36 +4756,39 @@ impl Table {
         buffers: &mut Buffers,
         mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
     ) -> Decision {
-        let mut decide_over = |holders: &[TenantId], tree: Option<TreeMatch>, blocks: u32| {
-            // A match of anything behind the marker names its workers, as
-            // the classic policy makes every tenant of a match a candidate.
-            // A match of nothing names nobody.
-            let found = tree.is_some_and(|tree| tree.matched > 0);
-            let holders = if found { holders } else { &[] };
-            let sent = holders.iter().map(|tenant| &**tenant);
-            self.name_sent(sent, blocks, workers, facts, places, buffers);
-            let named = AffinityRows {
-                tree,
-                ..self.named_rows(buffers)
+        // The decision is handed back as its maker returns it, and stated
+        // where its caller keeps it. Stated here, in a place of this
+        // closure's own, it was copied once more on its way to that room:
+        // 30 instructions, counted with Callgrind.
+        let mut decide_over =
+            |buffers: &mut Buffers, holders: &[TenantId], tree: Option<TreeMatch>, blocks: u32| {
+                // A match of anything behind the marker names its workers,
+                // as the classic policy makes every tenant of a match a
+                // candidate. A match of nothing names nobody.
+                let found = tree.is_some_and(|tree| tree.matched > 0);
+                let holders = if found { holders } else { &[] };
+                let sent = holders.iter().map(|tenant| &**tenant);
+                self.name_sent(sent, blocks, workers, facts, places, buffers);
+                decide(&mut RequestFacts {
+                    named: Some(self.named_with(buffers, tree)),
+                    ..*facts
+                })
             };
-            let mut decision = decide(&mut RequestFacts {
-                named: Some(named),
-                ..*facts
-            });
-            self.state_named(&mut decision, named, facts);
-            decision
-        };
         let mut decided = None;
         walk(&mut |holders, tree, blocks| {
-            let decision = decide_over(holders, Some(tree), blocks);
-            let to = sent_address(workers, &decision, &sends_to);
-            decided = Some(decision);
-            to
+            let tree = Some(tree);
+            let decision = decided.insert(decide_over(buffers, holders, tree, blocks));
+            self.state_named(decision, self.named_with(buffers, tree), facts);
+            sent_address(workers, decision, &sends_to)
         });
         // The tree asks for the worker once, so the decision was made
         // there. Were it not asked, the request is decided here, with no
         // holder named and nothing written: its pick states a miss.
-        decided.unwrap_or_else(|| decide_over(&[], None, 0))
+        decided.unwrap_or_else(|| {
+            let mut decision = decide_over(buffers, &[], None, 0);
+            self.state_named(&mut decision, self.named_with(buffers, None), facts);
+            decision
+        })
     }
 
     /// One decision of a request inside the placement map its host lends
@@ -4901,10 +4916,7 @@ impl Table {
         }
         let tree = reached
             .map(|((_, _, ids, _), _)| TreeMatch::head(count(head.unwrap_or(0)), count(ids.len())));
-        let named = AffinityRows {
-            tree,
-            ..self.named_rows(buffers)
-        };
+        let named = self.named_with(buffers, tree);
         let mut decision = decide(&mut RequestFacts {
             named: Some(named),
             ..*facts
