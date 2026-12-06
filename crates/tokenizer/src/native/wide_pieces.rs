@@ -6,6 +6,8 @@
 //! sight writes them, and nothing is allocated per entry. A longer piece,
 //! and a piece of more ids, is the map's (`PieceCache::short`).
 
+use super::run_fits;
+
 /// The longest piece the table keys: two sixteen-byte words cover it.
 const WIDE_PIECE_MAX_BYTES: usize = 32;
 /// The ids an entry holds: what a line has left beside the key.
@@ -168,7 +170,9 @@ impl WidePieceTable {
     /// quarters of its slots, grows first, up to the slots `bound` entries
     /// take ([`Self::slots_for`]), so a probe always ends on an empty slot
     /// and the table never has more slots than its thread's share allows;
-    /// at those slots it refuses the piece, which is the map's then.
+    /// at those slots it refuses the piece, which is the map's then. So it
+    /// does a piece that would make a run of
+    /// [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots.
     pub(super) fn insert(&mut self, key: WideKey, ids: &[u32], bound: usize) -> bool {
         if ids.is_empty() || ids.len() > WIDE_IDS {
             return false;
@@ -186,6 +190,9 @@ impl WidePieceTable {
                 return true;
             }
             slot = (slot + 1) & self.mask;
+        }
+        if !run_fits(&self.tags, self.mask, slot) {
+            return false;
         }
         let mut entry = Entry {
             first: key.first,
@@ -265,6 +272,30 @@ mod tests {
         table.ids_into(key(piece), &mut ids).then_some(ids)
     }
 
+    /// For each `(home, count)`, `count` pieces of twenty bytes whose first
+    /// slot in a table of `slots` slots (a power of two) is `home`.
+    fn homed(slots: usize, wanted: &[(usize, usize)]) -> Vec<Vec<[u8; 20]>> {
+        let mut group = vec![usize::MAX; slots];
+        for (i, &(home, _)) in wanted.iter().enumerate() {
+            group[home] = i;
+        }
+        let mut found = vec![Vec::new(); wanted.len()];
+        let mut left: usize = wanted.iter().map(|&(_, count)| count).sum();
+        for n in 0u64.. {
+            if left == 0 {
+                break;
+            }
+            let mut piece = [b'x'; 20];
+            piece[..8].copy_from_slice(&n.to_le_bytes());
+            let i = group[key(&piece).hash() as usize & (slots - 1)];
+            if i != usize::MAX && found[i].len() < wanted[i].1 {
+                found[i].push(piece);
+                left -= 1;
+            }
+        }
+        found
+    }
+
     #[test]
     fn a_piece_outside_sixteen_to_thirty_two_bytes_has_no_key() {
         assert!(WideKey::of(&[]).is_none());
@@ -331,6 +362,119 @@ mod tests {
         assert!(table.insert(key(&piece(20, 1)), &[3], ROOMY));
         assert_eq!(table.len(), 1);
         assert_eq!(ids_of(&table, &piece(20, 1)), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn a_probe_reads_no_more_slots_than_its_count() {
+        use super::super::PROBE_SLOTS;
+        // Pieces with one first slot in 4,096 slots and in every smaller table:
+        // one run of taken slots that ends a slot short of the count.
+        let sharing = homed(4_096, &[(0, PROBE_SLOTS)]).remove(0);
+        let (stored, past) = sharing.split_at(PROBE_SLOTS - 1);
+        let mut table = WidePieceTable::new();
+        for (i, piece) in stored.iter().enumerate() {
+            assert!(table.insert(key(piece), &[i as u32], ROOMY));
+        }
+        assert_eq!(table.slots(), 4_096);
+        assert!(!table.insert(key(&past[0]), &[7], ROOMY));
+        assert_eq!(table.len(), PROBE_SLOTS - 1);
+        assert_eq!(ids_of(&table, &past[0]), None);
+        let last = stored.last().expect("stored pieces");
+        assert_eq!(ids_of(&table, last), Some(vec![PROBE_SLOTS as u32 - 2]));
+    }
+
+    #[test]
+    fn a_store_between_two_runs_counts_the_run_it_would_join() {
+        use super::super::PROBE_SLOTS;
+        // In 4,096 slots, two pairs of runs of taken slots, one empty slot
+        // between the runs of a pair, every run well short of the count: a
+        // store between the first pair would join a run of the count, one
+        // between the second pair a run a slot short of it.
+        let half = PROBE_SLOTS / 2;
+        let found = homed(
+            4_096,
+            &[
+                (0, half),
+                (half + 1, half - 1),
+                (2_048, half),
+                (2_048 + half + 1, half - 2),
+                (half, 1),
+                (2_048 + half, 1),
+            ],
+        );
+        let mut table = WidePieceTable::new();
+        for (i, piece) in found[..4].iter().flatten().enumerate() {
+            assert!(table.insert(key(piece), &[i as u32], ROOMY));
+        }
+        assert_eq!(table.slots(), 4_096);
+        let (joins, short_of) = (&found[4][0], &found[5][0]);
+        assert!(!table.insert(key(joins), &[7], ROOMY));
+        assert_eq!(ids_of(&table, joins), None);
+        assert!(table.insert(key(short_of), &[8], ROOMY));
+        assert_eq!(ids_of(&table, short_of), Some(vec![8]));
+        assert_eq!(table.len(), 2 * PROBE_SLOTS - 2);
+    }
+
+    #[test]
+    fn a_run_across_the_end_of_the_table_counts_its_slots_on_both_sides() {
+        use super::super::PROBE_SLOTS;
+        // A run a slot short of the count from `half` slots before the end of
+        // 4,096 slots, and a piece more of its first slot, whose probe runs
+        // past the end; then an empty last slot between a run up to it and a
+        // run from the first slot, which make the count with it.
+        let half = PROBE_SLOTS / 2;
+        let found = homed(
+            4_096,
+            &[
+                (4_096 - half, PROBE_SLOTS),
+                (4_096 - half + 1, half - 2),
+                (0, half + 1),
+                (4_095, 1),
+            ],
+        );
+        let (run, past) = found[0].split_at(PROBE_SLOTS - 1);
+        let mut behind = WidePieceTable::new();
+        for (i, piece) in run.iter().enumerate() {
+            assert!(behind.insert(key(piece), &[i as u32], ROOMY));
+        }
+        assert_eq!(behind.slots(), 4_096);
+        assert!(!behind.insert(key(&past[0]), &[7], ROOMY));
+        assert_eq!(ids_of(&behind, &past[0]), None);
+        let mut ahead = WidePieceTable::new();
+        for (i, piece) in found[1].iter().chain(&found[2]).enumerate() {
+            assert!(ahead.insert(key(piece), &[i as u32], ROOMY));
+        }
+        assert_eq!(ahead.slots(), 4_096);
+        assert!(!ahead.insert(key(&found[3][0]), &[7], ROOMY));
+        assert_eq!(ids_of(&ahead, &found[3][0]), None);
+        assert_eq!(behind.len() + ahead.len(), 2 * PROBE_SLOTS - 2);
+    }
+
+    #[test]
+    fn an_insert_that_grows_the_table_first_refuses_a_piece_past_the_count() {
+        use super::super::PROBE_SLOTS;
+        // At the fill bound of 4,096 slots: a run a slot short of the count
+        // from the first slot, of pieces that share it in 8,192 slots too,
+        // and past it runs of two with an empty slot between them (one run
+        // of five). The insert of a piece more of that slot grows the table.
+        let sharing = homed(8_192, &[(0, PROBE_SLOTS)]).remove(0);
+        let (run, past) = sharing.split_at(PROBE_SLOTS - 1);
+        let mut homes: Vec<(usize, usize)> = (0..1_024)
+            .flat_map(|i| [(1_024 + 3 * i, 1), (1_025 + 3 * i, 1)])
+            .collect();
+        homes.push((1_026, 1));
+        let alone = homed(4_096, &homes);
+        let mut table = WidePieceTable::new();
+        for (i, piece) in run.iter().chain(alone.iter().flatten()).enumerate() {
+            assert!(table.insert(key(piece), &[i as u32], ROOMY));
+        }
+        assert_eq!((table.slots(), table.len()), (4_096, 3_072));
+        assert!(!table.insert(key(&past[0]), &[7], ROOMY));
+        assert_eq!(table.slots(), 8_192);
+        assert_eq!(ids_of(&table, &past[0]), None);
+        for (i, piece) in run.iter().chain(alone.iter().flatten()).enumerate() {
+            assert_eq!(ids_of(&table, piece), Some(vec![i as u32]));
+        }
     }
 
     #[test]
