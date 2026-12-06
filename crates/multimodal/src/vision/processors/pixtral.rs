@@ -134,8 +134,9 @@ impl PixtralProcessor {
     /// one token: the image is sized to whole merged patches and counted by
     /// them, as the reference processor hands the merged patch to its image
     /// processor. A merged patch larger than a side of the box is refused:
-    /// the image is fitted into the box and cut into whole merged patches,
-    /// so the resized size stays bounded by the box.
+    /// the image is fitted into the box and each side rounded up to whole
+    /// merged patches, so a resized side stays under its bound plus one
+    /// merged patch, less than twice the box.
     pub(crate) fn with_patch_merge(mut self, merge: u32) -> Result<Self, TransformError> {
         let (max_height, max_width) = self.max_size;
         match self.patch_size.checked_mul(merge) {
