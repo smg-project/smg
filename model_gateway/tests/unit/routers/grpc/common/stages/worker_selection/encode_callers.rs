@@ -635,21 +635,21 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
 }
 
 /// The encoder, the prefill and the decode that four requests of `tenant`
-/// take, one after another, each of one item. Every request carries `own`
+/// take, one after another, each of one item. Every request carries `value`
 /// under the header `kept`, and a value of its own under `varied`.
 async fn placed_four(
     stage: &WorkerSelectionStage,
     registry: &Arc<WorkerRegistry>,
     tenant: &str,
-    (kept, own): (&'static str, &'static str),
+    (kept, value): (&'static str, &'static str),
     varied: &'static str,
 ) -> Vec<[String; 3]> {
     let mut placed = Vec::new();
     for turn in 0..4 {
         let mut ctx = encode_ctx(registry, Some(tenant), None, true);
         let mut headers = HeaderMap::new();
-        headers.insert(kept, HeaderValue::from_static(own));
-        let other = format!("{own}-{turn}");
+        headers.insert(kept, HeaderValue::from_static(value));
+        let other = format!("{value}-{turn}");
         headers.insert(varied, other.parse().expect("a header value"));
         ctx.input.headers = Some(headers);
         stage.execute(&mut ctx).await.expect("a placement");

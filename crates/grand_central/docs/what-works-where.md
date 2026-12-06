@@ -45,7 +45,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | [`match.labels`](policy-spec.md#the-workers-labels) | Yes | Yes | Yes | `holding_labels` |
 | [`override: allowed`](policy-spec.md#a-request-that-names-its-profile) | Yes | Yes | Yes | `naming_profiles` |
 | [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues) | Yes | Yes | Yes: it uses the id that a gateway issued | `issuing_session_ids` |
-| A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Not yet proved | Yes | `keying_by_binding` |
+| A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
 | A `routing_key` on a `pd-pair` or `epd` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
 | A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant or a header. Not yet proved by a prompt size or a priority | Yes | Yes |
 | A [shadow](policy-spec.md#a-shadow-profile) | Yes | Yes over gRPC, on a `single` binding and each side of a `pd-pair` binding at the pair's first decision. A later decode's shadow and an `epd` binding: not yet proved | Yes | Yes |
