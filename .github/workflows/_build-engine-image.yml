@@ -96,6 +96,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Free disk space for Docker layers
+        if: runner.environment == 'github-hosted'
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
 
       - name: Validate inputs
