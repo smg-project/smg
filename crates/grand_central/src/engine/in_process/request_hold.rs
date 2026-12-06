@@ -16,8 +16,8 @@ use std::{
 };
 
 use super::{
-    place::{Turn, Unplaced},
     request::Ticket,
+    unplaced::{Turn, Unplaced},
     InProcess,
 };
 use crate::tracking::lease::ReleaseReason;

@@ -393,7 +393,7 @@ pub struct PlaceRequest<'a> {
     /// to the prefills of a rule that takes no decode, the call answers
     /// the rule's own shed.
     ///
-    /// [`Unplaced::PrefillsFull`]: super::place::Unplaced::PrefillsFull
+    /// [`Unplaced::PrefillsFull`]: super::unplaced::Unplaced::PrefillsFull
     pub budget_micros: u32,
     /// Whether the request's host asks it again at one [`Self::attempt`]
     /// with no [`Self::ticket`], as behind a wait of its own for a
@@ -624,7 +624,7 @@ pub struct PlaceRequest<'a> {
     /// ([`RequestHold::stated`](super::request_hold::RequestHold::stated)).
     ///
     /// [`InProcess::turn`]: super::InProcess::turn
-    /// [`Unplaced::Held`]: super::place::Unplaced::Held
+    /// [`Unplaced::Held`]: super::unplaced::Unplaced::Held
     pub ticket: Option<Ticket>,
     /// The cell the host lends for the amount that a limit's refusal of
     /// the request's placing call names ([`Self::refusal_amount`]). The
@@ -690,8 +690,8 @@ impl<'a> PlaceRequest<'a> {
     /// amount its message states (`Shed.amount`): `None` under a controller
     /// older than that field.
     ///
-    /// [`Unplaced::refusal`]: super::place::Unplaced::refusal
-    /// [`Refusal::Limit`]: super::place::Refusal::Limit
+    /// [`Unplaced::refusal`]: super::unplaced::Unplaced::refusal
+    /// [`Refusal::Limit`]: super::unplaced::Refusal::Limit
     #[must_use]
     pub fn refusal_amount(&self) -> Option<LimitAmount> {
         self.refusal_amount_kept.and_then(Cell::get)
@@ -725,7 +725,7 @@ impl<'a> PlaceRequest<'a> {
 ///
 /// [`InProcess::turn`]: super::InProcess::turn
 /// [`InProcess::give_up`]: super::InProcess::give_up
-/// [`Unplaced::Held`]: super::place::Unplaced::Held
+/// [`Unplaced::Held`]: super::unplaced::Unplaced::Held
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Ticket {

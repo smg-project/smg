@@ -66,7 +66,7 @@ use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
 use tracing::info;
 
-use super::{document::InForce, place::Turn, InProcess};
+use super::{document::InForce, unplaced::Turn, InProcess};
 #[cfg(feature = "follower")]
 use crate::tracking::lease::ReleaseReason;
 use crate::{

@@ -12,7 +12,7 @@ use crate::{
             admission::booked::tests::charged,
             limits::{Answer, TENANTS},
         },
-        in_process::place::Unplaced,
+        in_process::unplaced::Unplaced,
         records::worker_id,
     },
     tracking::{
