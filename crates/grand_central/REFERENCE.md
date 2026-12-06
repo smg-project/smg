@@ -236,7 +236,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   An SMG gateway says both, with its priority scheduler on or off.
 
 - A `sent.` term on a load limit of the encoders' pool.
-  Under a controller, a limit that counts a response's tokens, and a limit's budget of one kind of token.
+  Under a controller, a limit that counts the response's tokens of a `pd-pair` or an `epd` request, and a limit's budget of one kind of token.
   In an admission that an `epd` binding names, a limit's budget of one kind of token: a request with an item to encode is not trued up yet.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states load limits, rate limits or both.
@@ -264,7 +264,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   It counts each limit's whole amount, once for every gateway, and reads no `share`.
   A gateway under it still counts what it decides alone, by its `share`.
   A limit of tokens counts a response's tokens where a host decides the request in its own process: the request's end settles them, with the prompt's true count.
-  No limit counts the response of a request that the standalone service decides yet.
+  The standalone service settles them for a single request that it decides, at the end that the request's gateway reports of its lease.
+  No limit counts the response of a `pd-pair` or an `epd` request that the standalone service decides yet.
   A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service refuses it.
   Every host refuses it in an admission that an `epd` binding names.
   A document lists an admission's limits under `rate_limits`, and each is checked for its shape.

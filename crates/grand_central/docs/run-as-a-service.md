@@ -252,7 +252,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | What | Today |
 |---|---|
 | Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
-| Count a response's tokens in a rate limit | The controller charges a request its prompt alone. A gateway also counts the answer's tokens where its route reports them, but only for a request that it decides by itself. |
+| Count a prefill-decode pair's or an encode request's response in a rate limit | The controller charges each its prompt alone. It counts the answer's tokens of a single request, and a gateway those of a request that it decides by itself. |
 | Limit one kind of token | The controller refuses a spec that sets such a budget in an admission that is on. A gateway that runs with no controller keeps one. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |

@@ -16,7 +16,10 @@ use crate::{
     engine::{
         decision::Decision,
         decision_slot::DecisionSlot,
-        framework::{admission::booked::Key, release, Issuing, Stood},
+        framework::{
+            admission::{booked::Key, Admitted},
+            release, Engine, Issuing, Stood,
+        },
         lease_events::{self, Hearers},
         view::WorkerId,
     },
@@ -209,6 +212,12 @@ pub(crate) fn issuing<'a>(world: &'a StoreSnapshot, lease: &Lease) -> Option<Sto
 /// document whose admission states a load limit: under any other, no
 /// completion reads a state.
 ///
+/// Two parts of a word are no stage's. A booking on an admission's load limits
+/// ends behind the word ([`Unbooks`]). Under a document that states a
+/// limit of tokens, the limits take the end and the release of a single's
+/// lease ([`Settles`]): a good end trues the request's charge up. A pair's
+/// lease keeps no word of a charge here, and no end trues a pair up.
+///
 /// [`PickRecord::untaken`]: crate::store::PickRecord
 fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(WorkerId, u16) -> bool) {
     if let Some(at) = found.filed_again_by(said) {
@@ -241,13 +250,23 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         end_released(world, found, &said);
     }
     if found.decode.is_none() {
-        let _ends = booked.then(|| Unbooks(world, lease, lease_events::FIRST_POOL));
+        // A single's end and its release are the limits' too, under a
+        // document that states a limit of tokens: what they keep of the
+        // request's charge ends behind the word, at the same drop. So the
+        // value is made for such a word whether or not its request booked.
+        let settles = Settles::of(hearers.sends, said);
+        let pools = if booked { lease_events::FIRST_POOL } else { 0 };
+        let ends = booked || settles.is_some();
+        let _ends = ends.then(|| Unbooks(world, lease, pools, settles));
         found.with_held_single(said, |held| lease_events::single(&hearers, held, said));
         return;
     }
     // The decode side is read behind the test, as the file found it ahead
     // of the word: a lease whose request booked nothing reads none of it.
-    let _ends = booked.then(|| Unbooks(world, lease, ended_by(said, found.decode.as_ref())));
+    let _ends = booked.then(|| {
+        let pools = ended_by(said, found.decode.as_ref());
+        Unbooks(world, lease, pools, None)
+    });
     let micros = |at| world.micros(at);
     found.with_held_pair(said, |held, said| {
         lease_events::pair(&hearers, held, said, micros);
@@ -276,18 +295,96 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// booking there: that document's load limits went with it, and a later
 /// document's never held the part.
 ///
+/// The limits' part of a single's end or release rides the same value
+/// ([`Settles`]), under a document that states a limit of tokens: the
+/// word of the request's charge ends at this drop too, behind the
+/// booking. The teller makes the value for such a word whether or not
+/// the request booked, and a value made for the limits alone names no
+/// pool. So one value's test stands on the road of a lease that keeps
+/// neither.
+///
 /// [`PickRecord::booked`]: crate::store::PickRecord
-struct Unbooks<'a>(&'a StoreSnapshot, LeaseId, u8);
+struct Unbooks<'a>(&'a StoreSnapshot, LeaseId, u8, Option<Settles<'a>>);
 
 impl Drop for Unbooks<'_> {
-    /// Cold and out of line: a lease whose request booked nothing makes
-    /// no such value.
+    /// Cold and out of line: a lease whose request booked nothing, and
+    /// whose document trues nothing up, makes no such value.
     #[cold]
     #[inline(never)]
     fn drop(&mut self) {
-        let (world, lease, pools) = (self.0, self.1, self.2);
-        if let Some(admitted) = world.spec().engine().admitted() {
-            admitted.unbook(Key::Lease(lease.0), pools);
+        let (world, lease, pools, settles) = (self.0, self.1, self.2, self.3);
+        let key = Key::Lease(lease.0);
+        // A value made for the limits alone names no pool: its lease
+        // keeps no booking to end.
+        if pools != 0 || settles.is_none() {
+            if let Some(admitted) = world.spec().engine().admitted() {
+                admitted.unbook(key, pools);
+            }
+        }
+        if let Some(settles) = settles {
+            settles.end(world, key);
+        }
+    }
+}
+
+/// The limits' part of an end or a release of a single's lease, under a
+/// document that states a limit of tokens: the word of the request's
+/// charge, which a controller keeps under the lease's number from the
+/// filing on ([`Admitted::charged`]), ends behind the word. The teller
+/// hands it to the value that ends the lease's booking ([`Unbooks`]), so
+/// one drop takes both parts, and a stage's call that unwinds the telling
+/// ends the word all the same.
+///
+/// A good end trues the limits up by the two counts that its frame
+/// states, at a read of the engine's clock
+/// ([`Admitted::settled_under`]). An end that failed and a release end
+/// the word untrued, and the request keeps its charge
+/// ([`Admitted::given_up_under`]). A dispatch has no such part: the word
+/// stands until the lease's end or its release.
+///
+/// The engine in force is asked, as for a booking. A lease of an earlier
+/// document keeps no word there, so its end trues nothing up: that
+/// document's words went with it. A lease that its dispatch files again
+/// behind its deadline's end is not trued up either: the release that
+/// its deadline gave it took the word.
+///
+/// A document that states no limit of tokens has no such part. Each word
+/// of a single's lease that booked nothing pays the test of that under it
+/// ([`Admitted::trues_up`]): one test where the document turns no
+/// admission on, and two where one is on.
+#[derive(Clone, Copy)]
+struct Settles<'a> {
+    /// What the engine in force keeps of its admissions.
+    admitted: &'a Admitted,
+    /// The word told: an end, or a release.
+    said: Said,
+}
+
+impl<'a> Settles<'a> {
+    /// The limits' part of `said`, a word of a single's lease, where
+    /// `engine` is the engine in force. `None` for a dispatch, and under
+    /// a document that states no limit of tokens.
+    #[inline]
+    fn of(engine: &'a Engine, said: Said) -> Option<Self> {
+        // The document's word first: under a document that turns no
+        // admission on, a word of any kind pays this one test.
+        let admitted: &Admitted = engine.admitted().filter(|on| on.trues_up())?;
+        if matches!(said, Said::Dispatched(..)) {
+            return None;
+        }
+        Some(Self { admitted, said })
+    }
+
+    /// Ends the word kept under `key`, the lease's number, by the word
+    /// told. `world` lends the engine's clock for a true-up.
+    fn end(self, world: &StoreSnapshot, key: Key) {
+        match self.said {
+            Said::Completed(outcome) => {
+                let clock = || world.front().clock().micros(Instant::now());
+                self.admitted.settled_under(key, &outcome, clock);
+            }
+            Said::Released(..) => self.admitted.given_up_under(key),
+            Said::Dispatched(..) => {}
         }
     }
 }

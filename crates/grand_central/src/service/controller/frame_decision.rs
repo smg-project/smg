@@ -103,6 +103,7 @@ use crate::{
         explain::shadow::Shadowed,
         framework::{admission::booked::Key, release, EncodeItems, EncodePlaced, Engine},
         in_process::{
+            self,
             named_worker::{self, Reached, ReachedPair},
             Asker, Loaded, WorkerLists,
         },
@@ -1616,6 +1617,15 @@ fn record_of(
 /// ([`lease_events::stages_hear`]). No stage hears its issue, and the store
 /// reads the word where it tells the lease's dispatch.
 ///
+/// What the decision left for its filing stands under the lease's number
+/// from the filing on ([`refiled`]): the booking of a request that an
+/// admission holds, which the decision kept under the request's seed, and
+/// under a document that states a limit of tokens the word of its charge,
+/// which waited with the deciding thread. Such a document asks every pick
+/// for a word. A pick that booked nothing under any other document pays
+/// the test of that alone: one test where the document turns no admission
+/// on, and two where one is on.
+///
 /// A decision is tested and filed under the world it took: a pick that
 /// world lists is filed with no further test, whatever a leave wrote
 /// since, and its lease ends as any lease ends.
@@ -1656,12 +1666,19 @@ pub(crate) fn issue(
     };
     // A request that booked its part on an admission's load limits keeps the
     // booking under its seed until its lease is filed ([`rebooked`]).
+    // Under a document that states a limit of tokens, the word of a
+    // request's charge waits with this thread until then ([`refiled`]).
+    // No word of a pick says that a limit charged its request: under such
+    // a document every pick is asked for one. The document's word is read
+    // where the store tells the lease, and at a refusal: a pick that
+    // booked nothing keeps no byte for it.
     let booked = pick.targets.booked();
+    let keeps = || booked || stages.admitted().is_some_and(|on| on.trues_up());
     let told = |lease: &Lease| {
-        if booked {
+        if keeps() {
             // Ahead of every stage: one whose call unwinds below leaves
-            // the booking where the lease's words end it.
-            rebooked(stages, pick.trace.seed, Some(lease));
+            // the booking and the word where the lease's words end them.
+            refiled(stages, booked, pick.trace.seed, Some(lease));
         }
         if hears {
             stages.on_decision_issued(lease, decision);
@@ -1685,12 +1702,67 @@ pub(crate) fn issue(
             store.issue_keyed(record, told)
         }
     });
-    if booked && filed.is_err() {
-        rebooked(stages, pick.trace.seed, None);
+    if filed.is_err() && keeps() {
+        refiled(stages, booked, pick.trace.seed, None);
     }
     let lease = filed?;
     front.count_shadow(said);
     Ok(Some(lease))
+}
+
+/// At the filing of a single request's pick that keeps something for it: a
+/// booking on an admission's load limits, where `booked`, and under a
+/// document that states a rate limit of tokens the word of what the rate
+/// limits charged the request.
+///
+/// The booking moves as behind any booked pick ([`rebooked`]). The word
+/// waited with the thread that decided the request, this one, and under
+/// no key ([`in_process::take_unfiled`]): a request's seed is its
+/// gateway's to state, and two requests of one seed, decided on two
+/// threads, would meet under it. It is taken here, once, whether or not a
+/// lease stands. The engine keeps it under the number of the lease
+/// `filed` from here
+/// ([`Admitted::charged`](crate::engine::framework::admission::Admitted::charged)):
+/// the end that the file tells of that lease trues the limits up by it,
+/// and a release takes it untrued ([`lease_words`]). The word of a pick
+/// that is filed no lease ends here: its request keeps its charge.
+///
+/// So the thread holds no word behind a filing, and a pick whose decision
+/// left none finds none. A frame that faults ahead of its filing leaves
+/// none either: its deciding thread takes the word where it counts the
+/// fault ([`faulted`]).
+///
+/// The file tells the lease here first, ahead of its stages. So a stage's
+/// call that unwinds the filing leaves the word under a lease on file,
+/// and that lease's release ends it.
+///
+/// Out of line and cold: a pick that keeps neither holds no part of it.
+///
+/// [`lease_words`]: super::lease_words
+#[cold]
+#[inline(never)]
+fn refiled(stages: &Engine, booked: bool, seed: u64, filed: Option<&Lease>) {
+    if booked {
+        rebooked(stages, seed, filed);
+    }
+    let Some(admitted) = stages.admitted().filter(|on| on.trues_up()) else {
+        return;
+    };
+    let word = in_process::take_unfiled();
+    if let Some(lease) = filed {
+        admitted.charged(Key::Lease(lease.id.0), word);
+    }
+}
+
+/// What a deciding thread says of a frame whose handling faulted: the
+/// word of a charge that the frame's decision left with the thread ends
+/// here, untrued ([`in_process::take_unfiled`]). The frame's filing may
+/// not have run, and no filing of a later frame may find the word. Its
+/// request keeps its charge, as a pick that is filed no lease does
+/// ([`refiled`]).
+#[cold]
+pub(crate) fn faulted() {
+    in_process::take_unfiled();
 }
 
 /// At the filing of a pick whose request booked its part on an

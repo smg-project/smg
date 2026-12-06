@@ -58,6 +58,10 @@ mod by_canary;
 mod document;
 pub(super) mod encode;
 mod hold;
+// The word of a charge that waits with a deciding thread, for a
+// controller's filing and its count of a fault.
+#[cfg(feature = "controller")]
+pub(crate) use hold::take_unfiled;
 pub(crate) use hold::Asker;
 #[cfg(feature = "controller")]
 pub(crate) use tickets::Turned;

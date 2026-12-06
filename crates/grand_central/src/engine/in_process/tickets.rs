@@ -1219,16 +1219,35 @@ impl Tickets {
         model: &str,
         pools: u8,
     ) -> bool {
+        self.own_under(id, gateway, admission, model, pools)
+            .is_some()
+    }
+
+    /// [`Self::own_for`], answered by the number of the document that
+    /// issued the ticket ([`Rooms::number`]): the limits of that document
+    /// charged its request. The limits' step that keeps the word of a
+    /// charge asks it of a ticket that a controller's word of the ask
+    /// states, as it asks [`Self::turned_under`] of a ticket that the
+    /// engine's own call carried. A turn under the document that issued
+    /// the ticket is trued up both ways, and a turn behind a pushed
+    /// document takes alone.
+    pub(crate) fn own_under(
+        &self,
+        id: u64,
+        gateway: GatewayId,
+        admission: &str,
+        model: &str,
+        pools: u8,
+    ) -> Option<u64> {
         let file = self.file.lock();
-        file.tickets.get(&id).is_some_and(|ticket| {
-            let plan = *ticket.model == *model && ticket.pools == pools;
-            let stands = match ticket.stands {
-                Stands::Turned(..) => true,
-                Stands::Waiting => *ticket.admission == *admission,
-                Stands::Closed => false,
-            };
-            ticket.gateway == gateway && plan && stands
-        })
+        let ticket = file.tickets.get(&id)?;
+        let plan = *ticket.model == *model && ticket.pools == pools;
+        let stands = match ticket.stands {
+            Stands::Turned(..) => true,
+            Stands::Waiting => *ticket.admission == *admission,
+            Stands::Closed => false,
+        };
+        (ticket.gateway == gateway && plan && stands).then_some(ticket.under)
     }
 
     /// The count that ticket `id` keeps of its request's first call

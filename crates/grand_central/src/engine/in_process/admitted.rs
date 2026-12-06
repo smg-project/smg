@@ -70,9 +70,20 @@
 //! a lease told apart issues its side. So a document that states no limit
 //! of tokens runs the functions it ran, and that one test at each of
 //! those places. A request of a document that turns no admission on
-//! reaches none of them. An ask that a controller decides takes none of
-//! these roads: the limits charge it as under any other document
-//! ([`charge`]), and no end trues it up.
+//! reaches none of them.
+//!
+//! **Under a controller.** A single request that a controller decides
+//! takes the single request's road too, with its asker's word
+//! ([`signals::decide`](super::signals::decide)): the limits' step keeps
+//! the word of its charge under no key. The word waits with the thread
+//! that decides the request, and that thread's filing keeps it under the
+//! lease that it files. No request's word waits under a seed. The file
+//! tells that lease's words by its number, and the lease's good end
+//! settles the limits there
+//! ([`Admitted::settled_under`](crate::engine::framework::admission::Admitted::settled_under)).
+//! A pair's ask and an encode request's that a controller decides take
+//! none of these roads: the limits charge each as under any other
+//! document ([`charge`]), and no end trues it up.
 //!
 //! **A list's word.** The load limits of an admission and a model are one
 //! value of the document's engine, which outlives every list. A list keeps
@@ -520,7 +531,8 @@ pub(super) fn pair_keeping(
         return Ok(Charged::NONE);
     };
     let (stated, pools) = (super::place::body_tokens(late), FIRST | DECODES);
-    let word = charge_keeping(own, facts, stated, pools, late, now)?;
+    // A pair that its entry leases is a host's own: no asker's word.
+    let word = charge_keeping(own, facts, stated, pools, late, None, now)?;
     if first_ask(late) {
         let _judged = judge(own, facts, &sides, loads, now);
     }
@@ -697,6 +709,15 @@ pub(super) fn charge(
 /// caller takes it by the road of a document that states no limit of
 /// tokens.
 ///
+/// **An ask that a controller decides.** `asker` is what a controller
+/// says of the ask ([`Asker`]), and a host's own request hands none. The
+/// ask states its ticket by the asker's word, as [`charge`] reads it. A
+/// ticket that is the request's own charged its request when it was taken
+/// ([`Tickets::own_under`]): its ask takes the word made again, which
+/// gives back under the document that issued the ticket. A controller's
+/// entry hands no call's request, so each of its asks is a first ask but
+/// for a retry.
+///
 /// Out of line: a document that states no limit of tokens calls it
 /// nowhere.
 ///
@@ -706,6 +727,7 @@ pub(super) fn charge(
 ///
 /// [`Tickets::turned_under`]: super::tickets::Tickets::turned_under
 /// [`Admitted::kept_of`]: crate::engine::framework::admission::Admitted::kept_of
+/// [`Tickets::own_under`]: super::tickets::Tickets::own_under
 #[inline(never)]
 #[expect(
     clippy::result_large_err,
@@ -717,14 +739,16 @@ pub(super) fn charge_keeping(
     body_tokens: u32,
     pools: u8,
     late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
     now: Instant,
 ) -> Result<Charged, Decision> {
     let engine = own.document.spec.engine();
     let listed = engine.admitted().and_then(|admitted| {
         let at = engine.binding_position_of(facts, facts.phase)?;
-        admitted.kept_of(at)
+        let (list, enforces, place) = admitted.kept_of(at)?;
+        Some((admitted, at, list, enforces, place))
     });
-    let Some((list, enforces, place)) = listed else {
+    let Some((admitted, at, list, enforces, place)) = listed else {
         return Ok(Charged::NONE);
     };
     let tenant = facts.tenant.hash;
@@ -745,14 +769,25 @@ pub(super) fn charge_keeping(
         let gives = facts.attempt == 0 && late.is_some_and(Made::arrived);
         return Ok(if placed { again(gives) } else { Charged::NONE });
     }
-    if let Some(ticket) = late.and_then(Made::ticket) {
-        // The ticket's own turn: its request was charged when it took the
-        // ticket, by the limits of the document that issued it. Any other
-        // ticket leaves its request a new arrival.
-        let issued = own.tickets.turned_under(ticket.id, facts.model, pools);
-        if let Some(under) = issued {
-            return Ok(again(under == Rooms::number(own.document)));
+    // The request's own ticket: its request was charged when it took the
+    // ticket, by the limits of the document that issued it. Any other
+    // ticket leaves its request a new arrival.
+    let issued = match asker {
+        // A controller's word of the ask: the ticket its gateway states,
+        // at its turn and while it still waits, as the hold answers it.
+        Some(asker) => asker.ticket.and_then(|id| {
+            let (.., named) = admitted.limited_of(at)?;
+            let (tickets, model) = (&own.tickets, facts.model);
+            tickets.own_under(id, asker.gateway, named, model, pools)
+        }),
+        // The engine's own call: the turn of the ticket it carried.
+        None => {
+            let carried = late.and_then(Made::ticket);
+            carried.and_then(|ticket| own.tickets.turned_under(ticket.id, facts.model, pools))
         }
+    };
+    if let Some(under) = issued {
+        return Ok(again(under == Rooms::number(own.document)));
     }
     let now_micros = own.clock.micros(now);
     let no_room = match place {

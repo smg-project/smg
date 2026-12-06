@@ -348,8 +348,9 @@ pub(in crate::engine) struct InForce {
     /// tokens
     /// ([`Admitted::trues_up`](crate::engine::framework::admission::Admitted::trues_up)),
     /// read once, here. Such a document keeps what such a limit charged a
-    /// request until its lease's end, in a host's own process, and a
-    /// request that one charged takes a road of its own for it. A request
+    /// request until its lease's end, in a host's own process and for a
+    /// single request that a controller decides, and a request that one
+    /// charged takes a road of its own for it. A request
     /// that none charged keeps the road of a document that states no
     /// limit of tokens: its binding names no admission, or one whose
     /// limits count no token. A made single request tests the word in its

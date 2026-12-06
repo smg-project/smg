@@ -105,7 +105,8 @@ A limit `by: admission` still bounds them all.
 
 A budget of tokens charges a request's prompt the first time a worker is sought for it.
 A gateway that decides by itself corrects the charge when the request succeeds: it adds the answer's tokens and uses the prompt's true count, where the end states them.
-A request that a controller decides is charged its prompt alone: its output is not charged yet.
+A controller corrects a single request's charge the same way, when the gateway reports the request's end.
+A prefill-decode pair or an encode request that a controller decides is charged its prompt alone: its output is not charged yet.
 [The rate limit's design](rate-limit.md#build-order) lists what is built and what is not.
 
 Some requests are never given tokens back by that correction, and still pay what they used beyond their stated size.
