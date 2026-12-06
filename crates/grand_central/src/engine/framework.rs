@@ -1749,7 +1749,9 @@ struct Buffers {
     /// The rows as they read with no doubt, for a pass that lifts the
     /// liveness veto over rows that carry one: the all-vetoed rule's
     /// ([`vetoed::emptied`]) and the pair default's ([`vetoed::paired`]).
-    /// The first such pass sizes it, and no other decision writes it.
+    /// The first such pass sizes it, and no other decision writes it: one
+    /// operation writes the rows, lends them and puts the buffer back
+    /// ([`Self::with_undoubted`]).
     undoubted: Vec<Candidate>,
     /// The veto lifted for the rows a pass kept: the mark of its pick's
     /// trace ([`vetoed::steered`]). The all-vetoed rule writes it where it
@@ -1792,7 +1794,7 @@ struct Buffers {
 /// pass reads the word for the very rows it was said of and for no other
 /// ([`Self::of`]). The default says nothing of any rows.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct WholeRows {
+struct WholeRows {
     /// Where the rows stand and how many they are.
     at: usize,
     len: usize,
@@ -1804,12 +1806,20 @@ pub(crate) struct WholeRows {
 impl WholeRows {
     /// The word of `rows` as their front wrote them, with the list's `key`.
     #[cfg(feature = "in-process")]
-    pub(crate) fn said(rows: &[Candidate], key: u64) -> Self {
+    fn said(rows: &[Candidate], key: u64) -> Self {
         Self {
             at: rows.as_ptr().addr(),
             len: rows.len(),
             key,
         }
+    }
+
+    /// Takes the word back by its count alone: a word of no rows is read
+    /// for no slice ([`Self::of`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn take_back(&mut self) {
+        self.len = 0;
     }
 
     /// The word, where it was said of `candidates`: the very slice, by its
@@ -1856,6 +1866,38 @@ impl Buffers {
     #[inline(always)]
     fn set_unread(&mut self, unread: bool) {
         self.unread = unread;
+    }
+
+    /// Takes what a front says of the rows it wrote whole, `rows` and their
+    /// list's `key`, for the decisions it asks over them with these buffers
+    /// ([`Scratch::whole`]). [`Self::whole_of`] reads the word.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn say_whole(&mut self, rows: &[Candidate], key: u64) {
+        self.whole = WholeRows::said(rows, key);
+    }
+
+    /// Takes the word of whole rows back ([`Scratch::no_whole`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn no_whole(&mut self) {
+        self.whole.take_back();
+    }
+
+    /// The word a front said of the rows it wrote whole, where it was said
+    /// of `candidates` ([`WholeRows::of`]).
+    #[inline(always)]
+    fn whole_of(&self, candidates: &[Candidate]) -> Option<WholeRows> {
+        self.whole.of(candidates)
+    }
+
+    /// Takes the places a decode's number counts, as the scratch states
+    /// them ([`Scratch::count_among`]): `places` stand as they are stated,
+    /// and the list held before leaves. [`Self::name_row`] reads them.
+    #[cfg(any(test, feature = "in-process"))]
+    fn count_among(&mut self, places: &[u32]) {
+        self.counted.clear();
+        self.counted.extend_from_slice(places);
     }
 
     /// Whether no row is kept.
@@ -2152,6 +2194,15 @@ impl Buffers {
         (asked, &self.stage)
     }
 
+    /// The one row a decision by rank left in front, where it left one
+    /// ([`Self::combine_ranked`], which says how many): the first of the
+    /// list in the soft filter's backup. No sum is read for it: one row is
+    /// handed to no picker.
+    #[inline(always)]
+    fn one_in_front(&self) -> u32 {
+        self.before_soft[0]
+    }
+
     /// A score of zero for every row kept: the scores of a pick under no
     /// scorer, and the ground one scorer writes over ([`Self::score_by`]).
     #[inline(always)]
@@ -2240,8 +2291,7 @@ impl Scratch {
     /// its decode by a number, and so pays one copy of the list there.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn count_among(&mut self, places: &[u32]) {
-        self.decode.counted.clear();
-        self.decode.counted.extend_from_slice(places);
+        self.decode.count_among(places);
     }
 
     /// States whether nobody reads the best rows of a trace made with this
@@ -2278,17 +2328,18 @@ impl Scratch {
     }
 
     /// States what a front wrote of the rows it hands this scratch's
-    /// decisions from here on ([`WholeRows`]): a single request's rows,
-    /// written whole. The word stands until it is stated again, and the
-    /// borrow of a thread's buffers takes it back where it begins
-    /// ([`Self::no_whole`]), as it does [`Self::unread`]'s. Nothing takes
-    /// it back behind the front's decisions: between two borrows it
-    /// stands unread, as the scratch a front states it to is the calling
-    /// thread's, which that borrow alone hands out.
+    /// decisions from here on ([`WholeRows`]): a single request's `rows`,
+    /// written whole, and the `key` their list made of them once. The word
+    /// stands until it is stated again, and the borrow of a thread's
+    /// buffers takes it back where it begins ([`Self::no_whole`]), as it
+    /// does [`Self::unread`]'s. Nothing takes it back behind the front's
+    /// decisions: between two borrows it stands unread, as the scratch a
+    /// front states it to is the calling thread's, which that borrow alone
+    /// hands out.
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(crate) fn whole(&mut self, rows: WholeRows) {
-        self.single.whole = rows;
+    pub(crate) fn whole(&mut self, rows: &[Candidate], key: u64) {
+        self.single.say_whole(rows, key);
     }
 
     /// States, a side of a pair, whether a pick made with this scratch
@@ -2335,7 +2386,7 @@ impl Scratch {
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn no_whole(&mut self) {
-        self.single.whole.len = 0;
+        self.single.no_whole();
     }
 
     /// The list the last pair's decision or encode decision made with
@@ -2976,7 +3027,7 @@ fn rank_survivors(
         );
     } else if few == 1 {
         // One row in front is the decision: no picker orders one row.
-        let row = buf.before_soft[0];
+        let row = buf.one_in_front();
         targets.push(target_of(&candidates[row as usize]));
     } else {
         // The rows in front are the targets: the picker compares them
@@ -4691,8 +4742,7 @@ fn whole_pass(
             // states one under a document without the rotation, whose
             // pass pays that one test.
             let turned = buf
-                .whole
-                .of(candidates)
+                .whole_of(candidates)
                 .filter(|_| engine.set_turns[at] && buf.kept.len() == candidates.len());
             if let Some(whole) = turned {
                 return turn_whole(profile, index, facts, pool, candidates, buf, whole.key);

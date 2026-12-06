@@ -96,7 +96,7 @@ pub use self::single::decide;
 pub(crate) use self::single::{decide_by_canary, decide_by_request, decide_retried, pick_drawn};
 use super::{
     demands::{DemandFacts, Demands, UnmetDemand},
-    framework::{Engine, Scratch, WholeRows},
+    framework::{Engine, Scratch},
     view::{
         Candidate, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
         SignalSource, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
@@ -943,7 +943,7 @@ pub struct PoolRecords {
     no_draw_before: AtomicU64,
     /// The key of the list's rows in their order, as a rotation keys the
     /// rows a pass kept: made once, here, and said to the engine's scratch
-    /// with the rows a decision wrote whole ([`Self::whole_rows`]).
+    /// with the rows a decision wrote whole ([`Self::say_whole`]).
     whole_key: u64,
     /// Each worker's own state, by position, as its object handed it when
     /// the list was made ([`Worker::runtime_state`]): a handle, and no
@@ -1513,13 +1513,13 @@ impl PoolRecords {
         }
     }
 
-    /// What the list says to the engine's scratch of `rows`, its rows as one
-    /// decision wrote them whole ([`Self::write_over`]): where they stand,
-    /// how many they are and the list's key. The one place a front makes
-    /// the word.
+    /// States to the engine's `scratch` what the list says of `rows`, its
+    /// rows as one decision wrote them whole ([`Self::write_over`]): the
+    /// rows and the list's key ([`Scratch::whole`]). The one place a front
+    /// states the word.
     #[inline]
-    fn whole_rows(&self, rows: &[Candidate]) -> WholeRows {
-        WholeRows::said(rows, self.whole_key)
+    fn say_whole(&self, rows: &[Candidate], scratch: &mut Scratch) {
+        scratch.whole(rows, self.whole_key);
     }
 
     /// Every worker's record for one decision, written into `rows` in the

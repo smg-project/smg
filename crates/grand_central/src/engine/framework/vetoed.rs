@@ -516,15 +516,13 @@ fn doubted(
     };
     let pass = lifted_cx(cx, set.vetoed == AllVetoed::Steer, true);
     let stage = if own {
-        let mut rows = std::mem::take(&mut buf.undoubted);
-        undoubted(set.candidates, &mut rows);
-        let lifted = Set {
-            candidates: &rows,
-            ..set.shedding()
-        };
-        let stage = filter(profile, &whole, &pass, buf, lifted);
-        buf.undoubted = rows;
-        stage
+        buf.with_undoubted(set.candidates, |buf, rows| {
+            let lifted = Set {
+                candidates: rows,
+                ..set.shedding()
+            };
+            filter(profile, &whole, &pass, buf, lifted)
+        })
     } else {
         filter(profile, &whole, &pass, buf, set.shedding())
     };
@@ -560,6 +558,26 @@ fn lifted_cx<'a>(cx: &Constraints<'a>, steers: bool, doubt: bool) -> Constraints
 fn undoubted(candidates: &[Candidate], rows: &mut Vec<Candidate>) {
     rows.clear();
     rows.extend(candidates.iter().map(with_no_doubt));
+}
+
+impl Buffers {
+    /// `pass`, lent these buffers and the rows of `candidates` as they read
+    /// with no doubt ([`undoubted`]): what it answers comes back. The rows
+    /// are written into the buffer these buffers keep for them, which is
+    /// taken out for the pass and put back behind it. So the pass writes
+    /// every other buffer freely, and the next such pass finds the room
+    /// this one sized.
+    fn with_undoubted<R>(
+        &mut self,
+        candidates: &[Candidate],
+        pass: impl FnOnce(&mut Self, &[Candidate]) -> R,
+    ) -> R {
+        let mut rows = std::mem::take(&mut self.undoubted);
+        undoubted(candidates, &mut rows);
+        let answer = pass(self, &rows);
+        self.undoubted = rows;
+        answer
+    }
 }
 
 /// A row as it reads with no doubt: its stalled bit cleared where its
@@ -909,15 +927,16 @@ impl<'a> Half<'a> {
         let pass = lifted_cx(self.cx, steers, doubt);
         // The rows are written again only where one carries a doubt.
         let own = doubt && self.rows.iter().any(|row| row.health.stalled);
-        let mut rows = std::mem::take(&mut buf.undoubted);
+        let keep = |buf: &mut Buffers, read: &[Candidate]| {
+            buf.keep_none();
+            buf.open(read.len(), self.cx);
+            buf.retain(|at| self.stands(&read[at as usize], &pass));
+        };
         if own {
-            undoubted(self.rows, &mut rows);
+            buf.with_undoubted(self.rows, keep);
+        } else {
+            keep(buf, self.rows);
         }
-        let read = if own { &rows[..] } else { self.rows };
-        buf.keep_none();
-        buf.open(read.len(), self.cx);
-        buf.retain(|at| self.stands(&read[at as usize], &pass));
-        buf.undoubted = rows;
         buf.lifted = lifted;
     }
 

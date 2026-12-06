@@ -218,8 +218,18 @@ impl ByModel {
     /// The table of an engine whose document states a request field: no
     /// place of a binding stands in it, so every lookup misses it, and
     /// `asked` says what each binding asks of a request, in the document's
-    /// order.
-    fn asking(asked: Box<[RequestMatch]>) -> Self {
+    /// order. `decode_rings` holds the decode profile of each pair binding
+    /// where that profile reads a ring, at the binding's place, and is
+    /// empty where no such profile reads one. `bands` are the tenants'
+    /// highest bands, where the document states them: a binding's match
+    /// reads a request's band as cut to its tenant's.
+    fn asking(
+        asked: Box<[RequestMatch]>,
+        decode_rings: Box<[Option<u16>]>,
+        #[cfg(feature = "in-process")] bands: Option<
+            std::sync::Arc<super::tenant_bands::TenantBands>,
+        >,
+    ) -> Self {
         let estimated = asked.iter().any(|asks| asks.uncached.is_some());
         Self {
             walk: if estimated {
@@ -228,10 +238,44 @@ impl ByModel {
                 Self::walked::<false>
             },
             asked,
+            decode_rings,
             #[cfg(feature = "in-process")]
             decode_by_first: true,
+            #[cfg(feature = "in-process")]
+            bands,
             ..Self::over(&[])
         }
+    }
+
+    /// Whether this table's document states a request field: a request's
+    /// binding is then found by the request, on a miss of the table.
+    fn asks_requests(&self) -> bool {
+        !self.asked.is_empty()
+    }
+
+    /// Whether a binding asks a request's tenant, and whether one asks its
+    /// priority band.
+    fn asks_tenant_and_band(&self) -> (bool, bool) {
+        let tenant = self.asked.iter().any(|asks| asks.tenant.is_some());
+        let priority = self.asked.iter().any(|asks| asks.priority.is_some());
+        (tenant, priority)
+    }
+
+    /// Takes the word that two pair bindings name a decode profile each
+    /// for one request ([`Engine::decode_by_request`]): a miss then answers
+    /// no decode profile by the first binding that names a model
+    /// ([`Self::first_decoding`]).
+    #[cfg(feature = "in-process")]
+    fn decode_by_request(&mut self) {
+        self.decode_by_first = false;
+    }
+
+    /// Takes the word that two pair bindings name a decode profile each
+    /// for one request's pair that a canary took
+    /// ([`Engine::canary_decode_by_request`]).
+    #[cfg(feature = "in-process")]
+    fn canary_decode_by_request(&mut self) {
+        self.canary_decode_by_request = true;
     }
 
     /// What the binding at `at` asks of a request, where this table's
@@ -1106,15 +1150,18 @@ impl Engine {
         self.needs = PHASES.iter().fold(self.needs, |all, &phase| {
             all.or(self.phase_needs[slot(phase)])
         });
-        let mut by_model = ByModel::asking(asked.into());
-        // A binding's match reads a band as cut to its tenant's highest.
-        #[cfg(feature = "in-process")]
-        by_model.bands.clone_from(&self.tenant_bands);
         // The list stays empty where no pair's decode profile reads a
         // ring: one test of its length then stands ahead of the walk.
-        if reads_one {
-            by_model.decode_rings = decode_rings.into();
-        }
+        let decode_rings = if reads_one {
+            decode_rings.into()
+        } else {
+            Box::default()
+        };
+        // A binding's match reads a band as cut to its tenant's highest.
+        #[cfg(feature = "in-process")]
+        let by_model = ByModel::asking(asked.into(), decode_rings, self.tenant_bands.clone());
+        #[cfg(not(feature = "in-process"))]
+        let by_model = ByModel::asking(asked.into(), decode_rings);
         self.by_model = Some(Box::new(by_model));
     }
 
@@ -1133,7 +1180,7 @@ impl Engine {
     pub(crate) fn decode_by_request(&mut self) {
         debug_assert!(self.matches_requests(), "told what its bindings ask");
         if let Some(by_model) = self.by_model.as_deref_mut() {
-            by_model.decode_by_first = false;
+            by_model.decode_by_request();
         }
     }
 
@@ -1148,7 +1195,7 @@ impl Engine {
     pub(crate) fn canary_decode_by_request(&mut self) {
         debug_assert!(self.matches_requests(), "told what its bindings ask");
         if let Some(by_model) = self.by_model.as_deref_mut() {
-            by_model.canary_decode_by_request = true;
+            by_model.canary_decode_by_request();
         }
     }
 
@@ -1531,7 +1578,7 @@ impl Engine {
         'a: 'm,
     {
         let asked = self.by_model.as_deref();
-        let asked = asked.filter(|table| !table.asked.is_empty());
+        let asked = asked.filter(|table| table.asks_requests());
         // Whether the walk goes on: behind a binding that asks nothing no
         // other takes a request.
         let mut open = asked.is_some();
@@ -1957,7 +2004,7 @@ impl Engine {
     /// ([`Self::decides_a_share`]).
     pub(crate) fn matches_requests(&self) -> bool {
         let by_model = self.by_model.as_deref();
-        by_model.is_some_and(|table| !table.asked.is_empty())
+        by_model.is_some_and(ByModel::asks_requests)
     }
 
     /// Whether a binding of the document matches by a request's estimated
@@ -1993,12 +2040,10 @@ impl Engine {
             return (true, true);
         }
         let asked = self.by_model.as_deref();
-        let asked = asked.map_or(&[][..], |table| &table.asked);
+        let (tenant, priority) = asked.map_or((false, false), ByModel::asks_tenant_and_band);
         let canary = |entry: &Entry| entry.canary.as_ref().is_some_and(super::Canary::by_tenants);
-        let tenant = asked.iter().any(|asks| asks.tenant.is_some());
         #[cfg(feature = "in-process")]
         let tenant = tenant || self.limits_by_tenant();
-        let priority = asked.iter().any(|asks| asks.priority.is_some());
         let priority = priority || self.seat_flags & super::ADMISSIONS != 0;
         (tenant || self.bindings.iter().any(canary), priority)
     }
