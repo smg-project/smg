@@ -1076,17 +1076,13 @@ impl MockScheduler {
         );
         let (share, from_engine) =
             submit_choice(rank, input.request_id, input.prompt_ids, key_ids, 0, 0);
-        let fan_out = FanOut {
-            relays: Vec::new(),
-            streams: VecDeque::from([generate_stream(from_engine, share, false, None, 0)]),
-            current: None,
-        };
+        let frames = generate_stream(from_engine, share, false, None, 0);
         // The hook counted an armed `finish=error` as a cut: the prompt
         // side's completion says `error` whatever the engine's end. With none
         // armed the engine ends a request of no output at its limit, where
         // the completion says `stop`; any other end keeps the engine's word
         // (an abort).
-        let stream = fan_out.map(move |item| {
+        let stream = frames.map(move |item| {
             let _placed = &placed;
             item.map(|frame| match frame {
                 Frame::Complete(mut complete) => {
@@ -1357,9 +1353,11 @@ impl MockScheduler {
             // first cut of the fault hook, of either kind, ends the whole stream.
             let choices = u32::try_from(input.choices.max(1)).unwrap_or(128);
             // One choice streams from the start: it reads the engine's events
-            // itself, and only more choices relay them (see [`FanOut`]).
+            // itself, and only more choices relay them (see [`FanOut`]). The
+            // first choice is read from the start; the rest wait in order.
             let mut relays = Vec::with_capacity(if choices > 1 { choices as usize } else { 0 });
-            let mut streams = VecDeque::with_capacity(choices as usize);
+            let mut current = None;
+            let mut streams = VecDeque::with_capacity(choices as usize - 1);
             // The admission hooks: the request is held here, between the
             // gateway and the engine, as a backlog in transit would hold it;
             // the load record does not see it until it lands.
@@ -1388,7 +1386,7 @@ impl MockScheduler {
                 };
                 let (share, from_engine) =
                     submit_choice(rank, request_id, prompt_ids, keys, max_new, index);
-                streams.push_back(choice_stream(
+                let frames = choice_stream(
                     from_engine,
                     share,
                     choices,
@@ -1396,14 +1394,19 @@ impl MockScheduler {
                     input.stream,
                     cut.clone(),
                     index,
-                ));
+                );
+                if index == 0 {
+                    current = Some(frames);
+                } else {
+                    streams.push_back(frames);
+                }
             }
             let stream = stream::unfold(
                 (
                     FanOut {
                         relays,
                         streams,
-                        current: None,
+                        current,
                     },
                     false,
                 ),
