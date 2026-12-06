@@ -220,6 +220,31 @@ pub trait CacheIndex: Send + Sync {
         below: &mut dyn FnMut(u32) -> u32,
         kept: &mut Vec<(u32, u32)>,
     );
+
+    /// Whether the index's shared external tier holds any block for this model.
+    fn holds_external_block(&self) -> bool {
+        false
+    }
+
+    /// Single-walk lookup of both the deepest per-worker holders within `within`
+    /// (written into `kept`, as [`Self::deepest_into`]) and the consecutive leading
+    /// blocks held on the shared external tier.
+    fn deepest_with_external_into(
+        &self,
+        block_hashes: &[u64],
+        block_size: u32,
+        within: &[u64],
+        cap: usize,
+        below: &mut dyn FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) -> u32 {
+        self.deepest_into(block_hashes, block_size, within, cap, below, kept);
+        0
+    }
+
+    /// Passive lazy invalidation: forget shared external residency along
+    /// `block_hashes` from `from_block` onward.
+    fn invalidate_external_from(&self, _block_hashes: &[u64], _from_block: usize) {}
 }
 
 /// The chain index itself. A host that keeps more beside its index (the
@@ -253,6 +278,69 @@ impl CacheIndex for ChainIndex {
     ) {
         Self::deepest_into(self, block_hashes, |hash| *hash, within, cap, below, kept);
     }
+
+    fn holds_external_block(&self) -> bool {
+        self.has_external_blocks()
+    }
+
+    fn deepest_with_external_into(
+        &self,
+        block_hashes: &[u64],
+        _: u32,
+        within: &[u64],
+        cap: usize,
+        below: &mut dyn FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) -> u32 {
+        Self::deepest_with_external_into(self, block_hashes, |hash| *hash, within, cap, below, kept)
+            .1
+    }
+
+    fn invalidate_external_from(&self, block_hashes: &[u64], from_block: usize) {
+        Self::invalidate_external_from(self, block_hashes, |hash| *hash, from_block);
+    }
+}
+
+/// [`CacheIndex::deepest_with_external_into`] for a host that keeps its workers'
+/// cache groups beside its chain index.
+///
+/// When `groups` is empty (or `cap == 0` / `within` is empty), runs a single
+/// lock-free [`ChainIndex::deepest_with_external_into`] walk. When hybrid cache
+/// groups are active, caps per-worker depths through `groups` (as
+/// [`deepest_within_groups`] does) and returns [`ChainIndex::external_depth`].
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the lookup's own arguments, beside the index and its groups"
+)]
+pub fn deepest_with_external_within_groups(
+    index: &ChainIndex,
+    groups: &GroupViews,
+    block_hashes: &[u64],
+    block_size: u32,
+    within: &[u64],
+    cap: usize,
+    below: &mut dyn FnMut(u32) -> u32,
+    kept: &mut Vec<(u32, u32)>,
+) -> u32 {
+    if groups.is_empty() || cap == 0 || within.is_empty() {
+        return index
+            .deepest_with_external_into(block_hashes, |hash| *hash, within, cap, below, kept)
+            .1;
+    }
+    kept.clear();
+    index.score_into(
+        block_hashes,
+        |hash| *hash,
+        false,
+        |worker, depth| {
+            if is_set(within, worker as usize) {
+                kept.push((worker, depth));
+            }
+        },
+    );
+    keep_within_groups(Some(groups), block_hashes, block_size, cap, below, kept);
+    index.external_depth(block_hashes, |hash| *hash)
 }
 
 /// [`CacheIndex::deepest_into`] for a host that keeps its workers' cache
@@ -1313,6 +1401,9 @@ struct Table {
     /// number, no worker heard, and the host's token tree where it lends
     /// one.
     holds: bool,
+    /// Whether the index's shared external-tier lane held at least one block
+    /// when the table was built ([`CacheIndex::holds_external_block`]).
+    holds_external: bool,
     /// Whether the index decides a single request of token ids by itself
     /// ([`Self::index_alone`]): said once, at the table's read.
     decides: bool,
@@ -1604,6 +1695,7 @@ impl Table {
             serial: TABLES_READ.fetch_add(1, Ordering::Relaxed) + 1,
             index: None,
             holds: false,
+            holds_external: false,
             decides: false,
             reused: 0,
             row_of: Box::default(),
@@ -1701,6 +1793,9 @@ impl Table {
         // or a last one's leaving under this pass leaves the table a word
         // the index has moved past, and the next decision reads it again.
         table.holds = index.as_ref().is_some_and(|index| index.holds_a_block());
+        table.holds_external = index
+            .as_ref()
+            .is_some_and(|index| index.holds_external_block());
         table.decides = table.holds && phase == Phase::Single;
         // Ahead of the numbers: one that changes hands under this pass
         // leaves the table a count the index has moved past.
@@ -1894,39 +1989,102 @@ impl Table {
             return true;
         };
         index.holds_a_block() == self.holds
+            && index.holds_external_block() == self.holds_external
             && (!self.holds || index.numbers_reused() == self.reused)
     }
 
     /// The deepest prefix of the request a worker of the list holds by the
-    /// index, in blocks ([`deepest_held`]): the leading blocks of the
-    /// index's one deepest holder among the rows it speaks for, each of
-    /// the size the request's blocks were counted with. `0` for a request
-    /// hashed by its text and for one that states no block, under a table
-    /// whose index speaks for no row, and behind a lookup under which a
-    /// number of the index changed hands ([`Self::numbered`]).
-    fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u16 {
+    /// index, or held on the shared external tier, in blocks ([`deepest_held`]):
+    /// `effective_blocks = max(local_blocks, external_blocks)`.
+    fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> HeldEstimate {
         let tokens = !facts.block_hashes.is_empty() && facts.hash_kind == HashKind::Token;
-        let index = self.index.as_deref();
-        let Some(index) = index.filter(|_| tokens && self.heard_any) else {
+        let Some(index) = self
+            .index
+            .as_ref()
+            .filter(|_| tokens && (self.heard_any || self.holds_external))
+        else {
+            return HeldEstimate::ZERO;
+        };
+        if !self.holds_external {
+            // One holder is asked for, the deepest. No draw is made among the
+            // holders of that depth: each of them holds the same blocks.
+            index.deepest_into(
+                facts.block_hashes,
+                facts.block_size,
+                &self.within,
+                1,
+                &mut |_| 0,
+                kept,
+            );
+            if !self.numbered() {
+                return HeldEstimate::ZERO;
+            }
+            // A request states 8,190 block hashes at the most
+            // (`MAX_BLOCK_HASHES`), so the count fits the facts' two bytes.
+            let blocks = kept.first().map_or(0, |&(_, blocks)| blocks);
+            return HeldEstimate {
+                effective_blocks: u16::try_from(blocks).unwrap_or(u16::MAX),
+                external_blocks: 0,
+                index: None,
+            };
+        }
+        let external = if self.heard_any {
+            index.deepest_with_external_into(
+                facts.block_hashes,
+                facts.block_size,
+                &self.within,
+                1,
+                &mut |_| 0,
+                kept,
+            )
+        } else {
+            index.deepest_with_external_into(
+                facts.block_hashes,
+                facts.block_size,
+                &[],
+                0,
+                &mut |_| 0,
+                kept,
+            )
+        };
+        let local = if self.heard_any && self.numbered() {
+            kept.first().map_or(0, |&(_, blocks)| blocks)
+        } else {
+            0
+        };
+        let effective = local.max(external);
+        let external_blocks = u16::try_from(external).unwrap_or(u16::MAX);
+        HeldEstimate {
+            effective_blocks: u16::try_from(effective).unwrap_or(u16::MAX),
+            external_blocks,
+            index: (external_blocks > 0).then(|| Arc::clone(index)),
+        }
+    }
+
+    /// Probes the shared external-tier lane alone (for a request decided inside
+    /// a lent `TokenTree` while local workers hold no blocks).
+    fn probe_external(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u32 {
+        if !self.holds_external || self.tree_alone || self.phase == Phase::Decode {
+            return 0;
+        }
+        if facts.block_hashes.is_empty() || facts.hash_kind != HashKind::Token {
+            return 0;
+        }
+        let Some(index) = self.index.as_ref() else {
             return 0;
         };
-        // One holder is asked for, the deepest. No draw is made among the
-        // holders of that depth: each of them holds the same blocks.
-        index.deepest_into(
+        let ext = index.deepest_with_external_into(
             facts.block_hashes,
             facts.block_size,
-            &self.within,
-            1,
+            &[],
+            0,
             &mut |_| 0,
             kept,
         );
-        if !self.numbered() {
-            return 0;
+        if ext > 0 {
+            record_external_hit(index, facts, self.block, ext);
         }
-        // A request states 8,190 block hashes at the most
-        // (`MAX_BLOCK_HASHES`), so the count fits the facts' two bytes.
-        let blocks = kept.first().map_or(0, |&(_, blocks)| blocks);
-        u16::try_from(blocks).unwrap_or(u16::MAX)
+        ext
     }
 
     /// Whom the record of sent prefixes speaks for on a request hashed by
@@ -2206,7 +2364,7 @@ impl Table {
     /// decision that is named its rows and that no lent tree or placement
     /// map decides reads its answer ([`Self::hashes`]).
     fn names_by_hashes(&self) -> bool {
-        self.named_by_record() || self.lookup
+        self.named_by_record() || self.lookup || (self.holds_external && !self.tree_alone)
     }
 
     /// Names a request's rows into `buffers`: its deepest holders and the
@@ -2245,12 +2403,22 @@ impl Table {
     ///
     /// Returns what was read of the record, where it was read: the pick's
     /// write stands on it.
+    #[cfg(test)]
     fn name(
         &self,
         facts: &RequestFacts<'_>,
         places: Option<&[u32]>,
         buffers: &mut Buffers,
     ) -> Option<RecordRead> {
+        self.name_with_external(facts, places, buffers).0
+    }
+
+    fn name_with_external(
+        &self,
+        facts: &RequestFacts<'_>,
+        places: Option<&[u32]>,
+        buffers: &mut Buffers,
+    ) -> (Option<RecordRead>, u32) {
         let Buffers {
             holders,
             warming,
@@ -2299,29 +2467,68 @@ impl Table {
         // An engine's events are token blocks: a request hashed by windows
         // of its text asks the record alone.
         let tokens = hashed && facts.hash_kind == HashKind::Token;
-        let index = self.index.as_deref();
-        if let Some(index) = index.filter(|_| tokens && room > 0 && self.lookup) {
-            index.deepest_into(
-                facts.block_hashes,
-                facts.block_size,
-                self.mask(places, within),
-                room,
-                &mut |under| below(&mut draw, under),
-                kept,
-            );
-            // A number handed on since the table read it holds its new
-            // worker's blocks: such a lookup names nobody.
-            if !self.numbered() {
-                kept.clear();
-            }
-            for &(number, blocks) in kept.iter() {
-                let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
-                if row != NONE {
-                    holders.push(AffinityHolder {
-                        row,
-                        overlap_blocks: blocks,
-                        predicted_blocks: 0,
-                    });
+        let index = self.index.as_ref();
+        let mut ext_blocks = 0u32;
+        if let Some(index) = index.filter(|_| tokens && !self.tree_alone) {
+            if self.holds_external {
+                if self.lookup && room > 0 {
+                    ext_blocks = index.deepest_with_external_into(
+                        facts.block_hashes,
+                        facts.block_size,
+                        self.mask(places, within),
+                        room,
+                        &mut |under| below(&mut draw, under),
+                        kept,
+                    );
+                    if !self.numbered() {
+                        kept.clear();
+                    }
+                    for &(number, blocks) in kept.iter() {
+                        let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
+                        if row != NONE {
+                            holders.push(AffinityHolder {
+                                row,
+                                overlap_blocks: blocks,
+                                predicted_blocks: 0,
+                            });
+                        }
+                    }
+                } else {
+                    ext_blocks = index.deepest_with_external_into(
+                        facts.block_hashes,
+                        facts.block_size,
+                        &[],
+                        0,
+                        &mut |_| 0,
+                        kept,
+                    );
+                }
+                if ext_blocks > 0 && self.phase != Phase::Decode {
+                    record_external_hit(index, facts, self.block, ext_blocks);
+                }
+            } else if room > 0 && self.lookup {
+                index.deepest_into(
+                    facts.block_hashes,
+                    facts.block_size,
+                    self.mask(places, within),
+                    room,
+                    &mut |under| below(&mut draw, under),
+                    kept,
+                );
+                // A number handed on since the table read it holds its new
+                // worker's blocks: such a lookup names nobody.
+                if !self.numbered() {
+                    kept.clear();
+                }
+                for &(number, blocks) in kept.iter() {
+                    let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
+                    if row != NONE {
+                        holders.push(AffinityHolder {
+                            row,
+                            overlap_blocks: blocks,
+                            predicted_blocks: 0,
+                        });
+                    }
                 }
             }
         }
@@ -2348,7 +2555,7 @@ impl Table {
             one_holder_a_row(holders);
         }
         self.name_warming(facts, places, warming, picked, live);
-        read
+        (read, ext_blocks)
     }
 
     /// The depths, in blocks of the request, that a hash index keys it at:
@@ -2767,6 +2974,7 @@ impl Table {
     ///
     /// Returns what was read of the record, where it was read: the pick's
     /// write stands on it.
+    #[cfg(test)]
     fn fill(
         &self,
         facts: &RequestFacts<'_>,
@@ -2775,6 +2983,18 @@ impl Table {
         column: &mut Column,
         rows: usize,
     ) -> Option<PrefixRead> {
+        self.fill_with_external(facts, reader, buffers, column, rows)
+            .0
+    }
+
+    fn fill_with_external(
+        &self,
+        facts: &RequestFacts<'_>,
+        reader: Reader,
+        buffers: &mut Buffers,
+        column: &mut Column,
+        rows: usize,
+    ) -> (Option<PrefixRead>, u32) {
         let Buffers {
             kept,
             keys,
@@ -2785,35 +3005,73 @@ impl Table {
         let later = millis(facts.now_micros.saturating_sub(self.read_at));
         column.stand(self.serial, &self.column, rows, later);
         if facts.block_hashes.is_empty() {
-            return None;
+            return (None, 0);
         }
         let tokens = facts.hash_kind == HashKind::Token;
-        let index = self.index.as_deref();
-        if let Some(index) = index.filter(|_| tokens && self.heard_any) {
-            // Every holder fits: the lookup cuts nothing and draws nothing.
-            index.deepest_into(
-                facts.block_hashes,
-                facts.block_size,
-                &self.within,
-                self.column.len(),
-                &mut |_| 0,
-                kept,
-            );
-            // As where a decision is named its rows: no holder of a number
-            // handed on since the table read it.
-            if !self.numbered() {
-                kept.clear();
-            }
-            for &(number, blocks) in kept.iter() {
-                let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
-                if let Some(entry) = column.write(row) {
-                    entry.overlap_blocks = blocks;
+        let index = self.index.as_ref();
+        let mut ext_blocks = 0u32;
+        if let Some(index) = index.filter(|_| tokens) {
+            if self.holds_external {
+                if self.heard_any {
+                    // Every holder fits: the lookup cuts nothing and draws nothing.
+                    ext_blocks = index.deepest_with_external_into(
+                        facts.block_hashes,
+                        facts.block_size,
+                        &self.within,
+                        self.column.len(),
+                        &mut |_| 0,
+                        kept,
+                    );
+                    if !self.numbered() {
+                        kept.clear();
+                    }
+                    for &(number, blocks) in kept.iter() {
+                        let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
+                        if let Some(entry) = column.write(row) {
+                            entry.overlap_blocks = blocks;
+                        }
+                    }
+                } else {
+                    ext_blocks = index.deepest_with_external_into(
+                        facts.block_hashes,
+                        facts.block_size,
+                        &[],
+                        0,
+                        &mut |_| 0,
+                        kept,
+                    );
+                }
+                if ext_blocks > 0 && self.phase != Phase::Decode {
+                    record_external_hit(index, facts, self.block, ext_blocks);
+                }
+            } else if self.heard_any {
+                // Every holder fits: the lookup cuts nothing and draws nothing.
+                index.deepest_into(
+                    facts.block_hashes,
+                    facts.block_size,
+                    &self.within,
+                    self.column.len(),
+                    &mut |_| 0,
+                    kept,
+                );
+                // As where a decision is named its rows: no holder of a number
+                // handed on since the table read it.
+                if !self.numbered() {
+                    kept.clear();
+                }
+                for &(number, blocks) in kept.iter() {
+                    let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
+                    if let Some(entry) = column.write(row) {
+                        entry.overlap_blocks = blocks;
+                    }
                 }
             }
         }
         // The record is read where it speaks for a row of the list.
         let speaks = self.recorded(facts.hash_kind, reader, None);
-        let record = self.record.as_deref().filter(|_| speaks)?;
+        let Some(record) = self.record.as_deref().filter(|_| speaks) else {
+            return (None, ext_blocks);
+        };
         let (blocks, read) = self.read_written(record, facts, reader, (keys, deepest), waiting);
         for &id in deepest.iter() {
             let Some(row) = self.spoken_row(id, facts.hash_kind, reader) else {
@@ -2823,7 +3081,7 @@ impl Table {
                 entry.predicted_blocks = blocks;
             }
         }
-        Some(PrefixRead { read })
+        (Some(PrefixRead { read }), ext_blocks)
     }
 }
 
@@ -3599,6 +3857,124 @@ pub(super) fn decide_behind<'p, 'h>(
 /// profile of it. The parameters are [`decide`]'s, and `facts` hold the
 /// request's block hashes and its instant. Nothing is allocated once the
 /// calling thread's buffers have grown, but where a table is read.
+/// Held-prefix estimate returned by [`deepest_held`]: both the effective depth
+/// (`max(local, external)`) used by `match.uncached_tokens` and the shared
+/// external-tier depth + index handle (present only when `external_blocks > 0`)
+/// used for passive lazy invalidation.
+pub(super) struct HeldEstimate {
+    pub(super) effective_blocks: u16,
+    pub(super) external_blocks: u16,
+    pub(super) index: Option<Arc<dyn CacheIndex>>,
+}
+
+impl HeldEstimate {
+    pub(super) const ZERO: Self = Self {
+        effective_blocks: 0,
+        external_blocks: 0,
+        index: None,
+    };
+}
+
+/// Shared external-tier prediction captured during a placing call on the
+/// current thread, consumed when constructing [`Placement`] to drive zero-RPC
+/// passive lazy invalidation on clean response completion.
+pub(super) struct ExternalHit {
+    pub(super) index: Arc<dyn CacheIndex>,
+    pub(super) blocks: u16,
+    pub(super) block_size: u32,
+    pub(super) prompt_tokens: u32,
+    pub(super) block_hashes: Box<[u64]>,
+}
+
+thread_local! {
+    /// Active shared external-tier depth for the enclosing decision on this thread
+    /// (`0` when external is off or missed); restored by [`ActiveExternalGuard`].
+    static ACTIVE_EXTERNAL: Cell<u32> = const { Cell::new(0) };
+    /// External-tier prediction captured during the active [`InProcess::place`]
+    /// call on this thread; scoped and restored by [`ExternalHitScope`].
+    static LAST_EXTERNAL: RefCell<Option<ExternalHit>> = const { RefCell::new(None) };
+}
+
+/// RAII guard setting [`ACTIVE_EXTERNAL`] for the duration of one decision +
+/// `overlap::state` statement, restoring any outer value on drop.
+struct ActiveExternalGuard {
+    prev: u32,
+}
+
+impl ActiveExternalGuard {
+    #[inline]
+    fn set(blocks: u32) -> Self {
+        let prev = ACTIVE_EXTERNAL.with(|cell| cell.replace(blocks));
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveExternalGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_EXTERNAL.with(|cell| cell.set(self.prev));
+    }
+}
+
+#[inline]
+fn active_external_blocks() -> u32 {
+    ACTIVE_EXTERNAL.with(Cell::get)
+}
+
+/// Scopes [`LAST_EXTERNAL`] to one [`InProcess::place`] call so a failed or
+/// nested call never leaks an external prediction into another placement.
+pub(super) struct ExternalHitScope {
+    prev: Option<ExternalHit>,
+}
+
+impl ExternalHitScope {
+    #[inline]
+    pub(super) fn enter() -> Self {
+        let prev = LAST_EXTERNAL.with(|cell| cell.borrow_mut().take());
+        Self { prev }
+    }
+}
+
+impl Drop for ExternalHitScope {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        LAST_EXTERNAL.with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
+#[inline]
+pub(super) fn note_external_hit(hit: ExternalHit) {
+    LAST_EXTERNAL.with(|cell| *cell.borrow_mut() = Some(hit));
+}
+
+#[inline]
+pub(super) fn take_external_hit() -> Option<ExternalHit> {
+    LAST_EXTERNAL.with(|cell| cell.borrow_mut().take())
+}
+
+fn record_external_hit(
+    index: &Arc<dyn CacheIndex>,
+    facts: &RequestFacts<'_>,
+    default_block: u32,
+    ext_blocks: u32,
+) {
+    let n = (ext_blocks as usize)
+        .min(facts.block_hashes.len())
+        .min(usize::from(u16::MAX));
+    if n == 0 {
+        return;
+    }
+    let block_size = facts.block_size_or(default_block);
+    note_external_hit(ExternalHit {
+        index: Arc::clone(index),
+        blocks: n as u16,
+        block_size,
+        prompt_tokens: facts.prompt_tokens,
+        block_hashes: facts.block_hashes[..n].into(),
+    });
+}
+
 pub(super) fn deepest_held(
     affinity: &Affinity,
     pool: &PoolAffinity,
@@ -3606,7 +3982,7 @@ pub(super) fn deepest_held(
     workers: &[Arc<dyn Worker>],
     ids: &[WorkerId],
     facts: &RequestFacts<'_>,
-) -> u16 {
+) -> HeldEstimate {
     debug_assert_eq!(workers.len(), ids.len(), "one id a worker of the list");
     let asked = Asked {
         affinity,
@@ -3647,6 +4023,7 @@ pub(super) fn deepest_held(
 /// behind the pick asks the rule by it ([`record_by_column`]). Nothing is
 /// allocated once `column` and the calling thread's buffers have grown, but
 /// where a table is read.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "the list as `decide` takes it, the phase a pair's request does not carry, and the column"
@@ -3661,6 +4038,23 @@ fn column(
     facts: &RequestFacts<'_>,
     column: &mut Column,
 ) -> Option<PrefixRead> {
+    column_with_external(affinity, pool, spec, workers, ids, phase, facts, column).0
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the list as `decide` takes it, the phase a pair's request does not carry, and the column"
+)]
+fn column_with_external(
+    affinity: &Affinity,
+    pool: &PoolAffinity,
+    spec: &AppliedSpec,
+    workers: &[Arc<dyn Worker>],
+    ids: &[WorkerId],
+    phase: Phase,
+    facts: &RequestFacts<'_>,
+    column: &mut Column,
+) -> (Option<PrefixRead>, u32) {
     debug_assert_eq!(workers.len(), ids.len(), "one id a worker of the list");
     let asked = Asked {
         affinity,
@@ -3679,7 +4073,7 @@ fn column(
     // them.
     with_buffers(|buffers| {
         pool.with_table(&asked, |table| {
-            table.fill(facts, table.side_reader, buffers, column, workers.len())
+            table.fill_with_external(facts, table.side_reader, buffers, column, workers.len())
         })
     })
 }
@@ -3862,8 +4256,10 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         // copy of the facts that holds it.
         let prefill_unwalked = prefill_table.filter(|_| prefill_walks.is_none());
         let decode_unwalked = decode_table.filter(|_| decode_walks.is_none());
+        let prefill_walks_ext =
+            prefill_table.is_some_and(|t| prefill_walks.is_some() && t.holds_external);
         let unlisted = facts.block_hashes.is_empty()
-            && (prefill_unwalked.is_some() || decode_unwalked.is_some());
+            && (prefill_unwalked.is_some() || decode_unwalked.is_some() || prefill_walks_ext);
         let mut whole = None;
         let listed = if unlisted {
             late_list(&mut whole, &mut hashed, facts)
@@ -3871,12 +4267,24 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
             facts
         };
         let fill = |table: Option<&Table>, list: Option<SideList<'_>>, column: &mut Column| {
-            let rows = list?.workers.len();
-            let table = table?;
-            with_buffers(|buffers| table.fill(listed, table.side_reader, buffers, column, rows))
+            let Some(rows) = list.map(|list| list.workers.len()) else {
+                return (None, 0);
+            };
+            let Some(table) = table else {
+                return (None, 0);
+            };
+            with_buffers(|buffers| {
+                table.fill_with_external(listed, table.side_reader, buffers, column, rows)
+            })
         };
-        let prefill_read = fill(prefill_unwalked, prefill_list, prefill_column);
-        let decode_read = fill(decode_unwalked, decode_list, decode_column);
+        let (prefill_read, mut prefill_ext) = fill(prefill_unwalked, prefill_list, prefill_column);
+        if prefill_walks_ext {
+            if let Some(table) = prefill_table {
+                prefill_ext =
+                    with_buffers(|buffers| table.probe_external(listed, &mut buffers.kept));
+            }
+        }
+        let (decode_read, _) = fill(decode_unwalked, decode_list, decode_column);
         // The target a side's prompt is kept for: none where the side's
         // profile is not told of the side, and the caller is asked once.
         let sent = OnceCell::new();
@@ -3900,6 +4308,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         // made in a room of this walk, as on the columns' road it is made
         // in the caller's ([`decide_by_columns`]).
         let mut decide_over = |prefills: &[AffinityFacts], decodes: &[AffinityFacts]| {
+            let _active_ext = ActiveExternalGuard::set(prefill_ext);
             let mut decision = undecided();
             decide(scratch, prefills, decodes, &mut decision);
             turn(scratch, &mut decision, prefills, decodes);
@@ -4054,24 +4463,26 @@ pub(super) fn decide_by_columns<'a, S>(
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
     let fill = |list: SideList<'_>, phase, column_of: &mut Column| {
         let SideList { pool, workers, ids } = list;
-        column(affinity, pool, spec, workers, ids, phase, facts, column_of)
+        column_with_external(affinity, pool, spec, workers, ids, phase, facts, column_of)
     };
     let [prefill_column, decode_column] = columns;
     // A side that reads no affinity shows no row: its copy stands on.
     prefill_column.rest();
     decode_column.rest();
-    let prefill_read = match &prefill {
+    let (prefill_read, prefill_ext) = match &prefill {
         Some(list) if reads(Phase::Prefill) => fill(list(), Phase::Prefill, prefill_column),
-        _ => None,
+        _ => (None, 0),
     };
-    let decode_read = if reads(Phase::Decode) {
+    let (decode_read, _) = if reads(Phase::Decode) {
         fill(decode(), Phase::Decode, decode_column)
     } else {
-        None
+        (None, 0)
     };
     let (prefill_column, decode_column) = (prefill_column.rows(), decode_column.rows());
+    let _active_ext = ActiveExternalGuard::set(prefill_ext);
     decide(scratch, prefill_column, decode_column, room);
     turn(scratch, room, prefill_column, decode_column);
+    drop(_active_ext);
     let decision = &*room;
     let told = |side| lease_events::stages_hear(decision, side);
     let prefill_read = prefill_read.filter(|_| told(Side::Prefill));
@@ -4126,57 +4537,93 @@ pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFact
     let Some(row) = told_target(decision).map(|target| target.position) else {
         return;
     };
+    let ext = if facts.phase == Phase::Decode {
+        0
+    } else {
+        active_external_blocks()
+    };
     // The tree is asked first: rows no tree named cost no search here.
     let tree = match feed {
         Feed::Named(named) => named.tree.filter(|_| named.names(row)),
         Feed::Column(_) => None,
     };
     let stated = match tree {
-        Some(tree) => Overlap::in_tree(tree.matched, tree.of, false),
-        None => Overlap::held(feed.entry_or_default(row), facts.blocks(block)),
+        Some(tree) => {
+            let base = Overlap::in_tree(tree.matched, tree.of, false);
+            if ext > 0 {
+                let ext_overlap = Overlap::of(ext, true, facts.blocks(block), false);
+                if u64::from(ext_overlap.blocks) * u64::from(base.of.max(1))
+                    > u64::from(base.blocks) * u64::from(ext_overlap.of.max(1))
+                {
+                    ext_overlap
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
+        }
+        None => {
+            let mut entry = feed.entry_or_default(row);
+            if ext > entry.overlap_blocks {
+                entry.overlap_blocks = ext;
+            }
+            Overlap::held(entry, facts.blocks(block))
+        }
     };
     if let Decision::Pick(pick) = decision {
         pick.targets.state(stated);
     }
 }
 
-/// What the deepest holder of a request holds of it, among the workers the
-/// request can go to, ahead of its pick: the most that a pick of this
-/// decision could state of its first target ([`state`], [`state_head`]),
-/// read off the same `feed` by the same rule. `places` are the request's
-/// own, and `request_blocks` its size in blocks. Rows that a tree's match
-/// or a map's head named hold that match, each alike. Any other row holds
-/// its entry's larger reading. Nothing where nobody is named among the
-/// places.
-///
-/// An admission's line that reads the tokens left to prefill sizes a held
-/// request by it ([`super::hold`]): the pick may be another worker, and
-/// its send then counts more than the request booked.
 pub(super) fn deepest(feed: Feed<'_>, places: Option<&[u32]>, request_blocks: u32) -> Overlap {
+    let ext = active_external_blocks();
     let depth = |entry: &AffinityFacts| entry.overlap_blocks.max(entry.predicted_blocks);
-    let entry = match feed {
+    let local = match feed {
         Feed::Named(named) => {
             let mut held = named
                 .holders
                 .iter()
                 .filter(|holder| among(places, holder.row));
             if let Some(tree) = named.tree {
-                return match held.next() {
+                match held.next() {
                     Some(_) => Overlap::in_tree(tree.matched, tree.of, false),
                     None => Overlap::NONE,
-                };
+                }
+            } else {
+                held.map(|holder| holder.facts())
+                    .max_by_key(depth)
+                    .map_or(Overlap::NONE, |entry| Overlap::held(entry, request_blocks))
             }
-            held.map(|holder| holder.facts()).max_by_key(depth)
         }
         Feed::Column(column) => match places {
             Some(places) => {
                 let at = |&place: &u32| column.get(place as usize).copied();
-                places.iter().filter_map(at).max_by_key(depth)
+                places
+                    .iter()
+                    .filter_map(at)
+                    .max_by_key(depth)
+                    .map_or(Overlap::NONE, |entry| Overlap::held(entry, request_blocks))
             }
-            None => column.iter().copied().max_by_key(depth),
+            None => column
+                .iter()
+                .copied()
+                .max_by_key(depth)
+                .map_or(Overlap::NONE, |entry| Overlap::held(entry, request_blocks)),
         },
     };
-    entry.map_or(Overlap::NONE, |entry| Overlap::held(entry, request_blocks))
+    if ext == 0 || matches!(places, Some([])) {
+        return local;
+    }
+    let ext_overlap = Overlap::of(ext, true, request_blocks, false);
+    if local.of == 0
+        || u64::from(ext_overlap.blocks) * u64::from(local.of)
+            > u64::from(local.blocks) * u64::from(ext_overlap.of.max(1))
+    {
+        ext_overlap
+    } else {
+        local
+    }
 }
 
 /// States in a pick made inside a lent placement map the head its first
@@ -4564,6 +5011,13 @@ impl Table {
         let sent = self.sent.as_deref();
         let keyed = sent.and_then(|sent| Some((sent, token_key(sent.page_size())?)));
         if let Some((sent, key)) = keyed {
+            let whole = (self.holds_external && !self.tree_alone && facts.block_hashes.is_empty())
+                .then(hashed)
+                .flatten();
+            let whole = whole.map(|hashes| hashes.over(facts));
+            let ext_facts = whole.as_ref().unwrap_or(&*facts);
+            let ext_blocks = self.probe_external(ext_facts, &mut buffers.kept);
+            let _active_ext = ActiveExternalGuard::set(ext_blocks);
             let facts = &*facts;
             let walk = |over: &mut Over<'_, '_>| {
                 sent.match_and_insert_with(&key.tokens, |found| {
@@ -4622,13 +5076,19 @@ impl Table {
         let whole = self.hashes.then(hashed).flatten();
         let whole = whole.map(|hashes| hashes.over(facts));
         let facts = whole.as_ref().unwrap_or(facts);
-        let read = self.name(facts, places, buffers);
+        let (read, ext_blocks) = self.name_with_external(facts, places, buffers);
         let named = self.named_rows(buffers);
+        let _active_ext = ActiveExternalGuard::set(if self.phase == Phase::Decode {
+            0
+        } else {
+            ext_blocks
+        });
         let mut decision = decide(&mut RequestFacts {
             named: Some(named),
             ..*facts
         });
         self.state_named(&mut decision, named, facts);
+        drop(_active_ext);
         let (Some(read), Some(record)) = (read, self.record.as_ref()) else {
             return decision;
         };
@@ -4938,7 +5398,13 @@ impl Table {
         // The column leaves the buffers while the fill writes the others.
         // A single decision reads by the word its table read.
         let mut column = mem::take(&mut buffers.column);
-        let read = self.fill(facts, self.reader, buffers, &mut column, self.column.len());
+        let (read, ext_blocks) =
+            self.fill_with_external(facts, self.reader, buffers, &mut column, self.column.len());
+        let _active_ext = ActiveExternalGuard::set(if self.phase == Phase::Decode {
+            0
+        } else {
+            ext_blocks
+        });
         let mut decision = decide(&mut RequestFacts {
             affinity: column.rows(),
             ..*facts
@@ -4951,6 +5417,7 @@ impl Table {
                 self.block,
             );
         }
+        drop(_active_ext);
         buffers.column = column;
         let (Some(read), Some(record)) = (read, self.record.as_ref()) else {
             return decision;
@@ -4977,6 +5444,10 @@ impl Table {
         decision
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/engine/in_process/overlap/external_tier_tests.rs"]
+mod external_tier_tests;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/in_process/overlap/tests.rs"]

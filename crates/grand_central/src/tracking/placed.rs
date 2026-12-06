@@ -312,6 +312,24 @@ impl RequestEnd {
         self.0.add_cached_tokens(tokens_cached);
     }
 
+    /// Records an explicit backend `cached_tokens` observation (including `0`)
+    /// for zero-RPC passive external-tier invalidation, without altering
+    /// token-limit accounting ([`Outcome::tokens_cached`]). Across multiple
+    /// calls on a batched request, the minimum observation is retained.
+    #[inline]
+    pub fn note_cached_tokens(&self, tokens_cached: u32) {
+        self.0.note_cached_tokens(tokens_cached);
+    }
+
+    /// Whether this request's placement tracks a shared external-tier
+    /// prediction that expects an explicit `cached_tokens` observation via
+    /// [`Self::note_cached_tokens`].
+    #[inline]
+    #[must_use]
+    pub fn reads_cached_tokens(&self) -> bool {
+        self.0.reads_cached_tokens()
+    }
+
     /// Whether the handle is empty. A reader that would hold something for
     /// its report alone asks first, and holds nothing for an empty handle.
     #[inline]
@@ -374,6 +392,19 @@ impl SharedEnd {
     /// handle's taking is dropped.
     pub fn add_cached_tokens(&self, tokens_cached: u32) {
         self.0.lock().0.add_cached_tokens(tokens_cached);
+    }
+
+    /// One reader's explicit backend `cached_tokens` observation
+    /// ([`RequestEnd::note_cached_tokens`]).
+    pub fn note_cached_tokens(&self, tokens_cached: u32) {
+        self.0.lock().0.note_cached_tokens(tokens_cached);
+    }
+
+    /// Whether the shared end expects explicit `cached_tokens` observations
+    /// ([`RequestEnd::reads_cached_tokens`]).
+    #[must_use]
+    pub fn reads_cached_tokens(&self) -> bool {
+        self.0.lock().0.reads_cached_tokens()
     }
 
     /// The handle for a reader that met its end, `failed` or good: the

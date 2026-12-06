@@ -883,6 +883,10 @@ struct CountedEnd {
     /// Whether a chunk of a `Delta` stream passed: the output is then the
     /// chunks' count, and no `Complete` adds to it.
     by_chunks: bool,
+    /// Whether an explicit backend `cached_tokens` observation arrived
+    /// (`Complete` on single, `PrefillCachedTokens` stamp, or prefill `noted`),
+    /// distinguishing explicit `0` from unreported.
+    saw_complete: bool,
     /// Whose stream this is. The layer tests it once at a `Complete` and
     /// once at an end, and a pair's side goes on out of line. A reader's
     /// stop tests it once more, ahead of the end it tells.
@@ -943,6 +947,7 @@ impl ReportedStream {
                         return self.pair_side_counts(prompt, output, cached);
                     }
                     self.end.tokens_cached = self.end.tokens_cached.max(cached);
+                    self.end.saw_complete = true;
                     self.end.count(prompt, output);
                 } else if let Some(delta) = response.delta_tokens() {
                     self.end.count_chunk(delta);
@@ -976,17 +981,24 @@ impl ReportedStream {
             // states none of it. A part of zero is stated by no call:
             // nobody stated one.
             let cached = counted.tokens_cached.min(counted.tokens_in);
+            let note_cached = counted.saw_complete && counted.tokens_in > 0;
             match &shared {
                 Some(shared) => {
                     shared.add_tokens(counted.tokens_in, counted.tokens_out);
                     if cached != 0 {
                         shared.add_cached_tokens(cached);
                     }
+                    if note_cached {
+                        shared.note_cached_tokens(cached);
+                    }
                 }
                 None => {
                     end.add_tokens(counted.tokens_in, counted.tokens_out);
                     if cached != 0 {
                         end.add_cached_tokens(cached);
+                    }
+                    if note_cached {
+                        end.note_cached_tokens(cached);
                     }
                 }
             }
@@ -1011,8 +1023,9 @@ impl ReportedStream {
     fn pair_side_counts(&mut self, prompt: u32, output: u32, cached: u32) {
         if self.end.side != Side::Prefill {
             self.end.count(prompt, output);
-        } else if cached > self.end.tokens_cached {
+        } else if !self.end.saw_complete || cached > self.end.tokens_cached {
             self.end.tokens_cached = cached;
+            self.end.saw_complete = true;
             if let Some(noted) = &self.noted {
                 noted.store(cached, Ordering::Relaxed);
             }
@@ -1033,7 +1046,11 @@ impl ReportedStream {
             return;
         }
         if let Some(noted) = &self.noted {
-            self.end.tokens_cached = noted.load(Ordering::Relaxed);
+            let value = noted.load(Ordering::Relaxed);
+            if value != u32::MAX {
+                self.end.tokens_cached = value;
+                self.end.saw_complete = true;
+            }
         }
         self.tell(failure);
     }
@@ -1730,7 +1747,7 @@ impl ProtoStream {
         };
         let mut noted = None;
         if !matches!(decode, Self::DecodeSide(_)) {
-            let cell = Arc::new(AtomicU32::new(0));
+            let cell = Arc::new(AtomicU32::new(u32::MAX));
             noted = Some(Arc::clone(&cell));
             let of_prefill = CountedEnd {
                 side: Side::Prefill,
@@ -1790,6 +1807,7 @@ impl ProtoStream {
                 // its stamp holds what the prefill's frames stated.
                 end.side = Side::Decode;
                 end.tokens_cached = side.prefill.greatest();
+                end.saw_complete = !side.prefill.is_empty();
                 &mut side.inner
             }
             stream => stream,

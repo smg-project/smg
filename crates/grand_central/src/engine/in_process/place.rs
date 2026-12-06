@@ -166,8 +166,10 @@ use crate::{
     },
     store::GatewayId,
     tracking::{
-        lease::ReleaseReason, placement::Unleased, rank_credit::SendSize, DecisionGuard, Encoders,
-        Placement,
+        lease::ReleaseReason,
+        placement::{ExternalPrediction, Unleased},
+        rank_credit::SendSize,
+        DecisionGuard, Encoders, Placement,
     },
 };
 
@@ -1477,22 +1479,37 @@ impl<'r, 'a> Made<'r, 'a> {
             WorkerLists::None | WorkerLists::Encode(_) => None,
         };
         let members = lent.and_then(|lent| self.engine.members_under(spec, lent));
-        let held = members.map_or(0, |members| {
-            let clock = self.engine.clock();
-            let mut facts = matched_of(self.request);
-            hashes.write_to(&mut facts);
-            facts.now_micros = clock.micros(Instant::now());
-            super::overlap::deepest_held(
-                &self.engine.affinity,
-                members.affinity(),
-                spec,
-                members.workers(),
-                members.records(spec, clock).ids(),
-                &facts,
-            )
-        });
-        hashes.keep_held_blocks(held);
-        held
+        let (estimate, prompt_tokens) =
+            members.map_or((super::overlap::HeldEstimate::ZERO, 0), |members| {
+                let clock = self.engine.clock();
+                let mut facts = matched_of(self.request);
+                hashes.write_to(&mut facts);
+                facts.now_micros = clock.micros(Instant::now());
+                let estimate = super::overlap::deepest_held(
+                    &self.engine.affinity,
+                    members.affinity(),
+                    spec,
+                    members.workers(),
+                    members.records(spec, clock).ids(),
+                    &facts,
+                );
+                (estimate, facts.prompt_tokens)
+            });
+        hashes.keep_held_blocks(estimate.effective_blocks);
+        if let Some(index) = estimate.index {
+            let block_hashes = hashes.block_hashes();
+            let n = usize::from(estimate.external_blocks).min(block_hashes.len());
+            if n > 0 {
+                super::overlap::note_external_hit(super::overlap::ExternalHit {
+                    index,
+                    blocks: n as u16,
+                    block_size: hashes.block_size(),
+                    prompt_tokens,
+                    block_hashes: block_hashes[..n].into(),
+                });
+            }
+        }
+        estimate.effective_blocks
     }
 
     /// The count that the request's ticket keeps of the call that took it
@@ -5634,7 +5651,8 @@ fn placed_under<'a>(
     own: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
 ) -> Result<Placement<'a>, Unplaced> {
-    match request.lists {
+    let _ext_scope = super::overlap::ExternalHitScope::enter();
+    let result = match request.lists {
         // Whether a binding names a target source was decided when the
         // document was applied: under one that names none, a request
         // pays this test and no read of a header.
@@ -5674,7 +5692,19 @@ fn placed_under<'a>(
             target::encode(own, request, lists)
         }
         WorkerLists::Encode(ref lists) => encode::three(own, request, lists),
+    };
+    let mut placement = result?;
+    if let Some(hit) = super::overlap::take_external_hit() {
+        placement.with_external(ExternalPrediction {
+            index: hit.index,
+            block_hashes: hit.block_hashes,
+            block_size: hit.block_size,
+            prompt_tokens: hit.prompt_tokens,
+            external_blocks: hit.blocks,
+            cached_min: None,
+        });
     }
+    Ok(placement)
 }
 
 #[cfg(test)]

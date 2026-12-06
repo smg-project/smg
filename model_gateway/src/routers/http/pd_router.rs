@@ -2104,9 +2104,15 @@ impl PDRouter {
             // refusal's. No handle goes on to the attempt's account, which
             // would hold this side's end for the decode's whole answer.
             match &result {
-                Ok((consumed, _)) => prefill_guard
-                    .end()
-                    .report(consumed.as_u16(), || consumed.is_success()),
+                Ok((consumed, body)) => {
+                    let prefill_end = prefill_guard.end();
+                    if consumed.is_success() && prefill_end.reads_cached_tokens() {
+                        if let Some(prefill_bytes) = body.as_deref() {
+                            usage::note_prefill_cached(context.route, prefill_bytes, &prefill_end);
+                        }
+                    }
+                    prefill_end.report(consumed.as_u16(), || consumed.is_success());
+                }
                 Err(refusal) => prefill_guard
                     .end()
                     .report(refusal.status().as_u16(), || worker_answered(refusal)),
@@ -2500,7 +2506,13 @@ impl PDRouter {
             // The Prefill phase is over: the prefill is told its good answer
             // through its load, and the load is released. The read keeps the
             // body and no status, so the answer is told as the worker's 200.
-            prefill_guard.end().report(StatusCode::OK.as_u16(), || true);
+            {
+                let prefill_end = prefill_guard.end();
+                if prefill_end.reads_cached_tokens() {
+                    usage::note_prefill_cached(context.route, &prefill_bytes, &prefill_end);
+                }
+                prefill_end.report(StatusCode::OK.as_u16(), || true);
+            }
             drop(prefill_guard);
             harvested
         } else {
@@ -2743,7 +2755,13 @@ impl PDRouter {
                         return response;
                     }
                 };
-                prefill_guard.end().report(StatusCode::OK.as_u16(), || true);
+                {
+                    let prefill_end = prefill_guard.end();
+                    if prefill_end.reads_cached_tokens() {
+                        usage::note_prefill_cached(context.route, &prefill_bytes, &prefill_end);
+                    }
+                    prefill_end.report(StatusCode::OK.as_u16(), || true);
+                }
                 drop(prefill_guard);
                 Metrics::record_pd_prefill_duration(
                     metrics_labels::BACKEND_PD,

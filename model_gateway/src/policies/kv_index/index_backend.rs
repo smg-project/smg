@@ -649,6 +649,57 @@ impl CacheIndex for KvIndex {
             }
         }
     }
+
+    fn holds_external_block(&self) -> bool {
+        match self {
+            Self::Chain(chain) => chain.index.has_external_blocks(),
+            #[cfg(test)]
+            Self::Reference(_) => false,
+        }
+    }
+
+    fn deepest_with_external_into(
+        &self,
+        block_hashes: &[u64],
+        block_size: u32,
+        within: &[u64],
+        cap: usize,
+        below: &mut dyn FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) -> u32 {
+        match self {
+            Self::Chain(chain) => {
+                let (index, groups) = (chain.index.shard(0), &chain.groups);
+                overlap::deepest_with_external_within_groups(
+                    index,
+                    groups,
+                    block_hashes,
+                    block_size,
+                    within,
+                    cap,
+                    below,
+                    kept,
+                )
+            }
+            #[cfg(test)]
+            Self::Reference(_) => {
+                self.deepest_into(block_hashes, block_size, within, cap, below, kept);
+                0
+            }
+        }
+    }
+
+    fn invalidate_external_from(&self, block_hashes: &[u64], from_block: usize) {
+        match self {
+            Self::Chain(chain) => {
+                chain
+                    .index
+                    .invalidate_external_from(block_hashes, |&hash| hash, from_block);
+            }
+            #[cfg(test)]
+            Self::Reference(_) => {}
+        }
+    }
 }
 
 #[cfg(test)]

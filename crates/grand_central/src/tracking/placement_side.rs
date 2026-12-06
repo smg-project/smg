@@ -174,6 +174,9 @@ struct End {
 /// drop, when the side and every handle are gone, says the side's end.
 struct Told {
     side: Side,
+    /// Whether this side's placement tracks a shared external-tier prediction
+    /// awaiting a `cached_tokens` observation (fits inside `side`'s padding).
+    reads_cached: bool,
     of: Of,
     /// What a handle last reported.
     reported: Option<End>,
@@ -195,6 +198,7 @@ struct Told {
 /// pair's prefill ([`DecisionGuard::released_prefill`](super::DecisionGuard)).
 fn say(placement: &mut Placement<'static>, side: Side, end: End) {
     if let Some(outcome) = end.outcome {
+        placement.check_external_invalidation(outcome.class);
         placement.reported(side, outcome, end.at);
         return;
     }
@@ -322,6 +326,13 @@ impl Of {
     }
 
     /// `side`'s end, as `end` states it.
+    fn note_external_cached(&mut self, tokens_cached: u32) {
+        match self {
+            Self::Whole(placement) => placement.note_external_cached(tokens_cached),
+            Self::Shared(pair) => pair.lock().placement.note_external_cached(tokens_cached),
+        }
+    }
+
     fn ended(&mut self, side: Side, end: End) {
         match self {
             Self::Whole(placement) => say(placement, side, end),
@@ -387,11 +398,17 @@ impl Placement<'static> {
         );
         let leased = lease.is_some();
         let told = lease.is_some_and(|held| held.takes_end());
+        let reads_cached = self.encoders.owes_external();
         // A tell takes an end as a stage does, and a pair's two sides share
         // the placement that tells, lease or none. Read where the document
         // takes no end: the sides of one that does are those already.
         #[cfg(feature = "follower")]
         let (leased, told) = if !told && self.encoders.owes_tell() {
+            (true, true)
+        } else {
+            (leased, told)
+        };
+        let (leased, told) = if reads_cached {
             (true, true)
         } else {
             (leased, told)
@@ -408,7 +425,7 @@ impl Placement<'static> {
                 };
                 return (whole, None);
             }
-            let whole = PlacementSide::told(Side::Single, profile, Of::Whole(self));
+            let whole = PlacementSide::told(Side::Single, profile, Of::Whole(self), reads_cached);
             return (whole, None);
         }
         let decode_profile = self.decode_profile.unwrap_or(profile);
@@ -453,8 +470,9 @@ impl Placement<'static> {
                 }),
             );
         }
-        let prefill = PlacementSide::told(Side::Prefill, profile, Of::Shared(shared));
-        let decode = PlacementSide::told(Side::Decode, decode_profile, Of::Shared(pair));
+        let prefill = PlacementSide::told(Side::Prefill, profile, Of::Shared(shared), reads_cached);
+        let decode =
+            PlacementSide::told(Side::Decode, decode_profile, Of::Shared(pair), reads_cached);
         (prefill, Some(decode))
     }
 }
@@ -465,9 +483,10 @@ impl PlacementSide {
     ///
     /// A side kept by itself is built in [`Placement::sides`] directly, so
     /// that neither a placement nor a side is moved through here.
-    fn told(side: Side, profile: &'static str, of: Of) -> Self {
+    fn told(side: Side, profile: &'static str, of: Of, reads_cached: bool) -> Self {
         let handles = Arc::new(Mutex::new(Told {
             side,
+            reads_cached,
             of,
             reported: None,
             tokens_in: 0,
@@ -859,6 +878,27 @@ impl SideEnd {
         };
         let mut told = told.lock();
         told.tokens_cached = told.tokens_cached.saturating_add(tokens_cached);
+    }
+
+    /// Records an explicit backend `cached_tokens` observation (including `0`)
+    /// for passive external-tier invalidation. Retains the minimum across
+    /// multiple answers of a batch without altering [`Outcome::tokens_cached`].
+    pub(crate) fn note_cached_tokens(&self, tokens_cached: u32) {
+        let Some(told) = &self.0 else {
+            return;
+        };
+        let mut told = told.lock();
+        if !told.reads_cached {
+            return;
+        }
+        told.of.note_external_cached(tokens_cached);
+    }
+
+    /// Whether this side's placement tracks a shared external-tier prediction
+    /// awaiting a `cached_tokens` observation.
+    #[must_use]
+    pub(crate) fn reads_cached_tokens(&self) -> bool {
+        self.0.as_ref().is_some_and(|told| told.lock().reads_cached)
     }
 }
 

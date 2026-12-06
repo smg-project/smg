@@ -185,6 +185,37 @@ impl<G: Generation> CacheIndex for EventIndex<G> {
             kept,
         );
     }
+
+    fn holds_external_block(&self) -> bool {
+        self.lent.has_external_blocks()
+    }
+
+    fn deepest_with_external_into(
+        &self,
+        block_hashes: &[u64],
+        block_size: u32,
+        within: &[u64],
+        cap: usize,
+        below: &mut dyn FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) -> u32 {
+        let (chain, groups) = self.lent.chain();
+        overlap::deepest_with_external_within_groups(
+            chain,
+            groups,
+            block_hashes,
+            block_size,
+            within,
+            cap,
+            below,
+            kept,
+        )
+    }
+
+    fn invalidate_external_from(&self, block_hashes: &[u64], from_block: usize) {
+        let (chain, _) = self.lent.chain();
+        chain.invalidate_external_from(block_hashes, |hash| *hash, from_block);
+    }
 }
 
 #[cfg(test)]

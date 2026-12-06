@@ -344,6 +344,11 @@ impl LentIndex {
         self.index.chain.is_empty()
     }
 
+    /// Whether the index's shared external-tier lane holds at least one block.
+    pub(super) fn has_external_blocks(&self) -> bool {
+        self.index.chain.has_external_blocks()
+    }
+
     /// The id of `row` in this index: its lane's place, whether or not a
     /// batch ran through the lane. `None` for a row with no lane, and for
     /// one whose lane writes another index: another model's, or this

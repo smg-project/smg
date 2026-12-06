@@ -73,7 +73,7 @@ use smg_worker::registry::Generation;
 use super::lease::{LeaseId, Said};
 use super::{
     decision_guard::{micros, DecisionGuard},
-    lease::{Outcome, Side},
+    lease::{Outcome, Side, TransportClass},
     rank_credit::{RankSend, SendSize},
 };
 use crate::{
@@ -83,7 +83,7 @@ use crate::{
         in_process::{InProcess, Loaded},
         records::worker_id,
         view::WorkerId,
-        Overlap, PlaceRequest, Unplaced,
+        CacheIndex, Overlap, PlaceRequest, Unplaced,
     },
     store::GatewayId,
 };
@@ -118,18 +118,45 @@ pub(crate) type DecodeParts<'p> = (
 #[derive(Debug, Default)]
 pub struct Encoders(Option<Box<Named>>);
 
+/// Shared external-tier prefix prediction attached to a placement when
+/// `external_blocks > 0`, driving zero-RPC passive lazy invalidation on clean
+/// response completion.
+pub(crate) struct ExternalPrediction {
+    pub(crate) index: Arc<dyn CacheIndex>,
+    pub(crate) block_hashes: Box<[u64]>,
+    pub(crate) block_size: u32,
+    pub(crate) prompt_tokens: u32,
+    pub(crate) external_blocks: u16,
+    /// Minimum explicit `cached_tokens` reported by any answer of this
+    /// placement, distinguishing explicit `0` from unreported `None`.
+    pub(crate) cached_min: Option<u32>,
+}
+
+impl fmt::Debug for ExternalPrediction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalPrediction")
+            .field("external_blocks", &self.external_blocks)
+            .field("block_size", &self.block_size)
+            .field("prompt_tokens", &self.prompt_tokens)
+            .field("hashes_len", &self.block_hashes.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a placement keeps behind its one pointer, in one room: what an
 /// encode request's placement names of its encoders, and the send a
 /// placement owes under no lease ([`SendOwed`]). A placement that owes
 /// its send allocates this room and no other, as a lease's guard is one
 /// room. The tell of a placement its controller did not place
-/// (`Placement::tells`, under the feature `follower`) rides the pointer
-/// too, in a room of its own.
+/// (`Placement::tells`, under the feature `follower`) and any shared
+/// external-tier prediction ([`ExternalPrediction`]) ride the pointer too,
+/// each in a room of its own.
 #[derive(Debug)]
 struct Named {
     workers: Box<[Arc<dyn Worker>]>,
     one: bool,
     send: Option<SendOwed>,
+    external: Option<Box<ExternalPrediction>>,
     #[cfg(feature = "follower")]
     tell: Option<Box<Tell>>,
 }
@@ -247,13 +274,13 @@ impl Encoders {
             workers,
             one,
             send,
+            external: None,
             #[cfg(feature = "follower")]
             tell: None,
         })
     }
 
     /// No encoder behind the pointer, and nothing that rides it yet.
-    #[cfg(feature = "follower")]
     fn bare() -> Box<Named> {
         Self::room(Box::default(), false, None)
     }
@@ -346,17 +373,66 @@ impl Encoders {
     }
 
     /// Whether what rides the pointer still owes a word: a send or its
-    /// end ([`SendOwed`]), or a side's end to tell ([`Self::owes_tell`]).
+    /// end ([`SendOwed`]), a shared external-tier prediction
+    /// ([`Self::owes_external`]), or a side's end to tell ([`Self::owes_tell`]).
     /// One test for a placement that names nothing here.
     #[inline]
     fn owes(&self) -> bool {
         self.0.as_deref().is_some_and(|named| {
             let send = named.send.as_ref();
-            let owes = send.is_some_and(|send| send.owes != Owes::Nothing);
+            let owes =
+                send.is_some_and(|send| send.owes != Owes::Nothing) || named.external.is_some();
             #[cfg(feature = "follower")]
             let owes = owes || named.tell.as_deref().is_some_and(Tell::owes);
             owes
         })
+    }
+
+    /// Whether a shared external-tier prediction rides the pointer awaiting a
+    /// completion observation for passive lazy invalidation.
+    #[inline]
+    pub(super) fn owes_external(&self) -> bool {
+        self.0
+            .as_deref()
+            .is_some_and(|named| named.external.is_some())
+    }
+
+    /// Attaches a shared external-tier prediction behind the pointer.
+    pub(super) fn set_external(&mut self, prediction: ExternalPrediction) {
+        let named = self.0.get_or_insert_with(Self::bare);
+        named.external = Some(Box::new(prediction));
+    }
+
+    /// Records an explicit backend `cached_tokens` observation (retaining the
+    /// minimum across answers) on the attached external prediction, if any.
+    #[inline]
+    pub(super) fn note_external_cached(&mut self, tokens_cached: u32) {
+        if let Some(pred) = self
+            .0
+            .as_deref_mut()
+            .and_then(|n| n.external.as_deref_mut())
+        {
+            pred.cached_min = Some(
+                pred.cached_min
+                    .map_or(tokens_cached, |prev| prev.min(tokens_cached)),
+            );
+        }
+    }
+
+    /// Takes the shared external-tier prediction only if an explicit
+    /// `cached_tokens` observation has been recorded on it.
+    #[inline]
+    pub(super) fn take_observed_external(&mut self) -> Option<Box<ExternalPrediction>> {
+        let named = self.0.as_deref_mut()?;
+        if named
+            .external
+            .as_deref()
+            .is_some_and(|pred| pred.cached_min.is_some())
+        {
+            named.external.take()
+        } else {
+            None
+        }
     }
 
     /// The id of the worker a send owed behind the pointer goes to: the
@@ -809,6 +885,49 @@ impl Placement<'_> {
         })
     }
 
+    /// Attaches a shared external-tier prediction to this placement so clean
+    /// completion can passively invalidate stale external entries on a silent
+    /// L3 eviction without any RPCs.
+    pub(crate) fn with_external(&mut self, prediction: ExternalPrediction) {
+        self.encoders.set_external(prediction);
+    }
+
+    /// Records an explicit backend `cached_tokens` observation for passive
+    /// external-tier invalidation.
+    #[inline]
+    pub(super) fn note_external_cached(&mut self, tokens_cached: u32) {
+        self.encoders.note_external_cached(tokens_cached);
+    }
+
+    /// Zero-RPC passive lazy invalidation: if the request ended cleanly
+    /// (`TransportClass::Ok`) and the backend explicitly stated `cached_tokens`
+    /// (`Some(reported)`), compare `reported / block_size` against
+    /// `verifiable_blocks = min(external_blocks, floor((prompt_tokens - 1) / block_size))`
+    /// (respecting last-block recomputation). When fewer blocks were restored
+    /// than verifiable, invalidate `[reported_blocks..)` from the shared
+    /// external tier.
+    pub(super) fn check_external_invalidation(&mut self, class: TransportClass) {
+        if class != TransportClass::Ok {
+            return;
+        }
+        let Some(pred) = self.encoders.take_observed_external() else {
+            return;
+        };
+        let Some(reported_cached_tokens) = pred.cached_min else {
+            return;
+        };
+        if pred.prompt_tokens == 0 || pred.block_size == 0 || pred.external_blocks == 0 {
+            return;
+        }
+        let max_restorable_blocks = pred.prompt_tokens.saturating_sub(1) / pred.block_size;
+        let verifiable_blocks = u32::from(pred.external_blocks).min(max_restorable_blocks);
+        let reported_cached_blocks = reported_cached_tokens / pred.block_size;
+        if reported_cached_blocks < verifiable_blocks {
+            pred.index
+                .invalidate_external_from(&pred.block_hashes, reported_cached_blocks as usize);
+        }
+    }
+
     /// Keeps `blocks` with a pair's lease: the count its placing call took
     /// for the request's estimated uncached tokens
     /// ([`DecisionGuard::keep_held_blocks`]), which the pair's decode
@@ -967,13 +1086,13 @@ impl Placement<'_> {
     #[must_use]
     pub fn owes_events(&self) -> bool {
         match self.held.guard() {
-            // Under a lease its guard says it, and a tell beside it. A
-            // send is owed apart where no guard stands, and nowhere else:
-            // the word of a leased placement reads as it did.
+            // Under a lease its guard says it, and a tell or external
+            // prediction beside it. A send is owed apart where no guard stands,
+            // and nowhere else: the word of a leased placement reads as it did.
             #[cfg(feature = "follower")]
-            Some(held) => held.owes() || self.encoders.owes_tell(),
+            Some(held) => held.owes() || self.encoders.owes_tell() || self.encoders.owes_external(),
             #[cfg(not(feature = "follower"))]
-            Some(held) => held.owes(),
+            Some(held) => held.owes() || self.encoders.owes_external(),
             None => self.encoders.owes(),
         }
     }

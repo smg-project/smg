@@ -77,12 +77,10 @@ pub struct PromptHashes {
     prompt_chars: u32,
     /// The length of a prompt of text in bytes: `0` for token ids.
     prompt_bytes: u32,
-    /// The leading blocks of this prompt that a worker of the request's
-    /// list holds and one more, where the engine's own placing call took
-    /// the estimate of the request's uncached tokens
-    /// ([`Self::held_blocks`]): zero while none was taken. The value
-    /// serves every decision of the request, so the estimate is taken once
-    /// a call. An atomic keeps the value shareable between threads.
+    /// The leading blocks of this prompt a worker of the request's list
+    /// holds, where the engine's own placing call estimated uncached tokens
+    /// (`0` while none was taken; `1 + blocks` once taken). An atomic keeps
+    /// the value shareable between threads.
     #[cfg(feature = "in-process")]
     held: AtomicU32,
 }
@@ -313,21 +311,29 @@ impl PromptHashes {
     }
 
     /// The leading blocks of this prompt that a worker of the request's
-    /// list holds, as the engine's own placing call took them where it
-    /// estimated the request's uncached tokens
+    /// list (or the shared external tier) holds, as the engine's own placing
+    /// call took them where it estimated the request's uncached tokens
     /// ([`Self::keep_held_blocks`]), and `None` while it took none.
     #[cfg(feature = "in-process")]
     pub(crate) fn held_blocks(&self) -> Option<u16> {
-        let kept = self.held.load(Ordering::Relaxed).checked_sub(1)?;
-        u16::try_from(kept).ok()
+        self.held
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .map(|blocks| blocks as u16)
     }
 
-    /// Keeps `blocks` as the leading blocks of this prompt that a worker
-    /// of the request's list holds, for every later statement of the
-    /// request under this value: a call's request is estimated once.
+    /// Keeps `blocks` as the effective leading blocks of this prompt, for
+    /// every later statement of the request under this value: a call's
+    /// request is estimated once.
     #[cfg(feature = "in-process")]
     pub(crate) fn keep_held_blocks(&self, blocks: u16) {
         self.held.store(u32::from(blocks) + 1, Ordering::Relaxed);
+    }
+
+    /// The hashed block slice of this prompt.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn block_hashes(&self) -> &[u64] {
+        &self.blocks
     }
 
     /// The size the prompt's blocks were counted with, as
