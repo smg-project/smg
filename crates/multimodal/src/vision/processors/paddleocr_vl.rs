@@ -8,8 +8,9 @@
 //! levels), and `[3, patch, patch]` patches laid row-major over the patch
 //! grid, the raster form the family's vision tower reads, one image after
 //! the other. The family's processor config turns the resize, the rescale
-//! (by 1/255) and the normalization on, and the processor runs all three.
-//! `image_grid_thw` holds each image's grid and `patches_per_image` its
+//! (by 1/255) and the normalization on, and the processor runs all three; a
+//! config that turns one off, or sets another rescale factor or filter, is
+//! refused. `image_grid_thw` holds each image's grid and `patches_per_image` its
 //! patch count; an image takes one token per merged patch.
 
 use image::{DynamicImage, GenericImageView};
@@ -33,6 +34,8 @@ const DEFAULT_MIN_PIXELS: usize = 147_384;
 const DEFAULT_MAX_PIXELS: usize = 2_822_400;
 const DEFAULT_MEAN: [f64; 3] = [0.5; 3];
 const DEFAULT_STD: [f64; 3] = [0.5; 3];
+/// The Pillow filter number of the bicubic resize the processor runs.
+const PIL_BICUBIC: usize = 3;
 
 /// The `paddleocr_vl` image processor: the Qwen-VL smart resize with the
 /// short side lifted first, a Pillow bicubic resize and row-major patches.
@@ -54,6 +57,25 @@ impl PaddleOcrVlProcessor {
         if patch == 0 || merge == 0 {
             return Err(format!(
                 "patch_size {patch} and merge_size {merge} must be positive"
+            ));
+        }
+        // The one form the processor runs: a config, or launch kwargs laid
+        // over it, that turns a step off or sets another factor or filter is
+        // refused rather than read as the family's default.
+        let rescale_factor = config.get_rescale_factor();
+        if config.do_resize == Some(false)
+            || config.do_rescale == Some(false)
+            || config.do_normalize == Some(false)
+            || (rescale_factor - 1.0 / 255.0).abs() > f64::EPSILON
+            || config
+                .resampling
+                .is_some_and(|filter| filter != PIL_BICUBIC)
+        {
+            return Err(format!(
+                "the paddleocr_vl processor runs the bicubic resize, the rescale by 1/255 and \
+                 the normalization alone: do_resize {:?}, do_rescale {:?}, do_normalize {:?}, \
+                 rescale_factor {rescale_factor}, resample {:?}",
+                config.do_resize, config.do_rescale, config.do_normalize, config.resampling
             ));
         }
         let min_pixels = config
@@ -187,6 +209,10 @@ impl VisionPreProcessor for PaddleOcrVlProcessor {
         Ok(self.tokens(rows, columns))
     }
 
+    fn image_input_elements(&self, width: u32, height: u32) -> Option<usize> {
+        self.geometry.image_input_elements(width, height)
+    }
+
     fn model_name(&self) -> &'static str {
         "paddleocr_vl"
     }
@@ -230,6 +256,16 @@ mod tests {
         let out = processor.preprocess(&[&wide, &strip]).unwrap();
         assert_eq!(out.feature_token_counts, [391, 190]);
         assert_eq!(out.encoder_input.shape(), [34 * 46 + 2 * 380, 3, 14, 14]);
+        // The size plan a gateway takes ahead of the preprocess holds the
+        // length of each image's values.
+        assert_eq!(
+            processor.image_input_elements(640, 480),
+            Some(34 * 46 * 3 * 14 * 14)
+        );
+        assert_eq!(
+            processor.image_input_elements(190, 1),
+            Some(2 * 380 * 3 * 14 * 14)
+        );
         let Some(ModelSpecificValue::IntTensor { data, shape }) =
             out.model_specific.get("image_grid_thw")
         else {
@@ -270,5 +306,64 @@ mod tests {
         assert_eq!(channels(27), [-1.0, 1.0, -1.0]);
         assert_eq!(channels(14 * 28), [-1.0, -1.0, 1.0]);
         assert_eq!(channels(28 * 28 - 1), [1.0, 1.0, 1.0]);
+    }
+
+    /// The family's own settings build the processor; a setting that turns
+    /// a step off or changes its factor or filter, as launch kwargs laid
+    /// over the config can, is refused, since the processor would run the
+    /// family's form all the same.
+    #[test]
+    fn a_config_off_the_family_form_is_refused() {
+        let family = PreProcessorConfig {
+            do_resize: Some(true),
+            do_rescale: Some(true),
+            do_normalize: Some(true),
+            rescale_factor: Some(1.0 / 255.0),
+            resampling: Some(PIL_BICUBIC),
+            ..PreProcessorConfig::default()
+        };
+        assert!(PaddleOcrVlProcessor::from_config(&family).is_ok());
+        for (setting, config) in [
+            (
+                "do_resize",
+                PreProcessorConfig {
+                    do_resize: Some(false),
+                    ..family.clone()
+                },
+            ),
+            (
+                "do_rescale",
+                PreProcessorConfig {
+                    do_rescale: Some(false),
+                    ..family.clone()
+                },
+            ),
+            (
+                "do_normalize",
+                PreProcessorConfig {
+                    do_normalize: Some(false),
+                    ..family.clone()
+                },
+            ),
+            (
+                "rescale_factor",
+                PreProcessorConfig {
+                    rescale_factor: Some(1.0 / 127.5),
+                    ..family.clone()
+                },
+            ),
+            (
+                "resample",
+                PreProcessorConfig {
+                    resampling: Some(2),
+                    ..family.clone()
+                },
+            ),
+        ] {
+            assert!(
+                PaddleOcrVlProcessor::from_config(&config).is_err(),
+                "{setting} off the family form builds a processor"
+            );
+        }
     }
 }
