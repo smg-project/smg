@@ -994,4 +994,6 @@ def test_advertise_ready_response_completes_zmq_msgpack_handshake(monkeypatch, r
             if sock is not None:
                 sock.close(linger=0)
         if thread is None or not thread.is_alive():
-            context.term()
+            # Thread has exited, so destroy() is thread-safe and also closes
+            # any DEALER socket still held by outcome["error"].__traceback__.
+            context.destroy(linger=0)
