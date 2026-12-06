@@ -822,7 +822,7 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         "the node at the stale address answers as itself"
     );
     assert!(
-        !GossipController::record_relayed_answer(&table, "C", &addr_b.to_string(), &answer),
+        !GossipController::record_relayed_answer(&table, "A", "C", &addr_b.to_string(), &answer),
         "X's answer was taken as C's"
     );
     {
@@ -851,7 +851,7 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         .await
         .expect("B relayed the probe to C");
     assert!(
-        GossipController::record_relayed_answer(&table, "C", &addr_b.to_string(), &answer),
+        GossipController::record_relayed_answer(&table, "A", "C", &addr_b.to_string(), &answer),
         "C's own answer was refused"
     );
     assert_eq!(
@@ -975,7 +975,7 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
         entry.status = NodeStatus::Suspected as i32;
         entry.version += 1;
     }
-    GossipController::record_in_table(&handler_a.state, &answer);
+    GossipController::record_in_table(&handler_a.state, "A", &answer);
     assert_eq!(
         status_on(&handler_a, "C"),
         Some(NodeStatus::Alive as i32),

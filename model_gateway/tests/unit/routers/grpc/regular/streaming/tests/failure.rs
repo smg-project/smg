@@ -157,7 +157,7 @@ async fn stream_pd(
             decode,
             &dispatch(),
             Arc::new(CharacterTokenizer::default()),
-            (None, None, false, false, false),
+            false,
             &mut chat_spec(false),
             &tx,
             context::PdTiming {

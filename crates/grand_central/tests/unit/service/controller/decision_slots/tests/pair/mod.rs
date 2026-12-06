@@ -5,6 +5,7 @@ use super::*;
 use crate::engine::decision::Target;
 
 mod decode;
+mod kept;
 
 /// The pair plan's document of the cases, as generation 1: a request of
 /// the prefill or the decode phase under one pair binding, each side by
@@ -635,13 +636,13 @@ impl Picker for BurstsAtPrefill {
 /// Here a pair's answer is cut for its budget, both sides issued, and a
 /// stage panics at the prefill's release. The fault is the store's count
 /// of a lease's words and none of the decisions', and the answer leaves
-/// as the `Busy` it was cut for. The lease is off the file and the
-/// prefill's claim is gone. The file tells a pair's release a side at a
-/// time, so the decode side stays untold: no stage hears its end, and its
-/// claim stands. That last state is a limit of the telling, not what a
-/// give-up is meant to leave.
+/// as the `Busy` it was cut for. The lease is off the file and both
+/// sides' claims are gone: the file lends a release that names no side
+/// over two live sides as one word, and the session table hears both
+/// ahead of any stage. No call of that telling behind the one that
+/// panicked is made, so no stage hears the decode side's end.
 #[tokio::test]
-async fn a_stage_that_panics_at_a_pairs_give_up_is_held_and_its_decode_stays_untold() {
+async fn a_stage_that_panics_at_a_pairs_give_up_is_held_and_both_claims_go() {
     let short = Duration::from_secs(1);
     let heard = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&heard);
@@ -654,7 +655,6 @@ async fn a_stage_that_panics_at_a_pairs_give_up_is_held_and_its_decode_stays_unt
     let steps = [Duration::ZERO, short].map(Step::At);
     let spec = ruled_pair_plan(&catalog, "bursts");
     let mut bed = bed(Some(spec), true, (2, 8), steps);
-    let decode = side_of(&bed, Role::Decode);
     let frame = budgeted(phased(keyed(7, 1_001), proto::Phase::Prefill), short);
     let keys = side_keys(&frame);
     let answer = bed.ask(frame).await;
@@ -663,10 +663,14 @@ async fn a_stage_that_panics_at_a_pairs_give_up_is_held_and_its_decode_stays_unt
     assert_eq!((bed.store.lifecycle_faults(), faults), (1, 0));
     assert_eq!(bed.counts.outlasted.load(Ordering::Relaxed), 1);
     assert_eq!(bed.store.live(GATEWAY), 0);
-    assert_eq!(*heard.lock(), [Side::Prefill], "the decode's end is untold");
+    assert_eq!(
+        *heard.lock(),
+        [Side::Prefill],
+        "no stage hears the decode's end"
+    );
     let pins = keys.map(|session| pins_of(&bed.store, session));
-    let left = [Some([WorkerId(0); 2]), Some([decode, WorkerId(0)])];
-    assert_eq!(pins, left, "the prefill's claim goes, the decode's stands");
+    let left = [Some([WorkerId(0); 2]); 2];
+    assert_eq!(pins, left, "both claims go");
 }
 
 /// What the engine told a stage of a pair's sides, word by word: the

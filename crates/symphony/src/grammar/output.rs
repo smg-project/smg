@@ -1028,6 +1028,7 @@ impl OutputSpelling {
                     .flatten()
                     .filter_map(Value::as_str)
                     .collect();
+                let required = Required::from(required);
                 let declared = object
                     .get("properties")
                     .and_then(Value::as_object)
@@ -1037,7 +1038,7 @@ impl OutputSpelling {
                         Some(Parameter {
                             key: key.clone(),
                             grammar: parameter(Key::Declared(key), schema)?,
-                            required: required.contains(&key.as_str()),
+                            required: required.holds(key),
                         })
                     })
                     .collect();
@@ -1182,6 +1183,39 @@ struct Parameter<N> {
     key: String,
     grammar: N,
     required: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The required names compared to tell whether a declared parameter is required, for a test
+    /// to count.
+    static REQUIRED_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The names a parameters schema's `required` list holds, each once and sorted, so whether a
+/// declared parameter is required is one search of those names: a list that names a parameter
+/// many times is read once, not once for every declared parameter.
+struct Required<'a>(Vec<&'a str>);
+
+impl<'a> From<Vec<&'a str>> for Required<'a> {
+    fn from(mut names: Vec<&'a str>) -> Self {
+        names.sort_unstable();
+        names.dedup();
+        Self(names)
+    }
+}
+
+impl Required<'_> {
+    /// Whether the list names `key`.
+    fn holds(&self, key: &str) -> bool {
+        self.0
+            .binary_search_by(|name| {
+                #[cfg(test)]
+                REQUIRED_COMPARED.with(|compared| compared.set(compared.get() + 1));
+                name.cmp(&key)
+            })
+            .is_ok()
+    }
 }
 
 /// Arguments whose every value ends with its close.

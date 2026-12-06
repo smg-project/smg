@@ -455,6 +455,54 @@ fn a_controllers_holder_lends_its_own_number_for_a_row_that_states_no_runtime() 
     assert_eq!(lent_by(holder(), over_grpc), [0, 0, 7], "a following host");
 }
 
+/// The holder lays a generation's ring once, over every role's workers
+/// that it answered for, and a walk names each by the id its row states.
+/// A worker with no row stands on no ring. A membership change publishes
+/// another generation, whose ring is its own.
+#[test]
+fn a_generations_ring_holds_every_roles_workers_under_their_rows_ids() {
+    use crate::policies::consistent_hashing::LentRing;
+
+    let replica = Replica::new();
+    replica.register_stray();
+    let rows = [
+        (SINGLE_0, replica.write(SINGLE_0, Role::Single, false)),
+        (PREFILL, replica.write(PREFILL, Role::Prefill, false)),
+        (DECODE, replica.write(DECODE, Role::Decode, false)),
+        (ENCODE, replica.write(ENCODE, Role::Encode, false)),
+    ];
+    let generation = replica.generation();
+    let ring = replica.objects.ring(&generation);
+    let again = replica.objects.ring(&generation);
+    assert!(ptr::eq(ring, again), "laid once a generation");
+
+    // What a walk names, by ids and by addresses: the same workers in the
+    // one order.
+    let walked = |ring: &MembersRing| {
+        let (mut ids, mut urls) = (Vec::new(), Vec::new());
+        ring.walk_ids(0, &mut |id| {
+            ids.push(id);
+            false
+        });
+        ring.walk(0, &mut |url| {
+            urls.push(url.to_owned());
+            false
+        });
+        (ids, urls)
+    };
+    let (ids, urls) = walked(ring);
+    assert_eq!(ids.len(), rows.len(), "the worker with no row is left out");
+    for (id, url) in ids.iter().zip(&urls) {
+        let row = rows.iter().find(|(address, _)| address == url);
+        assert_eq!(row.map(|row| row.1), Some(*id), "{url} by its row's id");
+    }
+
+    replica.write(SINGLE_1, Role::Single, false);
+    let next = replica.generation();
+    assert_eq!(walked(replica.objects.ring(&next)).0.len(), rows.len() + 1);
+    assert_eq!(walked(ring).0, ids, "the earlier generation keeps its ring");
+}
+
 /// The cases of an encode request's columns, in a file of their own.
 mod encode;
 /// The cases of a pair's classes, in a file of their own.

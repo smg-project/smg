@@ -27,9 +27,9 @@
 //! that one find: the shadow profile runs at the place the live decision
 //! kept ([`Engine::shadow_kept`]). A document's check refuses a shadow
 //! profile that reads who holds a prompt there, so such a shadow is named
-//! no rows. The document's one profile that reads a ring may be a
-//! binding's shadow: it is lent the ring and stated its own place inside
-//! its run, as under one binding ([`RequestMaker::shadow_ring`]).
+//! no rows. A profile that reads a ring may be a binding's shadow there:
+//! it is lent the ring and stated its own place inside its run, as under
+//! one binding ([`RequestMaker::shadow_ring`]).
 //!
 //! **Inside a lent placement map.** A head of the map stands by the live
 //! profile's test of the rows named for it, whatever the profile's sample
@@ -76,8 +76,8 @@ use std::{
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use super::{
-    place::Made,
-    single::{self, WholeDecision},
+    made::Made,
+    single::{self, Stepped, WholeDecision},
     InProcess, Loaded, PoolMembers,
 };
 use crate::engine::{
@@ -192,23 +192,62 @@ impl WholeDecision for ShadowByRequest<'_> {
     }
 }
 
-/// The issue of one single request's decision beside which its binding's
-/// shadow said `said` ([`single::issued`]), with that word counted behind
-/// the issue ([`count`]). A stage that panics at the issue is held there:
-/// the decision stands and its shadow is counted.
+/// What the decision of a made single request leaves beside itself, for
+/// the step that issues it ([`issued`]). The pass that places the request
+/// tests for it once, behind the decision, and a decision that leaves
+/// nothing is issued by the pass itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Beside {
+    /// What the binding's shadow said: it is counted behind the issue.
+    Shadow(Shadowed),
+    /// A limit of tokens charged the request, and the word of the charge
+    /// is kept: its pick keeps its lease whatever the document hears of
+    /// one, and the end of that lease trues the limit up. Beside it stands
+    /// what the binding's shadow said, where one was due.
+    Kept(Option<Shadowed>),
+}
+
+impl Beside {
+    /// What the binding's shadow said, where one was due.
+    pub(super) const fn shadow(self) -> Option<Shadowed> {
+        match self {
+            Self::Shadow(said) => Some(said),
+            Self::Kept(said) => said,
+        }
+    }
+
+    /// Says in `said` that a limit of tokens charged the request, beside
+    /// what its shadow said there.
+    pub(super) fn keep(said: &mut Option<Self>) {
+        *said = Some(Self::Kept(said.and_then(Self::shadow)));
+    }
+}
+
+/// The issue of one single request's decision that left `said` beside
+/// itself ([`Beside`]). A decision beside which its binding's shadow said
+/// a word is issued as any is ([`single::issued`]). The pick of one whose
+/// request a limit of tokens charged is issued a lease whatever the
+/// document hears of one ([`single::issued_kept`]). The shadow's word is
+/// counted behind the issue ([`count`]). A stage that panics at the issue
+/// is held there: the decision stands and its shadow is counted.
 ///
-/// Out of line: the path of a binding without a shadow holds no part of
-/// this one.
+/// Out of line: the path of a decision that leaves nothing holds no part
+/// of this one.
 #[inline(never)]
 pub(super) fn issued(
     own: Loaded<'_, '_>,
     decision: Decision,
     request: &Request<'_>,
     now: Instant,
-    said: Shadowed,
+    said: Beside,
 ) -> DecideOutcome {
-    let decided = single::issued(own, decision, request, now);
-    count(own, said, ShadowSide::Single);
+    let decided = match said {
+        Beside::Shadow(_) => single::issued(own, decision, request, now),
+        Beside::Kept(_) => single::issued_kept(own, decision, request, now),
+    };
+    if let Some(said) = said.shadow() {
+        count(own, said, ShadowSide::Single);
+    }
     decided
 }
 
@@ -328,13 +367,17 @@ impl InProcess {
 /// answer is the one the binding would give with no shadow, and the word
 /// is counted by that binding's position.
 ///
+/// `stepped` is the road's word of a step ([`Stepped`]): each form stated
+/// here runs behind it, and a request the step answers has no shadow
+/// decision, as one refused ahead of the whole decision has none.
+///
 /// Out of line, as [`issued`] is.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the whole decision takes, and the binding's shadow"
+    reason = "what the whole decision takes, the binding's shadow and the road's word of a step"
 )]
-pub(super) fn decide(
+pub(super) fn decide<S: Stepped>(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
     members: &PoolMembers,
@@ -343,6 +386,7 @@ pub(super) fn decide(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     binding: (u32, ShadowRows),
+    stepped: S,
 ) -> (Decision, Option<Shadowed>) {
     let spec = &own.document.spec;
     // One test tells the three words of a model whose requests ask by the
@@ -355,25 +399,28 @@ pub(super) fn decide(
         if binding.0 == Engine::BY_REQUEST.0 {
             // The word says a binding of the phase reads holders: the
             // request's own profile is all that is asked.
-            let whole = single::ByRequest(engine.reads_holders_itself(&request.facts));
+            let own_rows = engine.reads_holders_itself(&request.facts);
+            let whole = stepped.whole(single::ByRequest(own_rows));
             let decision = single::decide(own, request, members, maker, late, loads, now, whole);
             return (decision, None);
         }
         let rows = engine.names_holders(&request.facts);
         if binding.0 == Engine::SHADOW_BY_REQUEST.0 {
-            return by_request(own, request, members, maker, late, loads, now, rows);
+            return by_request(
+                own, request, members, maker, late, loads, now, rows, stepped,
+            );
         }
-        let whole = single::SecondByRequest(rows);
+        let whole = stepped.whole(single::SecondByRequest(rows));
         let decision = single::decide(own, request, members, maker, late, loads, now, whole);
         return (decision, None);
     }
     let mut outcome = Shadow::NotDue;
     let lends = |shadow| maker.shadow_ring(spec, shadow);
-    let whole = WithShadow {
+    let whole = stepped.whole(WithShadow {
         binding: (binding.0, binding.1, &lends),
         host_named: request.facts.named.is_some(),
         outcome: &mut outcome,
-    };
+    });
     let decision = single::decide(own, request, members, maker, late, loads, now, whole);
     (decision, said_by(own, outcome))
 }
@@ -409,9 +456,9 @@ fn said_by(own: Loaded<'_, '_>, outcome: Shadow) -> Option<Shadowed> {
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the whole decision takes, and the request's own word of its holders"
+    reason = "what the whole decision takes, the request's own word of its holders and the road's word of a step"
 )]
-fn by_request(
+fn by_request<S: Stepped>(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
     members: &PoolMembers,
@@ -420,15 +467,16 @@ fn by_request(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     rows: u16,
+    stepped: S,
 ) -> (Decision, Option<Shadowed>) {
     let spec = &own.document.spec;
     let mut outcome = Shadow::NotDue;
     let lends = |shadow| maker.shadow_ring(spec, shadow);
-    let whole = ShadowByRequest {
+    let whole = stepped.whole(ShadowByRequest {
         rows,
         lends: &lends,
         outcome: &mut outcome,
-    };
+    });
     let decision = single::decide(own, request, members, maker, late, loads, now, whole);
     (decision, said_by(own, outcome))
 }

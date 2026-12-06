@@ -107,9 +107,9 @@ fn bench_resample_and_log_mel(c: &mut Criterion) {
     group.finish();
 }
 
-/// A batch of unequal clips: every clip is padded to the longest before the
-/// STFT, so the batch costs the longest clip times the batch size regardless of
-/// what the short ones hold. Tracks that the padding behaviour does not regress.
+/// A batch of unequal clips: each clip's frames come from its own samples and
+/// are laid in a batch as wide as the longest, so the batch costs the frames of
+/// its clips. Tracks that the batch behaviour does not regress.
 fn bench_ragged_batch(c: &mut Criterion) {
     let processor = Qwen3AudioProcessor::new();
     let rate = processor.params().sample_rate;

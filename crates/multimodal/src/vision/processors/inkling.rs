@@ -14,6 +14,7 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
+        scratch,
         transforms::{self, TransformError},
     },
 };
@@ -464,13 +465,13 @@ impl VisionPreProcessor for InklingImageProcessor {
         self.batch(
             images,
             |capacity| {
-                let mut patches: Vec<f32> = Vec::new();
-                patches.try_reserve_exact(capacity).map_err(|e| {
+                // From the thread's float pool, where the tensor a sent
+                // request wrote out went back.
+                scratch::try_take_f32_cap(capacity).map_err(|e| {
                     TransformError::ReserveRefused(format!(
                         "Inkling: cannot reserve {capacity} f32 for image patches: {e}"
                     ))
-                })?;
-                Ok(patches)
+                })
             },
             ChannelTables::new(|raw, channel| [normalized(raw, channel)]),
             |patches, total_patches| {

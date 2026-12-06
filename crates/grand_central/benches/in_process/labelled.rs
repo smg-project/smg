@@ -9,7 +9,8 @@
 //! beside the plain cell's is then what the hold costs over the same
 //! workers. On a pair's cell the first worker of each `N` of each of its
 //! two lists carries the label, and each side is held to those
-//! ([`typed`]). Under `--labels-at K` the document's binding at `K` lists the
+//! ([`typed`]). An encode request's cell does the same over its three
+//! lists. Under `--labels-at K` the document's binding at `K` lists the
 //! label in the place of the cell's own: the cell's requests are held to
 //! no label, and the count beside the same run under no label is what a
 //! labelled document costs a request of another binding.

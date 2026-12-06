@@ -324,94 +324,94 @@ impl Records {
 
 /// The packed form's layout: the committed WIT's table, byte for byte. A
 /// change to the table changes these numbers and the test that pins them.
-pub mod layout {
+pub(crate) mod layout {
     /// One candidate row, with the five affinity facts in it. The fields of
     /// the engine's own row take 107 bytes WITHOUT them: the two numbers
     /// are near by accident, each pinned in its own file, and nothing ties
     /// one to the other.
-    pub const ROW: usize = 104;
+    pub(crate) const ROW: usize = 104;
     /// The request block's fixed header; the variable sections follow.
-    pub const HEADER: usize = 80;
+    pub(crate) const HEADER: usize = 80;
     /// The pool block before its zone rows.
-    pub const POOL: usize = 40;
+    pub(crate) const POOL: usize = 40;
     /// One zone row.
-    pub const ZONE: usize = 12;
+    pub(crate) const ZONE: usize = 12;
 
-    pub const ROW_ID: usize = 0;
-    pub const ROW_IN_FLIGHT: usize = 8;
-    pub const ROW_RUNNING: usize = 12;
-    pub const ROW_QUEUED: usize = 16;
-    pub const ROW_WAITING_UNCACHED: usize = 20;
-    pub const ROW_OVERLAP: usize = 24;
-    pub const ROW_PREDICTED: usize = 28;
-    pub const ROW_RESIDENT: usize = 32;
-    pub const ROW_PAIR_CLASS: usize = 36;
-    pub const ROW_ADMITTED_AGE: usize = 40;
-    pub const ROW_REPORT_AGE: usize = 44;
-    pub const ROW_INDEXED_GROWTH: usize = 48;
-    pub const ROW_LIVE_RATE: usize = 52;
-    pub const ROW_MAX_RUNNING: usize = 56;
-    pub const ROW_KV_USAGE: usize = 60;
-    pub const ROW_ACTIVE_KV: usize = 62;
-    pub const ROW_DP_RANK: usize = 64;
-    pub const ROW_DP_SIZE: usize = 66;
-    pub const ROW_ZONE: usize = 68;
-    pub const ROW_ENGINE_KIND: usize = 70;
-    pub const ROW_CONNECTOR: usize = 72;
-    pub const ROW_SESSION_IN_FLIGHT: usize = 74;
-    pub const ROW_HEALTH: usize = 76;
-    pub const ROW_WIRE_MODES: usize = 77;
-    pub const ROW_ROLE: usize = 78;
-    pub const ROW_SOURCE: usize = 79;
-    pub const ROW_BITS: usize = 80;
-    pub const ROW_ACTIVE_SESSIONS: usize = 82;
-    pub const ROW_KEY: usize = 84;
-    pub const ROW_LABELS: usize = 88;
-    pub const ROW_INDEXED_BLOCKS: usize = 96;
+    pub(crate) const ROW_ID: usize = 0;
+    pub(crate) const ROW_IN_FLIGHT: usize = 8;
+    pub(crate) const ROW_RUNNING: usize = 12;
+    pub(crate) const ROW_QUEUED: usize = 16;
+    pub(crate) const ROW_WAITING_UNCACHED: usize = 20;
+    pub(crate) const ROW_OVERLAP: usize = 24;
+    pub(crate) const ROW_PREDICTED: usize = 28;
+    pub(crate) const ROW_RESIDENT: usize = 32;
+    pub(crate) const ROW_PAIR_CLASS: usize = 36;
+    pub(crate) const ROW_ADMITTED_AGE: usize = 40;
+    pub(crate) const ROW_REPORT_AGE: usize = 44;
+    pub(crate) const ROW_INDEXED_GROWTH: usize = 48;
+    pub(crate) const ROW_LIVE_RATE: usize = 52;
+    pub(crate) const ROW_MAX_RUNNING: usize = 56;
+    pub(crate) const ROW_KV_USAGE: usize = 60;
+    pub(crate) const ROW_ACTIVE_KV: usize = 62;
+    pub(crate) const ROW_DP_RANK: usize = 64;
+    pub(crate) const ROW_DP_SIZE: usize = 66;
+    pub(crate) const ROW_ZONE: usize = 68;
+    pub(crate) const ROW_ENGINE_KIND: usize = 70;
+    pub(crate) const ROW_CONNECTOR: usize = 72;
+    pub(crate) const ROW_SESSION_IN_FLIGHT: usize = 74;
+    pub(crate) const ROW_HEALTH: usize = 76;
+    pub(crate) const ROW_WIRE_MODES: usize = 77;
+    pub(crate) const ROW_ROLE: usize = 78;
+    pub(crate) const ROW_SOURCE: usize = 79;
+    pub(crate) const ROW_BITS: usize = 80;
+    pub(crate) const ROW_ACTIVE_SESSIONS: usize = 82;
+    pub(crate) const ROW_KEY: usize = 84;
+    pub(crate) const ROW_LABELS: usize = 88;
+    pub(crate) const ROW_INDEXED_BLOCKS: usize = 96;
 
-    pub const BIT_SESSION_HIT: u8 = 1;
-    pub const BIT_HAS_CAPACITY: u8 = 1 << 1;
-    pub const BIT_HAS_ROOM: u8 = 1 << 2;
-    pub const BIT_EC_COMPATIBLE: u8 = 1 << 3;
-    pub const BIT_VISION: u8 = 1 << 4;
-    pub const BIT_HOST_LOCAL: u8 = 1 << 5;
-    pub const BIT_LOAD_PRESENT: u8 = 1 << 6;
+    pub(crate) const BIT_SESSION_HIT: u8 = 1;
+    pub(crate) const BIT_HAS_CAPACITY: u8 = 1 << 1;
+    pub(crate) const BIT_HAS_ROOM: u8 = 1 << 2;
+    pub(crate) const BIT_EC_COMPATIBLE: u8 = 1 << 3;
+    pub(crate) const BIT_VISION: u8 = 1 << 4;
+    pub(crate) const BIT_HOST_LOCAL: u8 = 1 << 5;
+    pub(crate) const BIT_LOAD_PRESENT: u8 = 1 << 6;
 
-    pub const REQ_NAMESPACE_SEED: usize = 0;
-    pub const REQ_SEED: usize = 8;
-    pub const REQ_TENANT: usize = 16;
-    pub const REQ_SESSION_KEY: usize = 24;
-    pub const REQ_BUDGET: usize = 32;
-    pub const REQ_PROMPT_TOKENS: usize = 36;
-    pub const REQ_MAX_OUTPUT: usize = 40;
-    pub const REQ_PRIORITY: usize = 44;
-    pub const REQ_HASH_COUNT: usize = 48;
-    pub const REQ_TRIED_COUNT: usize = 50;
-    pub const REQ_HEADER_COUNT: usize = 52;
-    pub const REQ_MODEL_LEN: usize = 54;
-    pub const REQ_PHASE: usize = 56;
-    pub const REQ_HASH_KIND: usize = 57;
-    pub const REQ_ATTEMPT: usize = 58;
-    pub const REQ_BITS: usize = 59;
-    pub const REQ_MEDIA_IMAGES: usize = 60;
-    pub const REQ_MEDIA_AUDIO: usize = 62;
-    pub const REQ_MEDIA_VIDEO: usize = 64;
-    pub const REQ_MEDIA_BYTES: usize = 68;
-    pub const REQ_BLOCK_SIZE: usize = 72;
+    pub(crate) const REQ_NAMESPACE_SEED: usize = 0;
+    pub(crate) const REQ_SEED: usize = 8;
+    pub(crate) const REQ_TENANT: usize = 16;
+    pub(crate) const REQ_SESSION_KEY: usize = 24;
+    pub(crate) const REQ_BUDGET: usize = 32;
+    pub(crate) const REQ_PROMPT_TOKENS: usize = 36;
+    pub(crate) const REQ_MAX_OUTPUT: usize = 40;
+    pub(crate) const REQ_PRIORITY: usize = 44;
+    pub(crate) const REQ_HASH_COUNT: usize = 48;
+    pub(crate) const REQ_TRIED_COUNT: usize = 50;
+    pub(crate) const REQ_HEADER_COUNT: usize = 52;
+    pub(crate) const REQ_MODEL_LEN: usize = 54;
+    pub(crate) const REQ_PHASE: usize = 56;
+    pub(crate) const REQ_HASH_KIND: usize = 57;
+    pub(crate) const REQ_ATTEMPT: usize = 58;
+    pub(crate) const REQ_BITS: usize = 59;
+    pub(crate) const REQ_MEDIA_IMAGES: usize = 60;
+    pub(crate) const REQ_MEDIA_AUDIO: usize = 62;
+    pub(crate) const REQ_MEDIA_VIDEO: usize = 64;
+    pub(crate) const REQ_MEDIA_BYTES: usize = 68;
+    pub(crate) const REQ_BLOCK_SIZE: usize = 72;
 
-    pub const REQ_BIT_STREAMING: u8 = 1;
-    pub const REQ_BIT_TENANT_PLAIN: u8 = 1 << 1;
-    pub const REQ_BIT_SESSION_PLAIN: u8 = 1 << 2;
+    pub(crate) const REQ_BIT_STREAMING: u8 = 1;
+    pub(crate) const REQ_BIT_TENANT_PLAIN: u8 = 1 << 1;
+    pub(crate) const REQ_BIT_SESSION_PLAIN: u8 = 1 << 2;
 
-    pub const POOL_SIZE: usize = 0;
-    pub const POOL_REGIME: usize = 4;
-    pub const POOL_MEMBERSHIP_EPOCH: usize = 8;
-    pub const POOL_RING_EPOCH: usize = 16;
-    pub const POOL_GENERATION: usize = 24;
-    pub const POOL_ZONE_COUNT: usize = 32;
-    pub const ZONE_ZONE: usize = 0;
-    pub const ZONE_HEALTHY: usize = 4;
-    pub const ZONE_TOTAL: usize = 8;
+    pub(crate) const POOL_SIZE: usize = 0;
+    pub(crate) const POOL_REGIME: usize = 4;
+    pub(crate) const POOL_MEMBERSHIP_EPOCH: usize = 8;
+    pub(crate) const POOL_RING_EPOCH: usize = 16;
+    pub(crate) const POOL_GENERATION: usize = 24;
+    pub(crate) const POOL_ZONE_COUNT: usize = 32;
+    pub(crate) const ZONE_ZONE: usize = 0;
+    pub(crate) const ZONE_HEALTHY: usize = 4;
+    pub(crate) const ZONE_TOTAL: usize = 8;
 }
 
 /// The packed layout held to the records the bindings generate from the

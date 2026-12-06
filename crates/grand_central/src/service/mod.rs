@@ -24,3 +24,7 @@ pub mod replication;
 pub mod watcher;
 #[cfg(feature = "follower")]
 pub mod worker_follower;
+/// [`worker_follower`] under its keeper's name. The two paths are one module:
+/// the older path stays readable for one release.
+#[cfg(feature = "follower")]
+pub use self::worker_follower as link_keeper;

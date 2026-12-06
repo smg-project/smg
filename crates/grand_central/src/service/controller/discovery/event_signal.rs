@@ -1,26 +1,24 @@
 //! A found row's event signal, stated again behind a generation.
 //!
 //! The door states a row's event signal in the write that makes the row, by
-//! the generation in force then: whether a decision reads the index for the
-//! row's first model. A spec applied later can read the index where the
-//! last one did not, or stop reading it, and an apply writes no row. So
-//! while this replica leads, its discovery states the signal of the rows it
-//! made again ([`EventSignals::run`]): at each start of its provider under
-//! a term, and behind each generation the document door tells. Each of
-//! those passes is followed by one more, the provider's check interval
-//! later. The apply is answered ahead of the pass.
+//! the generation in force then. The signal says whether a decision reads
+//! the index for the row's first model. A spec applied later can read the
+//! index where the last one did not, or stop reading it, and an apply
+//! writes no row. So while this replica leads, its discovery states the
+//! signal of the rows it made again ([`EventSignals::run`]). It does so at
+//! each start of its provider under a term, and behind each generation the
+//! document door tells. Each of those passes is followed by one more, the
+//! provider's check interval later. The apply is answered ahead of the
+//! pass.
 //!
 //! A pass reads each row off the replica's worker objects, outside the
 //! door, and asks what the generation in force gives it
 //! ([`asks_events_under`]). A row whose signal stands takes no turn of the
-//! door: a pass that finds no signal to move writes nothing, and no line.
-//! A row whose signal differs is laid over itself at the replica's door,
-//! under the row's own maker ([`MembershipWriter::found`]). The facts are
-//! the ones that stand under its key in the door's turn, so what a later
-//! writer laid on the row stays, and the door states the signal over them:
-//! one write of the row in place, under the term. The row keeps its id and
-//! its life. Each replica lays the row's object again, so its cache-event
-//! feed moves the worker's stream.
+//! door. A row whose signal differs is laid over itself at the replica's
+//! door, under the row's own maker ([`MembershipWriter::found`]): one
+//! write of the row in place, under the term. The row keeps its id and its
+//! life, and what a later writer laid on the row stays. The pass itself
+//! dials no worker.
 //!
 //! # The ranks of an engine
 //!
@@ -28,56 +26,15 @@
 //! object alone opens the engine's one events stream, and a rank's row
 //! holds a lane for that rank's batches only while it holds the signal. A
 //! stream that starts ahead of a rank's lane states its snapshot of that
-//! rank to no row. So a pass writes in two halves ([`turns_first`]). The
-//! first writes each row above rank 0 that takes the signal, and each rank
-//! 0 row that loses it. The second writes each rank 0 row that takes the
-//! signal and each row above rank 0 that loses it. It holds such a row
-//! back while another row of its engine waits for the first half's write
-//! still: a row held back is the next pass's.
-//!
-//! So a pass gives a rank 0 row the signal only behind every row of its
-//! engine that takes it, whatever order it meets the rows in. Every
-//! replica lays the rows again in the order of the leader's log, which is
-//! the order of the writes. A pass that ends between two rows of an engine
-//! leaves its rank 0 row without the signal: the engine has no events
-//! stream until the next pass, which starts one over every lane. Behind a
-//! wake's first pass that is one check interval, as below.
-//!
-//! # What a pass leaves
-//!
-//! The pass itself dials no worker. A row that another writer moved between
-//! the read and the turn is read and asked once more, and no more than once
-//! in a pass. A row that left or drains is skipped. A pass that meets a
-//! door which does not lead ends there: the next lead's first pass settles
-//! the rows it left.
-//!
-//! # The second pass
-//!
-//! A pass can leave a row for the next one: a row it held back, a row
-//! another writer moved under both asks, a row the door refused, the rows
-//! behind the one where a door that does not lead ended it, and a row it
-//! did not read (the Limits). A start and a generation told are each a
-//! wake, and a wake passes twice: at once, and once more the provider's
-//! check interval later, whatever the first pass left. A pass cannot
-//! count a row it did not read. A generation told ahead of the second
-//! pass takes its place.
-//!
-//! So behind a wake's first pass the next pass comes one check interval
-//! later. Behind its second pass none follows: a row that pass leaves
-//! keeps its signal until the next generation or the next start, and a
-//! row that never settles is asked twice a wake. The line a pass says
-//! tells which of the two it was.
+//! rank to no row. So a pass writes in two halves ([`turns_first`]). It
+//! gives a rank 0 row the signal only behind every row of its engine that
+//! takes it, whatever order it meets the rows in. Every replica lays the
+//! rows again in the order of the leader's log, which is the order of the
+//! writes. A pass that ends between two rows of an engine leaves its rank
+//! 0 row without the signal. The engine then has no events stream until
+//! the next pass, which starts one over every lane.
 //!
 //! # Limits
-//!
-//! Each row a pass moves is a worker object laid again on every replica, as
-//! at any write in place. The leader's health checker probes the worker at
-//! once, its load monitor drops the worker's last report and asks again,
-//! and each replica's follow starts the worker's stream again: with its
-//! cache events, or with its load records alone where a monitor wants
-//! them. The door says its own audit line of each write. A generation that
-//! moves every found worker's signal does all of that for each of them, in
-//! one pass.
 //!
 //! A registration whose turn stands astride a generation's entry states
 //! the earlier generation's signal. A pass that listed the worker objects
@@ -86,13 +43,13 @@
 //! interval: the second pass reads it.
 //!
 //! A door that refuses for an instant under a lead that goes on ends the
-//! pass as a lost lead does, and no next lead comes: the rows it left keep
+//! pass as a lost lead does, and no next lead comes. The rows it left keep
 //! their signal until the next pass. That is one check interval where the
 //! door ended a wake's first pass, and the next wake where it ended the
 //! second.
 //!
 //! An engine whose rank 0 row holds the signal while a row above it waits
-//! for it was left so by another writer: a registration whose turn stands
+//! for it was left so by another writer. A registration whose turn stands
 //! astride a generation's entry states its rows by two generations. The
 //! pass gives the higher rank's row the signal and starts no stream, so
 //! that rank's index begins with the blocks stored from then on.
@@ -112,10 +69,10 @@ use crate::{
     },
 };
 
-/// What states the event signal of a discovery's rows again: the replica's
-/// worker objects, where a pass reads the rows; its store, whose generation
-/// in force says what each row asks; and the replica's own door, where a
-/// pass writes.
+/// What states the event signal of a discovery's rows again. It holds the
+/// replica's worker objects, where a pass reads the rows, and its store,
+/// whose generation in force says what each row asks. It holds the
+/// replica's own door, where a pass writes.
 pub(super) struct EventSignals {
     objects: Arc<Objects<Members>>,
     store: Arc<MemoryStore>,
@@ -162,7 +119,8 @@ impl EventSignals {
     /// One pass runs at a time, and a generation told while it runs is the
     /// next wake. The caller polls this while the replica leads under one
     /// term, beside the term's provider, and drops it where that provider
-    /// ends: a pass stops between two rows, and a wait ends with no pass.
+    /// ends. A pass then stops between two rows, and a wait ends with no
+    /// pass.
     pub(super) async fn run(
         &self,
         mut entered: watch::Receiver<u64>,
@@ -275,7 +233,7 @@ impl EventSignals {
 
     /// Lays `row` over itself at the door, and counts the door's answer in
     /// `passed`. A row another writer moved between the pass's read and
-    /// the door's turn is read and asked once more: a write of the row's
+    /// the door's turn is read and asked once more. A write of the row's
     /// status or of a label is ordinary, and leaves the signal as it was.
     /// The door's reason where it does not lead.
     fn settle(
@@ -342,10 +300,10 @@ fn stated_again(row: &WorkerRow) -> bool {
 }
 
 /// Whether the write of `row`, whose signal the generation moved, stands in
-/// a pass's first half: a row above rank 0 that takes the signal, or a rank
-/// 0 row that loses it. Only a rank 0 row's object opens its engine's
-/// events stream: the rows above it take the signal ahead of it, and lose
-/// it behind it. A row that is its engine whole stands at rank 0.
+/// a pass's first half. That is a row above rank 0 that takes the signal,
+/// or a rank 0 row that loses it. Only a rank 0 row's object opens its
+/// engine's events stream: the rows above it take the signal ahead of it,
+/// and lose it behind it. A row that is its engine whole stands at rank 0.
 fn turns_first(row: &WorkerRow) -> bool {
     (row.facts.dp_rank == 0) == row.facts.signals.events
 }

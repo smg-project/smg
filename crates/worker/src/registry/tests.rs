@@ -1579,6 +1579,42 @@ fn the_retry_override_map_keeps_a_fixed_shard_count() {
     );
 }
 
+/// The library's default takes four shards a CPU, rounded up to a power of
+/// two; the maps no request reads follow it up to 16.
+#[test]
+fn the_capped_shard_amount_follows_the_default_up_to_16() {
+    for (cpus, shards) in [(1, 4), (2, 8), (3, 16), (4, 16), (64, 16)] {
+        let parallelism = NonZeroUsize::new(cpus).unwrap();
+        assert_eq!(capped_shard_amount(parallelism), shards, "{cpus} CPUs");
+    }
+}
+
+/// The six maps no request reads hold what a default map holds on this host,
+/// up to 16 shards.
+#[test]
+fn the_maps_no_request_reads_cap_the_default_shard_count() {
+    use dashmap::Map as _;
+
+    let capped = DashMap::<u8, u8>::new()._shard_count().min(16);
+    let registry = WorkerRegistry::new();
+    for (map, shards) in [
+        ("model_overloaded", registry.model_overloaded._shard_count()),
+        ("model_imports", registry.model_imports._shard_count()),
+        (
+            "connection_workers",
+            registry.connection_workers._shard_count(),
+        ),
+        (
+            "worker_mutation_locks",
+            registry.worker_mutation_locks._shard_count(),
+        ),
+        ("worker_origins", registry.worker_origins._shard_count()),
+        ("import_records", registry.import_records._shard_count()),
+    ] {
+        assert_eq!(shards, capped, "the shard count of {map}");
+    }
+}
+
 // Health-checker integration tests moved to health/manager.rs along with
 // the loop itself. The registry is now a pure collection — see
 // `health::manager::WorkerManager` tests.
@@ -4124,7 +4160,9 @@ fn a_hosts_own_retry_config_stands_until_an_override_enters() {
 /// host's own on an empty and on a held entry, the last worker of a model
 /// that leaves, a settled override that enters, is replaced and leaves) the
 /// count is the number of entries a walk of the map finds that allow one,
-/// and the answer follows it on both sides.
+/// and the answer follows it on both sides. The count of stored entries
+/// is the length of the map, and the config each model reads is the one
+/// the map holds for it.
 #[test]
 fn the_retry_allowance_count_follows_every_write_of_the_overrides() {
     use std::sync::atomic::Ordering;
@@ -4142,6 +4180,21 @@ fn the_retry_allowance_count_follows_every_write_of_the_overrides() {
             "the count against the walk, {step}"
         );
         assert_eq!(walked > 0, expected, "the walk of the map, {step}");
+        assert_eq!(
+            registry.retry_overrides_stored.load(Ordering::Relaxed),
+            registry.model_retry_configs.len(),
+            "the stored count against the map, {step}"
+        );
+        for model in ["held", "settled"] {
+            assert_eq!(
+                registry.get_retry_config(model),
+                registry
+                    .model_retry_configs
+                    .get(model)
+                    .map(|entry| entry.value().config.clone()),
+                "the config of {model}, {step}"
+            );
+        }
         assert_eq!(
             registry.any_model_retry_override_enables_retries(),
             expected,

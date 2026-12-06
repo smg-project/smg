@@ -577,7 +577,7 @@ fn the_start_time_is_set_once_at_construction() {
 #[test]
 fn the_spec_series_render_once_a_source_is_bound() {
     use crate::{
-        service::controller::generations::{
+        service::controller::policy::generations::{
             tests::{with_line, LEAST_LOAD, RANDOM},
             Format,
         },

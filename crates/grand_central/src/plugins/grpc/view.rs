@@ -254,6 +254,9 @@ fn request(facts: &RequestFacts<'_>, exposure: &Exposure, needs: Needs) -> proto
         // Who handed the session key is the host's and the controller's
         // too: no exposure shows it.
         session_key_from_rid: false,
+        // Where the request stands on its host's ring is the host's and
+        // the controller's as well: a plugin is lent no ring to read it by.
+        ring_positions: Vec::new(),
     }
 }
 
@@ -389,6 +392,16 @@ fn decision(d: &Decision, l: &Lease, exposure: &Exposure) -> proto::Decision {
                 emptied_by: shed.emptied_by.to_owned(),
                 retry_after_secs: u32::from(shed.retry_after_secs),
                 wait_allowed: shed.wait_allowed,
+                amount: (match shed.amount {
+                    None => proto::LimitAmount::Unspecified,
+                    Some(decision::LimitAmount::Requests) => proto::LimitAmount::Requests,
+                    Some(decision::LimitAmount::Tokens) => proto::LimitAmount::Tokens,
+                    Some(decision::LimitAmount::OutputTokens) => proto::LimitAmount::OutputTokens,
+                    Some(decision::LimitAmount::UncachedTokens) => {
+                        proto::LimitAmount::UncachedTokens
+                    }
+                    Some(decision::LimitAmount::CachedTokens) => proto::LimitAmount::CachedTokens,
+                }) as i32,
             }),
             &shed.trace,
         ),
@@ -431,8 +444,16 @@ pub(crate) fn dispatched(
     })
 }
 
+/// A lease's completion as a plugin's event carries it: the session's
+/// frame with the cached count left unset. A plugin's record of a completed
+/// lease does not carry that count yet. A module's record takes no field
+/// without a new minor of its contract, and a plugin of either kind reads
+/// one record.
 pub(crate) fn completed(l: &Lease, o: &Outcome) -> proto::lifecycle_event::Event {
-    proto::lifecycle_event::Event::Completed(wire::completed(l.id, o))
+    proto::lifecycle_event::Event::Completed(proto::Completed {
+        tokens_cached: 0,
+        ..wire::completed(l.id, o)
+    })
 }
 
 pub(crate) fn released(l: &Lease, r: ReleaseReason) -> proto::lifecycle_event::Event {

@@ -334,6 +334,27 @@ fn a_singles_dispatch_and_end_name_the_target_the_dispatch_took() {
     );
 }
 
+/// A stage is handed the cached count a completion's frame states, beside
+/// the frame's two counts: a gateway's report reaches a served controller's
+/// stages with the cached part of its input.
+#[test]
+fn a_stage_is_handed_the_cached_count_a_completions_frame_states() {
+    let told = told_of(|bed| {
+        bed.file_single(1);
+        bed.dispatched(1, 0);
+        let frame = proto::Completed {
+            tokens_cached: 5,
+            ..a_completed(1, WorkerId(7))
+        };
+        let hand = open(&bed.store, GATEWAY);
+        completed(&bed.store, &hand, &frame).expect("the frame reads");
+    });
+    let [_, Event::Completed(_, heard)] = told.as_slice() else {
+        panic!("a dispatch and an end: {told:?}");
+    };
+    assert_eq!((heard.tokens_in, heard.tokens_cached), (12, 5));
+}
+
 /// A release before any dispatch, and an end no dispatch came before, are
 /// told under the lease as issued. A dispatch that names no target of the
 /// pick tells nothing and moves nothing.

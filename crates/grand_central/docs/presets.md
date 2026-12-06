@@ -17,7 +17,7 @@ A name the crate does not hold is refused.
 
 - Where those filters leave no worker, a fallback can still place the request: [When no worker is left](guarantees.md#when-no-worker-is-left) has the rules.
 
-- One binding sends every model to that profile.
+- One binding sends every request that takes one worker to that profile, whatever its model.
 
 - The specs below leave the `generation` line out.
 

@@ -109,6 +109,7 @@ pub(crate) fn unlike_the_default(seed: u64, now_micros: u64) -> RequestFacts<'st
         ring_positions: &[21],
         decode_ring_positions: Some(&[22]),
         session_key_from_rid: true,
+        held_blocks: 2,
     }
 }
 
@@ -355,6 +356,7 @@ fn a_report_age_limit_preserves_the_stages_methods() {
                 tokens_in: 0,
                 tokens_out: 0,
                 duration_micros: 0,
+                tokens_cached: 0,
             },
         );
         stage.on_released(&lease, ReleaseReason::Abandoned);

@@ -20,6 +20,8 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 
+#[cfg(feature = "worker-host")]
+use crate::engine::view::fingerprint;
 #[cfg(feature = "controller")]
 use crate::engine::{
     explain::shadow::{ShadowCount, ShadowsRead},
@@ -37,9 +39,8 @@ use crate::{
         health::VetoWrite,
         journal::{Journal, Position},
         leases::{DecodeMark, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, Sides},
-        membership::same_worker,
         snapshot::{left_models, micros, StoreSnapshot, Writer},
-        workers::{MembershipChange, WorkerFacts, WorkerRow, WorkerStatus},
+        workers::{same_worker, MembershipChange, WorkerFacts, WorkerRow, WorkerStatus},
         GatewayId, StaleGeneration,
     },
     tracking::{
@@ -1000,33 +1001,48 @@ impl MemoryStore {
     /// the load lock, as a membership write does: a writer's wait, never a
     /// decision's.
     ///
-    /// In a build with the `in-process` feature the store keeps one
-    /// engine for its life and the generation is put in force on it, by
-    /// the call a host that decides in its own process makes
-    /// (`InProcess::apply`). The session table and its pins, the records
-    /// of sent prefixes and the stage objects of each profile that did not
-    /// change stand across the apply, as that call rules. A build without
-    /// that feature keeps nothing: every stage is built new. That call
-    /// runs under both locks, behind the last word that may refuse the
-    /// generation: a generation the store does not publish is never in
-    /// force on the engine. A number that does not rise is refused behind
-    /// that word too, by the number alone, and keeps nothing. The stages
-    /// it built new are then told every member once, by id
-    /// ([`Membership::Snapshot`]), under the workers lock and with the load
-    /// lock let go: they start empty, and a stage kept heard each member as
-    /// it came. Each membership write after it is told behind the same
-    /// lock, in its order. A count of sends stands where a profile that
-    /// reads it is kept. One thing built new does not start empty: a count
-    /// of sends none of whose readers is kept. It takes over the standing
-    /// generation's count under the same two settings, or else a copy of
-    /// the sends that generation's counts hold, before the publication
-    /// ([`Engine::succeed`](crate::engine::Engine::succeed)). The
-    /// take-over is a step of the call that puts the generation in place
-    /// of the standing one, under the workers lock and the load lock. A
-    /// copy takes as long as the sends it copies, and a taker of the load
-    /// lock alone waits for it too. A send told behind a copy and ahead of
-    /// the publication enters the standing generation's counts: it is in
-    /// no copy.
+    /// In a build with the `in-process` feature the store keeps one engine
+    /// for its life and the generation is put in force on it, by the call a
+    /// host that decides in its own process makes (`InProcess::apply`). The
+    /// session table and its pins, the records of sent prefixes and the
+    /// stage objects of each profile that did not change stand across the
+    /// apply, as that call rules. A build without that feature keeps
+    /// nothing: every stage is built new. That call runs under both locks,
+    /// behind the last word that may refuse the generation: a generation
+    /// the store does not publish is never in force on the engine. A number
+    /// that does not rise is refused behind that word too, by the number
+    /// alone, and keeps nothing. The stages it built new are then told
+    /// every member once, by id ([`Membership::Snapshot`]), under the
+    /// workers lock and with the load lock let go: they start empty, and a
+    /// stage kept heard each member as it came. Each membership write after
+    /// it is told behind the same lock, in its order. A count of sends
+    /// stands where the standing generation holds one under the same
+    /// settings, whether a profile that reads it is kept or not: a profile
+    /// built new reads that count. One thing built new does not start
+    /// empty: a count of sends under settings that no standing count has.
+    /// It takes a copy of the sends that generation's counts hold, before
+    /// the publication
+    /// ([`Engine::succeed`](crate::engine::Engine::succeed)). One such
+    /// count takes no copy, where both generations state an admission's
+    /// load limit: a load limit's count under another report delay and no
+    /// time limit. It goes on with a standing count under no time limit
+    /// that counts each send whole, and reads that count's entries by its
+    /// own delay: the one its load limit read, where the generation leaves
+    /// that one behind or a count that no load limit reads keeps its
+    /// settings, else one that the generation leaves behind. In the second
+    /// place the count that keeps those settings does not stand: it is
+    /// built new and takes such a copy, and each profile that reads it is
+    /// built new. Where a second load limit's count holds the count its
+    /// load limit read, the load limit's count takes a copy of that one,
+    /// and is told each word that the standing generation's engine is told
+    /// from the copy's read on. A build without the `in-process` feature
+    /// keeps no count: one built new takes over the standing generation's
+    /// count under the same settings, or else such a copy. The take-over is
+    /// a step of the call that puts the generation in place of the standing
+    /// one, under the workers lock and the load lock. A copy takes as long
+    /// as the sends it copies, and a taker of the load lock alone waits for
+    /// it too. A send told behind a copy and ahead of the publication
+    /// enters the standing generation's counts: it is in no copy.
     ///
     /// A decision that read its world ahead of the apply ends under that
     /// world's generation: its list's value, its lease and the stages told
@@ -1130,10 +1146,11 @@ impl MemoryStore {
                     offered: generation,
                 });
             }
-            // The generation is put in place inside this call, and there a
-            // count of sends built new takes over what the standing counts
-            // hold. A copy of them is so made under both locks: a taker of
-            // the load lock alone waits for it.
+            // The generation is put in place inside this call. There a
+            // count of sends goes on where its settings stand, and one
+            // built new takes over what the standing counts hold. A copy
+            // of them is so made under both locks: a taker of the load
+            // lock alone waits for it.
             let writer = &mut loads.writer;
             let (world, before) = writer.apply(spec)?;
             // A case's hook runs here, under both locks, between the engine's
@@ -2083,6 +2100,26 @@ impl MemoryStore {
         self.workers.lock().rows.contains_key(&id)
     }
 
+    /// Every member with the fingerprint of its registration key
+    /// ([`fingerprint`] over the key's bytes), in no order: the index of
+    /// keys, walked once in one hold of the membership lock. Two keys that
+    /// share a fingerprint both stand in the list. A link's keeper asks it
+    /// behind a snapshot its watch laid, for the keys its link states. A
+    /// controller asks it where a gateway's page names by its key a worker
+    /// it does not list. No request's road asks it.
+    #[cfg_attr(
+        not(any(feature = "follower", feature = "controller")),
+        expect(
+            dead_code,
+            reason = "a link's keeper and a controller's session read the keys"
+        )
+    )]
+    pub(crate) fn keyed(&self) -> Vec<(WorkerId, u64)> {
+        let workers = self.workers.lock();
+        let keyed = |(key, id): (&String, &WorkerId)| (*id, fingerprint(key.as_bytes()));
+        workers.by_key.iter().map(keyed).collect()
+    }
+
     /// How many gateways hold a standing veto on each worker at `now`: one
     /// pass over the vetoes in one hold of the health lock, for an
     /// operator's read of the rows' health. A veto stands until its
@@ -2639,6 +2676,16 @@ struct FiledDecode {
     /// ([`Leases::filed_again`]). A pair that any other door files says
     /// none: its record is filed whole, and no decision is in hand.
     canary: bool,
+    /// The first decision's word of the row of the pair's prefill: what a
+    /// decode call holds that prefill's row to, read with the pair it
+    /// holds (`MemoryStore::held_pair`). The door of a pair's decision
+    /// writes it once (`MemoryStore::issue_decided_pair`), and it stands
+    /// wherever [`Self::canary`] stands: an issue of the side and its undo
+    /// leave it, and a pair a dispatch said late files again is filed
+    /// under it. `0` says none, as a pair that any other door files does:
+    /// its decode call takes no worker. The file reads no meaning in the
+    /// word: the decider that wrote it compares it.
+    prefill_row: u64,
 }
 
 /// One issue of a chosen decode side, for a caller that may undo it
@@ -2691,9 +2738,11 @@ type Replaced = (DecodeSide, Instant);
 /// instant the lease was issued at. Then comes the side's own word of
 /// whether it is kept from its profile ([`DecodeSide::untold`]), as its
 /// first decision filed it: a decode decided again keeps that word where
-/// it names the same decode. Last comes whether the binding's canary
+/// it names the same decode. Then comes whether the binding's canary
 /// decided the pair, as that first decision said it: a decode decided
-/// again follows it.
+/// again follows it. Last comes that decision's word of the row of the
+/// held prefill ([`FiledDecode::prefill_row`]), `0` where it said none:
+/// the call tests the prefill's row against it.
 #[cfg(feature = "controller")]
 pub(crate) type HeldPair = (
     WorkerId,
@@ -2702,15 +2751,30 @@ pub(crate) type HeldPair = (
     u64,
     bool,
     bool,
+    u64,
 );
+
+/// A pair's two words of its first decision, as the door of that decision
+/// hands them to the file ([`MemoryStore::issue_decided_pair`]): whether
+/// the binding's canary decided the pair ([`FiledDecode::canary`]), then
+/// the decision's word of the row of the pair's prefill
+/// ([`FiledDecode::prefill_row`]). The file keeps both beside the decode
+/// side, and what it remembers of a pair keeps both.
+pub(crate) type FirstSaid = (bool, u64);
+
+/// What a pair says of a first decision where none is in hand: no canary,
+/// and no word of its prefill's row.
+pub(crate) const UNSAID: FirstSaid = (false, 0);
 
 impl FiledDecode {
     /// `side` as a door files it with `booked`, the handle of its worker's
-    /// count, under `canary`, its pair's word of the canary
-    /// ([`Self::canary`]). Only a live side books a count at filing.
-    fn laid(side: DecodeSide, booked: Option<Count>, canary: bool) -> Self {
+    /// count, under `said`, its pair's two words of its first decision:
+    /// the canary's ([`Self::canary`]), then the one of its prefill's row
+    /// ([`Self::prefill_row`]). Only a live side books a count at filing.
+    fn laid(side: DecodeSide, booked: Option<Count>, said: FirstSaid) -> Self {
         let booked = booked.filter(|_| side.state.is_live());
         let filed_chosen = side.state.is_chosen();
+        let (canary, prefill_row) = said;
         Self {
             side,
             booked,
@@ -2721,6 +2785,7 @@ impl FiledDecode {
             encode_out: false,
             due_ended: false,
             canary,
+            prefill_row,
         }
     }
 
@@ -3158,16 +3223,17 @@ impl Leases {
     fn file(&mut self, key: Key, record: LeaseRecord, booked: Option<Count>, pair: Paired) {
         self.remembered.forget(&key);
         // A record filed whole says nothing of its decision: it counts
-        // for its key wherever it has one, and a pair says no canary.
-        self.file_as(key, record, booked, pair, true, false);
+        // for its key wherever it has one, and a pair says no canary and
+        // no word of its prefill's row.
+        self.file_as(key, record, booked, pair, true, UNSAID);
     }
 
-    /// [`Self::file`] under words of its own for `keyed` and `canary`:
+    /// [`Self::file`] under words of its own for `keyed` and `said`:
     /// whether the lease's sides book their key's requests in flight
-    /// ([`Held::keyed`]), and whether the binding's canary decided the
-    /// pair ([`FiledDecode::canary`]). A lease filed again counts as its
-    /// first filing said, and a pair filed again says what its first
-    /// decision said ([`Self::filed_again`]).
+    /// ([`Held::keyed`]), and a pair's two words of its first decision
+    /// ([`FirstSaid`]). A lease filed again counts as its first filing
+    /// said, and a pair filed again says what its first decision said
+    /// ([`Self::filed_again`]).
     fn file_as(
         &mut self,
         key: Key,
@@ -3175,11 +3241,11 @@ impl Leases {
         booked: Option<Count>,
         pair: Paired,
         keyed: bool,
-        canary: bool,
+        said: FirstSaid,
     ) {
         self.end(&key);
         let booked = marked(&mut record, booked, &pair);
-        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked, canary));
+        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked, said));
         book_laid(&record, booked.as_deref(), side.as_ref(), keyed);
         self.queue_laid(key, &record, side.as_ref().map(|side| &side.side));
         // A record is laid in the states it is handed: it takes flight
@@ -3475,6 +3541,11 @@ impl Leases {
         // new count added before the first is taken; another rank of the
         // lease's own worker moves no count.
         let Some((target, _)) = held.record.target_at(dispatch.target_index) else {
+            // No target of the pick: the file's teller is lent nothing of
+            // this dispatch, and the record says that no count took the
+            // send.
+            #[cfg(feature = "controller")]
+            held.record.untaken_at(dispatch.target_index);
             return Some(found);
         };
         if target != held.record.target {
@@ -3575,7 +3646,8 @@ impl Leases {
         record.dispatch_deadline = at + DISPATCH_TTL;
         let pair = found.decode.map(|side| (side, counts.of_side(&side)));
         let booked = counts.of(record.target);
-        self.file_as(*key, record, booked, pair, kept.keyed, kept.canary);
+        let said = (kept.canary, kept.prefill_row);
+        self.file_as(*key, record, booked, pair, kept.keyed, said);
         self.dispatched(counts, key, dispatch, at)?;
         Some(left_whole(found))
     }
@@ -3732,6 +3804,13 @@ impl Leases {
                 // the pick holds no target at moves nothing.
                 if decode.side.target_at(dispatch.target_index).is_some() {
                     decode.taken = dispatch.target_index;
+                } else {
+                    // Where the index names no target of the prefill's
+                    // either, the file's teller is lent nothing of this
+                    // dispatch: the record says that no count took the
+                    // send.
+                    #[cfg(feature = "controller")]
+                    held.record.untaken_at(dispatch.target_index);
                 }
             }
             Side::Decode if decode.side.state.is_issued() => {
@@ -3749,6 +3828,12 @@ impl Leases {
                         side.target = target;
                     }
                     side.target_index = dispatch.target_index;
+                } else {
+                    // No target of the side's pick: the file's teller is
+                    // lent nothing of this dispatch, and the side's own
+                    // record says that no count took the send.
+                    #[cfg(feature = "controller")]
+                    side.untaken_at(dispatch.target_index);
                 }
             }
             Side::Decode if decode.side.state.is_chosen() => {
@@ -3971,11 +4056,12 @@ impl Leases {
     fn abandon_due(&mut self, key: &Key, now: Instant) -> Option<Sides> {
         let held = self.records.get(key);
         let keyed = held.is_some_and(|held| held.keyed);
-        // A pair's word of its canary stands beside its decode side, and
-        // the end hands the sides alone: it is read ahead of the end.
-        let canary = held
+        // A pair's two words of its first decision stand beside its decode
+        // side, and the end hands the sides alone: they are read ahead of
+        // the end.
+        let said = held
             .and_then(|held| self.decodes.get(held.decode, key))
-            .is_some_and(|decode| decode.canary);
+            .map_or(UNSAID, |decode| (decode.canary, decode.prefill_row));
         let found = self.abandon(key)?;
         let abandoned = |state: LeaseState| state == LeaseState::Released(ReleaseReason::Abandoned);
         if abandoned(found.record.state) || found.decode.is_some_and(|side| abandoned(side.state)) {
@@ -3989,7 +4075,7 @@ impl Leases {
             };
             decode.due_ended = true;
         }
-        if self.remembered.keep(*key, found, keyed, canary, now) {
+        if self.remembered.keep(*key, found, keyed, said, now) {
             self.next_due.ask();
         }
         Some(found)
@@ -4165,12 +4251,14 @@ impl MemoryStore {
     /// or its dispatch, and a decode call's side books the session its own
     /// frame states, whatever the pair's first frame stated.
     ///
-    /// `canary` is the decision's word of whether the binding's canary
-    /// decided the pair
+    /// `said` holds the decision's two words of the pair ([`FirstSaid`]).
+    /// The first is whether the binding's canary decided the pair
     /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
-    /// The file keeps it beside the decode side, and a decode call reads
-    /// it with the pair it holds ([`Self::held_pair`]): the call's decode
-    /// follows the pair.
+    /// The second is the decision's word of the row of the pair's prefill,
+    /// `0` where it says none. The file keeps both beside the decode side,
+    /// and a decode call reads them with the pair it holds
+    /// ([`Self::held_pair`]): the call's decode follows the pair, and the
+    /// call tests its prefill's row against the word.
     ///
     /// # Errors
     ///
@@ -4180,10 +4268,10 @@ impl MemoryStore {
         &self,
         record: LeaseRecord,
         side: DecodeSide,
-        canary: bool,
+        said: FirstSaid,
         issued: impl Fn(&crate::tracking::Lease),
     ) -> Result<crate::tracking::Lease, LeaseRefused> {
-        self.issue_minted(record, Some((side, canary)), true, issued)
+        self.issue_minted(record, Some((side, said)), true, issued)
     }
 
     /// [`MemoryStore::issue_decode`] for a caller that tells the issue:
@@ -4355,9 +4443,9 @@ impl MemoryStore {
     /// lease states it (`Lease::issued_micros`). Every word of the lease is
     /// told under that date, and a claim the call makes is dated by it.
     ///
-    /// Last come two words the pair's first decision filed: whether the
-    /// decode side is kept from its profile, and whether the binding's
-    /// canary decided the pair.
+    /// Last come three words the pair's first decision filed: whether the
+    /// decode side is kept from its profile, whether the binding's canary
+    /// decided the pair, and its word of the row of the held prefill.
     ///
     /// # Errors
     ///
@@ -4380,6 +4468,7 @@ impl MemoryStore {
                     issued_micros,
                     decode.side.untold,
                     decode.canary,
+                    decode.prefill_row,
                 )
             })
     }
@@ -4407,15 +4496,15 @@ impl MemoryStore {
     /// The one issue behind the doors: a single's lease with no `pair`,
     /// which then reads no decode part and takes no branch of one, and
     /// with `keyed` a lease that books its key's requests in flight. A
-    /// pair's decode side comes with its decision's word of the canary,
-    /// which the file keeps beside the side.
+    /// pair's decode side comes with its decision's two words of the pair
+    /// ([`FirstSaid`]), which the file keeps beside the side.
     /// Inline in each door, so the single's door is the issue it was and
     /// tests no key.
     #[inline(always)]
     fn issue_minted(
         &self,
         mut record: LeaseRecord,
-        pair: Option<(DecodeSide, bool)>,
+        pair: Option<(DecodeSide, FirstSaid)>,
         keyed: bool,
         issued: impl Fn(&crate::tracking::Lease),
     ) -> Result<crate::tracking::Lease, LeaseRefused> {
@@ -4425,7 +4514,7 @@ impl MemoryStore {
         // before the turn is taken. A side filed chosen asks none.
         let counts = self.counts();
         let booked = counts.of(record.target);
-        let canary = pair.is_some_and(|(_, canary)| canary);
+        let said = pair.map_or(UNSAID, |(_, said)| said);
         let pair = pair.map(|(side, _)| side);
         let told = pair;
         let pair: Paired = pair.map(|side| (side, counts.of_side(&side)));
@@ -4445,7 +4534,7 @@ impl MemoryStore {
             return Err(unminted);
         }
         let booked = marked(&mut record, booked, &pair);
-        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked, canary));
+        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked, said));
         let on_file = &mut *leases;
         let key = loop {
             record.lease.id = on_file.mint(&self.blocks, file).ok_or(unminted)?;
@@ -5075,8 +5164,15 @@ impl MemoryStore {
     /// pair: where the page lists the decode alone, a remembered prefill
     /// that still waits reads ended, and the decode's dispatch files the
     /// pair. Where the decode the file remembers had ended, the page
-    /// restores nothing ([`Listed::Refused`]). A record of a term above the
-    /// store's, or whose id names no file yet, is laid nowhere.
+    /// restores nothing ([`Listed::Refused`]).
+    ///
+    /// Among several files, an id of the store's own term from a block
+    /// none of them claimed is another run's: a controller that runs
+    /// alone leads its term again. The blocks up to the id's own are
+    /// claimed first, below the term's mark ([`Blocks::claim_to`]): the id
+    /// then names its block's file, and this run mints no id of those
+    /// blocks. A record of a term above the store's, or whose id names no
+    /// file even so, is laid nowhere.
     ///
     /// `sent` is the pages' word that the gateway sent the request: the
     /// record's own side first, then a pair's decode side. Each dispatch
@@ -5110,7 +5206,11 @@ impl MemoryStore {
         let mut at = self.file_of(id);
         let (mut leases, settled) = loop {
             let leases = self.turn_of(at);
-            match self.blocks.settled(id, files) {
+            // An id of the store's own term from a block no file claimed
+            // is another run's: the blocks up to its own are claimed.
+            let settled = self.blocks.settled(id, files);
+            let settled = settled.or_else(|| self.blocks.claim_to(leases.term, id, files));
+            match settled {
                 Some(named) if named != at => at = named,
                 settled => break (leases, settled),
             }
@@ -5151,16 +5251,17 @@ impl MemoryStore {
             // the file's places until the word is applied.
             if due.is_some() {
                 if let Some(kept) = leases.remembered.get(&key, now) {
-                    let (sides, keyed, canary) = (kept.sides, kept.keyed, kept.canary);
-                    leases.remembered.hold(key, sides, keyed, canary, now);
+                    let said = (kept.canary, kept.prefill_row);
+                    let (sides, keyed) = (kept.sides, kept.keyed);
+                    leases.remembered.hold(key, sides, keyed, said, now);
                 }
             }
             return Listed::Sent([own, decode]);
         }
         let known = leases.remembered.get(&key, now);
-        let known = known.map(|kept| (kept.sides, kept.keyed, kept.canary));
-        // A page says no canary.
-        let (mut found, keyed, canary) = known.unwrap_or((page, true, false));
+        let known = known.map(|kept| (kept.sides, kept.keyed, (kept.canary, kept.prefill_row)));
+        // A page says no canary, and no word of a prefill's row.
+        let (mut found, keyed, said) = known.unwrap_or((page, true, UNSAID));
         let Some([own, decode]) = listed_places(&found, &page) else {
             return Listed::Refused;
         };
@@ -5180,11 +5281,11 @@ impl MemoryStore {
                 .settle(&key, Side::Prefill, page.record.state);
         }
         if sent_own || sent_decode {
-            leases.remembered.hold(key, found, keyed, canary, now);
+            leases.remembered.hold(key, found, keyed, said, now);
             let owed = [own.filter(|_| sent_own), decode.filter(|_| sent_decode)];
             return Listed::Sent(owed);
         }
-        if known.is_none() && leases.remembered.keep(key, found, true, false, now) {
+        if known.is_none() && leases.remembered.keep(key, found, true, UNSAID, now) {
             leases.next_due.ask();
         }
         Listed::Laid

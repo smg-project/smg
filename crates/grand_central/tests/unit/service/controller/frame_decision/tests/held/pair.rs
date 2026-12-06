@@ -6,6 +6,8 @@
 
 use super::*;
 
+mod kept;
+
 /// A preset whose profile takes turns: a side under it reads no number.
 const TURNS: &str = "round_robin";
 
@@ -16,9 +18,9 @@ const RING: &str = "consistent_hashing";
 /// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// The lines of the cases' admission: one a pool, of `capacity` sends a
+/// The load limits of the cases' admission: one a pool, of `capacity` sends a
 /// worker.
-fn pool_lines(capacity: u32) -> serde_json::Value {
+fn pool_load_limits(capacity: u32) -> serde_json::Value {
     serde_json::json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": capacity },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": capacity },
@@ -43,12 +45,12 @@ fn pair_bed(document: AppliedSpec) -> Bed {
 
 /// [`pair_bed`] under the stock pair of the presets `sides` as generation
 /// 1, whose admission holds every band under zero ([`holding_with`]) with
-/// [`pool_lines`] of `capacity`: twice `capacity` pairs fit a pool.
+/// [`pool_load_limits`] of `capacity`: twice `capacity` pairs fit a pool.
 fn held_pairs((prefill, decode): (&str, &str), capacity: u32) -> Bed {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets of this build");
     document.generation = 1;
     let catalog = StageRegistry::builtin();
-    pair_bed(holding_with(document, pool_lines(capacity), catalog))
+    pair_bed(holding_with(document, pool_load_limits(capacity), catalog))
 }
 
 /// The frame of the pair `n` at its prefill in the band -100, which sends
@@ -57,6 +59,7 @@ fn pair_frame(n: u8, later: bool) -> proto::DecideRequest {
     let mut frame = at_prefill(n, WireModes::NONE, None);
     frame.facts.as_mut().expect("the frame's facts").priority = -100;
     frame.decode_later = later;
+    frame.holds_requests = true;
     frame
 }
 
@@ -114,11 +117,11 @@ fn prefill_ended(lease: &Lease) -> proto::Completed {
     }
 }
 
-/// A pair that fits books its part on the lines of both its pools, under
+/// A pair that fits books its part on the load limits of both its pools, under
 /// its lease from the filing on. The prefills' part books on to the
 /// prefill's dispatch. A decode issued with its prefill is in the count of
 /// sends from that issue. So the decodes' part ends behind it, at the
-/// filing: the line reads the decode once.
+/// filing: the load limit reads the decode once.
 ///
 /// A pair given up ends its prefills' part, and no word takes a counted
 /// decode back. A prefill's end that no dispatch came ahead of leaves no
@@ -176,6 +179,53 @@ fn a_pair_books_its_prefill_to_its_dispatch_and_its_decode_to_its_issue() {
         booked_on(store),
         (vec![2.0, 4.0], 1),
         "the decode books until its issue"
+    );
+}
+
+/// A prefill's end that no dispatch came ahead of ends no send: a count
+/// takes a prefill at its dispatch, and this one never went. The
+/// prefills in flight count on across the upkeep's pass. A decode
+/// issued with its prefill was counted at that issue: its end takes it
+/// out, with no dispatch ahead of it too.
+#[test]
+fn a_prefills_end_that_no_dispatch_came_ahead_of_takes_nothing_of_a_send_in_flight() {
+    let bed = held_pairs((TURNS, TURNS), 4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let now = Instant::now();
+    let pair = |n: u8| {
+        let filed = filed_pair(&bed, (n, false), 1).expect("the store files the leases");
+        let (prefill, decode) = filed.expect("a pick");
+        let decode = decode.expect("the decode is issued with its prefill");
+        (prefill, decode)
+    };
+    // The two prefills take turns: each holds a send, whichever the
+    // third pair books.
+    let flying = [pair(1).0, pair(2).0];
+    assert_ne!(flying[0].booked, flying[1].booked, "a send a prefill");
+    for lease in &flying {
+        let frame = sent(lease, proto::Side::Prefill, 0);
+        lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+    }
+    let (unsent, decode) = pair(3);
+    assert_eq!(booked_on(store), (vec![3.0, 3.0], 1));
+    completed(store, &hand, &prefill_ended(&unsent)).expect("the frame reads");
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    assert_eq!(
+        booked_on(store),
+        (vec![2.0, 3.0], 0),
+        "both prefills in flight count on"
+    );
+    let ended = proto::Completed {
+        side: proto::Side::Decode.into(),
+        ..a_completed(unsent.id.0, decode.booked)
+    };
+    completed(store, &hand, &ended).expect("the frame reads");
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    assert_eq!(
+        booked_on(store),
+        (vec![2.0, 2.0], 0),
+        "a decode counted at its issue ends with no dispatch"
     );
 }
 
@@ -251,6 +301,129 @@ fn a_later_decode_books_until_its_dispatch_its_decode_call_or_its_prefills_end()
     assert_eq!(booked_on(store), (vec![3.0, 2.0], 0));
 }
 
+/// A pair's prefill that is released behind its dispatch ends its send,
+/// on the prefills' load limit alone: no completion will follow that release.
+/// A gateway's `Released` frame that names the side says one, and so does
+/// the controller's own word where the pair's gateway is let go. That word
+/// ends the decode's send too, as the release of a decode that was issued
+/// did before. Each load limit is read behind the engine's upkeep.
+#[test]
+fn a_pairs_prefill_released_behind_its_dispatch_ends_its_send() {
+    let bed = held_pairs((TURNS, TURNS), 4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let now = Instant::now();
+    let in_flight = |n: u8| {
+        let filed = filed_pair(&bed, (n, false), 1).expect("the store files the leases");
+        let (prefill, _) = filed.expect("a pick");
+        for side in [proto::Side::Prefill, proto::Side::Decode] {
+            let frame = sent(&prefill, side, 0);
+            lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+        }
+        prefill
+    };
+    let swept = || {
+        store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+        booked_on(store)
+    };
+    let named = in_flight(1);
+    in_flight(2);
+    assert_eq!(swept(), (vec![2.0, 2.0], 0), "four sends in flight");
+
+    let frame = released_side(&named, proto::Side::Prefill);
+    lifecycle::released(store, &hand, &frame).expect("the frame reads");
+    assert_eq!(swept(), (vec![1.0, 2.0], 0), "the named prefill's send");
+
+    assert_eq!(store.drop_gateways(&[GATEWAY]), [2]);
+    assert_eq!(swept(), (vec![0.0, 0.0], 0), "every send of the gateway");
+}
+
+/// A pair's prefill that is released behind a dispatch which named no
+/// target of its pick ends no send. The file marks that prefill
+/// dispatched, and tells nothing of the dispatch: no count took the side's
+/// send. So its release leaves the prefills' load limit with the sends of the
+/// pairs in flight, on the prefill that holds one of them too.
+#[test]
+fn a_pairs_prefill_released_behind_a_dispatch_that_named_no_target_ends_no_send() {
+    let bed = held_pairs((TURNS, TURNS), 4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let now = Instant::now();
+    let swept = || {
+        store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+        booked_on(store)
+    };
+    // A pair in flight on each prefill.
+    for n in 1..=2 {
+        let filed = filed_pair(&bed, (n, false), 1).expect("the store files the leases");
+        let (prefill, _) = filed.expect("a pick");
+        for side in [proto::Side::Prefill, proto::Side::Decode] {
+            let frame = sent(&prefill, side, 0);
+            lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+        }
+    }
+    assert_eq!(swept(), (vec![2.0, 2.0], 0), "four sends in flight");
+
+    let filed = filed_pair(&bed, (3, false), 1).expect("the store files the leases");
+    let (unnamed, _) = filed.expect("a pick");
+    let frame = sent(&unnamed, proto::Side::Prefill, 7);
+    lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+    let on_file = MemoryStore::get(store, GATEWAY, unnamed.id).expect("on file");
+    assert!(
+        matches!(on_file.state, LeaseState::Dispatched { .. }),
+        "{on_file:?}"
+    );
+    let stood = swept();
+    assert_eq!(stood.0[..1], [2.0], "no count took its send: {stood:?}");
+
+    let frame = released_side(&unnamed, proto::Side::Prefill);
+    lifecycle::released(store, &hand, &frame).expect("the frame reads");
+    assert_eq!(swept(), stood, "no send ended with it");
+}
+
+/// A pair's prefill that ends behind a dispatch which named no target
+/// of its pick ends no send either. The file marks that prefill
+/// dispatched, and tells nothing of the dispatch: no count took the
+/// side's send, and the record keeps that word. So its completion
+/// leaves the prefills' load limit with the sends of the pairs in
+/// flight, on the prefill that holds one of them too.
+#[test]
+fn a_pairs_prefills_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
+    let bed = held_pairs((TURNS, TURNS), 4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let now = Instant::now();
+    let swept = || {
+        store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+        booked_on(store)
+    };
+    // A pair in flight on each prefill.
+    for n in 1..=2 {
+        let filed = filed_pair(&bed, (n, false), 1).expect("the store files the leases");
+        let (prefill, _) = filed.expect("a pick");
+        for side in [proto::Side::Prefill, proto::Side::Decode] {
+            let frame = sent(&prefill, side, 0);
+            lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+        }
+    }
+    assert_eq!(swept(), (vec![2.0, 2.0], 0), "four sends in flight");
+
+    let filed = filed_pair(&bed, (3, false), 1).expect("the store files the leases");
+    let (unnamed, _) = filed.expect("a pick");
+    let frame = sent(&unnamed, proto::Side::Prefill, 7);
+    lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+    let on_file = MemoryStore::get(store, GATEWAY, unnamed.id).expect("on file");
+    assert!(
+        matches!(on_file.state, LeaseState::Dispatched { .. }),
+        "{on_file:?}"
+    );
+    let stood = swept();
+    assert_eq!(stood.0[..1], [2.0], "no count took its send: {stood:?}");
+
+    completed(store, &hand, &prefill_ended(&unnamed)).expect("the frame reads");
+    assert_eq!(swept().0[..1], stood.0[..1], "no send ended with it");
+}
+
 /// A pair's pick that is filed no lease books no part from there, on
 /// either pool. The store refuses a lease under a term above its own, and
 /// the booking the decision kept on both pools ends with the refusal.
@@ -295,7 +468,7 @@ fn a_held_pair_takes_a_ticket_under_its_term_on_each_road() {
             pair_answered(&bed, frame, older)
         };
         let ticket = ticket_of(&asking(None, false));
-        assert_eq!(ticket, TERM << LeaseId::MINTED_UNDER | 1, "{road}");
+        assert_eq!(ticket >> LeaseId::MINTED_UNDER, TERM, "{road}");
         assert_eq!(ticket_of(&asking(Some(ticket), false)), ticket, "{road}");
         assert_eq!(booked_on(&bed.0).1, 2, "{road}: a held pair books none");
 
@@ -317,7 +490,7 @@ fn a_pair_that_would_wait_at_the_admissions_cap_is_shed() {
     }
     let held = |n: u8| ticket_of(&pair_answered(&bed, pair_frame(n, false), false));
     let tickets: Vec<u64> = (3..=10).map(held).collect();
-    assert_eq!(tickets[7], TERM << LeaseId::MINTED_UNDER | 8, "eight wait");
+    assert_eq!(tickets[7], tickets[0] + 7, "eight wait");
     let over = pair_answered(&bed, pair_frame(11, false), false);
     let shed = Some((ShedReason::FlowLimit, ADMISSION));
     assert_eq!(shed_of(&over), shed, "the ninth is shed");
@@ -345,7 +518,7 @@ fn a_stage_that_unwinds_a_pairs_filing_leaves_its_booking_under_the_lease() {
     document.generation = 1;
     let prefills = document.profiles.get_mut("prefill");
     prefills.expect("the prefills' profile").pick = "unwinds".into();
-    let bed = pair_bed(holding_with(document, pool_lines(4), catalog));
+    let bed = pair_bed(holding_with(document, pool_load_limits(4), catalog));
     let store = &bed.0;
     let hand = open(store, GATEWAY);
 

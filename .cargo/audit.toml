@@ -9,12 +9,6 @@ ignore = [
     # reports them as warnings (the job stays green); they are listed so that a new warning stands
     # out in the job's output and each one carries its exit and a review date.
 
-    # RUSTSEC-2025-0012: backoff 0.4, the retry policy of the workflow engine (crates/workflow;
-    # crates/mcp declares it as well). RUSTSEC-2024-0384: instant 0.1, pulled by backoff alone.
-    # Both go with a maintained retry crate or a local exponential backoff in crates/workflow.
-    # Review by 2027-01-15.
-    "RUSTSEC-2025-0012",
-    "RUSTSEC-2024-0384",
     # RUSTSEC-2025-0141: bincode 1.3, the byte encoding of crates/kv_index snapshots, of the
     # crates/mesh CRDT operations and of the gateway's mesh worker state (model_gateway's
     # mesh/adapters/worker_sync.rs); crates/engine_servicer gets it through kv_index alone. nixl-sys
@@ -32,10 +26,6 @@ ignore = [
     # tikv-jemalloc-ctl and tk-encode; it leaves the graph only when every one of them has a
     # release without it, and none has one today. Review by 2027-01-15.
     "RUSTSEC-2024-0436",
-    # RUSTSEC-2025-0134: rustls-pemfile 2.2, the PEM reader of the crates/mesh mTLS setup and of
-    # the gateway's TLS test helpers. Goes with the PEM parsing of rustls-pki-types (a code change
-    # in both). Review by 2027-01-15.
-    "RUSTSEC-2025-0134",
     # RUSTSEC-2025-0081, -0075, -0080, -0090, -0100, -0098: the unic-* 0.9 crates under
     # rustpython-parser 0.4 (crates/tool_parser), whose latest release still depends on them.
     # Review by 2027-01-15.

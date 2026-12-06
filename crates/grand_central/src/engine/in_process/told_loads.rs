@@ -157,7 +157,7 @@ impl InProcess {
     ) {
         let document = self.document.load();
         let engine = document.spec.engine();
-        // The lines of an admission that is on read the snapshot first,
+        // The load limits of an admission that is on read the snapshot first,
         // under the task's catch: each worker's new report restates its
         // part ([`Self::admitted_loads`]).
         if engine.admitted().is_some() {

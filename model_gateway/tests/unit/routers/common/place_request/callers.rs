@@ -190,9 +190,9 @@ fn read_off(text: &str, highest: Class) -> Callers {
 
 /// Sets by hand the word [`Callers::read_spec`] stores under a spec whose
 /// admission states a limit of tokens, beside what `callers` read already.
-/// No spec that validates states such a limit in an admission that is on
-/// yet ([`AppliedSpec::limits_tokens`]), so the cases of what a route
-/// states under one set it here.
+/// A spec sets it by an admission that is on and states such a limit
+/// ([`AppliedSpec::limits_tokens`]); the cases of what a route states
+/// under one set it here.
 fn limiting(callers: &Callers) {
     callers.asked.fetch_or(Callers::SIZES, Ordering::Release);
 }
@@ -324,7 +324,7 @@ fn a_request_states_its_band_to_an_admission_that_is_on() {
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
                 "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
                 "admissions":{{"batch":{{"enabled":{enabled},
-                    "lines":[{{"used":{{"sent.requests":1}},"capacity":2}}],
+                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity":2}}],
                     "queue_timeout_ms":1000,"queue_size":8,
                     "retry_after_s":{{"min":1,"max":2}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"p",

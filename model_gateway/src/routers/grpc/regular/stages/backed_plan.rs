@@ -134,7 +134,13 @@ pub(crate) fn build(
         .components
         .parser_resolver
         .tool_parser_for(ctx.state.parser_names.as_ref(), model);
-    let unshaped_tool_constraints = tool_constraints.clone();
+    // The stamp keeps the unshaped constraint for a structural tag alone, and
+    // only where the table gives no tag (`helpers::ToolConstraintStamp::capture`):
+    // a table's tag or a JSON schema takes no copy.
+    let unshaped_tool_constraints = tool_constraints
+        .as_ref()
+        .filter(|(kind, _)| table_tag.is_none() && kind == "structural_tag")
+        .cloned();
     let (tool_constraints, led_for_first_token) = utils::tool_constraints_for_worker(
         &ctx.components.tool_parser_factory,
         tool_parser.as_deref(),
@@ -211,11 +217,16 @@ pub(crate) fn build(
     )?;
 
     let tool_constraint = match table_tag {
-        Some(table_tag) => helpers::ToolConstraintStamp::capture_table(table_tag, &proto_request),
+        Some(table_tag) => helpers::ToolConstraintStamp::capture_table(
+            table_tag,
+            require_reasoning,
+            &proto_request,
+        ),
         None => helpers::ToolConstraintStamp::capture(
             unshaped_tool_constraints,
             tool_parser.as_deref(),
             first_token_tag,
+            require_reasoning,
             &proto_request,
             own_format(&ctx.input.request_type, format_set_aside),
         ),

@@ -983,9 +983,10 @@ enum Streak {
 }
 
 /// One line a change of role, a gone streak or a waiting one; a take's term
-/// to the store. Where that take started no term in the store's log: one
-/// warning, and the term the log followed. The loop leaves the lease for
-/// that term, or keeps it where no term is left to take above it.
+/// to the store, and the step that finds its lead open. Where that take
+/// started no term in the store's log: one warning, and the term the log
+/// followed. The loop leaves the lease for that term, or keeps it where no
+/// term is left to take above it.
 fn report(
     elector: &Elector,
     tick: &TickOutcome,
@@ -1010,7 +1011,7 @@ fn report(
             // ([`MemoryStore::lead_taken`]). It is read ahead of the
             // term's rise: no row is written under the term until then,
             // so a row the first read finds is a leader's before this one.
-            store.lead_taken(Instant::now());
+            store.lead_taken();
             store.set_term(*term);
             // The take started no term in the store's log.
             followed = store.followed();
@@ -1072,7 +1073,8 @@ fn report(
     // after the opening of a take of a record with no holder to wait for,
     // one renew deadline after that take's write. The elector says which
     // take it made: after a slow step the fence reads closed here as well,
-    // with no wait to name, and the next renewal leads.
+    // with no wait to name. Such a take holds the lease and leads nothing
+    // until a renewal lands under the deadline: it says so in one line.
     match tick {
         // A take that started no term says no line of a lead: the loop
         // leaves it in this step. Where the loop keeps the lease, the next
@@ -1080,14 +1082,25 @@ fn report(
         TickOutcome::Acquired { .. } if followed.is_some() => {}
         TickOutcome::Acquired { term } | TickOutcome::Renewed { term } => {
             if !*leading {
-                *leading = elector.fence().leader_term(Instant::now()).is_some();
+                let at = Instant::now();
+                *leading = elector.fence().leader_term(at).is_some();
                 if *leading {
+                    // The bound of an unproven list counts from here, once:
+                    // no row is written ahead of the replica's first open
+                    // lead ([`MemoryStore::lead_opened`]).
+                    store.lead_opened(at);
                     info!(identity = elector.identity(), term, "leading");
                 } else if matches!(tick, TickOutcome::Acquired { .. }) && elector.waits_to_lead() {
                     info!(
                         identity = elector.identity(),
                         term,
                         "took a lease with no holder to wait for; leading one renew deadline after the take"
+                    );
+                } else if matches!(tick, TickOutcome::Acquired { .. }) {
+                    warn!(
+                        identity = elector.identity(),
+                        term,
+                        "took the lease by a write that returned past the renew deadline; nobody leads until a renewal under the deadline lands"
                     );
                 }
             }

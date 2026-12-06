@@ -13,11 +13,11 @@ use futures::{
 };
 use llm_multimodal::{
     vision::processor::{with_video_memory_reservation, VideoMemoryReservation},
-    AsyncMultiModalTracker, AudioClip, EncoderDtype, EncoderFieldLayouts, FrameSampling,
-    ImageFrame, MediaConnector, MediaItemInfo, Modality, ModelMetadata, ModelProcessorSpec,
-    PlaceholderRange, PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement,
-    TrackedMedia, TrackerOutput, TransformError, TransparencyPolicy, VideoClip, VideoClipOptions,
-    VisionPreProcessor,
+    AsyncMultiModalTracker, AudioClip, EncoderDtype, EncoderFieldLayouts, EncoderInput,
+    FrameSampling, ImageFrame, MediaConnector, MediaItemInfo, Modality, ModelMetadata,
+    ModelProcessorSpec, PlaceholderRange, PreProcessorConfig, PreprocessedEncoderInputs,
+    PromptReplacement, TrackedMedia, TrackerOutput, TransformError, TransparencyPolicy, VideoClip,
+    VideoClipOptions, VisionPreProcessor,
 };
 use llm_tokenizer::TokenizerTrait;
 use openai_protocol::worker::RuntimeType;
@@ -766,7 +766,7 @@ fn intermediate_of(
         .zip(bindings)
         .map(|(part, bindings)| PrecomputedMultimodalIntermediate {
             preprocessed: part.preprocessed,
-            media: part.media,
+            media: assembly_media(part.media),
             bindings,
             placeholder_token_id: part.placeholder_token_id,
             field_layouts: part.field_layouts,
@@ -778,6 +778,20 @@ fn intermediate_of(
         .with_encoder_input_format(spec.encoder_input_format())
         .with_image_prompt_tokens(image_prompt_tokens)
         .with_language_model_reads_grids(spec.language_model_reads_grids()))
+}
+
+/// The media a batch carries to assembly, which reads an audio clip for its
+/// hash alone. A clip the batch alone holds gives back its upload and its
+/// samples here, so they are not held through worker selection; a clip with
+/// another holder stays whole.
+fn assembly_media(mut media: MediaBatch) -> MediaBatch {
+    if let MediaBatch::Audios(clips) = &mut media {
+        for clip in clips.iter_mut().filter_map(Arc::get_mut) {
+            clip.raw_bytes = Default::default();
+            clip.decoded.samples = Vec::new();
+        }
+    }
+    media
 }
 
 /// The tokens the expansion writes into the prompt for the request's images:
@@ -1274,7 +1288,7 @@ async fn preprocess_image_cached(
     }
     Metrics::record_mm_pixel_cache_lookup(&model_id, false);
 
-    let preprocessed = preprocess_image_batch(
+    let mut preprocessed = preprocess_image_batch(
         &model_id,
         vision_processors,
         std::slice::from_ref(&image),
@@ -1284,7 +1298,18 @@ async fn preprocess_image_cached(
     // The entry is the form the request is sent in: the wire bytes when a
     // dtype was resolved (twice the neutral bytes at the half widths, four
     // times at float32, against the same budget), so a hit skips the write
-    // pass; the neutral patches otherwise.
+    // pass; the neutral patches otherwise. Shared, the wire is viewed by
+    // the request rather than copied for it, hit or miss. A pooled buffer's
+    // class can be larger than its bytes, so the wire is shrunk to its exact
+    // length first (in place, by the allocator) and the shared entry is
+    // charged by its length, as an owned one is. An allocation that fills
+    // the budget leaves no room for its entry: it stays owned.
+    if let EncoderInput::Wire { bytes, .. } = &mut preprocessed.encoder_input {
+        bytes.shrink_to_fit();
+    }
+    preprocessed
+        .encoder_input
+        .share_wire(cache.max_bytes().saturating_sub(1));
     let cached = Arc::new(CachedPreprocessedItem { preprocessed });
     cache.insert(key, cached.clone());
     Ok(cached)
@@ -1370,7 +1395,9 @@ fn expand_tokens_for_modalities(
     token_ids: &[u32],
     expansions: &[ModalityExpansion<'_>],
 ) -> Result<ExpandedMultimodalTokens> {
-    let mut anchor_to_expansion = HashMap::with_capacity(expansions.len());
+    // One anchor a modality, three at most: a scan of this list costs less
+    // than a hash of every prompt token.
+    let mut anchors: Vec<(u32, usize)> = Vec::with_capacity(expansions.len());
     for (idx, expansion) in expansions.iter().enumerate() {
         let Some(anchor_id) = expansion.search_token_id else {
             anyhow::ensure!(
@@ -1381,13 +1408,14 @@ fn expand_tokens_for_modalities(
             );
             continue;
         };
-        if let Some(previous_idx) = anchor_to_expansion.insert(anchor_id, idx) {
+        if let Some(&(_, previous_idx)) = anchors.iter().find(|(anchor, _)| *anchor == anchor_id) {
             return Err(anyhow::anyhow!(
                 "Prompt anchor token ID {anchor_id} is shared by {} and {}; anchors must be unique",
                 expansions[previous_idx].modality,
                 expansion.modality
             ));
         }
+        anchors.push((anchor_id, idx));
         for (item_index, replacement) in expansion.replacements.iter().enumerate() {
             anyhow::ensure!(
                 replacement.modality == expansion.modality,
@@ -1409,7 +1437,7 @@ fn expand_tokens_for_modalities(
     let mut prompt_ordinal = 0usize;
 
     for (prompt_offset, &token) in token_ids.iter().enumerate() {
-        if let Some(&idx) = anchor_to_expansion.get(&token) {
+        if let Some(&(_, idx)) = anchors.iter().find(|(anchor, _)| *anchor == token) {
             let expansion = &expansions[idx];
             let item_index = replacement_indices[idx];
             let replacement = expansion.replacements.get(item_index).ok_or_else(|| {

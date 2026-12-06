@@ -22,6 +22,7 @@ fn a_pairs_record_stands_until_its_decode_side_completes() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     assert!(leases.completed(gateway, LeaseId(5), &outcome));
     assert!(
@@ -553,7 +554,7 @@ fn a_pair_s_decode_side_is_told_issued_on_the_decode_worker() {
     decode.tokens = 24;
     let heard = RefCell::new(Vec::new());
     let prefill = store
-        .issue_decided_pair(record, decode, false, |lease| {
+        .issue_decided_pair(record, decode, (false, 0), |lease| {
             heard.borrow_mut().push(*lease);
         })
         .expect("minted under the store's term");
@@ -627,16 +628,14 @@ fn a_side_s_lease_names_the_worker_its_record_books() {
     };
     assert_eq!(told(&both, Side::Prefill), Some(p));
     assert_eq!(told(&both, Side::Decode), Some(d));
-    // A pair's end is lent once a side, the prefill's first: the lease
+    // A release of both sides is lent once, as it is said: the lease
     // names the prefill, and the target's pair the decode.
     let mut ended = Vec::new();
     both.with_held_pair(whole, |held, said| {
         let decode = held.target.pair.map(|pair| pair.decode_id);
         ended.push((said, held.lease.booked, decode));
     });
-    let of = |side| Said::Released(Some(side), ReleaseReason::ClientGone);
-    let sides = [Side::Prefill, Side::Decode].map(|side| (of(side), p, Some(d)));
-    assert_eq!(ended, sides);
+    assert_eq!(ended, [(whole, p, Some(d))]);
 }
 
 #[test]
@@ -1232,6 +1231,10 @@ fn the_held_pair_names_the_prefill_and_the_decode_of_the_target_its_dispatch_too
 /// the side on another decode leaves it, and so does the take-back that
 /// puts the side back: the call behind it follows the pair as the first
 /// did. A pair filed whole, by a door that holds no decision, says none.
+///
+/// Behind it comes that decision's word of its prefill's row, which the
+/// door filed with the canary's and the file keeps as it keeps that one:
+/// through the issue and its take-back, and `0` for a pair filed whole.
 #[cfg(feature = "controller")]
 #[test]
 fn the_held_pair_says_its_decisions_word_of_the_canary_through_an_issue_and_its_take_back() {
@@ -1241,20 +1244,23 @@ fn the_held_pair_says_its_decisions_word_of_the_canary_through_an_issue_and_its_
     let (gateway, now) = (GatewayId(1), Instant::now());
     store.set_term(1);
     // Two pairs of a decision, the first its canary's, and one filed whole.
-    let decided = |canary: bool| {
+    let decided = |said: (bool, u64)| {
         let (record, decode) = chosen_pair(0, p, &[d0, d1], now);
-        let lease = store.issue_decided_pair(record, decode, canary, |_| ());
+        let lease = store.issue_decided_pair(record, decode, said, |_| ());
         lease.expect("minted under the store's term").id
     };
-    let (taken, left, whole) = (decided(true), decided(false), LeaseId(900));
+    let (taken, left, whole) = (decided((true, 7)), decided((false, 9)), LeaseId(900));
     issue_pair(&store, chosen_pair(whole.0, p, &[d0, d1], now)).expect("the key is free");
     for id in [taken, left, whole] {
         assert!(store.dispatched(gateway, id, on(Side::Prefill, 0), now));
     }
-    let says = |id: LeaseId| store.held_pair(gateway, id).map(|(.., canary)| canary);
+    let says = |id: LeaseId| {
+        let held = store.held_pair(gateway, id);
+        held.map(|(.., canary, row)| (canary, row))
+    };
     assert_eq!(
         [says(taken), says(left), says(whole)],
-        [Ok(true), Ok(false), Ok(false)]
+        [Ok((true, 7)), Ok((false, 9)), Ok((false, 0))]
     );
     // A call issues the canary's pair on another decode, and is taken back.
     let moved = DecodeSide {
@@ -1264,7 +1270,7 @@ fn the_held_pair_says_its_decisions_word_of_the_canary_through_an_issue_and_its_
     assert_eq!(store.issue_decode(gateway, taken, moved, now), Ok(()));
     assert_eq!(says(taken), Err(DecodeRefused::DecodeStands));
     assert!(store.take_back_decode(gateway, taken, ReleaseReason::Abandoned));
-    assert_eq!(says(taken), Ok(true));
+    assert_eq!(says(taken), Ok((true, 7)));
 }
 
 /// The test a decode call's issuer runs again where its pick is no member

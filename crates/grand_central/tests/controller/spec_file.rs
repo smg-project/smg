@@ -344,7 +344,7 @@ async fn a_replica_on_a_listing_file_counts_the_member_its_list_does_not_name() 
     };
 
     let lease = tempfile::tempdir().expect("a directory");
-    let listing = format!("{LEAST_LOAD}view:\n  engines: [other]\n");
+    let listing = format!("{LEAST_LOAD}view:\n  runtimes: [other]\n");
     let mount = Mount::new(&listing);
     let replica = start("spec-listing", &lease, &mount.file());
     let none = "smg_grand_central_members_outside_list{list=\"engines\"} 0";
@@ -352,23 +352,21 @@ async fn a_replica_on_a_listing_file_counts_the_member_its_list_does_not_name() 
     page(&replica, "/metrics", Some(none)).await;
 
     // Its checks off, the worker is ready from its registration.
-    let spec = WorkerSpec {
-        url: "http://127.0.0.1:9/outside".to_owned(),
-        wire: WireMode::Grpc as i32,
-        role: Role::Single as i32,
-        runtime: RuntimeType::Vllm.as_str().to_owned(),
-        models: vec!["model-a".to_owned()],
-        health_policy: Some(HealthPolicy {
-            disabled: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let ask = RegisterWorkerRequest {
-        spec: Some(spec),
-        mode: Mode::Add as i32,
-        wait_ready: false,
-    };
+    let mut spec = WorkerSpec::default();
+    spec.url = "http://127.0.0.1:9/outside".to_owned();
+    spec.wire = WireMode::Grpc as i32;
+    spec.role = Role::Single as i32;
+    spec.runtime = RuntimeType::Vllm.as_str().to_owned();
+    spec.models = vec!["model-a".to_owned()];
+    spec.health_policy = Some({
+        let mut health_policy = HealthPolicy::default();
+        health_policy.disabled = true;
+        health_policy
+    });
+    let mut ask = RegisterWorkerRequest::default();
+    ask.spec = Some(spec);
+    ask.mode = Mode::Add as i32;
+    ask.wait_ready = false;
     // A replica that does not lead yet refuses the registration and writes
     // nothing, so the ask is made until the leader takes it.
     let registered = until(
@@ -401,7 +399,7 @@ async fn a_replica_counts_a_listed_runtime_in_another_spelling_inside_its_list()
 
     let name = RuntimeType::Generic.as_str();
     let lease = tempfile::tempdir().expect("a directory");
-    let listing = format!("{LEAST_LOAD}view:\n  engines: [{name}]\n  zones: [east]\n");
+    let listing = format!("{LEAST_LOAD}view:\n  runtimes: [{name}]\n  zones: [east]\n");
     let mount = Mount::new(&listing);
     let replica = start("spec-spelled", &lease, &mount.file());
     let members = [
@@ -410,24 +408,22 @@ async fn a_replica_counts_a_listed_runtime_in_another_spelling_inside_its_list()
     ];
     for (path, runtime, zone) in members {
         // Its checks off, the worker is ready from its registration.
-        let spec = WorkerSpec {
-            url: format!("http://127.0.0.1:9/{path}"),
-            wire: WireMode::Grpc as i32,
-            role: Role::Single as i32,
-            runtime,
-            zone: zone.to_owned(),
-            models: vec!["model-a".to_owned()],
-            health_policy: Some(HealthPolicy {
-                disabled: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let ask = RegisterWorkerRequest {
-            spec: Some(spec),
-            mode: Mode::Add as i32,
-            wait_ready: false,
-        };
+        let mut spec = WorkerSpec::default();
+        spec.url = format!("http://127.0.0.1:9/{path}");
+        spec.wire = WireMode::Grpc as i32;
+        spec.role = Role::Single as i32;
+        spec.runtime = runtime;
+        spec.zone = zone.to_owned();
+        spec.models = vec!["model-a".to_owned()];
+        spec.health_policy = Some({
+            let mut health_policy = HealthPolicy::default();
+            health_policy.disabled = true;
+            health_policy
+        });
+        let mut ask = RegisterWorkerRequest::default();
+        ask.spec = Some(spec);
+        ask.mode = Mode::Add as i32;
+        ask.wait_ready = false;
         // The ask is made until the leader takes it.
         let registered = until(
             || async {

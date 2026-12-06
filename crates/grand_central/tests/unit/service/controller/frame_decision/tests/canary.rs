@@ -2,7 +2,9 @@
 //! `single` binding's canary decides its requests here as it does in a
 //! host's own process: by the key or the seed a frame carries, by the
 //! tenant it states, or by a header of the frame. So in a spec that matches
-//! by a request, for the frames of its own binding. A `pd-pair` binding's
+//! by a request, for the frames of its own binding. A canary profile that
+//! reads a hash ring by a place of its own is refused: a frame states one
+//! list of ring places, the binding's own profile's. A `pd-pair` binding's
 //! canary decides a pair at its first decision, and the pair's decode call
 //! follows the word the file of leases keeps of it. So an `epd` binding's,
 //! whose pair is an encode request's.
@@ -239,6 +241,51 @@ fn a_controllers_catalog_says_no_word_of_a_caller_or_of_a_lone_requests_phase() 
     ] {
         assert_eq!(answered(bindings), None, "{bindings}");
     }
+}
+
+/// A canary profile with a hash ring place of its own is refused at a
+/// controller, by the canary's path. A frame states one list of ring
+/// places, by the word of the binding's own profile, and the controller
+/// lends its ring to a frame that states one. The canary profile's ring
+/// stage would place a keyed frame on its own ring, where a host's own
+/// process places it on the host's. The document is the
+/// `consistent_hashing` preset's with the `random` preset's profile as its
+/// binding's own, and the ring profile as the binding's canary for the
+/// frames that carry a header. A catalog that lends no ring takes it.
+#[test]
+fn a_canary_with_a_ring_of_its_own_is_refused_at_a_controller() {
+    let preset = |name: &str| PolicySpec::preset(name).expect("a preset of this build");
+    let mut document = preset("consistent_hashing");
+    document.generation = 1;
+    let ring = document.profiles.clone().into_values().next();
+    let own = preset("random").profiles.into_values().next();
+    document.profiles.clear();
+    document
+        .profiles
+        .insert("live".into(), own.expect("the preset's profile"));
+    document
+        .profiles
+        .insert("next".into(), ring.expect("the ring preset's profile"));
+    // The view lists the canary's header.
+    document.view.headers.push("x-canary".to_owned());
+    let by = serde_json::json!({
+        "profile": "next",
+        "header": { "name": "x-canary", "values": ["on"] }
+    });
+    let binding = &mut document.bindings[0];
+    binding.profile = Some("live".into());
+    binding.canary = serde_json::from_value(by).ok();
+    assert!(binding.canary.is_some(), "a canary of this build");
+    let stock = StageRegistry::builtin();
+    assert_eq!(document.validate_in(&stock, &[]).err(), None);
+    // The catalog a controller validates a document over.
+    let catalog = Controller::served_catalog(stock);
+    let refused = match document.validate_in(&catalog, &[]) {
+        Err(SpecError::NotInBuild { path, what }) => (path, what),
+        other => panic!("not refused as lacking: {:?}", other.err()),
+    };
+    let lacks = "a canary profile that reads a hash ring by a place of its own";
+    assert_eq!(refused, ("bindings[0].canary.profile".to_owned(), lacks));
 }
 
 /// A canary's decision is a live one at a controller: the lease of its
@@ -664,6 +711,99 @@ fn a_pairs_canary_decides_both_calls_of_a_pair_at_a_controller() {
         (70..=130).contains(&taken),
         "{taken} of 200 pairs at a share of 50"
     );
+}
+
+/// Two `pd-pair` bindings by a prompt's size at a controller's two calls,
+/// whose canaries name a decode profile each. A prompt of a hundred tokens
+/// or more takes the first binding, and every other pair the second. Each
+/// canary takes every pair of its binding. The pair's first decision asks
+/// the canary of the binding its frame's facts find, and the file of
+/// leases keeps the answer. The decode call's decision follows that word,
+/// and runs the canary's decode profile of the binding its own frame's
+/// facts find. A call that states the first frame's size runs the decode
+/// profile of the canary that took the pair, and one that states the other
+/// size the other binding's canary's.
+///
+/// Where the second binding names no canary, a call that finds it runs the
+/// bindings' own decode profile. A pair that binding took is no canary's,
+/// and its call runs the bindings' own under either binding.
+#[test]
+fn a_pairs_decode_call_runs_the_canary_decode_profile_of_the_binding_its_frame_finds() {
+    // The places of the four profiles, which a document orders by name.
+    const DECODES: u16 = 0;
+    const LONG_DECODES: u16 = 1;
+    const PREFILLS: u16 = 2;
+    const SHORT_DECODES: u16 = 3;
+    for both in [true, false] {
+        let canary = r#", "canary": { "percent": 100, "profiles": { "decode": "short-decodes" } }"#;
+        let short = if both { canary } else { "" };
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "profiles": {{
+                "decodes": {{ "pick": "random" }},
+                "long-decodes": {{ "pick": "random" }},
+                "prefills": {{ "pick": "random" }},
+                "short-decodes": {{ "pick": "random" }}
+              }},
+              "bindings": [
+                {{ "match": {{ "phase": ["prefill", "decode"], "prompt_tokens": {{ "min": 100 }} }},
+                  "plan": "pd-pair",
+                  "profiles": {{ "prefill": "prefills", "decode": "decodes" }},
+                  "canary": {{ "percent": 100, "profiles": {{ "decode": "long-decodes" }} }} }},
+                {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
+                  "profiles": {{ "prefill": "prefills", "decode": "decodes" }}{short} }},
+                {{ "profile": "prefills" }}
+              ]
+            }}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+        let served = Controller::served_catalog(StageRegistry::builtin());
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(staged(&document, &served))
+            .expect("above the unbound start");
+        side_member(&store, &objects, "p0", Role::Prefill, None);
+        side_member(&store, &objects, "d0", Role::Decode, None);
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        // The decode profile a canary's pair runs under the binding a
+        // frame of `tokens` finds.
+        let short_decodes = if both { SHORT_DECODES } else { DECODES };
+        let canarys = |tokens: u32| {
+            if tokens >= 100 {
+                LONG_DECODES
+            } else {
+                short_decodes
+            }
+        };
+        let sizes = [(100, 100), (100, 99), (99, 99), (99, 100)];
+        for (n, (first, again)) in (1_u8..).zip(sizes) {
+            let stated = (first, again, both);
+            let mut frame = sized(at_prefill(n, WireModes::NONE, None), first);
+            frame.decode_later = true;
+            let (decided, prefill, _) = leased_pair(&store, &objects, frame, now);
+            assert_eq!(decided.trace().made_under(), Some(PREFILLS), "{stated:?}");
+            let sent = Dispatch {
+                side: Side::Prefill,
+                target_index: 0,
+                since_decision_micros: 0,
+            };
+            assert!(MemoryStore::dispatched(
+                &store, GATEWAY, prefill.id, sent, now
+            ));
+            let frame = sized(at_call(n, prefill.id, WireModes::NONE, None), again);
+            let (called, issued) = leased_call(&store, &objects, frame, now);
+            // The short prompts' pair is no canary's where its binding
+            // names none.
+            let under = first >= 100 || both;
+            let decodes = if under { canarys(again) } else { DECODES };
+            assert_eq!(called.trace().made_under(), Some(decodes), "{stated:?}");
+            assert!(issued.is_some(), "{stated:?}: the decode side is issued");
+        }
+    }
 }
 
 /// An `epd` binding's canary at a controller's two calls. The canary is

@@ -76,14 +76,22 @@ use std::{sync::Arc, time::Instant};
 
 use smg_worker::load::state::LoadSnapshot;
 
-use super::{admitted, binding_labels, hold, place::Made, Loaded, PoolMembers};
+use super::{
+    admitted, binding_labels, hold,
+    made::Made,
+    single::{Stepped, Unstepped},
+    with_shadow::Beside,
+    Loaded, PoolMembers,
+};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
         decision::Decision,
         decision_engine::{Request, RequestMaker},
-        explain::shadow::Shadowed,
-        framework::admission::FIRST,
+        framework::{
+            admission::{booked::Key, FIRST},
+            limits::Charged,
+        },
         records::{DecisionClock, HeldCells, Live},
         view::{Phase, RequestFacts},
     },
@@ -125,8 +133,26 @@ impl PoolMembers {
     /// The list's two words for a decision of `phase` for `model`:
     /// [`Self::reads_signal`], then [`Self::asks_ahead`]. The list's cell
     /// keeps both for the model and the phase it was first asked for.
+    ///
+    /// The cell is read first, with nothing made for a first asking
+    /// ([`Self::ahead_first`]). Made ahead of the read, the closures of
+    /// that asking were written to the stack at every call: 7 to 14
+    /// instructions a single request asked ahead, counted with Callgrind.
     #[inline]
     fn ahead_of(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
+        match self.ahead.get() {
+            Some((named, asked, words)) if **named == *model && *asked == phase => *words,
+            Some(_) => ahead_found(spec, model, phase),
+            None => self.ahead_first(spec, model, phase),
+        }
+    }
+
+    /// [`Self::ahead_of`] at a list's first asking: the cell takes the
+    /// words of this model and phase. Cold and out of line: a list comes
+    /// here once, and a second caller that meets it at its first asking.
+    #[cold]
+    #[inline(never)]
+    fn ahead_first(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
         let find = || ahead_found(spec, model, phase);
         let (named, asked, words) = self.ahead.get_or_init(|| (model.into(), phase, find()));
         if **named == *model && *asked == phase {
@@ -195,9 +221,10 @@ impl<M: RequestMaker> Maker for M {}
 ///
 /// `maker` is the request's own, taken as a trait object, so this function
 /// is compiled once for each kind of asker ([`Maker`]). `late` is handed
-/// on with it ([`Loaded::decide_into`]). `asker` is for the hold alone: a
-/// controller's word of the ask ([`hold::Asker`]), or a host's own value
-/// of no size ([`hold::NoAsker`]), for which its call passes no word.
+/// on with it ([`Loaded::decide_into`]). `asker` is for the limits' step
+/// and the hold alone: a controller's word of the ask ([`hold::Asker`]),
+/// or a host's own value of no size ([`hold::NoAsker`]), for which its
+/// call passes no word.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -212,36 +239,199 @@ pub(super) fn decide<'a, 'k>(
     asker: impl Into<Option<&'k hold::Asker>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
 ) -> Decision {
     if own.document.labels_road {
-        // A call that decides again decides the same request: it is
-        // judged at the call's first ask, as a pair is.
-        if own.document.admits && super::place::first_ask(late) {
-            // The limits come ahead of the hold: the request is charged
-            // first where an admission states a limit, and one that a
-            // limit in `enforce` refuses leaves here with its shed.
-            if own.document.charges {
-                let stated = super::place::body_tokens(late);
-                let facts = &request.facts;
-                if let Some(refused) = admitted::charge(own, facts, stated, FIRST, late, now) {
-                    return refused;
+        if own.document.admits {
+            // A call that decides again decides the same request: it is
+            // judged at the call's first ask, as a pair is.
+            if super::made::first_ask(late) {
+                // The limits come ahead of the hold: the request is
+                // charged first where an admission states a limit, and one
+                // that a limit in `enforce` refuses leaves here with its
+                // shed.
+                let asker: Option<&hold::Asker> = asker.into();
+                if own.document.charges {
+                    // A limit of tokens keeps the word of its charge: the
+                    // request takes a road of its own, tested here, behind
+                    // the word that a limit stands at all. An ask that a
+                    // controller decides takes it too, with its asker's
+                    // word: the controller keeps the word of the charge
+                    // under the lease that it files.
+                    if own.document.settles {
+                        return decide_settling(
+                            own, request, members, maker, late, asker, loads, now, said,
+                        );
+                    }
+                    // The size is its asker's word where a controller
+                    // states one, and the placing call's own otherwise.
+                    let own_size = || super::made::body_tokens(late);
+                    let stated = asker.map_or_else(own_size, |asker| asker.body_tokens);
+                    let facts = &request.facts;
+                    let refused = admitted::charge(own, facts, stated, FIRST, late, asker, now);
+                    if let Some(refused) = refused {
+                        return refused;
+                    }
+                }
+                // An admission that keeps a booking answers a request of a
+                // band it holds, and decides one that passes
+                // ([`hold::single`]).
+                let judged = admitted::judge(own, &request.facts, &[members], late, loads, now);
+                if let Some(load_limits) = judged {
+                    return hold::single(
+                        own,
+                        load_limits,
+                        request,
+                        members,
+                        maker,
+                        late,
+                        asker,
+                        loads,
+                        now,
+                        said,
+                    );
+                }
+            } else if own.document.settles {
+                // A later ask of a host's own call charges nothing and
+                // takes the word of the charge made again. A controller's
+                // entry hands no call's request: each of its asks is a
+                // first ask.
+                let asker: Option<&hold::Asker> = asker.into();
+                if asker.is_none() {
+                    return decide_settling(
+                        own, request, members, maker, late, None, loads, now, said,
+                    );
                 }
             }
-            // An admission that keeps a booking answers a request of a
-            // band it holds, and decides one that passes
-            // ([`hold::single`]).
-            let judged = admitted::judge(own, &request.facts, &[members], loads, now);
-            if let Some(lines) = judged {
-                let asker = asker.into();
-                return hold::single(
-                    own, lines, request, members, maker, late, asker, loads, now, said,
-                );
-            }
         }
-        return binding_labels::decide(own, request, members, maker, late, loads, now, said);
+        return binding_labels::decide(
+            own, request, members, maker, late, loads, now, said, Unstepped,
+        );
     }
-    lend(own, request, members, maker, late, loads, now, said)
+    lend(
+        own, request, members, maker, late, loads, now, said, Unstepped,
+    )
+}
+
+/// [`decide`] under a document that states a limit of tokens, for each ask
+/// of a made single request. Such a document turns
+/// an admission on, so each of its requests that is asked a word ahead
+/// takes the labels' road, and [`decide`] sends it here from its
+/// admission's arm: at a call's first ask behind the word that a limit
+/// stands, at a later ask behind the word that an admission is on. So a
+/// document that turns no admission on tests the word nowhere.
+///
+/// Ahead of the labels' road stand the limits' step that keeps the word
+/// of the charge ([`admitted::charge_keeping`]) and, at the call's first
+/// ask, the judge and the hold, as under any admission. A request whose
+/// word names a limit of tokens says so in `said` ([`Beside::Kept`]). The
+/// word of a host's own request is kept behind its pick, under its seed,
+/// with its booking where the hold booked its part
+/// ([`hold::single_charged`]) or alone
+/// ([`hold::charged`]), as behind a booking of load limits that read the tokens
+/// left to prefill. The pass that issues the decision issues that pick
+/// a lease whatever else the document hears of one, and the lease's end
+/// trues the limits up by the word. Every other request keeps nothing and
+/// takes the lease its document gives it: one whose admission states no
+/// limit of tokens, one whose binding names no admission, and one that no
+/// limit of tokens took.
+///
+/// `asker` is what a controller says of an ask that it decides
+/// ([`hold::Asker`]), and none for a request of a host's own process. The
+/// limits' step charges the size that the asker states and reads its
+/// ticket, and the hold takes its word. The word of such a request's
+/// charge is kept under no seed: it waits with the thread that decides
+/// the request ([`hold::charged_unfiled`], [`left`]). That thread's filing
+/// keeps it under the lease that it files, and that lease's end trues the
+/// limits up there. So two of a controller's requests that state one seed
+/// never share a word, whichever of them is filed first.
+///
+/// A later ask of a call and a retry charge nothing and take the word
+/// made again, so the request is trued up at the end of whichever of its
+/// decisions is sent. The charge's step says what each such word gives
+/// back: a retry's gives nothing ([`admitted::charge_keeping`]).
+///
+/// A function of its own, out of line: a document that states no limit of
+/// tokens runs none of it.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision of a request with no cells takes, its host's word of the hold, and the word it leaves beside itself"
+)]
+fn decide_settling<'a>(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'a>,
+    members: &'a PoolMembers,
+    maker: &dyn Maker,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&hold::Asker>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Beside>,
+) -> Decision {
+    // The size is its asker's word where a controller states one, and the
+    // placing call's own otherwise.
+    let own_size = || super::made::body_tokens(late);
+    let stated = asker.map_or_else(own_size, |asker| asker.body_tokens);
+    let facts = &request.facts;
+    let word = match admitted::charge_keeping(own, facts, stated, FIRST, late, asker, now) {
+        Ok(word) => word,
+        Err(refused) => return refused,
+    };
+    let charged = word.any();
+    // A controller's request keeps no word under its seed: the word waits
+    // with this thread for the filing, and the hold is handed none of it.
+    let kept = if asker.is_some() { Charged::NONE } else { word };
+    if super::made::first_ask(late) {
+        let judged = admitted::judge(own, &request.facts, &[members], late, loads, now);
+        if let Some(load_limits) = judged {
+            let decision = hold::single_charged(
+                own,
+                load_limits,
+                request,
+                members,
+                maker,
+                late,
+                asker,
+                loads,
+                now,
+                said,
+                kept,
+            );
+            if charged {
+                left(said, asker, &decision, word);
+            }
+            return decision;
+        }
+    }
+    let decision = binding_labels::decide(
+        own, request, members, maker, late, loads, now, said, Unstepped,
+    );
+    if charged {
+        if asker.is_none() {
+            hold::charged(own, &decision, Key::Seed(decision.trace().seed), word);
+        }
+        left(said, asker, &decision, word);
+    }
+    decision
+}
+
+/// Behind the decision of a request that a limit of tokens charged, as the
+/// road's last step. `said` says that the word of the charge is kept,
+/// beside what its shadow said there ([`Beside::Kept`]). A controller's
+/// request, which states its `asker`, leaves that word with the deciding
+/// thread ([`hold::charged_unfiled`]): the engine kept it under no seed,
+/// and the thread's filing keeps it under the lease that it files.
+fn left(
+    said: &mut Option<Beside>,
+    asker: Option<&hold::Asker>,
+    decision: &Decision,
+    word: Charged,
+) {
+    Beside::keep(said);
+    if asker.is_some() {
+        hold::charged_unfiled(decision, word);
+    }
 }
 
 /// One made single request's decision where its profile reads a named
@@ -264,13 +454,14 @@ pub(super) fn decide<'a, 'k>(
 /// so the copy's decision is no second caller of the decision a request
 /// with no cells takes: as one, it put that decision out of line for every
 /// request. In line at its two callers, each under its own name for the
-/// maker ([`Maker`]).
+/// maker ([`Maker`]). `stepped` is the road's word of a step, handed on
+/// with the copy ([`Stepped`]).
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "what the decision of a request with no cells takes, and the word its shadow said"
+    reason = "what the decision of a request with no cells takes, the word its shadow said and the road's word of a step"
 )]
-pub(super) fn lend<M: RequestMaker + ?Sized>(
+pub(super) fn lend<M: RequestMaker + ?Sized, S: Stepped>(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
     members: &PoolMembers,
@@ -278,7 +469,8 @@ pub(super) fn lend<M: RequestMaker + ?Sized>(
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
+    stepped: S,
 ) -> Decision {
     let spec = &own.document.spec;
     let live = Live::at(spec.engine(), &own.clock, now, loads, None);
@@ -295,7 +487,8 @@ pub(super) fn lend<M: RequestMaker + ?Sized>(
     // copy: the word names the facts it was stated for, and the copy's
     // are others.
     let _lending = spec.engine().lend_on(&request.facts, &lent.facts);
-    let decision = own.decide_with_loads(&mut lent, members, maker, late, loads, now, said);
+    let decision =
+        own.decide_with_loads(&mut lent, members, maker, late, loads, now, said, stepped);
     hand_back(request, &lent);
     decision
 }

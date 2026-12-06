@@ -1424,6 +1424,8 @@ impl CliArgs {
                 self.integrations.tls_cert_path.as_ref(),
                 self.integrations.tls_key_path.as_ref(),
             );
+        #[cfg(feature = "gateway-api")]
+        let builder = builder.gateway_api(self.gateway_api.to_config());
 
         builder.build()
     }
@@ -1537,11 +1539,11 @@ impl CliArgs {
         }
     }
 
-    /// The banner's policy line: the document where one decides, else the
+    /// The banner's policy line: the spec where one decides, else the
     /// policy the line means.
     fn policy_line(&self) -> String {
         match &self.routing.policy_spec {
-            Some(path) => format!("Policy: document {path}"),
+            Some(path) => format!("Policy: spec {path}"),
             None => format!("Policy: {}", self.routing_policy().name()),
         }
     }

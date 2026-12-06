@@ -70,7 +70,7 @@ const LOST: &str = "this replica no longer leads under the WatchRegime stream's 
 /// The interval a stream that asks for none is told at, and the shortest
 /// any stream is given: the load monitor's, cut as the monitor cuts it, to
 /// whole seconds and to one at the least. The reports move no faster.
-pub(crate) fn least(poll: Duration) -> Duration {
+fn least(poll: Duration) -> Duration {
     Duration::from_secs(poll.as_secs().max(1))
 }
 
@@ -114,7 +114,7 @@ pub(crate) struct Seats {
     /// The ceiling of rows.
     principals: usize,
     /// The shortest interval a stream is given ([`least`]).
-    pub(crate) least: Duration,
+    least: Duration,
 }
 
 impl Seats {
@@ -127,6 +127,18 @@ impl Seats {
             principals,
             least: least(Duration::ZERO),
         }
+    }
+
+    /// The load monitor polls every `poll`: the table's streams are told
+    /// no faster from here on ([`least`]).
+    pub(crate) fn polled_every(&mut self, poll: Duration) {
+        self.least = least(poll);
+    }
+
+    /// What `request` asks for under the table's shortest interval, or the
+    /// refusal of a field by its name ([`asked`]).
+    fn asked(&self, request: &proto::RegimeRequest) -> Result<(Vec<String>, Duration), Status> {
+        asked(request, self.least)
     }
 
     /// A seat for one more stream of `by`, or the refusal by name. The
@@ -356,7 +368,7 @@ pub(crate) fn open(
     by: &Principal,
     request: &proto::RegimeRequest,
 ) -> Result<Regimes, Status> {
-    let (models, every) = asked(request, shared.regimes.least)?;
+    let (models, every) = shared.regimes.asked(request)?;
     let of = shared.regimes.seat(by)?;
     info!(
         call = "WatchRegime",

@@ -28,7 +28,7 @@ use crate::{
     engine::{
         decision::{Decision, Pair, Target, Targets},
         framework::{Picker, TieBand},
-        sticky_sessions::{SessionRule, SessionSides, SessionVerdict},
+        sticky_sessions::{Claim, SessionRule, SessionSides, SessionVerdict},
         view::{Candidate, Health, Phase, RequestFacts, Role, Session, WireModes, WorkerId},
         Constraints, PoolFacts, Scratch,
     },
@@ -150,6 +150,7 @@ pub(crate) fn a_completed(lease: u64, served: WorkerId) -> proto::Completed {
         tokens_in: 12,
         tokens_out: 34,
         duration_micros: 5_000,
+        tokens_cached: 0,
     }
 }
 
@@ -310,6 +311,76 @@ fn a_stages_call_that_panics_is_held_and_the_next_frame_is_told() {
     assert_eq!(store.live(A), 0);
 }
 
+/// A pair's release that names no side ends its two live sides in one
+/// word, and the session table hears both ahead of any stage, by the rule
+/// a guard's lease is told by. So inside the stage's call of the prefill's
+/// end the decode side's claim is gone already, behind a commit that
+/// refused every target, and a call that panics there leaves none. No call
+/// of that telling behind the one that panicked is made: no stage hears
+/// the decode side's end.
+#[test]
+fn a_pairs_whole_release_takes_back_its_decodes_claim_ahead_of_a_stage_that_panics() {
+    let store = Arc::new(MemoryStore::new());
+    let now = Instant::now();
+    let heard = hearing(&store, 1);
+    let key = Session::from_raw(43);
+    let (prefill, decode, none) = (WorkerId(3), WorkerId(7), WorkerId(0));
+    // The instant the pair's lease is issued under, which dates its claim.
+    let issued = 1_000;
+    let pins = move |store: &MemoryStore| {
+        let read = store.with_snapshot(|world| world.spec().engine().sessions().pins(key));
+        read.unwrap_or_default()
+    };
+    // The pair's first decision claims the decode for its side's key.
+    let claimed = store.with_snapshot(|world| {
+        let table = world.spec().engine().sessions();
+        table.claim(key, [none, none], decode, issued, &IDLES)
+    });
+    assert_eq!(claimed, Claim::Made(decode));
+    let mut record = lease(A, BURSTS, now);
+    record.lease = Lease {
+        side: Side::Prefill,
+        generation: 1,
+        issued_micros: issued,
+        ..record.lease
+    };
+    record.target = prefill;
+    let side = DecodeSide {
+        target: decode,
+        picked: PickRecord::default(),
+        session: key,
+        session_verdict: SessionVerdict::Claimed(decode),
+        state: LeaseState::ISSUED,
+        tokens: 0,
+        target_index: 0,
+        untold: false,
+    };
+    MemoryStore::issue_pair(&store, record, side).expect("the key is free");
+    assert_eq!(pins(&store), [decode, none], "the claim is the key's pin");
+
+    // The stage reads the key's pins inside its call of the prefill's end,
+    // ahead of its panic.
+    let inside = Arc::new(Mutex::new(None));
+    let (reads, kept) = (Arc::clone(&store), Arc::clone(&inside));
+    AT_RELEASE.set(Some(Box::new(move || {
+        *kept.lock() = Some(pins(&reads));
+    })));
+    let frame = proto::Released {
+        reason: Reason::CommitFailed.into(),
+        ..a_released(BURSTS)
+    };
+    released(&store, &open(&store, A), &frame).expect("the frame reads");
+    assert_eq!(store.lifecycle_faults(), 1, "the stage's call panicked");
+    assert_eq!(*heard.lock(), [("released prefill", BURSTS, none)]);
+    let inside = inside.lock().take();
+    assert_eq!(
+        inside,
+        Some([none, none]),
+        "the table heard both ahead of the stage"
+    );
+    assert_eq!(pins(&store), [none, none], "the claim went with the commit");
+}
+
 #[test]
 fn a_lease_is_told_dispatched_once_and_nothing_once_it_left_the_file() {
     let store = MemoryStore::new();
@@ -409,7 +480,7 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
     released(&store, &open(&store, A), &a_released(1)).expect("the frame reads");
     assert_eq!(heard.lock()[3..], [("released decode", 1, WorkerId(0))]);
     assert_eq!(MemoryStore::get(&store, A, LeaseId(1)), None);
-    // A pair given up whole is told once a side.
+    // The stages hear a pair given up whole once a side.
     MemoryStore::issue_pair(&store, pair(2), side).expect("the key is free");
     released(&store, &open(&store, A), &a_released(2)).expect("the frame reads");
     let whole = ["released prefill", "released decode"].map(|call| (call, 2, WorkerId(0)));
@@ -884,6 +955,8 @@ fn a_frame_reads_whole_into_what_the_store_is_handed() {
         tokens_in: 2,
         tokens_out: 3,
         duration_micros: 4,
+        // A cached count over the frame's input: it is read as stated.
+        tokens_cached: 5,
     })
     .expect("the frame reads");
     assert_eq!(
@@ -899,9 +972,14 @@ fn a_frame_reads_whole_into_what_the_store_is_handed() {
                 tokens_in: 2,
                 tokens_out: 3,
                 duration_micros: 4,
+                tokens_cached: 5,
             }
         )
     );
+    // A frame that states no cached count, as a gateway built before the
+    // field sends every one: its input reads as uncached, whole.
+    let (_, older) = outcome(&a_completed(6, WorkerId(7))).expect("the frame reads");
+    assert_eq!((older.tokens_in, older.tokens_cached), (12, 0));
     // A release of no side names every side; a named side, its own.
     assert_eq!(
         release(&a_released(8)).expect("the frame reads"),
@@ -1220,12 +1298,15 @@ fn a_lease_above_the_generation_in_force_tells_no_stage_and_its_send_is_counted(
 /// Two sends said inside an apply, between the engine's turn and the
 /// publication of the generation's world: each enters the count of the
 /// generation the standing world holds. `apply` puts the second
-/// generation in force and hands back its count. The answer is what
-/// that count reads, and then what the count before reads, on a worker
-/// sent to before the apply and on one first sent to inside it. No
-/// word of a lease takes a send out of a count, so the ends said
-/// behind the publication leave both counts as they stood.
-fn said_inside_an_apply(apply: impl FnOnce(&MemoryStore) -> Arc<DispatchCredit>) -> [[u32; 2]; 2] {
+/// generation in force and hands back its count. The answer is whether
+/// that count is the count before, what it reads, and then what the
+/// count before reads, on a worker sent to before the apply and on one
+/// first sent to inside it. No word of a lease takes a send out of a
+/// count, so the ends said behind the publication leave both counts as
+/// they stood.
+fn said_inside_an_apply(
+    apply: impl FnOnce(&MemoryStore) -> Arc<DispatchCredit>,
+) -> (bool, [[u32; 2]; 2]) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     let t0 = Instant::now();
@@ -1264,7 +1345,6 @@ fn said_inside_an_apply(apply: impl FnOnce(&MemoryStore) -> Arc<DispatchCredit>)
         }
     });
     let standing = apply(&store);
-    assert!(!Arc::ptr_eq(&first, &standing), "a count built new");
     let reads = |count: &DispatchCredit| [sends(count, known), sends(count, fresh)];
     let read = [reads(&standing), reads(&first)];
     for (id, served) in [(2, known), (3, fresh)] {
@@ -1272,19 +1352,19 @@ fn said_inside_an_apply(apply: impl FnOnce(&MemoryStore) -> Arc<DispatchCredit>)
     }
     let behind_the_ends = [reads(&standing), reads(&first)];
     assert_eq!(behind_the_ends, read, "an end takes no send out");
-    read
+    (Arc::ptr_eq(&first, &standing), read)
 }
 
-/// A count built new under the settings that stood took the entries of
-/// the count before over at the engine's turn and shares them: it
-/// reads a send said inside the apply to a rank that stood there, as
-/// it reads the sends said before the apply. A rank first heard in the
-/// window stands in the count before alone, which no decision reads
-/// behind the publication: the new count is one send short on it.
+/// A generation that builds its profile anew under the settings that
+/// stood goes on with the count before: the count in force is that
+/// count itself. It reads each send said inside the apply as it reads
+/// the sends said before it, on a rank that stood there and on a rank
+/// first heard in the window.
 #[test]
-fn a_send_said_inside_an_apply_is_read_by_the_count_built_for_its_generation() {
-    let read = said_inside_an_apply(|store| counting_and_hearing(store, 2).0);
-    assert_eq!(read, [[2, 0], [2, 1]]);
+fn a_send_said_inside_an_apply_is_read_by_the_count_that_goes_on() {
+    let (same, read) = said_inside_an_apply(|store| counting_and_hearing(store, 2).0);
+    assert!(same, "the count before goes on");
+    assert_eq!(read, [[2, 1], [2, 1]]);
 }
 
 /// A count built new under settings no standing count has shares no
@@ -1294,7 +1374,8 @@ fn a_send_said_inside_an_apply_is_read_by_the_count_built_for_its_generation() {
 /// rank first heard there: the count before holds those alone.
 #[test]
 fn a_send_said_inside_an_apply_is_in_no_copy_of_a_count_under_other_settings() {
-    let read = said_inside_an_apply(|store| counting_under(store, 2, Some(60_000)));
+    let (same, read) = said_inside_an_apply(|store| counting_under(store, 2, Some(60_000)));
+    assert!(!same, "a count built new");
     assert_eq!(read, [[1, 0], [2, 1]]);
 }
 

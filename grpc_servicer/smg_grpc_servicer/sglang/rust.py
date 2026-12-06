@@ -55,7 +55,7 @@ import multiprocessing
 import os
 import signal
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from smg_grpc_servicer.constrained_decoding import (
@@ -101,6 +101,7 @@ from smg_grpc_servicer.sglang.model_artifacts import (
 from smg_grpc_servicer.sglang.scheduler_metrics import (
     SchedulerMetricsEndpoint,
     serve_scheduler_metrics,
+    sidecar_port,
 )
 from smg_grpc_servicer.sglang.warmup import WARMUP_ENV, media_warmup, warmup_inputs, warmup_wire
 
@@ -321,21 +322,24 @@ def kv_events_publisher(server_args: Any) -> tuple[str, str, str]:
 
 
 def default_kv_events_config(
-    server_args: Any, environ: Mapping[str, str] | None = None
+    server_args: Any,
+    environ: Mapping[str, str] | None = None,
+    exclude: Iterable[int | None] = (),
 ) -> str | None:
     """Turn SGLang's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or None: the
     shared rule (``rust_lifecycle.apply_kv_events_default``) with
     :func:`default_kv_events_json` at a free port of this host, one per
-    scheduler (each publishes at the port after its predecessor's), applied
-    to the server args before the facts and the schedulers are built from
-    them."""
+    scheduler (each publishes at the port after its predecessor's), clear of
+    the gRPC port and of ``exclude``, applied to the server args before the
+    facts and the schedulers are built from them."""
     return apply_kv_events_default(
         server_args,
         default_kv_events_json,
         env_name=KV_EVENTS_ENV,
         environ=environ,
         ranks=EngineConfigView(server_args).server_args.scheduler_count,
+        exclude=exclude,
     )
 
 
@@ -534,6 +538,22 @@ def refuse_epd_disaggregation(server_args: Any) -> None:
         )
 
 
+def bootstrap_ports(server_args: Any) -> tuple[int, ...]:
+    """The bootstrap servers' ports a launch binds beside the schedulers,
+    after the KV event publishers' ports are drawn: a prefill side's KV
+    bootstrap server (``--disaggregation-bootstrap-port``) and a language-side
+    worker's encoder bootstrap server (``--encoder-bootstrap-port``, SGLang's
+    default 8997 when unset)."""
+    ports: list[int] = []
+    if EngineConfigView(server_args).server_args.disaggregation_mode == "prefill":
+        port = getattr(server_args, "disaggregation_bootstrap_port", None)
+        if isinstance(port, int):
+            ports.append(port)
+    if getattr(server_args, "language_only", False):
+        ports.append(int(getattr(server_args, "encoder_bootstrap_port", 8997) or 8997))
+    return tuple(ports)
+
+
 def start_bootstrap_server(server_args: Any) -> Any | None:
     """The prefill side's KV bootstrap server, started where the Python
     servicer starts it (``serve_grpc``, before the schedulers): SGLang's
@@ -586,8 +606,15 @@ class SglangLauncher(RustLauncher):
     def prepare(self, args: Any) -> None:
         prepare_model_metadata(args)
 
-    def kv_events_default(self, args: Any) -> str | None:
-        return default_kv_events_config(args)
+    def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> str | None:
+        return default_kv_events_config(args, exclude=exclude)
+
+    def listener_ports(self, args: Any) -> tuple[int, ...]:
+        # The bootstrap servers ``launch`` starts, and the scheduler metrics
+        # endpoint it serves once the ranks started (under --enable-metrics)
+        # at the sidecar's port.
+        metrics = (sidecar_port(args),) if getattr(args, "enable_metrics", False) else ()
+        return (*bootstrap_ports(args), *metrics)
 
     def facts(self, args: Any) -> dict[str, Any]:
         """Share the resolved model config between model facts and the wire dtype label."""

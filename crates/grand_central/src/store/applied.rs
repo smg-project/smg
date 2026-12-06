@@ -18,8 +18,10 @@
 //! under its world's ([`Applied::front`]).
 //!
 //! The front a store builds runs no task of its own. The store tells it
-//! each word of its membership ([`Applied::on_membership`]), and the store's
-//! host runs its upkeep on a tick of its own ([`Applied::sweep`]).
+//! each word of its membership ([`Applied::on_membership`]). The store's
+//! host runs its upkeep on a tick of its own ([`Applied::sweep`]), and
+//! tells it each snapshot its load monitor publishes
+//! ([`Applied::reported`]).
 //!
 //! The engine reads the store's own clock: the store hands it its origin,
 //! and a lease is dated where the store reads its file. One instant reads
@@ -33,6 +35,9 @@
 #[cfg(feature = "in-process")]
 use std::sync::Arc;
 use std::{ops::Deref, time::Instant};
+
+#[cfg(feature = "in-process")]
+use smg_worker::load::state::LoadSnapshot;
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::{InProcess, Loaded, SpecHandle};
@@ -62,7 +67,8 @@ pub struct EngineFaults {
     /// [`MemoryStore::lifecycle_faults`](crate::store::MemoryStore::lifecycle_faults)
     /// at every other word.
     pub events: u64,
-    /// Runs of the engine's upkeep that panicked.
+    /// Runs of the engine's upkeep that panicked, and its reads of a load
+    /// snapshot that did.
     pub upkeep: u64,
 }
 
@@ -231,6 +237,34 @@ impl Applied {
     )]
     pub(crate) fn sweep(&self, now: Instant) {
         self.engine.upkeep(now);
+    }
+
+    /// A snapshot the store's host read off its load monitor's channel,
+    /// told to the store's engine at `now` under the engine's own catch
+    /// ([`InProcess::reported`]). The load limits of an admission that is on
+    /// restate each worker whose report is new in `loads`. A controller
+    /// tells each publication of its monitor, as the engine's own task
+    /// does in a gateway's process.
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(dead_code, reason = "a controller's read of its load monitor asks it")
+    )]
+    pub(crate) fn reported(&self, loads: &LoadSnapshot, now: Instant) {
+        self.engine.reported(loads, now);
+    }
+
+    /// Appends the series the store's engine keeps to `out`, a scrape's
+    /// page ([`InProcess::render_series`]). They are the families of the
+    /// admissions that are on in the document in force, whichever
+    /// document this value holds.
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(dead_code, reason = "a controller's metrics page asks it")
+    )]
+    pub(crate) fn render_series(&self, out: &mut String) {
+        self.engine.render_series(out);
     }
 }
 

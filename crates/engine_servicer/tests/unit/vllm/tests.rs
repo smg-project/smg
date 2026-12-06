@@ -230,6 +230,7 @@ fn shm_i64_tensor(tag: &str, shape: Vec<u32>, values: &[i64]) -> vllm::TensorDat
 
 fn config(dir: &std::path::Path, handshake: &str, model: VllmModelInfo) -> VllmServicerConfig {
     VllmServicerConfig {
+        parallel_config: Default::default(),
         servicer: servicer_config(dir, handshake),
         model,
         media_processor: None,
@@ -911,6 +912,28 @@ async fn string_stops_are_matched_by_the_servicer() {
     // The engine is still generating from its point of view: it gets the
     // abort for the choice the servicer ended.
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["r3".to_string()]);
+}
+
+/// A request's string stops are built once: every choice's matcher shares
+/// that build. The stop is one no other case sends, so the count is this
+/// request's alone.
+#[tokio::test]
+async fn four_choices_share_one_build_of_their_string_stops() {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let mut h = harness(model_info(), Some(tokenizer)).await;
+    let stops = vec!["test token".to_string()];
+    let mut request = generate_request("r40", true, stops.clone());
+    request.sampling_params.as_mut().unwrap().n = 4;
+    let _stream = h
+        .client
+        .generate(request)
+        .await
+        .expect("generate")
+        .into_inner();
+    for _ in 0..4 {
+        recv_add(&mut h.engine_in).await;
+    }
+    assert_eq!(crate::stop_match::rule_builds(&stops), 1);
 }
 
 /// The servicer's own matched-stop terminal for a fan-out's second choice
@@ -2529,8 +2552,7 @@ async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
         .server
         .state
         .shared
-        .kv_relay
-        .clone()
+        .kv_relay()
         .expect("a relay for the publisher");
     relay_takes_the_first_two_batches(&mut publisher, &relay).await;
 
@@ -3045,8 +3067,7 @@ async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_
         .server
         .state
         .shared
-        .kv_relay
-        .clone()
+        .kv_relay()
         .expect("a relay for the publisher");
     replayed_from_the_publishers_start(&mut publisher, &mut router, &relay).await;
 
@@ -4028,6 +4049,7 @@ struct MockMediaProcessor {
     max_inflight: usize,
     modalities: &'static [&'static str],
     applies_item_hints: bool,
+    applies_item_detail: bool,
 }
 
 impl MockMediaProcessor {
@@ -4041,11 +4063,28 @@ impl MockMediaProcessor {
         Self::build(outcome, Duration::ZERO, 4, ALL_MODALITIES)
     }
 
-    /// A processor that applies a reference's per-item hints, as smg's
-    /// pipeline does.
+    /// A processor that applies a reference's per-item hints and detail, as
+    /// smg's pipeline does.
     fn applying_hints(outcome: Result<ProcessedMedia, MediaError>) -> Arc<Self> {
         let mut processor = Self::unshared(outcome, Duration::ZERO, 4, PIXEL_MODALITIES);
         processor.applies_item_hints = true;
+        processor.applies_item_detail = true;
+        Arc::new(processor)
+    }
+
+    /// A processor that applies sizing/sampling hints alone, modeling an older
+    /// servicer before `mm_item_detail`.
+    fn applying_sizing_hints_only(outcome: Result<ProcessedMedia, MediaError>) -> Arc<Self> {
+        let mut processor = Self::unshared(outcome, Duration::ZERO, 4, PIXEL_MODALITIES);
+        processor.applies_item_hints = true;
+        Arc::new(processor)
+    }
+
+    /// A processor that takes audio and claims detail support, used to verify
+    /// that the servicer still refuses `detail` on audio items.
+    fn taking_audio_and_detail(outcome: Result<ProcessedMedia, MediaError>) -> Arc<Self> {
+        let mut processor = Self::unshared(outcome, Duration::ZERO, 4, ALL_MODALITIES);
+        processor.applies_item_detail = true;
         Arc::new(processor)
     }
 
@@ -4081,6 +4120,7 @@ impl MockMediaProcessor {
             max_inflight,
             modalities,
             applies_item_hints: false,
+            applies_item_detail: false,
         }
     }
 
@@ -4116,6 +4156,10 @@ impl MediaProcessor for MockMediaProcessor {
 
     fn applies_item_hints(&self) -> bool {
         self.applies_item_hints
+    }
+
+    fn applies_item_detail(&self) -> bool {
+        self.applies_item_detail
     }
 
     fn probe(&self) -> BoxFuture<bool> {
@@ -4703,6 +4747,7 @@ async fn server_info_advertises_item_hints_only_for_a_processor_that_applies_the
         .unwrap()
         .into_inner();
     assert!(info.mm_item_hints);
+    assert!(info.mm_item_detail);
     applying.probe_ok.store(false, Ordering::Release);
     let info = h
         .client
@@ -4712,6 +4757,10 @@ async fn server_info_advertises_item_hints_only_for_a_processor_that_applies_the
         .into_inner();
     assert!(
         !info.mm_item_hints,
+        "a processor that is not serving advertises nothing"
+    );
+    assert!(
+        !info.mm_item_detail,
         "a processor that is not serving advertises nothing"
     );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
@@ -4726,6 +4775,7 @@ async fn server_info_advertises_item_hints_only_for_a_processor_that_applies_the
         .into_inner();
     assert_eq!(info.mm_processor, "mock");
     assert!(!info.mm_item_hints);
+    assert!(!info.mm_item_detail);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -4738,10 +4788,22 @@ async fn hinted_refs_reach_a_processor_that_applies_hints() {
     let image_hints = MediaItemHints {
         max_long_side_pixel: Some(504),
         fps: None,
+        detail: Some("low".to_string()),
     };
     let video_hints = MediaItemHints {
         max_long_side_pixel: Some(1008),
         fps: Some(2.0),
+        detail: Some("HIGH".to_string()),
+    };
+    let high_detail_hints = MediaItemHints {
+        max_long_side_pixel: None,
+        fps: None,
+        detail: Some("HIGH".to_string()),
+    };
+    let default_detail_hints = MediaItemHints {
+        max_long_side_pixel: None,
+        fps: None,
+        detail: Some("DEFAULT".to_string()),
     };
     let reference = |modality: common::Modality, url: &str, hints| {
         let mut reference = vllm::MediaRef {
@@ -4758,12 +4820,22 @@ async fn hinted_refs_reach_a_processor_that_applies_hints() {
             reference(
                 common::Modality::Image,
                 "https://example.com/x.png",
-                image_hints,
+                image_hints.clone(),
             ),
             reference(
                 common::Modality::Video,
                 "https://example.com/x.mp4",
                 video_hints,
+            ),
+            reference(
+                common::Modality::Image,
+                "https://example.com/h.png",
+                high_detail_hints,
+            ),
+            reference(
+                common::Modality::Image,
+                "https://example.com/y.png",
+                default_detail_hints,
             ),
         ],
     });
@@ -4787,7 +4859,29 @@ async fn hinted_refs_reach_a_processor_that_applies_hints() {
             MediaRefItem {
                 modality: "video".to_string(),
                 url: "https://example.com/x.mp4".to_string(),
-                hints: video_hints,
+                hints: MediaItemHints {
+                    max_long_side_pixel: Some(1008),
+                    fps: Some(2.0),
+                    detail: Some("high".to_string()),
+                },
+            },
+            MediaRefItem {
+                modality: "image".to_string(),
+                url: "https://example.com/h.png".to_string(),
+                hints: MediaItemHints {
+                    max_long_side_pixel: None,
+                    fps: None,
+                    detail: Some("high".to_string()),
+                },
+            },
+            MediaRefItem {
+                modality: "image".to_string(),
+                url: "https://example.com/y.png".to_string(),
+                hints: MediaItemHints {
+                    max_long_side_pixel: None,
+                    fps: None,
+                    detail: Some("auto".to_string()),
+                },
             },
         ]
     );
@@ -4809,6 +4903,7 @@ async fn a_processor_that_applies_no_hints_refuses_a_hinted_reference() {
                 url: "https://example.com/x.mp4".to_string(),
                 max_long_side_pixel,
                 fps,
+                detail: None,
             }],
         });
         let status = h.client.generate(request).await.expect_err("refused");
@@ -4824,6 +4919,84 @@ async fn a_processor_that_applies_no_hints_refuses_a_hinted_reference() {
     }
     assert!(processor.requests().is_empty());
     assert_engine_idle(&mut h.engine_in).await;
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// A processor that applies no per-item `detail` (including one that applies
+/// sizing hints alone) refuses a reference carrying `detail`, and a capable
+/// processor refuses invalid `detail` values or `detail` on audio.
+#[tokio::test]
+async fn detail_refs_require_capability_valid_values_and_visual_modality() {
+    let sizing_only = MockMediaProcessor::applying_sizing_hints_only(Ok(processed_media()));
+    let mut h = harness_with(model_info(), None, Some(sizing_only.clone())).await;
+    let mut req = generate_request("mr32", false, Vec::new());
+    req.media_refs = Some(vllm::MediaRefs {
+        items: vec![vllm::MediaRef {
+            modality: common::Modality::Image as i32,
+            url: "https://example.com/x.png".to_string(),
+            detail: Some("low".to_string()),
+            ..Default::default()
+        }],
+    });
+    let status = h.client.generate(req).await.expect_err("refused");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(
+        status.message().contains("does not apply per-item detail")
+            && status.message().contains("--mm-processor smg"),
+        "{}",
+        status.message()
+    );
+    assert!(sizing_only.requests().is_empty());
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    let capable = MockMediaProcessor::applying_hints(Ok(processed_media()));
+    let mut h = harness_with(model_info(), None, Some(capable.clone())).await;
+    for invalid in ["", "ultra", "medium"] {
+        let mut req = generate_request("mr33", false, Vec::new());
+        req.media_refs = Some(vllm::MediaRefs {
+            items: vec![vllm::MediaRef {
+                modality: common::Modality::Image as i32,
+                url: "https://example.com/x.png".to_string(),
+                detail: Some(invalid.to_string()),
+                ..Default::default()
+            }],
+        });
+        let status = h.client.generate(req).await.expect_err("invalid detail");
+        assert_eq!(status.code(), Code::InvalidArgument, "{invalid:?}");
+        assert!(
+            status.message().contains("unsupported detail option"),
+            "{}",
+            status.message()
+        );
+    }
+    assert!(capable.requests().is_empty());
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    let audio_proc = MockMediaProcessor::taking_audio_and_detail(Ok(processed_media()));
+    let mut h = harness_with(model_info(), None, Some(audio_proc.clone())).await;
+    let mut req = generate_request("mr34", false, Vec::new());
+    req.media_refs = Some(vllm::MediaRefs {
+        items: vec![vllm::MediaRef {
+            modality: common::Modality::Audio as i32,
+            url: "https://example.com/x.wav".to_string(),
+            detail: Some("low".to_string()),
+            ..Default::default()
+        }],
+    });
+    let status = h
+        .client
+        .generate(req)
+        .await
+        .expect_err("audio detail refused");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(
+        status
+            .message()
+            .contains("detail is supported for image and video references only, not audio"),
+        "{}",
+        status.message()
+    );
+    assert!(audio_proc.requests().is_empty());
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -5790,6 +5963,40 @@ async fn media_processing_records_its_families() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
+/// A processor that refuses for a spent budget answers RESOURCE_EXHAUSTED and
+/// counts as refused, as a request shed at the gate does, never as a failed
+/// processor.
+#[tokio::test]
+async fn a_spent_media_budget_is_refused_not_failed() {
+    let processor = MockMediaProcessor::answering(Err(MediaError::ResourceExhausted(
+        "media CPU budget exhausted".to_string(),
+    )));
+    let mut h = metrics_harness_with(model_info(), None, Some(processor)).await;
+    let mut request = generate_request("mm-m3", false, Vec::new());
+    request.media_refs = Some(media_refs(&["https://example.com/x.png"]));
+    let status = h.client.generate(request).await.expect_err("refused");
+    assert_eq!(
+        status.code(),
+        Code::ResourceExhausted,
+        "{}",
+        status.message()
+    );
+
+    let body = scrape(&h.server);
+    let outcomes = "smg_servicer_media_requests_total";
+    assert_eq!(sample(&body, outcomes, "outcome=\"refused\""), 1.0);
+    assert_eq!(sample(&body, outcomes, "outcome=\"internal\""), 0.0);
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_request_errors_total",
+            "code=\"resource_exhausted\""
+        ),
+        1.0
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
 /// The value of the sample of `name` whose labels contain `labels`.
 fn sample(body: &str, name: &str, labels: &str) -> f64 {
     let prefix = format!("{name}{{");
@@ -6609,4 +6816,549 @@ async fn a_burst_of_overlapping_prefills_reads_the_capacity_of_the_whole_batch()
         .into_inner();
     assert_eq!(loads.loads[0].prefill_throughput, Some(1_024.0));
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// Multi-node DP over `tcp://`: one leader servicer binds its handshake and
+/// ephemeral data-plane sockets over TCP, delivers leader `parallel_config` in
+/// `INIT`, routes pinned requests to each rank, and discovers each rank's
+/// KV-event publisher endpoint from `EngineCoreReadyResponse.kv_events_config`
+/// rather than assuming contiguous loopback ports.
+#[tokio::test]
+async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() {
+    use engine_zmq_client::{codec::OpaqueValue, protocol::handshake::KvEventsConfig};
+    use zeromq::{
+        prelude::{Socket, SocketSend},
+        PubSocket, ZmqMessage,
+    };
+
+    // Two independent PUB sockets on non-adjacent ephemeral ports, standing in
+    // for two DP ranks running on separate hosts. Bind them before reserving
+    // the handshake port so neither can reuse a just-released ephemeral port.
+    let mut pub0 = PubSocket::new();
+    let pub0_ep = pub0.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
+    let mut pub1 = PubSocket::new();
+    let pub1_ep = pub1.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
+
+    // Reserve a free TCP port for the servicer's handshake, then release it
+    // right before the servicer binds it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free tcp port");
+    let handshake_port = listener.local_addr().unwrap().port();
+    let tcp_addr = format!("tcp://127.0.0.1:{handshake_port}");
+
+    let mut model = model_info();
+    model.data_parallel_size = 2;
+    let mut servicer_cfg = ServicerConfig::new("127.0.0.1:0", &tcp_addr, &tcp_addr);
+    servicer_cfg.engine_count = 2;
+    servicer_cfg.engine_startup_timeout = Duration::from_secs(10);
+    servicer_cfg.engine_startup_ceiling = None;
+
+    let parallel_config: BTreeMap<String, OpaqueValue> = BTreeMap::from([
+        ("data_parallel_master_ip".into(), "127.0.0.1".into()),
+        ("data_parallel_master_port".into(), 31005.into()),
+        (
+            "_data_parallel_master_port_list".into(),
+            [31001, 31002, 31003, 31004].into_iter().collect(),
+        ),
+        ("_coord_store_port".into(), 0.into()),
+        ("data_parallel_size".into(), 2.into()),
+    ]);
+    drop(listener);
+    let server = VllmServicerServer::start(VllmServicerConfig {
+        parallel_config: parallel_config.clone(),
+        servicer: servicer_cfg,
+        model,
+        media_processor: None,
+    })
+    .expect("tcp servicer starts");
+
+    // Rank 0 uses the default empty topic ("") while rank 1 uses "kv": each
+    // rank must receive its own subscription filter so neither publisher's
+    // events are dropped by a mismatched shared topic.
+    let kv_cfg = |endpoint: &str, topic: &str| KvEventsConfig {
+        enable_kv_cache_events: true,
+        publisher: "zmq".to_string(),
+        endpoint: endpoint.to_string(),
+        replay_endpoint: None,
+        buffer_steps: 1000,
+        hwm: 1000,
+        max_queue_size: 1000,
+        topic: topic.to_string(),
+    };
+    let dial = |rank: u32, ep: &str, topic: &str| {
+        connect_to_frontend(
+            &tcp_addr,
+            EngineId::from_engine_index(rank),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: rank,
+                kv_events_config: Some(kv_cfg(ep, topic)),
+                ..default_ready_response()
+            },
+        )
+    };
+    let (rank0, rank1) = tokio::join!(dial(0, &pub0_ep, ""), dial(1, &pub1_ep, "kv"));
+    let rank0 = rank0.expect("rank 0 handshake");
+    let rank1 = rank1.expect("rank 1 handshake");
+    assert_eq!(rank0.init.parallel_config, parallel_config);
+    assert_eq!(rank1.init.parallel_config, parallel_config);
+    let (mut rank0_in, mut rank0_out) = rank0.split();
+    let (mut rank1_in, mut rank1_out) = rank1.split();
+    wait_until(|| server.engine_ready()).await;
+    wait_until(|| server.kv_relay_subscribed()).await;
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+
+    // 1. Pinned requests route to the exact engine over TCP, and a multi-rank
+    //    lockstep group (`data_parallel_size > 1`) broadcasts `StartDpWave` to
+    //    both ranks alongside the first add.
+    let mut req0 = generate_request("tcp-r0", true, Vec::new());
+    req0.data_parallel_rank = Some(0);
+    let mut stream0 = client.generate(req0).await.unwrap().into_inner();
+    let mut rank0_saw_add = false;
+    let mut rank0_saw_wave = false;
+    for _ in 0..2 {
+        match rank0_in.recv().bounded().await.unwrap() {
+            EngineInbound::Add(req) => {
+                assert_eq!(req.request_id, "tcp-r0");
+                rank0_saw_add = true;
+            }
+            EngineInbound::StartDpWave { wave: 1, .. } => {
+                rank0_saw_wave = true;
+            }
+            other => panic!("unexpected inbound on rank 0: {other:?}"),
+        }
+    }
+    assert!(
+        rank0_saw_add && rank0_saw_wave,
+        "rank 0 receives Add and StartDpWave"
+    );
+    assert!(
+        matches!(
+            rank1_in.recv().bounded().await.unwrap(),
+            EngineInbound::StartDpWave { wave: 1, .. }
+        ),
+        "rank 1 receives StartDpWave for lockstep DP/EP coordination"
+    );
+    rank0_out
+        .send_outputs(&batch(
+            "tcp-r0",
+            vec![10],
+            Some(EngineCoreFinishReason::Length),
+            None,
+        ))
+        .await
+        .unwrap();
+    while stream0.message().bounded().await.unwrap().is_some() {}
+
+    let mut req1 = generate_request("tcp-r1", true, Vec::new());
+    req1.data_parallel_rank = Some(1);
+    let mut stream1 = client.generate(req1).await.unwrap().into_inner();
+    let req1_inbound = match rank1_in.recv().bounded().await.unwrap() {
+        EngineInbound::StartDpWave { .. } => recv_add(&mut rank1_in).bounded().await,
+        EngineInbound::Add(req) => req,
+        other => panic!("expected Add or StartDpWave on rank 1, got {other:?}"),
+    };
+    assert_eq!(req1_inbound.request_id, "tcp-r1");
+    rank1_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 1,
+            outputs: vec![EngineCoreOutput {
+                request_id: "tcp-r1".into(),
+                new_token_ids: vec![11],
+                finish_reason: Some(EngineCoreFinishReason::Length),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    while stream1.message().bounded().await.unwrap().is_some() {}
+
+    // 2. SubscribeKvEvents receives batches from both handshake-discovered PUB
+    //    sockets, each stamped with its rank.
+    let mut kv_stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("kv events discovered from handshake")
+        .into_inner();
+
+    let payload = |rank: i32, hash: i64| {
+        let batch = serde_json::json!([1.0, [{
+            "type": "BlockStored",
+            "block_hashes": [hash],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }], rank]);
+        rmp_serde::to_vec_named(&batch).expect("encodes")
+    };
+    async fn send_kv(sock: &mut PubSocket, topic: &[u8], seq: u64, body: Vec<u8>) {
+        let mut msg = ZmqMessage::from(Bytes::copy_from_slice(topic));
+        msg.push_back(Bytes::from(seq.to_be_bytes().to_vec()));
+        msg.push_back(Bytes::from(body));
+        sock.send(msg).await.expect("publish kv batch");
+    }
+    let stored_hashes = |batch: &common::KvEventBatch| -> Vec<i64> {
+        batch
+            .events
+            .iter()
+            .filter_map(|event| match event.data.as_ref() {
+                Some(common::kv_cache_event::Data::Stored(stored)) => Some(stored),
+                _ => None,
+            })
+            .flat_map(|stored| stored.blocks.iter().map(|block| block.block_hash))
+            .collect()
+    };
+
+    // ZMQ PUB/SUB subscription propagation is asynchronous after connect, so
+    // re-publish sequence 0 for each unacknowledged rank until observed.
+    let mut seen_hashes = BTreeMap::new();
+    for _ in 0..250 {
+        if !seen_hashes.contains_key(&Some(0)) {
+            send_kv(&mut pub0, b"", 0, payload(0, 100)).await;
+        }
+        if !seen_hashes.contains_key(&Some(1)) {
+            send_kv(&mut pub1, b"kv", 0, payload(1, 200)).await;
+        }
+        while let Ok(item) =
+            tokio::time::timeout(Duration::from_millis(20), kv_stream.message()).await
+        {
+            let next = item.expect("kv stream ok").expect("kv batch");
+            let hashes = stored_hashes(&next);
+            if !hashes.is_empty() {
+                seen_hashes.entry(next.dp_rank).or_insert(hashes);
+            }
+            if seen_hashes.len() == 2 {
+                break;
+            }
+        }
+        if seen_hashes.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        seen_hashes,
+        BTreeMap::from([(Some(0), vec![100]), (Some(1), vec![200])])
+    );
+
+    // With rank 1's "kv" subscription provably active, publish an off-topic
+    // frame followed by an on-topic frame: the relay must drop "other" (999)
+    // and deliver "kv" (201).
+    send_kv(&mut pub1, b"other", 1, payload(1, 999)).await;
+    send_kv(&mut pub1, b"kv", 1, payload(1, 201)).await;
+    let rank1_followup = loop {
+        let next = kv_stream
+            .message()
+            .bounded()
+            .await
+            .expect("kv stream ok")
+            .expect("kv batch");
+        if next.dp_rank == Some(1) {
+            let hashes = stored_hashes(&next);
+            if !hashes.is_empty() {
+                break hashes;
+            }
+        }
+    };
+    assert_eq!(
+        rank1_followup,
+        vec![201],
+        "rank 1 must exclude off-topic frame (999) and deliver on-topic frame (201)"
+    );
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// On multi-rank `tcp://` transport, if any connected rank reports a wildcard
+/// KV-event endpoint (such as `tcp://*:5557`), the servicer refuses to install
+/// a partial or loopback-rewritten relay and does not fall back to single-host
+/// port offsetting.
+#[tokio::test]
+async fn tcp_multi_rank_servicer_refuses_wildcard_kv_events_without_installing_relay() {
+    use engine_zmq_client::protocol::handshake::KvEventsConfig;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free tcp port");
+    let handshake_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let tcp_addr = format!("tcp://127.0.0.1:{handshake_port}");
+
+    let mut model = model_info();
+    model.data_parallel_size = 2;
+    model.kv_events_endpoint = "tcp://*:5557".to_string();
+    let mut servicer_cfg = ServicerConfig::new("127.0.0.1:0", &tcp_addr, &tcp_addr);
+    servicer_cfg.engine_count = 2;
+    servicer_cfg.engine_startup_timeout = Duration::from_secs(10);
+    servicer_cfg.engine_startup_ceiling = None;
+
+    let server = VllmServicerServer::start(VllmServicerConfig {
+        parallel_config: Default::default(),
+        servicer: servicer_cfg,
+        model,
+        media_processor: None,
+    })
+    .expect("tcp servicer starts");
+
+    let kv_cfg = |endpoint: &str| KvEventsConfig {
+        enable_kv_cache_events: true,
+        publisher: "zmq".to_string(),
+        endpoint: endpoint.to_string(),
+        replay_endpoint: None,
+        buffer_steps: 1000,
+        hwm: 1000,
+        max_queue_size: 1000,
+        topic: String::new(),
+    };
+    let dial = |rank: u32, ep: &str| {
+        connect_to_frontend(
+            &tcp_addr,
+            EngineId::from_engine_index(rank),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: rank,
+                kv_events_config: Some(kv_cfg(ep)),
+                ..default_ready_response()
+            },
+        )
+    };
+    let (rank0, rank1) = tokio::join!(dial(0, "tcp://127.0.0.1:41001"), dial(1, "tcp://*:5557"));
+    let _rank0 = rank0.expect("rank 0 handshake");
+    let _rank1 = rank1.expect("rank 1 handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    assert!(
+        server.state.shared.kv_relay().is_none(),
+        "wildcard kv_events_config on multi-rank tcp:// must not install a relay"
+    );
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let err = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+        .await
+        .expect_err("SubscribeKvEvents must be UNIMPLEMENTED when relay is refused");
+    assert_eq!(err.code(), Code::Unimplemented);
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// On `tcp://` transport, when `kv_events_endpoint` is `tcp://*:0` and
+/// connected engines omit `kv_events_config` at handshake, the servicer does
+/// not fall back to dialing bogus port `0`/`1` sockets.
+#[tokio::test]
+async fn tcp_servicer_refuses_ephemeral_port_zero_fallback_when_handshake_omits_kv_events() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free tcp port");
+    let handshake_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let tcp_addr = format!("tcp://127.0.0.1:{handshake_port}");
+
+    let mut model = model_info();
+    model.data_parallel_size = 1;
+    model.kv_events_endpoint = "tcp://*:0".to_string();
+    let mut servicer_cfg = ServicerConfig::new("127.0.0.1:0", &tcp_addr, &tcp_addr);
+    servicer_cfg.engine_count = 1;
+    servicer_cfg.engine_startup_timeout = Duration::from_secs(10);
+    servicer_cfg.engine_startup_ceiling = None;
+
+    let server = VllmServicerServer::start(VllmServicerConfig {
+        parallel_config: Default::default(),
+        servicer: servicer_cfg,
+        model,
+        media_processor: None,
+    })
+    .expect("tcp servicer starts");
+
+    // Before handshake completes, a TCP servicer's KV relay is Pending:
+    // full SubscribeKvEvents returns retryable UNAVAILABLE (never permanent
+    // UNIMPLEMENTED), while loads_only still streams immediately.
+    assert!(
+        !server.kv_relay_subscribed(),
+        "pending TCP KV relay must not report subscribed before handshake"
+    );
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let early = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+        .await
+        .expect_err("early SubscribeKvEvents before TCP handshake must be UNAVAILABLE");
+    assert_eq!(early.code(), Code::Unavailable);
+    let _loads_only = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only succeeds even while KV relay is Pending");
+
+    let _engine = connect_to_frontend(
+        &tcp_addr,
+        EngineId::from_engine_index(0),
+        EngineCoreReadyResponse {
+            data_parallel_size: 1,
+            data_parallel_rank: 0,
+            kv_events_config: None,
+            ..default_ready_response()
+        },
+    )
+    .await
+    .expect("engine handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    assert!(
+        server.state.shared.kv_relay().is_none(),
+        "ephemeral tcp://*:0 boot endpoint must not install a fallback relay on port 0"
+    );
+    assert!(
+        server.kv_relay_subscribed(),
+        "disabled TCP KV relay after handshake reports subscribed (nothing to wait for)"
+    );
+    let err = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+        .await
+        .expect_err("SubscribeKvEvents must be UNIMPLEMENTED when fallback is refused");
+    assert_eq!(err.code(), Code::Unimplemented);
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// Same-host `ipc://` DP>=2 launches keep their boot-time `KvEventRelay`
+/// untouched at handshake (even if every rank reports the un-offset base
+/// endpoint), and `Server::start` does not pin an extra `Arc` if a relay is
+/// later replaced via `install_kv_relay`.
+#[tokio::test]
+async fn same_host_ipc_servicer_keeps_boot_kv_relay_untouched_and_drops_replaced_relay() {
+    use engine_zmq_client::protocol::handshake::KvEventsConfig;
+
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let ipc_base = format!("ipc://{}/wire", dir.path().display());
+    let handshake = format!("ipc://{}/handshake.sock", dir.path().display());
+
+    let mut model = model_info();
+    model.data_parallel_size = 2;
+    model.kv_events_endpoint = "tcp://127.0.0.1:45557".to_string();
+    model.kv_events_topic = "boot-topic".to_string();
+    let mut servicer_cfg = ServicerConfig::new("127.0.0.1:0", &ipc_base, &handshake);
+    servicer_cfg.engine_count = 2;
+    servicer_cfg.engine_startup_timeout = Duration::from_secs(10);
+    servicer_cfg.engine_startup_ceiling = None;
+
+    let server = VllmServicerServer::start(VllmServicerConfig {
+        parallel_config: Default::default(),
+        servicer: servicer_cfg,
+        model,
+        media_processor: None,
+    })
+    .expect("servicer starts");
+
+    let boot_relay = server.state.shared.kv_relay().expect("boot relay");
+    let boot_weak = Arc::downgrade(&boot_relay);
+    assert_eq!(boot_relay.sources().len(), 2);
+    assert_eq!(boot_relay.sources()[0].endpoint, "tcp://127.0.0.1:45557");
+    assert_eq!(boot_relay.sources()[1].endpoint, "tcp://127.0.0.1:45558");
+    drop(boot_relay);
+
+    // Both same-host DP ranks report the un-offset fixed base endpoint: the
+    // boot relay must remain untouched instead of being replaced with duplicate
+    // rank-0 subscriptions.
+    let dial = |rank: u32| {
+        connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(rank),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: rank,
+                kv_events_config: Some(KvEventsConfig {
+                    enable_kv_cache_events: true,
+                    publisher: "zmq".to_string(),
+                    endpoint: "tcp://*:45557".to_string(),
+                    replay_endpoint: None,
+                    buffer_steps: 1000,
+                    hwm: 1000,
+                    max_queue_size: 1000,
+                    topic: "handshake-topic".to_string(),
+                }),
+                ..default_ready_response()
+            },
+        )
+    };
+    let (r0, r1) = tokio::join!(dial(0), dial(1));
+    let _r0 = r0.expect("rank 0 handshake");
+    let _r1 = r1.expect("rank 1 handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    let after = server
+        .state
+        .shared
+        .kv_relay()
+        .expect("boot relay preserved");
+    assert!(
+        Arc::ptr_eq(&after, &boot_weak.upgrade().expect("boot relay alive")),
+        "same-host ipc:// handshake must not replace the boot KvEventRelay"
+    );
+    drop(after);
+
+    // Verify `Server::start` moved the boot relay instead of retaining an
+    // extra `Arc`: replacing it via `install_kv_relay` drops it immediately.
+    let replacement = KvEventRelay::for_publisher("tcp://127.0.0.1:45560", None, "replaced", 1)
+        .expect("replacement relay");
+    server.state.shared.install_kv_relay(replacement);
+    assert!(
+        boot_weak.upgrade().is_none(),
+        "replaced boot KvEventRelay must be dropped so its tasks abort"
+    );
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// On `tcp://` transport, if the engine handshake fails while the KV relay is
+/// still `Pending`, `SubscribeKvEvents` surfaces the engine connection failure
+/// reason (matching other RPCs via `Shared::engine`) instead of claiming the
+/// engine is still connecting.
+#[tokio::test]
+async fn tcp_servicer_subscribe_kv_events_surfaces_connection_failure_when_handshake_fails() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free tcp port");
+    let handshake_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let tcp_addr = format!("tcp://127.0.0.1:{handshake_port}");
+
+    let mut model = model_info();
+    model.data_parallel_size = 1;
+    let mut servicer_cfg = ServicerConfig::new("127.0.0.1:0", &tcp_addr, &tcp_addr);
+    servicer_cfg.engine_count = 1;
+    servicer_cfg.engine_startup_timeout = Duration::from_millis(300);
+    servicer_cfg.engine_startup_ceiling = None;
+
+    let server = VllmServicerServer::start(VllmServicerConfig {
+        parallel_config: Default::default(),
+        servicer: servicer_cfg,
+        model,
+        media_processor: None,
+    })
+    .expect("tcp servicer starts");
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.last_error().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "expected handshake timeout");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let err = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+        .await
+        .expect_err("SubscribeKvEvents after failed handshake must fail with UNAVAILABLE");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert!(
+        err.message().contains("engine connection failed:"),
+        "expected connection failure reason, got: {}",
+        err.message()
+    );
+    assert!(
+        err.message().contains("timed out"),
+        "expected timeout detail, got: {}",
+        err.message()
+    );
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
 }

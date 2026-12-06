@@ -148,7 +148,21 @@ impl PieceTable {
     /// The text of `ids` as the vocabulary's decoder chain renders it.
     pub(crate) fn render(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> String {
         let mut out = String::with_capacity(ids.len() * 4);
-        let mut run: Vec<u8> = Vec::new();
+        self.render_into(ids, skip_special_tokens, &mut out, &mut Vec::new());
+        out
+    }
+
+    /// [`Self::render`] appended to `out`, with `run` (left empty) holding
+    /// the bytes of a byte run until it closes: a decode step renders into
+    /// buffers its thread keeps.
+    pub(crate) fn render_into(
+        &self,
+        ids: &[TokenIdType],
+        skip_special_tokens: bool,
+        out: &mut String,
+        run: &mut Vec<u8>,
+    ) {
+        let start = out.len();
         for &id in ids {
             match self.piece(id) {
                 Piece::Absent => {}
@@ -156,17 +170,16 @@ impl PieceTable {
                 Piece::Byte(byte) => run.push(byte),
                 Piece::Text | Piece::Special => {
                     if !run.is_empty() {
-                        close_run(&mut out, &mut run);
+                        close_run(out, run);
                     }
                     out.push_str(self.text_of(id));
                 }
             }
         }
-        close_run(&mut out, &mut run);
-        if self.strips_leading_space && out.starts_with(' ') {
-            out.remove(0);
+        close_run(out, run);
+        if self.strips_leading_space && out[start..].starts_with(' ') {
+            out.remove(start);
         }
-        out
     }
 
     /// `text`, a piece's, as the window's first piece renders it: without its

@@ -28,14 +28,14 @@ use crate::{
 };
 
 /// An engine under a host that holds requests. Its admission `batch`
-/// holds every band under zero behind one line of one send a worker. It
+/// holds every band under zero behind one load limit of one send a worker. It
 /// keeps `queue_size` tickets, each `wait_ms` at the longest, and hints
 /// three seconds.
 fn holding(queue_size: u16, wait_ms: u32) -> &'static InProcess {
     let written = json!({
         "enabled": true,
         "mode": "enforce",
-        "lines": [{ "used": { "sent.requests": 1 }, "capacity": 1 }],
+        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 1 }],
         "queue_timeout_ms": wait_ms,
         "queue_size": queue_size,
         "retry_after_s": { "min": 3, "max": 3 },
@@ -54,7 +54,7 @@ fn holding(queue_size: u16, wait_ms: u32) -> &'static InProcess {
     )))
 }
 
-/// The list of the model's one worker: the admission's line has room for
+/// The list of the model's one worker: the admission's load limit has room for
 /// one request.
 fn one_worker() -> PublishedList {
     let workers = [ready_worker(&url(0), MODEL)];
@@ -100,7 +100,7 @@ fn held(answer: Result<Placement<'_>, Unplaced>) -> Ticket {
 async fn a_hold_keeps_the_ticket_of_its_ask_and_states_it_at_the_turn() {
     let engine = holding(1, 60_000);
     let members = one_worker();
-    let first = ask(engine, &members, None).expect("the line has room");
+    let first = ask(engine, &members, None).expect("the load limit has room");
     let hold = RequestHold::default();
     assert!(hold.stated().is_none() && !hold.waits(), "{hold:?}");
     let ticket = held(ask(engine, &members, Some(&hold)));
@@ -128,7 +128,7 @@ async fn a_hold_keeps_the_ticket_of_its_ask_and_states_it_at_the_turn() {
 fn a_ticket_that_no_hold_takes_is_given_up_at_once() {
     let engine = holding(2, 60_000);
     let members = one_worker();
-    let _first = ask(engine, &members, None).expect("the line has room");
+    let _first = ask(engine, &members, None).expect("the load limit has room");
     for _ in 0..3 {
         held(ask(engine, &members, None));
     }
@@ -160,7 +160,7 @@ fn a_ticket_that_no_hold_takes_is_given_up_at_once() {
 async fn a_request_that_is_held_again_states_no_longer_wait() {
     let engine = holding(1, 60_000);
     let members = one_worker();
-    let first = ask(engine, &members, None).expect("the line has room");
+    let first = ask(engine, &members, None).expect("the load limit has room");
     let hold = RequestHold::default();
     held(ask(engine, &members, Some(&hold)));
     let wait = hold.turn().expect("the request waits");
@@ -170,7 +170,7 @@ async fn a_request_that_is_held_again_states_no_longer_wait() {
     let once = hold.stated().expect("the ticket is stated");
 
     // The file's own pass, a lease's dispatch deadline later: the turn
-    // lapses. The upkeep then reads the lines again, at this hour, so no
+    // lapses. The upkeep then reads the load limits again, at this hour, so no
     // worker's report grows stale.
     let later = Instant::now() + DISPATCH_TTL;
     engine.tickets.sweep(&*engine.in_force(), later);
@@ -194,7 +194,7 @@ async fn a_request_that_is_held_again_states_no_longer_wait() {
 async fn a_wait_with_no_turn_answers_the_engines_word() {
     let engine = holding(2, 50);
     let members = one_worker();
-    let _first = ask(engine, &members, None).expect("the line has room");
+    let _first = ask(engine, &members, None).expect("the load limit has room");
     let hold = RequestHold::default();
     held(ask(engine, &members, Some(&hold)));
     let late = hold.turn().expect("the request waits").await;
@@ -220,7 +220,7 @@ async fn a_wait_with_no_turn_answers_the_engines_word() {
 async fn a_wait_dropped_ahead_of_its_end_gives_the_ticket_up() {
     let engine = holding(1, 60_000);
     let members = one_worker();
-    let _first = ask(engine, &members, None).expect("the line has room");
+    let _first = ask(engine, &members, None).expect("the load limit has room");
     let hold = RequestHold::default();
     held(ask(engine, &members, Some(&hold)));
     let wait = hold.turn().expect("the request waits");
@@ -238,7 +238,7 @@ async fn a_wait_dropped_ahead_of_its_end_gives_the_ticket_up() {
 fn a_ticket_nobody_waited_on_is_given_up_where_its_holder_is_dropped() {
     let engine = holding(1, 60_000);
     let members = one_worker();
-    let _first = ask(engine, &members, None).expect("the line has room");
+    let _first = ask(engine, &members, None).expect("the load limit has room");
     let hold = RequestHold::default();
     held(ask(engine, &members, Some(&hold)));
     drop(hold);
@@ -250,17 +250,17 @@ fn a_ticket_nobody_waited_on_is_given_up_where_its_holder_is_dropped() {
 
 /// A hold dropped behind its turn gives the turned ticket up, as a host's
 /// is whose client left between the turn and the next ask. The turn booked
-/// the line's one place, so a request that arrives then is held, and the
-/// line is crossed. Behind the drop the place is free where the line is
-/// read again, at the engine's next upkeep: a turn nobody gave up keeps
-/// its place across that upkeep, five seconds long. A hold dropped behind
-/// the ask that placed its request gives nothing up: the request keeps
-/// the place across an upkeep, and the next arrival is held.
+/// the load limit's one place, so a request that arrives then is held, and
+/// the load limit is crossed. Behind the drop the place is free where the
+/// load limit is read again, at the engine's next upkeep: a turn nobody
+/// gave up keeps its place across that upkeep, five seconds long. A hold
+/// dropped behind the ask that placed its request gives nothing up: the
+/// request keeps the place across an upkeep, and the next arrival is held.
 #[tokio::test]
 async fn a_hold_dropped_behind_its_turn_gives_the_turned_ticket_up() {
     let engine = holding(1, 60_000);
     let members = one_worker();
-    let first = ask(engine, &members, None).expect("the line has room");
+    let first = ask(engine, &members, None).expect("the load limit has room");
     let hold = RequestHold::default();
     held(ask(engine, &members, Some(&hold)));
     let wait = hold.turn().expect("the request waits");
@@ -283,4 +283,14 @@ async fn a_hold_dropped_behind_its_turn_gives_the_turned_ticket_up() {
     engine.sweep(Instant::now());
     held(ask(engine, &members, None));
     drop(placed);
+}
+
+/// A hold costs its host two words, whatever it keeps: its parts stand in
+/// one box, made for a request the admission step held. A hold that kept
+/// nothing has no turn.
+#[test]
+fn a_hold_is_two_words_in_its_host_whatever_it_keeps() {
+    let words = 2 * size_of::<usize>();
+    assert!(size_of::<RequestHold>() <= words);
+    assert!(RequestHold::default().turn().is_none());
 }

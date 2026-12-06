@@ -52,7 +52,7 @@ use tracing::{info, warn};
 use super::{
     election::LeasePlace,
     floor::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
-    generations::Generations,
+    policy::generations::Generations,
     service::{names_successor, not_leader},
     watch_workers, worker_wire,
 };
@@ -84,13 +84,13 @@ pub(crate) const BEAT: Duration = Duration::from_secs(1);
 /// of it ([`watch_workers::PAGE_BYTES`]).
 const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
-/// A store and the feed of the log it journals to, for a lease at `place`,
-/// built in one place ([`journaled_at`]). A watched write wakes the feed's
-/// one task. The log carries the watched kinds alone wherever the lease
-/// lives: a load write tells nothing and wakes nobody, and a standby is sent
-/// none. Where the lease is shared a replica added to a running leader
-/// follows it with no restart; where the lease lives in this process the
-/// log is told that no standby can follow it ([`Log::kept_alone`]).
+/// A store, the log it journals to and that log's feed, for a lease at
+/// `place`, built in one place ([`journaled_at`]). A watched write wakes the
+/// feed's one task. The log carries the watched kinds alone wherever the
+/// lease lives: a load write tells nothing and wakes nobody, and a standby
+/// is sent none. Where the lease is shared a replica added to a running
+/// leader follows it with no restart; where the lease lives in this process
+/// the log is told that no standby can follow it ([`Log::kept_alone`]).
 ///
 /// The log's places start after a number drawn once a run, wherever the
 /// lease lives. A later run can take a term again: at each start where the
@@ -105,23 +105,24 @@ const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) fn journaled(
     place: &LeasePlace,
     deciders: usize,
-) -> (Arc<MemoryStore>, watch_workers::Feed) {
+) -> (Arc<MemoryStore>, Arc<Log>, watch_workers::Feed) {
     let first = RandomState::new().hash_one(0u8) % FIRST_PLACES;
     journaled_at(place, first, deciders)
 }
 
-/// The store and its feed with the log's places starting after `first`,
-/// the store with a file of leases a decider, `deciders` of them
-/// ([`MemoryStore::with_decision_slots`]): the one place the two are built.
-/// The log tells one listener, and that listener is made here: one
-/// callback that wakes the feed's one task. The callback runs on the
-/// writer's thread once the store has let the write's locks go: it wakes
-/// and does no work.
+/// The store, its log and that log's feed with the log's places starting
+/// after `first`, the store with a file of leases a decider, `deciders` of
+/// them ([`MemoryStore::with_decision_slots`]): the one place the three are
+/// built. The log is handed beside its feed: what is built over the log
+/// takes it from here, and the feed lends it to nobody. The log tells one
+/// listener, and that listener is made here: one callback that wakes the
+/// feed's one task. The callback runs on the writer's thread once the store
+/// has let the write's locks go: it wakes and does no work.
 pub(super) fn journaled_at(
     place: &LeasePlace,
     first: u64,
     deciders: usize,
-) -> (Arc<MemoryStore>, watch_workers::Feed) {
+) -> (Arc<MemoryStore>, Arc<Log>, watch_workers::Feed) {
     let landed = Arc::new(Notify::new());
     let log = {
         let landed = Arc::clone(&landed);
@@ -134,10 +135,11 @@ pub(super) fn journaled_at(
     } else {
         log.kept_alone()
     };
-    let feed = watch_workers::Feed::of(Arc::new(log), landed);
-    let journal: Arc<dyn Journal> = Arc::<Log>::clone(&feed.log);
+    let log = Arc::new(log);
+    let feed = watch_workers::Feed::of(Arc::clone(&log), landed);
+    let journal: Arc<dyn Journal> = Arc::<Log>::clone(&log);
     let store = MemoryStore::journaled(journal).with_decision_slots(deciders);
-    (Arc::new(store), feed)
+    (Arc::new(store), log, feed)
 }
 
 /// The places a run's log may start after: below 2^48, drawn once a run.

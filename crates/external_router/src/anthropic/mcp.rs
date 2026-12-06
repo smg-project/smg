@@ -17,7 +17,16 @@ use serde_json::{Map, Value};
 use smg_mcp::{McpToolSession, ToolEntry, ToolExecutionInput};
 use tracing::{debug, info, warn};
 
-use crate::metrics::{metrics_labels, Metrics};
+use crate::{
+    mcp_utils::DEFAULT_MAX_ITERATIONS,
+    metrics::{metrics_labels, Metrics},
+};
+
+/// The error of a call the loop did not run because the request's tool-call
+/// allowance was spent before it. The loop goes on: the model reads it as
+/// that call's result and answers again.
+const NOT_EXECUTED_AT_TOOL_CALL_LIMIT: &str =
+    "Not executed - the tool call limit of this request was reached";
 
 // ============================================================================
 // Standard I/O types for processor ↔ MCP layer communication
@@ -88,10 +97,13 @@ pub(crate) struct McpToolCall {
 ///
 /// Returns `Done` if there are no tool calls or the stop reason is not `ToolUse`.
 /// Returns `Continue` with executed tool results when the loop should proceed.
+/// `calls_run` counts the calls the request ran over its turns: a call past
+/// [`DEFAULT_MAX_ITERATIONS`] is not run and comes back as not executed.
 pub(crate) async fn process_iteration(
     result: &IterationResult,
     session: &McpToolSession<'_>,
     model_id: &str,
+    calls_run: &mut usize,
 ) -> ToolLoopAction {
     if result.tool_use_blocks.is_empty() {
         return ToolLoopAction::Done;
@@ -121,6 +133,7 @@ pub(crate) async fn process_iteration(
         &result.tool_use_blocks,
         session,
         model_id,
+        calls_run,
     )
     .await
     {
@@ -320,11 +333,14 @@ fn split_assistant_turn(blocks: Vec<InputContentBlock>, out: &mut Vec<InputMessa
 // ============================================================================
 
 /// Execute MCP tool calls and return `(mcp_calls, assistant_blocks, tool_result_blocks)`.
+/// A call past the request's [`DEFAULT_MAX_ITERATIONS`] runs (`calls_run`
+/// counts them) is answered as not executed, an error result.
 async fn execute_mcp_tool_calls(
     content: &[ContentBlock],
     tool_calls: &[ToolUseBlock],
     session: &McpToolSession<'_>,
     model_id: &str,
+    calls_run: &mut usize,
 ) -> Result<
     (
         Vec<McpToolCall>,
@@ -343,38 +359,42 @@ async fn execute_mcp_tool_calls(
     for tool_call in tool_calls {
         let server_name = session.resolve_tool_server_label(&tool_call.name);
 
-        debug!(
-            tool = %tool_call.name,
-            server = %server_name,
-            "Executing MCP tool call"
-        );
+        let (result_content, is_error) = if *calls_run < DEFAULT_MAX_ITERATIONS {
+            *calls_run += 1;
+            debug!(
+                tool = %tool_call.name,
+                server = %server_name,
+                "Executing MCP tool call"
+            );
 
-        let input = ToolExecutionInput {
-            call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            arguments: tool_call.input.clone(),
-        };
+            let input = ToolExecutionInput {
+                call_id: tool_call.id.clone(),
+                tool_name: tool_call.name.clone(),
+                arguments: tool_call.input.clone(),
+            };
 
-        let output = session.execute_tool(input).await;
+            let output = session.execute_tool(input).await;
 
-        Metrics::record_mcp_tool_duration(model_id, &output.tool_name, output.duration);
-        Metrics::record_mcp_tool_call(
-            model_id,
-            &output.tool_name,
+            Metrics::record_mcp_tool_duration(model_id, &output.tool_name, output.duration);
+            Metrics::record_mcp_tool_call(
+                model_id,
+                &output.tool_name,
+                if output.is_error {
+                    metrics_labels::RESULT_ERROR
+                } else {
+                    metrics_labels::RESULT_SUCCESS
+                },
+            );
+
             if output.is_error {
-                metrics_labels::RESULT_ERROR
-            } else {
-                metrics_labels::RESULT_SUCCESS
-            },
-        );
-
-        let result_content = extract_output_from_value(&output.output);
-        let is_error = output.is_error;
-
-        if is_error {
-            let err_msg = output.error_message.as_deref().unwrap_or("unknown error");
-            warn!(tool = %tool_call.name, error = %err_msg, "MCP tool execution failed");
-        }
+                let err_msg = output.error_message.as_deref().unwrap_or("unknown error");
+                warn!(tool = %tool_call.name, error = %err_msg, "MCP tool execution failed");
+            }
+            (extract_output_from_value(&output.output), output.is_error)
+        } else {
+            debug!(tool = %tool_call.name, "MCP tool call past the call limit not executed");
+            (NOT_EXECUTED_AT_TOOL_CALL_LIMIT.to_string(), true)
+        };
 
         let mcp_id = format!("mcptoolu_{}", tool_call.id.trim_start_matches("toolu_"));
 

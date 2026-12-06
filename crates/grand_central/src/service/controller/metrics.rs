@@ -35,7 +35,7 @@ use smg_worker::{
 
 use super::{
     decision_slots::DecideStats,
-    generations::Generations,
+    policy::generations::Generations,
     readiness::{Sample, State},
 };
 use crate::{
@@ -50,21 +50,21 @@ use crate::{
 /// `follower`, `draining`), `0` for the other four. The admin listener sets it from the
 /// readiness at each render, so the role is the fence's at the scrape, and
 /// one scrape's sample is one write: two scrapes never mix theirs.
-pub const STATE: &str = "smg_grand_central_state";
+pub(crate) const STATE: &str = "smg_grand_central_state";
 /// The controller's start, in seconds since the Unix epoch.
-pub const START_TIME_SECONDS: &str = "smg_grand_central_start_time_seconds";
+pub(crate) const START_TIME_SECONDS: &str = "smg_grand_central_start_time_seconds";
 /// `1` while this replica does not lead and its standby is synced with its
 /// leader, `0` otherwise: a leader's is `0`.
-pub const REPLICATION_SYNCED: &str = "smg_grand_central_replication_synced";
+pub(crate) const REPLICATION_SYNCED: &str = "smg_grand_central_replication_synced";
 /// The age in seconds of the last frame that left this replica at its
 /// leader's head. `0` while it leads and before any such frame, where
 /// [`REPLICATION_SYNCED`] is `0` too.
-pub const REPLICATION_LAG_SECONDS: &str = "smg_grand_central_replication_lag_seconds";
+pub(crate) const REPLICATION_LAG_SECONDS: &str = "smg_grand_central_replication_lag_seconds";
 /// How many times this replica asked its leader to be restored from a
 /// snapshot: an event of the leader's did not land on its tables or its
 /// log. The leader cannot tell such an ask from a place it does not hold,
 /// so the count is the standby's.
-pub const REPLICATION_RESTORES_ASKED_TOTAL: &str =
+pub(crate) const REPLICATION_RESTORES_ASKED_TOTAL: &str =
     "smg_grand_central_replication_restores_asked_total";
 /// Load polls by the arbitration's decision (`mode`: `poll`, `fallback`,
 /// `suppressed`; a suppressed one made no call): one for each worker on a
@@ -76,32 +76,32 @@ pub const REPLICATION_RESTORES_ASKED_TOTAL: &str =
 /// worker while a fetch of its own to the worker's engine is open. Each
 /// rank that is a worker of its own counts, and a worker that serves two
 /// models counts in both groups.
-pub const LOAD_POLLS_TOTAL: &str = "smg_grand_central_load_polls_total";
+pub(crate) const LOAD_POLLS_TOTAL: &str = "smg_grand_central_load_polls_total";
 /// Load polls over a connection that produced no report, by `reason`.
-pub const LOAD_POLL_FAILURES_TOTAL: &str = "smg_grand_central_load_poll_failures_total";
+pub(crate) const LOAD_POLL_FAILURES_TOTAL: &str = "smg_grand_central_load_poll_failures_total";
 /// Load reads over HTTP that produced the engine's report.
-pub const LOAD_SCRAPES_TOTAL: &str = "smg_grand_central_load_scrapes_total";
+pub(crate) const LOAD_SCRAPES_TOTAL: &str = "smg_grand_central_load_scrapes_total";
 /// Load reads over HTTP that produced no report, by `reason`.
-pub const LOAD_SCRAPE_FAILURES_TOTAL: &str = "smg_grand_central_load_scrape_failures_total";
+pub(crate) const LOAD_SCRAPE_FAILURES_TOTAL: &str = "smg_grand_central_load_scrape_failures_total";
 /// Rank rows of polled answers the load monitor published.
-pub const LOAD_ROWS_TOTAL: &str = "smg_grand_central_load_rows_total";
+pub(crate) const LOAD_ROWS_TOTAL: &str = "smg_grand_central_load_rows_total";
 /// Named values the bounds took out of the load monitor's polled answers.
-pub const LOAD_VALUES_DROPPED_TOTAL: &str = "smg_grand_central_load_values_dropped_total";
+pub(crate) const LOAD_VALUES_DROPPED_TOTAL: &str = "smg_grand_central_load_values_dropped_total";
 /// The generation of the policy spec the controller runs. Rendered by a
 /// controller with a spec source, from its first document on.
-pub const SPEC_GENERATION: &str = "smg_policy_spec_generation";
+pub(crate) const SPEC_GENERATION: &str = "smg_policy_spec_generation";
 /// Policy spec documents a running source handed over, by `result`:
 /// `applied` as a new generation, or `rejected` with the running generation
 /// kept. A document that is the standing one counts as neither. Rendered
 /// with [`SPEC_GENERATION`].
-pub const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
+pub(crate) const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
 /// Decide requests answered `Busy`, by the `reason` the answer carries
 /// (`unspecified`, `queue_depth`, `no_credit`, `budget_gone_on_arrival`,
 /// `not_leader`): each is one the gateway decided locally. A refused
 /// decode call counts under a reason of its own (`decode_no_lease`,
 /// `decode_not_chosen`, `decode_prefill_not_held`, `decode_stands`): its
 /// gateway sends the decode its first pick named.
-pub const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
+pub(crate) const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
 /// Decide requests this build had no decision for, by `cause` (`fault`,
 /// `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`,
 /// `document_awaited`, `no_member`): the `Busy` answers with no reason,
@@ -113,44 +113,46 @@ pub const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
 /// lookup lists it, and the side got no lease. A request that a leader
 /// answers so while its list of workers is unproven is none of these: the
 /// `unspecified` reason of [`DECIDE_BUSY_TOTAL`] alone counts it.
-pub const DECIDE_NO_DECISION_TOTAL: &str = "smg_grand_central_decide_no_decision_total";
+pub(crate) const DECIDE_NO_DECISION_TOTAL: &str = "smg_grand_central_decide_no_decision_total";
 /// Decide requests that carried more block hashes than their generation
 /// reads of them: decided over the first ones, the rest hashed for nothing.
-pub const DECIDE_HASHES_CUT_TOTAL: &str = "smg_grand_central_decide_hashes_cut_total";
+pub(crate) const DECIDE_HASHES_CUT_TOTAL: &str = "smg_grand_central_decide_hashes_cut_total";
 /// Answers no decide stream took, by `cause`: `stream_gone` for a stream
 /// that had ended, before the answer was made or with it still in the
 /// stream's queue, `queue_full` for one whose queue had no place, which a
 /// stream's window rules out.
-pub const DECIDE_ANSWERS_DROPPED_TOTAL: &str = "smg_grand_central_decide_answers_dropped_total";
+pub(crate) const DECIDE_ANSWERS_DROPPED_TOTAL: &str =
+    "smg_grand_central_decide_answers_dropped_total";
 /// Decide requests their gateway said it asked again, holding no answer to
 /// the first ask, by what became of the lease that ask was issued
 /// (`earlier_lease`): `ended` where it still waited for a dispatch, `none`
 /// where no lease of the request waited.
-pub const DECIDE_ASKED_AGAIN_TOTAL: &str = "smg_grand_central_decide_asked_again_total";
+pub(crate) const DECIDE_ASKED_AGAIN_TOTAL: &str = "smg_grand_central_decide_asked_again_total";
 /// Candidates a gateway's wires took from its decisions: members that
 /// share no wire with the gateway that asked.
-pub const DECIDE_CANDIDATES_UNDIALED_TOTAL: &str =
+pub(crate) const DECIDE_CANDIDATES_UNDIALED_TOTAL: &str =
     "smg_grand_central_decide_candidates_undialed_total";
 /// Decisions cut at their last read, with under a microsecond of the budget
 /// or under a millisecond of the lease's dispatch span left: each is
 /// answered `Busy` under `budget_gone_on_arrival`, and counted here apart
 /// from a request that arrived late and from a pick whose span ended while
 /// it waited to be sent.
-pub const DECIDE_BUDGET_OUTLASTED_TOTAL: &str = "smg_grand_central_decide_budget_outlasted_total";
+pub(crate) const DECIDE_BUDGET_OUTLASTED_TOTAL: &str =
+    "smg_grand_central_decide_budget_outlasted_total";
 /// Members whose engine family or zone the standing generation's list does
 /// not name, by `list` (`engines`, `zones`). Such a member is admitted and
 /// reads position 0 in that field. A generation with no list counts none.
-pub const MEMBERS_OUTSIDE_LIST: &str = "smg_grand_central_members_outside_list";
+pub(crate) const MEMBERS_OUTSIDE_LIST: &str = "smg_grand_central_members_outside_list";
 /// Overload verdicts of a worker that changed, either way: the load
 /// monitor's own, a lead's end that takes each one off among them.
-pub const OVERLOAD_FLIPS_TOTAL: &str = "smg_grand_central_overload_flips_total";
+pub(crate) const OVERLOAD_FLIPS_TOTAL: &str = "smg_grand_central_overload_flips_total";
 /// Lifecycle calls that panicked as a lease's event was applied (a
 /// dispatch, a completion, a release a frame brings, a dispatch
 /// deadline's end, a decode call's issue): each is held there, so it ends
 /// no thread. A call that unwinds the decision it was made in (the issue
 /// of a single request's lease or a pair's, the release of a lease the
 /// decision gives up) counts with the requests that got no decision.
-pub const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_total";
+pub(crate) const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_total";
 /// Panics the store's one engine held under its own catches, by
 /// `kind`: `decision` (a whole decision, a shadow's
 /// beside a live decision among them), `event` (a stage at a word the
@@ -163,14 +165,15 @@ pub const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_tot
 /// never starts again at a new document.
 ///
 /// On a controller `upkeep` is a run of the upkeep at the presence sweep's
-/// tick, and `event` is a stage's panic at a change of membership: the one
+/// tick, or a read of a load snapshot for an admission's load limits. There
+/// `event` is a stage's panic at a change of membership: the one
 /// word a store says under the engine's catch. A stage's panic at a
 /// lease's word is held by the controller: it counts with the requests
 /// that got no decision where it unwinds the decision that told the word,
 /// and in [`LIFECYCLE_FAULTS_TOTAL`] at every other word, a decode call's
 /// issue among them. A live decision's panic also counts as a request
 /// with no decision ([`DECIDE_NO_DECISION_TOTAL`], `fault`).
-pub const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
+pub(crate) const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
 /// Shadow decisions of the store's one engine beside live ones, by the
 /// `binding`'s place in the policy document, by the `side` the shadow is
 /// asked beside and by `kind`. It is a gateway's family of that name: the
@@ -184,7 +187,7 @@ pub const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
 /// counts at zero. Every binding that names a shadow has its series from
 /// the first scrape under its document, at zero too. The counts are this
 /// replica's own: a standby decides no request and counts none.
-pub const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_shadow_decisions_total";
+pub(crate) const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_shadow_decisions_total";
 /// Health probes that completed, by `worker_type` and `result`: the worker
 /// crate's own series, under its name and its labels, as a gateway
 /// renders it. A replica counts the probes of the terms it leads. A pair

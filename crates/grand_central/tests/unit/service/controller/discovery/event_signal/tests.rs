@@ -156,11 +156,15 @@ struct Bed {
 
 impl Bed {
     fn new() -> Self {
-        let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+        let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
         MemoryStore::set_term(store.as_ref(), TERM);
         let objects = holder(&store);
-        let log = Arc::clone(&feed.log);
-        let calls = MembershipCalls::based(Arc::clone(&store), feed.log, 0, Arc::clone(&objects));
+        let calls = MembershipCalls::based(
+            Arc::clone(&store),
+            Arc::clone(&log),
+            0,
+            Arc::clone(&objects),
+        );
         let leads = Arc::new(AtomicBool::new(true));
         let leading = {
             let leads = Arc::clone(&leads);

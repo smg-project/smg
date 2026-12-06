@@ -132,21 +132,47 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 - A binding's labels on two roads of an SMG gateway, which read no binding by design: a provider's request, and a call sent to every worker or to the first.
   Where the gateway serves more than one model, its regular HTTP router states a request that names none under the wildcard `unknown`: a labelled binding that names a model does not take it.
 
+- A match by a request's estimated uncached tokens (`match.uncached_tokens`), beside these things.
+  The engine's placing calls take the estimate, so a host that asks by them takes the field on a binding of any plan: `StageRegistry::asking_by_placing_calls`.
+  Every other host refuses the field, the standalone service among them: no frame carries an estimate.
+  The field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
+  A pair's estimate reads its prefill list alone, and so does an encode request's, with an item and with none.
+  A pair's decode that is decided after its prefill takes no estimate: it is decided by the number of the pair's first call.
+  The field stands beside an admission that holds requests: a ticket keeps the depth its request's estimate read, and the call at the ticket's turn matches by it.
+  The estimate reads the model's index of cache events alone.
+  It reads no record of sent prefixes and no tree a host lends, and under a lent placement map it reads the whole prompt.
+  The policy spec's page has [the field](docs/policy-spec.md#the-estimated-uncached-tokens).
+
 - A binding that matches on a fact of the request, beside these things.
-  The fields are `match.prompt_tokens`, `match.tenant`, `match.priority` and `match.header`.
+  The fields are `match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority` and `match.header`.
   A document that states one is refused where a binding of it states a target source in its routing key, or a shadow whose profile reads who holds a prompt.
-  Such a document holds one profile that reads a hash ring (`consistent-hash`), by a prompt's heads or by the routing key.
-  A second one is refused at its own path.
+  Such a document's profiles that read a hash ring (`consistent-hash`) may read it by two rules for one model's requests: a prompt's heads at two depths, or its heads beside the routing key.
+  That holds under a host whose requests state the places of the profile that decides them: one that lends no ring, and one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
+  Each request is then stated the places of its own binding's profile, and a profile a request names is stated its own.
+  A shadow of another rule than its binding's own profile is lent no ring: its stage places by a ring of its own.
+  The standalone service takes two such bindings too: a frame's one list of places is the deciding profile's, at the gateway that makes the frame and at the service.
+  The deciding profile is the request's own binding's, or the one the request names.
+  The service reads the places a frame states by that profile's word: the routing key's own place, or the places of the prompt's heads.
+  One binding differs: where its own profile places a routing key by its own text, a named request's frame states that key's place alone.
+  Under a host that lends its ring and makes its own requests, a second one of another rule for one model's requests is refused at its own path, the later name.
+  A host whose own maker states a request's places by the model's answer (`Engine::states_key_place`, `Engine::states_head_places`) says that it lends its ring (`StageRegistry::lending_rings`).
+  One that does not say the word has its requests of a second rule decided by the first rule's places.
+  The two sides of one `pd-pair` or `epd` binding read the ring by one rule in any host, and a canary's profile by its binding's rule: one request has one list of places.
+  A host whose requests state the deciding profile's places refuses the later side of another rule at its own path (`bindings[N].profiles.SIDE`), in words that name the binding's plan.
+  The sides are read in their names' order, `decode`, `encode`, `prefill`, so a pair's later side is its `prefill`.
+  A second one that no binding names and no request can name is refused at its own path too, whatever its rule.
+  A `pd-pair` or an `epd` binding that names no canary may name such a profile on a side.
   Such a document holds one profile that reads who holds a prompt (`prefix-affinity`, `warmup-slice`) for a model's requests, or several that read the same rows.
   A second one that reads rows of its own is taken by a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), an SMG gateway among them: that host keeps a table of holders for each.
   The standalone service refuses it at the later of the two bindings.
   Each refusal names the path of what stands beside the field.
 
-- Two session keys for the bindings one request can be taken by, under a host that reads a key's sources by the model.
+- Two session keys for the bindings one request can be taken by, under a host that reads a key's sources by the model: not planned.
+  `AppliedSpec::key_sources_of` serves such a document, and no host of this repository reads a key's sources by the model.
   The document matches on a fact of the request, and two such bindings state rules of different headers, or one alone issues an id (`issue_session_id`), or one of them states none.
   The engine takes that from a host whose stage catalog says it keys a request by the request's own binding: `StageRegistry::keying_by_binding`.
   Over any other catalog the validator holds such bindings to one key.
-  It refuses a rule whose key another of them does not name, by its path (`bindings[N].sessions`).
+  It refuses two that name two keys by the later binding's path (`bindings[N].sessions`), and names the earlier binding.
   `AppliedSpec::key_sources_for` then answers that one key by the model.
   An SMG gateway says the word, in the sum of the placing calls: `StageRegistry::asking_by_placing_calls`.
   The stock controller says it by its clients' word: a decision takes the key a client's frame states, and the controller derives none.
@@ -159,69 +185,88 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   One whose own maker asks `AppliedSpec::key_sources_of` says the word itself.
 
 - A routing key in a document that matches on a fact of the request, under a host that reads a key's sources by the model.
-  The engine takes the key, on a binding of one profile, from a host whose stage catalog says it keys a request by the request's own binding: `StageRegistry::keying_by_binding`.
+  The engine takes the key, on a binding of any plan, from a host whose stage catalog says it keys a request by the request's own binding: `StageRegistry::keying_by_binding`.
+  Each of a pair's two decisions reads the key off the binding that takes its own request, and so does an encode request's pair.
+  The key places the pair's sides alone: each item's encoder is picked by the item's own key.
   Over any other catalog the validator refuses it by its path (`bindings[N].routing_key`).
 
-- A routing key or a shadow on a `pd-pair` or an `epd` binding of such a document, in any host.
-  The validator refuses each by its path.
-  No case of this build holds a pair's two decisions to one key read by its own binding's sources, and a pair's sides ask their shadows by the model alone.
-  Both reasons hold for an `epd` binding, whose pair is decided as a pair's is.
-  The shadow's refusal names the binding's plan, and the key's does under a host that keys a request by its own binding.
+- A `pd-pair` or an `epd` side's shadow that reads who holds a prompt or a hash ring, in such a document, in any host.
+  The validator refuses each at the side's own path, `bindings[N].shadow.prefill` or `bindings[N].shadow.decode`, in words that name the binding's plan, the side's shadow and what it reads.
+  A single's shadow that reads who holds a prompt is refused beside such a match too.
+  A side's own profile may read the ring there on a binding that names no canary: what answers for a model's place on a lent ring names no side's shadow.
+  Any other shadow of a side stands there: each of a pair's decisions, an encode request's too, asks the shadows of its request's own binding.
 
 - A target source in a routing key of such a document, in any host.
   A request's number is read by the model alone, ahead of the request's facts, so the validator refuses the source by its path (`bindings[N].routing_key.sources[M].target`).
 
-- A `pd-pair` or an `epd` binding in such a document, on the road of an SMG gateway under a controller.
-  No case checks that road yet.
-  The stock controller takes either plan beside any of the four request fields, as a host does where the engine runs in its own process.
+- A `pd-pair` binding beside a match on a prompt size or a priority band in such a document, on the HTTP pair router of an SMG gateway under a controller.
+  No case checks those two there yet: one case places that router's pair by a tenant and by a header.
+  Under a controller, the gateway's other cases of either plan beside such a match run on its gRPC routes.
+  The stock controller takes either plan beside any request field but `match.uncached_tokens`.
+  A host where the engine runs in its own process takes that field too, on a binding of either plan.
   It keeps each of a pair's two records under the binding its own frame's facts resolve to.
   `match.tenant` and `match.priority` need a host that states the fact, as on a binding of one profile.
   The stock controller states both.
 
-- `override: allowed` on a `pd-pair` binding of such a document where a `pd-pair` binding of the document names a canary.
-  A side of either plan whose profile reads who holds a prompt is refused there too, the encode side among them.
-  So is a side whose profile reads a hash ring, a canary's side among them.
+- A side of a `pd-pair` or an `epd` binding of such a document whose profile reads who holds a prompt, the encode side among them.
+  A side whose profile reads a hash ring is refused there too where its binding names a canary, the canary's sides among them.
   Each refusal names its path.
 
-- A decode profile chosen by a fact of the request beside a canary.
+- A plan chosen by a fact of the request.
   The bindings that can take one model's requests state one plan.
-  Under `pd-pair` or `epd` they state one `overload` block, and under `epd` one set of labels.
-  Two `pd-pair` bindings one of which names a canary state one decode profile.
-  The canaries of `pd-pair` bindings name one decode profile too: a canary that leaves its decode side out names its binding's own, and so does a binding that names no canary.
+  Under `pd-pair` or `epd` they state one `overload` block.
   One that differs is refused by that field's path, with the binding it differs from.
+  The canaries of such bindings may name a decode profile each: a later decode of a canary's pair runs the canary's of the binding its own call's request finds.
+  Where that binding names no canary, the pair runs the binding's own decode profile.
   Such bindings can differ in the rest of `match`, in the prefill profile, in the encode profile and in `sessions`.
-  Two bindings of either plan that name no canary may name a decode profile each: each of a pair's decisions runs the decode profile of its request's own binding.
+  Two bindings of either plan may name a decode profile each, beside a canary too: each of a pair's decisions runs the decode profile of its request's own binding.
+
+- An `overload` block chosen by a fact of the request: not planned.
+  A host builds its workers with one default set of thresholds, so a document's bindings say the block's switch once.
+  An SMG gateway's routes read one shed word for the process, and its start refuses a document whose bindings differ on either word.
 
 - A binding that matches on a tenant or a priority band (`match.tenant`, `match.priority`) under a host that states no such fact.
   The engine takes each field from a host whose stage catalog says it states that fact: `StageRegistry::stating_tenants` and `StageRegistry::stating_priorities`.
   The stock controller says both: its clients' frames state the two facts.
   An SMG gateway says both, with its priority scheduler on or off.
 
-- An admission that is on in the standalone service, and an admission's hold in an SMG gateway under a controller.
+- A `sent.` term on a load limit of the encoders' pool.
+  Under a controller, a limit that counts the response's tokens of a `pd-pair` or an `epd` request, and a limit's budget of one kind of token in an admission that a `pd-pair` or an `epd` binding names.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
-  An admission states pressure lines, rate limits or both.
-  An SMG gateway and a host that links the library run one that is on.
-  Under `mode: log-only` the engine judges and counts, and holds no request.
-  Under `log-only` at the whole `share` a judged request books no part of a line ahead of its send.
+  An admission states load limits, rate limits or both.
+  An SMG gateway, the standalone service and a host that links the library run one that is on.
+  Under `mode: count-only` the engine judges and counts, and holds no request.
+  Under `count-only` at the whole `share` a judged request books no part of a load limit ahead of its send.
   At a `share` under 1 a request that passes keeps its part booked until its send.
+  The standalone service judges at the whole `share`, whatever the spec states.
   Under `enforce` it holds a request, where the host says it holds requests.
-  An SMG gateway says so where it follows no controller: its routes keep a held request, with no byte sent, until its turn.
-  Under a controller it refuses `enforce` by the mode's path, at its start and in a pushed spec.
-  No load report reaches such a gateway, and no gateway reads a controller's turn yet.
-  The standalone service refuses one that is on by its path.
-  Every build refuses the plan `epd` beside one.
-  Beside a line it refuses a `rule_placed: untold` sessions rule.
-  An SMG gateway and a host that links the library run a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `log-only` counts it.
-  The standalone service refuses a limit that is on.
-  No limit counts a response's tokens yet.
-  A document lists an admission's limits under `limits`, and each is checked for its shape.
+  An SMG gateway says so where its priority scheduler is off: its routes keep a held request, with no byte sent, until its turn.
+  Beside its priority scheduler it refuses `enforce` by the mode's path, at its start and in a pushed spec.
+  Under a controller its route asks the controller again with the ticket, at the turn the controller tells.
+  With no answer in time a gateway places no request of a band that its own spec holds, and the request gets the gateway's own ticket.
+  A request that has a ticket keeps it: the ticket keeps an ask that is still out, and the gateway asks again where none is.
+  An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
+  When a session stands, the gateway asks once for each ticket it holds.
+  A new leader files an older leader's tickets by band, then by number, ahead of its own.
+  The standalone service says that it holds requests too, for the gateways that say they do.
+  An ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
+  The service holds an encode request of an `epd` binding so too.
+  Every build refuses a load limit of the encoders' pool that names a `sent.` term.
+  A load limit of the `single` side reads `sent.uncached_tokens`, in a host's own process and in the standalone service: every other side refuses the name.
+  The standalone service takes a request's size there from its own index of cache events: the prompt's tokens less what the deepest holder holds.
+  Every host runs a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `count-only` counts it.
+  The standalone service charges a request at the ask it decides, by the size the ask states of the request's body.
+  It counts each limit's whole amount, once for every gateway, and reads no `share`.
+  A gateway under it still counts what it decides alone, by its `share`.
+  A limit of tokens counts a response's tokens where a host decides the request in its own process: the request's end settles them, with the prompt's true count.
+  The standalone service settles them for a single request that it decides, at the end that the request's gateway reports of its lease.
+  No limit counts the response of a `pd-pair` or an `epd` request that the standalone service decides yet.
+  A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service runs it for the single requests that it decides.
+  The standalone service refuses it in an admission that a `pd-pair` or an `epd` binding names: a pair or an encode request that it decides is not trued up yet.
+  A document lists an admission's limits under `rate_limits`, and each is checked for its shape.
   The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
   [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.
-
-- A session id the engine issues (`issue_session_id`) through an SMG gateway or the stock controller.
-  Neither hands an issued id on yet, and each refuses a document that writes the word.
-  A host that links the library issues ids through `engine::IssuedSession`.
 
 - A picker that places by the `sessions` rule on the encode side of an `epd` canary (`canary.profiles.encode`): the validator refuses it by its path.
   A `canary` under `pd-pair` or `epd` in a host whose stage catalog does not say that a later decode is handed its pair's first decision: `StageRegistry::following_first_decisions`.
@@ -238,8 +283,15 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A canary stands beside a `shadow` on its binding.
   A canary stands in a document that matches on a fact of the request, on a `single` binding and on a `pd-pair` binding.
 
-- A canary profile that would read cached-block rows or a hash ring place of its own.
+- A canary profile that would read cached-block rows of its own.
   A copy of `cache_aware`'s stages with one plugin stage is such a profile behind `cache_aware`.
+
+- A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding or in a document that matches on a fact of the request.
+  So is one under a host that lends its ring and makes its own requests: such a host states a request one list of places, by the word of its binding's own profile.
+  So is one under the standalone service: a frame states one list of places too, until a frame can state the canary profile's.
+  The validator refuses each by the canary's path.
+  A `single` binding's canary takes such a profile under a host that lends no ring, and under one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
+  A request the canary takes then stands on the lent ring by the canary profile's place, and every other request by the binding's own.
 
 - The record of sent prefixes on a standby.
   A standby starts with an empty record.
@@ -314,8 +366,9 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Its regular HTTP router asks for a single request, typed or streamed through, for a multipart transcription and for a realtime session's set-up.
   Its HTTP pair router asks for a pair, and for the pair's decode again behind its prefill.
   Its gRPC routes ask for a single request's first attempt and retry.
-  They ask for a pair's first attempt, and the gRPC encode stage for that of any other encode request, unless that attempt is held to one runtime and transport.
-  The gateway itself decides a pair or an encode request so held, and the retry of either.
+  They ask for a pair's first attempt and its retry, and the gRPC encode stage for those of any other encode request.
+  A pair or an encode request held to one runtime and transport is asked under the one number the controller reads its held workers by.
+  The gateway itself decides such a request where no one number names them.
   Its gRPC pair route asks for a pair's decode again behind its prefill too, and its gRPC encode stage for an encode request's, by a call that states no hold.
 
 - These things of a followed worker's dial, on an SMG gateway under a controller.

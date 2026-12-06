@@ -311,7 +311,7 @@ impl Ring {
 /// row and its strings: about 0.57 KB an event at a row of a short URL, one
 /// model, no label, no pairing descriptor and no text of an encode offer, a
 /// second row for a replacement, so 4,096 membership events are about
-/// 2.3 MB at that row. A pairing descriptor stands apart from its row, 168
+/// 2.3 MB at that row. A pairing descriptor stands apart from its row, 192
 /// bytes and its strings, held once for every copy of that row, and so does
 /// a provider's key, 64 bytes and its strings.
 ///

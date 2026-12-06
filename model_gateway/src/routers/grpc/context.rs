@@ -21,7 +21,7 @@ use openai_protocol::{
     transcription::{AudioFile, TranscriptionRequest},
 };
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
-use smg_grpc_client::RequestDeadline;
+use smg_grpc_client::{vllm_proto as vllm, RequestDeadline};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, error};
@@ -319,6 +319,12 @@ pub(crate) struct ProcessingState {
     /// `Some` together with `multimodal_intermediate`. Request building takes it.
     pub multimodal_refs: Option<MediaPlan>,
 
+    /// `multimodal_refs` as worker selection assembled it to key an
+    /// encode-prefill-decode request's encoders: request building sets this
+    /// list on the wire in place of assembling the plan again. `None` where
+    /// selection assembled none.
+    pub assembled_media_refs: Option<vllm::MediaRefs>,
+
     /// Resolved image anchor for vLLM's image-only encoder fan-out.
     pub image_anchor: Option<u32>,
 
@@ -344,6 +350,12 @@ pub(crate) struct ProcessingState {
     /// worker that applies them may take the plan. Set in preparation with
     /// `multimodal_refs`; worker selection and the retry pin read it.
     pub media_refs_hints: bool,
+
+    /// With forwarded references: they carry non-`auto` per-item `detail`, so
+    /// only a worker that applies `detail` (`mm_item_detail`, or a
+    /// prepared-input encoder) may take the plan. Set in preparation with
+    /// `multimodal_refs`; worker selection and the retry pin read it.
+    pub media_refs_detail: bool,
 
     /// `Some` iff the request is multimodal EPD and worker selection produced
     /// encode assignments: the encode stage's plan, by handoff. Request building
@@ -395,6 +407,8 @@ pub(crate) struct RoutingSnapshot {
     /// Captured when the prompt has no token ids, or when a configured policy
     /// reads request text next to them.
     pub routing_text: Option<String>,
+    /// Image markers for the classic Prefill token tree, retained on retry.
+    pub prefill_image_prefix: Option<crate::policies::PrefillImagePrefix>,
     /// The body's `rid`, kept at first selection where a retry reads it: the
     /// sticky key derives from it again. It stands in the derived key's
     /// place, so the dispatch context keeps its size class. A pair's stage
@@ -436,11 +450,14 @@ pub(crate) struct RoutingSnapshot {
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
 
 impl WireConstraint {
+    /// Capture the wire-compatibility constraints implied by `workers` and the
+    /// request's media-reference flags so retries keep compatible candidates.
     fn of(
         workers: &WorkerSelection,
         requires_media_refs: bool,
         pipeline: PipelinePin,
         hints: bool,
+        detail: bool,
     ) -> Self {
         match workers {
             WorkerSelection::Single { worker } => Self {
@@ -449,6 +466,7 @@ impl WireConstraint {
                 requires_media_refs,
                 pipeline,
                 hints,
+                detail,
             },
             // The prefill side builds the request, so its transport is the
             // plan's (a gRPC servicer, or a TokenSpeed engine's ZMQ wire).
@@ -462,6 +480,7 @@ impl WireConstraint {
                 requires_media_refs,
                 pipeline,
                 hints,
+                detail,
             },
         }
     }
@@ -1468,6 +1487,7 @@ impl RequestContext {
                 PipelinePin::Any
             },
             self.state.media_refs_forwarded && self.state.media_refs_hints,
+            self.state.media_refs_forwarded && self.state.media_refs_detail,
         );
         let request_id =
             super::common::stages::helpers::middleware_request_id(tenant_request_meta.as_ref())
@@ -2100,7 +2120,9 @@ impl ExecutionResult {
     /// ([`ProtoStream::report_through`]). A pair's decode stream tells the
     /// decode's end the same way: the handle is the decode's
     /// ([`WorkerSelection::decode_end`]). The pair's prefill tells its own end
-    /// through its load. The streams of a batch share
+    /// through its load, and its stream notes the pair's cached part for
+    /// the decode's end ([`ProtoStream::report_pair_through`]). The
+    /// streams of a batch share
     /// its one placement's end ([`SharedEnd`]): the first failure one of them
     /// meets stands, and the worker's 200 is told once every stream ended well.
     /// A batch of pairs shares it among its decode streams. An embedding is its
@@ -2112,7 +2134,9 @@ impl ExecutionResult {
     pub(crate) fn report_through(&mut self, end: RequestEnd) {
         match self {
             Self::Single { stream, .. } => stream.report_through(end),
-            Self::PrefillDecode { decode, .. } => decode.report_through(end),
+            Self::PrefillDecode {
+                prefill, decode, ..
+            } => ProtoStream::report_pair_through(prefill, decode, end),
             Self::Embedding { responses } => {
                 if !responses.is_empty() {
                     let prompts = responses.iter().map(ProtoEmbedComplete::prompt_tokens);
@@ -2134,8 +2158,11 @@ impl ExecutionResult {
                         Self::Single { stream, .. } => {
                             stream.put_report_layer(RequestEnd::default(), shares.pop());
                         }
-                        Self::PrefillDecode { decode, .. } => {
-                            decode.put_report_layer(RequestEnd::default(), shares.pop());
+                        Self::PrefillDecode {
+                            prefill, decode, ..
+                        } => {
+                            let (end, share) = (RequestEnd::default(), shares.pop());
+                            ProtoStream::put_pair_layers(prefill, decode, end, share);
                         }
                         // A batch holds the streams of its sub-requests
                         // alone. A result of another kind takes no share

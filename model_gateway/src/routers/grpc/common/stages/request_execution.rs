@@ -2401,9 +2401,10 @@ fn parallel_pd_requests(
     // needs multimodal metadata to pad placeholders and compute MRoPE in
     // the same way as prefill. Drop raw pixels and prefill-only encode
     // rooms, but keep the per-item metadata. The pixel-free side is the
-    // clone, so pixel tensors are never duplicated.
+    // clone, so pixel tensors are never duplicated, nor the prompt a
+    // prepared decode side never sends.
     let mut prefill_request = proto_request;
-    let mut decode_request = prefill_request.clone_without_mm_pixels();
+    let mut decode_request = prefill_request.clone_without_mm_pixels_or_prepared_prompt();
     decode_request.clear_encode_bootstrap_info();
     if let Some(rank) = workers.prefill_worker().and_then(|w| w.dp_rank()) {
         prefill_request.set_data_parallel_rank(rank as i32);

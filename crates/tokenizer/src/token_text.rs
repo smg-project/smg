@@ -269,6 +269,17 @@ impl TokenTextTable {
     /// The text of `ids` as the vocabulary's decoder renders it.
     pub(crate) fn render(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> String {
         let mut out = String::with_capacity(ids.len() * 6);
+        self.render_into(ids, skip_special_tokens, &mut out);
+        out
+    }
+
+    /// [`Self::render`] appended to `out`.
+    pub(crate) fn render_into(
+        &self,
+        ids: &[TokenIdType],
+        skip_special_tokens: bool,
+        out: &mut String,
+    ) {
         let mut at_start = true;
         for &id in ids {
             let Some(index) = self.kept(id, skip_special_tokens) else {
@@ -282,7 +293,6 @@ impl TokenTextTable {
             out.push_str(self.text_of(span));
             at_start = false;
         }
-        out
     }
 
     /// What a step reads for `id` when the window has a kept token and

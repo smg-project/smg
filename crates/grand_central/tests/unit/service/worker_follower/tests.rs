@@ -27,11 +27,12 @@ use tonic::{
 };
 
 use super::{
-    named_leader, next_delay, replaced, with_sources, ClientIdentity, DialError, Error, LinkKeeper,
-    PemFile, Tls, WorkerFollower, WorkerFollowerSettings, FIRST_RETRY, REDIRECTS,
+    named_leader, next_delay, opens_at_once, replaced, with_sources, ClientIdentity, DialError,
+    Error, LinkKeeper, PemFile, Tls, WatchPositionLost, WorkerFollower, WorkerFollowerSettings,
+    FIRST_RETRY, REDIRECTS,
 };
 use crate::{
-    document::operator::test_support::Logged,
+    document::operator::test_support::{Logged, RANDOM},
     engine::view::WorkerId,
     service::{
         client::DecisionUnavailable,
@@ -44,13 +45,14 @@ use crate::{
         },
         protocol::{gateway_id, SESSION_REPLACED},
     },
-    store::{MemoryStore, Reachability, WorkerFacts, WorkerStatus},
+    store::{MemoryStore, Position, Reachability, WorkerFacts, WorkerStatus},
     worker_host::{tests::stand, Members, Objects},
 };
 
 const WAIT: Duration = Duration::from_secs(5);
 
 mod reads_pushes;
+mod redials;
 mod under_controller;
 
 fn settings(address: SocketAddr) -> WorkerFollowerSettings {
@@ -271,6 +273,25 @@ fn the_retry_wait_doubles_from_a_quarter_second_to_five_seconds() {
         assert_eq!(delay, Duration::from_millis(millis));
         delay = next_delay(delay);
     }
+}
+
+/// A stream that brought the watcher to no place is followed at once where
+/// its controller ended it by its own word to start again, one time. A
+/// second such stream in a row waits. So does one that lost its place
+/// another way, and one that ended with no word.
+#[test]
+fn a_controllers_word_to_start_again_is_followed_at_once_one_time() {
+    let word = Some(WatchPositionLost::Required);
+    assert!(opens_at_once(false, word, false), "the controller's word");
+    assert!(!opens_at_once(false, word, true), "a second in a row");
+    assert!(!opens_at_once(false, None, false), "an end with no word");
+    for lost in [WatchPositionLost::Order, WatchPositionLost::Apart] {
+        assert!(!opens_at_once(false, Some(lost), false), "{lost:?}");
+    }
+    assert!(
+        opens_at_once(true, None, true),
+        "a stream that brought a place"
+    );
 }
 
 /// A TLS file that cannot be read fails the dial under the name its user
@@ -824,6 +845,74 @@ async fn a_keeper_lifts_its_links_breaker_veto_behind_a_status_its_watch_lays() 
     controller.stop().await;
 }
 
+/// A request in flight returns to a controller that starts anew. That run
+/// numbers its workers anew, so the page of the request's lease names a
+/// worker it lists under no id. The keeper told its link each worker's key
+/// behind the lays of its watch, and the link's page states that key
+/// beside the worker. The new run restores the lease on the worker it
+/// registered under the key: its `Welcome` counts one lease restored, and
+/// the lease books that worker there.
+#[tokio::test]
+async fn a_request_in_flight_returns_to_a_controller_started_anew_by_its_workers_key() {
+    let file = reads_pushes::spec_file(RANDOM);
+    let mut first = Serving::running(Some(file.path())).await;
+    let told = time::timeout(WAIT, register(&mut first.control, 31016))
+        .await
+        .unwrap();
+    let row = WorkerId(told.id);
+    stand(&first.workers, &first.store, row, WorkerStatus::Ready);
+    let store = Arc::new(MemoryStore::new());
+    let (keeper, _calls) = keeping(settings(first.address), &store);
+    let link = keeper.link().clone();
+    until("the first snapshot", || keeper.has_first_snapshot()).await;
+
+    // A request takes its lease on the worker, and its dispatch is said.
+    let mut request = ask();
+    request.facts.as_mut().expect("its facts").budget_micros = 5_000_000;
+    let asked = time::timeout(WAIT, link.ask(request, WAIT)).await.unwrap();
+    let (decision, _) = asked.expect("the controller places the request");
+    let [held] = decision.leases.as_slice() else {
+        panic!("a single's pick under one lease: {decision:?}");
+    };
+    link.queue_frame(proto::gateway_frame::Frame::Dispatched(proto::Dispatched {
+        lease_id: held.id,
+        target_index: held.target_index,
+        side: held.side,
+        since_decision_micros: 0,
+    }));
+    let booked = |workers: &Objects<Members>, row: WorkerId| {
+        let object = workers.object_of(row);
+        object.map_or(0, |object| object.load())
+    };
+    until("the dispatch at the controller", || {
+        booked(&first.workers, row) == 1
+    })
+    .await;
+
+    first.stop().await;
+    until("the session's end", || !link.stands()).await;
+
+    // A controller starts anew, and registers the worker under its key.
+    let mut second = Serving::running(Some(file.path())).await;
+    let again = time::timeout(WAIT, register(&mut second.control, 31016))
+        .await
+        .unwrap();
+    let anew = WorkerId(again.id);
+    assert_ne!(anew, row, "the new run numbers the worker anew");
+    let endpoint = Channel::from_shared(format!("http://{}", second.address)).unwrap();
+    let dialed = time::timeout(WAIT, link.redial(endpoint, "test-gateway")).await;
+    dialed.unwrap().expect("the new run welcomes the link");
+    assert_eq!(link.welcome().leases_restored, 1);
+    assert_eq!(
+        booked(&second.workers, anew),
+        1,
+        "the lease books the worker of its key"
+    );
+
+    keeper.stop().await;
+    second.stop().await;
+}
+
 /// The frames of a response the test keeps open: what it sends follows the
 /// response's first messages, and trailers end the response.
 type Frames =
@@ -1044,6 +1133,44 @@ async fn a_keeper_redials_its_link_in_place_and_resumes_the_watch() {
     assert_eq!(seeds.load(Relaxed), 2);
     until("the owner's link stands again", || link.stands()).await;
     assert!(link.ended().is_none());
+    keeper.stop().await;
+}
+
+/// A watch that brought the watcher to no place opens again with no wait
+/// where its controller ended it by its own word to start again, whatever
+/// wait the streams before it left. A second such word in a row is
+/// followed behind that wait, whole, and a third behind the wait that the
+/// second left: the word is followed at once one time until a stream
+/// brings a place.
+///
+/// The clock is paused: it moves by the keeper's own waits alone, so the
+/// time between two opens is the wait the keeper took between them.
+#[tokio::test(start_paused = true)]
+async fn a_watch_its_controller_tells_to_start_again_opens_again_at_once_one_time() {
+    let mut leader = Leading::start(|turn| match turn {
+        // Three streams that end with no event: the wait stands at two
+        // seconds behind them.
+        0..=2 => grpc::<proto::WorkerEvent>([], "0"),
+        // The controller's word, three times in a row.
+        3..=5 => grpc([worker_wire::start_again(Position::default())], "0"),
+        _ => quiet(),
+    })
+    .await;
+    let started = time::Instant::now();
+    let (keeper, _) = keeping(settings(leader.address), &Arc::new(MemoryStore::new()));
+    for _ in 0..4 {
+        assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    }
+    let waits = FIRST_RETRY * 7;
+    assert_eq!(started.elapsed(), waits, "250 ms, 500 ms and a second");
+    assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    assert_eq!(started.elapsed(), waits, "no wait behind the word");
+    assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    let again = started.elapsed() - waits;
+    assert_eq!(again, FIRST_RETRY * 8, "two seconds behind the second");
+    assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    let third = started.elapsed() - waits - again;
+    assert_eq!(third, FIRST_RETRY * 16, "four seconds behind the third");
     keeper.stop().await;
 }
 

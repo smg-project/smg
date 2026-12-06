@@ -8,10 +8,12 @@ mod by_answer;
 mod drawn;
 mod encode;
 mod first_ask;
+mod followed_pin;
 mod issued;
 mod kept_names;
 mod key_first;
 mod lent_ring;
+mod lent_ring_canary;
 mod lent_ring_shadows;
 mod no_hash_cell;
 mod overriding;
@@ -27,7 +29,7 @@ mod unleased;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
-    ptr,
+    fmt, ptr,
     sync::{
         atomic::{self, AtomicU32},
         OnceLock,
@@ -45,7 +47,10 @@ use smg_worker::{
 };
 use tokio::time::sleep;
 
-use super::*;
+use super::{
+    single::{ask, charged_ahead, owing},
+    *,
+};
 use crate::{
     document::spec::{
         Assignment, BoundedLoadParams, ConsistentHashParams, DecodePick, FilterSpec, KeySourceSpec,
@@ -53,15 +58,24 @@ use crate::{
         ShadowSpec, MANUAL_SESSION_HEADER,
     },
     engine::{
-        decision::{Queue, Shed, Target, Targets, Trace},
+        decision::{
+            Queue, Shed, Target, Targets, Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT,
+            BINDING, PROFILE_OVERRIDE, TARGET_WORKER,
+        },
         decision_engine::{Decided, DecisionEngine},
-        framework::{Filter, Picker, Place, PoolWord, Scorer, TieBand, DRAW_FROM},
+        demands::Demands,
+        framework::{EncodeItems, Filter, Picker, Place, PoolWord, Scorer, TieBand, DRAW_FROM},
         in_process::{
             lists::PublishedList,
+            made::Places,
+            request::{HeaderRead, Prompt, PromptEntry, RuleCell, WorkerRule},
             single::tests::{keyed_cache_aware, ruled_ahead},
+            unplaced::Declined,
+            LendsLists,
         },
+        prompt_hashes::HashSeeds,
         records::worker_id,
-        view::{fingerprint, Candidate, FixedFacts, HashKind},
+        view::{fingerprint, Candidate, FixedFacts, HashKind, MediaCounts, WireModes},
         CacheIndex, CacheIndexes, EncodeLists, PairAdmission, PairLists, PartnerClasses,
     },
     policies::{
@@ -396,6 +410,7 @@ fn a_decision_that_placed_nothing_says_why() {
             emptied_by: "has-capacity",
             retry_after_secs: 7,
             wait_allowed: false,
+            amount: None,
             side,
             trace: Trace::default(),
         };
@@ -849,6 +864,58 @@ fn a_request_with_no_worker_is_answered_why() {
         Some(Unplaced::Refused(DecisionRefused::Faulted))
     );
     assert_eq!(faulty.faults(), 1);
+}
+
+/// The engine's three names are read in one method
+/// ([`Unplaced::declined`]). A decline under `binding` that names no side
+/// is a spec that binds no plan: the engine declines so ahead of either
+/// side. A decline under `profile-override` is a name the binding cannot
+/// take, whichever side it names. Any other decline names what the engine
+/// declined the request under, and so does a shed under the worker a
+/// request names, whatever its reason. A decline under `binding` for a
+/// side is read as any other decline: the engine's own names no side, and
+/// no policy spec that names a stage of that name validates. A shed for
+/// another reason under any other name is no decline, and neither is an
+/// answer that is no shed. The two typed reads share no shed: one that the
+/// engine's typed word reads ([`Unplaced::refusal`]) is no decline, and a
+/// closed step's bears a decline's reason.
+#[test]
+fn a_decline_is_read_by_its_name_in_one_method() {
+    let shed = |reason, emptied_by, side| Unplaced::Shed {
+        reason,
+        emptied_by,
+        retry_after_secs: 1,
+        side,
+    };
+    let read_for = |reason, emptied_by, side| shed(reason, emptied_by, side).declined();
+    let read = |reason, emptied_by| read_for(reason, emptied_by, None);
+    let by = |name| Some(Declined::By(name));
+    let prefills = Some(PairSide::Prefill);
+    let unbound = read(ShedReason::PolicyDeclined, BINDING);
+    assert_eq!(unbound, Some(Declined::Unbound));
+    let sided = read_for(ShedReason::PolicyDeclined, BINDING, prefills);
+    assert_eq!(sided, by("binding"));
+    let profile = Some(Declined::Profile);
+    assert_eq!(read(ShedReason::PolicyDeclined, PROFILE_OVERRIDE), profile);
+    let decodes = Some(PairSide::Decode);
+    let sided = read_for(ShedReason::PolicyDeclined, PROFILE_OVERRIDE, decodes);
+    assert_eq!(sided, profile);
+    assert_eq!(read(ShedReason::NoEndpoints, PROFILE_OVERRIDE), None);
+    assert_eq!(read(ShedReason::PolicyDeclined, "a-picker"), by("a-picker"));
+    let named = by("target-worker");
+    assert_eq!(read(ShedReason::PolicyDeclined, TARGET_WORKER), named);
+    assert_eq!(read(ShedReason::NoEndpoints, TARGET_WORKER), named);
+    assert_eq!(read(ShedReason::NoEndpoints, BINDING), None);
+    assert_eq!(read(ShedReason::Saturated, "overload"), None);
+    for typed in [ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT] {
+        let typed_shed = shed(ShedReason::PolicyDeclined, typed, None);
+        assert!(typed_shed.refusal().is_some(), "{typed}");
+        assert_eq!(typed_shed.declined(), None, "{typed}");
+    }
+    assert_eq!(Unplaced::NoWorkers.declined(), None);
+    assert_eq!(Unplaced::Queued.declined(), None);
+    assert_eq!(Unplaced::PrefillsFull.declined(), None);
+    assert_eq!(Unplaced::Refused(DecisionRefused::Faulted).declined(), None);
 }
 
 /// A placement names the request's routing value where its document

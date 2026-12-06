@@ -358,6 +358,11 @@ fn a_found_worker_states_its_media_by_reference_by_its_own_word() {
     }
 }
 
+/// The label a worker states its prepared-input contract under, as the
+/// worker crate reads it. The cases of a holder's pair classes label their
+/// workers by it too.
+pub(crate) const PREPARED: &str = "sglang_prepared_key";
+
 /// A worker of `runtime` with `labels`.
 fn offering(runtime: RuntimeType, labels: &[(&str, &str)]) -> impl Worker {
     let mut spec = WorkerSpec::new(URL.to_owned());
@@ -372,13 +377,18 @@ fn offering(runtime: RuntimeType, labels: &[(&str, &str)]) -> impl Worker {
 /// The descriptor is the one the worker derived at its build: each field
 /// in its place, a blank value dropped, and the four layout facts in the
 /// order the worker's own rule compares them. Each runtime's transport
-/// is its worker's. The table of every door keeps the standing row's.
+/// is its worker's. The prepared-input contract the worker states is the
+/// one fact not mapped: the worker crate's reader states it, past the
+/// blanks around it and in its letter case, and a worker that states
+/// nothing else offers no descriptor. The table of every door keeps the
+/// standing row's.
 #[test]
 fn a_worker_offers_the_pairing_facts_it_derived() {
     let worker = offering(
         RuntimeType::Sglang,
         &[
             ("pairing_protocol", " pd "),
+            (PREPARED, " Contract-1 "),
             ("disaggregation_transfer_backend", "NIXL"),
             ("version", "1.2"),
             ("kv_cache_dtype", "fp8"),
@@ -390,6 +400,11 @@ fn a_worker_offers_the_pairing_facts_it_derived() {
     let offered = worker.pd_pairing();
     let stated = pairing_descriptor(&worker).expect("a descriptor");
     assert_eq!(stated.protocol.as_deref(), Some("pd"));
+    // The contract is left to the worker: its reader states it past its
+    // blanks and in its letter case, where a transport's name is read in
+    // lower case.
+    assert_eq!(stated.prepared_input, None);
+    assert_eq!(offered.prepared(), Some("Contract-1"));
     assert_eq!(stated.transport.as_deref(), Some("nixl"));
     assert_eq!(stated.version.as_deref(), Some("1.2"));
     assert_eq!(stated.protocol.as_deref(), offered.explicit());
@@ -431,9 +446,12 @@ fn a_worker_offers_the_pairing_facts_it_derived() {
     let read = pairing_descriptor(&padded).expect("a descriptor");
     assert_eq!(read.transport.as_deref(), Some("custom"));
 
-    // A worker that reports nothing offers no descriptor.
+    // A worker that reports nothing offers no descriptor, and neither does
+    // one whose one pairing fact is its contract.
     let silent = offering(RuntimeType::Sglang, &[("version", " ")]);
     assert_eq!(pairing_descriptor(&silent), None);
+    let alone = offering(RuntimeType::Sglang, &[(PREPARED, "Contract-1")]);
+    assert_eq!(pairing_descriptor(&alone), None);
     let standing = WorkerFacts {
         pairing: Some(stated),
         ..WorkerFacts::default()
@@ -490,6 +508,84 @@ fn a_specs_pairing_facts_are_laid_among_the_rows_labels() {
     }
 }
 
+/// What the pair rule reads of a worker object in place of what its row
+/// states. A row with no descriptor is read by what the worker offers, with
+/// the contract the worker states. A row's descriptor is read with the
+/// worker's contract in place of its own, a contract or none, and keeps
+/// every other fact it states. Nothing is made where the descriptor stands
+/// as it is: it states the contract the worker states, or neither states
+/// one. A worker whose label holds a blank contract states none, and a
+/// contract is read whole, past the bytes a key prints of it.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_worker_objects_contract_is_read_over_its_rows_descriptor() {
+    use super::left_to_object;
+
+    let nixl = ("disaggregation_transfer_backend", "nixl");
+    let labelled = offering(RuntimeType::Sglang, &[nixl, (PREPARED, "V1")]);
+    let unlabelled = offering(RuntimeType::Sglang, &[nixl]);
+    // A blank contract on a label states none, as no label does.
+    let blank = offering(RuntimeType::Sglang, &[nixl, (PREPARED, " ")]);
+    // A worker whose one pairing fact is its contract, and one of none.
+    let alone = offering(RuntimeType::Sglang, &[(PREPARED, "V1")]);
+    let silent = offering(RuntimeType::Sglang, &[]);
+    // A contract longer than the twelve bytes a key prints of it.
+    let long = offering(RuntimeType::Sglang, &[nixl, (PREPARED, "abcdefghijkl-one")]);
+
+    // No descriptor: what the worker offers, which the mapping states
+    // with no contract, and the contract the worker states laid in it.
+    let offer = |contract: Option<&str>, transport: Option<&str>| PairingDescriptor {
+        prepared_input: contract.map(str::to_owned),
+        transport: transport.map(str::to_owned),
+        ..PairingDescriptor::default()
+    };
+    let read = left_to_object(None, &labelled).expect("an offer and a contract");
+    assert_eq!(*read, offer(Some("V1"), Some("nixl")));
+    let read = left_to_object(None, &alone).expect("a contract");
+    assert_eq!(*read, offer(Some("V1"), None));
+    let read = left_to_object(None, &long).expect("an offer and a contract");
+    assert_eq!(*read, offer(Some("abcdefghijkl-one"), Some("nixl")));
+    for worker in [&unlabelled, &blank] {
+        assert_eq!(left_to_object(None, worker), pairing_descriptor(worker));
+        let read = left_to_object(None, worker).expect("an offer");
+        assert_eq!(*read, offer(None, Some("nixl")));
+    }
+    assert_eq!(left_to_object(None, &silent), None);
+
+    // A descriptor that states every fact a row states, none of them as
+    // the workers here report it, and the contract given or none.
+    let stating = |contract: Option<&str>| PairingDescriptor {
+        protocol: Some("blue".to_owned()),
+        prepared_input: contract.map(str::to_owned),
+        transport: Some("mooncake".to_owned()),
+        version: Some("7".to_owned()),
+        kv_layout: ["fp8", "16", "fa3", "bf16"].map(|fact| Some(fact.to_owned())),
+    };
+    // A descriptor with no contract, or with another: the worker's
+    // contract in its letter case, beside every fact the descriptor states.
+    for stated in [stating(None), stating(Some("v1")), stating(Some("other"))] {
+        let read = left_to_object(Some(&stated), &labelled).expect("the worker's contract");
+        assert_eq!(*read, stating(Some("V1")), "{stated:?}");
+    }
+    // A long contract is read whole there too.
+    let read = left_to_object(Some(&stating(None)), &long).expect("the worker's contract");
+    assert_eq!(*read, stating(Some("abcdefghijkl-one")));
+    // A descriptor with a contract, over a worker that states none: no
+    // contract, beside every fact the descriptor states.
+    let stated = stating(Some("stated"));
+    for worker in [&unlabelled, &blank] {
+        let read = left_to_object(Some(&stated), worker).expect("no contract");
+        assert_eq!(*read, stating(None));
+    }
+
+    // The descriptor stands as it is, and no copy is made of it: it states
+    // the worker's contract, or neither states one.
+    assert_eq!(left_to_object(Some(&stating(Some("V1"))), &labelled), None);
+    for worker in [&unlabelled, &blank] {
+        assert_eq!(left_to_object(Some(&stating(None)), worker), None);
+    }
+}
+
 /// The store's layout facts are the worker crate's, name for name and in
 /// its order. The map leaves out a fact the store keeps no slot for, so
 /// a fact added there with no slot here fails this case.
@@ -499,11 +595,13 @@ fn the_stores_layout_facts_are_the_workers_own() {
     assert!(layout_labels().eq(slots));
 }
 
-/// The store's rule over the rows of two workers names the mismatch the
-/// workers' own rule names, in each mode: a row that states its worker's
-/// descriptor states every fact the rule reads.
-#[test]
-fn two_rows_pair_as_their_workers_do() {
+/// The store's rule over the rows of each two workers of `fleet` names the
+/// mismatch the workers' own rule names, in each mode. Each row states for
+/// its descriptor what `read` answers of its worker.
+fn rows_pair_as_their_workers<W: Worker>(
+    fleet: &[W],
+    read: fn(&dyn Worker) -> Option<Arc<PairingDescriptor>>,
+) {
     fn member(row: &WorkerFacts) -> Member<'_> {
         Member::new(
             WorkerId(1),
@@ -512,6 +610,39 @@ fn two_rows_pair_as_their_workers_do() {
             row.pairing.as_deref(),
         )
     }
+    let rows: Vec<_> = fleet
+        .iter()
+        .map(|worker| WorkerFacts {
+            pairing: read(worker),
+            ..facts(worker, None)
+        })
+        .collect();
+    let modes = [
+        (Pairing::Strict, PdPairingMode::Strict),
+        (Pairing::Lenient, PdPairingMode::Lenient),
+        (Pairing::Off, PdPairingMode::Off),
+    ];
+    for (rule, classic) in modes {
+        for (prefill, prefill_row) in fleet.iter().zip(&rows) {
+            for (decode, decode_row) in fleet.iter().zip(&rows) {
+                let by_rows = mismatch(&member(prefill_row), &member(decode_row), rule)
+                    .map(|component| component.to_string());
+                let by_workers = prefill
+                    .pd_pairing()
+                    .mismatch(decode.pd_pairing(), classic)
+                    .map(PairingMismatch::describe);
+                assert_eq!(by_rows, by_workers, "{rule:?}");
+            }
+        }
+    }
+}
+
+/// The store's rule over the rows of two workers names the mismatch the
+/// workers' own rule names, in each mode: a row that states its worker's
+/// descriptor states every fact the rule reads of a worker that states no
+/// prepared-input contract.
+#[test]
+fn two_rows_pair_as_their_workers_do() {
     let labelled = |labels: &[(&str, &str)]| offering(RuntimeType::Sglang, labels);
     let fleet = [
         labelled(&[]),
@@ -541,31 +672,35 @@ fn two_rows_pair_as_their_workers_do() {
         ),
         offering(RuntimeType::Unspecified, &[("version", "1")]),
     ];
-    let rows: Vec<_> = fleet
-        .iter()
-        .map(|worker| WorkerFacts {
-            pairing: pairing_descriptor(worker),
-            ..facts(worker, None)
-        })
-        .collect();
-    let modes = [
-        (Pairing::Strict, PdPairingMode::Strict),
-        (Pairing::Lenient, PdPairingMode::Lenient),
-        (Pairing::Off, PdPairingMode::Off),
+    rows_pair_as_their_workers(&fleet, pairing_descriptor);
+}
+
+/// Workers that state prepared-input contracts pair as their own rule
+/// pairs them too, in each mode. Each row states what the pair classes
+/// read of a worker whose row states no descriptor: the worker's offer,
+/// with its contract.
+#[cfg(feature = "in-process")]
+#[test]
+fn two_rows_read_with_their_workers_contracts_pair_as_their_workers_do() {
+    let labelled = |labels: &[(&str, &str)]| offering(RuntimeType::Sglang, labels);
+    // One contract, another, the first beside a protocol, beside a
+    // transport and on another runtime, and two workers that state none.
+    let fleet = [
+        labelled(&[(PREPARED, "one")]),
+        labelled(&[(PREPARED, "two")]),
+        labelled(&[(PREPARED, "one"), ("pairing_protocol", "a")]),
+        labelled(&[
+            (PREPARED, "one"),
+            ("disaggregation_transfer_backend", "nixl"),
+        ]),
+        offering(
+            RuntimeType::Vllm,
+            &[("kv_connector", "NixlConnector"), (PREPARED, "one")],
+        ),
+        labelled(&[]),
+        labelled(&[("disaggregation_transfer_backend", "nixl")]),
     ];
-    for (rule, classic) in modes {
-        for (prefill, prefill_row) in fleet.iter().zip(&rows) {
-            for (decode, decode_row) in fleet.iter().zip(&rows) {
-                let by_rows = mismatch(&member(prefill_row), &member(decode_row), rule)
-                    .map(|component| component.to_string());
-                let by_workers = prefill
-                    .pd_pairing()
-                    .mismatch(decode.pd_pairing(), classic)
-                    .map(PairingMismatch::describe);
-                assert_eq!(by_rows, by_workers, "{rule:?}");
-            }
-        }
-    }
+    rows_pair_as_their_workers(&fleet, |worker| super::left_to_object(None, worker));
 }
 
 /// A model list set after the object was built, and a threshold of its

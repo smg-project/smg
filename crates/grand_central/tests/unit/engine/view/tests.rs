@@ -101,7 +101,10 @@ fn a_ready_record_can_be_sent_to_and_is_an_engine_of_its_own() {
 /// word that says the request's own id handed its session key is one
 /// byte of what is spare. The match of a lent tree that named the rows
 /// is two counts beside them, one word more
-/// ([`AffinityRows::tree`]). A field the facts gain beyond the spare
+/// ([`AffinityRows::tree`]). The blocks of its prompt that a worker
+/// holds, which the estimate of a request's uncached tokens reads, are
+/// the last two bytes that were spare: a count of blocks, where a count
+/// of tokens would take a word. A field the facts gain beyond the spare
 /// bytes moves this number and carries the decision bench's cells
 /// that copy the facts (`benches/decision.rs`).
 #[test]
@@ -482,6 +485,35 @@ fn a_sessions_value_gives_its_keys_fingerprint_back_within_its_model_and_phase()
         ..RequestFacts::default()
     };
     assert_eq!((sent, lifted.session().get()), (0xbddd_7c85_982a_9f6f, 1));
+}
+
+/// A caller in the crate that keeps the fingerprint of a model's name
+/// states a key's session by the formula's own entry: the value a
+/// request's facts give, across keys, models and phases, and `1` for the
+/// key the formula lifts there.
+#[test]
+fn a_kept_fingerprint_states_the_session_a_requests_facts_give() {
+    let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+    for (index, phase) in (0..4_000_u32).zip(phases.into_iter().cycle()) {
+        let name = format!("model-{}", index % 7);
+        let key = fingerprint(format!("key-{index}").as_bytes());
+        let stated = RequestFacts {
+            model: &name,
+            session_key: Identity::hashed(key),
+            phase,
+            ..RequestFacts::default()
+        };
+        let kept = ModelFingerprint::of(&name);
+        let by_kept = session_of_key(key, kept.get(), phase);
+        assert_eq!(
+            by_kept,
+            stated.session(),
+            "key-{index} under {name}, {phase:?}"
+        );
+    }
+    let model = ModelFingerprint::of("model-a");
+    let lifted = session_of_key(0x2bb0_c344_f139_5abd, model.get(), Phase::Single);
+    assert_eq!(lifted.get(), 1);
 }
 
 #[test]

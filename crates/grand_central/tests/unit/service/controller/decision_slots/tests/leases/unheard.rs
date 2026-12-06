@@ -6,30 +6,30 @@
 use super::*;
 use crate::service::controller::frame_decision::{self, FrameBuffers};
 
-/// The first ticket the bed's file mints under its term.
-const FIRST: u64 = 1 << LeaseId::MINTED_UNDER | 1;
-
-/// A leading bed whose document holds every band under zero, with its
-/// one line full. The line's whole limit is under a request's part, so the
-/// first request of such a band takes the idle line whole. The bed asks
-/// that one at the engine, where no lease is filed and its booking stands.
-/// Each request of such a band behind it takes a ticket.
+/// A leading bed whose document holds every band under zero, with its one
+/// load limit full. The load limit's whole ceiling is under a request's
+/// part, so the first request of such a band takes the idle load limit
+/// whole. The bed asks that one at the engine, where no lease is filed and
+/// its booking stands. Each request of such a band behind it takes a
+/// ticket.
 fn holds(steps: impl IntoIterator<Item = Step>) -> Bed {
     let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
     document.generation = 1;
-    let lines = serde_json::json!([{ "used": { "sent.requests": 8 }, "capacity": 1 }]);
-    let spec = holding_with(document, lines, StageRegistry::builtin());
+    let load_limits = serde_json::json!([{ "used": { "sent.requests": 8 }, "capacity": 1 }]);
+    let spec = holding_with(document, load_limits, StageRegistry::builtin());
     let bed = bed(Some(spec), true, (1, 8), steps);
     let fills = at_the_engine(&bed, held_frame(9, None));
     assert!(fills.pick().is_some(), "the idle line's room: {fills:?}");
     bed
 }
 
-/// The frame of request `id` in a held band, which states `ticket`.
+/// The frame of request `id` in a held band, which states `ticket`. Its
+/// host holds requests.
 fn held_frame(id: u8, ticket: Option<u64>) -> proto::DecideRequest {
     let mut frame = frame(id, u64::from(id));
     frame.facts.as_mut().expect("the frame's facts").priority = -100;
     frame.ticket = ticket;
+    frame.holds_requests = true;
     frame
 }
 
@@ -67,16 +67,18 @@ fn at_work(bed: &Bed) -> Deciding {
 
 /// The fence closes between a held frame's decision and its hand-over:
 /// `Busy` leaves in the answer's place, and names no number. The ticket
-/// the decision minted is given up there. Asked again with that number,
-/// the request is a new arrival.
+/// the decision minted is given up there. Its number is the one ahead of
+/// the next ticket's. Asked again with that number, the request is a new
+/// arrival.
 #[test]
 fn a_ticket_whose_answer_leaves_as_busy_is_given_up() {
     let bed = holds([Duration::ZERO, FENCED].map(Step::At));
     let mut decider = at_work(&bed);
     let busy = decider.answer(checked(held_frame(1, None)), GATEWAY, bed.script.taken);
     assert!(matches!(busy, wire::Decided::Frame(_)), "{busy:?}");
-    let again = at_the_engine(&bed, held_frame(1, Some(FIRST)));
-    assert_eq!(ticket_of(&again), FIRST + 1, "the first was given up");
+    let next = ticket_of(&at_the_engine(&bed, held_frame(2, None)));
+    let again = at_the_engine(&bed, held_frame(1, Some(next - 1)));
+    assert_eq!(ticket_of(&again), next + 1, "the first was given up");
 }
 
 /// An answer its stream does not take gives up the ticket it minted, as
@@ -89,7 +91,7 @@ fn a_ticket_whose_answer_no_stream_took_is_given_up_and_a_stated_one_stands() {
     let mut decider = at_work(&bed);
     // The first answer leaves, and its gateway holds the ticket.
     let first = ticket_of(&at_the_engine(&bed, held_frame(1, None)));
-    assert_eq!(first, FIRST);
+    assert_eq!(first >> LeaseId::MINTED_UNDER, 1, "under the bed's term");
     let again = decider.answer(
         checked(held_frame(1, Some(first))),
         GATEWAY,

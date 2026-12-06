@@ -187,7 +187,10 @@
 //! whether the stream is scanned for its usage: an empty handle asks for no
 //! scan, and under a full one a spec that limits no tokens asks for none.
 //! It is counted against `passed`, which shows the guard to an opaque
-//! reader and reports nothing. `answer` is an answer read whole: the route
+//! reader and reports nothing. Where it wrote the stream's body the route
+//! also asked whether the spec limits tokens, for then the worker is asked
+//! for its usage frame and the stream is scanned whoever reads it: `passed`
+//! asks nothing there. `answer` is an answer read whole: the route
 //! reports through the answer it keeps past its guard. Behind that guard it
 //! asks the guard's handle, in the same two steps, whether the answer's
 //! usage is read for the request's end. It is counted against `kept`, which
@@ -198,7 +201,9 @@
 //! route asks that handle the same question of its answer's usage. Both are
 //! counted against `passed`. A pair route keeps no answer, so a pair cell
 //! takes no `kept`, and none of the forms below, which are a single
-//! request's.
+//! request's. `answer` and `kept` make the test of the stream word that a
+//! request pays where its body is written, and a pair's two forms make each
+//! of these tests as a single request's do.
 //!
 //! `told` is a single request of the gRPC execution stage, behind a
 //! dispatch that answered: the stage asks its selection whether the request

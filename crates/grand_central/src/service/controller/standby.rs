@@ -34,7 +34,7 @@ use tracing::{info, warn};
 
 use super::{
     election::{ElectionObservation, Leader},
-    generations::Generations,
+    policy::generations::Generations,
     principal::ENTRY,
     replication::BEAT,
     service::Shared,

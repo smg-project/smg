@@ -195,6 +195,26 @@ impl From<usize> for EngineCount {
     }
 }
 
+/// Engine count and optional leader-owned values delivered to every engine in
+/// `INIT`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandshakeConfig {
+    /// How many engines the handshake awaits.
+    pub engine_count: EngineCount,
+    /// Leader-owned `ParallelConfig` fields shared with every rank in `INIT`
+    /// (empty for same-host or independent-DP launches).
+    pub parallel_config: BTreeMap<String, crate::codec::OpaqueValue>,
+}
+
+impl<T: Into<EngineCount>> From<T> for HandshakeConfig {
+    fn from(count: T) -> Self {
+        Self {
+            engine_count: count.into(),
+            parallel_config: BTreeMap::new(),
+        }
+    }
+}
+
 /// The count a handshake message settles: a declared `engine_count`, or one
 /// engine for an engine that declares none.
 fn declared_count(message: &ReadyMessage) -> usize {
@@ -208,21 +228,23 @@ fn declared_count(message: &ReadyMessage) -> usize {
 /// socket, drives HELLO -> INIT -> READY per engine, and finally waits for each
 /// engine to register (its `EngineCoreReadyResponse`) on the input socket.
 ///
-/// `engine_count` is how many engines to await ([`EngineCount`]; a plain
-/// count is [`EngineCount::Exactly`]). `startup` bounds the waits: a plain
+/// `config` carries how many engines to await ([`EngineCount`]; a plain count
+/// is [`EngineCount::Exactly`]) and any leader-owned `parallel_config` values
+/// to send in `INIT`. `startup` bounds the waits: a plain
 /// [`std::time::Duration`] is a per-message timeout; a [`StartupBudget`] lets
 /// signs of life from outside the wire extend the silence bound, under a
 /// ceiling.
 pub async fn connect_handshake(
     handshake_address: &str,
-    engine_count: impl Into<EngineCount>,
+    config: impl Into<HandshakeConfig>,
     local_input_address: &str,
     local_output_address: &str,
     startup: impl Into<StartupBudget>,
 ) -> Result<ConnectedTransport> {
     // Settled up front when the caller says it, else by the first engine to
     // speak.
-    let mut expected = match engine_count.into() {
+    let config = config.into();
+    let mut expected = match config.engine_count {
         EngineCount::Exactly(0) => {
             return Err(unexpected_handshake("expected engine_count >= 1"));
         }
@@ -242,6 +264,20 @@ pub async fn connect_handshake(
         bind_local_sockets(local_input_address, local_output_address).await?;
     let input_events = input_socket.monitor();
     info!(%input_address, %output_address, "bound local transport sockets");
+
+    // Pre-encode INIT once so every rank (and any restarted rank sending a
+    // second HELLO) receives the exact same addresses and parallel_config map.
+    let init_message = HandshakeInitMessage {
+        addresses: HandshakeAddresses {
+            inputs: vec![input_address.to_string()],
+            outputs: vec![output_address.to_string()],
+            coordinator_input: None,
+            coordinator_output: None,
+            frontend_stats_publish_address: None,
+        },
+        parallel_config: config.parallel_config,
+    };
+    let payload = Bytes::from(encode_msgpack(&init_message)?);
 
     // 2. Bind the shared handshake socket. All engines connect here with their
     //    own identities; startup order does not matter.
@@ -300,14 +336,7 @@ pub async fn connect_handshake(
             Some("HELLO") => match engines.get(&engine_id) {
                 None if awaiting_hello => {
                     debug!(?engine_id, "received HELLO from engine");
-                    send_init_message(
-                        &mut handshake_socket,
-                        &engine_id,
-                        &input_address,
-                        &output_address,
-                        &clock,
-                    )
-                    .await?;
+                    send_init_message(&mut handshake_socket, &engine_id, &payload, &clock).await?;
                     engines.insert(engine_id, EngineStartupState::HelloReceived);
                     ready_owed += 1;
                 }
@@ -323,14 +352,7 @@ pub async fn connect_handshake(
                         "received a second HELLO from an engine between INIT and READY: its \
                          process restarted while it was loading; greeting it again"
                     );
-                    send_init_message(
-                        &mut handshake_socket,
-                        &engine_id,
-                        &input_address,
-                        &output_address,
-                        &clock,
-                    )
-                    .await?;
+                    send_init_message(&mut handshake_socket, &engine_id, &payload, &clock).await?;
                 }
                 Some(EngineStartupState::ReadyReceived) => {
                     return Err(unexpected_handshake(format!(
@@ -420,30 +442,18 @@ fn decode_handshake_message(message: ZmqMessage) -> Result<(EngineId, ReadyMessa
     Ok((engine_id, handshake_message))
 }
 
-/// Send an INIT message giving the engine the frontend's data-plane addresses.
-/// The send waits under `clock`, as the handshake's receives do: a send that
-/// cannot end fails the handshake at its startup bound.
+/// Send a pre-encoded INIT payload giving the engine the frontend's data-plane
+/// addresses and leader-owned `parallel_config`. The send waits under `clock`,
+/// as the handshake's receives do: a send that cannot end fails the handshake
+/// at its startup bound.
 async fn send_init_message(
     handshake_socket: &mut impl SocketSend,
     engine_id: &EngineId,
-    input_address: &str,
-    output_address: &str,
+    payload: &Bytes,
     clock: &StartupClock,
 ) -> Result<()> {
-    let init_message = HandshakeInitMessage {
-        addresses: HandshakeAddresses {
-            inputs: vec![input_address.to_string()],
-            outputs: vec![output_address.to_string()],
-            coordinator_input: None,
-            coordinator_output: None,
-            frontend_stats_publish_address: None,
-        },
-        parallel_config: BTreeMap::new(),
-    };
-    let payload = encode_msgpack(&init_message)?;
-
     let mut message = ZmqMessage::from(engine_id.to_frame());
-    message.push_back(Bytes::from(payload));
+    message.push_back(payload.clone());
     clock
         .wait("INIT send", handshake_socket.send(message))
         .await??;
@@ -799,7 +809,7 @@ mod tests {
         // that outlives it did not end by the handshake's clock.
         let outcome = tokio::time::timeout(
             Duration::from_secs(3600),
-            send_init_message(&mut StuckSendHalf, &engine_id, "input", "output", &clock),
+            send_init_message(&mut StuckSendHalf, &engine_id, &Bytes::new(), &clock),
         )
         .await;
         assert!(
@@ -1028,6 +1038,53 @@ mod tests {
             transport.engines[0].engine_id,
             EngineId::from_engine_index(0)
         );
+    }
+
+    /// A handshake given leader-owned `parallel_config` values delivers that
+    /// exact map in `INIT` to every engine, including a restarted engine that
+    /// sends a second `HELLO` between `INIT` and `READY`.
+    #[tokio::test]
+    async fn parallel_config_is_sent_on_initial_and_repeated_hello() {
+        let ns = IpcNamespace::new().unwrap();
+        let (handshake, input, output) = (
+            ns.handshake_endpoint(),
+            ns.input_endpoint(),
+            ns.output_endpoint(),
+        );
+        let parallel_config = BTreeMap::from([
+            ("data_parallel_master_ip".into(), "10.0.0.5".into()),
+            ("data_parallel_master_port".into(), 31005.into()),
+            (
+                "_data_parallel_master_port_list".into(),
+                [31001, 31002].into_iter().collect(),
+            ),
+            ("_coord_store_port".into(), 0.into()),
+            ("data_parallel_size".into(), 2.into()),
+        ]);
+        let config = HandshakeConfig {
+            engine_count: EngineCount::Exactly(2),
+            parallel_config: parallel_config.clone(),
+        };
+        let engines = async {
+            let first = hello(&handshake, EngineId::from_engine_index(0)).await?;
+            let restarted = hello(&handshake, EngineId::from_engine_index(0)).await?;
+            let peer = hello(&handshake, EngineId::from_engine_index(1)).await?;
+            assert_eq!(first.init.parallel_config, parallel_config);
+            assert_eq!(restarted.init.parallel_config, parallel_config);
+            assert_eq!(peer.init.parallel_config, parallel_config);
+            drop(first);
+            tokio::try_join!(
+                restarted.ready(default_ready_response()),
+                peer.ready(default_ready_response())
+            )
+        };
+        let (transport, connected) = tokio::join!(
+            connect_handshake(&handshake, config, &input, &output, TIMEOUT),
+            engines
+        );
+        let transport = transport.expect("frontend handshake");
+        connected.expect("both ranks connected");
+        assert_eq!(transport.engines.len(), 2);
     }
 
     /// An engine says READY once: a second READY under an identity that is

@@ -303,6 +303,13 @@ fn lfm2_5_quoted() -> Box<dyn Parser> {
     ))
 }
 
+fn lfm2_5_single_quoted() -> Box<dyn Parser> {
+    Box::new(Engine::new(
+        Table::Lfm2_5SingleQuoted.format(),
+        Declared::default(),
+    ))
+}
+
 fn llama4() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Llama4.format(), recorded_tools()))
 }
@@ -380,6 +387,10 @@ fn ergo() -> Box<dyn Parser> {
 
 fn ripple() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Ripple.format(), Declared::default()))
+}
+
+fn beam() -> Box<dyn Parser> {
+    Box::new(Engine::new(Table::Beam.format(), keyed_tools()))
 }
 
 fn forced() -> Box<dyn Parser> {
@@ -469,6 +480,10 @@ fn json() -> Box<dyn Parser> {
 
 fn minimax_m2() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::MinimaxM2.format(), recorded_tools()))
+}
+
+fn step5() -> Box<dyn Parser> {
+    Box::new(Engine::new(Table::Step5.format(), recorded_tools()))
 }
 
 fn steptml() -> Box<dyn Parser> {
@@ -864,6 +879,12 @@ const FORMATS: &[Subject] = &[
         table: Some(Table::Ripple),
     },
     Subject {
+        name: "step5",
+        new: step5,
+        outputs: STEP5_OUTPUTS,
+        table: Some(Table::Step5),
+    },
+    Subject {
         name: "qwen3",
         new: qwen3,
         outputs: QWEN3_OUTPUTS,
@@ -982,6 +1003,12 @@ const FORMATS: &[Subject] = &[
         new: lfm2_5_quoted,
         outputs: LFM_OUTPUTS,
         table: Some(Table::Lfm2_5Quoted),
+    },
+    Subject {
+        name: "lfm2.5_single_quoted",
+        new: lfm2_5_single_quoted,
+        outputs: LFM_OUTPUTS,
+        table: Some(Table::Lfm2_5SingleQuoted),
     },
     Subject {
         name: "llama4",
@@ -1168,6 +1195,12 @@ const FORMATS: &[Subject] = &[
         new: ergo,
         outputs: ERGO_OUTPUTS,
         table: Some(Table::Ergo),
+    },
+    Subject {
+        name: "beam",
+        new: beam,
+        outputs: BEAM_OUTPUTS,
+        table: Some(Table::Beam),
     },
     Subject {
         name: "qwen3, its calls as a shape",
@@ -1802,6 +1835,26 @@ const ERGO_OUTPUTS: &[&str] = &[
     "",
 ];
 
+/// The Beam table: a thought and a call; two calls; a call cut short; a thought and an answer; a
+/// call to a tool the request does not declare; a thought the end cuts; and nothing.
+const BEAM_OUTPUTS: &[&str] = &[
+    "<|channel|>analysis<|message|>The user asks about Paris.<|end|><|start|>assistant \
+     to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"city\">\n\
+     Paris\n</rfl:parameter>\n<rfl:parameter name=\"days\">\n3\n</rfl:parameter>",
+    "<|channel|>analysis<|message|><|end|><|start|>assistant to=get_weather<|channel|>analysis \
+     <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nParis\n</rfl:parameter><|end|>\
+     <|start|>assistant to=get_weather<|channel|>analysis <|constrain|>xml<|message|>\
+     <rfl:parameter name=\"city\">\nRome\n</rfl:parameter>",
+    "<|channel|>analysis<|message|><|end|><|start|>assistant to=get_weather<|channel|>analysis \
+     <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nPar",
+    "<|channel|>analysis<|message|>The user greets me.<|end|><|start|>assistant<|channel|>final\
+     <|message|>Hello!",
+    "<|channel|>analysis<|message|><|end|><|start|>assistant to=get_time<|channel|>analysis \
+     <|constrain|>xml<|message|>",
+    "<|channel|>analysis<|message|>The user gre",
+    "",
+];
+
 /// The forced call's arguments alone, as the engine writes them under the gateway's schema for a
 /// named function: whole, wrapped in whitespace, cut short, broken, followed by text, blank.
 const FORCED_OUTPUTS: &[&str] = &[
@@ -2135,6 +2188,21 @@ const ZAYA_OUTPUTS: &[&str] = &[
     "<zyphra_tool_call>\n<function=get_weather>\n<parameter=city>\nPar",
     "Hello!",
     "<think>\nThe user greets me.\n</think>\n\nHello!",
+    "<think>\nThe user gre",
+    "",
+];
+
+/// The Step 5 table: a thought, content and a tagged call; a call inside an unclosed thought;
+/// a parameterless call; a plain answer; a thought and an answer; text after a call; a call cut
+/// short; a thought cut short; and nothing.
+const STEP5_OUTPUTS: &[&str] = &[
+    "<think>\nThe user asks about Paris.\n</think>Let me check.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call>",
+    "<think>\nI ask the tool.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+    "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
+    "Hello!",
+    "<think>\nThe user greets me.\n</think>Hello!",
+    "<tool_call>\n<function=get_stock_price>\n<parameter=ticker>\nAAPL\n</parameter>\n</function>\n</tool_call>\nDone.",
+    "<tool_call>\n<function=get_weather>\n<parameter=city>\nPar",
     "<think>\nThe user gre",
     "",
 ];
@@ -3097,6 +3165,10 @@ const CALLS_WITHOUT_ARGUMENTS: &[(&str, &str)] = &[
     ("qwen3", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>\n"),
     ("qwen2.5", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>"),
     ("ripple", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>"),
+    (
+        "step5",
+        "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
+    ),
     (
         "qwen3 tagged",
         "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",

@@ -23,12 +23,14 @@
 //! the words above where none was. A host that asks no handle changes
 //! nothing: the end is said at the side's drop.
 //!
-//! A handle reaches a stage only under a document one of whose stages
-//! takes an end
-//! ([`EventKind::Completed`](super::lease::EventKind::Completed)). Under
-//! any other document a side keeps its placement by itself, as it does
-//! with no handle: the handle it hands out is empty, allocates nothing and
-//! takes no lock, and a report through it says nothing. Under a document
+//! A handle is heard only under a document that takes an end
+//! ([`EventKind::Completed`](super::lease::EventKind::Completed)): one of
+//! its stages does, or one of its admissions states a rate limit of tokens,
+//! which a request's end trues up, or a load limit beside a count of sends,
+//! which a send leaves at that end. Under any other document a side keeps
+//! its placement by itself, as it does with no handle: the handle it hands
+//! out is empty, allocates nothing and takes no lock, and a report through
+//! it says nothing. Under a document
 //! that takes an end, a side shares its placement with its handles: one
 //! allocation a side, and a lock of the side's own at its send, at each
 //! report and at its drop. The document asked is the one the placement
@@ -123,7 +125,7 @@ pub struct PlacementSide {
 
 /// How a side keeps the placement it speaks of.
 enum Kept {
-    /// By itself: no stage takes an end, so no handle reports one.
+    /// By itself: its document takes no end, so no handle reports one.
     Own(Of),
     /// With the handles on its end ([`SideEnd`]), behind the side's lock.
     Told(Arc<Mutex<Told>>),
@@ -179,6 +181,9 @@ struct Told {
     /// request's and its answer's, each summed.
     tokens_in: u32,
     tokens_out: u32,
+    /// The cached part of the request's tokens, as the side's readers
+    /// stated it ([`SideEnd::add_cached_tokens`]), summed.
+    tokens_cached: u32,
     /// The instant the side was dropped at, where its placement still owed
     /// an event then.
     dropped: Option<Instant>,
@@ -339,6 +344,7 @@ impl Drop for Told {
         if let Some(outcome) = &mut end.outcome {
             outcome.tokens_in = outcome.tokens_in.saturating_add(self.tokens_in);
             outcome.tokens_out = outcome.tokens_out.saturating_add(self.tokens_out);
+            outcome.tokens_cached = outcome.tokens_cached.saturating_add(self.tokens_cached);
         }
         self.of.ended(self.side, end);
     }
@@ -357,53 +363,74 @@ impl Placement<'static> {
     /// pair's placement whose decode worker was taken out, and on any other
     /// leased placement that a decode worker was written into.
     ///
-    /// Where a stage of the document the placement was decided under
-    /// takes an end, each side shares the placement with the handles on
-    /// its end ([`PlacementSide::side_end`]): one allocation a side. Under
-    /// any other document a side keeps it by itself. A document put in
-    /// force since the decision changes neither: a word of the placement's
-    /// lease goes to the stages that stood at its issue.
+    /// Where the document the placement was decided under takes an end, for
+    /// a stage, a rate limit of tokens or a load limit's count of sends,
+    /// each side shares the placement with the handles on its end
+    /// ([`PlacementSide::side_end`]): one allocation a side. Under any
+    /// other document a side keeps it by itself. A document put in force
+    /// since the decision changes neither: a word of the placement's lease
+    /// goes to the stages that stood at its issue.
     ///
     /// A placement that still tells its controller a side's end
     /// (`Asked::place`) answers sides that share it with their handles too,
     /// under any document and under no lease: the outcome a handle reports
     /// is what the controller is told. A pair of it with no lease shares
     /// its one placement, as a leased pair does.
+    ///
+    /// In line at its host's call: no call stands between a single
+    /// request's placement and the side its host keeps. A pair's two sides
+    /// are made behind one call.
     #[must_use]
-    pub fn sides(mut self) -> (PlacementSide, Option<PlacementSide>) {
+    #[inline(always)]
+    pub fn sides(self) -> (PlacementSide, Option<PlacementSide>) {
+        if self.decode.is_some() {
+            return self.pair_sides();
+        }
         let profile = self.profile;
+        if !self.shared().1 {
+            // One expression, so that a build can write the side where
+            // it is returned. Handed through a call, the placement is
+            // copied at each step on the way.
+            let whole = PlacementSide {
+                side: Side::Single,
+                profile,
+                kept: Kept::Own(Of::Whole(self)),
+            };
+            return (whole, None);
+        }
+        let whole = PlacementSide::told(Side::Single, profile, Of::Whole(self));
+        (whole, None)
+    }
+
+    /// Whether a pair's two sides share the placement, and whether each
+    /// side shares it with the handles on its end: the first under a lease,
+    /// the second under a document that takes an end, and both where the
+    /// placement still tells its controller a side's end.
+    #[inline]
+    fn shared(&self) -> (bool, bool) {
         let lease = self.held.guard();
-        let pair = self.decode.is_some();
         debug_assert!(
-            lease.is_none_or(|held| held.target().pair.is_some() == pair),
+            lease.is_none_or(|held| held.target().pair.is_some() == self.decode.is_some()),
             "a leased placement names a decode worker where it is a pair's, and nowhere else"
         );
         let leased = lease.is_some();
         let told = lease.is_some_and(|held| held.takes_end());
         // A tell takes an end as a stage does, and a pair's two sides share
-        // the placement that tells, lease or none. Read where no stage
-        // takes an end: the sides of one that does are those already.
+        // the placement that tells, lease or none. Read where the document
+        // takes no end: the sides of one that does are those already.
         #[cfg(feature = "follower")]
-        let (leased, told) = if !told && self.encoders.owes_tell() {
-            (true, true)
-        } else {
-            (leased, told)
-        };
-        if !pair {
-            if !told {
-                // One expression, so that a build can write the side where
-                // it is returned. Handed through a call, the placement is
-                // copied at each step on the way.
-                let whole = PlacementSide {
-                    side: Side::Single,
-                    profile,
-                    kept: Kept::Own(Of::Whole(self)),
-                };
-                return (whole, None);
-            }
-            let whole = PlacementSide::told(Side::Single, profile, Of::Whole(self));
-            return (whole, None);
+        if !told && self.encoders.owes_tell() {
+            return (true, true);
         }
+        (leased, told)
+    }
+
+    /// A pair's two sides, behind one call: what [`Self::sides`] answers of
+    /// a placement that names a decode worker. The crate's own pair asks
+    /// them here, where it has read that worker already.
+    pub(super) fn pair_sides(mut self) -> (PlacementSide, Option<PlacementSide>) {
+        let profile = self.profile;
+        let (leased, told) = self.shared();
         let decode_profile = self.decode_profile.unwrap_or(profile);
         if !leased {
             // A pair of which nothing is owed shares nothing: no value is
@@ -430,9 +457,10 @@ impl Placement<'static> {
         }));
         let shared = Arc::clone(&pair);
         if !told {
-            // As a single request's side above: each side is written where
-            // the pair is returned. Handed through a call, a side is copied
-            // whole on the way: one shared pointer in a placement's room.
+            // As a single request's side in `Self::sides`: each side is
+            // written where the pair is returned. Handed through a call, a
+            // side is copied whole on the way: one shared pointer in a
+            // placement's room.
             return (
                 PlacementSide {
                     side: Side::Prefill,
@@ -454,10 +482,10 @@ impl Placement<'static> {
 
 impl PlacementSide {
     /// `side` of the placement `of`, shared with the handles on its end: a
-    /// side under a document one of whose stages takes an end.
+    /// side under a document that takes an end.
     ///
-    /// A side kept by itself is built in [`Placement::sides`] directly, so
-    /// that neither a placement nor a side is moved through here.
+    /// A side kept by itself is built where [`Placement::sides`] answers
+    /// it, so that neither a placement nor a side is moved through here.
     fn told(side: Side, profile: &'static str, of: Of) -> Self {
         let handles = Arc::new(Mutex::new(Told {
             side,
@@ -465,6 +493,7 @@ impl PlacementSide {
             reported: None,
             tokens_in: 0,
             tokens_out: 0,
+            tokens_cached: 0,
             dropped: None,
         }));
         Self {
@@ -490,9 +519,9 @@ impl PlacementSide {
     /// every handle: it is said when the side and the last of them are
     /// gone.
     ///
-    /// The handle is empty under a document none of whose stages takes an
-    /// end, and for a side of a placement that holds no lease: it
-    /// allocates nothing and takes no lock.
+    /// The handle is empty under a document that takes no end, and for a
+    /// side of a placement that holds no lease: it allocates nothing and
+    /// takes no lock.
     #[must_use]
     pub fn side_end(&self) -> SideEnd {
         match &self.kept {
@@ -760,8 +789,8 @@ impl fmt::Debug for PlacementSide {
 /// the words of a side with no handle, with the instant that side was
 /// dropped at.
 ///
-/// The default handle is empty, as is the one a side hands out where no
-/// stage takes an end: a report through it says nothing, and it holds
+/// The default handle is empty, as is the one a side hands out where its
+/// document takes no end: a report through it says nothing, and it holds
 /// nothing.
 #[derive(Clone, Default)]
 pub struct SideEnd(Option<Arc<Mutex<Told>>>);
@@ -837,6 +866,20 @@ impl SideEnd {
         let mut told = told.lock();
         told.tokens_in = told.tokens_in.saturating_add(tokens_in);
         told.tokens_out = told.tokens_out.saturating_add(tokens_out);
+    }
+
+    /// `tokens_cached` of the request's tokens came from a cache, as this
+    /// handle's holder read its answer: what a host says through its own
+    /// handle
+    /// ([`RequestEnd::add_cached_tokens`](super::RequestEnd::add_cached_tokens)).
+    /// Each call adds, saturating, and the outcome the side ends with
+    /// carries the sum. A side that ends with no outcome states none.
+    pub(crate) fn add_cached_tokens(&self, tokens_cached: u32) {
+        let Some(told) = &self.0 else {
+            return;
+        };
+        let mut told = told.lock();
+        told.tokens_cached = told.tokens_cached.saturating_add(tokens_cached);
     }
 }
 

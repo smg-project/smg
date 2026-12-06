@@ -31,11 +31,11 @@ use std::{
 use rustc_hash::FxBuildHasher;
 
 use super::{
-    command, deepseek_v3, deepseek_v3_1, deepseek_v3_2, deepseek_v4, deepseek_v4_1, dots3, ergo,
-    function_gemma, gemma4, glm, glm4, gpt_oss, hy4, hy_v3, inkling, inkling2, iquest, json,
-    k2_horizon, kimi, kimi_k2, kimi_k3, lfm2_5, lfm2_5_quoted, ling, llama4, llama_nemotron,
-    longcat, minicpm5, minimax_m2, minimax_m3, mistral, mistral_v13, muse_spark, olmo3, plain,
-    qwen2_5, qwen3, ripple, seed_oss, steptml, xlam, zaya,
+    beam, command, deepseek_v3, deepseek_v3_1, deepseek_v3_2, deepseek_v4, deepseek_v4_1, dots3,
+    ergo, function_gemma, gemma4, glm, glm4, gpt_oss, hy4, hy_v3, inkling, inkling2, iquest, json,
+    k2_horizon, kimi, kimi_k2, kimi_k3, lfm2_5, lfm2_5_quoted, lfm2_5_single_quoted, ling, llama4,
+    llama_nemotron, longcat, minicpm5, minimax_m2, minimax_m3, mistral, mistral_v13, muse_spark,
+    olmo3, plain, qwen2_5, qwen3, ripple, seed_oss, step5, steptml, xlam, zaya,
 };
 use crate::{
     format::{CallSyntax, Format},
@@ -103,6 +103,8 @@ tables! {
     Lfm2_5 => "lfm2.5", lfm2_5;
     /// [`lfm2_5_quoted()`].
     Lfm2_5Quoted => "lfm2.5_quoted", lfm2_5_quoted;
+    /// [`lfm2_5_single_quoted()`].
+    Lfm2_5SingleQuoted => "lfm2.5_single_quoted", lfm2_5_single_quoted;
     /// [`xlam()`].
     Xlam => "xlam", xlam;
     /// [`json()`].
@@ -171,6 +173,10 @@ tables! {
     Ripple => "ripple", ripple;
     /// [`zaya()`].
     Zaya => "zaya", zaya;
+    /// [`step5()`].
+    Step5 => "step5", step5;
+    /// [`beam()`].
+    Beam => "beam", beam;
 }
 
 /// A table's row in the registry: the table, its name and the function that builds it. The rows
@@ -717,8 +723,8 @@ mod tests {
             ("openbmb/MiniCPM-OCR-1.0-AWQ", Table::Qwen3Tagged),
             ("openbmb/MiniCPM-OCR-1.0-GPTQ", Table::Qwen3Tagged),
             ("XHToken/Spark-X2.6-1.7B", Table::Glm),
-            ("stepfun-ai/Step-5-Preview-NVFP4", Table::Qwen3Tagged),
-            ("stepfun-ai/Step-5-Preview-BF16", Table::Qwen3Tagged),
+            ("stepfun-ai/Step-5-Preview-NVFP4", Table::Step5),
+            ("stepfun-ai/Step-5-Preview-BF16", Table::Step5),
         ] {
             assert_eq!(table_for(model), Some(table), "{model}");
             assert!(for_model(model).is_some(), "{model}");

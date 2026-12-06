@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use llm_multimodal::{
-    ImageDetail, ImageSource, ModelRegistry, Tokenizer, VideoSamplingInfo, VideoSource,
+    audio::DecodedAudio, vision::processors::Qwen2VLProcessor, AudioSource, ImageDetail,
+    ImageSource, ModelRegistry, Tokenizer, VideoSamplingInfo, VideoSource,
 };
 
 use super::*;
@@ -301,6 +302,27 @@ impl VisionPreProcessor for RefusedRgb {
     }
 }
 
+/// What the Qwen frame plan answers for a one-pixel frame under a pixel floor
+/// (2^28) that sizes it past the allocation limit of the image decoder.
+fn qwen_frame_plan_refusal() -> TransformError {
+    let config =
+        PreProcessorConfig::from_json(r#"{"min_pixels":268435456,"max_pixels":268435456}"#)
+            .unwrap();
+    let frame = llm_multimodal::types::DecodedRgbFrame {
+        width: 1,
+        height: 1,
+        offset: 0,
+        len: 3,
+    };
+    let video =
+        llm_multimodal::types::DecodedRgbVideo::new(Bytes::from_static(&[0; 3]), vec![frame]);
+    let clip = VideoClip::new_rgb(video, Bytes::new(), VideoSource::InlineBytes, String::new());
+    let frames = clip.rgb_video().unwrap().frame_refs().unwrap();
+    Qwen2VLProcessor::from_preprocessor_config(&config)
+        .preprocess_video_rgb(&frames, &video_clip_options(&clip))
+        .expect_err("the plan refuses the frame")
+}
+
 #[test]
 fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
     let frame = llm_multimodal::types::DecodedRgbFrame {
@@ -316,8 +338,9 @@ fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
         "video-hash".to_string(),
     );
 
-    // Its output refused, and a shape its plan refuses: both are answered
-    // from the RGB path, with no copy of the frames and no second pass.
+    // Its output refused, a shape its plan refuses, and the refusal of the
+    // Qwen frame plan: each is answered from the RGB path, with no copy of
+    // the frames and no second pass.
     for (processor, text) in [
         (
             RefusedRgb(|| TransformError::ReserveRefused("no room".to_string())),
@@ -326,6 +349,10 @@ fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
         (
             RefusedRgb(|| TransformError::ShapeError("no plan".to_string())),
             "no plan",
+        ),
+        (
+            RefusedRgb(qwen_frame_plan_refusal),
+            "a 1x1 frame resizes to 16408x16408 with a float tensor of 3230669568 bytes, above the 536870912 bytes the image decoder admits for one decoded image",
         ),
     ] {
         let error = preprocess_clip(&processor, &video).expect_err("refused");
@@ -891,6 +918,64 @@ fn the_intermediate_carries_the_specs_answer_on_the_grids() {
     assert!(intermediate("Qwen2-VL-7B-Instruct", "qwen2_vl").language_model_reads_grids());
 }
 
+/// Assembly reads an audio clip for its hash alone: a clip the batch alone
+/// holds reaches the intermediate with no upload and no samples, its hash,
+/// source and sample rate kept; a clip held elsewhere too stays whole.
+#[test]
+fn an_audio_clip_reaches_the_intermediate_without_its_upload_and_samples() {
+    let registry = ModelRegistry::new();
+    let config = serde_json::json!({ "model_type": "qwen2_vl" });
+    let spec = registry
+        .lookup(&ModelMetadata {
+            model_id: "Qwen2-VL-7B-Instruct",
+            tokenizer: &NoTokenizer,
+            config: &config,
+        })
+        .expect("the family's spec");
+    let clip = |hash: &str| {
+        Arc::new(AudioClip::new(
+            Bytes::from(vec![7u8; 44]),
+            DecodedAudio {
+                samples: vec![0.25; 160],
+                sample_rate: 16000,
+            },
+            AudioSource::InlineBytes,
+            hash.to_string(),
+        ))
+    };
+    let shared = clip("shared");
+    let part = PreparedMultimodalPart {
+        preprocessed: PreprocessedEncoderInputs::new(
+            ndarray::Array2::<f32>::zeros((2, 1)),
+            vec![1, 1],
+            vec![(1, 1), (1, 1)],
+        ),
+        media: MediaBatch::Audios(vec![clip("alone"), Arc::clone(&shared)]),
+        prompt_replacements: Vec::new(),
+        search_token_id: None,
+        placeholder_token_id: None,
+        field_layouts: spec.encoder_field_layouts_for(Modality::Audio),
+        keep_on_cpu_keys: Vec::new(),
+        encoder_input_key: None,
+    };
+
+    let intermediate =
+        intermediate_of(vec![part], vec![Vec::new()], spec).expect("one audio batch");
+
+    let MediaBatch::Audios(clips) = &intermediate.batches()[0].media else {
+        panic!("the batch stays an audio batch");
+    };
+    let alone = &clips[0];
+    assert!(alone.raw_bytes.is_empty());
+    assert!(alone.decoded.samples.is_empty());
+    assert_eq!(alone.decoded.sample_rate, 16000);
+    assert_eq!(alone.hash, "alone");
+    assert!(matches!(alone.source, AudioSource::InlineBytes));
+    assert!(Arc::ptr_eq(&clips[1], &shared));
+    assert_eq!(shared.raw_bytes.len(), 44);
+    assert_eq!(shared.decoded.samples.len(), 160);
+}
+
 #[test]
 fn test_expand_tokens_patch_offsets_with_structural() {
     // Simulates Llama-4: placeholder expands to structural + patch tokens
@@ -1242,6 +1327,99 @@ fn test_expand_tokens_rejects_shared_anchor_id() {
 
     let error = expand_tokens_for_modalities(&[100, 100], &expansions).unwrap_err();
     assert!(error.to_string().contains("anchors must be unique"));
+}
+
+/// Every anchor expands the next replacement of its own modality; an anchor
+/// past its replacements and an anchor two modalities share are refused, the
+/// shared one naming its first holder.
+#[test]
+fn three_anchors_expand_apart_and_an_extra_or_shared_one_is_refused() {
+    let replacement = |modality, tokens| PromptReplacement {
+        modality,
+        placeholder_token: String::new(),
+        tokens,
+        feature_ranges: None,
+        structural_prefix: 0,
+    };
+    let images = vec![
+        replacement(Modality::Image, vec![110, 111]),
+        replacement(Modality::Image, vec![120]),
+    ];
+    let videos = vec![replacement(Modality::Video, vec![210])];
+    let audios = vec![replacement(Modality::Audio, vec![310, 311, 312])];
+    let expansions = [
+        ModalityExpansion {
+            modality: Modality::Image,
+            search_token_id: Some(100),
+            placeholder_token_id: None,
+            replacements: &images,
+        },
+        ModalityExpansion {
+            modality: Modality::Video,
+            search_token_id: Some(200),
+            placeholder_token_id: None,
+            replacements: &videos,
+        },
+        ModalityExpansion {
+            modality: Modality::Audio,
+            search_token_id: Some(300),
+            placeholder_token_id: None,
+            replacements: &audios,
+        },
+    ];
+
+    let result = expand_tokens_for_modalities(&[300, 1, 100, 200, 2, 100], &expansions).unwrap();
+    assert_eq!(
+        result.token_ids,
+        vec![310, 311, 312, 1, 110, 111, 210, 2, 120]
+    );
+    let ordinals: Vec<Vec<(usize, usize)>> = result
+        .bindings
+        .iter()
+        .map(|bindings| {
+            bindings
+                .iter()
+                .map(|binding| (binding.item_index, binding.prompt_ordinal))
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        ordinals,
+        vec![vec![(0, 1), (1, 3)], vec![(0, 2)], vec![(0, 0)]]
+    );
+
+    let extra =
+        expand_tokens_for_modalities(&[300, 1, 100, 300, 200, 100], &expansions).unwrap_err();
+    assert_eq!(
+        extra.to_string(),
+        "Extra prompt anchor for audio at input token offset 3: expected 1 anchors"
+    );
+
+    let shared = [
+        ModalityExpansion {
+            modality: Modality::Image,
+            search_token_id: Some(100),
+            placeholder_token_id: None,
+            replacements: &images,
+        },
+        ModalityExpansion {
+            modality: Modality::Video,
+            search_token_id: Some(200),
+            placeholder_token_id: None,
+            replacements: &videos,
+        },
+        ModalityExpansion {
+            modality: Modality::Audio,
+            search_token_id: Some(100),
+            placeholder_token_id: None,
+            replacements: &audios,
+        },
+    ];
+    let error = expand_tokens_for_modalities(&[100], &shared).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Prompt anchor token ID 100 is shared by image and audio; anchors must be unique"
+    );
 }
 
 #[test]

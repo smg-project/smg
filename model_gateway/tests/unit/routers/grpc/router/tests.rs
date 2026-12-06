@@ -1766,18 +1766,68 @@ async fn chat(
     model: &str,
     headers: &HeaderMap,
 ) -> (StatusCode, Option<String>, serde_json::Value) {
+    chat_bearing(router, model, headers, "x-smg-parser").await
+}
+
+/// [`chat`], with the response header `named` in the parser header's place.
+async fn chat_bearing(
+    router: &GrpcRouter,
+    model: &str,
+    headers: &HeaderMap,
+    named: &str,
+) -> (StatusCode, Option<String>, serde_json::Value) {
     let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-    let body: ChatCompletionRequest = serde_json::from_value(json!({
-        "model": model, "separate_reasoning": true,
+    let response = router
+        .route_chat(
+            Some(headers),
+            &tenant_meta,
+            Arc::new(chat_request(model, false)),
+            model,
+        )
+        .await;
+    let status = response.status();
+    let parser = response
+        .headers()
+        .get(named)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
+    (status, parser, body)
+}
+
+/// The request of [`chat`] for `model`, streamed or not.
+fn chat_request(model: &str, stream: bool) -> ChatCompletionRequest {
+    serde_json::from_value(json!({
+        "model": model, "separate_reasoning": true, "stream": stream,
         "messages": [{"role": "user", "content": "hi"}],
         "tools": [{"type": "function", "function": {
             "name": "lookup",
             "parameters": {"type": "object", "properties": {"q": {"type": "integer"}}}
         }}]
     }))
-    .expect("chat request");
+    .expect("chat request")
+}
+
+/// [`chat`] streamed: the status, the `x-smg-parser` response header, and
+/// the stream's chunks folded into the plain answer's shape (the deltas of
+/// the message joined in order, each call's name and arguments joined under
+/// its index, the last finish reason), so one set of checks reads both.
+async fn chat_streamed(
+    router: &GrpcRouter,
+    model: &str,
+    headers: &HeaderMap,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let response = router
-        .route_chat(Some(headers), &tenant_meta, Arc::new(body), model)
+        .route_chat(
+            Some(headers),
+            &tenant_meta,
+            Arc::new(chat_request(model, true)),
+            model,
+        )
         .await;
     let status = response.status();
     let parser = response
@@ -1787,9 +1837,46 @@ async fn chat(
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("body");
-    let body = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
-    (status, parser, body)
+    let (mut thought, mut content, mut finish) = (String::new(), String::new(), json!(null));
+    let mut calls: Vec<(String, String)> = Vec::new();
+    for data in String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+    {
+        let chunk: serde_json::Value = serde_json::from_str(data).expect("chunk json");
+        let Some(choice) = chunk["choices"].get(0) else {
+            continue;
+        };
+        let delta = &choice["delta"];
+        thought.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
+        content.push_str(delta["content"].as_str().unwrap_or_default());
+        for call in delta["tool_calls"].as_array().into_iter().flatten() {
+            let index = call["index"].as_u64().unwrap_or_default() as usize;
+            if calls.len() <= index {
+                calls.resize_with(index + 1, Default::default);
+            }
+            let function = &call["function"];
+            calls[index]
+                .0
+                .push_str(function["name"].as_str().unwrap_or_default());
+            calls[index]
+                .1
+                .push_str(function["arguments"].as_str().unwrap_or_default());
+        }
+        if !choice["finish_reason"].is_null() {
+            finish = choice["finish_reason"].clone();
+        }
+    }
+    let tool_calls: Vec<serde_json::Value> = calls
+        .into_iter()
+        .map(|(name, arguments)| json!({"function": {"name": name, "arguments": arguments}}))
+        .collect();
+    let answer = json!({"choices": [{
+        "message": {"reasoning_content": thought, "content": content, "tool_calls": tool_calls},
+        "finish_reason": finish,
+    }]});
+    (status, parser, answer)
 }
 
 /// One Responses turn for `model` through `router` under `headers`, with
@@ -1801,6 +1888,18 @@ async fn responses(
     model: &str,
     headers: &HeaderMap,
     stream: bool,
+) -> (StatusCode, Option<String>, String) {
+    responses_bearing(router, model, headers, stream, "x-smg-parser").await
+}
+
+/// [`responses`], with the response header `named` in the parser header's
+/// place.
+async fn responses_bearing(
+    router: &GrpcRouter,
+    model: &str,
+    headers: &HeaderMap,
+    stream: bool,
+    named: &str,
 ) -> (StatusCode, Option<String>, String) {
     let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let body: ResponsesRequest = serde_json::from_value(json!({
@@ -1815,7 +1914,7 @@ async fn responses(
     let status = response.status();
     let parser = response
         .headers()
-        .get("x-smg-parser")
+        .get(named)
         .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -2065,6 +2164,66 @@ async fn a_responses_answer_names_the_parser_the_chat_route_names() {
     }
 }
 
+/// A Responses turn bears the session id its request was issued, under the
+/// header the chat route writes it under, on its JSON answer and on its SSE
+/// answer. The gateway's engine runs a spec whose sessions rule issues ids
+/// under `x-talk`. A request states the gateway's own id of it and brings no
+/// key: its chat answer says the id, and each Responses answer of the same
+/// own id says the same one. A request that brings the id back is issued
+/// none, and its answers bear no such header.
+#[tokio::test]
+async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
+    use smg_grand_central::document::PolicySpec;
+
+    use crate::{
+        config::RouterConfig, middleware::request_id::OWN_REQUEST_ID,
+        routers::common::placement::tests::engine_on,
+    };
+
+    let mode = Mode::Regular;
+    let ctx = grpc_ctx_with_parsers(routing_mode(mode), ParserChoice::Symphony, None).await;
+    register_tokenizer_for(
+        &ctx,
+        KNOWN_MODEL,
+        CHAT_TEMPLATE,
+        (TABLE_OUTPUT, TABLE_OUTPUT_ID),
+    )
+    .await;
+    let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
+    let url = format!("grpc://127.0.0.1:{port}");
+    register_worker(&ctx, &url, WorkerType::Regular, ModelCard::new(KNOWN_MODEL));
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
+    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let settings = RouterConfig::default();
+    let spec = settings.hosted_policy(&document, &settings.stage_table(None));
+    engine_on(
+        &ctx.policy_registry,
+        spec.expect("the gateway's check takes the word"),
+    );
+    let router = GrpcRouter::new(&ctx, mode).expect("router");
+
+    let mut keyless = HeaderMap::new();
+    keyless.insert(&OWN_REQUEST_ID, HeaderValue::from_static("req-1"));
+    let (status, id, answer) = chat_bearing(&router, KNOWN_MODEL, &keyless, "x-talk").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let id = id.expect("the chat answer bears the issued id");
+    assert_eq!(id.len(), 32, "{id}");
+    let mut keyed = keyless.clone();
+    keyed.insert("x-talk", HeaderValue::from_str(&id).expect("a value"));
+    for stream in [false, true] {
+        let (status, issued, answer) =
+            responses_bearing(&router, KNOWN_MODEL, &keyless, stream, "x-talk").await;
+        assert_eq!(status, StatusCode::OK, "stream {stream}: {answer}");
+        assert_eq!(issued.as_deref(), Some(id.as_str()), "stream {stream}");
+        let (status, issued, answer) =
+            responses_bearing(&router, KNOWN_MODEL, &keyed, stream, "x-talk").await;
+        assert_eq!(status, StatusCode::OK, "stream {stream}, keyed: {answer}");
+        assert_eq!(issued, None, "stream {stream}, keyed");
+    }
+}
+
 /// A served name whose id holds the part a table's row is marked by
 /// (`symphony::formats::table_for_card`).
 const MARKED_MODEL: &str = "acme/gpt-oss-test";
@@ -2081,9 +2240,9 @@ const MARKED_CHAT_TEMPLATE: &str = "{% for message in messages %}<|start|>{{ mes
                                     {% if add_generation_prompt %}<|start|>assistant{% endif %}";
 
 /// One chat completion for the marked model through a router started under
-/// `flag`, sent under `headers`, in both modes: the marked table reads the
-/// answer (the thought and the call leave apart) and the answer names
-/// Symphony.
+/// `flag`, sent under `headers`, in both modes, plain and streamed: the marked
+/// table reads the answer (the thought and the one call leave apart) and the
+/// answer names Symphony.
 async fn the_marked_table_reads_under(flag: ParserChoice, headers: &HeaderMap) {
     assert_eq!(
         ::symphony::formats::table_for_card::<&str>(&[], None, MARKED_MODEL)
@@ -2109,21 +2268,30 @@ async fn the_marked_table_reads_under(flag: ParserChoice, headers: &HeaderMap) {
             );
         }
         let router = GrpcRouter::new(&ctx, mode).expect("router");
-        let (status, parser, answer) = chat(&router, MARKED_MODEL, headers).await;
-        assert_eq!(status, StatusCode::OK, "{mode:?}: {answer}");
-        assert_eq!(parser.as_deref(), Some("symphony"), "{mode:?}: {answer}");
-        let message = &answer["choices"][0]["message"];
-        assert_eq!(message["reasoning_content"], "plan", "{mode:?}: {answer}");
-        let call = &message["tool_calls"][0]["function"];
-        assert_eq!(call["name"], "lookup", "{mode:?}: {answer}");
-        let arguments: serde_json::Value =
-            serde_json::from_str(call["arguments"].as_str().unwrap_or_default())
-                .unwrap_or_else(|_| json!({}));
-        assert_eq!(arguments["q"], 1, "{mode:?}: {answer}");
-        assert_eq!(
-            answer["choices"][0]["finish_reason"], "tool_calls",
-            "{mode:?}: {answer}"
-        );
+        for stream in [false, true] {
+            let (status, parser, answer) = if stream {
+                chat_streamed(&router, MARKED_MODEL, headers).await
+            } else {
+                chat(&router, MARKED_MODEL, headers).await
+            };
+            let at = format!("{mode:?}, stream {stream}: {answer}");
+            assert_eq!(status, StatusCode::OK, "{at}");
+            assert_eq!(parser.as_deref(), Some("symphony"), "{at}");
+            let message = &answer["choices"][0]["message"];
+            assert_eq!(message["reasoning_content"], "plan", "{at}");
+            assert_eq!(
+                message["tool_calls"].as_array().map(Vec::len),
+                Some(1),
+                "{at}"
+            );
+            let call = &message["tool_calls"][0]["function"];
+            assert_eq!(call["name"], "lookup", "{at}");
+            let arguments: serde_json::Value =
+                serde_json::from_str(call["arguments"].as_str().unwrap_or_default())
+                    .unwrap_or_else(|_| json!({}));
+            assert_eq!(arguments["q"], 1, "{at}");
+            assert_eq!(answer["choices"][0]["finish_reason"], "tool_calls", "{at}");
+        }
     }
 }
 
@@ -2521,4 +2689,43 @@ async fn a_router_built_inside_a_storage_context_scope_stores_no_request_context
         "the router stored a construction-time storage context: {:?}",
         context.request_context
     );
+}
+
+/// The gRPC routers of one context fetch media under the one resolved
+/// setting, so they hold one media connector between them, not one each.
+#[tokio::test]
+async fn the_grpc_routers_of_one_context_hold_one_media_connector() {
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let connector = |mode| {
+        let router = GrpcRouter::new(&ctx, mode).expect("router");
+        let multimodal = router
+            .shared_components
+            .multimodal
+            .as_ref()
+            .expect("multimodal components");
+        Arc::clone(&multimodal.media_connector)
+    };
+    let regular = connector(Mode::Regular);
+    for mode in [Mode::PrefillDecode, Mode::EncodePrefillDecode] {
+        assert!(Arc::ptr_eq(&regular, &connector(mode)), "{mode:?}");
+    }
+}
+
+/// Where the multimodal components of a router fail, the context holds no
+/// media connector: each router builds its own and fails as the first did.
+#[tokio::test]
+async fn a_failed_components_build_leaves_no_media_connector_behind() {
+    let mut config = grpc_config(regular_routing_mode()).build_unchecked();
+    config.multimodal_max_inflight_bytes = Some(0);
+    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    let error = |mode| match GrpcRouter::new(&ctx, mode) {
+        Ok(_) => panic!("the {mode:?} router came up"),
+        Err(error) => error,
+    };
+    let first = error(Mode::Regular);
+    assert!(first.starts_with("multimodal components: "), "{first}");
+    for mode in [Mode::PrefillDecode, Mode::EncodePrefillDecode] {
+        assert_eq!(error(mode), first, "{mode:?}");
+    }
+    assert!(ctx.media_connector.get().is_none());
 }

@@ -39,7 +39,7 @@ use smg_worker::registry::Generation;
 use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
-    time::sleep,
+    time::{sleep, Instant},
 };
 use tonic::{
     transport::{Certificate, ClientTlsConfig, Endpoint, Identity},
@@ -50,11 +50,11 @@ use tracing::warn;
 use super::client::PushReader;
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
-    engine::InProcess,
+    engine::{view::fingerprint, InProcess},
     service::{
         client::{plain, Error, Link},
         protocol::SESSION_REPLACED,
-        watcher::{WatchStreamEnd, Watcher},
+        watcher::{WatchPositionLost, WatchStreamEnd, Watcher},
     },
     stages::StageRegistry,
     store::{MemoryStore, StaleGeneration},
@@ -62,6 +62,12 @@ use crate::{
 };
 
 const FIRST_RETRY: Duration = Duration::from_millis(250);
+/// Where a wait between two dials is cut while the keeper dials quickly
+/// ([`Waits`]).
+const QUICK_RETRY: Duration = Duration::from_secs(1);
+/// How long the keeper dials quickly: from its start, and from the end of a
+/// session that stood ([`Waits`]).
+const QUICK_FOR: Duration = Duration::from_secs(30);
 const MAX_RETRY: Duration = Duration::from_secs(5);
 
 /// A PEM file of the keeper's TLS dial.
@@ -177,6 +183,10 @@ pub struct WorkerFollowerSettings {
     /// turn, and each keeper's retry warning says so, with the name.
     pub gateway_id: String,
 }
+
+/// [`WorkerFollowerSettings`] under its keeper's name. The older name stays
+/// readable for one release.
+pub use self::WorkerFollowerSettings as LinkKeeperSettings;
 
 /// The TLS files of a keeper's dial.
 ///
@@ -427,8 +437,15 @@ impl LinkKeeper {
     ///
     /// The task dials the link as `settings` say and, after each session's
     /// end, dials it again in place ([`Link::redial`]). It waits between
-    /// two dials, a quarter second at first and five seconds at most, and
-    /// goes at once to the leader a replica names, twice in a row at
+    /// two dials, a quarter second at first and then twice as long each
+    /// time, up to five seconds. For 30 seconds from its start, and from
+    /// the end of a session that stood five seconds, a wait is cut at one
+    /// second: a controller that stops and starts again in place is dialed
+    /// each second, not each five. The first wait that is cut so is longer
+    /// by a part of a second that the task takes from the gateway's name,
+    /// so the gateways of one controller dial it at instants of their own
+    /// from there. No wait is longer than the doubling alone makes it. The
+    /// task goes at once to the leader a replica names, twice in a row at
     /// most. A watch that fails while the session stands opens again on
     /// that session: the link is not dialed again for it, which would end
     /// the asks its session carries.
@@ -606,6 +623,90 @@ fn next_delay(delay: Duration) -> Duration {
     (delay * 2).min(MAX_RETRY)
 }
 
+/// The gateway's own part of a second: the thousandths of one that the
+/// fingerprint of its name leaves. Two gateways of two names take two
+/// parts, and one gateway takes the same part each time.
+fn part_of(gateway_id: &str) -> Duration {
+    Duration::from_millis(fingerprint(gateway_id.as_bytes()) % 1000)
+}
+
+/// The keeper's waits between two dials of its link.
+///
+/// A wait is [`FIRST_RETRY`] at first and doubles behind each dial that
+/// fails, up to [`MAX_RETRY`]: a controller that stays away is dialed once
+/// in that long. For [`QUICK_FOR`] from the keeper's start, and from the
+/// end of a session that stood, a wait is cut at [`QUICK_RETRY`]: a
+/// controller that stops and starts again in place is dialed once in that
+/// long instead. A wait that begins later doubles on from the cut.
+///
+/// A session stood where it ended [`MAX_RETRY`] or longer behind its
+/// welcome. One that ended sooner starts no such time: a controller that
+/// welcomes each session and ends it at once is dialed as one that refuses
+/// each, by the doubling alone once the time that ran is over.
+///
+/// The first wait that each such time cuts is longer by the gateway's own
+/// part of a second ([`part_of`]). A controller that stops ends the
+/// sessions of all its gateways at one instant: from that wait on each
+/// gateway dials at an instant of its own, so the controller that answers
+/// next is not asked by all of them at once. A wait that is not cut takes
+/// no part, and a cut one with its part is under two seconds, where the
+/// doubling made it two or more: no wait is longer than the doubling
+/// alone makes it.
+struct Waits {
+    /// The next wait as the doubling makes it. A watch that fails while its
+    /// session stands waits by it and doubles it too ([`kept`], [`follow`]),
+    /// and a watch event at a place starts it again.
+    delay: Duration,
+    /// The instant up to which a wait is cut at [`QUICK_RETRY`].
+    quick_until: Instant,
+    /// The gateway's own part of a second.
+    part: Duration,
+    /// Whether the time that runs has its part still: its first wait that
+    /// is cut takes it.
+    spread: bool,
+}
+
+impl Waits {
+    /// The waits of the keeper of `gateway_id`, which starts at `now`.
+    fn of(gateway_id: &str, now: Instant) -> Self {
+        Self {
+            delay: FIRST_RETRY,
+            quick_until: now + QUICK_FOR,
+            part: part_of(gateway_id),
+            spread: true,
+        }
+    }
+
+    /// A session that was welcomed at `welcomed` ended at `now`.
+    fn ended(&mut self, welcomed: Instant, now: Instant) {
+        if now.saturating_duration_since(welcomed) >= MAX_RETRY {
+            self.quick_until = now + QUICK_FOR;
+            self.spread = true;
+        }
+    }
+
+    /// The wait that begins at `now`, behind a dial that failed or a
+    /// session that ended: the doubling's, cut at [`QUICK_RETRY`] where
+    /// `now` is inside a quick time, and longer by the part where it is
+    /// the first that this time cuts. The doubling goes on from the wait
+    /// as it was cut, without the part.
+    fn next(&mut self, now: Instant) -> Duration {
+        let most = if now < self.quick_until {
+            QUICK_RETRY
+        } else {
+            MAX_RETRY
+        };
+        let wait = self.delay.min(most);
+        let cut = wait < self.delay;
+        self.delay = next_delay(wait);
+        if cut && std::mem::take(&mut self.spread) {
+            wait + self.part
+        } else {
+            wait
+        }
+    }
+}
+
 /// The leaders followed at once, one after another, before the watch holds a
 /// place again. Two replicas that name each other would else be dialed in a
 /// loop with no wait.
@@ -645,7 +746,9 @@ fn replaced(error: &DialError) -> bool {
 }
 
 /// The keeper's loop. Each turn dials `link`'s next session and follows the
-/// watch on it until that session ends.
+/// watch on it until that session ends. Between two turns it waits
+/// ([`Waits`]), but ahead of a leader that a replica named: the next turn
+/// dials that leader at once.
 async fn run<G: Generation>(
     settings: WorkerFollowerSettings,
     link: Link,
@@ -655,7 +758,7 @@ async fn run<G: Generation>(
     progress: watch::Sender<bool>,
 ) {
     let mut watcher = Watcher::new(store, objects);
-    let mut delay = FIRST_RETRY;
+    let mut waits = Waits::of(&settings.gateway_id, Instant::now());
     let mut redirect: Option<String> = None;
     // The leaders followed at once since the watch last held a place.
     let mut followed = 0;
@@ -663,8 +766,11 @@ async fn run<G: Generation>(
         let address = redirect.as_deref().unwrap_or(&settings.address);
         let error = match settings.redial(&link, address).await {
             Ok(()) => {
-                let (after, told) = (&after_event, &progress);
-                kept(&link, &mut watcher, after, told, &mut delay, &mut followed).await
+                let welcomed = Instant::now();
+                let (after, told, delay) = (&after_event, &progress, &mut waits.delay);
+                let ended = kept(&link, &mut watcher, after, told, delay, &mut followed).await;
+                waits.ended(welcomed, Instant::now());
+                ended
             }
             Err(error) => error,
         };
@@ -673,6 +779,7 @@ async fn run<G: Generation>(
             redirect = Some(leader.to_owned());
             continue;
         }
+        let delay = waits.next(Instant::now());
         if replaced(&error) {
             warn!(
                 address,
@@ -687,7 +794,6 @@ async fn run<G: Generation>(
             warn!(address, error = %with_sources(&error), ?delay, "Retrying the controller's worker watch");
         }
         sleep(delay).await;
-        delay = next_delay(delay);
         redirect = None;
         followed = 0;
     }
@@ -732,11 +838,21 @@ async fn kept<G: Generation>(
 /// watcher holds: at once where the stream brought it to a place, behind
 /// the wait where it did not.
 ///
+/// One stream that brought no place is followed at once all the same: one
+/// its controller ended by its own word to start again
+/// ([`opens_at_once`]). A leader that held the watch while its list of
+/// workers was unproven says that word where the list is proven, and
+/// decides from that instant. Each answer then names a row of the new
+/// list, which this host holds only behind the next stream's snapshot.
+///
 /// Each event is taken with the link in hand
 /// ([`next_lifting`](crate::service::watcher::WatchStream::next_lifting)):
 /// where the host says its breaker vetoes over the link, the veto of a
 /// worker whose breaker lets a request through again is lifted behind the
-/// lay of that worker's event, or of a snapshot's last page.
+/// lay of that worker's event, or of a snapshot's last page. Behind the
+/// same lay the link is told the key of each row that entered the list or
+/// left it: its next hello states that key beside the worker of a lease
+/// and of a pin.
 async fn follow<G: Generation>(
     link: &Link,
     watcher: &mut Watcher<G>,
@@ -745,6 +861,9 @@ async fn follow<G: Generation>(
     delay: &mut Duration,
     followed: &mut u32,
 ) -> Error {
+    // Whether a stream since the last place brought none and was followed
+    // at once, behind its controller's word.
+    let mut told = false;
     loop {
         let mut following = match watcher.open_on(link).await {
             Ok(following) => following,
@@ -752,8 +871,11 @@ async fn follow<G: Generation>(
         };
         // Whether this stream brought the watcher to a place. One that ends
         // before it does is opened again after the wait, so a snapshot that
-        // cannot land does not spin.
+        // cannot land does not spin. One its controller ended by its own word
+        // to start again goes at once instead, one time ([`opens_at_once`]).
         let mut placed = false;
+        // Why the watcher lost its place on this stream, where it did.
+        let mut lost_by = None;
         loop {
             // Behind each event's lay the link's breaker veto is lifted on
             // a worker whose breaker lets a request through again.
@@ -764,6 +886,7 @@ async fn follow<G: Generation>(
                 Ok(false) => break,
                 Err(WatchStreamEnd::Lost(lost)) => {
                     warn!(?lost, "Lost the controller's worker watch position");
+                    lost_by = Some(lost);
                     break;
                 }
                 Err(WatchStreamEnd::Client(error)) => return error,
@@ -781,11 +904,28 @@ async fn follow<G: Generation>(
                 }
             }
         }
-        if !placed {
+        let at_once = opens_at_once(placed, lost_by, told);
+        told = !placed && (told || at_once);
+        if !at_once {
             sleep(*delay).await;
             *delay = next_delay(*delay);
         }
     }
+}
+
+/// Whether the stream after one that ended is opened with no wait. `placed`
+/// says the ended stream brought the watcher to a place, `lost` why the
+/// watcher lost its place on it, where it did, and `told` that a stream
+/// since the last place brought none and was followed at once.
+///
+/// A stream that brought a place is followed at once. So is one that
+/// brought none where its controller ended it by its own word to start
+/// again ([`WatchPositionLost::Required`]), once: the list that word
+/// names is the next stream's snapshot. Each later such stream waits
+/// until one brings a place, as every other stream that brought no place
+/// does: a snapshot that cannot land does not spin.
+fn opens_at_once(placed: bool, lost: Option<WatchPositionLost>, told: bool) -> bool {
+    placed || (!told && lost == Some(WatchPositionLost::Required))
 }
 
 #[cfg(test)]

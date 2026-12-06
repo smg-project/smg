@@ -350,7 +350,7 @@ async fn a_background_result_that_finds_the_store_unreachable_is_stored_once_it_
         Arc::new(smg_data_connector::MemoryConversationStorage::new()),
         Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
         storage.clone(),
-        &response,
+        std::borrow::Cow::Borrowed(&response),
         &request,
         None,
         None,
@@ -434,7 +434,7 @@ async fn a_background_result_is_not_stored_over_a_record_closed_while_the_store_
         Arc::new(smg_data_connector::MemoryConversationStorage::new()),
         Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
         storage.clone(),
-        &response,
+        std::borrow::Cow::Borrowed(&response),
         &request,
         None,
         None,
@@ -1174,7 +1174,8 @@ async fn an_unstored_background_response_is_polled_through_its_window_then_retir
     drive(storage.clone(), None, slot, async move {
         finish_unstored(
             &store,
-            &completed_response("resp_u", &unstored_request()),
+            "resp_u",
+            serde_json::to_value(completed_response("resp_u", &unstored_request())).unwrap(),
             None,
         )
         .await;
@@ -1248,7 +1249,8 @@ async fn a_closed_unstored_record_is_retired_and_every_other_record_is_kept() {
     // A result that arrives after the cancel does not revive the record.
     finish_unstored(
         &storage,
-        &completed_response("resp_cancelled", &request),
+        "resp_cancelled",
+        serde_json::to_value(completed_response("resp_cancelled", &request)).unwrap(),
         None,
     )
     .await;
@@ -1409,7 +1411,7 @@ async fn a_late_result_is_refused_by_the_store_while_the_record_cannot_be_read()
         Arc::new(smg_data_connector::MemoryConversationStorage::new()),
         Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
         storage.clone(),
-        &response,
+        std::borrow::Cow::Borrowed(&response),
         &request,
         None,
         None,
@@ -1433,7 +1435,7 @@ async fn a_late_result_is_refused_by_the_store_while_the_record_cannot_be_read()
         Arc::new(smg_data_connector::MemoryConversationStorage::new()),
         Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
         storage,
-        &response,
+        std::borrow::Cow::Borrowed(&response),
         &request,
         None,
         None,
@@ -1473,7 +1475,7 @@ async fn a_record_that_cannot_be_read_takes_no_late_result_without_an_atomic_che
         Arc::new(smg_data_connector::MemoryConversationStorage::new()),
         Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
         storage,
-        &response,
+        std::borrow::Cow::Borrowed(&response),
         &request,
         None,
         None,

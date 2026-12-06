@@ -1,6 +1,6 @@
 [workspace]
 members = ["model_gateway", "model_gateway/test_harness", "crates/protocols", "crates/worker", "crates/service_discovery", "crates/reasoning_parser", "crates/response_template", "crates/tool_parser", "crates/symphony", "crates/workflow", "crates/tokenizer", "crates/auth", "crates/mcp",
-    "crates/external_router", "crates/kv_index", "crates/data_connector", "crates/multimodal", "crates/mm_rdma", "crates/wasm", "crates/mesh", "crates/grpc_client", "crates/engine_zmq_client", "crates/engine_zmq_adapter", "crates/engine_servicer", "bindings/python", "bindings/golang", "clients/rust", "clients/openapi-gen", "crates/mock_worker", "crates/gateway_perf", "crates/rl", "crates/radix_tree", "crates/grand_central", "examples/grand-central", "crates/gateway_api"]
+    "crates/external_router", "crates/kv_index", "crates/data_connector", "crates/multimodal", "crates/mm_rdma", "crates/wasm", "crates/mesh", "crates/grpc_client", "crates/engine_zmq_client", "crates/engine_zmq_adapter", "crates/engine_servicer", "bindings/python", "bindings/golang", "clients/rust", "clients/openapi-gen", "crates/mock_worker", "crates/gateway_perf", "crates/rl", "crates/grand_central", "examples/grand-central", "crates/gateway_api"]
 resolver = "2"
 
 [workspace.package]
@@ -84,17 +84,19 @@ tokio = { version = "1.54.1" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "chrono"] }
 uuid = { version = "1.23", features = ["v7", "serde"] }
-# The wasm runtime's default feature set as of wasmtime 49, named explicitly, without `cache` and
+# The wasm runtime's default feature set as of wasmtime 48, named explicitly, without `cache` and
 # without `component-model-async`. Nothing configures wasmtime's compilation cache (no
 # `Config::cache` call anywhere), and that cache crate was the only path by which zstd 0.13
 # reached the lockfile. No crate here makes an async component call (a concurrent call, or a
 # stream or a future across the component boundary), and a runtime built with
 # `component-model-async` charges every component call that feature's task bookkeeping.
-# `wasmtime-wasi` turns the feature on for each build that links it (its `p3` default), so this
-# list decides for the builds that do not: Grand Central's. A crate that comes to make
-# such a call names the feature on its own dependency line. A wasmtime bump re-reads the
-# `default` list in its Cargo.toml and adds a new default here on purpose, not by inheritance.
-wasmtime = { version = "49.0", default-features = false, features = [
+# On the 48.0 line `wasmtime-wasi` defaults to `p1` and `p2` alone, so this list decides for
+# every build. From 49.0 on its `p3` default turns the feature on again for each build that
+# links it: a bump past 48.0 brings that cost back unless it is named on purpose. A crate that
+# comes to make such a call names the feature on its own dependency line. A wasmtime bump
+# re-reads the `default` list in its Cargo.toml and adds a new default here on purpose, not by
+# inheritance.
+wasmtime = { version = "48.0.11", default-features = false, features = [
     "anyhow",
     "async",
     "backtrace",
@@ -120,7 +122,7 @@ wasmtime = { version = "49.0", default-features = false, features = [
     "compile-time-builtins",
     "wit-parser",
 ] }
-wasmtime-wasi = "49.0"
+wasmtime-wasi = "48.0.11"
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 webpki-roots = "1.0"

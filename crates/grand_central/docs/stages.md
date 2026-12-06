@@ -3,7 +3,7 @@
 A profile of a policy spec names its stages: some filters, some scorers and one picker.
 This page lists every stage of the stock catalog, with its rule, its parameters and their defaults.
 
-The [README](../README.md#built-in-stages) has the short tables.
+[The reference tables](reference-tables.md) have the short tables.
 The [policy spec's page](policy-spec.md) shows where a profile names its stages.
 
 ## Filters
@@ -163,7 +163,7 @@ A fraction's range includes its ends unless its line says otherwise.
 
 - A predicted hit must exceed `threshold`.
 
-- For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or characters over the request's.
+- For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or UTF-8 bytes over the request's.
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 
@@ -249,7 +249,8 @@ Under `spill.uncached_credit: true` a send to a worker that holds the request's 
 
 - A decode's send, a send that states no size and a send whose decision states no holding count whole.
 
-- Every reader of the tally reads the remainder: `least-load`, the `sent.` terms of `least-cost`, `resident-work`, `has-room` and a registered stage.
+- Every reader of the tally reads the remainder: `least-load`, the `sent.` terms of `least-cost` and of `has-room`, and a stage that a host [registers](extending.md#register-a-rust-stage).
+  `resident-work` keeps a tally of its own, which counts each send whole.
 
 - Two profiles that differ in the word, or in that mean prefill, keep two tallies.
 
@@ -523,6 +524,7 @@ Under an index of the kind `tree`, `prefix-affinity` reads these hashes through 
 So it does for a single request whose profile is handed a whole column, as one that shows its rows to a plugin is.
 
 Under those two sources another single text request can be decided inside the string tree its host lends, where the host names the request's entry in that tree.
+A host that holds no text names it in its token tree by the hashes of its windows, as the stock controller does: that match is stated in bytes.
 With no tree lent, or no entry named, the engine names it no holder.
 Under the kind `hash` no tree is asked for.
 
@@ -579,7 +581,7 @@ Under the kind `hash` no tree is asked for.
   One rule still asks for a bare `best`: [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
   Under this picker that veto stands for the key.
 
-- Where one pick decides a single request's place ([design, section 5.6](design.md#56-one-decision-step-by-step-built)), `best` takes a single draw and names no alternate.
+- Where one pick decides a single request's place ([design, section 5.6](design-engine.md#56-one-decision-step-by-step-built)), `best` takes a single draw and names no alternate.
   This picker does not: at zero it still draws by the request's seed and names its alternates.
 
 - Where every score lies within the profile's tie band, the workers weigh alike.

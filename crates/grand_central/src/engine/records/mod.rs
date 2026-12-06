@@ -502,16 +502,15 @@ impl<'a> Live<'a> {
     ) {
         #[cfg(test)]
         RECORDS_WRITTEN.with(|written| written.set(written.get() + 1));
-        let ready = Health {
-            healthy: true,
-            ..Health::default()
-        };
         if REST {
-            row.health = ready;
+            row.health = Health {
+                healthy: true,
+                ..Health::default()
+            };
             return;
         }
         (row.health, row.in_flight) = match state {
-            Some(state) => (ready, u32::try_from(state.load()).unwrap_or(u32::MAX)),
+            Some(state) => state_stated(state),
             None => object_stated(worker),
         };
         if let Some(key) = self.counted_key {
@@ -520,6 +519,66 @@ impl<'a> Live<'a> {
         }
         if self.sessions {
             row.active_sessions = u16::try_from(worker.routing_key_load()).unwrap_or(u16::MAX);
+        }
+    }
+
+    /// Whether a stage of the document reads one of the two counts of
+    /// sessions a worker object alone keeps ([`Self::object_as`]): the
+    /// request's key is counted on a worker, or the keys in flight on it
+    /// are. A write that is handed every worker's own state asks it once a
+    /// list ([`Self::states_over`]).
+    #[inline(always)]
+    const fn counts_sessions(&self) -> bool {
+        self.counted_key.is_some() || self.sessions
+    }
+
+    /// [`Self::object_as`] with `state`, the worker's own, for a decision
+    /// no stage of which reads a count of sessions
+    /// ([`Self::counts_sessions`]): the row is written what that writes it
+    /// there, ready with no other bit and its count of requests in flight
+    /// by one load of the state. No worker object is named.
+    #[inline(always)]
+    fn state_as(state: &WorkerRuntime, row: &mut Candidate) {
+        #[cfg(test)]
+        RECORDS_WRITTEN.with(|written| written.set(written.get() + 1));
+        (row.health, row.in_flight) = state_stated(state);
+    }
+
+    /// What every worker's own state says, written over the rows of a list
+    /// that stand ([`PoolRecords::write_over`]), and each report's age
+    /// where `AGED`. `states` are the list's, a state a worker
+    /// ([`PoolRecords::counted`]).
+    ///
+    /// Whether a stage reads a count of sessions is asked once, ahead of
+    /// the rows ([`Self::counts_sessions`]). Where one does, each row is
+    /// written by its worker's object too ([`Self::object_as`]). Where none
+    /// does, the rows and the states are walked alone: no worker is named,
+    /// and no row asks the request's two questions again.
+    ///
+    /// By count, with the two questions asked of every row and its worker
+    /// named beside its state, a write over rows that carry a report read
+    /// 133 instructions more over a list of 8 rows and 1,085 over 64.
+    #[inline(always)]
+    fn states_over<const AGED: bool>(
+        &self,
+        rows: &mut [Candidate],
+        workers: &[Arc<dyn Worker>],
+        states: &[Arc<WorkerRuntime>],
+    ) {
+        if self.counts_sessions() {
+            for ((row, worker), state) in rows.iter_mut().zip(workers).zip(states) {
+                self.object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
+                if AGED {
+                    self.age(row);
+                }
+            }
+        } else {
+            for (row, state) in rows.iter_mut().zip(states) {
+                Self::state_as(state.as_ref(), row);
+                if AGED {
+                    self.age(row);
+                }
+            }
         }
     }
 
@@ -537,6 +596,20 @@ impl<'a> Live<'a> {
             load.report_age_ms = u32::try_from(micros / 1_000).unwrap_or(u32::MAX);
         }
     }
+}
+
+/// What a worker's own `state` says of its health and of its requests in
+/// flight, where the worker published that it is available
+/// ([`PoolRecords::counted`]): ready with no other bit, as the object of
+/// such a worker answers, and one load of the state, which is where the
+/// object reads its count ([`Live::object_as`]).
+#[inline(always)]
+fn state_stated(state: &WorkerRuntime) -> (Health, u32) {
+    let ready = Health {
+        healthy: true,
+        ..Health::default()
+    };
+    (ready, u32::try_from(state.load()).unwrap_or(u32::MAX))
 }
 
 /// What `worker`'s object says of its health and of its requests in
@@ -839,6 +912,15 @@ pub struct PoolRecords {
     /// The claim to ask the list's workers ([`Self::ask`]): taken by one
     /// compare and exchange and never waited for, as the conversion's is.
     asking: Mutex<()>,
+    /// The process's word of published routing states under which the
+    /// pass of a pick ahead of a whole decision last kept nobody of the
+    /// list, shifted left by eight, and in the low eight bits how many
+    /// such picks may still leave their pass out under that word
+    /// ([`Self::lost_under`], [`Self::lose`]). Zero from the list's
+    /// build: the word starts at one. A word of two to the 56th or more
+    /// equals no kept value: every such pick runs its pass.
+    #[cfg(feature = "in-process")]
+    lost: AtomicU64,
     /// The instant on the decision clock, in microseconds, before which
     /// no pair over this list as its prefills is asked by its draws
     /// ([`Self::pair_drawn_now`]). Zero from the list's build: no instant
@@ -1023,6 +1105,8 @@ impl PoolRecords {
             serial: serial(),
             standing: AtomicU64::new(0),
             asking: Mutex::new(()),
+            #[cfg(feature = "in-process")]
+            lost: AtomicU64::new(0),
             no_draw_before: AtomicU64::new(0),
         }
     }
@@ -1096,6 +1180,58 @@ impl PoolRecords {
         self.standing
             .store(word << 1 | u64::from(available), Ordering::Release);
         available
+    }
+
+    /// How many picks ahead of a whole decision leave their pass out
+    /// under one kept word, before one passes over the list again
+    /// ([`Self::lose`]). Picks that take the count at the same moment
+    /// take one of it between them, so it can serve more
+    /// ([`Self::lost_under`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) const LOST_SKIPS: u64 = 0xFF;
+
+    /// Whether a pick ahead of a whole decision whose turn found its
+    /// worker refused may leave its pass over the list out: such a pass
+    /// kept nobody of the list under `word`, a value of the process's
+    /// word of published states the caller read behind that refusal
+    /// ([`published_word`]), and the count kept with the word is not
+    /// spent ([`Self::lose`]). A yes takes one of the count.
+    ///
+    /// One load where the list keeps another word or none. The take is
+    /// one store of what the load read, less one, and no exchange: two
+    /// picks that read one count leave it one lower, and the count holds
+    /// by that much. A store that lands behind a newer word's keeps the
+    /// older word, which stands for no pick: the next pass that keeps
+    /// nobody keeps the word again.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn lost_under(&self, word: u64) -> bool {
+        let lost = self.lost.load(Ordering::Acquire);
+        if lost >> 8 != word || (lost & Self::LOST_SKIPS) == 0 {
+            return false;
+        }
+        self.lost.store(lost - 1, Ordering::Release);
+        true
+    }
+
+    /// Keeps that the pass of a pick ahead of a whole decision kept
+    /// nobody of the list under `word`, a value of the process's word of
+    /// published states, with a full count ([`Self::lost_under`]). It is
+    /// the list's third kept answer of its workers' states, beside
+    /// whether every one stands available ([`Self::stands`]) and the
+    /// window behind a refused draw ([`Self::pair_drawn_now`]).
+    ///
+    /// What it keeps is a matter of speed alone: a whole decision stands
+    /// behind every pick that reads it, reads every worker and places by
+    /// the same rule. Two things end it. The word moves at every
+    /// published state that moves, and a read that moves a state itself
+    /// publishes it. The count ends it for a worker that publishes no
+    /// state: about [`Self::LOST_SKIPS`] picks, then one passes over the
+    /// list again.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn lose(&self, word: u64) {
+        self.lost
+            .store(word << 8 | Self::LOST_SKIPS, Ordering::Release);
     }
 
     /// How many workers the list holds.
@@ -1547,16 +1683,7 @@ impl PoolRecords {
                             if REST {
                                 rows.iter_mut().for_each(|row| live.age(row));
                             } else if let Some(states) = counted {
-                                for ((row, worker), state) in
-                                    rows.iter_mut().zip(workers).zip(states)
-                                {
-                                    live.object_as::<REST>(
-                                        Some(state.as_ref()),
-                                        worker.as_ref(),
-                                        row,
-                                    );
-                                    live.age(row);
-                                }
+                                live.states_over::<true>(rows, workers, states);
                             } else {
                                 for (row, worker) in rows.iter_mut().zip(workers) {
                                     live.object_as::<REST>(None, worker.as_ref(), row);
@@ -1621,9 +1748,7 @@ impl PoolRecords {
                 if KEEPS && *stands == of && rows.len() == workers.len() {
                     // Rows at rest with no report stand as they are.
                     if let Some(states) = counted {
-                        for ((row, worker), state) in rows.iter_mut().zip(workers).zip(states) {
-                            live.object_as::<REST>(Some(state.as_ref()), worker.as_ref(), row);
-                        }
+                        live.states_over::<false>(rows, workers, states);
                     } else if !REST {
                         for (row, worker) in rows.iter_mut().zip(workers) {
                             live.object_as::<REST>(None, worker.as_ref(), row);

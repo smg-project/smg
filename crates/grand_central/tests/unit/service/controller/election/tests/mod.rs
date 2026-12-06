@@ -324,9 +324,8 @@ fn looks(stood: &mut watch::Receiver<ElectionObservation>, count: u32) {
 
 /// A store whose log followed `term` before any take.
 fn followed(term: u64) -> Arc<MemoryStore> {
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
-    feed.log
-        .restart(Position { seq: 9, term })
+    let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
+    log.restart(Position { seq: 9, term })
         .expect("a place the log takes");
     store
 }

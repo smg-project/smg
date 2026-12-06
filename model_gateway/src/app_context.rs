@@ -4,6 +4,7 @@ use std::{
 };
 
 use dashmap::DashSet;
+use llm_multimodal::MediaConnector;
 use llm_tokenizer::registry::TokenizerRegistry;
 use openai_protocol::profile::ProviderProfile;
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
@@ -172,6 +173,10 @@ pub struct AppContext {
     /// registration loads afresh and records again.
     pub worker_loaded_tokenizers: Arc<DashSet<String>>,
     pub multimodal_config_registry: Arc<MultimodalConfigRegistry>,
+    /// The media connector of this context's gRPC routers: they fetch media
+    /// under the one resolved setting, so the first router builds it and the
+    /// next take it.
+    pub(crate) media_connector: OnceLock<Arc<MediaConnector>>,
     pub reasoning_parser_factory: Option<ReasoningParserFactory>,
     pub tool_parser_factory: Option<ToolParserFactory>,
     pub worker_registry: Arc<WorkerRegistry>,
@@ -809,6 +814,7 @@ impl AppContextBuilder {
                 .tokenizer_registry
                 .ok_or(AppContextBuildError::MissingField("tokenizer_registry"))?,
             multimodal_config_registry: Arc::new(MultimodalConfigRegistry::new()),
+            media_connector: OnceLock::new(),
             tokenizer_load_failures: Arc::new(TokenizerLoadFailures::new()),
             worker_loaded_tokenizers: Arc::new(DashSet::new()),
             reasoning_parser_factory: self.reasoning_parser_factory,
@@ -1213,9 +1219,9 @@ impl AppContextBuilder {
     ///
     /// A document that reads a request's priority band ends the start too
     /// where the priority scheduler's settings are not read, with that
-    /// scheduler on or off. An admission that is on and states a line
-    /// judges a request by its band, under log-only as well: one of
-    /// limits alone reads no band. A binding that matches by a priority
+    /// scheduler on or off. An admission that is on and states a load limit
+    /// judges a request by its band, under count-only as well: one of
+    /// rate limits alone reads no band. A binding that matches by a priority
     /// takes a request by it. This gateway reads a band's class by those
     /// settings. The refusal names such an admission, or with none the
     /// first such binding's field, and the settings' own fault: the
@@ -1280,12 +1286,13 @@ impl AppContextBuilder {
             .policy_document_in_force_over(stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         // A spec that reads a request's band needs one this gateway can
-        // state: an admission that is on and states a line reads it, and
+        // state: an admission that is on and states a load limit reads it, and
         // so does a binding that matches by a priority. An admission of
         // limits alone holds no request and reads none. The scheduler's
         // settings are read here for that one question.
         let mut admissions = document.admissions.iter();
-        let on = admissions.find(|(_, admission)| admission.enabled && !admission.lines.is_empty());
+        let on = admissions
+            .find(|(_, admission)| admission.enabled && !admission.load_limits.is_empty());
         let on = on.map(|(name, _)| format!("admissions.{name}.enabled = true"));
         let mut bindings = document.bindings.iter();
         let banded = bindings.position(|binding| binding.matcher.priority.is_some());
@@ -3440,6 +3447,7 @@ pub(crate) mod testing {
             mcp_format_registry: openai_bridge::FormatRegistry::new(),
             tokenizer_registry: Arc::new(llm_tokenizer::registry::TokenizerRegistry::new()),
             multimodal_config_registry: Arc::new(MultimodalConfigRegistry::new()),
+            media_connector: std::sync::OnceLock::new(),
             tokenizer_load_failures: Arc::default(),
             worker_loaded_tokenizers: Arc::default(),
             wasm_manager: None,

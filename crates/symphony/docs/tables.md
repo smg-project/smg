@@ -77,6 +77,24 @@ Everything else reads as under `qwen3`: a `</think>` in the content stays conten
 The structural tags write a turn as under `qwen3` too: the table carries the layout `qwen3` gives
 the checkpoint.
 
+## Step 5 (`step5`)
+
+The markers are Qwen 3.5's under the tagged syntax: a thought between `<think>` and `</think>`
+(opened by the generation prompt), each tool call between `<tool_call>` and `</tool_call>` as
+`<function=NAME>` with `<parameter=KEY>` values on their own lines, everything else content. The
+turn opens with `<|im_start|>assistant`.
+
+What sets the table apart from `qwen3` under the tagged syntax:
+
+- The template writes nothing (`""`) between `</think>` and the content or the first call, so the
+  table carries that empty `after` in its own layout and forced-call / JSON-answer structural tags
+  never inject `\n\n` after `</think>`.
+- A `<tool_call>` inside a thought the model did not close ends the thought and opens the call
+  (matching SGLang's `Step5Detector`), rather than swallowing the call as thought text.
+
+Everything else reads as under `qwen3` with tagged calls: a `</think>` in the content stays
+content, a call with no parameters takes an empty object, and a turn with no thought is content.
+
 ## DeepSeek V4.1 (`deepseek_v4_1`)
 
 What this table says beyond the Qwen ones:
@@ -702,7 +720,11 @@ What the table says beyond the others:
   `--parser symphony`, and the registry picks this one for the v13 groups.
 
 What the table leaves open: whether every engine takes a tag whose `end` is empty (xgrammar's
-structural tag allows it; the Symphony e2e lane says so for the engines it runs).
+structural tag allows it; the Symphony e2e lane says so for the engines it runs). An argument
+string that holds `[TOOL_CALLS]` ends the first call there: the table enters a call at that marker
+wherever it stands, so the call's arguments stop at it and their rest is read as content, where the
+reference keeps the string whole (one case of Mistral Large 4's native set; the fixture test lists
+it).
 
 ## Mistral, the list (`mistral`)
 
@@ -893,6 +915,19 @@ says, and a value written bare, a single-quoted string included, reads as Python
 structural tag of a forced call writes a string between double quotes as it is, `True`,
 `False` and `None` as Python does, and a list as JSON (`["a", "b"]`, `[true, null]`) where the
 template writes Python's repr (`['a', 'b']`, `[True, None]`); the reader takes both.
+
+## LFM2.5, the single-quoted values (`lfm2.5_single_quoted`)
+
+The `lfm2.5_quoted` table with the quotes the other way round, for a template that writes a
+string argument between single quotes as it is, with no escape
+(`[open(path='C:\tmp\', title='the 'draft' copy')]`), and every other value as Python writes it.
+Its calls read in `Dialect::LFM2_5_SINGLE_QUOTED` (`Values::QuotedStrings` with the single
+quote): the text between the single quotes reads as written and is always a string, whatever the
+tool declares, a value that ends in a backslash closes at its quote, a single quote right after
+a backslash is the model's own escaped quote unless the value's end follows it, and a value
+written bare, a double-quoted string included, reads as Python's. The structural tag of a forced
+call writes a string between single quotes as it is, an option that holds a single quote as a
+Python string between double quotes, and every other value as the `lfm2.5_quoted` table's does.
 
 ## Sarashina (`sarashina`)
 
@@ -1249,7 +1284,9 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   holds it, on the commentary channel or the analysis channel, and the name runs to the next space
   or marker, so a name with a dash or a dot is read whole.
 - **Everything between two messages is framing.** The headers, `<|start|>assistant` and a channel
-  the table does not name are dropped; the body of an unnamed channel is content.
+  the table does not name are dropped; the body of an unnamed channel is content. The table names
+  `analysis` and `commentary` by their prefix, so a channel whose name begins with either and runs
+  on (`analysisX`) is read as that channel: its body is the thought.
 - **A preamble and the model's own tools are the thought.** A commentary message with no recipient,
   a message to `python`, `browser` or `container` on any channel, and an analysis or commentary
   message to any other recipient that is no function read as reasoning, as the gateway's former
@@ -1426,3 +1463,20 @@ own. Where Qwen writes `<tool_call>` and `</tool_call>` around a call, the famil
 The table is `qwen3`'s under the tagged syntax with those two markers in place of Qwen's, built
 by the same function, so everything else reads and writes as under `qwen3`. The checkpoints'
 template ends the generation prompt inside an open thought, as Qwen 3.5's does.
+
+## Beam (`beam`)
+
+The turn is the message frame of gpt-oss: a thought on the `analysis` channel, the answer on
+`final`, each message closed by `<|end|>`, the turn ended by `<|return|>` or, after a call,
+`<|call|>`. A call is a message of its own addressed to the tool by its bare name, ` to=NAME`
+before the channel where gpt-oss writes `to=functions.NAME`, on the `analysis` channel under
+`<|constrain|>xml`; its arguments are one `<rfl:parameter name="KEY">` element a key, the value
+on a line of its own. Parallel calls are consecutive messages, `<|end|><|start|>assistant`
+between two of them.
+
+The tag takes the newline the template writes after it and the end the one before
+`</rfl:parameter>`, so neither is the value's. The table names no reader, so a value reads as the
+tagged tables read theirs, not by the parser the template declares: a value read as text keeps
+the rest of its whitespace. The layout writes a forced call as the template renders one. The template closes every message with
+`<|end|>`, the system's and the developer's too, so every generation prompt ends with it and the
+turn's opener.

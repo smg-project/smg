@@ -10,9 +10,14 @@
 //! A request pinned to a wire stays on it by its demand: a retry pinned to
 //! its retained plan's wire, and a first attempt its route pins. One
 //! function gives each runtime and transport this gateway dials a number
-//! ([`wire_number`]). The gateway states that number of every worker of a
-//! list it lends ([`stated_facts`]) and as the demand of a pinned request
-//! ([`place_request`]), and the engine compares the two.
+//! ([`wire_number`]): Grand Central's table of a host's numbers. The
+//! gateway states that number of every worker of a list it lends
+//! ([`stated_facts`]) and as the demand of a pinned request
+//! ([`place_request`]), and the engine compares the two and reads no more
+//! of them. Two workers have one number exactly where a retained plan's
+//! wire holds them alike ([`WireConstraint::admits`]). The number crosses
+//! in no frame: a controller numbers its rows itself, and a request asked
+//! of one goes out under the controller's number of the pinned workers.
 //!
 //! Beside its wire a worker is stated what an encode request's decision
 //! reads of it: whether it takes images, and whether it processes media by
@@ -28,6 +33,7 @@ use std::sync::{
 };
 
 use axum::http::{HeaderMap, HeaderName};
+pub(crate) use smg_grand_central::engine::wire_number;
 use smg_grand_central::{
     document::AppliedSpec,
     engine::{
@@ -35,7 +41,7 @@ use smg_grand_central::{
         PromptEntry, TextKey, TokenKey, WorkerId, WorkerLists, WorkerRule,
     },
 };
-use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
+use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
 
 use super::placement::{was_tried, PipelinePin, PlacementInputs, Stated, WireConstraint};
 use crate::{
@@ -318,37 +324,6 @@ impl PromptEntry for PlacementInputs<'_> {
     }
 }
 
-/// The number Grand Central knows a runtime and transport by: one for
-/// each pair this gateway dials, and never zero, which states none. Two
-/// workers have one number exactly where a retained plan's wire holds them
-/// alike ([`WireConstraint::admits`]): the engine compares the numbers and
-/// reads no more of them. The number is this gateway's own and crosses in
-/// no frame: a controller numbers its rows itself, and a request asked of
-/// one goes out under the controller's number of the pinned workers.
-#[must_use]
-pub(crate) const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u32 {
-    // Every runtime and transport by its name and no rest: one added later
-    // does not build until it has a number of its own.
-    let runtime = match runtime {
-        RuntimeType::Unspecified => 0,
-        RuntimeType::Sglang => 1,
-        RuntimeType::Vllm => 2,
-        RuntimeType::Trtllm => 3,
-        RuntimeType::Mlx => 4,
-        RuntimeType::TokenSpeed => 5,
-        RuntimeType::Generic => 6,
-        RuntimeType::External => 7,
-    };
-    let connection = match connection {
-        ConnectionMode::Http => 1,
-        ConnectionMode::Grpc => 2,
-        ConnectionMode::Zmq => 3,
-    };
-    // The transport stands in the low byte: one added later takes the next
-    // number, and no two pairs share one.
-    (runtime << 8) | connection
-}
-
 /// What this gateway states of each worker of `workers` beside its object,
 /// one a worker in the list's order. A list is lent with them, made once a
 /// list at its first lending: the engine reads them where it makes its
@@ -423,12 +398,15 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
 /// - The name of the header that holds the gateway's own id of the request
 ///   ([`request_id::OWN_REQUEST_ID`]): the id the response's `x-request-id`
 ///   header shows. The gateway restates it on the request under a policy
-///   spec that keeps a sample ([`request_id::restate`]), and under no other.
-///   The engine reads the id there, off the same headers, where the
-///   request states no id of its own: it finds a kept decision by the
-///   id, and reads it for nothing else. This function reads the header
-///   for no request. No route hands the id on by a word of its own, and a
-///   request whose route hands no headers holds none.
+///   spec that keeps a sample or issues session ids
+///   ([`request_id::restate`]), and under no other. The engine reads the
+///   id there, off the same headers, where the request states no id of its
+///   own: it finds a kept decision by the id. Under a spec that issues
+///   session ids the value a call lends its request derives the request's
+///   session id of it, under the name stated here (`with_single_request`
+///   and `with_pair_request` in the placement). This function reads the
+///   header for no request. No route hands the id on by a word of its own,
+///   and a request whose route hands no headers holds none.
 /// - The route's own rule for a worker (the candidate filter). The engine
 ///   asks it of the worker it picked, where classic placement narrows the
 ///   list by it. Under a picker that takes turns it asks a single
@@ -517,6 +495,7 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue};
     use openai_protocol::common::CachePartition;
     use smg_grand_central::engine::{Demands, LentList, ListCell};
+    use smg_worker::identity::basic::ConnectionMode;
 
     use super::*;
     use crate::{
@@ -665,6 +644,7 @@ mod tests {
             requires_media_refs: true,
             pipeline: PipelinePin::Only,
             hints: false,
+            detail: false,
         };
         let request = place_request(
             MODEL,
@@ -683,10 +663,11 @@ mod tests {
     /// One number names one wire. Two workers have one number exactly where
     /// a pinned wire holds them alike ([`WireConstraint::admits`]), over
     /// every runtime and transport, and no number is zero, which states
-    /// none. The gateway states that number of each worker of a list, in
-    /// the list's order. A worker whose registration says nothing else is
-    /// stated to process no media by reference, and to take images unless
-    /// it is a decode that states no runtime.
+    /// none. Each pair states the number written here. The gateway states
+    /// that number of each worker of a list, in the list's order. A worker
+    /// whose registration says nothing else is stated to process no media
+    /// by reference, and to take images unless it is a decode that states
+    /// no runtime.
     #[test]
     fn one_number_names_one_wire() {
         const RUNTIMES: [RuntimeType; 8] = [
@@ -703,6 +684,12 @@ mod tests {
             (ConnectionMode::Http, "http"),
             (ConnectionMode::Grpc, "grpc"),
             (ConnectionMode::Zmq, "zmq"),
+        ];
+        // Each pair's number: a runtime after a runtime of the list above,
+        // over its three transports in theirs.
+        const NUMBERS: [u32; 24] = [
+            0x001, 0x002, 0x003, 0x101, 0x102, 0x103, 0x201, 0x202, 0x203, 0x301, 0x302, 0x303,
+            0x401, 0x402, 0x403, 0x501, 0x502, 0x503, 0x601, 0x602, 0x603, 0x701, 0x702, 0x703,
         ];
         // Every runtime and transport by its name and no rest: one added
         // later does not build until the two lists above name it.
@@ -740,6 +727,7 @@ mod tests {
         for (at, (runtime, connection)) in wires.iter().copied().enumerate() {
             let number = wire_number(runtime, connection);
             assert_ne!(number, 0, "{runtime:?} over {connection:?}");
+            assert_eq!(number, NUMBERS[at], "{runtime:?} over {connection:?}");
             let mut stated = FixedFacts::default();
             stated.demands.runtime = number;
             stated.vision = true;
@@ -750,6 +738,7 @@ mod tests {
                 requires_media_refs: false,
                 pipeline: PipelinePin::Any,
                 hints: false,
+                detail: false,
             });
             for (other, worker) in workers.iter().enumerate() {
                 let (theirs, their_connection) = wires[other];

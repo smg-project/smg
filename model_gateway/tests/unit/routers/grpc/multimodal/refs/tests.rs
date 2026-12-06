@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    identity::basic::{WorkerType, NIXL_CONNECTOR},
+    identity::basic::{ConnectionMode, WorkerType, NIXL_CONNECTOR},
     test_support::no_health_check,
 };
 
@@ -977,8 +977,25 @@ fn worker_mode_preprocesses_hinted_items_itself() {
     );
 }
 
+/// A worker that processes media references and applies both per-item sizing
+/// hints (`mm_item_hints`) and per-item `detail` (`mm_item_detail`).
+fn applies_hints_and_detail(url: &str) -> Arc<dyn Worker> {
+    worker(
+        url,
+        RuntimeType::Vllm,
+        ConnectionMode::Grpc,
+        &[
+            (MM_PROCESSOR_LABEL, GATEWAY_PIPELINE_PROCESSOR),
+            (MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data"),
+            (MM_ITEM_HINTS_LABEL, "true"),
+            (MM_ITEM_DETAIL_LABEL, "true"),
+        ],
+    )
+}
+
 /// A worker that processes media references and applies their per-item
-/// hints: the Rust servicer on the gateway's own pipeline.
+/// hints: the Rust servicer on the gateway's own pipeline (older than
+/// `mm_item_detail`).
 fn applies_hints(url: &str) -> Arc<dyn Worker> {
     worker(
         url,
@@ -1238,11 +1255,12 @@ fn a_hinted_request_pinned_to_sglang_keeps_the_router_pipeline() {
         applies_hints("grpc://127.0.0.1:9946"),
     ]);
     let resolve = |pins_sglang| {
+        let mut p = hinted_plan();
         resolve_mm_processing_for(
             &components,
             &fleet,
             MODEL,
-            &hinted_plan(),
+            &mut p,
             &placeholders,
             pins_sglang,
         )
@@ -1252,11 +1270,12 @@ fn a_hinted_request_pinned_to_sglang_keeps_the_router_pipeline() {
     assert_eq!(resolve(false), Some(MmProcessing::Worker));
 }
 
-/// A hinted image of a detail-resizing family that sets its `detail` stays with
-/// the router's pipeline, which applies the detail a media reference has no
-/// field for: under `worker` placement it is preprocessed here
-/// (`detail_fallback`) even for a fleet that applies hints. `auto`, the
-/// default, is no detail of its own and forwards.
+/// A hinted image of a detail-resizing family that sets a non-default `detail`
+/// stays with the router's pipeline when the fleet does not advertise
+/// `mm_item_detail`: under `worker` placement it is preprocessed here
+/// (`detail_fallback`) even when the fleet applies sizing hints
+/// (`mm_item_hints`). `auto`, the default, sets no explicit detail and
+/// forwards.
 #[test]
 fn a_hinted_image_that_sets_its_detail_keeps_the_router_pipeline() {
     let components = components(MmProcessingMode::Worker);
@@ -1288,14 +1307,903 @@ fn a_hinted_image_that_sets_its_detail_keeps_the_router_pipeline() {
     }
 }
 
+/// Per-item `detail` (`low`/`high`) on images and videos of a detail-resizing
+/// family forwards to a fleet whose workers all advertise
+/// `mm_item_detail=true`, falls back to the router on an old or mixed fleet
+/// (never silently dropping `detail`, even without other hints), and omits
+/// `auto` from the wire so older workers serve it directly.
+#[test]
+fn image_detail_forwards_only_to_mm_item_detail_fleet_and_never_silently_drops() {
+    let worker_components = components(MmProcessingMode::Worker);
+    let auto_components = components(MmProcessingMode::Auto);
+    let mut placeholders = image_and_video_placeholders();
+    placeholders.set_resizes_source_images(true);
+
+    let detail_only = |detail| {
+        plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/1.png".to_string().into(),
+            detail,
+            uuid: None,
+            max_long_side_pixel: None,
+        }])
+    };
+    let video_detail_only = |detail| {
+        plan(vec![MediaContentPart::VideoUrl {
+            url: "https://a/1.mp4".to_string().into(),
+            detail,
+            uuid: None,
+            fps: None,
+            max_long_side_pixel: None,
+        }])
+    };
+    let hinted_and_detailed = |detail| {
+        plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/1.png".to_string().into(),
+            detail,
+            uuid: None,
+            max_long_side_pixel: Some(504),
+        }])
+    };
+
+    let capable_fleet = registry_with(vec![
+        applies_hints_and_detail("grpc://127.0.0.1:9942"),
+        applies_hints_and_detail("grpc://127.0.0.1:9943"),
+    ]);
+    let old_fleet = registry_with(vec![
+        applies_hints("grpc://127.0.0.1:9944"),
+        applies_hints("grpc://127.0.0.1:9945"),
+    ]);
+    let mixed_fleet = registry_with(vec![
+        applies_hints_and_detail("grpc://127.0.0.1:9946"),
+        applies_hints("grpc://127.0.0.1:9947"),
+    ]);
+    let inprocess_fleet = registry_with(vec![applies_no_hints("grpc://127.0.0.1:9948")]);
+
+    // Capable fleet: forwards detail-only images/videos and hinted+detailed images.
+    for p in [
+        detail_only(Some(ImageDetail::Low)),
+        detail_only(Some(ImageDetail::High)),
+        video_detail_only(Some(ImageDetail::Low)),
+        video_detail_only(Some(ImageDetail::High)),
+        hinted_and_detailed(Some(ImageDetail::Low)),
+        hinted_and_detailed(Some(ImageDetail::High)),
+    ] {
+        assert_eq!(
+            resolve_mm_processing(&worker_components, &capable_fleet, MODEL, &p, &placeholders),
+            Ok(MmProcessing::Worker)
+        );
+    }
+    for p in [
+        detail_only(Some(ImageDetail::Low)),
+        video_detail_only(Some(ImageDetail::High)),
+    ] {
+        assert_eq!(
+            resolve_mm_processing(&auto_components, &capable_fleet, MODEL, &p, &placeholders),
+            Ok(MmProcessing::Worker)
+        );
+    }
+
+    // Old, mixed, or inprocess fleets: never silently drop `detail` under
+    // either `worker` or `auto` placement.
+    for (name, fleet) in [
+        ("old smg", &old_fleet),
+        ("mixed smg", &mixed_fleet),
+        ("inprocess", &inprocess_fleet),
+    ] {
+        for detail in [Some(ImageDetail::Low), Some(ImageDetail::High)] {
+            for p in [detail_only(detail), video_detail_only(detail)] {
+                assert_eq!(
+                    resolve_mm_processing(&worker_components, fleet, MODEL, &p, &placeholders),
+                    Ok(MmProcessing::Router),
+                    "{name} worker mode must fall back for {detail:?}"
+                );
+                assert_eq!(
+                    resolve_mm_processing(&auto_components, fleet, MODEL, &p, &placeholders),
+                    Ok(MmProcessing::Router),
+                    "{name} auto mode must fall back for {detail:?}"
+                );
+            }
+        }
+        // `auto` detail normalizes to absent on the wire and forwards cleanly.
+        assert_eq!(
+            resolve_mm_processing(
+                &worker_components,
+                fleet,
+                MODEL,
+                &detail_only(Some(ImageDetail::Auto)),
+                &placeholders
+            ),
+            Ok(MmProcessing::Worker),
+            "{name} worker mode forwards auto detail without mm_item_detail"
+        );
+    }
+
+    // Wire assembly emits `"low"`/`"high"` on images and videos and omits `auto`/`None`.
+    let assembled = assemble_media_refs(&plan(vec![
+        MediaContentPart::ImageUrl {
+            url: "https://a/low.png".to_string().into(),
+            detail: Some(ImageDetail::Low),
+            uuid: None,
+            max_long_side_pixel: None,
+        },
+        MediaContentPart::ImageUrl {
+            url: "https://a/high.png".to_string().into(),
+            detail: Some(ImageDetail::High),
+            uuid: None,
+            max_long_side_pixel: Some(504),
+        },
+        MediaContentPart::ImageUrl {
+            url: "https://a/auto.png".to_string().into(),
+            detail: Some(ImageDetail::Auto),
+            uuid: None,
+            max_long_side_pixel: None,
+        },
+        MediaContentPart::VideoUrl {
+            url: "https://a/high.mp4".to_string().into(),
+            detail: Some(ImageDetail::High),
+            uuid: None,
+            fps: Some(2.0),
+            max_long_side_pixel: None,
+        },
+    ]))
+    .expect("assemble refs");
+    assert_eq!(assembled.items[0].detail.as_deref(), Some("low"));
+    assert_eq!(assembled.items[1].detail.as_deref(), Some("high"));
+    assert_eq!(assembled.items[1].max_long_side_pixel, Some(504));
+    assert_eq!(assembled.items[2].detail, None);
+    assert_eq!(assembled.items[3].detail.as_deref(), Some("high"));
+    assert_eq!(assembled.items[3].fps, Some(2.0));
+
+    // Selection backstop refuses a worker without `mm_item_detail`.
+    let low_plan = detail_only(Some(ImageDetail::Low));
+    assert_eq!(
+        ensure_selection_supports_media_refs(
+            &WorkerSelection::Single {
+                worker: applies_hints("grpc://127.0.0.1:9949").into(),
+            },
+            &low_plan,
+            PipelinePin::Any,
+            false,
+        ),
+        Err(MmRefsError::DetailNotAppliedBySelection)
+    );
+    ensure_selection_supports_media_refs(
+        &WorkerSelection::Single {
+            worker: applies_hints_and_detail("grpc://127.0.0.1:9950").into(),
+        },
+        &low_plan,
+        PipelinePin::Any,
+        false,
+    )
+    .expect("worker with mm_item_detail passes backstop");
+}
+
+/// A model with no gateway media spec (`PlaceholderTokens::worker_only()`) on
+/// an `inprocess` fleet that does not advertise `mm_item_detail` must keep
+/// forwarding detail-only image requests instead of refusing them under either
+/// `auto` or `worker` placement: `resolve_mm_processing_for` clears `detail` on
+/// the forwarded plan so `assemble_media_refs` omits `MediaRef.detail` and the
+/// selection backstop admits the `inprocess` worker cleanly. Sizing hints on a
+/// worker-only model still return `HintUnsupported` under `worker` placement.
+#[test]
+fn worker_only_model_drops_detail_instead_of_refusing_on_inprocess_fleet() {
+    let worker_only = PlaceholderTokens::worker_only();
+    let inprocess_fleet = registry_with(vec![
+        capable("grpc://127.0.0.1:9960"),
+        capable("grpc://127.0.0.1:9961"),
+    ]);
+
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut detail_plan = plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/high.png".to_string().into(),
+            detail: Some(ImageDetail::High),
+            uuid: None,
+            max_long_side_pixel: None,
+        }]);
+        assert!(plan_has_detail(&detail_plan));
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &components(mode),
+                &inprocess_fleet,
+                MODEL,
+                &mut detail_plan,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("worker-only model keeps forwarding detail-only request");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_dropped""#)),
+            "mode={mode:?}: {rendered}"
+        );
+        assert!(
+            !plan_has_detail(&detail_plan),
+            "detail is stripped from the forwarded plan when neither side can apply it"
+        );
+        let assembled = assemble_media_refs(&detail_plan).expect("assemble refs");
+        assert_eq!(assembled.items.len(), 1);
+        assert_eq!(
+            assembled.items[0].detail, None,
+            "wire omits detail so inprocess worker accepts it"
+        );
+        ensure_selection_supports_media_refs(
+            &WorkerSelection::Single {
+                worker: capable("grpc://127.0.0.1:9960").into(),
+            },
+            &detail_plan,
+            PipelinePin::Any,
+            false,
+        )
+        .expect("inprocess worker passes selection backstop after detail drop");
+    }
+
+    // When a worker-only fleet mixes an `inprocess` worker with an
+    // `mm_item_detail` worker, `detail` must be preserved (never cleared) so
+    // worker selection can steer the request to the capable worker.
+    let mixed_fleet = registry_with(vec![
+        capable("grpc://127.0.0.1:9962"),
+        applies_hints_and_detail("grpc://127.0.0.1:9963"),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut detail_plan = plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/high.png".to_string().into(),
+            detail: Some(ImageDetail::High),
+            uuid: None,
+            max_long_side_pixel: None,
+        }]);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &components(mode),
+                &mixed_fleet,
+                MODEL,
+                &mut detail_plan,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("mixed worker-only fleet forwards with detail preserved");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_steered""#)),
+            "mode={mode:?}: {rendered}"
+        );
+        assert!(
+            plan_has_detail(&detail_plan),
+            "detail is preserved when a capable worker exists in the mixed fleet"
+        );
+        let assembled = assemble_media_refs(&detail_plan).expect("assemble refs");
+        assert_eq!(assembled.items[0].detail.as_deref(), Some("high"));
+        ensure_selection_supports_media_refs(
+            &WorkerSelection::Single {
+                worker: applies_hints_and_detail("grpc://127.0.0.1:9963").into(),
+            },
+            &detail_plan,
+            PipelinePin::Any,
+            false,
+        )
+        .expect("capable worker passes backstop");
+        assert_eq!(
+            ensure_selection_supports_media_refs(
+                &WorkerSelection::Single {
+                    worker: capable("grpc://127.0.0.1:9962").into(),
+                },
+                &detail_plan,
+                PipelinePin::Any,
+                false,
+            ),
+            Err(MmRefsError::DetailNotAppliedBySelection)
+        );
+    }
+
+    // Sizing hints on a worker-only model cannot be silently dropped and still
+    // fail with `HintUnsupported` under `worker` placement.
+    let mut sized_and_detailed = plan(vec![MediaContentPart::ImageUrl {
+        url: "https://a/sized.png".to_string().into(),
+        detail: Some(ImageDetail::High),
+        uuid: None,
+        max_long_side_pixel: Some(504),
+    }]);
+    assert_eq!(
+        resolve_mm_processing_for(
+            &components(MmProcessingMode::Worker),
+            &inprocess_fleet,
+            MODEL,
+            &mut sized_and_detailed,
+            &worker_only,
+            false,
+        ),
+        Err(MmRefsError::HintUnsupported)
+    );
+}
+
+/// On a mixed worker-only PD fleet, `resolve_mm_processing_for` checks the
+/// snapshot's gRPC [`PdPairIndex`] under the live [`PdPairingMode`]: when the
+/// detail-capable prefill and detail-capable decode have incompatible pairing
+/// keys (so selection cannot pair them), `detail` falls back to
+/// `detail_dropped` instead of failing at selection. When they share a
+/// compatible pair (or pairing checks are disabled via `PdPairingMode::Off`),
+/// `detail` is preserved and metered as `detail_steered`.
+#[test]
+fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
+    use smg_worker::pd::pairing::PdPairingMode;
+
+    use crate::{config::PolicyConfig, policies::PolicyRegistry};
+
+    let worker_only = PlaceholderTokens::worker_only();
+    let pd_worker = |url: &str, role: WorkerType, kv_connector: &str, detail: bool| {
+        let mut builder = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .label("kv_connector", kv_connector)
+            .label(
+                MM_PROCESSOR_LABEL,
+                if detail {
+                    GATEWAY_PIPELINE_PROCESSOR
+                } else {
+                    "inprocess"
+                },
+            )
+            .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data");
+        if detail {
+            builder = builder
+                .label(MM_ITEM_HINTS_LABEL, "true")
+                .label(MM_ITEM_DETAIL_LABEL, "true");
+        }
+        Arc::new(builder.build()) as Arc<dyn Worker>
+    };
+    let components_with_pairing = |mode: MmProcessingMode, pairing: PdPairingMode| {
+        let mut c = components(mode);
+        c.pixels_go_to = WorkerType::Prefill;
+        c.policy_registry = Some(Arc::new(
+            PolicyRegistry::new(PolicyConfig::RoundRobin).with_pd_pairing_mode(pairing),
+        ));
+        c
+    };
+    let detail_image_plan = || {
+        plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/high.png".to_string().into(),
+            detail: Some(ImageDetail::High),
+            uuid: None,
+            max_long_side_pixel: None,
+        }])
+    };
+
+    // Disjoint connectors: detail-capable P1 (NixlConnector) only pairs with
+    // incapable D1 (NixlConnector); incapable P2 (MooncakeConnector) only pairs
+    // with detail-capable D2 (MooncakeConnector).
+    let incompatible_pd = registry_with(vec![
+        pd_worker(
+            "grpc://127.0.0.1:9970",
+            WorkerType::Prefill,
+            NIXL_CONNECTOR,
+            true,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9971",
+            WorkerType::Decode,
+            NIXL_CONNECTOR,
+            false,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9972",
+            WorkerType::Prefill,
+            "MooncakeConnector",
+            false,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9973",
+            WorkerType::Decode,
+            "MooncakeConnector",
+            true,
+        ),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &components_with_pairing(mode, PdPairingMode::Strict),
+                &incompatible_pd,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("incompatible detail PD pair falls back to detail_dropped");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(
+            !plan_has_detail(&p),
+            "mode={mode:?}: detail must be dropped when no compatible detail pair exists"
+        );
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_dropped""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+
+    // With pairing checks disabled (`PdPairingMode::Off`), same-runtime P1 and
+    // D2 can pair, so `detail` is preserved and steered.
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &components_with_pairing(mode, PdPairingMode::Off),
+                &incompatible_pd,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("pairing=off admits P1+D2 detail pair");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(plan_has_detail(&p), "mode={mode:?}: detail preserved");
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_steered""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+
+    // Compatible mixed PD fleet: detail-capable P1 and D2 share NixlConnector
+    // alongside incapable P2 and D1, so Strict pairing preserves `detail`.
+    let compatible_pd = registry_with(vec![
+        pd_worker(
+            "grpc://127.0.0.1:9974",
+            WorkerType::Prefill,
+            NIXL_CONNECTOR,
+            true,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9975",
+            WorkerType::Decode,
+            NIXL_CONNECTOR,
+            false,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9976",
+            WorkerType::Prefill,
+            NIXL_CONNECTOR,
+            false,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9977",
+            WorkerType::Decode,
+            NIXL_CONNECTOR,
+            true,
+        ),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &components_with_pairing(mode, PdPairingMode::Strict),
+                &compatible_pd,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("compatible mixed PD fleet preserves detail");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(plan_has_detail(&p), "mode={mode:?}: detail preserved");
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_steered""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+
+    // A detail-capable Regular worker registered alongside an incapable PD
+    // fleet must not steer a PD router (`pixels_go_to = WorkerType::Prefill`),
+    // since PD selection cannot pick Regular workers.
+    let pd_with_stray_regular = registry_with(vec![
+        pd_worker(
+            "grpc://127.0.0.1:9978",
+            WorkerType::Prefill,
+            NIXL_CONNECTOR,
+            false,
+        ),
+        pd_worker(
+            "grpc://127.0.0.1:9979",
+            WorkerType::Decode,
+            NIXL_CONNECTOR,
+            false,
+        ),
+        applies_hints_and_detail("grpc://127.0.0.1:9980"),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &components_with_pairing(mode, PdPairingMode::Strict),
+                &pd_with_stray_regular,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("PD router ignores Regular workers and falls back to detail_dropped");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(
+            !plan_has_detail(&p),
+            "mode={mode:?}: PD router must not keep detail for an unreachable Regular worker"
+        );
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_dropped""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+}
+
+/// On a mixed worker-only EPD fleet (`pixels_go_to = WorkerType::Encode`),
+/// `resolve_mm_processing_for` checks that a detail-capable encode worker can
+/// actually hand off to a compatible prefill/decode pair: split EC connectors
+/// fall back to `detail_dropped` instead of failing at selection with
+/// `DetailNotApplied`, while matching EC connectors preserve `detail`
+/// (`detail_steered`).
+#[test]
+fn mixed_worker_only_epd_fleet_checks_ec_compatibility_for_detail() {
+    let worker_only = PlaceholderTokens::worker_only();
+    let epd_worker = |url: &str, role: WorkerType, ec_connector: &str, detail: bool| {
+        let mut builder = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .label("kv_connector", NIXL_CONNECTOR);
+        if role != WorkerType::Decode {
+            builder = builder
+                .label("supports_ec_transfer", "true")
+                .label("ec_connector", ec_connector)
+                .label(
+                    "ec_role",
+                    if role == WorkerType::Encode {
+                        "ec_producer"
+                    } else {
+                        "ec_consumer"
+                    },
+                );
+        }
+        if role == WorkerType::Encode {
+            builder = builder
+                .label(
+                    MM_PROCESSOR_LABEL,
+                    if detail {
+                        GATEWAY_PIPELINE_PROCESSOR
+                    } else {
+                        "inprocess"
+                    },
+                )
+                .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data");
+            if detail {
+                builder = builder
+                    .label(MM_ITEM_HINTS_LABEL, "true")
+                    .label(MM_ITEM_DETAIL_LABEL, "true");
+            }
+        }
+        Arc::new(builder.build()) as Arc<dyn Worker>
+    };
+    let epd_components = |mode: MmProcessingMode| {
+        let mut c = components(mode);
+        c.pixels_go_to = WorkerType::Encode;
+        c
+    };
+    let detail_image_plan = || {
+        plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/high.png".to_string().into(),
+            detail: Some(ImageDetail::High),
+            uuid: None,
+            max_long_side_pixel: None,
+        }])
+    };
+
+    // Split EC connectors: detail-capable encoder A is on ECConnectorA while
+    // the prefill and incapable encoder B share ECConnectorB -> detail_dropped.
+    let split_epd = registry_with(vec![
+        epd_worker(
+            "grpc://127.0.0.1:9981",
+            WorkerType::Encode,
+            "ECConnectorA",
+            true,
+        ),
+        epd_worker(
+            "grpc://127.0.0.1:9982",
+            WorkerType::Encode,
+            "ECConnectorB",
+            false,
+        ),
+        epd_worker(
+            "grpc://127.0.0.1:9983",
+            WorkerType::Prefill,
+            "ECConnectorB",
+            false,
+        ),
+        epd_worker("grpc://127.0.0.1:9984", WorkerType::Decode, "", false),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &epd_components(mode),
+                &split_epd,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("split-connector EPD falls back to detail_dropped");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(
+            !plan_has_detail(&p),
+            "mode={mode:?}: detail must be dropped when capable encoder cannot feed prefill"
+        );
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_dropped""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+
+    // Matching EC connector: detail-capable encoder A shares ECConnectorB with
+    // the prefill alongside incapable encoder B -> detail_steered.
+    let matching_epd = registry_with(vec![
+        epd_worker(
+            "grpc://127.0.0.1:9985",
+            WorkerType::Encode,
+            "ECConnectorB",
+            true,
+        ),
+        epd_worker(
+            "grpc://127.0.0.1:9986",
+            WorkerType::Encode,
+            "ECConnectorB",
+            false,
+        ),
+        epd_worker(
+            "grpc://127.0.0.1:9987",
+            WorkerType::Prefill,
+            "ECConnectorB",
+            false,
+        ),
+        epd_worker("grpc://127.0.0.1:9988", WorkerType::Decode, "", false),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &epd_components(mode),
+                &matching_epd,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("matching-connector EPD preserves detail");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(plan_has_detail(&p), "mode={mode:?}: detail preserved");
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_steered""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+
+    // A detail-capable Push encoder with `supports_vision="false"` cannot serve
+    // images; when another vision-capable encoder on the same EC connector
+    // lacks `mm_item_detail`, both `Auto` and `Worker` fall back to
+    // `detail_dropped` so the vision-capable encoder serves the request.
+    let no_vision_detail_encoder: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9989")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .label("kv_connector", NIXL_CONNECTOR)
+            .label("supports_ec_transfer", "true")
+            .label("ec_connector", "ECConnectorB")
+            .label("ec_role", "ec_producer")
+            .label(MM_PROCESSOR_LABEL, GATEWAY_PIPELINE_PROCESSOR)
+            .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data")
+            .label(MM_ITEM_HINTS_LABEL, "true")
+            .label(MM_ITEM_DETAIL_LABEL, "true")
+            .label(SUPPORTS_VISION_LABEL, "false")
+            .build(),
+    );
+    let vision_split_epd = registry_with(vec![
+        no_vision_detail_encoder,
+        epd_worker(
+            "grpc://127.0.0.1:9990",
+            WorkerType::Encode,
+            "ECConnectorB",
+            false,
+        ),
+        epd_worker(
+            "grpc://127.0.0.1:9991",
+            WorkerType::Prefill,
+            "ECConnectorB",
+            false,
+        ),
+        epd_worker("grpc://127.0.0.1:9992", WorkerType::Decode, "", false),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut p = detail_image_plan();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let resolved = metrics::with_local_recorder(&recorder, || {
+            resolve_mm_processing_for(
+                &epd_components(mode),
+                &vision_split_epd,
+                MODEL,
+                &mut p,
+                &worker_only,
+                false,
+            )
+        })
+        .expect("language-model-only detail encoder falls back to detail_dropped");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(
+            !plan_has_detail(&p),
+            "mode={mode:?}: language-model-only detail encoder must not preserve detail"
+        );
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("smg_mm_processing_total{")
+                    && line.contains(r#"mode="worker""#)
+                    && line.contains(r#"reason="detail_dropped""#)),
+            "mode={mode:?}: {rendered}"
+        );
+    }
+
+    // On a Regular router (`pixels_go_to = WorkerType::Regular`), a registered
+    // Push+detail Encode worker must not trick `Auto`'s uniform check into
+    // keeping `detail` when the Regular worker is `inprocess`: it falls back
+    // to `detail_dropped`, whereas a detail-capable Regular worker keeps
+    // `detail` (`detail_steered`).
+    let regular_with_stray_push_encoder = registry_with(vec![
+        epd_worker(
+            "grpc://127.0.0.1:9993",
+            WorkerType::Encode,
+            "ECConnectorB",
+            true,
+        ),
+        capable("grpc://127.0.0.1:9994"),
+    ]);
+    let mut p = detail_image_plan();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let resolved = metrics::with_local_recorder(&recorder, || {
+        resolve_mm_processing_for(
+            &components(MmProcessingMode::Auto),
+            &regular_with_stray_push_encoder,
+            MODEL,
+            &mut p,
+            &worker_only,
+            false,
+        )
+    })
+    .expect("Regular router ignores Push encoder and drops detail for inprocess Regular worker");
+    assert_eq!(resolved, MmProcessing::Worker);
+    assert!(!plan_has_detail(&p));
+    let rendered = handle.render();
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line.starts_with("smg_mm_processing_total{")
+                && line.contains(r#"mode="worker""#)
+                && line.contains(r#"reason="detail_dropped""#)),
+        "{rendered}"
+    );
+
+    let regular_capable_with_stray_push_encoder = registry_with(vec![
+        epd_worker(
+            "grpc://127.0.0.1:9995",
+            WorkerType::Encode,
+            "ECConnectorB",
+            true,
+        ),
+        applies_hints_and_detail("grpc://127.0.0.1:9996"),
+    ]);
+    let mut p = detail_image_plan();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let resolved = metrics::with_local_recorder(&recorder, || {
+        resolve_mm_processing_for(
+            &components(MmProcessingMode::Auto),
+            &regular_capable_with_stray_push_encoder,
+            MODEL,
+            &mut p,
+            &worker_only,
+            false,
+        )
+    })
+    .expect("Regular router preserves detail when Regular worker supports mm_item_detail");
+    assert_eq!(resolved, MmProcessing::Worker);
+    assert!(plan_has_detail(&p));
+    let rendered = handle.render();
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line.starts_with("smg_mm_processing_total{")
+                && line.contains(r#"mode="worker""#)
+                && line.contains(r#"reason="detail_steered""#)),
+        "{rendered}"
+    );
+}
+
 /// For families whose spec resizes media by `detail`, a video or image with
-/// non-default `detail` (`low` / `high`) stays on the router pipeline for
-/// ordinary workers in both `auto` and `worker` modes (whether or not sizing
-/// hints like `fps` are present), while forwarding to SGLang `PreparedInput`
-/// encode pools that carry `ImageOption.detail`. Models without a spec
-/// (`worker_only`) and non-resizing families ignore `detail` and keep
-/// forwarding to capable workers; mixed encode pools retain forwarding for
-/// requests without `detail`.
+/// non-default `detail` (`low` / `high`) stays on the router pipeline
+/// (`detail_fallback`) for workers lacking `mm_item_detail` in both `auto` and
+/// `worker` modes (whether or not sizing hints like `fps` are present), while
+/// forwarding to vLLM workers advertising `mm_item_detail` or SGLang
+/// `PreparedInput` encode pools that carry `ImageOption.detail`. Models
+/// without a spec (`worker_only`) and non-resizing families clear unsupported
+/// `detail` and keep forwarding to capable workers; mixed encode pools retain
+/// forwarding for requests without `detail`.
 #[test]
 fn non_default_image_and_video_detail_respects_worker_transport_capability() {
     let non_resizing = image_and_video_placeholders();
@@ -1306,6 +2214,10 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
     let vllm_fleet = registry_with(vec![
         applies_hints("grpc://127.0.0.1:9940"),
         applies_hints("grpc://127.0.0.1:9941"),
+    ]);
+    let vllm_detail_fleet = registry_with(vec![
+        applies_hints_and_detail("grpc://127.0.0.1:9938"),
+        applies_hints_and_detail("grpc://127.0.0.1:9939"),
     ]);
     let sglang_encode: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://127.0.0.1:9942")
@@ -1328,8 +2240,23 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
             .label("supports_ec_transfer", "true")
             .build(),
     );
-    let sglang_epd_fleet = registry_with(vec![Arc::clone(&sglang_encode)]);
+    let sglang_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9949")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .label(MM_PROCESSOR_LABEL, "smg")
+            .build(),
+    );
+    let sglang_epd_fleet = registry_with(vec![Arc::clone(&sglang_encode), sglang_prefill]);
     let mixed_epd_fleet = registry_with(vec![sglang_encode, vllm_push_encode]);
+    let epd_components = |mode| {
+        let mut comp = components(mode);
+        comp.pixels_go_to = WorkerType::Encode;
+        comp
+    };
 
     let video = |detail, fps| {
         plan(vec![MediaContentPart::VideoUrl {
@@ -1351,9 +2278,10 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
 
     for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
         let comp = components(mode);
-        // Ordinary vLLM workers have no `MediaRef.detail` field yet: for a
-        // detail-resizing spec, non-default detail on video (with or without
-        // fps) or image must stay on router.
+        let epd_comp = epd_components(mode);
+        // Workers without `mm_item_detail`: for a detail-resizing spec,
+        // non-default detail on video (with or without fps) or image must stay
+        // on router.
         for (p, expected) in [
             (
                 video(Some(ImageDetail::High), Some(2.0)),
@@ -1371,6 +2299,33 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
                 "vllm resizing mode={mode:?}"
             );
         }
+        // vLLM workers advertising `mm_item_detail` forward unhinted image and
+        // video detail in both `auto` and `worker` modes (and hinted video
+        // detail in `worker` mode).
+        for p in [
+            video(Some(ImageDetail::Low), None),
+            video(Some(ImageDetail::High), None),
+            image(Some(ImageDetail::High)),
+        ] {
+            let mut p = p;
+            assert_eq!(
+                resolve_mm_processing_for(
+                    &comp,
+                    &vllm_detail_fleet,
+                    MODEL,
+                    &mut p,
+                    &resizing,
+                    false
+                )
+                .ok(),
+                Some(MmProcessing::Worker),
+                "vllm detail fleet mode={mode:?}"
+            );
+            assert!(
+                plan_has_detail(&p),
+                "vllm detail fleet mode={mode:?} must preserve detail"
+            );
+        }
         // SGLang Managed EPD (`PreparedInput`) carries `ImageOption.detail` for
         // unhinted images and videos in both `auto` and `worker` modes.
         for p in [
@@ -1379,26 +2334,31 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
             image(Some(ImageDetail::High)),
         ] {
             assert_eq!(
-                resolve_mm_processing(&comp, &sglang_epd_fleet, MODEL, &p, &resizing).ok(),
+                resolve_mm_processing(&epd_comp, &sglang_epd_fleet, MODEL, &p, &resizing).ok(),
                 Some(MmProcessing::Worker),
                 "sglang epd mode={mode:?}"
             );
         }
         // Models without a spec (`worker_only`) and non-resizing specs ignore
         // `detail` on the router and must keep forwarding to capable workers
-        // rather than refusing or falling back.
+        // rather than refusing or falling back, clearing unsupported `detail`
+        // so the wire does not trigger a worker refusal.
         for (label, ph) in [
             ("worker_only", &worker_only),
             ("non_resizing", &non_resizing),
         ] {
-            for p in [
+            for mut p in [
                 image(Some(ImageDetail::High)),
                 video(Some(ImageDetail::High), None),
             ] {
                 assert_eq!(
-                    resolve_mm_processing(&comp, &vllm_fleet, MODEL, &p, ph),
+                    resolve_mm_processing_for(&comp, &vllm_fleet, MODEL, &mut p, ph, false),
                     Ok(MmProcessing::Worker),
                     "{label} mode={mode:?}"
+                );
+                assert!(
+                    !plan_has_detail(&p),
+                    "{label} mode={mode:?} must clear detail when forwarding to non-detail fleet"
                 );
             }
         }
@@ -1408,17 +2368,24 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
     // forwarding requests without `detail` under `auto`, while falling back to
     // the router when a resizing spec requires `detail` on every encoder.
     let auto = components(MmProcessingMode::Auto);
+    let auto_epd = epd_components(MmProcessingMode::Auto);
     assert_eq!(
-        resolve_mm_processing(&auto, &mixed_epd_fleet, MODEL, &image(None), &worker_only),
+        resolve_mm_processing(
+            &auto_epd,
+            &mixed_epd_fleet,
+            MODEL,
+            &image(None),
+            &worker_only
+        ),
         Ok(MmProcessing::Worker)
     );
     assert_eq!(
-        resolve_mm_processing(&auto, &mixed_epd_fleet, MODEL, &image(None), &resizing),
+        resolve_mm_processing(&auto_epd, &mixed_epd_fleet, MODEL, &image(None), &resizing),
         Ok(MmProcessing::Worker)
     );
     assert_eq!(
         resolve_mm_processing(
-            &auto,
+            &auto_epd,
             &mixed_epd_fleet,
             MODEL,
             &image(Some(ImageDetail::High)),
@@ -1483,6 +2450,207 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
                 && line.contains(r#"mode="router""#)
                 && line.contains(r#"reason="auto_mixed""#)),
         "mixed fleet metrics:\n{rendered}"
+    );
+}
+
+/// On a vLLM EPD router (`pixels_go_to == WorkerType::Encode`), a
+/// pipeline-pinned family (`worker_expandable = false`) whose Push encoders
+/// run `mm_processor=smg` (`mm_item_hints` / `mm_item_detail`) and whose
+/// EC-consumer prefill advertises `mm_processor=inprocess` judges the encode
+/// workers consistently in both `fleet_applies_media_hints` and
+/// `fleet_runs_gateway_pipeline`: unhinted, hinted, and detail requests forward
+/// cleanly (even when the prefill advertises `inprocess` or carries no
+/// `mm_processor` label) instead of failing with `ModelNotOptedIn` or falling
+/// back to the router. When an encoder itself runs `inprocess`, hinted/detail
+/// requests fall back to the router and unhinted requests fall back under
+/// `auto` or return `ModelNotOptedIn` under `worker`.
+#[test]
+fn vllm_epd_pipeline_pinned_fleet_judges_encode_workers_consistently() {
+    let mut pipeline_pinned_resizing = PlaceholderTokens::default();
+    pipeline_pinned_resizing.insert(Modality::Image, "<|image_pad|>".to_string());
+    pipeline_pinned_resizing.set_worker_expandable(Modality::Image, false);
+    pipeline_pinned_resizing.set_resizes_source_images(true);
+
+    let smg_push_encoder: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9951")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .label("supports_ec_transfer", "true")
+            .label(MM_PROCESSOR_LABEL, GATEWAY_PIPELINE_PROCESSOR)
+            .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data")
+            .label(MM_ITEM_HINTS_LABEL, "true")
+            .label(MM_ITEM_DETAIL_LABEL, "true")
+            .build(),
+    );
+    let inprocess_push_encoder: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9952")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .label("supports_ec_transfer", "true")
+            .label(MM_PROCESSOR_LABEL, "inprocess")
+            .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data")
+            .build(),
+    );
+    let inprocess_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9953")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .label(MM_PROCESSOR_LABEL, "inprocess")
+            .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data")
+            .build(),
+    );
+    let unlabeled_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9954")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .build(),
+    );
+
+    let smg_epd_with_inprocess_prefill = registry_with(vec![
+        Arc::clone(&smg_push_encoder),
+        Arc::clone(&inprocess_prefill),
+    ]);
+    let smg_epd_with_unlabeled_prefill = registry_with(vec![smg_push_encoder, unlabeled_prefill]);
+    let inprocess_epd = registry_with(vec![inprocess_push_encoder, inprocess_prefill]);
+
+    let epd_components = |mode| {
+        let mut comp = components(mode);
+        comp.pixels_go_to = WorkerType::Encode;
+        comp
+    };
+    let unhinted = plan(vec![MediaContentPart::ImageUrl {
+        url: "https://a/1.png".to_string().into(),
+        detail: None,
+        uuid: None,
+        max_long_side_pixel: None,
+    }]);
+    let hinted = plan(vec![MediaContentPart::ImageUrl {
+        url: "https://a/1.png".to_string().into(),
+        detail: None,
+        uuid: None,
+        max_long_side_pixel: Some(504),
+    }]);
+    let detailed = plan(vec![MediaContentPart::ImageUrl {
+        url: "https://a/1.png".to_string().into(),
+        detail: Some(ImageDetail::High),
+        uuid: None,
+        max_long_side_pixel: None,
+    }]);
+
+    // Worker mode: SMG encoder forwards unhinted, hinted, and detail-only plans
+    // regardless of whether the prefill runs `inprocess` or has no `mm_processor`.
+    let worker_epd = epd_components(MmProcessingMode::Worker);
+    let auto_epd = epd_components(MmProcessingMode::Auto);
+    for fleet in [
+        &smg_epd_with_inprocess_prefill,
+        &smg_epd_with_unlabeled_prefill,
+    ] {
+        assert_eq!(
+            resolve_mm_processing(
+                &worker_epd,
+                fleet,
+                MODEL,
+                &unhinted,
+                &pipeline_pinned_resizing,
+            ),
+            Ok(MmProcessing::Worker)
+        );
+        assert_eq!(
+            resolve_mm_processing(
+                &auto_epd,
+                fleet,
+                MODEL,
+                &unhinted,
+                &pipeline_pinned_resizing,
+            ),
+            Ok(MmProcessing::Worker)
+        );
+        assert_eq!(
+            resolve_mm_processing(
+                &worker_epd,
+                fleet,
+                MODEL,
+                &hinted,
+                &pipeline_pinned_resizing,
+            ),
+            Ok(MmProcessing::Worker)
+        );
+        assert_eq!(
+            resolve_mm_processing(
+                &worker_epd,
+                fleet,
+                MODEL,
+                &detailed,
+                &pipeline_pinned_resizing,
+            ),
+            Ok(MmProcessing::Worker)
+        );
+        // Auto mode: detail-only plan also forwards via auto_pipeline.
+        assert_eq!(
+            resolve_mm_processing(
+                &auto_epd,
+                fleet,
+                MODEL,
+                &detailed,
+                &pipeline_pinned_resizing,
+            ),
+            Ok(MmProcessing::Worker)
+        );
+    }
+    // When the encoder itself runs `inprocess`, unhinted plans fall back to the
+    // router under `auto` and return ModelNotOptedIn under `worker`, while
+    // hinted and detail plans fall back to router preprocessing.
+    assert_eq!(
+        resolve_mm_processing(
+            &auto_epd,
+            &inprocess_epd,
+            MODEL,
+            &unhinted,
+            &pipeline_pinned_resizing,
+        ),
+        Ok(MmProcessing::Router)
+    );
+    assert_eq!(
+        resolve_mm_processing(
+            &worker_epd,
+            &inprocess_epd,
+            MODEL,
+            &unhinted,
+            &pipeline_pinned_resizing,
+        ),
+        Err(MmRefsError::ModelNotOptedIn(Modality::Image))
+    );
+    assert_eq!(
+        resolve_mm_processing(
+            &worker_epd,
+            &inprocess_epd,
+            MODEL,
+            &hinted,
+            &pipeline_pinned_resizing,
+        ),
+        Ok(MmProcessing::Router)
+    );
+    assert_eq!(
+        resolve_mm_processing(
+            &worker_epd,
+            &inprocess_epd,
+            MODEL,
+            &detailed,
+            &pipeline_pinned_resizing,
+        ),
+        Ok(MmProcessing::Router)
     );
 }
 
@@ -2102,9 +3270,9 @@ fn hint_detection_builds_no_data_url() {
     ]);
     // Warm the one-time caches on the path (the env-read byte caps) so
     // the counter measures the per-request cost alone.
-    assert_eq!(plan_carries_hints(&plan), Ok(false));
+    assert_eq!(plan_carries_hints(&plan), Ok(PlanHints::default()));
     let bytes = bytes_allocated_during(|| {
-        assert_eq!(plan_carries_hints(&plan), Ok(false));
+        assert_eq!(plan_carries_hints(&plan), Ok(PlanHints::default()));
     });
     assert_eq!(bytes, 0, "detection allocated {bytes} bytes");
 }

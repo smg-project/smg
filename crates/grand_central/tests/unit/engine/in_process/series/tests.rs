@@ -30,14 +30,14 @@ const EARLIER: &str = "# TYPE an_earlier_family counter\nan_earlier_family 1\n";
 
 /// The engine of the stock round-robin document under a host that states
 /// each request's priority band. Where `admitting` says so its one binding
-/// names the admission `batch`: on, under `log-only`, holding every band
-/// under zero by one line, two sends a worker.
+/// names the admission `batch`: on, under `count-only`, holding every band
+/// under zero by one load limit, two sends a worker.
 fn engine(admitting: bool) -> &'static InProcess {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     if admitting {
         let written = json!({
             "enabled": true,
-            "lines": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
+            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
             "queue_timeout_ms": 1000,
             "queue_size": 8,
             "retry_after_s": { "min": 1, "max": 2 },
@@ -56,14 +56,14 @@ fn engine(admitting: bool) -> &'static InProcess {
 /// The stock round-robin document under the generation `number`, as a
 /// host validates it that states each request's priority band and holds
 /// requests. Its one binding names the admission `batch`: on, under
-/// `mode`, holding every band under zero by one line, one send a worker,
+/// `mode`, holding every band under zero by one load limit, one send a worker,
 /// and at most eight tickets.
 fn admitted_under(number: u64, mode: &str) -> AppliedSpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let written = json!({
         "enabled": true,
         "mode": mode,
-        "lines": [{ "used": { "sent.requests": 1 }, "capacity": 1 }],
+        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 1 }],
         "queue_timeout_ms": 1000,
         "queue_size": 8,
         "retry_after_s": { "min": 1, "max": 2 },
@@ -107,7 +107,7 @@ fn a_page_is_left_as_it_was_with_no_admission_on() {
 
 /// An admission that is on shows its rows from the first page, ahead of
 /// any request: the counts of each band it holds, at zero, and the three
-/// families of its tickets, at zero. No model was asked yet, so no line
+/// families of its tickets, at zero. No model was asked yet, so no load limit
 /// is shown, and the page gains four families.
 #[test]
 fn an_admission_that_is_on_shows_its_rows_ahead_of_any_request() {
@@ -122,13 +122,13 @@ fn an_admission_that_is_on_shows_its_rows_ahead_of_any_request() {
         assert_eq!(times(&told, row), 1, "{row}: {told}");
     }
     assert_eq!(told.matches("# TYPE ").count(), 4, "{told}");
-    assert!(!told.contains("smg_policy_admission_line_"), "{told}");
+    assert!(!told.contains("smg_policy_admission_load_limit_"), "{told}");
 }
 
 /// What the engine counted is what its page shows. Behind one request of
 /// a held band that was sent, the band's count of the requests that
-/// passed reads one, and the line of the request's model shows its use
-/// over the limit of its two workers, and those workers. The page holds
+/// passed reads one, and the load limit of the request's model shows its use
+/// over the ceiling of its two workers, and those workers. The page holds
 /// the six families.
 #[test]
 fn a_page_shows_what_the_engine_counted() {
@@ -142,11 +142,11 @@ fn a_page_shows_what_the_engine_counted() {
     let mut placement = engine.place(&request).expect("a placement");
     placement.sent(Side::Single);
     let told = appended(engine);
-    let labels = format!(r#"{{admission="batch",model="{MODEL}",line="0"}}"#);
+    let labels = format!(r#"{{admission="batch",model="{MODEL}",load_limit="0"}}"#);
     for row in [
         r#"smg_policy_admission_requests_total{admission="batch",band="-100",result="passed"} 1"#,
-        &format!("smg_policy_admission_line_use_ratio{labels} 0.25"),
-        &format!("smg_policy_admission_line_workers{labels} 2"),
+        &format!("smg_policy_admission_load_limit_use_ratio{labels} 0.25"),
+        &format!("smg_policy_admission_load_limit_workers{labels} 2"),
     ] {
         assert_eq!(times(&told, row), 1, "{row}: {told}");
     }
@@ -164,7 +164,7 @@ fn a_page_shows_what_the_engine_counted() {
 #[tokio::test]
 async fn a_page_shows_the_tickets_of_an_admission_that_holds_requests() {
     let engine = holding();
-    // Two workers of one send each: the line's limit is two.
+    // Two workers of one send each: the load limit's ceiling is two.
     let list: Arc<[Arc<dyn Worker>]> = (0..2).map(|at| ready_worker(&url(at), MODEL)).collect();
     let members = PublishedList::new(list);
     let place = |ticket: Option<Ticket>| {
@@ -179,7 +179,7 @@ async fn a_page_shows_the_tickets_of_an_admission_that_holds_requests() {
     let held = |_| {
         let waits = place(None).map(|_| ());
         let Err(Unplaced::Held(ticket)) = waits else {
-            panic!("the line is full: {waits:?}");
+            panic!("the load limit is full: {waits:?}");
         };
         ticket
     };
@@ -225,7 +225,7 @@ async fn a_page_shows_the_tickets_of_an_admission_that_holds_requests() {
     drop(placed);
 }
 
-/// A spec that turns an admission from `enforce` to `log-only` ends its
+/// A spec that turns an admission from `enforce` to `count-only` ends its
 /// hold: the ticket it held gets its turn at the push. The name keeps its
 /// counts, so the page of the later spec shows that ticket as a `turn`
 /// with its wait, and none held. The requests' rows are the later mode's.
@@ -247,7 +247,7 @@ fn a_push_to_log_only_shows_the_ticket_it_frees_as_a_turn() {
     let held = r#"smg_policy_admission_held{admission="batch"}"#;
     assert_eq!(times(&appended(engine), &format!("{held} 1")), 1);
 
-    let logged = admitted_under(2, "log-only");
+    let logged = admitted_under(2, "count-only");
     engine.apply(logged).expect("a number above the standing");
     let told = appended(engine);
     let labels = r#"{admission="batch",band="-100","#;

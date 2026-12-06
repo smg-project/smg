@@ -1,0 +1,108 @@
+# What works where
+
+This page is for an operator who gets a refusal that says "not in this build", and wants to know where the feature does run.
+It sets each feature of a [policy spec](policy-spec.md) against the four programs that run one.
+[The glossary](glossary.md) explains the terms this page uses.
+
+## The four programs
+
+A *controller* is Grand Central's standalone service: the `smg-grand-central` program, which gateways ask for decisions.
+
+| Program | What it is |
+|---|---|
+| Gateway alone | An SMG gateway with `--grand-central on` and no controller. |
+| Gateway under a controller | An SMG gateway that asks a controller, with `--grand-central-address`. |
+| Controller | The standalone `smg-grand-central` program. |
+| Library | A Rust program that links the crate, built with its `in-process` Cargo feature. |
+
+The *validator* checks a spec before a program runs it.
+A library program gives the validator a *stage catalog*: the list of stages the program offers.
+The catalog also declares what the program supports, by one call for each ability.
+The Library column gives the call that a feature needs: without it, the validator refuses the field as not in this build.
+[What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) describes each call.
+
+## What a cell says
+
+**Yes** means that the program runs the feature.
+In the two gateway columns, it also means that one of the gateway's own tests runs the feature there.
+**Not yet proved** means that the program accepts the feature, and that none of the gateway's tests runs it there yet.
+**No** means that the program refuses the feature, or that the feature is not built there.
+Any other cell says in a few words what the program does in that case.
+
+## Spec features
+
+A binding has one of three [plans](policy-spec.md#plans): `single`, `pd-pair` for a prefill-decode pair, or `epd` for an encode request.
+A *match on the request* is a binding's match on a prompt size, a header, a tenant or a priority.
+A match on an estimate of the prompt's uncached tokens has a row of its own: no row that names a match on the request speaks of it.
+
+| Feature | Gateway alone | Gateway under a controller | Controller | Library |
+|---|---|---|---|---|
+| [Profiles](policy-spec.md#profiles), [bindings](policy-spec.md#bindings), [presets](presets.md), [`view`](policy-spec.md#the-view), [`index`](policy-spec.md#index) | Yes | Yes | Yes | Yes |
+| [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band) | Yes | Yes | Yes | `stating_tenants` |
+| `match.priority` | Yes | Yes over gRPC, on a `single` and on a `pd-pair` binding. Over HTTP: not yet proved | Yes | `stating_priorities` |
+| A tenant's highest band, [`tenants`](policy-spec.md#tenants) | Not yet proved | Not yet proved | Yes | `stating_tenants` and `stating_priorities` |
+| [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) | Yes, on a `single` binding, beside `override: allowed` too, and on a `pd-pair` binding over gRPC. Not yet proved: a `pd-pair` binding over HTTP or beside `override: allowed`, and an `epd` binding. | No | No | `asking_by_placing_calls` |
+| [`match.labels`](policy-spec.md#the-workers-labels) | Yes | Yes | Yes | `holding_labels` |
+| [`override: allowed`](policy-spec.md#a-request-that-names-its-profile) | Yes | Yes | Yes | `naming_profiles` |
+| [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues) | Yes | Yes | Yes: it uses the id that a gateway issued | `issuing_session_ids` |
+| A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
+| A `routing_key` on a `pd-pair` or `epd` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
+| A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant or a header. Not yet proved by a prompt size or a priority | Yes | Yes |
+| A [shadow](policy-spec.md#a-shadow-profile) | Yes | Yes over gRPC, on a `single` binding and each side of a `pd-pair` or `epd` binding at the pair's first decision. A later decode's shadow, and HTTP: not yet proved | Yes | Yes |
+| A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Yes by `tenants`, over gRPC. By `percent` or by a header: not yet proved | Yes | Yes |
+| A canary by `tenants` | Yes | Yes over gRPC, on a `single`, a `pd-pair` and an `epd` binding. Over HTTP: not yet proved | Yes | `stating_tenants` |
+| A canary on a `pd-pair` or `epd` binding | Yes | Yes by `tenants`, over gRPC, at the pair's first decision. A later decode, an encode side's own canary profile, `percent` and a header: not yet proved | Yes | `following_first_decisions` |
+| A canary profile whose hash ring differs from its binding's profile: in its form, in `prefix_tokens`, or in having one at all | Yes, on a `single` binding in a spec with no match on the request | No | No | Yes, on a `single` binding in a spec with no match on the request, unless the program hands the engine its own ring and builds its requests itself |
+| An [admission](policy-spec.md#admissions) under `count-only` | Yes | Yes | Yes | Yes |
+| An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
+| A band's own queue in an admission's hold, [`bands`](policy-spec.md#admissions) | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
+| An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
+| An admission's load limit of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Yes. A request counts whole under a profile that names no holders, and less what its worker holds under one that names them | Not yet proved | Yes, by the controller's own index of cache events | Yes |
+| A rate limit, `count-only` or `enforce` | Yes | Yes under `enforce`. Under `count-only`: yes over gRPC, by admission. Over HTTP and by tenant: not yet proved | Yes | Yes |
+| A rate limit's [budget for one kind of token](rate-limit-tenants.md#a-budget-for-one-kind-of-token) | Not yet proved. A route that reads no cached part counts a whole prompt as uncached | Not yet proved on a `single` binding. No on a `pd-pair` or an `epd` binding: the controller refuses the spec | Yes on a `single` binding. No on a `pd-pair` or an `epd` binding: it refuses the spec | Yes |
+| A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
+| An [audit](guarantees.md#an-audit) of a whole spec | No | The controller runs it | Yes | No |
+| A spec change without a restart | No | Yes: the controller pushes its spec | Yes | Yes, by `InProcess::apply` |
+
+A gateway, alone or under a controller, also refuses two things as not in this build:
+
+- `issue_session_id` where the id would return under `x-request-id`: the gateway writes its own id of the request under that header.
+- `shadow: NAME` on a binding whose `match.phase` list leaves `single` out: the gateway would never run that shadow.
+
+A gateway's start refuses some more specs for what its own settings are: [What the start refuses](run-in-the-gateway.md#what-the-start-refuses) lists them.
+
+## Requests and workers
+
+| Request or worker | Gateway alone | Gateway under a controller | Controller | Library |
+|---|---|---|---|---|
+| An [encode request](policy-spec.md#encode-with-a-pair) with an item, where the request names its worker by a number | Yes | The gateway decides it itself | No | Yes |
+| A pair's decode picked after its prefill, `decode: after-prefill` | Yes, over HTTP and over gRPC | Yes, over HTTP and over gRPC | Yes | Yes, by `constraints.decode_later` |
+| A gRPC worker over TLS | No: the channel is clear text | No: the channel is clear text | No: the channel is clear text | The program connects to its own workers |
+| A worker reached over ZMQ | Yes | No | No | The program connects to its own workers |
+
+## Not built in any program
+
+- A canary on an `epd` binding, in a spec with a match on the request.
+- Under the `epd` plan, a load limit of the encode pool that reads the tally of sends: a `sent.` name.
+- A plugin without code of your own: neither the gateway nor the controller loads one from a list.
+- A prefill-decode gateway with the `manual` policy on one side, where `--routing-key-override` places the other side.
+- An `overload` block chosen by the request.
+  This one is not planned.
+
+## Not built under a controller
+
+- A rate limit that counts a response's tokens, where the controller decides a prefill-decode pair or an encode request: it charges the prompt alone.
+  The controller counts them for a single request, and a gateway or a library program for its own decisions.
+  [The design's counter](rate-limit.md#the-counter) has the exceptions.
+- A rate limit's budget for one kind of token, for a prefill-decode pair or an encode request.
+  The controller refuses a spec that sets one in an admission that is on and that a `pd-pair` or an `epd` binding names.
+  A gateway alone or a library program runs it.
+- A gateway that presents a certificate of its own to the controller, or a client certificate to a worker.
+- HTTP/2 over clear text to a worker the controller told the gateway about, even under `--upstream-http2`.
+  The exception is a worker that the controller's [discovery](service.md#worker-discovery) found at an `http://` address.
+- A worker's count of failed health probes, kept when another controller replica becomes the leader.
+- A dry run of an audit.
+- A request to the controller that carries its prompt as raw text.
+  The controller answers it `Busy`, and an SMG gateway sends hashes of the prompt in its place.
+
+[The whole list](../REFERENCE.md#what-is-not-built-yet) describes each case in full, with what refuses it and where it runs.

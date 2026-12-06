@@ -129,21 +129,19 @@ async fn silent(stream: &mut Streaming<proto::WorkerEvent>) {
 
 /// A checked worker nobody dials: it stays pending.
 fn spec(url: &str, model: &str) -> proto::WorkerSpec {
-    proto::WorkerSpec {
-        url: url.to_owned(),
-        wire: proto::WireMode::Grpc as i32,
-        role: proto::Role::Single as i32,
-        models: vec![model.to_owned()],
-        ..Default::default()
-    }
+    let mut worker_spec = proto::WorkerSpec::default();
+    url.clone_into(&mut worker_spec.url);
+    worker_spec.wire = proto::WireMode::Grpc as i32;
+    worker_spec.role = proto::Role::Single as i32;
+    worker_spec.models = vec![model.to_owned()];
+    worker_spec
 }
 
 fn add(spec: proto::WorkerSpec) -> Request<proto::RegisterWorkerRequest> {
-    let request = proto::RegisterWorkerRequest {
-        spec: Some(spec),
-        mode: Mode::Add as i32,
-        wait_ready: false,
-    };
+    let mut request = proto::RegisterWorkerRequest::default();
+    request.spec = Some(spec);
+    request.mode = Mode::Add as i32;
+    request.wait_ready = false;
     stated("operator-a", request)
 }
 
@@ -158,11 +156,10 @@ fn row_of(event: &proto::WorkerEvent) -> proto::WorkerRow {
 
 /// A watch that starts after `seq` under `term`.
 fn after(seq: u64, term: u64) -> proto::WatchWorkersRequest {
-    proto::WatchWorkersRequest {
-        resume_seq: seq,
-        resume_term: term,
-        ..Default::default()
-    }
+    let mut watch_workers_request = proto::WatchWorkersRequest::default();
+    watch_workers_request.resume_seq = seq;
+    watch_workers_request.resume_term = term;
+    watch_workers_request
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -218,9 +215,11 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     let page = next(&mut first).await;
     assert_eq!(
         page.event,
-        Some(Event::Snapshot(proto::WorkerSnapshot {
-            workers: Vec::new(),
-            last: true,
+        Some(Event::Snapshot({
+            let mut worker_snapshot = proto::WorkerSnapshot::default();
+            worker_snapshot.workers = Vec::new();
+            worker_snapshot.last = true;
+            worker_snapshot
         }))
     );
     assert_eq!((page.term, page.membership_epoch), (term, 0));
@@ -284,10 +283,8 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     }
     let other_row = row_of(&answer);
     told.push(answer);
-    let only = proto::WatchWorkersRequest {
-        models: vec!["model-b".to_owned()],
-        ..Default::default()
-    };
+    let mut only = proto::WatchWorkersRequest::default();
+    only.models = vec!["model-b".to_owned()];
     let mut narrow = opened(&mut gateway, "gateway-a", only).await;
     let page = next(&mut narrow).await;
     let Some(Event::Snapshot(page)) = page.event else {
@@ -305,11 +302,10 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     // It is told the events of those rows alone: the drain of a worker of
     // another model passes it by.
     let drain = |row: &proto::WorkerRow| {
-        let request = proto::DeregisterWorkerRequest {
-            worker_id: row.id,
-            revision: row.revision,
-            drain: true,
-        };
+        let mut request = proto::DeregisterWorkerRequest::default();
+        request.worker_id = row.id;
+        request.revision = row.revision;
+        request.drain = true;
         stated("operator-a", request)
     };
     let passed = operator
@@ -324,11 +320,13 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         .into_inner();
     assert_eq!(
         mine.event,
-        Some(Event::Status(proto::StatusChanged {
-            worker_id: other_row.id,
-            old: proto::WorkerStatus::Pending as i32,
-            new: proto::WorkerStatus::Draining as i32,
-            health: proto::HealthFlag::Draining as u32,
+        Some(Event::Status({
+            let mut status_changed = proto::StatusChanged::default();
+            status_changed.worker_id = other_row.id;
+            status_changed.old = proto::WorkerStatus::Pending as i32;
+            status_changed.new = proto::WorkerStatus::Draining as i32;
+            status_changed.health = proto::HealthFlag::Draining as u32;
+            status_changed
         }))
     );
     assert_eq!(next(&mut narrow).await, mine);
@@ -341,11 +339,10 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     // The revision the registration gave guards the removal still (a status
     // change moves none), and the removal is told to every watch the row
     // was in.
-    let removal = proto::DeregisterWorkerRequest {
-        worker_id: other_row.id,
-        revision: other_row.revision,
-        drain: false,
-    };
+    let mut removal = proto::DeregisterWorkerRequest::default();
+    removal.worker_id = other_row.id;
+    removal.revision = other_row.revision;
+    removal.drain = false;
     let removed = operator
         .deregister_worker(stated("operator-a", removal))
         .await
@@ -394,10 +391,8 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     }
 
     // A request this build cannot serve is refused by its field's name.
-    let needs = proto::WatchWorkersRequest {
-        with_needs: true,
-        ..Default::default()
-    };
+    let mut needs = proto::WatchWorkersRequest::default();
+    needs.with_needs = true;
     for (request, field) in [(needs, "with_needs: "), (after(0, term), "resume_term: ")] {
         let refused = gateway
             .watch_workers(stated("gateway-a", request))
@@ -448,9 +443,11 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     let page = next(&mut stream).await;
     assert_eq!(
         page.event,
-        Some(Event::Snapshot(proto::WorkerSnapshot {
-            workers: Vec::new(),
-            last: true,
+        Some(Event::Snapshot({
+            let mut worker_snapshot = proto::WorkerSnapshot::default();
+            worker_snapshot.workers = Vec::new();
+            worker_snapshot.last = true;
+            worker_snapshot
         }))
     );
     assert_eq!(page.term, promoted.info.term);
@@ -461,9 +458,10 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     // told to start again: one word under no position, then the end.
     let mut operator = client(replicas[follower].control).await;
     let mut unchecked = spec("http://127.0.0.1:9/engine-unchecked", "model-a");
-    unchecked.health_policy = Some(proto::HealthPolicy {
-        disabled: true,
-        ..Default::default()
+    unchecked.health_policy = Some({
+        let mut health_policy = proto::HealthPolicy::default();
+        health_policy.disabled = true;
+        health_policy
     });
     operator
         .register_worker(add(unchecked))

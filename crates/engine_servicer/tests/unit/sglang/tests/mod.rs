@@ -3013,8 +3013,7 @@ async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
         .server
         .state
         .shared
-        .kv_relay
-        .clone()
+        .kv_relay()
         .expect("a relay for the publisher");
     relay_takes_the_first_two_batches(&mut publisher, &relay).await;
 
@@ -3053,8 +3052,7 @@ async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_
         .server
         .state
         .shared
-        .kv_relay
-        .clone()
+        .kv_relay()
         .expect("a relay for the publisher");
     replayed_from_the_publishers_start(&mut publisher, &mut router, &relay).await;
 
@@ -3337,8 +3335,7 @@ async fn every_rank_of_a_data_parallel_publisher_reaches_the_gateway() {
         .server
         .state
         .shared
-        .kv_relay
-        .clone()
+        .kv_relay()
         .expect("a relay for the publishers");
     // Each SUB connect is asynchronous: publish sequence 0 on both ranks
     // until the relay has taken both (repeats are duplicates).

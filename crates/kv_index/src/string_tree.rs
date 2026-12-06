@@ -317,6 +317,31 @@ struct Node {
     path_hash: AtomicU64,
 }
 
+/// Takes the children apart by a stack: the derived drop would recurse one
+/// frame per level, and a path is as deep as the texts inserted along it
+/// nest. Only the last owner of a child takes its children; a child another
+/// holder keeps leaves them to its own drop.
+impl Drop for Node {
+    fn drop(&mut self) {
+        fn take(children: &DashMap<char, NodeRef, CharHasherBuilder>, stack: &mut Vec<NodeRef>) {
+            children.retain(|_, child| {
+                stack.push(Arc::clone(child));
+                false
+            });
+        }
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = Vec::new();
+        take(&self.children, &mut stack);
+        while let Some(child) = stack.pop() {
+            if let Some(child) = Arc::into_inner(child) {
+                take(&child.children, &mut stack);
+            }
+        }
+    }
+}
+
 impl Node {
     /// Up to [`MATCHED_TENANTS_CAP`] tenants of this node, in map order.
     fn matched_tenants(&self) -> Vec<TenantId> {
@@ -1607,7 +1632,7 @@ impl Tree {
         }
 
         let mut nodes: Vec<(NodeRef, u64)> = Vec::new();
-        self.collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
+        Self::collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
 
         // Normal inserts attach a tenant to every ancestor, allowing the
         // pruned walk above to skip unrelated subtrees. Older snapshots and
@@ -1663,19 +1688,23 @@ impl Tree {
     /// child does not contain the tenant, none of its descendants can contain
     /// it either, so the entire unrelated subtree can be skipped.
     fn collect_tenant_nodes_pruned(
-        &self,
         node: &NodeRef,
         tenant_id: &TenantId,
         result: &mut Vec<(NodeRef, u64)>,
     ) {
-        for child in &node.children {
-            let child = child.value();
-            let Some(ts) = child.tenant_last_access_time.get(tenant_id) else {
-                continue;
-            };
-            result.push((Arc::clone(child), *ts));
-            drop(ts);
-            self.collect_tenant_nodes_pruned(child, tenant_id, result);
+        // A stack, not recursion: a path is as deep as the texts inserted
+        // along it nest, and a frame per level would overflow the thread.
+        let mut stack = vec![Arc::clone(node)];
+        while let Some(node) = stack.pop() {
+            for child in &node.children {
+                let child = child.value();
+                let Some(ts) = child.tenant_last_access_time.get(tenant_id) else {
+                    continue;
+                };
+                result.push((Arc::clone(child), *ts));
+                drop(ts);
+                stack.push(Arc::clone(child));
+            }
         }
     }
 
@@ -1757,15 +1786,23 @@ impl Tree {
         tenant_id: &TenantId,
         result: &mut Vec<(NodeRef, u64)>,
     ) {
-        // Skip root node as it should never be evicted
-        if !Arc::ptr_eq(node, &self.root) {
-            if let Some(ts) = node.tenant_last_access_time.get(tenant_id) {
-                result.push((Arc::clone(node), *ts));
+        // A stack, not recursion, as in `collect_tenant_nodes_pruned`.
+        let mut stack = vec![Arc::clone(node)];
+        while let Some(node) = stack.pop() {
+            // Skip root node as it should never be evicted
+            if !Arc::ptr_eq(&node, &self.root) {
+                if let Some(ts) = node.tenant_last_access_time.get(tenant_id) {
+                    result.push((Arc::clone(&node), *ts));
+                }
             }
-        }
-
-        for child in &node.children {
-            self.collect_tenant_nodes(child.value(), tenant_id, result);
+            let start = stack.len();
+            for child in &node.children {
+                stack.push(Arc::clone(child.value()));
+            }
+            // Popped in map order, as the recursion took them: the eviction
+            // by tenant sorts by time with a stable sort, so equal times keep
+            // this order.
+            stack[start..].reverse();
         }
     }
 

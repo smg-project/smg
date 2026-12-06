@@ -587,7 +587,7 @@ fn the_side_an_issue_replaced_is_read_under_its_place_and_key_while_its_issue_st
     // A side on worker 8 as it stands in `state`, issued by `issues` calls.
     let laid = |issues: u8, state: LeaseState| FiledDecode {
         issues,
-        ..FiledDecode::laid(side(8, state), None, false)
+        ..FiledDecode::laid(side(8, state), None, UNSAID)
     };
     let first = side(7, LeaseState::Chosen);
     let mut decodes = Decodes::default();

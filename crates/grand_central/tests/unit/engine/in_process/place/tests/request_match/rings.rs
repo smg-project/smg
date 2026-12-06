@@ -1,15 +1,18 @@
 //! The cases of a hash ring in a document one of whose bindings matches by
 //! a fact of the request. What makes a request states its heads' places on
-//! the ring its caller lends by the model's one profile that reads a ring,
-//! for every request of the model: the binding whose profile reads the
-//! ring walks it, and a request another binding takes reads none of the
-//! places. A shadow that reads the ring is lent it inside its own run. The
-//! ring's profile stands beside one that reads who holds a prompt.
+//! the ring its caller lends by the model's first profile that reads a
+//! ring, for every request of the model: a binding whose profile reads the
+//! ring walks it, and a request that a profile with no ring decides reads
+//! none of the places. A shadow that reads the ring is lent it inside its
+//! own run. A ring's profile stands beside one that reads who holds a
+//! prompt. The cases of two profiles that read a ring stand in
+//! `second_ring.rs`.
 //!
-//! The one profile may place by the routing key's own text. Its key is
+//! A ring's profile may place by the routing key's own text. Its key is
 //! the request's own binding's, in a host that keys a request by that
 //! binding, and what makes a request states that key's place on a lent
-//! ring.
+//! ring. Beside a second binding whose profile places by a prompt's heads,
+//! each request is stated the place its own binding's profile reads.
 
 use super::{
     super::lent_ring_shadows::Walked,
@@ -18,12 +21,12 @@ use super::{
 };
 
 /// A lent ring whose one owner is `owner`, with a count of its walks.
-fn owned_by(owner: &Arc<dyn Worker>) -> Walked {
+pub(super) fn owned_by(owner: &Arc<dyn Worker>) -> Walked {
     Walked(Lent(vec![owner.url().to_owned()]), AtomicU32::new(0))
 }
 
 /// How often `ring` was walked.
-fn walks(ring: &Walked) -> u32 {
+pub(super) fn walks(ring: &Walked) -> u32 {
     ring.1.load(atomic::Ordering::Relaxed)
 }
 
@@ -302,6 +305,54 @@ fn a_ring_by_the_routing_key_walks_the_lent_ring_from_its_own_keys_place() {
     assert_eq!(placed(7), Some(1), "the idle worker");
     assert_eq!(*ring.1.lock(), ["t-1", "c-9"], "its own binding's key");
     assert_eq!(walks(), walked, "a short prompt walks none");
+}
+
+/// A ring by the routing key and a ring by a prompt's heads decide one
+/// model's requests side by side, in a host that keys a request by the
+/// request's own binding. A long prompt is `ring`'s: the lender is asked
+/// where its `x-talk` value stands, and about no head. A short prompt is
+/// `near`'s, which places by a head of sixteen tokens. It carries no value
+/// of its own binding's header, so its one head is its prompt's: the
+/// lender is asked where a head stands, and never where the other
+/// binding's key does. Each walks the lent ring to its owner, though that
+/// worker holds two requests and the other holds none.
+#[test]
+fn a_ring_by_the_routing_key_and_one_by_heads_are_each_stated_their_own_place() {
+    let mut document = by_key_ring("near");
+    let near = r#"{"score":[{"consistent-hash":{"prefix_tokens":16}}],"pick":"best"}"#;
+    let near = serde_json::from_str(near).expect("a well-formed profile");
+    document.profiles.insert("near".to_owned(), near);
+    let engine = keyed_by_binding(&document, StageRegistry::builtin());
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let owner = vec![list[0].url().to_owned()];
+    let ring = Told(Lent(owner), Mutex::default(), AtomicU32::new(0));
+    list[0].increment_load();
+    list[0].increment_load();
+    let placed = |tokens: usize| {
+        let ids = [7; 8];
+        let headers = [("x-talk", "t-1")];
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            headers: &headers,
+            ring: Some(&ring),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        list.iter()
+            .position(|worker| Arc::ptr_eq(worker, &placement.worker))
+    };
+    let walks = || ring.2.load(atomic::Ordering::Relaxed);
+    assert_eq!(placed(8), Some(0), "the lent ring's owner, by the key");
+    assert_eq!(*ring.1.lock(), ["t-1"], "the long binding's key alone");
+    let walked = walks();
+    assert!(walked > 0, "the ring's profile walks the lent ring");
+    assert_eq!(placed(7), Some(0), "the lent ring's owner, by the head");
+    assert_eq!(*ring.1.lock(), ["t-1", "a head"], "its head, and no key");
+    assert!(walks() > walked, "the heads' profile walks the lent ring");
 }
 
 /// A shadow whose ring places by the routing key is lent the ring beside a

@@ -29,7 +29,7 @@ use crate::{
             decision_slots::{tests as bed, Job, TERM_MARK},
             election::{self, ElectionObservation, LeasePlace},
             gateways::tests::PATIENT,
-            generations::{tests::LEAST_LOAD, Format, Unanswered},
+            policy::generations::{tests::LEAST_LOAD, Format, Unanswered},
             principal::{
                 gateway_id,
                 tests::{stating, told, NO_PRINCIPAL},
@@ -209,10 +209,10 @@ async fn a_word_given_before_the_replicas_stops_a_debug_build() {
     let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
     let (_standing, stood) = watch::channel(ElectionObservation::default());
     let journaled = journaled_from(&LeasePlace::Process, 0);
-    let (store, feed, objects, loads) = bed::followed(journaled);
+    let (store, log, feed, objects, loads) = bed::followed(journaled);
     store.tell_through(|_, _, _, _, _| {});
     let catalog = Arc::new(StageRegistry::builtin());
-    let state = (store, feed, objects, loads);
+    let state = (store, log, feed, objects, loads);
     let _ = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
@@ -234,13 +234,13 @@ async fn the_services_sweep_keeps_the_trees_its_holder_tells() {
     let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
     let (_standing, stood) = watch::channel(ElectionObservation::default());
     let journaled = journaled_from(&LeasePlace::Process, 0);
-    let (store, feed, objects, loads) = bed::followed(journaled);
+    let (store, log, feed, objects, loads) = bed::followed(journaled);
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
         &elector,
         bed::unserved(stood),
-        (store, feed, Arc::clone(&objects), loads),
+        (store, log, feed, Arc::clone(&objects), loads),
         (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
         1,
     )
@@ -269,14 +269,14 @@ async fn the_services_calls_write_the_worker_objects_its_decisions_read() {
     let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
     let (_standing, stood) = watch::channel(ElectionObservation::default());
     let journaled = journaled_from(&LeasePlace::Process, 0);
-    let (store, feed, objects, loads) = bed::followed(journaled);
+    let (store, log, feed, objects, loads) = bed::followed(journaled);
     store.set_term(TERM);
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
         &elector,
         bed::unserved(stood),
-        (Arc::clone(&store), feed, Arc::clone(&objects), loads),
+        (Arc::clone(&store), log, feed, Arc::clone(&objects), loads),
         (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
         1,
     )
@@ -346,13 +346,13 @@ async fn a_leader_at_its_terms_mark_leaves_and_decides_on_under_the_next_term() 
     };
     let elector = Elector::alone(IDENTITY, settings).expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, feed) = journaled_from(&LeasePlace::Process, 0);
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
         &elector,
         bed::unserved(stood),
-        bed::followed((Arc::clone(&store), feed)),
+        bed::followed((Arc::clone(&store), log, feed)),
         (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
         1,
     )
@@ -433,13 +433,13 @@ async fn an_election_dropped_without_a_stop_ends_while_the_deciders_hold_its_doo
     };
     let elector = Elector::alone(IDENTITY, settings).expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, feed) = journaled_from(&LeasePlace::Process, 0);
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
         &elector,
         bed::unserved(stood),
-        bed::followed((store, feed)),
+        bed::followed((store, log, feed)),
         (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
         1,
     )
@@ -475,13 +475,13 @@ async fn a_deferred_document_stands_a_moment_behind_the_first_term() {
     };
     let elector = Elector::alone(IDENTITY, settings).expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, feed) = journaled_from(&LeasePlace::Process, 0);
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
         &elector,
         bed::unserved(stood),
-        bed::followed((store, feed)),
+        bed::followed((store, log, feed)),
         // The door stands under the fence, as under a lease another
         // replica can take: its start passes the document.
         (
@@ -545,13 +545,13 @@ async fn left_with_no_leader(
     }
     .expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, feed) = journaled_from(&LeasePlace::Process, 0);
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
         &elector,
         bed::unserved(stood),
-        bed::followed((Arc::clone(&store), feed)),
+        bed::followed((Arc::clone(&store), log, feed)),
         (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
         1,
     )
@@ -673,14 +673,14 @@ async fn a_store_put_back_to_this_runs_older_record_never_lowers_an_answers_term
     let elector = Elector::new(Box::new(lease.clone()), IDENTITY, settings)
         .expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_at(&LeasePlace::Process, 0, 2);
+    let (store, log, feed) = journaled_at(&LeasePlace::Process, 0, 2);
     let shared = Arc::new(
         Shared::new(
             ID.to_owned(),
             ADDRESS.to_owned(),
             &elector,
             bed::unserved(stood),
-            bed::followed((Arc::clone(&store), feed)),
+            bed::followed((Arc::clone(&store), log, feed)),
             (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
             2,
         )
@@ -937,13 +937,13 @@ async fn a_fresh_leader_decides_nothing_while_it_holds_a_watch_of_the_run_before
 
     let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_from(&LeasePlace::Process, 9_000);
+    let (store, log, feed) = journaled_from(&LeasePlace::Process, 9_000);
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
         &elector,
         bed::unserved(stood),
-        bed::followed((Arc::clone(&store), feed)),
+        bed::followed((Arc::clone(&store), log, feed)),
         (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
         1,
     );
@@ -1267,7 +1267,7 @@ fn a_take_newer_than_the_last_look_names_nobody() {
     )
     .expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_at(&LeasePlace::Process, 0, 2);
+    let (store, log, feed) = journaled_at(&LeasePlace::Process, 0, 2);
     let service = Service::new(
         vec![Scope::Gateway],
         Arc::new(
@@ -1276,7 +1276,7 @@ fn a_take_newer_than_the_last_look_names_nobody() {
                 ADDRESS.to_owned(),
                 &elector,
                 bed::unserved(stood),
-                bed::followed((store, feed)),
+                bed::followed((store, log, feed)),
                 (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
                 2,
             )
@@ -1697,13 +1697,12 @@ async fn a_take_that_started_no_term_serves_no_watch_or_membership_call() {
         };
         service
             .shared
-            .feed
             .log
             .restart(place)
             .expect("a place the log takes");
         elector.lead_at(Instant::now());
         service.shared.store.set_term(1);
-        assert_eq!(service.shared.feed.log.followed(), Some(followed));
+        assert_eq!(service.shared.log.followed(), Some(followed));
 
         let refused = |answer: Option<tonic::Status>, call: &str| {
             let Some(status) = answer else {
@@ -1728,7 +1727,7 @@ async fn a_take_that_started_no_term_serves_no_watch_or_membership_call() {
         refused(service.deregister_worker(removal).await.err(), "a removal");
         let snapshot = from("operator-a", proto::SnapshotRequest::default());
         refused(service.get_snapshot(snapshot).await.err(), "a snapshot");
-        assert_eq!(service.shared.feed.log.head(), place);
+        assert_eq!(service.shared.log.head(), place);
     }
 }
 
@@ -1740,7 +1739,6 @@ async fn a_take_that_started_no_term_serves_no_spec_call() {
     let place = Position { seq: 40, term: 1 };
     control
         .shared
-        .feed
         .log
         .restart(place)
         .expect("a place the log takes");
@@ -1777,7 +1775,6 @@ async fn a_take_that_started_no_term_serves_no_standbys_stream() {
     let place = Position { seq: 40, term: 1 };
     service
         .shared
-        .feed
         .log
         .restart(place)
         .expect("a place the log takes");
