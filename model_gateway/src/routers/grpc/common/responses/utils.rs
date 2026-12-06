@@ -1,6 +1,6 @@
 //! Utility functions for /v1/responses endpoint
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, future::Future, sync::Arc};
 
 use axum::response::Response;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -613,6 +613,11 @@ pub(crate) fn stored_foreground(request: &ResponsesRequest) -> bool {
 /// keeps its result in the record its client polls, for the polling window
 /// only (see [`background::finish_unstored`]).
 ///
+/// The object the store takes is built in this call, and the future it
+/// returns writes that object: the future holds it and the id, never the
+/// response, so a caller that holds the future across its terminal event
+/// does not hold a second response.
+///
 /// Answers `Err` for a foreground response the client expects stored whose
 /// record could not be written (see [`NotStored`]); the caller fails the
 /// request with it. A background response's failures are logged and counted
@@ -623,156 +628,166 @@ pub(crate) fn stored_foreground(request: &ResponsesRequest) -> bool {
 /// Common helper function to avoid duplication across sync and streaming paths
 /// of the Responses implementation. The record is
 /// scoped to the caller's `tenant`.
-pub(crate) async fn persist_response_if_needed(
+pub(crate) fn persist_response_if_needed<'a>(
     conversation_storage: Arc<dyn ConversationStorage>,
     conversation_item_storage: Arc<dyn ConversationItemStorage>,
     response_storage: Arc<dyn ResponseStorage>,
-    response: Cow<'_, ResponsesResponse>,
-    original_request: &ResponsesRequest,
-    tenant: Option<&str>,
+    response: Cow<'a, ResponsesResponse>,
+    original_request: &'a ResponsesRequest,
+    tenant: Option<&'a str>,
     request_context: Option<StorageRequestContext>,
-) -> Result<(), NotStored> {
-    if !original_request.store.unwrap_or(true) {
-        // Nothing of an unstored response reaches the conversation and
-        // history side; a background one still has the record its client
-        // polls, and the result goes there.
-        if original_request.background.unwrap_or(false) {
-            background::finish_unstored(&response_storage, &response, request_context).await;
-        }
-        return Ok(());
-    }
+) -> impl Future<Output = Result<(), NotStored>> + 'a {
+    let store = original_request.store.unwrap_or(true);
     let background = original_request.background.unwrap_or(false);
-    let mode = if background {
-        "background"
-    } else {
-        "foreground"
-    };
-    // An owned response gives its texts to the stored object rather than
-    // a copy: they are taken out ahead of the conversion and set back in
-    // their places behind it.
-    let owned;
-    let (response, texts) = match response {
-        Cow::Borrowed(response) => (response, Vec::new()),
+    // Nothing is built for an unstored foreground response, which writes
+    // nothing. An owned response gives its texts and its id rather than
+    // copies: the texts are taken out ahead of the conversion and set back
+    // in their places behind it.
+    let built = (store || background).then(|| match response {
+        Cow::Borrowed(response) => (
+            Cow::Borrowed(response.id.as_str()),
+            stored_object(response, Vec::new()),
+        ),
         Cow::Owned(mut response) => {
             let texts = take_output_texts(&mut response);
-            owned = response;
-            (&owned, texts)
+            let object = stored_object(&response, texts);
+            (Cow::Owned(std::mem::take(&mut response.id)), object)
         }
-    };
-    let mut response_json = match to_value(response) {
-        Ok(mut json) => {
-            exact_sampling_numbers(&mut json, response);
-            restore_output_texts(&mut json, texts);
-            json
-        }
-        Err(e) => {
-            warn!(response_id = %response.id, error = %e, "Failed to serialize the response for storage");
-            Metrics::record_response_not_stored(mode, "record");
-            return if background {
-                Ok(())
-            } else {
-                Err(NotStored::new(false, e))
-            };
-        }
-    };
-    // A background response's record may have been closed while the work
-    // ran (a cancel, here or on another gateway sharing the store): its
-    // terminal object is stored with one conditional write, so
-    // a closed record is never rewritten by a late result. The write is
-    // retried at the status-watch cadence within the terminal write window
-    // while the store answers with an error: the result of a run that
-    // outlived a store blip is stored once the store is back, and a record
-    // closed meanwhile refuses it then. Only the write of the response record
-    // is retried: once it landed, the conversation linking runs once (as
-    // before), so a retry can neither store the record twice nor link the
-    // items twice. A foreground response is written once, as before: its
-    // client is waiting for the answer. The streaming paths emit a background
-    // stream's terminal event before this persist.
-    let every = background::STATUS_WATCH;
-    let deadline = tokio::time::Instant::now() + background::terminal_write_window(every);
-    let mut attempts = 0u32;
-    loop {
-        let persisted = if background {
-            persist_conversation_items_if_open(
-                conversation_storage.clone(),
-                conversation_item_storage.clone(),
-                response_storage.clone(),
-                &response_json,
-                original_request,
-                tenant,
-                request_context.clone(),
-            )
-            .await
-        } else {
-            // Only a background persist comes round again: the store takes the tree.
-            debug_assert!(
-                !response_json.is_null(),
-                "a foreground persist runs once; its tree is taken"
-            );
-            persist_conversation_items_owned(
-                conversation_storage.clone(),
-                conversation_item_storage.clone(),
-                response_storage.clone(),
-                std::mem::take(&mut response_json),
-                original_request,
-                tenant,
-                request_context.clone(),
-            )
-            .await
-            .map(|()| true)
+    });
+    async move {
+        let Some((id, object)) = built else {
+            return Ok(());
         };
-        match persisted {
-            Ok(true) => {
-                debug!("Persisted response: {}", response.id);
-                return Ok(());
-            }
-            Ok(false) => {
-                debug!(
-                    response_id = %response.id,
-                    "Background response record already closed; the result is not stored"
-                );
-                return Ok(());
-            }
-            Err(e)
-                if background
-                    && e.step == PersistStep::ResponseRecord
-                    && e.retryable
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                if attempts == 0 {
-                    warn!(
-                        response_id = %response.id,
-                        error = %e,
-                        "Failed to persist the background response; retrying while the store is unreachable"
-                    );
-                } else {
-                    debug!(response_id = %response.id, attempts, error = %e, "The background response persist still fails");
+        if !store {
+            // Nothing of an unstored response reaches the conversation and
+            // history side; a background one still has the record its client
+            // polls, and the result goes there.
+            match object {
+                Ok(raw) => {
+                    background::finish_unstored(&response_storage, &id, raw, request_context).await;
                 }
-                attempts += 1;
-                tokio::time::sleep(every).await;
+                Err(e) => {
+                    warn!(response_id = %id, error = %e, "Failed to serialize the background response");
+                }
             }
-            Err(e)
-                if matches!(
-                    e.step,
-                    PersistStep::ConversationLookup | PersistStep::Linking
-                ) =>
-            {
-                warn!(
-                    response_id = %response.id,
-                    error = %e,
-                    "Response stored; its items were not linked into the conversation"
-                );
-                Metrics::record_response_not_stored(mode, "linking");
-                return Ok(());
-            }
+            return Ok(());
+        }
+        let mode = if background {
+            "background"
+        } else {
+            "foreground"
+        };
+        let mut response_json = match object {
+            Ok(json) => json,
             Err(e) => {
-                warn!(response_id = %response.id, error = %e, "Failed to persist response; nothing of it is stored");
+                warn!(response_id = %id, error = %e, "Failed to serialize the response for storage");
                 Metrics::record_response_not_stored(mode, "record");
                 return if background {
                     Ok(())
                 } else {
-                    Err(not_stored(&e))
+                    Err(NotStored::new(false, e))
                 };
+            }
+        };
+        // A background response's record may have been closed while the work
+        // ran (a cancel, here or on another gateway sharing the store): its
+        // terminal object is stored with one conditional write, so
+        // a closed record is never rewritten by a late result. The write is
+        // retried at the status-watch cadence within the terminal write window
+        // while the store answers with an error: the result of a run that
+        // outlived a store blip is stored once the store is back, and a record
+        // closed meanwhile refuses it then. Only the write of the response record
+        // is retried: once it landed, the conversation linking runs once (as
+        // before), so a retry can neither store the record twice nor link the
+        // items twice. A foreground response is written once, as before: its
+        // client is waiting for the answer. The streaming paths emit a background
+        // stream's terminal event before this persist.
+        let every = background::STATUS_WATCH;
+        let deadline = tokio::time::Instant::now() + background::terminal_write_window(every);
+        let mut attempts = 0u32;
+        loop {
+            let persisted = if background {
+                persist_conversation_items_if_open(
+                    conversation_storage.clone(),
+                    conversation_item_storage.clone(),
+                    response_storage.clone(),
+                    &response_json,
+                    original_request,
+                    tenant,
+                    request_context.clone(),
+                )
+                .await
+            } else {
+                // Only a background persist comes round again: the store takes the tree.
+                debug_assert!(
+                    !response_json.is_null(),
+                    "a foreground persist runs once; its tree is taken"
+                );
+                persist_conversation_items_owned(
+                    conversation_storage.clone(),
+                    conversation_item_storage.clone(),
+                    response_storage.clone(),
+                    std::mem::take(&mut response_json),
+                    original_request,
+                    tenant,
+                    request_context.clone(),
+                )
+                .await
+                .map(|()| true)
+            };
+            match persisted {
+                Ok(true) => {
+                    debug!("Persisted response: {id}");
+                    return Ok(());
+                }
+                Ok(false) => {
+                    debug!(
+                        response_id = %id,
+                        "Background response record already closed; the result is not stored"
+                    );
+                    return Ok(());
+                }
+                Err(e)
+                    if background
+                        && e.step == PersistStep::ResponseRecord
+                        && e.retryable
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    if attempts == 0 {
+                        warn!(
+                            response_id = %id,
+                            error = %e,
+                            "Failed to persist the background response; retrying while the store is unreachable"
+                        );
+                    } else {
+                        debug!(response_id = %id, attempts, error = %e, "The background response persist still fails");
+                    }
+                    attempts += 1;
+                    tokio::time::sleep(every).await;
+                }
+                Err(e)
+                    if matches!(
+                        e.step,
+                        PersistStep::ConversationLookup | PersistStep::Linking
+                    ) =>
+                {
+                    warn!(
+                        response_id = %id,
+                        error = %e,
+                        "Response stored; its items were not linked into the conversation"
+                    );
+                    Metrics::record_response_not_stored(mode, "linking");
+                    return Ok(());
+                }
+                Err(e) => {
+                    warn!(response_id = %id, error = %e, "Failed to persist response; nothing of it is stored");
+                    Metrics::record_response_not_stored(mode, "record");
+                    return if background {
+                        Ok(())
+                    } else {
+                        Err(not_stored(&e))
+                    };
+                }
             }
         }
     }
@@ -798,6 +813,18 @@ pub(crate) fn exact_f32(value: f32) -> Value {
     // An f32 prints in at most 16 bytes, so this never falls back in
     // practice; if it did, the widened number is kept.
     exact.unwrap_or_else(|| Value::from(value))
+}
+
+/// The JSON tree the store takes for `response`, with the `texts`
+/// [`take_output_texts`] took out of it back in their places.
+fn stored_object(
+    response: &ResponsesResponse,
+    texts: Vec<(usize, usize, String)>,
+) -> serde_json::Result<Value> {
+    let mut json = to_value(response)?;
+    exact_sampling_numbers(&mut json, response);
+    restore_output_texts(&mut json, texts);
+    Ok(json)
 }
 
 /// Takes the message and reasoning texts out of `response`, each with the

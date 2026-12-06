@@ -1174,7 +1174,8 @@ async fn an_unstored_background_response_is_polled_through_its_window_then_retir
     drive(storage.clone(), None, slot, async move {
         finish_unstored(
             &store,
-            &completed_response("resp_u", &unstored_request()),
+            "resp_u",
+            serde_json::to_value(completed_response("resp_u", &unstored_request())).unwrap(),
             None,
         )
         .await;
@@ -1248,7 +1249,8 @@ async fn a_closed_unstored_record_is_retired_and_every_other_record_is_kept() {
     // A result that arrives after the cancel does not revive the record.
     finish_unstored(
         &storage,
-        &completed_response("resp_cancelled", &request),
+        "resp_cancelled",
+        serde_json::to_value(completed_response("resp_cancelled", &request)).unwrap(),
         None,
     )
     .await;
