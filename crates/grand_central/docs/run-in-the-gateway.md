@@ -52,7 +52,8 @@ The start then refuses `--policy-spec`: a spec runs under `on` alone.
 The command line refuses it together with `--policy-spec`.
 
 A gateway that only forwards to an outside provider (`--backend openai`, `anthropic` or `gemini`, without `--enable-igw`) starts no Grand Central even with `on`, and says so in one log line.
-Beside `--policy-spec`, such a gateway refuses to start.
+Add `--policy-spec`, and such a gateway refuses to start: no routing policy places its requests, so the spec would go unused.
+`--enable-igw` turns on IGW (Inference Gateway) mode, the gateway's mode for several models.
 
 ## Turn it on with no spec
 
@@ -61,6 +62,7 @@ The gateway builds the spec those flags mean, the same one `--print-policy-spec`
 Grand Central then places the gateway's requests.
 
 With no spec file, a worker's `policy` label still names the policy of its model's *single* requests, those that one worker answers alone, as with the built-in policies.
+A worker's *labels* are the `key=value` pairs that it registers with: the body of a `POST /workers` call carries them in its `labels` field.
 
 ## Turn it on with your own spec
 
@@ -127,10 +129,10 @@ It refuses to start on any of these, and names the field:
 |---|---|
 | Bindings that differ on `overload.enabled` or `overload.shed_when_all_vetoed` | One gateway builds its workers with one set of overload thresholds, and its routes read one value of `overload.shed_when_all_vetoed`. |
 | A `match.tenant` that is not of the form `auth:`, `header:`, `ip:` or `anonymous` | No request can have another form. |
-| A `header:` tenant while the trusted tenant header is off | No request has that form then. |
-| A `match.priority` range that holds none of the bands 200, 100, 0 and -100 | No request is in such a range. |
+| A `header:` tenant while the trusted tenant header is off (`--trust-tenant-header`) | No request has that form then. |
+| A `match.priority` range that holds none of the [priority bands](glossary.md#writing-a-spec) 200, 100, 0 and -100 | No request is in such a range. |
 | A spec that reads a priority band, where the gateway cannot read its priority scheduler's settings | The gateway cannot tell a request's band. |
-| An admission in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
+| An [admission](glossary.md#holding-requests) in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
 | A profile whose name begins with `audit/` | A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-audit). |
 
 The table is not the whole list.
@@ -139,7 +141,7 @@ For a field's own rules, see [the policy spec's page](policy-spec.md).
 The gateway starts with a spec that has no binding for single requests, and says so in one warning.
 It then refuses every single request: the answer is a 501 with the code `no_policy_plan_for_model`.
 A prefill-decode gateway serves a request by a *pair* of workers: one reads the prompt (prefill) and another writes the answer (decode).
-Over HTTP, the token-count request of such a gateway is a single request, and it is refused too.
+Over HTTP, the token-count request of such a gateway (`/v1/messages/count_tokens`, which counts a prompt's tokens) is a single request, and it is refused too.
 
 ## What changes for your metrics
 
@@ -185,4 +187,4 @@ A request whose body states an id of its own, on a route that reads it, is kept 
 [The try-it page](try-it.md) walks through it.
 
 With no key of any kind configured, this route answers anyone who can reach the port that serves it.
-With per-tenant keys alone (`--tenant-api-key`) and no shared key (`--api-key`), it answers nobody.
+With per-tenant keys alone (`--tenant-api-key`), no shared key (`--api-key`) and no control-plane auth (`--control-plane-api-keys` or `--jwt-issuer`), it answers nobody.
