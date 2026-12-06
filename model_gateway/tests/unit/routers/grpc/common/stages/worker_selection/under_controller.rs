@@ -39,6 +39,9 @@
 //! A canary by `tenants` of the controller's spec takes its tenant's
 //! requests and no others: the binding's shadow counts the others alone.
 //!
+//! Each side of a pair is shadowed beside each pair the controller decides,
+//! and a canary by `tenants` takes its tenant's pairs whole.
+//!
 //! The cases stand on the two targets that build the controller's client.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -2778,11 +2781,18 @@ fn counted_in(page: &str, family: &str, labels: &[&str]) -> u64 {
 }
 
 /// The shadow decisions `page` tells of the first binding's `single` side
+/// ([`side_shadows_in`]).
+fn shadows_in(page: &str, kind: Option<&str>) -> u64 {
+    side_shadows_in(page, "single", kind)
+}
+
+/// The shadow decisions `page` tells of the first binding's side `side`
 /// ([`counted_in`]): under `kind` where one is named, and else under every
 /// kind.
-fn shadows_in(page: &str, kind: Option<&str>) -> u64 {
+fn side_shadows_in(page: &str, side: &str, kind: Option<&str>) -> u64 {
+    let side = format!(r#"side="{side}""#);
     let kind = kind.map(|kind| format!(r#"kind="{kind}""#));
-    let mut labels = vec![r#"binding="0""#, r#"side="single""#];
+    let mut labels = vec![r#"binding="0""#, side.as_str()];
     labels.extend(kind.as_deref());
     counted_in(page, "smg_policy_shadow_decisions_total{", &labels)
 }
@@ -2814,9 +2824,10 @@ async fn asked_once(
     answered
 }
 
-/// Asks single requests of `stage` until its controller's own answer has
-/// placed `wanted` of them, and says how many it asked. Each is a request
-/// of the tenant `tenant` names for it, or of no caller ([`asked_once`]).
+/// Asks requests of `stage`, single ones or pairs by its mode, until its
+/// controller's own answer has placed `wanted` of them, and says how many
+/// it asked. Each is a request of the tenant `tenant` names for it, or of
+/// no caller ([`asked_once`]).
 ///
 /// The stage waits a short while for its controller's answer, and that
 /// wait is the ask's budget. A request whose answer comes later is placed
@@ -3018,6 +3029,164 @@ async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_grpc_requ
     );
     let apart = shadows_in(&page, Some("other-target")) + shadows_in(&page, Some("other-outcome"));
     assert_eq!(apart, 0, "the twin picks the live profile's worker");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// A spec whose one `pd-pair` binding names a shadow on each side: `twin`,
+/// a twin of its live profile `live`. Where `canaried`, the binding names
+/// a canary by `tenants` too: its profile `next` takes each side of the
+/// pairs of [`OWN_TENANT`], and each side's shadow is asked beside every
+/// pair the canary does not decide. Each profile takes its workers in
+/// turn.
+fn pair_shadowed_by_side(canaried: bool) -> PolicySpec {
+    let in_turn = || serde_json::json!({ "filter": ["healthy"], "pick": "round-robin" });
+    let on_each_side = |profile: &str| serde_json::json!({ "prefill": profile, "decode": profile });
+    let mut profiles = serde_json::json!({ "live": in_turn(), "twin": in_turn() });
+    let mut binding = serde_json::json!({
+        "match": { "model": "*" },
+        "plan": "pd-pair",
+        "profiles": on_each_side("live"),
+        "shadow": on_each_side("twin"),
+    });
+    if canaried {
+        profiles["next"] = in_turn();
+        binding["canary"] = serde_json::json!({
+            "profiles": on_each_side("next"),
+            "tenants": [OWN_TENANT],
+        });
+    }
+    let spec = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": profiles,
+        "bindings": [binding],
+    });
+    serde_json::from_value(spec).expect("a policy spec")
+}
+
+/// A gateway's pair stage under a controller that serves the spec of
+/// [`pair_shadowed_by_side`], over the one prefill and the one decode its
+/// controller told: their ports are `ports`, in that order.
+async fn pair_stage_under(
+    canaried: bool,
+    ports: [u16; 2],
+) -> (Served, AppContext, WorkerSelectionStage) {
+    let spec = pair_shadowed_by_side(canaried);
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let (store, holder) = (&served.store, &served.holder);
+    for (port, role) in ports.into_iter().zip([Role::Prefill, Role::Decode]) {
+        let url = format!("grpc://127.0.0.1:{port}");
+        tell_over(store, holder, &url, role, MODEL, WireModes::GRPC);
+    }
+    let mode = WorkerSelectionMode::PrefillDecode;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 2, mode).await;
+    (served, app, stage)
+}
+
+/// The sides of a pair's first decision, as the controller's page names
+/// them.
+const SIDES: [&str; 2] = ["prefill", "decode"];
+
+/// Holds what `page` tells of each side's shadow of a pair: a side's
+/// decisions stand between `least` and `asked`, and none picked another
+/// worker or made another outcome.
+fn each_side_is_shadowed(page: &str, least: u64, asked: u64) {
+    for side in SIDES {
+        let all = side_shadows_in(page, side, None);
+        assert!(
+            (least..=asked).contains(&all),
+            "one {side} shadow for each pair its controller decides: {all} of {asked} asked"
+        );
+        let apart = ["other-target", "other-outcome"];
+        let apart = apart.map(|kind| side_shadows_in(page, side, Some(kind)));
+        assert_eq!(
+            apart,
+            [0, 0],
+            "the {side} twin picks its live side's worker"
+        );
+    }
+}
+
+/// Each side's shadow of its controller's spec is decided beside each gRPC
+/// pair the controller decides. The controller's spec binds every pair to
+/// the profile `live` on each side and names that profile's twin as each
+/// side's shadow ([`pair_shadowed_by_side`]). The gateway takes that spec
+/// and asks its controller for each pair. The controller decides each
+/// side's shadow behind the pair's decision and counts it: one shadow
+/// decision a side for each pair it decides ([`asked_once`]).
+///
+/// One prefill and one decode stand and the twin picks them too, so each
+/// side's shadow agrees. One the controller leaves unasked for want of
+/// budget is counted as skipped. So the case asks until the page tells
+/// five shadows that agreed on each side, and holds that none picked
+/// another worker or made another outcome ([`each_side_is_shadowed`]). A
+/// wait that runs out says the counts. The stage places each pair, whoever
+/// decides it: a shadow serves none.
+#[tokio::test]
+async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_grpc_pair() {
+    const AGREED: u64 = 5;
+    let (served, app, stage) = pair_stage_under(false, [8447, 8448]).await;
+
+    let (mut asked, mut answered) = (0_u64, 0_u64);
+    let mut page = String::new();
+    let agreed = |page: &str| SIDES.map(|side| side_shadows_in(page, side, Some("agreed")));
+    let each_agreed = async {
+        while agreed(&page).into_iter().any(|told| told < AGREED) {
+            if asked_once(&stage, &app, None, &mut asked).await {
+                answered += 1;
+                page = served.page().await;
+            }
+        }
+    };
+    let each_agreed = tokio::time::timeout(WITHIN, each_agreed).await;
+    assert!(
+        each_agreed.is_ok(),
+        "the page tells {AGREED} shadows that agreed on each side: {:?} of {answered} answered, {asked} asked",
+        agreed(&page)
+    );
+    each_side_is_shadowed(&page, answered, asked);
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// A canary by `tenants` of its controller's spec takes its tenant's gRPC
+/// pairs whole and no others. The controller's spec gives each side of the
+/// pairs of [`OWN_TENANT`] to a canary and names a shadow on each side of
+/// the same binding ([`pair_shadowed_by_side`]). The gateway takes that
+/// spec and states each pair's tenant with its ask. A pair the canary
+/// decides asks no side's shadow, and each side's shadow is decided beside
+/// every other pair the controller decides. So the controller's count of a
+/// side's shadow decisions says who decided.
+///
+/// The tenant's pairs come first, until the controller's own answer has
+/// placed four ([`asked_until_answered`]): the page tells no shadow
+/// decision of either side beside them. Pairs of another tenant and of no
+/// caller follow, until the controller's own answer has placed four: the
+/// page tells one shadow decision a side for each such pair the controller
+/// decided, and none that picked another worker or made another outcome
+/// ([`each_side_is_shadowed`]). The stage places each pair, whoever
+/// decides it.
+#[tokio::test]
+async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_grpc_pairs() {
+    const ANSWERED: u64 = 4;
+    let (served, app, stage) = pair_stage_under(true, [8449, 8450]).await;
+
+    asked_until_answered(&stage, &app, ANSWERED, || Some(OWN_TENANT)).await;
+    let page = served.page().await;
+    let beside = SIDES.map(|side| side_shadows_in(&page, side, None));
+    assert_eq!(beside, [0, 0], "no shadow beside the canary's own pairs");
+
+    let mut turns = 0_u32;
+    let others = || {
+        turns += 1;
+        (turns % 2 == 1).then_some("auth:third")
+    };
+    let asked = asked_until_answered(&stage, &app, ANSWERED, others).await;
+    each_side_is_shadowed(&served.page().await, ANSWERED, asked);
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
