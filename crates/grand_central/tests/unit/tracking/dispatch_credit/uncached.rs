@@ -1,6 +1,7 @@
 //! Cases of the uncached credit: what a send to a holder counts, a
 //! decode's send and an unsized one, the credit's floor, a profile
-//! without it, two profiles that differ in it, and a host's own dispatch.
+//! without it, two profiles that differ in it, a load limit's own count,
+//! and a host's own dispatch.
 
 use super::*;
 
@@ -185,6 +186,77 @@ fn two_profiles_that_differ_in_the_uncached_credit_read_two_counts() {
     assert_eq!(count(true).read(&facts, &worker), one(400));
     assert_eq!(count(false).read(&facts, &worker), one(1_000));
     assert_eq!(asked.get(), 1);
+}
+
+/// [`credited`] at a mean prefill of 100 with an admission on its one
+/// binding, whose load limit reads the tokens left to prefill: the profile
+/// credits a send's remainder under the floor of the load limit's count.
+#[cfg(feature = "in-process")]
+fn credited_under_a_load_limit() -> PolicySpec {
+    let mut document = credited(Some(100));
+    let admission = json!({
+        "enabled": true,
+        "load_limits": [{ "used": { "sent.uncached_tokens": 1 }, "capacity": 4000 }],
+        "queue_timeout_ms": 1000,
+        "queue_size": 8,
+        "retry_after_s": { "min": 1, "max": 2 },
+    });
+    let admission = serde_json::from_value(admission).expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    let binding = json!({ "match": { "model": "*" }, "profile": POOL, "admission": "batch" });
+    document.bindings = vec![serde_json::from_value(binding).expect("a binding")];
+    document
+}
+
+/// A load limit that reads the tokens left to prefill keeps a count of its
+/// own, apart from a profile's that credits under the same floor: each
+/// send is told to both, and the two differ on a send of text alone. The
+/// load limit's count takes it by its text's bytes over four less the
+/// tokens held, never under the floor and never over that size. The
+/// profile's own counts it whole, as a request each reader prices. A send
+/// of text that states no holding counts whole in both, and so does a
+/// decode's.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_load_limits_own_count_takes_a_send_of_text_by_its_bytes_less_the_holding() {
+    let (catalog, readers) = catalog();
+    let catalog = catalog.stating_priorities();
+    let engine = credited_under_a_load_limit().validate_in(&catalog, &[]);
+    let engine = engine.expect("the document validates");
+    assert_eq!(engine.sent_credits.len(), 2, "the profile's, and its own");
+    let profiles = Arc::clone(&readers.lock()[0]);
+    let mut counts = engine.sent_credits.iter();
+    let own = counts.find(|count| !Arc::ptr_eq(count, &profiles));
+    let own = Arc::clone(own.expect("the load limit's own count"));
+    assert!(profiles.credits_remainder() && own.credits_remainder());
+    let facts = clock(START + 700);
+    let text = |tokens: u32| CreditedDispatches {
+        unsized_requests: 1,
+        estimated_tokens: u64::from(tokens),
+        ..one(0)
+    };
+    // The worker, the side, the text's bytes, the tokens held, and the
+    // tokens that the load limit's count keeps of the send.
+    let sends = [
+        (463, Side::Single, 4_000, 600, 400),
+        (467, Side::Single, 4_000, 950, 100),
+        (479, Side::Single, 4_000, 2_000, 100),
+        (487, Side::Single, 240, 30, 60),
+        (491, Side::Single, 4_000, 0, 1_000),
+        (499, Side::Decode, 4_000, 600, 1_000),
+    ];
+    for (id, side, bytes, held, counted) in sends {
+        let worker = row(id, 3);
+        let lease = Lease {
+            issued_micros: START,
+            bytes,
+            ..Lease::default()
+        };
+        engine.dispatched_held(&lease, &target(&worker), side, DELAY, || true, || held);
+        let said = format!("{bytes} bytes, {held} held");
+        assert_eq!(own.read(&facts, &worker), text(counted), "{said}");
+        assert_eq!(profiles.read(&facts, &worker), text(bytes / 4), "{said}");
+    }
 }
 
 /// A host that tells the engine a dispatch itself states no holding of

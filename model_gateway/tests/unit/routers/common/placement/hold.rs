@@ -23,18 +23,19 @@
 //! band's ticket waits on. The band's cap refuses its next request while
 //! another band still takes a ticket.
 //!
-//! Eight helpers serve the cases of other modules too. [`holding_spec`]
+//! Nine helpers serve the cases of other modules too. [`holding_spec`]
 //! and [`holding_spec_by`] write a spec that holds, [`banded_spec`] gives
 //! one band of such a spec its own words, and [`limited_spec`] puts an
 //! admission's limits into a spec. [`holding_engine`] starts an engine
 //! under a spec that holds, and [`engine_under`] starts one under a case's
-//! own spec. [`read`] reads a refusal, and [`until`] waits for a step of
-//! another task.
+//! own spec. [`lending_engine_under`] starts that one with the trees of
+//! the prompts its gateway sent. [`read`] reads a refusal, and [`until`]
+//! waits for a step of another task.
 
 use axum::http::StatusCode;
 use smg_grand_central::{
     document::{BindingAdmission, DecodePick, PolicySpec},
-    engine::{Members, WorkerData, ADMISSION, ADMISSION_CLOSED},
+    engine::{CacheIndexes, Members, WorkerData, ADMISSION, ADMISSION_CLOSED},
 };
 
 use super::{
@@ -44,6 +45,7 @@ use super::{
 use crate::{
     config::types::{PolicyConfig, RouterConfig},
     middleware::shutdown_notice::SERVER_SHUTTING_DOWN_CODE,
+    policies::EngineCaches,
     routers::common::retry::is_retryable_response,
 };
 
@@ -121,11 +123,42 @@ pub(crate) fn engine_under(
     registry: &Arc<WorkerRegistry>,
     document: &PolicySpec,
 ) -> &'static InProcess {
+    started(registry, document, None)
+}
+
+/// [`engine_under`], lent the trees of the prompts this process sent, as
+/// the gateway's start lends them (`AppContext::engine_caches`):
+/// `policies` keeps them where `document` reads the prefixes sent to each
+/// worker.
+pub(crate) fn lending_engine_under(
+    registry: &Arc<WorkerRegistry>,
+    document: &PolicySpec,
+    policies: &PolicyRegistry,
+) -> &'static InProcess {
+    started(registry, document, Some(policies))
+}
+
+/// An engine over `registry` under `document`, checked over the gateway's
+/// own table, with its task on the case's runtime. Where a `lender` is
+/// named, the engine is lent what that registry keeps.
+fn started(
+    registry: &Arc<WorkerRegistry>,
+    document: &PolicySpec,
+    lender: Option<&PolicyRegistry>,
+) -> &'static InProcess {
     let config = RouterConfig::default();
     let spec = config.hosted_policy(document, &config.stage_table(None));
     let spec = spec.expect("the gateway's table takes the case's spec");
+    let caches = lender.and_then(|policies| {
+        if spec.needs().sent_prefixes {
+            policies.lend_trees(document, spec.block_size(), registry);
+        }
+        // No later spec: a case's registry holds no maker of one.
+        let caches = EngineCaches::of(None, policies.lent_cell(), false)?;
+        Some(Arc::new(caches) as Arc<dyn CacheIndexes>)
+    });
     let members = Arc::clone(registry) as Arc<dyn Members>;
-    let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
+    let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, caches));
     #[expect(
         clippy::disallowed_methods,
         reason = "A case's engine: its task ends with the case's runtime"

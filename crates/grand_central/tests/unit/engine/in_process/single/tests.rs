@@ -35,6 +35,7 @@ use crate::{
             AffinityFacts, Candidate, Constraints, FixedFacts, Identity, RequestFacts,
             SessionCountedUnder, WireModes, WorkerId,
         },
+        PromptEntry,
     },
     policies::random::Random,
     stages::registry::StageRegistry,
@@ -129,6 +130,22 @@ pub(crate) fn lending_text(spec: AppliedSpec) -> (InProcess, Arc<StringTree>) {
         .affinity()
         .set_indexes(Arc::new(LendsText(Arc::clone(&tree))));
     (engine, tree)
+}
+
+/// A caller's entry for a prompt it holds as text, in the string tree it
+/// lends: the text under no cache partition. The caller holds no token
+/// ids of the prompt.
+pub(crate) struct Words<'a>(pub(crate) &'a str);
+
+impl PromptEntry for Words<'_> {
+    fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        None
+    }
+
+    fn text_key(&self) -> Option<TextKey<'_>> {
+        let text = Cow::Borrowed(self.0);
+        Some(TextKey { text, marker: 0 })
+    }
 }
 
 /// What a lending host's document holds beyond its preset.

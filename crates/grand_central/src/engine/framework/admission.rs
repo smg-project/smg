@@ -182,7 +182,7 @@
 //!   ([`LoadLimitRule::left`]). A push that turns it moves no count of
 //!   whole sends. The term's count credits a remainder, so no count that is
 //!   left takes it on: under no time limit, a push that leaves no standing
-//!   count under its three settings lays it so too. The count reads each
+//!   count under its settings lays it so too. The count reads each
 //!   send as ended, and takes the ends of the next document's leases alone
 //!   ([`DispatchCredit::ends_from`]). A send under a lease that was decided
 //!   ahead of the push and sent behind it joins the ended sends at its
@@ -446,9 +446,12 @@ pub(crate) struct LoadLimitRule {
     pub(crate) uncached: f64,
     /// The side's count of sends that credits a send's remainder, where
     /// the load limit names its own term: a send stands there at the tokens
-    /// left to prefill, never under the count's floor. The admission's
-    /// own count beside it counts whole ([`Self::untold`]): no profile's
-    /// stage named what such a send's worker holds.
+    /// left to prefill, never under the count's floor. It is no profile's
+    /// count: a send of text stands there by its text's bytes over four
+    /// less the tokens held, and a profile's own count leaves such a send
+    /// whole. The admission's own count beside it counts whole
+    /// ([`Self::untold`]): no profile's stage named what such a send's
+    /// worker holds.
     pub(crate) left: Option<Arc<DispatchCredit>>,
     /// The signals the sum names, each with its coefficient, as the rule
     /// of `has-room` holds them. Such a load limit counts a worker under a
@@ -1534,6 +1537,7 @@ impl Admitted {
     ) -> Arc<DispatchCredit> {
         let settings = SentSettings {
             uncached_floor: None,
+            credits_text: false,
             ..sent.settings
         };
         let stands =

@@ -159,6 +159,10 @@ A pair's sides and a controller are still to come: every other load limit refuse
   The estimate is its prompt's tokens, less the deepest holding that its binding names among the workers it can go to.
   It keeps the same two bounds.
 
+- A request of text alone states no token count, so both ends size it by its text's bytes over four.
+  Its send counts that size less what the picked worker holds of it.
+  A profile's own credit counts such a send whole: [`prefix-affinity`](stages.md#prefix-affinity).
+
 - A part's rule, that a request adds to a load limit what its send adds, holds whole on `sent.tokens`.
   On the new term it holds where the pick is the deepest holder.
   Where the pick holds less, the send counts more than the booking: [A send against its booking](#the-load-limits).
@@ -170,8 +174,8 @@ A pair's sides and a controller are still to come: every other load limit refuse
   A profile reads the prompt left to prefill under `sent.tokens` where it writes the credit.
   So it is the one name of a load limit that `has-room` does not take.
 
-- The count exists in the engine: a profile that credits keeps it.
-  A load limit reads that count where the count's three settings agree, the floor among them, and has the engine keep it elsewhere.
+- The engine keeps the term's count apart, under the count's three settings, the floor among them.
+  A profile that credits keeps a count of its own: the two differ on a request of text, so no load limit reads a profile's.
 
 - A profile that names no holders states no holding.
   Its sends count whole on either term, and its requests are sized whole.
@@ -1092,17 +1096,19 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | The spec writes | A request pays |
 |---|---|
 | Neither the match nor a load limit that reads the new term | In the crate's bench a single request 4 instructions at the most, a pair 10, an encode request 15, or 23 under a lent ring. [Cost](#cost) names the causes. |
+| Neither, under a profile that credits | 10.1 instructions more a decision at 8 workers and 5.4 at 64, on top of the row above: each send tests for a request of text. |
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
 | The match on a pair, under profiles that read no holders | The hashes and a lookup where no index names a holder: 5,482 instructions for a prompt of 1,024 tokens, at 8 workers and at 64. |
 | The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
 | The load limit's new term alone | A held band's request: its binding's naming, earlier, and 365 to 1,111 instructions more than on a load limit of `sent.tokens`. A request that is not held takes no estimate. |
+| The load limit's new term, at each send | On top of the row above: 15.2 to 16.6 instructions a decision, and 372.9 to 383.2 under a profile that credits, where a send is written to two counts. |
 | The load limit's new term, for a pinned key's request of a held band | Its pin by its one worker's record, behind its naming and its step: 1,091 instructions more at 8 workers and 1,093 at 64. |
 
 The two rows of a match on the index's road are counted: cells of the crate's bench, by the placing call with one caller.
 By function, the lookup reads 2,757 instructions at 8 workers and 5,026 at 64, and the prompt's hashes 7,349.
-The load limit's two rows are counted too, on that bench, under `enforce`: a held request at 8 and at 64 workers.
-The other numbers are the parts of one run on main.
+The load limit's rows are counted too, on that bench, under `enforce`: a held request at 8 and at 64 workers.
+The crediting profile's row is counted with no admission; the rest are parts of one run on main.
 A prompt's block hashes cost about five instructions a token, so a naming grows with the read depth.
 
 **Two orders of building were weighed.**
@@ -1749,7 +1755,17 @@ Log lines come at an edge, and none at a request:
 - **A request's size, as built on a `single` load limit.**
   A held band's request takes its binding's naming of holders ahead of the load limits, where one reads the new term.
   [One fact, three readers](#one-fact-three-readers) counts that cost.
-  A spec with none pays nothing for it, by count.
+
+- **A send counted at the prompt left to prefill tests for a request of text.**
+  Under a load limit of the term, the `cache_aware` preset over an index that names holders pays 16.6 instructions more a decision at 8 workers and 15.2 at 64.
+
+- **A spec with no such load limit pays nothing for the term by count, except under a profile that credits.**
+  There that preset pays 10.1 instructions more at 8 workers and 5.4 at 64, by the same test.
+  With neither it reads level, and so do main's six cells.
+
+- **The term's count stands apart from a profile's credit**, so under both a send is written to two counts: 372.9 instructions more at 8 workers and 383.2 at 64.
+  `spill.uncached_credit` is off by default.
+  No cell sends a text to a holder.
 
 - **A match by the estimate, as built.**
   A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.

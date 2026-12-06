@@ -3,9 +3,10 @@
 //! on such a load limit at its prompt's tokens less what its worker holds
 //! of them, never under the floor of the count that the term reads. A held
 //! request books its estimate of that number: its prompt's tokens less what
-//! the deepest holder its decision is named holds. The step is taken inside
-//! the decision's naming, so a request that takes a ticket leaves its
-//! ticket and its count, and nothing else.
+//! the deepest holder its decision is named holds. A request of text alone
+//! is sized by its text's bytes, four a token, at both ends. The step is
+//! taken inside the decision's naming, so a request that takes a ticket
+//! leaves its ticket and its count, and nothing else.
 
 use std::{borrow::Cow, collections::HashMap, thread, time::Duration};
 
@@ -24,7 +25,7 @@ use crate::{
         in_process::{
             single::tests::{
                 handed_whole_of, hashed_document, keyed_by_block, lending, lending_map_of,
-                recorded, under_sessions,
+                lending_text, recorded, under_sessions, Words,
             },
             task::tests::{monitor, settle, spawned},
         },
@@ -909,6 +910,55 @@ fn the_end_of_a_send_to_its_holder_gives_back_the_floor() {
     assert!(Arc::ptr_eq(&hit.worker, &miss.worker), "its holder");
     hit.sent(Side::Single);
     assert_eq!(held(engine), (vec![whole + FLOOR], 0), "what is left");
+    drop(hit);
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine), (vec![whole], 0), "its end takes the floor");
+    drop(miss);
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine), (vec![0.0], 0), "a miss's end, its prompt");
+}
+
+/// A request of text alone is sized by its text's bytes, four a token, at
+/// its booking and at its send. The string tree its host lends holds the
+/// text whole for its worker, so a held request of it books the floor, and
+/// its send counts what it booked. The engine's upkeep reads the count of
+/// sends, and the load limit reads the same number behind it. The
+/// request's end takes the floor out again, and the send that nobody held
+/// stays whole until its own end.
+#[test]
+fn a_send_of_text_alone_counts_what_its_holder_leaves() {
+    let (engine, _tree) = lending_text(sized(stock("cache_aware")));
+    let engine = kept(engine);
+    let members = PublishedList::new(pool(2));
+    // Four bytes a token: a text of [`PROMPT`] tokens.
+    let text = "a".repeat(4 * PROMPT as usize);
+    let entry = Words(&text);
+    let place = |priority: i32| {
+        let prompt = Prompt {
+            text: Some(entry.0),
+            entry: Some(&entry),
+            ..Prompt::NONE
+        };
+        let lists = WorkerLists::Single(members.lent());
+        let stated = PlaceRequest {
+            prompt,
+            ..request(priority, 0, None, lists)
+        };
+        let placed = engine.place(&stated);
+        placed.map(Placement::kept).expect("a placement")
+    };
+    let whole = f64::from(PROMPT);
+    let mut miss = place(0);
+    miss.sent(Side::Single);
+    assert_eq!(held(engine), (vec![whole], 0), "a miss counts whole");
+    let mut hit = place(-100);
+    assert!(Arc::ptr_eq(&hit.worker, &miss.worker), "its holder");
+    assert_eq!(hit.overlap.blocks, hit.overlap.of, "held whole");
+    assert_eq!(held(engine), (vec![whole + FLOOR], 1), "its estimate");
+    hit.sent(Side::Single);
+    assert_eq!(held(engine), (vec![whole + FLOOR], 0), "what it booked");
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine), (vec![whole + FLOOR], 0), "by the count too");
     drop(hit);
     engine.sweep(Instant::now());
     assert_eq!(held(engine), (vec![whole], 0), "its end takes the floor");
