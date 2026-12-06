@@ -12,6 +12,7 @@ use std::{mem, slice, sync::Arc};
 
 use smg_worker::{
     identity::{basic::Worker, builder::rank_url},
+    labels::MODEL_OBJECTS_LABEL,
     settings::UnhealthyRemovalScope,
 };
 
@@ -473,6 +474,7 @@ fn ready_row(
     // follow is told of a worker once for each object laid, and reads the
     // row then.
     facts.signals.events = turn.asks_events(&facts);
+    let _ = omit_unbounded_model_objects(&mut facts, maker);
     if let Some(row) = &standing {
         facts.incarnation = row.facts.incarnation;
         keep_engine_id(&mut facts, row, maker);
@@ -481,6 +483,25 @@ fn ready_row(
     turn.room(&facts, maker)?;
     let laid = standing.map(|row| (row.id, row.compare_new_facts(&facts)));
     Ok((facts, laid))
+}
+
+/// Public model metadata is optional. Drop only its cache when it exceeds
+/// the row's value, label-count or total wire budget, including its maker.
+/// The ordinary bound check still rejects every remaining invalid fact.
+/// Do this before comparing rows so an omitted cache causes no repeated write.
+/// Return the removed cache so a best-effort addition can restore it if that
+/// addition cannot fit even without the cache.
+fn omit_unbounded_model_objects(facts: &mut WorkerFacts, maker: &Registrant) -> Option<String> {
+    let omit = facts.labels.get(MODEL_OBJECTS_LABEL).is_some_and(|json| {
+        json.len() > WorkerFacts::LABEL_VALUE_BYTES
+            || facts.labels.len() > WorkerFacts::LABELS
+            || facts.weight(maker) > WorkerFacts::ROW_BYTES
+    });
+    if omit {
+        facts.labels.remove(MODEL_OBJECTS_LABEL)
+    } else {
+        None
+    }
 }
 
 /// The third fact a registration's door states itself, beside a row's
@@ -517,8 +538,13 @@ pub(crate) fn keep_engine_id(facts: &mut WorkerFacts, standing: &WorkerRow, make
     facts
         .labels
         .insert(KV_ENGINE_ID_LABEL.to_owned(), id.clone());
+    // An optional catalog yields to the engine id needed by KV transfers.
+    let omitted = omit_unbounded_model_objects(facts, maker);
     if facts.bounded(maker).is_err() {
         facts.labels.remove(KV_ENGINE_ID_LABEL);
+        if let Some(catalog) = omitted {
+            facts.labels.insert(MODEL_OBJECTS_LABEL.to_owned(), catalog);
+        }
     }
 }
 

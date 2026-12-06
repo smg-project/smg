@@ -16,6 +16,11 @@ use crate::{
 /// nothing re-adds.
 pub const DISCOVERY_PROVIDER_LABEL: &str = "smg.ai/discovery-provider";
 
+/// The public model objects discovered at an engine's `/v1/models` endpoint,
+/// keyed by model ID. This optional cache lets hosts reconstruct model cards
+/// from labels; a host may omit it when its registration cannot fit the cache.
+pub const MODEL_OBJECTS_LABEL: &str = "upstream_model_objects";
+
 /// The label that carries an engine's vision-input capability, as its model
 /// info reports it. `"false"` on a multimodal architecture means the engine
 /// runs without a vision encoder, so no pixel payload (image, video) may

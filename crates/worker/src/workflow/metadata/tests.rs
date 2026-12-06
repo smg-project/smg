@@ -7,6 +7,7 @@ use crate::{
     test_support::{labels_of, RefusedAddress, ScriptedAnswers, ScriptedConnector},
     workflow::{
         host::testing::{serve_json_routes, worker_client},
+        model_list::MODEL_OBJECTS_LABEL,
         runtimes::HTTP_RUNTIMES,
     },
 };
@@ -671,4 +672,142 @@ async fn a_text_that_names_no_runtime_is_refused_before_a_connect() {
         "Failed to connect to gRPC: Unknown runtime type: no-such-runtime"
     );
     assert_eq!(connector.connects(), 0);
+}
+
+/// Both HTTP runtimes preserve valid sibling metadata through registration
+/// and refresh, keeping the first valid identity and duplicate object.
+#[tokio::test]
+async fn http_model_metadata_survives_discovery_and_card_refresh() {
+    use axum::{routing::get, Json, Router};
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    use super::super::create_worker::{build_model_card, model_card_for_labels};
+    use crate::worker::WorkerSpec;
+
+    let expected = json!({
+        "id": "served-model", "object": "model", "created": 123,
+        "owned_by": "vllm", "root": "org/checkpoint", "parent": null,
+        "max_model_len": 32768,
+        "permission": [{"id": "permission-1", "allow_sampling": true}],
+        "future_field": {"nested": [false, null, 5]}
+    });
+    let mut duplicate = expected.clone();
+    duplicate["root"] = json!("later/checkpoint");
+    duplicate["max_model_len"] = json!(8192);
+    let body = json!({"object": "list", "data": [
+        {"id": 42},
+        null,
+        {},
+        {"future_field": true},
+        {"id": null, "owned_by": null, "root": null, "max_model_len": null},
+        ["vllm", "positional-model", "wrong/checkpoint", 1],
+        expected.clone(),
+        {"id": "malformed", "max_model_len": "invalid"},
+        duplicate,
+        "not a model object"
+    ]});
+    let app = Router::new().route(
+        "/v1/models",
+        get(move || {
+            let body = body.clone();
+            async move { Json(body) }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    #[expect(clippy::disallowed_methods, reason = "test-only server, aborted below")]
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = worker_client();
+    let url = format!("http://{addr}");
+    let vllm = model_list_labels(&client, &url, None).await;
+    let sglang = info_routes_labels(&client, &url, None).await;
+    let strict_vllm = read_model_list_and_path(&client, &url, None, true, ROW_PATH)
+        .await
+        .expect("valid siblings survive a strict vLLM read");
+    let strict_sglang = read_info_routes(&client, &url, None, true)
+        .await
+        .expect("valid siblings survive a strict SGLang read");
+    server.abort();
+
+    for labels in [vllm, sglang, strict_vllm, strict_sglang] {
+        assert_eq!(label(&labels, "served_model_name"), Some("served-model"));
+        assert_eq!(label(&labels, "model_path"), Some("org/checkpoint"));
+        assert_eq!(label(&labels, "max_model_len"), Some("32768"));
+        let card = build_model_card(
+            "served-model",
+            &WorkerSpec::new(&url),
+            &labels,
+            &HashMap::new(),
+        );
+        assert_eq!(
+            serde_json::to_value(card.clone().into_model_object()).unwrap(),
+            expected
+        );
+        let other = build_model_card(
+            "other-model",
+            &WorkerSpec::new(&url),
+            &labels,
+            &HashMap::new(),
+        );
+        assert!(
+            other.upstream_model.is_none(),
+            "metadata must not cross model IDs"
+        );
+
+        let mut after = labels.clone();
+        let mut updated = expected.clone();
+        updated["max_model_len"] = json!(65536);
+        after.insert(
+            MODEL_OBJECTS_LABEL.into(),
+            json!({"served-model": updated}).to_string(),
+        );
+        after.insert("max_model_len".into(), "65536".into());
+        let (refreshed, changed) = model_card_for_labels(&card, &labels, &after);
+        assert!(changed.contains(&"upstream_model"));
+        assert_eq!(
+            serde_json::to_value(refreshed.into_model_object()).unwrap(),
+            updated
+        );
+    }
+}
+
+/// Refresh rejects unusable catalogs, while an explicitly empty catalog is
+/// still a successful read for both HTTP runtimes.
+#[tokio::test]
+async fn http_model_metadata_distinguishes_malformed_and_empty_catalogs() {
+    use http::StatusCode;
+    use serde_json::json;
+
+    let client = worker_client();
+    for body in [
+        json!({}),
+        json!({"data": null}),
+        json!({"data": {"id": "served"}}),
+        json!({"data": [{"id": 42}, null, ["vllm", "positional", "root", 1]]}),
+        json!({"data": [null, {}]}),
+        json!({"data": [
+            {"future_field": true},
+            {"id": null, "owned_by": null, "root": null, "max_model_len": null}
+        ]}),
+    ] {
+        let base = serve_json_routes(vec![("/v1/models", StatusCode::OK, body)]).await;
+        assert!(model_list_labels(&client, &base, None).await.is_empty());
+        assert!(info_routes_labels(&client, &base, None).await.is_empty());
+        for result in [
+            read_model_list_and_path(&client, &base, None, true, ROW_PATH).await,
+            read_info_routes(&client, &base, None, true).await,
+        ] {
+            let error = result.expect_err("a malformed catalog must fail refresh");
+            assert!(error.starts_with("/v1/models: Failed to parse"), "{error}");
+        }
+    }
+
+    let base = serve_json_routes(vec![("/v1/models", StatusCode::OK, json!({"data": []}))]).await;
+    for result in [
+        read_model_list_and_path(&client, &base, None, true, ROW_PATH).await,
+        read_info_routes(&client, &base, None, true).await,
+    ] {
+        assert!(result.expect("an empty catalog is valid").is_empty());
+    }
 }

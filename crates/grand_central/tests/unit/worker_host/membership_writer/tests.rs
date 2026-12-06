@@ -79,6 +79,7 @@ macro_rules! over_the_table {
 mod engine_id;
 mod expectations;
 mod lives;
+mod model_metadata;
 mod ranks;
 mod references;
 mod removal;

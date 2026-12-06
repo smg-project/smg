@@ -238,6 +238,7 @@ async fn read_info_routes(
         .await
     {
         Ok(models) => {
+            models.record_model_objects(&mut labels);
             if let Some(m) = models.data.first() {
                 if let Some(id) = m.id.as_ref().filter(|id| !id.is_empty()) {
                     labels
@@ -280,6 +281,7 @@ async fn read_model_list_and_path(
         .await
     {
         Ok(models) => {
+            models.record_model_objects(&mut labels);
             if let Some(m) = models.data.first() {
                 if let Some(ref root) = m.root {
                     labels.insert("model_path".to_string(), root.clone());
