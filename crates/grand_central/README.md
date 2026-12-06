@@ -38,7 +38,7 @@ A profile runs three steps over the workers that serve the request's model:
 
 1. **Filter.** Each filter drops workers that should not take the request.
 2. **Score.** Each scorer rates the workers that are left, from 0 to 1.
-3. **Pick.** One picker chooses from the scores: one worker, and up to three alternates.
+3. **Pick.** One picker chooses from the scores: one worker, and up to three alternates in case that worker cannot take the request.
 
 A decision that finds no worker is a *shed*: a refusal that names its reason and, usually, the stage or check that stopped the decision.
 A *stage* is one filter, scorer or picker.
@@ -90,4 +90,4 @@ cargo run -p smg-grand-central --features in-process --example in_process
 
 [What works where](docs/what-works-where.md) sets each feature against the four programs that run a spec.
 The reference lists each case that this build refuses: [What is not built yet](REFERENCE.md#what-is-not-built-yet).
-It still calls the policy spec "the policy document".
+The reference calls the policy spec "the policy document".
