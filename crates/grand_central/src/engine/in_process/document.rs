@@ -450,6 +450,13 @@ pub(in crate::engine) struct InForce {
     /// nowhere.
     pub(super) limits_estimate: bool,
     /// Whether a load limit of an admission of the document that is on
+    /// reads the tokens left to prefill
+    /// ([`Admitted::sized`](crate::engine::framework::admission::Admitted::sized)),
+    /// read once, here. A pair's judge tests it once, in line
+    /// ([`super::hold::pair_inside`]): a pair of a document none of whose
+    /// load limits reads them pays that one test for the term.
+    pub(super) sizes: bool,
+    /// Whether a load limit of an admission of the document that is on
     /// reads the encoders' pool, read once, here. A request that lends
     /// three lists then has the third asked its word
     /// ([`super::admitted::encoders_asked`]) where the load limits of its
@@ -783,6 +790,7 @@ impl InForce {
         let settles = on.is_some_and(|on| on.trues_up());
         let admits = on.is_some();
         let charges = on.is_some_and(|on| on.has_limits());
+        let sizes = on.is_some_and(|on| on.sized());
         let load_limits_encoders = on.is_some_and(|on| on.reads_encoders());
         let holds_labels = engine.holds_labels();
         let fronts_first_asks = engine.fronts_by_rank()
@@ -895,6 +903,7 @@ impl InForce {
             admits,
             charges,
             limits_estimate: on.is_some_and(|on| on.takes_estimates()),
+            sizes,
             load_limits_encoders,
             fronts_first_asks,
             samples,

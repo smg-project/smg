@@ -813,8 +813,20 @@ pub(crate) fn keyed_under_sessions(kept: RulePlaced) -> AppliedSpec {
 /// shorter copy at another worker reads as none. The read's own answer
 /// picks nobody, so it writes nothing.
 pub(crate) fn recorded(engine: &InProcess, list: &[Arc<dyn Worker>], tokens: &[u32]) -> Vec<u32> {
+    recorded_at(engine, list, tokens, Phase::Single)
+}
+
+/// [`recorded`] of the record that a decision of `phase` reads: a pair's
+/// side keeps its own, at the side's phase.
+pub(crate) fn recorded_at(
+    engine: &InProcess,
+    list: &[Arc<dyn Worker>],
+    tokens: &[u32],
+    phase: Phase,
+) -> Vec<u32> {
     let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
     let mut asked = request();
+    asked.facts.phase = phase;
     asked.facts.now_micros = engine.clock.micros(Instant::now());
     hashes.write_to(&mut asked.facts);
     let nobody = over_none(engine.loaded(), &asked);

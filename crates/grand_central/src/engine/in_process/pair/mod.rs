@@ -173,8 +173,8 @@ use crate::{
         decision_engine::{DecideOutcome, HeldDecision, HeldDecode, Leased, Request},
         demands::{Demands, UnmetDemand},
         framework::{
-            limits::Charged, pair_classes::PartnerClasses, written, Engine, FollowsBy, Holding,
-            Issuing, PairPools, Scratch, ShedOver, UNWRITTEN_ROOM,
+            admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, written, Engine,
+            FollowsBy, Holding, Issuing, PairPools, Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -893,6 +893,16 @@ impl<'a> PairLists<'a> {
         held: Option<&Target>,
         room: &mut Decision,
     ) {
+        // A first decision of a pair that is sized by its prefills' column
+        // is judged inside that decision, on a road of its own. Every other
+        // pair pays one test of the document's word for it.
+        if held.is_none() {
+            let (facts, lists) = (&request.facts, [sides.0, sides.1]);
+            if let Some(sized) = hold::pair_inside(engine, facts, lists, None, loads, now) {
+                self.decide_sizing_over(engine, sides, loads, now, request, sized, room);
+                return;
+            }
+        }
         // A first decision is judged here where its document turns an
         // admission on: the decision below holds no judge, and declines no
         // request for its wires. A pair that a limit of its admission
@@ -921,8 +931,84 @@ impl<'a> PairLists<'a> {
             counted,
             None,
             false,
+            NoStep,
             room,
         );
+    }
+
+    /// [`Self::decide_over`] for the first decision of a pair that takes
+    /// its admission step inside its decision, under `load_limits`
+    /// ([`hold::pair_inside`]). The pair is sized by its prefills' column,
+    /// as the placing call sizes it ([`decided_sizing`]): the two entries
+    /// count one pair alike. The limits charge it first, and the shed of a
+    /// pair that a limit in `enforce` refuses is its answer.
+    ///
+    /// This entry issues no lease whose word would end a booking, and
+    /// keeps none ([`admitted::unleased`]). Under `count-only` the step is
+    /// taken once, at the pair's estimate ([`hold::once`]). What it books
+    /// stands through the decision, as at the placing call, and ends
+    /// behind it. A decision that is declined ahead of its columns takes
+    /// the step behind it, at the whole prompt. Load limits under `enforce`
+    /// take no step here.
+    ///
+    /// Out of line and cold, with a closure of its own: no other pair runs
+    /// its copy of the decision.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a pair's own decision over its two lists, its load limits and its room"
+    )]
+    fn decide_sizing_over(
+        &self,
+        engine: Loaded<'_, '_>,
+        sides: (&PoolMembers, &PoolMembers),
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+        request: &mut Request<'_>,
+        load_limits: &Arc<LoadLimits>,
+        room: &mut Decision,
+    ) {
+        if let Some(refused) = admitted::charged_first(engine, &request.facts, None, None, now) {
+            *room = refused;
+            return;
+        }
+        // Under `enforce` the step reads as taken from the start.
+        let mut taken = load_limits.hold().enforce.then_some(Step::Go);
+        let stepped = StepBy(
+            |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+                hold::once(&mut taken, || {
+                    let left = hold::pair_estimate(engine, load_limits, facts, prefills, cx);
+                    hold::pair_step(engine, load_limits, facts, None, now, left)
+                })
+            },
+        );
+        // No tree is asked for, and the entry is handed no target: this
+        // decision is a first one.
+        self.decide_sides::<false>(
+            engine,
+            sides,
+            loads,
+            now,
+            request,
+            (None, None),
+            |_| None,
+            overlap::no_list,
+            |_| true,
+            SessionCountedUnder::default,
+            None,
+            false,
+            stepped,
+            room,
+        );
+        // A decision that reached no column was declined ahead of it, and
+        // takes the step here. What the step booked ends at this drop.
+        let (facts, whole) = (
+            &request.facts,
+            load_limits.left(request.facts.prompt_size(), 0),
+        );
+        let behind = || hold::pair_step(engine, load_limits, facts, None, now, whole);
+        drop(taken.unwrap_or_else(behind));
     }
 
     /// [`Self::decide_over`], and where the request's caller sends it:
@@ -1000,6 +1086,7 @@ impl<'a> PairLists<'a> {
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
         unread: bool,
+        mut stepped: impl PairStep,
         room: &mut Decision,
     ) {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
@@ -1469,7 +1556,16 @@ impl<'a> PairLists<'a> {
                 };
                 match held {
                     None => {
-                        let (sides, pool) = ((cx, stated.unwrap_or([cx, cx])), &prefill_facts);
+                        let sides = stated.unwrap_or([cx, cx]);
+                        // The admission's step of a pair that is sized by
+                        // its prefills' column stands here, ahead of every
+                        // stage ([`PairStep`]). A step that answers is the
+                        // decision.
+                        if let Some(answer) = stepped.take(facts, prefill_column, sides[0]) {
+                            *room = answer;
+                            return;
+                        }
+                        let (sides, pool) = ((cx, sides), &prefill_facts);
                         decide_records(engine, facts, sides, unmet, pool, pools, scratch, room);
                     }
                     Some(held) => {
@@ -1613,6 +1709,59 @@ impl<'a> PairLists<'a> {
         if let Some(tried) = tried {
             single::TRIED.set(tried);
         }
+    }
+}
+
+/// What a pair's first decision is asked where it is handed its prefills'
+/// column, ahead of every stage: the admission's step of a pair whose load
+/// limits read the tokens left to prefill, which sizes the pair by that
+/// column. An answer is the pair's decision: a ticket or a refusal, with no
+/// stage asked. `facts` are the request's as the decision reads them,
+/// `prefills` the column, and `cx` the prefill side's constraints, which
+/// state the prefills the request can go to.
+///
+/// Every other pair hands [`NoStep`], which answers nothing: its decision
+/// holds no instruction of the step.
+pub(super) trait PairStep {
+    /// The step's answer, where it answers.
+    fn take(
+        &mut self,
+        facts: &RequestFacts<'_>,
+        prefills: &[AffinityFacts],
+        cx: &Constraints<'_>,
+    ) -> Option<Decision>;
+}
+
+/// No step: the word of a pair that takes none inside its decision.
+pub(super) struct NoStep;
+
+impl PairStep for NoStep {
+    #[inline(always)]
+    fn take(
+        &mut self,
+        _: &RequestFacts<'_>,
+        _: &[AffinityFacts],
+        _: &Constraints<'_>,
+    ) -> Option<Decision> {
+        None
+    }
+}
+
+/// The step `F` takes ([`PairStep`]): the holding road's own closure.
+pub(super) struct StepBy<F>(pub(super) F);
+
+impl<F> PairStep for StepBy<F>
+where
+    F: FnMut(&RequestFacts<'_>, &[AffinityFacts], &Constraints<'_>) -> Option<Decision>,
+{
+    #[inline(always)]
+    fn take(
+        &mut self,
+        facts: &RequestFacts<'_>,
+        prefills: &[AffinityFacts],
+        cx: &Constraints<'_>,
+    ) -> Option<Decision> {
+        (self.0)(facts, prefills, cx)
     }
 }
 
@@ -2446,7 +2595,7 @@ pub(super) fn decide<'p>(
     let room = &mut decision;
     decide_with(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, said, false,
-        room,
+        NoStep, room,
     );
     debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
     decision
@@ -2492,6 +2641,11 @@ pub(super) fn unanswered() -> DecideOutcome {
 /// pair's admission by a function of its own, behind the same byte
 /// ([`Loaded::decide_without_lease_beside`]): the judge and the hold's
 /// step, and the word of a charge that its host's filing keeps.
+///
+/// The lists' own decision does not ask here for a pair that is sized by
+/// its prefills' column: it judges that pair inside its decision
+/// ([`PairLists::decide_sizing_over`]). A deciding thread brings no such
+/// pair: under a controller no load limit of a pair's side takes the term.
 #[inline(always)]
 pub(super) fn judge_first(
     own: Loaded<'_, '_>,
@@ -2537,6 +2691,7 @@ fn decide_with<'p, 'h>(
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
     unread: bool,
+    stepped: impl PairStep,
     room: &mut Decision,
 ) {
     // The engine's own value of each list, asked of the list's cell once.
@@ -2556,7 +2711,7 @@ fn decide_with<'p, 'h>(
     if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_sides::<true>(
             own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
-            unread, room,
+            unread, stepped, room,
         );
         return;
     }
@@ -2565,7 +2720,7 @@ fn decide_with<'p, 'h>(
     let hashed = overlap::no_list;
     lists.decide_sides::<false>(
         own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said, unread,
-        room,
+        stepped, room,
     );
 }
 
@@ -2705,7 +2860,10 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// hold's refusal is ([`issued`]). Under a document one of
 /// whose admissions keeps a booking, a first decision of a band they hold
 /// is the admission's to answer, by a road of its own
-/// ([`decided_holding`]). The pair's decision itself holds no judge.
+/// ([`decided_holding`]). So is a pair that is sized by its prefills'
+/// column, under either kind of admission: its step stands inside its
+/// decision ([`decided_sizing`]). The pair's decision itself holds no
+/// judge.
 ///
 /// Under a document that states a limit of tokens a first decision is
 /// judged by the step that keeps the word of its charge
@@ -2780,24 +2938,45 @@ pub(super) fn decided<'p, 'h>(
             // the road that keeps the word behind the pair's issue. A
             // pair that none charged goes on as under any other document.
             let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-            let refused = if own.document.settles {
+            // What a limit of tokens charged a pair that takes its step
+            // inside its decision.
+            let mut kept = None;
+            let judged = if own.document.settles {
                 match admitted::pair_keeping(own, facts, lists, wires, late, loads, now) {
-                    Ok(word) if word.any() => {
+                    Ok((word, None)) if word.any() => {
                         decided_settling(
                             own, lists, request, loads, now, token_key, hashed, sends_to, counted,
                             lends, unread, late, word, answer,
                         );
                         return;
                     }
-                    Ok(_) => None,
-                    Err(refused) => Some(refused),
+                    Ok((word, inside)) => {
+                        kept = word.any().then_some(word);
+                        Ok(inside)
+                    }
+                    Err(refused) => Err(refused),
                 }
             } else {
                 admitted::pair(own, facts, lists, wires, late, loads, now)
             };
-            if let Some(refused) = refused {
-                answer.decision = refused;
-                issued(own, request, answer, None, now, false);
+            // The judge's answer is read where it was written: a refusal
+            // is copied once, into the answer's room.
+            let inside = match judged {
+                Ok(inside) => inside,
+                Err(refused) => {
+                    answer.decision = refused;
+                    issued(own, request, answer, None, now, false);
+                    return;
+                }
+            };
+            // A pair that is sized by its prefills' column takes its step
+            // inside its decision, under either kind of admission: the
+            // judge answered its load limits.
+            if let Some(sized) = inside {
+                decided_sizing(
+                    own, lists, request, sized, loads, now, token_key, hashed, sends_to, counted,
+                    lends, unread, late, kept, answer,
+                );
                 return;
             }
             if own.document.holds_band(request.facts.priority) {
@@ -2909,7 +3088,7 @@ fn decided_beside<'p, 'h>(
     let into = &mut answer.decision;
     decide_with(
         own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        into,
+        NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, held.is_some());
@@ -2989,7 +3168,7 @@ fn decided_holding<'p, 'h>(
     let into = &mut answer.decision;
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        into,
+        NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);
@@ -3000,6 +3179,107 @@ fn decided_holding<'p, 'h>(
     if let Some(booking) = booking {
         let later = request.constraints.decode_later;
         booking.keep_pair(own, later, answer);
+    }
+}
+
+/// [`decided_holding`] and [`decided_settling`] for a pair that is sized by
+/// its prefills' column, as its judge answered ([`hold::pair_inside`]):
+/// `load_limits` read the tokens left to prefill, and its own profile reads
+/// who holds the prompt at the prefill phase. Its entry sends it here
+/// itself ([`decided`]). The pair's part is one request and its estimate
+/// ([`hold::pair_estimate`]), so its step stands inside its decision,
+/// where the decision is handed that column, ahead of every stage
+/// ([`PairStep`]): no road takes a second walk. A pair that the step
+/// answers has no stage asked and no shadow counted, and nothing is kept
+/// of where its prompt would go: it leaves its ticket or its refusal, and
+/// its count.
+///
+/// The step is taken once ([`hold::once`]): a side that walks a tree its
+/// host lends may ask it again, and reads the first answer. A decision
+/// that is declined ahead of its columns takes the step behind it at the
+/// whole prompt, so every first ask is judged and counted once.
+///
+/// `word` is what a limit of tokens charged the pair, which is kept behind
+/// its issue as [`decided_settling`] keeps it, and none for a pair that
+/// none charged. Out of line and cold, with a closure of its own: no other
+/// pair runs its copy of the decision.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a pair's decision as its host takes it, its load limits, its maker's three words, its trace's word, its call's request, the word of its charge and its answer's room"
+)]
+fn decided_sizing<'p, 'h>(
+    own: Loaded<'_, '_>,
+    lists: &PairLists<'_>,
+    request: &mut Request<'_>,
+    load_limits: &Arc<LoadLimits>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+    sends_to: impl Fn(&Target) -> bool,
+    counted: impl FnOnce() -> SessionCountedUnder,
+    lends: Lends<'_>,
+    unread: bool,
+    late: Option<&Made<'_, '_>>,
+    word: Option<Charged>,
+    answer: &mut DecideOutcome,
+) {
+    let shadowed = own.document.any_shadow;
+    let mut said: SidesSaid = [None; 2];
+    let room = shadowed.then_some((&mut said, lends));
+    let counted = move || counted();
+    let mut taken = None;
+    let stepped = StepBy(
+        |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+            hold::once(&mut taken, || {
+                let left = hold::pair_estimate(own, load_limits, facts, prefills, cx);
+                hold::pair_step(own, load_limits, facts, late, now, left)
+            })
+        },
+    );
+    let first = (None, None);
+    let into = &mut answer.decision;
+    decide_with(
+        own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
+        stepped, into,
+    );
+    // A decision that reached no column was declined ahead of it.
+    let facts = &request.facts;
+    let step = taken.unwrap_or_else(|| {
+        let whole = load_limits.left(facts.prompt_size(), 0);
+        hold::pair_step(own, load_limits, facts, late, now, whole)
+    });
+    let booking = match step {
+        Step::Answer(decision) => {
+            answer.decision = decision;
+            issued(own, request, answer, None, now, false);
+            return;
+        }
+        Step::Go => None,
+        Step::Booked(booked) => Some(booked),
+    };
+    if shadowed {
+        count_sides(own, &said, false);
+    }
+    let later = request.constraints.decode_later;
+    match word {
+        None => {
+            let keyed = !request.facts.session_key.is_none();
+            let owed = later || own.document.hears_leases_of_pair(keyed);
+            issued(own, request, answer, None, now, owed);
+            if let Some(booking) = booking {
+                booking.keep_pair(own, later, answer);
+            }
+        }
+        // The engine is owed a word of this pick's lease, whatever the
+        // document hears of one: the end of the pair's decode trues the
+        // limits up.
+        Some(word) => {
+            issued(own, request, answer, None, now, true);
+            hold::keep_pair_charged(own, booking, later, answer, word);
+        }
     }
 }
 
@@ -3069,7 +3349,7 @@ fn decided_settling<'p, 'h>(
     let into = &mut answer.decision;
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        into,
+        NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);

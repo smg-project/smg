@@ -81,7 +81,10 @@
 //! placing call: a decision the call makes again passes with no part
 //! booked, as a retry does. A request of an admission that keeps no
 //! booking is judged by the step inside that judge, and is decided on
-//! the road every other request takes.
+//! the road every other request takes. Under load limits that read the
+//! tokens left to prefill, a pair whose own profile reads who holds the
+//! prompt at the prefill phase takes its step inside its first decision,
+//! under either kind of admission ([`pair_inside`]).
 //!
 //! Of a host's own calls the placing calls alone take a ticket back. A
 //! request that its host decides by a maker of its own passes the same
@@ -123,6 +126,7 @@ use super::{
 };
 use crate::{
     engine::{
+        affinity_feed::Feed,
         decision::{
             Decision, Pick, Queue, Share, Shed, ShedReason, Trace, ADMISSION, ADMISSION_CLOSED,
         },
@@ -135,7 +139,7 @@ use crate::{
             limits::Charged,
         },
         lease_events,
-        view::{Constraints, RequestFacts},
+        view::{AffinityFacts, Constraints, Phase, RequestFacts},
     },
     store::GatewayId,
     tracking::lease::{Lease, LeaseId, Side},
@@ -639,9 +643,10 @@ impl<'m> Unfiled<'m> {
 /// ([`LoadLimits::left`]), so what its booking moves in, its end moves out. A
 /// pair, or a request with an item, that a binding of the `single` plan
 /// covers is asked of such load limits ahead of its decline. A single request
-/// of such load limits takes the step with its estimate ([`single_sized`]). A
-/// caller that read the load limits' word ahead of the step reads it once: the
-/// step is in line there.
+/// of such load limits takes the step with its estimate ([`single_sized`]),
+/// and so does a pair that is sized by its prefills' column
+/// ([`pair_step`]). A caller that read the load limits' word ahead of the
+/// step reads it once: the step is in line there.
 ///
 /// [`Hold::keeps`]: crate::engine::framework::admission::Hold::keeps
 #[inline(always)]
@@ -1431,7 +1436,10 @@ fn charged_behind(
 /// `take` makes the step at the form's first ask and `taken` keeps it, so
 /// a form asked again reads the first answer, with nothing judged or
 /// counted a second time. None where the step lets the request go on.
-fn once<'m>(taken: &mut Option<Step<'m>>, take: impl FnOnce() -> Step<'m>) -> Option<Decision> {
+pub(super) fn once<'m>(
+    taken: &mut Option<Step<'m>>,
+    take: impl FnOnce() -> Step<'m>,
+) -> Option<Decision> {
     match taken.get_or_insert_with(take) {
         Step::Answer(answer) => Some(*answer),
         Step::Go | Step::Booked(_) => None,
@@ -1574,7 +1582,9 @@ pub(super) fn single_estimated<'a>(
 /// a pair it decides ([`Asker`]). A pair no admission holds, and one whose
 /// admission keeps no booking, is decided as ever: the pair's entry
 /// judges such a pair itself, ahead of its decision ([`admitted::pair`],
-/// [`admitted::pair_unleased`]).
+/// [`admitted::pair_unleased`]). A pair that is sized by its prefills'
+/// column takes its step inside its decision, and is not asked here
+/// ([`pair_inside`]).
 pub(super) fn pair<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
@@ -1597,6 +1607,108 @@ pub(super) fn pair<'m>(
         ),
         _ => Step::Go,
     }
+}
+
+/// The load limits under which a pair's first decision takes its admission
+/// step inside itself, where it is handed its prefills' column
+/// ([`super::pair::PairStep`]): they hold the pair's band and read the
+/// tokens left to prefill ([`LoadLimits::sized`]), the ask is its call's
+/// first, and the pair's own profile reads who holds the prompt at the
+/// prefill phase, so its decision is handed that column on every road.
+/// The pair is then sized by its estimate ([`pair_estimate`]).
+///
+/// `None` for every other pair. One that such load limits hold has no
+/// estimate: its profile names no holder of its prefills, its pick states
+/// no holding, and its send counts whole. It takes its step ahead of its
+/// decision at its whole prompt, as under load limits of any other term
+/// ([`pair`]).
+#[inline]
+pub(super) fn pair_inside<'m>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    sides: [&'m PoolMembers; 2],
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<&'m Arc<LoadLimits>> {
+    // One test of the document's word for a pair of any other document, in
+    // line at each caller.
+    if !own.document.sizes || facts.attempt != 0 || !first_ask(late) {
+        return None;
+    }
+    pair_reads_holders(own, facts, sides, loads, now)
+}
+
+/// [`pair_inside`]'s last two words, under a document one of whose load
+/// limits reads the tokens left to prefill: whether the pair's own profile
+/// reads who holds the prompt at the prefill phase, and whether such load
+/// limits hold its band. Out of line and cold: a pair of any other
+/// document runs neither.
+#[cold]
+#[inline(never)]
+fn pair_reads_holders<'m>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    sides: [&'m PoolMembers; 2],
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<&'m Arc<LoadLimits>> {
+    let engine = own.document.spec.engine();
+    let reads = engine.needs_for_phase(Phase::Prefill).affinity
+        && engine.profile_reads_affinity(facts.model, Phase::Prefill);
+    if !reads {
+        return None;
+    }
+    admitted::held_by(own, facts, &sides, loads, now).filter(|load_limits| load_limits.sized())
+}
+
+/// The tokens of its prompt that `load_limits` take a pair to leave to
+/// prefill, ahead of its pick: its prompt's tokens less what the deepest
+/// holder among its prefills holds of them, by the prefills' column alone
+/// ([`overlap::deepest`]), under the floor of the count that the load
+/// limits' own term reads ([`LoadLimits::left`]). `cx` are the prefill
+/// side's constraints, which state the prefills the pair can go to. The
+/// whole prompt where the column names no holder among them.
+pub(super) fn pair_estimate(
+    own: Loaded<'_, '_>,
+    load_limits: &LoadLimits,
+    facts: &RequestFacts<'_>,
+    prefills: &[AffinityFacts],
+    cx: &Constraints<'_>,
+) -> u32 {
+    let stated = facts.prompt_size();
+    let blocks = facts.blocks(own.document.spec.block_size());
+    let deepest = overlap::deepest(Feed::Column(prefills), cx.places, blocks);
+    load_limits.left(stated, deepest.share().held_of(stated))
+}
+
+/// The admission step of a pair that is sized by its prefills' column
+/// ([`pair_inside`]): [`pair`]'s step with `left`, the pair's estimate of
+/// the tokens it leaves to prefill, or its whole prompt where its decision
+/// was declined ahead of that column. Its part books the estimate on the
+/// prefills and the whole prompt on the decodes: a decode worker prefills
+/// nothing. An admission that keeps no booking judges and counts the same
+/// part.
+pub(super) fn pair_step<'m>(
+    own: Loaded<'_, '_>,
+    load_limits: &'m Arc<LoadLimits>,
+    facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
+    now: Instant,
+    left: u32,
+) -> Step<'m> {
+    let keeps = load_limits.hold().keeps();
+    step_as(
+        own,
+        load_limits,
+        facts,
+        FIRST | DECODES,
+        late,
+        None,
+        now,
+        keeps,
+        Some(left),
+    )
 }
 
 /// Behind a decode call that issued the side of a pair, where the side's
