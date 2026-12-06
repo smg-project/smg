@@ -1111,9 +1111,12 @@ impl Config {
     /// The KV-event publisher of worker number `index` (gRPC workers first,
     /// then ZMQ ranks), when publishing is on and the engine is realistic.
     /// `dp_rank` is the rank the engine advertises: 0 for a gRPC worker, the
-    /// engine index for a ZMQ rank. The publisher names it where the engine
-    /// runs several ranks: a ZMQ rank past rank 0, or one of several ZMQ
-    /// ranks of this process (a gRPC worker publishes for one rank alone).
+    /// engine index for a ZMQ rank. The publisher names it where this process
+    /// shows an engine of several ranks: a ZMQ rank past rank 0, or one of
+    /// several ZMQ ranks of this process (a gRPC worker publishes for one rank
+    /// alone). A ZMQ rank 0 alone in its process names none, also as rank 0
+    /// of a group split over processes, which it cannot tell from an engine
+    /// of one rank.
     pub(crate) fn kv_zmq_for(&self, index: u16, dp_rank: i32) -> Option<KvZmqConfig> {
         if !self.realistic {
             return None;

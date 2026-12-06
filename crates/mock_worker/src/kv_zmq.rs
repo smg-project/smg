@@ -34,11 +34,13 @@
 //! and nothing else (no medium, group or spec fields), one per radix node
 //! (here: per contiguous run of blocks a request completed); a `BlockRemoved`
 //! carries one node's hashes (here: one per evicted block); the batch's third
-//! slot (`attn_dp_rank`) is nil for an engine of one rank and names the rank
-//! of an engine of several, as SGLang names it under attention DP; the
-//! publisher starts with an `AllBlocksCleared` batch, as the scheduler does;
-//! replay replies are
-//! `[routing…, seq, payload]` and `[routing…, END, b""]`.
+//! slot (`attn_dp_rank`) names the rank of a ZMQ rank past rank 0 or of one
+//! of several ZMQ ranks of the process, as SGLang names it under attention
+//! DP, and is nil otherwise (a gRPC worker; a ZMQ rank 0 alone in its
+//! process, also as rank 0 of a group split over processes, which the
+//! process cannot tell from an engine of one rank); the publisher starts
+//! with an `AllBlocksCleared` batch, as the scheduler does; replay replies
+//! are `[routing…, seq, payload]` and `[routing…, END, b""]`.
 
 use std::{cmp::Ordering, collections::VecDeque};
 
@@ -82,11 +84,14 @@ pub(crate) struct KvZmqConfig {
     pub(crate) replay: bool,
     pub(crate) topic: String,
     pub(crate) buffer_steps: usize,
-    /// The rank of the publisher's engine where the engine runs several
-    /// ranks (a ZMQ rank: the engine index it advertises), `None` for an
-    /// engine of one rank (a gRPC worker, a lone ZMQ rank 0). The vLLM wire's
-    /// `data_parallel_rank` slot carries it, 0 for `None`; the SGLang wire's
-    /// `attn_dp_rank` slot carries it, nil for `None`.
+    /// The rank a ZMQ rank advertises (its engine index) where its process
+    /// shows an engine of several ranks (a rank past rank 0, or one of
+    /// several ZMQ ranks of the process); `None` otherwise: a gRPC worker,
+    /// and a ZMQ rank 0 alone in its process, also as rank 0 of a group split
+    /// over processes, which the process cannot tell from an engine of one
+    /// rank. The vLLM wire's `data_parallel_rank` slot carries it, 0 for
+    /// `None`; the SGLang wire's `attn_dp_rank` slot carries it, nil for
+    /// `None`.
     pub(crate) dp_rank: Option<i32>,
     pub(crate) wire: Wire,
 }
@@ -970,6 +975,11 @@ mod tests {
     fn the_relay_normalizes_the_payload_back_into_the_proto() {
         let payload = encode_batch(&sample_batch(), None, Wire::Vllm, &[]);
         let wire: WireBatch = rmp_serde::from_slice(&payload).expect("the relay decodes it");
+        assert_eq!(
+            wire.dp_rank,
+            Some(0),
+            "the vLLM wire writes rank 0 for `None`"
+        );
         let mut event_id = 0;
         let relayed = Normalizer::new().normalize_batch(wire, 7, &mut event_id);
         assert_eq!(relayed.sequence_number, 7);

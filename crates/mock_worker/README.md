@@ -462,8 +462,10 @@ hashes (SGLang takes the first eight digest bytes signed), `BlockStored` with
 only `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`
 (one per radix node: here one per contiguous run a request completed),
 `BlockRemoved` with one node's hashes (here one per evicted block), an
-`attn_dp_rank` that is nil for an engine of one rank and names the rank of a
-ZMQ rank of several (as SGLang names it under attention DP), an
+`attn_dp_rank` that names the rank of a ZMQ rank past rank 0 or of one of
+several ZMQ ranks of the process (as SGLang names it under attention DP) and
+is nil otherwise (a gRPC worker, or a ZMQ rank 0 alone in its process, also
+as rank 0 of a group split over processes), an
 `AllBlocksCleared` batch at startup as the scheduler
 publishes, and replay replies without the topic frame (`[b"", seq, payload]`,
 then `[b"", END, b""]`).
