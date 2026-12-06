@@ -324,7 +324,7 @@ So up to `queue_size` requests held at the controller are placed together, and n
 | The hold is full, or the request's band is at its entry's cap. | 429, code `policy_hold_full`, with `Retry-After`. |
 | The request waited past `queue_timeout_ms`, or past its band's own. | 429, code `policy_hold_timeout`, with `Retry-After`. |
 | The gateway shuts down. | 503, code `server_shutting_down`, with `Retry-After`. |
-| Under a controller, over gRPC: the request gets no worker within `--queue-timeout-secs` of the gateway accepting it. Time on a ticket between two asks does not count. | 503, code `selection_queue_timeout`, with a `Retry-After` of 2 seconds: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
+| Under a controller, over gRPC: the request gets no worker within `--queue-timeout-secs` of the request queue's permit. Time on a ticket between two asks does not count. | 503, code `selection_queue_timeout`, with a `Retry-After` of 2 seconds: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 
 A held request has had no byte sent, even one that will stream its answer, so the gateway can still answer any status.
 A client that leaves gives up its place.
