@@ -10,12 +10,12 @@ use crate::{
     service::{
         controller::{
             decision_slots::tests::holder,
-            election::{
+            floor::FLOOR_BELIEVED,
+            replication::election::{
                 self,
                 tests::{ended, until, Said},
                 ElectionObservation,
             },
-            floor::FLOOR_BELIEVED,
             service::successor,
         },
         elector::{ElectionSettings, Elector, TickOutcome},

@@ -13,9 +13,11 @@ use crate::{
     service::{
         controller::{
             config::Config,
-            election::{self, ElectionConfig, ElectionObservation, LeasePlace, Running},
             metrics::LoadTotals,
             readiness::Readiness,
+            replication::election::{
+                self, ElectionConfig, ElectionObservation, LeasePlace, Running,
+            },
         },
         elector::ElectionSettings,
     },

@@ -35,10 +35,9 @@ use crate::{
     service::{
         controller::{
             decide::{Streams, MAX_STREAMS},
-            election::LeasePlace,
             gateways::{tests::leading, Gateways, SpecAnswer},
             policy::generations::{tests::LEAST_LOAD, Format, Generations},
-            replication::tests::journaled_from,
+            replication::{election::LeasePlace, tests::journaled_from},
             watch_workers::{fill_within, PAGE_BYTES},
             worker_wire,
         },

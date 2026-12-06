@@ -34,14 +34,18 @@ use crate::{
     service::{
         controller::{
             decision_slots::tests::holder,
-            election::{ElectionObservation, Leadership, LeasePlace},
             gateways::tests::PATIENT,
             membership::tests::Logged,
             principal::{tests::told, Principal},
             readiness::{tests::detached, Phase},
-            replication::{journaled, tests::journaled_from, FIRST_PLACES, WATCHED_EVENTS},
+            replication::{
+                election::{ElectionObservation, Leadership, LeasePlace},
+                journaled,
+                standby::{Follower, Lag, LagWriter},
+                tests::journaled_from,
+                FIRST_PLACES, WATCHED_EVENTS,
+            },
             service::Follows,
-            standby::{Follower, Lag, LagWriter},
             tell_role, worker_wire,
         },
         elector::{Elector, TickOutcome},

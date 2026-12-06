@@ -130,7 +130,7 @@ pub enum LeasePlace {
 
 impl LeasePlace {
     /// Whether another replica can see the lease.
-    pub(super) fn is_shared(&self) -> bool {
+    pub(in crate::service::controller) fn is_shared(&self) -> bool {
         !matches!(self, Self::Process)
     }
 }
@@ -1258,5 +1258,5 @@ fn give_up(elector: &mut Elector) {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/service/controller/election/tests/mod.rs"]
-pub(super) mod tests;
+#[path = "../../../../tests/unit/service/controller/replication/election/tests/mod.rs"]
+pub(in crate::service::controller) mod tests;

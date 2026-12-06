@@ -14,8 +14,8 @@ use crate::{
     service::{
         controller::{
             decision_slots::tests::{followed, frame_for, holder, lent_pick, preset, written},
-            election::LeasePlace,
             replication::{
+                election::LeasePlace,
                 journaled,
                 tests::{journaled_from, parts},
                 Replication,
