@@ -2312,6 +2312,143 @@ async fn a_model_the_cards_mark_is_read_by_its_table_under_the_legacy_header() {
     the_marked_table_reads_under(ParserChoice::Symphony, &legacy).await;
 }
 
+/// One Messages request for the marked model through `router`, streamed or
+/// not, with the `lookup` tool declared: the status, the `x-smg-parser`
+/// response header, and the message. A stream's events are folded into the
+/// whole message's shape (each block as its start event opens it, its
+/// thinking and text deltas joined into it, a `tool_use` block's input read
+/// from its joined `input_json_delta` parts, the stop reason of the
+/// `message_delta`), so one set of checks reads both.
+async fn marked_message(
+    router: &GrpcRouter,
+    stream: bool,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body = json!({
+        "model": MARKED_MODEL, "max_tokens": 64, "stream": stream,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "name": "lookup",
+            "input_schema": {"type": "object", "properties": {"q": {"type": "integer"}}}
+        }]
+    });
+    let response = router
+        .route_messages(
+            None,
+            &tenant_meta,
+            Arc::new(message_request(body)),
+            MARKED_MODEL,
+        )
+        .await;
+    let status = response.status();
+    let parser = response
+        .headers()
+        .get("x-smg-parser")
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let text = String::from_utf8_lossy(&bytes);
+    if !stream {
+        let message: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|_| json!(text));
+        return (status, parser, message);
+    }
+    let (mut content, mut inputs, mut stop_reason) = (Vec::new(), Vec::new(), json!(null));
+    for data in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        let event: serde_json::Value = serde_json::from_str(data).expect("event json");
+        let delta = &event["delta"];
+        match event["type"].as_str() {
+            Some("content_block_start") => {
+                content.push(event["content_block"].clone());
+                inputs.push(String::new());
+            }
+            Some("content_block_delta") => {
+                let index = event["index"].as_u64().unwrap_or_default() as usize;
+                let (Some(block), Some(input)) = (content.get_mut(index), inputs.get_mut(index))
+                else {
+                    continue;
+                };
+                match delta["type"].as_str() {
+                    Some("thinking_delta") => {
+                        let joined = format!(
+                            "{}{}",
+                            block["thinking"].as_str().unwrap_or_default(),
+                            delta["thinking"].as_str().unwrap_or_default()
+                        );
+                        block["thinking"] = json!(joined);
+                    }
+                    Some("text_delta") => {
+                        let joined = format!(
+                            "{}{}",
+                            block["text"].as_str().unwrap_or_default(),
+                            delta["text"].as_str().unwrap_or_default()
+                        );
+                        block["text"] = json!(joined);
+                    }
+                    Some("input_json_delta") => {
+                        input.push_str(delta["partial_json"].as_str().unwrap_or_default());
+                    }
+                    _ => {}
+                }
+            }
+            Some("message_delta") => stop_reason = delta["stop_reason"].clone(),
+            _ => {}
+        }
+    }
+    for (block, input) in content.iter_mut().zip(&inputs) {
+        if !input.is_empty() {
+            block["input"] = serde_json::from_str(input).unwrap_or_else(|_| json!(input));
+        }
+    }
+    let message = json!({"content": content, "stop_reason": stop_reason});
+    (status, parser, message)
+}
+
+/// The Messages route reads the marked model by its table under either
+/// parser choice, in both modes, whole and streamed: the thought leaves as a
+/// thinking block, the call as a `tool_use` block whose input holds the
+/// arguments, the stop reason is `tool_use`, and the answer names Symphony.
+#[tokio::test]
+async fn a_message_of_the_model_the_cards_mark_is_read_by_its_table() {
+    for flag in [ParserChoice::Symphony, ParserChoice::Legacy] {
+        for mode in [Mode::Regular, Mode::PrefillDecode] {
+            for stream in [false, true] {
+                let ctx = grpc_ctx_with_parsers(routing_mode(mode), flag, None).await;
+                register_tokenizer_for(
+                    &ctx,
+                    MARKED_MODEL,
+                    MARKED_CHAT_TEMPLATE,
+                    (MARKED_OUTPUT, MARKED_OUTPUT_ID),
+                )
+                .await;
+                for worker_type in roles(mode) {
+                    let port = spawn_engine(vec![MARKED_OUTPUT_ID]).await;
+                    register_worker(
+                        &ctx,
+                        &format!("grpc://127.0.0.1:{port}"),
+                        *worker_type,
+                        ModelCard::new(MARKED_MODEL),
+                    );
+                }
+                let router = GrpcRouter::new(&ctx, mode).expect("router");
+                let (status, parser, message) = marked_message(&router, stream).await;
+                let case = format!("{flag:?} {mode:?} stream={stream}: {message}");
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert_eq!(parser.as_deref(), Some("symphony"), "{case}");
+                let content = &message["content"];
+                assert_eq!(content.as_array().map(Vec::len), Some(2), "{case}");
+                assert_eq!(content[0]["type"], "thinking", "{case}");
+                assert_eq!(content[0]["thinking"], "plan", "{case}");
+                assert_eq!(content[1]["type"], "tool_use", "{case}");
+                assert_eq!(content[1]["name"], "lookup", "{case}");
+                assert_eq!(content[1]["input"], json!({"q": 1}), "{case}");
+                assert_eq!(message["stop_reason"], "tool_use", "{case}");
+            }
+        }
+    }
+}
+
 /// The marked table's two stop tokens as one token each of a tokenizer, under
 /// ids that are not the ones the table names for the format's own encoding.
 const MARKED_STOPS: [(&str, u32); 2] = [("<|call|>", 7_012), ("<|return|>", 7_002)];
