@@ -478,6 +478,35 @@ pub trait Scorer: Lifecycle + Debug {
         0
     }
 
+    /// [`Self::own_by_place`] held to the most rows it hands out: the
+    /// engine asks this hook alone, and a scorer writes one of the two.
+    /// `most` is one or more and [`MAX_TARGETS`] at the most: one for a
+    /// caller that reads the first row handed out and no other, and
+    /// [`MAX_TARGETS`] for every other. Returns how many rows it hands
+    /// out, `most` at the most: the places `keep` kept, in the order it
+    /// was asked, the pick first and its alternates behind it. It asks
+    /// about no place behind the one that makes them `most`. They are the
+    /// first rows the profile's run over the whole pool hands out, in its
+    /// order.
+    ///
+    /// As provided it is [`Self::own_by_place`], which bounds no walk: a
+    /// scorer written before the bound keeps working, and decides as it
+    /// did. Where `most` is one and its rule names more, the engine reads
+    /// the first row it keeps and counts each row behind it as kept,
+    /// unread. A scorer that ends its walk at `most` writes this hook, and
+    /// states the other by it at [`MAX_TARGETS`].
+    fn own_by_place_most(
+        &self,
+        facts: &RequestFacts<'_>,
+        rows: usize,
+        most: usize,
+        place_of: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        let _ = most;
+        self.own_by_place(facts, rows, place_of, keep)
+    }
+
     /// How this scorer's values lie ([`ScoreSpread`]), asked once when the
     /// engine is built. A scorer that writes levels is a rank where its weight
     /// outweighs every stage behind it: a plain decision then asks those stages

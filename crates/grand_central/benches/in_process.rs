@@ -664,6 +664,16 @@ const CELLS: &[Cell] = &[
         validated: host::validated,
         ..Cell::PLAIN
     },
+    // A host's scorer that places a keyed request by itself in the place
+    // of the hash ring's, written with the walk that has no bound: the
+    // engine reaches it through the walk held to its most, as provided.
+    Cell {
+        name: "host_owner",
+        document: || host::owner(preset("consistent_hashing")),
+        request: keyed,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "host_picker",
         document: || host::picker(preset("consistent_hashing"), host::SILENT_PICKER),

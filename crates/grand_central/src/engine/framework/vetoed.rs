@@ -105,7 +105,11 @@ impl Engine {
     /// by its session key. The validator calls it for a profile the plain
     /// ring alone places: its only scorer, with no bound, under the picker
     /// that takes the best score. A decision reads the mark where it reads
-    /// the profile's others ([`keeps_its_key`]). A profile whose picker
+    /// the profile's others ([`keeps_its_key`]). A scorer under this mark
+    /// is asked twice by a walk for one target, where the lifted veto
+    /// alone kept the row its first ask handed out
+    /// ([`Self::walk_ring`]): it names the same places in the same order
+    /// both times, as the plain ring does. A profile whose picker
     /// leaves the placement to its rule takes no mark: no stage of it
     /// places a key. An engine built by hand marks nothing: its host lifts
     /// the veto for the requests it wants kept on their worker

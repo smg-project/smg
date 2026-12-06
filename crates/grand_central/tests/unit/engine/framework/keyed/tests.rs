@@ -3,7 +3,13 @@
 //! reads counted, and the session table left as the whole decision leaves
 //! it.
 
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+};
 
 use super::{
     super::{
@@ -405,6 +411,286 @@ fn a_walk_for_a_caller_that_reads_one_target_hands_out_the_first_alone() {
             "{name}: {by_one_row} of {alone} read one row"
         );
     }
+}
+
+/// [`Listed`] with a count of the workers a walk asked the place of.
+struct Found<'a> {
+    listed: Listed<'a>,
+    found: Cell<u32>,
+}
+
+impl<'a> Found<'a> {
+    fn of(rows: &'a [Candidate]) -> Self {
+        Self {
+            listed: Listed::of(rows),
+            found: Cell::new(0),
+        }
+    }
+
+    /// The places asked for and the rows read since the last call.
+    fn asked(&self) -> (u32, u32) {
+        (self.found.take(), self.listed.read())
+    }
+}
+
+impl PoolRows for Found<'_> {
+    fn len(&self) -> usize {
+        self.listed.len()
+    }
+
+    fn read(&self, place: u32) -> Option<Candidate> {
+        PoolRows::read(&self.listed, place)
+    }
+
+    fn place_of(&self, id: WorkerId) -> Option<u32> {
+        self.found.set(self.found.get() + 1);
+        self.listed.place_of(id)
+    }
+
+    fn generation(&self) -> u64 {
+        self.listed.generation()
+    }
+}
+
+/// `count` rows of a caller's list, each registered at `w<place>` and
+/// ready, and a ring that names the workers at `places` in that order.
+fn named(count: u32, places: &[u32]) -> (Vec<Candidate>, InOrder) {
+    let mut rows = pool(count, 71, 0, 0);
+    for row in &mut rows {
+        row.id = WorkerId::from_address(&format!("w{}", row.position));
+    }
+    let ring = InOrder(places.iter().map(|place| format!("w{place}")).collect());
+    (rows, ring)
+}
+
+/// A keyed request of the session `9` on `ring`, at the ring's first place.
+fn at_first(ring: &InOrder) -> RequestFacts<'_> {
+    RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(9),
+        ring: Some(ring),
+        ring_positions: &[0],
+        ..RequestFacts::default()
+    }
+}
+
+/// The places of a decision's targets, in their order.
+fn places_of(decision: &Decision) -> Vec<u32> {
+    let pick = decision.pick().expect("a pick");
+    pick.targets.iter().map(|target| target.position).collect()
+}
+
+/// A walk for a caller that reads one target asks the stock ring for one
+/// worker where that worker is kept: one place is found and one row read.
+/// The walk of four finds four places and reads four rows, for the same
+/// first target.
+#[test]
+fn a_walk_for_one_target_finds_one_place_where_the_rings_first_worker_is_kept() {
+    let (rows, ring) = named(16, &(0..16).collect::<Vec<u32>>());
+    let found = Found::of(&rows);
+    let facts = at_first(&ring);
+    let cx = Constraints::default();
+    for (engine, name) in [
+        (stock("consistent_hashing").engine(), "stock"),
+        (&hand_built_ring(1.0), "by hand"),
+    ] {
+        let four = engine.decide_keyed(&facts, &found, &cx).expect("four");
+        assert_eq!(places_of(&four), [0, 1, 2, 3], "{name}");
+        assert_eq!(found.asked(), (4, 4), "{name}: the walk of four");
+        let first = engine
+            .decide_keyed_among(&facts, &found, &cx, true, || true)
+            .expect("the first alone");
+        assert_eq!(places_of(&first), [0], "{name}");
+        assert_eq!(found.asked(), (1, 1), "{name}: the walk for one target");
+    }
+}
+
+/// Rows the filters refuse behind the first row kept end no walk for a
+/// caller that reads one target: nobody asks the filters about them. The
+/// ring's first worker is kept and the eight behind it are down. The walk
+/// for one target hands out the first by its one row read, the whole
+/// decision's first target. The walk of four reads the eight, which say
+/// nothing of the rows behind them, and leaves the request to the whole
+/// decision.
+#[test]
+fn rows_refused_behind_the_first_row_kept_end_no_walk_for_one_target() {
+    let (mut rows, ring) = named(16, &(0..16).collect::<Vec<u32>>());
+    for row in &mut rows[1..9] {
+        row.health.healthy = false;
+    }
+    let listed = Listed::of(&rows);
+    let facts = at_first(&ring);
+    let cx = Constraints::default();
+    for (engine, name) in [
+        (stock("consistent_hashing").engine(), "stock"),
+        (&hand_built_ring(1.0), "by hand"),
+    ] {
+        let first = engine
+            .decide_keyed_among(&facts, &listed, &cx, true, || true)
+            .expect("the first alone");
+        assert_eq!(places_of(&first), [0], "{name}");
+        assert_eq!(listed.read(), 1, "{name}: rows read for one target");
+        assert_eq!(first.trace().survivors.get(), None, "{name}");
+        let whole = engine.decide(&facts, &facts_of(&rows), &rows, &cx, &mut Scratch::new());
+        assert_eq!(places_of(&whole)[0], 0, "{name}: the whole decision");
+        assert!(
+            engine.decide_keyed(&facts, &listed, &cx).is_none(),
+            "{name}"
+        );
+        assert_eq!(listed.read(), DRAW_BOUND + 1, "{name}: rows read for four");
+    }
+}
+
+/// A ring that runs out behind its first row kept, short of four, over a
+/// list that holds workers it does not name: two of eight here. The walk
+/// for one target decides by the first row it keeps, the whole decision's
+/// first target, with no survivor counted: the whole decision counts all
+/// eight. The walk of four names no third row and leaves the request to
+/// the whole decision, which says what stands behind the ring's two.
+#[test]
+fn a_walk_for_one_target_decides_on_a_ring_that_runs_out_behind_its_first_row() {
+    let (rows, ring) = named(8, &[3, 5]);
+    let listed = Listed::of(&rows);
+    let facts = at_first(&ring);
+    let cx = Constraints::default();
+    for (engine, name) in [
+        (stock("consistent_hashing").engine(), "stock"),
+        (&hand_built_ring(1.0), "by hand"),
+    ] {
+        let whole = engine.decide(&facts, &facts_of(&rows), &rows, &cx, &mut Scratch::new());
+        assert_eq!(places_of(&whole)[..2], [3, 5], "{name}: the whole decision");
+        assert_eq!(whole.trace().survivors.get(), Some(8), "{name}");
+        assert!(
+            engine.decide_keyed(&facts, &listed, &cx).is_none(),
+            "{name}"
+        );
+        assert_eq!(listed.read(), 2, "{name}: rows read for four");
+        let first = engine
+            .decide_keyed_among(&facts, &listed, &cx, true, || true)
+            .expect("the walk for one target decides");
+        assert_eq!(places_of(&first), [3], "{name}");
+        assert_eq!(listed.read(), 1, "{name}: rows read for one target");
+        assert_eq!(first.trace().survivors.get(), None, "{name}");
+        assert_eq!(best(&first), best(&whole)[..1], "{name}: best");
+    }
+}
+
+/// A kept key's walk for one target ends at a first row that stands under
+/// the overload veto as it is, and reads on behind one the lifted veto
+/// alone kept: the walk is asked a second time, and no row is read twice.
+/// The ring's first worker is down and its second is over its thresholds:
+/// the key keeps that second worker, as the whole decision says, and the
+/// third row, which stands under the veto, says the pool was not emptied.
+/// Three rows are read, each once. The ring is asked for the places of two
+/// workers, and then of five: the one refused and the four it hands out.
+/// Where every row behind is over its thresholds too, the walk reads the
+/// four it names and leaves the request to the whole decision, which alone
+/// marks the lifted veto.
+#[test]
+fn a_kept_keys_walk_for_one_target_reads_on_behind_a_row_the_lifted_veto_kept() {
+    let (mut rows, ring) = named(16, &(0..16).collect::<Vec<u32>>());
+    rows[0].health.healthy = false;
+    rows[1].health.overloaded = true;
+    let document = stock("consistent_hashing");
+    let engine = document.engine();
+    let facts = at_first(&ring);
+    let cx = Constraints::default();
+    {
+        let found = Found::of(&rows);
+        let first = engine
+            .decide_keyed_among(&facts, &found, &cx, true, || true)
+            .expect("the first alone");
+        assert_eq!(places_of(&first), [1], "the key keeps its worker");
+        assert_eq!(found.asked(), (2 + 5, 3), "places found, rows read");
+        let whole = engine.decide(&facts, &facts_of(&rows), &rows, &cx, &mut Scratch::new());
+        assert_eq!(answer(&first).map(|said| said.2), Some(0), "no mark");
+        assert_eq!(places_of(&whole)[0], 1, "the whole decision");
+        assert_eq!(answer(&whole).map(|said| said.2), Some(0));
+    }
+    for row in &mut rows[2..] {
+        row.health.overloaded = true;
+    }
+    let found = Found::of(&rows);
+    let first = engine.decide_keyed_among(&facts, &found, &cx, true, || true);
+    assert!(first.is_none(), "the whole decision's, for its mark");
+    assert_eq!(found.asked(), (2 + 5, 5), "places found, rows read");
+}
+
+/// A host's scorer that writes the walk with no bound
+/// ([`Scorer::own_by_place`]) and not the one held to its most: it names
+/// the list's first four places, and counts what it asked.
+#[derive(Debug, Default)]
+struct FirstFour {
+    asked: Arc<AtomicU32>,
+}
+
+impl Lifecycle for FirstFour {}
+
+impl Scorer for FirstFour {
+    fn name(&self) -> &'static str {
+        "first-four"
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        out.fill(1.0);
+        TieBand::NORMALIZED
+    }
+
+    fn owns(&self) -> bool {
+        true
+    }
+
+    fn own_by_place(
+        &self,
+        _: &RequestFacts<'_>,
+        _: usize,
+        _: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        let mut kept = 0;
+        for place in 0..MAX_TARGETS as u32 {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            kept += usize::from(keep(place));
+        }
+        kept
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            ring: true,
+            ..Needs::default()
+        }
+    }
+}
+
+/// A scorer that writes the walk with no bound alone is walked as it was,
+/// under either word of the caller: the engine reaches it through the
+/// walk held to its most, which is that walk as provided. It asks about
+/// its four places both times. A caller that reads one target is handed
+/// the first by one row read, and the three behind it are counted, unread.
+/// A caller that reads four is handed the four.
+#[test]
+fn a_scorer_that_writes_the_walk_with_no_bound_alone_is_walked_as_it_was() {
+    let (rows, ring) = named(16, &(0..16).collect::<Vec<u32>>());
+    let listed = Listed::of(&rows);
+    let facts = at_first(&ring);
+    let cx = Constraints::default();
+    let asked = Arc::new(AtomicU32::new(0));
+    let stage = FirstFour {
+        asked: Arc::clone(&asked),
+    };
+    let profile = profile_of("first-four", Box::new(stage));
+    let engine = Engine::new(vec![profile], vec![single(None)], 1, Needs::default());
+    let first = engine
+        .decide_keyed_among(&facts, &listed, &cx, true, || true)
+        .expect("the first alone");
+    assert_eq!(places_of(&first), [0]);
+    let counts = (asked.swap(0, Ordering::Relaxed), listed.read());
+    assert_eq!(counts, (4, 1), "one target");
+    let four = engine.decide_keyed(&facts, &listed, &cx).expect("four");
+    assert_eq!(places_of(&four), [0, 1, 2, 3]);
+    let counts = (asked.swap(0, Ordering::Relaxed), listed.read());
+    assert_eq!(counts, (4, 4), "four targets");
 }
 
 /// A sessions rule's request over rows read one at a time: two engines of
