@@ -1,8 +1,9 @@
 name: Fork PR policy
 
 on:
-  pull_request_target:
-    types: [opened, reopened]
+  workflow_run:
+    workflows: [API Review Events]
+    types: [completed]
   schedule:
     - cron: '23 * * * *'
 
@@ -18,7 +19,11 @@ jobs:
     if: >-
       github.repository == 'smg-project/smg' &&
       (github.event_name == 'schedule' ||
-       (github.event.pull_request.head.repo.id && github.event.pull_request.head.repo.id != github.event.repository.id))
+       (github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.path == '.github/workflows/api-review-events.yml' &&
+        github.event.workflow_run.head_repository.id &&
+        github.event.workflow_run.head_repository.id != github.event.repository.id))
     # Serialize the check and comment across PR events and the hourly sweep.
     concurrency:
       group: fork-pr-policy
@@ -28,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.sha }}
           sparse-checkout: scripts/fork_pr_policy.cjs
           sparse-checkout-cone-mode: false
           persist-credentials: false

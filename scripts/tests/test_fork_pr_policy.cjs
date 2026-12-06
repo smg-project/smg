@@ -6,11 +6,13 @@ const start = Date.parse('2026-01-01T09:30:00Z');
 const week = 7 * 24 * 60 * 60 * 1000;
 
 function fixture() {
-  const pr = {number: 42, state: 'open', draft: true, head: {repo: {id: 2}}, base: {repo: {id: 1}},
+  const pr = {number: 42, state: 'open', draft: true, head: {repo: {id: 2}, ref: 'feature'}, base: {repo: {id: 1}},
     user: {login: 'author', type: 'User'}, created_at: '2020-01-01T00:00:00Z'};
   const comments = [], failures = [];
-  const context = {eventName: 'pull_request_target', repo: {owner: 'smg-project', repo: 'smg'},
-    payload: {number: pr.number, sender: {login: 'someone-else'}}};
+  const context = {eventName: 'workflow_run', repo: {owner: 'smg-project', repo: 'smg'},
+    payload: {repository: {id: 1}, workflow_run: {path: '.github/workflows/api-review-events.yml',
+      event: 'pull_request', conclusion: 'success', pull_requests: [],
+      head_repository: {id: 2, owner: {login: 'fork-owner'}}, head_branch: 'feature'}}};
   const github = {rest: {
     repos: {getCollaboratorPermissionLevel: async ({username}) => {
       assert.equal(username, pr.user.login);
@@ -28,6 +30,9 @@ function fixture() {
     }},
   }, paginate: async (endpoint, params) => {
     assert.equal(params.per_page, 100);
+    if (endpoint === 'pulls') {
+      assert.equal(params.head, context.eventName === 'schedule' ? undefined : 'fork-owner:feature');
+    }
     return endpoint === 'comments' ? comments : [pr];
   }};
   return {pr, comments, failures, github, context, run: now => enforce(
@@ -35,7 +40,7 @@ function fixture() {
 }
 
 test('existing and new fork PRs get one full week from the bot warning, including drafts', async () => {
-  for (const event of ['schedule', 'pull_request_target']) {
+  for (const event of ['schedule', 'workflow_run']) {
     const f = fixture();
     f.context.eventName = event;
     assert.deepEqual(await f.run(start), []);
@@ -52,6 +57,22 @@ test('existing and new fork PRs get one full week from the bot warning, includin
     assert.deepEqual(await f.run(start + week), []);
     assert.equal(f.comments.length, 2);
     assert.deepEqual(f.failures, []);
+  }
+});
+
+test('unrelated relays and similarly named branches cannot trigger a warning', async () => {
+  for (const change of [{path: '.github/workflows/other.yml'}, {event: 'push'}, {conclusion: 'failure'},
+    {head_repository: {id: 1, owner: {login: 'smg-project'}}}, {head_repository: null}, {head_branch: ''}]) {
+    const f = fixture();
+    Object.assign(f.context.payload.workflow_run, change);
+    f.github.paginate = async () => assert.fail('An unrelated relay must not query PRs');
+    assert.deepEqual(await f.run(start), []);
+  }
+  for (const head of [{repo: {id: 3}, ref: 'feature'}, {repo: {id: 2}, ref: 'another-branch'}]) {
+    const f = fixture();
+    f.pr.head = head;
+    assert.deepEqual(await f.run(start), []);
+    assert.deepEqual(f.comments, []);
   }
 });
 
