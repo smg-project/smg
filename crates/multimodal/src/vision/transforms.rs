@@ -410,6 +410,32 @@ pub(crate) fn extend_planes_by_table(out: &mut Vec<f32>, rgb: &[u8], table: &[[f
     out.extend(pixels.iter().map(|pixel| blue[usize::from(pixel[2])]));
 }
 
+/// [`extend_planes_by_table`] of the `side` by `side` square whose top left
+/// pixel is at column `x` and row `y` of an RGB image `width` pixels wide,
+/// read in place from the image's rows: the floats the planes of the square
+/// copied out first would hold, in the same order, with no copy of the
+/// square in between.
+pub(crate) fn extend_square_planes_by_table(
+    out: &mut Vec<f32>,
+    rgb: &[u8],
+    width: usize,
+    (x, y, side): (usize, usize, usize),
+    table: &[[f32; 256]; 3],
+) {
+    let stride = width * 3;
+    let rows = rgb[y * stride..(y + side) * stride].chunks_exact(stride);
+    for (channel, plane) in table.iter().enumerate() {
+        for row in rows.clone() {
+            let (pixels, _) = row[x * 3..(x + side) * 3].as_chunks::<3>();
+            out.extend(
+                pixels
+                    .iter()
+                    .map(|pixel| plane[usize::from(pixel[channel])]),
+            );
+        }
+    }
+}
+
 /// Storage for the three planes of `pixels` pixels read from `raw`. Where
 /// `raw` holds exactly those pixels the deinterleave kernels write every
 /// float of the planes, so the buffer is taken as it was given back, with no

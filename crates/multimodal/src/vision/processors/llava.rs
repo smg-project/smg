@@ -34,9 +34,9 @@
 //! 4. Process each crop + original resized image
 //! 5. Stack all processed patches
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
-use image::{imageops::FilterType, DynamicImage, GenericImageView};
+use image::{imageops::FilterType, DynamicImage, GenericImageView, RgbImage};
 use ndarray::{self, Array3};
 use serde_json::Value;
 
@@ -47,9 +47,10 @@ use crate::vision::{
     scratch,
     transforms::{
         buffer_over_decoder_limit, center_crop, crop_rgb, expand_to_square, extend_planes_by_table,
-        mean_to_rgb, paste_rgb, pil_to_filter, resize, resize_bicubic_torch_aa,
-        resize_bicubic_torch_aa_cropped, resize_bicubic_torch_aa_squared, rgb_bytes, stack_batch,
-        to_tensor_by_table, TransformError, RGB_PIXEL_BYTES, TENSOR_PIXEL_BYTES,
+        extend_square_planes_by_table, mean_to_rgb, paste_rgb, pil_to_filter, resize,
+        resize_bicubic_torch_aa, resize_bicubic_torch_aa_cropped, resize_bicubic_torch_aa_squared,
+        rgb_bytes, stack_batch, to_tensor_by_table, TransformError, RGB_PIXEL_BYTES,
+        TENSOR_PIXEL_BYTES,
     },
 };
 
@@ -754,12 +755,51 @@ impl LlavaNextProcessor {
     }
 
     /// Divide image into square crops of `side`.
+    #[cfg(test)]
     #[expect(
         clippy::unused_self,
         reason = "method logically belongs to the processor; keeps API consistent"
     )]
     fn divide_to_samples(&self, image: &DynamicImage, side: u32) -> Vec<DynamicImage> {
         divide_to_samples(image, side)
+    }
+
+    /// The squares of `side` of a padded canvas as batch samples. An RGB
+    /// canvas cut into whole squares that [`Self::patch_pixels`] leaves as
+    /// they are is shared by its squares and read in place; any other canvas
+    /// is cut into copies.
+    fn canvas_samples(&self, canvas: DynamicImage, side: u32) -> Vec<Sample> {
+        let transforms = &self.base.transforms;
+        let as_they_are = (!transforms.do_resize || side == self.base.target_side())
+            && (!transforms.do_center_crop
+                || transforms
+                    .crop_size
+                    .is_none_or(|(h, w)| (w, h) == (side, side)));
+        match canvas {
+            DynamicImage::ImageRgb8(rgb)
+                if as_they_are
+                    && side > 0
+                    && rgb.width() % side == 0
+                    && rgb.height() % side == 0 =>
+            {
+                let (width, height) = rgb.dimensions();
+                let canvas = Arc::new(rgb);
+                (0..height)
+                    .step_by(side as usize)
+                    .flat_map(|y| (0..width).step_by(side as usize).map(move |x| (x, y)))
+                    .map(|(x, y)| Sample::Square {
+                        canvas: Arc::clone(&canvas),
+                        x,
+                        y,
+                        side,
+                    })
+                    .collect()
+            }
+            other => divide_to_samples(&other, side)
+                .into_iter()
+                .map(Sample::Image)
+                .collect(),
+        }
     }
 
     /// A patch's pixels as the model takes them: resized to the target size
@@ -806,7 +846,7 @@ impl VisionPreProcessor for LlavaNextProcessor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
 
-        let mut samples_per_image: Vec<Vec<DynamicImage>> = Vec::with_capacity(images.len());
+        let mut samples_per_image: Vec<Vec<Sample>> = Vec::with_capacity(images.len());
         let mut feature_token_counts = Vec::with_capacity(images.len());
         let mut item_sizes = Vec::with_capacity(images.len());
 
@@ -824,8 +864,8 @@ impl VisionPreProcessor for LlavaNextProcessor {
             let image_original_resize =
                 resize_as_reference(image, target_size, target_size, filter).into_owned();
 
-            let mut samples = vec![image_original_resize];
-            samples.extend(self.divide_to_samples(&image_padded, sample_side));
+            let mut samples = vec![Sample::Image(image_original_resize)];
+            samples.extend(self.canvas_samples(image_padded, sample_side));
 
             samples_per_image.push(samples);
 
@@ -1054,6 +1094,19 @@ fn resize_as_reference(
     })
 }
 
+/// One patch of a llava NeXT batch: an image of its own, or the `side` by
+/// `side` square at (`x`, `y`) of a padded canvas its squares share, which the
+/// batch reads in place instead of a copy of it.
+enum Sample {
+    Image(DynamicImage),
+    Square {
+        canvas: Arc<RgbImage>,
+        x: u32,
+        y: u32,
+        side: u32,
+    },
+}
+
 /// Divide image into square crops of `side`.
 fn divide_to_samples(image: &DynamicImage, side: u32) -> Vec<DynamicImage> {
     let (width, height) = image.dimensions();
@@ -1116,9 +1169,10 @@ fn crop_or_fill(image: Cow<'_, DynamicImage>, crop_w: u32, crop_h: u32) -> Cow<'
 /// buffer, every element written once (a tensor per patch was zero-filled,
 /// written and then copied here: three passes over floats that take one). A
 /// patch of another shape than the first is refused rather than broadcast
-/// into its slot.
+/// into its slot. A square of a shared canvas is read in place: its pixels
+/// are the model's as they stand.
 fn batch_patches<'a>(
-    samples_per_image: &'a [Vec<DynamicImage>],
+    samples_per_image: &'a [Vec<Sample>],
     table: &[[f32; 256]; 3],
     mut pixels: impl FnMut(&'a DynamicImage) -> Cow<'a, DynamicImage>,
 ) -> Result<ndarray::Array5<f32>, TransformError> {
@@ -1126,9 +1180,16 @@ fn batch_patches<'a>(
     let max_patches = samples_per_image.iter().map(Vec::len).max().unwrap_or(0);
     // The batch's patch shape is the first patch's, read before any float is
     // written so that the buffer is allocated once at its size.
-    let mut first = samples_per_image.iter().flatten().next().map(&mut pixels);
-    let Some((w, h)) = first.as_ref().map(|patch| patch.dimensions()) else {
-        return Err(TransformError::EmptyBatch);
+    let mut first = None;
+    let (w, h) = match samples_per_image.iter().flatten().next() {
+        Some(Sample::Image(image)) => {
+            let patch = pixels(image);
+            let shape = patch.dimensions();
+            first = Some(patch);
+            shape
+        }
+        Some(Sample::Square { side, .. }) => (*side, *side),
+        None => return Err(TransformError::EmptyBatch),
     };
     let patch_len = 3 * h as usize * w as usize;
     // From the float pool: the batch is sent from another thread than this
@@ -1136,17 +1197,35 @@ fn batch_patches<'a>(
     let mut data = scratch::take_f32_cap(num_images * max_patches * patch_len);
     for samples in samples_per_image {
         for sample in samples {
-            // The first patch's pixels are the ones its shape was read from.
-            let patch = first.take().unwrap_or_else(|| pixels(sample));
-            let (patch_w, patch_h) = patch.dimensions();
-            if (patch_w, patch_h) != (w, h) {
-                return Err(TransformError::InvalidShape {
-                    expected: format!("[3, {h}, {w}]"),
-                    actual: vec![3, patch_h as usize, patch_w as usize],
-                });
+            let refuse = |(patch_w, patch_h): (u32, u32)| TransformError::InvalidShape {
+                expected: format!("[3, {h}, {w}]"),
+                actual: vec![3, patch_h as usize, patch_w as usize],
+            };
+            match sample {
+                Sample::Image(image) => {
+                    // The first patch's pixels are the ones its shape was
+                    // read from.
+                    let patch = first.take().unwrap_or_else(|| pixels(image));
+                    if patch.dimensions() != (w, h) {
+                        return Err(refuse(patch.dimensions()));
+                    }
+                    let (_, _, raw) = rgb_bytes(&patch);
+                    extend_planes_by_table(&mut data, &raw, table);
+                }
+                Sample::Square { canvas, x, y, side } => {
+                    if (*side, *side) != (w, h) {
+                        return Err(refuse((*side, *side)));
+                    }
+                    let at = (*x as usize, *y as usize, *side as usize);
+                    extend_square_planes_by_table(
+                        &mut data,
+                        canvas.as_raw(),
+                        canvas.width() as usize,
+                        at,
+                        table,
+                    );
+                }
             }
-            let (_, _, raw) = rgb_bytes(&patch);
-            extend_planes_by_table(&mut data, &raw, table);
         }
         data.resize(data.len() + (max_patches - samples.len()) * patch_len, 0.0);
     }
@@ -1704,14 +1783,37 @@ mod tests {
         // A one-pixel-wide patch after a full one: a zeroed tensor's assign
         // would have broadcast it across its slot; the batch refuses it.
         let samples = vec![vec![
-            DynamicImage::ImageRgb8(gradient(336, 336, 3)),
-            DynamicImage::ImageRgb8(gradient(1, 336, 5)),
+            Sample::Image(DynamicImage::ImageRgb8(gradient(336, 336, 3))),
+            Sample::Image(DynamicImage::ImageRgb8(gradient(1, 336, 5))),
         ]];
         let processor = LlavaNextProcessor::new();
         assert!(matches!(
             batch_patches(&samples, &processor.base.transforms.table, Cow::Borrowed),
             Err(TransformError::InvalidShape { .. })
         ));
+    }
+
+    #[test]
+    fn a_square_read_in_place_holds_the_planes_of_its_copy() {
+        // Every square of a canvas of three by two squares: the corners, the
+        // edges and the middle of the top row.
+        let processor = LlavaNextProcessor::new();
+        let table = &processor.base.transforms.table;
+        let canvas = gradient(1008, 672, 13);
+        for y in (0..672).step_by(336) {
+            for x in (0..1008).step_by(336) {
+                let mut copied = Vec::new();
+                extend_planes_by_table(
+                    &mut copied,
+                    crop_rgb(&canvas, x, y, 336, 336).as_raw(),
+                    table,
+                );
+                let mut in_place = Vec::new();
+                let at = (x as usize, y as usize, 336);
+                extend_square_planes_by_table(&mut in_place, canvas.as_raw(), 1008, at, table);
+                assert_eq!(in_place, copied, "the square at ({x}, {y})");
+            }
+        }
     }
 
     #[test]
