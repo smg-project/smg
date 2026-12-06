@@ -320,8 +320,9 @@ Its answers may hold 400,000 tokens.
 - **A placing call's later decision** settles by the size it states, and gives back and takes, where that call asked the request first.
   So does a ticket's turn, at its first decision and under the spec that issued its ticket.
 
-- **Where the first decision could take an estimate, a later decision of its call takes alone.**
-  It is handed no word of that estimate, so the first charge stands and the end gives nothing back.
+- **An estimate stands in a request's first charge alone.**
+  A retry and a call's later decision are handed no word of it, and settle as with no estimate.
+  The end ahead of either stated no count, and moved the estimated part to the uncached budget.
 
 - **A ticket keeps the part that was charged as cached**, and its turn's end corrects each input budget by it.
 
@@ -354,6 +355,11 @@ Its answers may hold 400,000 tokens.
 - **Which ends keep the charge.**
   An end that failed keeps it, and so does a request that is given up: what a failed attempt put out is never counted.
   A pair whose decode is never sent is given up at its prefill's last word.
+
+- **Such an end undoes an estimate.**
+  No count confirmed the part that the decision charged as cached, so each limit moves it to its uncached budget.
+  The charge then stands as with no estimate.
+  A request that is given nothing back keeps the cached charge as well.
 
 - **Two more ends true nothing up at a controller.**
   One comes under a lease that its deadline released ahead of its dispatch, and one under an id that its gateway minted itself.
@@ -402,8 +408,9 @@ Its answers may hold 400,000 tokens.
   A request that draws on it is refused until the refill has paid, and every request draws on the output budget.
   So a long answer is paid for by its caller's next requests, never by the answer itself.
 
-- **An end that states no count corrects nothing.**
+- **An end that states no count keeps the charge.**
   The decision's charge stands for a request whose client left, for a failed one, and for an answer with no usage.
+  A good end alone keeps an estimate too: any other moves its part to the uncached budget.
 
 - **An end may state its output and no input.**
   A limit then takes the output alone, and both input budgets keep the decision's charge.

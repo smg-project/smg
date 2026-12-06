@@ -2240,6 +2240,47 @@ fn true_up_by_kind(
     }
 }
 
+/// The limits' part of a word that ends untrued: `charged` is the word of
+/// a request whose end failed, or that was given up, and `limits` are
+/// those of its admission. Such an end states no count, so the request
+/// keeps its charge. The part that its decision charged as cached was an
+/// estimate ([`Charged::holding`]), and no count confirmed it. The request
+/// may be asked again, by a retry or a later ask of its call, and that
+/// ask's word is handed no part ([`Charged::again`]): its end settles
+/// against a whole body charged as uncached. So each limit of the word
+/// moves the part from its cached budget to its uncached one here, and the
+/// charge stands as with no estimate.
+///
+/// A word that takes alone gives the cached budget nothing back
+/// ([`Again::Taking`]). No token is counted by kind: what a failed attempt
+/// used is never told. A word that holds no part moves nothing and reads
+/// no clock: `now` is asked behind that test alone, as under every list
+/// with no limit by kind.
+#[cold]
+#[inline(never)]
+pub(crate) fn untrued(limits: &[Limit], charged: Charged, now: impl FnOnce() -> u64) {
+    let cached = charged.cached();
+    if cached == 0 {
+        return;
+    }
+    let part = f64::from(cached);
+    let mut deltas = [0.0, 0.0, part, -part];
+    if charged.is(Again::Taking) {
+        deltas = deltas.map(|part| part.max(0.0));
+    }
+    let end = Ended {
+        deltas,
+        kinds: [0; KINDS.len()],
+    };
+    let again = charged.marks & !LIMITS != 0;
+    let now = now();
+    for (place, limit) in limits.iter().enumerate() {
+        if charged.marks & bit(place) != 0 {
+            limit.true_up(charged.tenant, &end, now, again);
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/framework/limits/tests.rs"]
 mod tests;

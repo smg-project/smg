@@ -309,6 +309,42 @@ fn a_word_made_again_states_the_part_it_is_handed() {
     assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 50.0, 150.0]);
 }
 
+/// A word that ends untrued keeps its charge, and the part that its
+/// decision charged as cached moves to the uncached budget: no count
+/// confirmed the estimate. So the retry that follows, which is handed no
+/// part, is charged no less than its worker read: where that worker holds
+/// nothing of the prompt, the retry's end moves no budget, and the
+/// uncached one holds the whole body. A word that takes alone gives the
+/// cached budget nothing back. A word that holds no part moves nothing
+/// and reads no clock, and an untrued end tells no token by kind.
+#[test]
+fn a_word_that_ends_untrued_moves_its_estimate_to_the_uncached_budget() {
+    let limits = [by_kind(
+        (None, Some(1_000)),
+        [Some(300), Some(1_000), Some(500)],
+    )];
+    // The whole body estimated as cached: nothing as uncached.
+    let first = estimated(&limits, 60, 60, MINUTE);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 0.0, 60.0]);
+    untrued(&limits, first, || MINUTE);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 60.0, 0.0]);
+    assert_eq!(limits[0].read().told, Some([0, 0, 0]), "no token is told");
+    let retry = Charged::again(&limits, 0, NOBODY, 60, false);
+    ended(&limits, retry, (60, 0, 0), MINUTE);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 60.0, 0.0]);
+
+    let _first = estimated(&limits, 60, 40, MINUTE);
+    assert_eq!(spent(&limits[0]), [2.0, 120.0, 0.0, 80.0, 40.0]);
+    let taking = Charged::again(&limits, 0, NOBODY, 60, false).holding(40);
+    untrued(&limits, taking, || MINUTE);
+    assert_eq!(spent(&limits[0]), [2.0, 120.0, 0.0, 120.0, 40.0]);
+
+    let passed = judge_marking(&limits, NOBODY, 60, MINUTE).expect("room");
+    let whole = Charged::first(&limits, 0, passed, NOBODY, 60);
+    untrued(&limits, whole, || panic!("no clock is read for no part"));
+    assert_eq!(spent(&limits[0]), [3.0, 180.0, 0.0, 180.0, 40.0]);
+}
+
 /// A limit takes an estimate where it states the budget of an input kind,
 /// and no other does. In one list with such a limit, a limit that states
 /// no kind is charged its two amounts as ever, whatever the estimate, and
