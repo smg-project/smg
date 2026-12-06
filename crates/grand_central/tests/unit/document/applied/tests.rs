@@ -1218,8 +1218,9 @@ fn the_applied_document_answers_a_bindings_key_sources() {
 /// for a model whose first binding asks such a fact, where the model's
 /// bindings name two keys. The question asked of a request answers by the
 /// binding that takes it: here by the prompt's size, read of facts that
-/// hold no key. A pair's request is answered so at either of its phases,
-/// under a routing key on each of its model's pair bindings.
+/// hold no key. A pair's request and an encode request are answered so at
+/// each of their phases, under a routing key on each of their model's
+/// bindings.
 #[test]
 fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     /// The headers `sources` read, in order.
@@ -1280,27 +1281,41 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     assert_eq!(of_model("other"), None);
     assert_eq!(of_request("other", 8), None);
 
-    // A routing key on each of two pair bindings beside the match: refused
-    // over the stock table and taken over the word. A pair's request is
-    // answered its own binding's sources at either of its phases.
-    let pairs = doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"bindings":[
-                {"match":{"model":"code/*","prompt_tokens":{"min":8}},"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},
-                 "routing_key":{"sources":[{"header":"x-talk"}]}},
-                {"match":{"model":"code/*"},"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},
-                 "routing_key":{"sources":[{"header":"x-chat"}]}}]}"#,
-    );
-    let refused = AppliedSpec::validate(&pairs).err();
-    assert!(
-        matches!(refused, Some(SpecError::NotInBuild { .. })),
-        "{refused:?}"
-    );
-    let pairs = AppliedSpec::validate_in(&pairs, &by_binding, &[]);
-    let pairs = pairs.expect("the document validates over the word");
-    for phase in [Phase::Prefill, Phase::Decode] {
-        let of_request = |tokens| pairs.key_sources_of(&facts("code/a", phase, tokens));
-        assert_eq!(headers(of_request(8)), Some(vec!["x-talk"]), "{phase:?}");
-        assert_eq!(headers(of_request(7)), Some(vec!["x-chat"]), "{phase:?}");
+    // A routing key on each of two bindings of a plan of several sides
+    // beside the match: refused over the stock table and taken over the
+    // word. A pair's request and an encode request are answered their own
+    // binding's sources at each of their phases.
+    let pair = [Phase::Prefill, Phase::Decode];
+    let three = [Phase::Encode, Phase::Prefill, Phase::Decode];
+    let plans = [
+        ("pd-pair", r#"{"prefill":"p","decode":"p"}"#, &pair[..]),
+        (
+            "epd",
+            r#"{"encode":"p","prefill":"p","decode":"p"}"#,
+            &three[..],
+        ),
+    ];
+    for (plan, sides, phases) in plans {
+        let keyed = doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk","x-chat"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"plan":"{plan}","profiles":{sides},
+                 "routing_key":{{"sources":[{{"header":"x-talk"}}]}}}},
+                {{"match":{{"model":"code/*"}},"plan":"{plan}","profiles":{sides},
+                 "routing_key":{{"sources":[{{"header":"x-chat"}}]}}}}]}}"#
+        ));
+        let refused = AppliedSpec::validate(&keyed).err();
+        assert!(
+            matches!(refused, Some(SpecError::NotInBuild { .. })),
+            "{plan}: {refused:?}"
+        );
+        let keyed = AppliedSpec::validate_in(&keyed, &by_binding, &[]);
+        let keyed = keyed.expect("the document validates over the word");
+        for &phase in phases {
+            let of_request = |tokens| keyed.key_sources_of(&facts("code/a", phase, tokens));
+            let at = format!("{plan} {phase:?}");
+            assert_eq!(headers(of_request(8)), Some(vec!["x-talk"]), "{at}");
+            assert_eq!(headers(of_request(7)), Some(vec!["x-chat"]), "{at}");
+        }
     }
 }
 

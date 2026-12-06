@@ -4,7 +4,9 @@
 //! names the profile walks the ring its caller lends. Its items are lent
 //! that ring by the word of the encode profile of the binding that takes
 //! the request. A request may name the profile too, under a binding that
-//! lets it: the ring then places its pair's two sides.
+//! lets it: the ring then places its pair's two sides. Under a host that
+//! keys a request by the request's own binding, a side that reads the ring
+//! by the routing key walks it from the key of that binding.
 
 use super::{
     super::{
@@ -139,6 +141,82 @@ fn an_encode_requests_items_are_lent_the_ring_by_their_bindings_encode_profile()
     assert!(walked > 0, "a long prompt's items walk the ring");
     assert_eq!(encoders(64).len(), 6, "a short prompt's items are placed");
     assert_eq!(walks(&ring), walked, "a short prompt's items walk none");
+}
+
+/// A prompt the first binding of [`by_ring`] takes, and one it leaves to
+/// the second.
+const LONG: &[u32] = &[7; 1024];
+const SHORT: &[u32] = &[7; 64];
+
+/// A routing key that an `epd` binding states beside a match on the
+/// request places the ring side of its pair, under a host that keys a
+/// request by the request's own binding, as a pair's binding's does. Here
+/// the decode side of both bindings reads the ring by the key's own text.
+/// A long prompt's key is the value of `x-talk`, and every other
+/// request's the value of `x-chat`. An encode request's decode is the
+/// first decode the ring's walk reaches from where its own binding's key
+/// stands, at its first decision and where its decode is decided again. A
+/// decode call that states a prompt of the other binding walks from that
+/// binding's key. The keys spread over the decodes.
+#[test]
+fn an_encode_requests_decode_side_walks_the_lent_ring_from_its_own_bindings_routing_key() {
+    let sides = r#""encode":"turns","prefill":"turns","decode":"ring""#;
+    let mut document = by_ring("epd", BY_KEY, [sides, sides], "");
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document.view.headers.push("x-chat".to_owned());
+    for (binding, header) in document.bindings.iter_mut().zip(["x-talk", "x-chat"]) {
+        let block = format!(r#"{{"sources":[{{"header":"{header}"}}]}}"#);
+        let block = serde_json::from_str(&block).expect("a routing key");
+        binding.routing_key = Some(block);
+    }
+    let catalog = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(spec.expect("a valid document")));
+    let three = Three::of([2, 3, 2], |_, _| false);
+    let order = [2, 0, 1];
+    let ring = owned_by(&order.map(|at| &three.workers[1][at]));
+    let home = |key: &str| order[(ring.0.position(key) % 3) as usize];
+    let lent: &dyn LentRing = &ring;
+    let item = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &item,
+        ..EncodeItems::default()
+    };
+    let mut homes = BTreeSet::new();
+    for turn in 1..=8 {
+        let (talk, chat) = (format!("t-{turn}"), format!("c-{turn}"));
+        let (talk, chat) = (talk.as_str(), chat.as_str());
+        let headers = [("x-talk", talk), ("x-chat", chat)];
+        let sized = |tokens: &'static [u32]| PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            headers: &headers,
+            ring: Some(lent),
+            decode_again: true,
+            ..asking(three.lists((&[PLAIN; 2], &[1; 2])), items)
+        };
+        // The prompt each call states, and the key each call reads.
+        for (first, again, keys) in [
+            (LONG, LONG, [talk, talk]),
+            (SHORT, SHORT, [chat, chat]),
+            (LONG, SHORT, [talk, chat]),
+            (SHORT, LONG, [chat, talk]),
+        ] {
+            let sizes = (first.len(), again.len());
+            let mut placement = engine.place(&sized(first)).expect("a placement");
+            let decode = three.places(&placement).1;
+            assert_eq!(decode, home(keys[0]), "turn {turn}, {sizes:?}: the first");
+            placement.sent(Side::Prefill);
+            assert_eq!(placement.decode_again(&sized(again)), Ok(()), "{sizes:?}");
+            let decode = three.places(&placement).1;
+            assert_eq!(decode, home(keys[1]), "turn {turn}, {sizes:?}: the later");
+            homes.insert(decode);
+        }
+    }
+    assert!(homes.len() > 1, "sixteen keys on one decode: {homes:?}");
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
 /// An encode request may name the profile that reads the ring, under an
