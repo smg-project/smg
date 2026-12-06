@@ -33,6 +33,7 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor},
+        scratch,
         transforms::{
             pil_to_filter, resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes, TransformError,
         },
@@ -503,8 +504,9 @@ fn stack<'a, F: RgbSource + 'a>(
         .ok_or_else(|| {
             TransformError::ReserveRefused("Gemma 4 patch batch size overflow".into())
         })?;
-    let mut values = Vec::new();
-    values.try_reserve_exact(elements).map_err(refused)?;
+    // From the thread's float pool, where the tensor a sent request wrote out
+    // went back.
+    let mut values = scratch::try_take_f32_cap(elements).map_err(refused)?;
     let mut positions = Vec::with_capacity(count * max_patches * 2);
     let tokens = frames
         .map(|frame| encode(frame, params, pixels, &mut values, &mut positions))
