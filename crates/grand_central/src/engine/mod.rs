@@ -76,20 +76,19 @@ pub use in_process::overlap::{self, Affinity, CacheIndex, CacheIndexes, PoolAffi
 #[cfg(feature = "in-process")]
 pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
 #[cfg(feature = "in-process")]
-pub use in_process::place::issued::IssuedSession;
-#[cfg(feature = "in-process")]
 pub use in_process::place::Declined;
 #[cfg(feature = "follower")]
 pub use in_process::place::DecodeAsked;
 #[cfg(feature = "in-process")]
-pub use in_process::place::RuleCell;
-#[cfg(feature = "in-process")]
-pub use in_process::place::{
-    Asked, GivenUp, HeaderRead, PlaceRequest, Prompt, PromptEntry, Refusal, Ticket, Turn, Unplaced,
-    WorkerRule,
-};
+pub use in_process::place::{Asked, GivenUp, Refusal, Turn, Unplaced};
 #[cfg(feature = "in-process")]
 pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
+#[cfg(feature = "in-process")]
+pub use in_process::request::issued::IssuedSession;
+#[cfg(feature = "in-process")]
+pub use in_process::request::RuleCell;
+#[cfg(feature = "in-process")]
+pub use in_process::request::{HeaderRead, PlaceRequest, Prompt, PromptEntry, Ticket, WorkerRule};
 #[cfg(feature = "in-process")]
 pub use in_process::request_hold::RequestHold;
 #[cfg(feature = "in-process")]

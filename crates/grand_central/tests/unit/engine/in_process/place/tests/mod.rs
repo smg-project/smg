@@ -29,7 +29,7 @@ mod unleased;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
-    ptr,
+    fmt, ptr,
     sync::{
         atomic::{self, AtomicU32},
         OnceLock,
@@ -57,13 +57,16 @@ use crate::{
     engine::{
         decision::{Queue, Shed, Target, Targets, Trace},
         decision_engine::{Decided, DecisionEngine},
-        framework::{Filter, Picker, Place, PoolWord, Scorer, TieBand, DRAW_FROM},
+        demands::Demands,
+        framework::{EncodeItems, Filter, Picker, Place, PoolWord, Scorer, TieBand, DRAW_FROM},
         in_process::{
             lists::PublishedList,
+            request::{HeaderRead, Prompt, PromptEntry, RuleCell},
             single::tests::{keyed_cache_aware, ruled_ahead},
         },
+        prompt_hashes::HashSeeds,
         records::worker_id,
-        view::{fingerprint, Candidate, FixedFacts, HashKind},
+        view::{fingerprint, Candidate, FixedFacts, HashKind, MediaCounts},
         CacheIndex, CacheIndexes, EncodeLists, PairAdmission, PairLists, PartnerClasses,
     },
     policies::{

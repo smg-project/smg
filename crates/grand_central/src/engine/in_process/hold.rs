@@ -96,7 +96,8 @@ use smg_worker::load::state::LoadSnapshot;
 
 use super::{
     admitted, binding_labels, overlap,
-    place::{first_ask, Made, Ticket},
+    place::{first_ask, Made},
+    request::Ticket,
     single,
     tickets::{self, Asked},
     with_shadow::Beside,
