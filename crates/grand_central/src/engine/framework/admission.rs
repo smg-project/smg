@@ -1005,6 +1005,18 @@ impl LoadLimits {
         self.rules.iter().any(|rule| rule.pool == Self::ENCODERS)
     }
 
+    /// Whether a load limit of these counts a worker by its report alone
+    /// ([`LoadLimitRule::part`]): its sum names a field of a load report
+    /// or a signal, or its capacity is a signal's. A host that hears no
+    /// load report counts no worker on such a load limit, which stands
+    /// crossed there for as long as its spec stands.
+    pub(crate) fn reads_reports(&self) -> bool {
+        let reports = |rule: &LoadLimitRule| {
+            rule.loads || !rule.signals.is_empty() || rule.capacity.is_some()
+        };
+        self.rules.iter().any(reports)
+    }
+
     /// Counts `judged` for a request of the band `priority`: the answer
     /// its admission's step gave it.
     pub(crate) fn count(&self, priority: i32, judged: Judged) {

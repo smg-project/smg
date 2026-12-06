@@ -125,7 +125,9 @@ impl InProcess {
     ///   The count is the engine's own, for its life, so it goes on
     ///   across the documents put in force. A host under a controller
     ///   counts the requests it decides or holds itself, and its
-    ///   controller counts each first frame it decides.
+    ///   controller counts each first frame it decides. A request that
+    ///   the host places behind a pick it gave up counts nothing there:
+    ///   its controller judged that request.
     ///
     /// Each family is written once, with its `# HELP` and its `# TYPE`
     /// line ahead of its rows, and a family with no row is not written.

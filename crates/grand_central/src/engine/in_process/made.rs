@@ -1440,6 +1440,15 @@ pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
     !late.is_some_and(|made| stated(made.request) || made.of_call.is_some_and(again))
 }
 
+/// Whether the call that asks a controller handed the request of `late`
+/// to this engine with no answer ([`PlaceRequest::unjudged`]): the
+/// admission's step holds such a request under no load limit that reads a
+/// report ([`hold::step`](super::hold::step)). Unset where a host asks a
+/// decision by itself: its maker states no such word.
+pub(super) fn unjudged(late: Option<&Made<'_, '_>>) -> bool {
+    late.is_some_and(|made| made.request.unjudged)
+}
+
 /// The size of its body that the request of `late` states
 /// ([`PlaceRequest::body_tokens`]): what a limit of tokens charges it
 /// ([`admitted::charge`](super::admitted::charge)), and no other reader's.

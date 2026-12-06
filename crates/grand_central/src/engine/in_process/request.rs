@@ -630,6 +630,16 @@ pub struct PlaceRequest<'a> {
     /// [`InProcess::turn`]: super::InProcess::turn
     /// [`Unplaced::Held`]: super::unplaced::Unplaced::Held
     pub ticket: Option<Ticket>,
+    /// Whether the call that asks a controller hands the request to its
+    /// host's own engine with no answer: no later ask would mend the
+    /// missing answer, or the host keeps the request on no ticket of its
+    /// own. No controller judged such a request. The engine charges and
+    /// judges it as an arrival, and holds it under no load limit that
+    /// reads a report: a host under a controller hears none. A request
+    /// that states a ticket of the engine's own file bears no such word:
+    /// the engine takes it at that ticket's turn. The crate's own word:
+    /// a caller states none, and [`Self::of`] leaves it unset.
+    pub(crate) unjudged: bool,
     /// The cell the host lends for the amount that a limit's refusal of
     /// the request's placing call names ([`Self::refusal_amount`]). The
     /// call writes there at such a refusal alone, so a request that no
@@ -690,6 +700,7 @@ impl<'a> PlaceRequest<'a> {
             admits: None,
             admits_kept: None,
             ticket: None,
+            unjudged: false,
             refusal_amount_kept: None,
             band_cut: false,
             passed: false,

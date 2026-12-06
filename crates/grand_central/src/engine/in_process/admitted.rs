@@ -332,6 +332,11 @@ const NOT_LOAD_LIMITED: u8 = 2;
 /// admission holds it ([`held_by`]), it is not its call's first decision,
 /// or it was judged here.
 ///
+/// `late` is the request as the engine's own call made it. The step reads
+/// one word of it here: whether the call that asks a controller handed
+/// the request on with no answer. Such a request is counted under no load
+/// limit that reads a report ([`hold::step`]).
+///
 /// A request of a band that is not held pays its lists' words and one
 /// compare of its band. Out of line and cold: a document that turns no
 /// admission on runs none of it, and the decision it stands in keeps its
@@ -348,6 +353,7 @@ pub(super) fn judge<'m, const N: usize>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
     pools: &[&'m PoolMembers; N],
+    late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<&'m Arc<LoadLimits>> {
@@ -366,14 +372,14 @@ pub(super) fn judge<'m, const N: usize>(
     // The step of an admission that keeps no booking books none: its
     // answer is counted, and the request goes on to its decision. Each
     // caller asks the judge at its call's first ask alone, and such a
-    // step reads no ticket: it is handed no request of a call, and no
-    // asker's word.
+    // step reads no ticket: under `count-only` it takes none back, and
+    // it is handed no asker's word.
     drop(hold::step(
         own,
         load_limits,
         facts,
         booked_on,
-        None,
+        late,
         None,
         now,
         false,
@@ -538,7 +544,7 @@ pub(super) fn pair_keeping(
     // A pair that its entry leases is a host's own: no asker's word.
     let word = charge_keeping(own, facts, stated, pools, late, None, now)?;
     if first_ask(late) {
-        let _judged = judge(own, facts, &sides, loads, now);
+        let _judged = judge(own, facts, &sides, late, loads, now);
     }
     Ok(word)
 }
@@ -936,7 +942,7 @@ fn judged<'m, const N: usize>(
             return (refused, None);
         }
     }
-    (None, judge(own, facts, pools, loads, now))
+    (None, judge(own, facts, pools, late, loads, now))
 }
 
 /// The ask of a request at an entry that issues no lease whose word would
@@ -977,7 +983,7 @@ pub(super) fn unleased<const N: usize>(
             load_limits,
             facts,
             road,
-            None,
+            late,
             None,
             now,
             true,
@@ -1046,7 +1052,7 @@ pub(super) fn leased_charged<'m, const N: usize>(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> hold::Step<'m> {
-    let load_limits = judge(own, facts, pools, loads, now);
+    let load_limits = judge(own, facts, pools, late, loads, now);
     stepped::<N>(own, facts, load_limits, late, None, now)
 }
 
@@ -1078,7 +1084,7 @@ fn stepped<'m, const N: usize>(
                 load_limits,
                 facts,
                 road,
-                None,
+                late,
                 None,
                 now,
                 true,

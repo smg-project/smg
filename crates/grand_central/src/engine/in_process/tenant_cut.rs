@@ -74,7 +74,9 @@ impl Loaded<'_, '_> {
     ///
     /// `first` says whether the call may be the request's first decision.
     /// The cut is then counted, unless the request states a retry, a
-    /// ticket or an ask made again.
+    /// ticket or an ask made again. A request behind a pick that its
+    /// host gave up comes as such an ask: its controller judged it, so
+    /// this engine cuts its band and counts no cut of it.
     #[cold]
     #[inline(never)]
     pub(super) fn cut_copy<'a>(self, request: &PlaceRequest<'a>, first: bool) -> PlaceRequest<'a> {

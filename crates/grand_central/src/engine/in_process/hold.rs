@@ -102,7 +102,7 @@ use smg_worker::load::state::LoadSnapshot;
 
 use super::{
     admitted, binding_labels,
-    made::{first_ask, Made},
+    made::{first_ask, unjudged, Made},
     overlap,
     request::Ticket,
     single,
@@ -515,6 +515,15 @@ pub(super) fn keep_pair_charged(
 /// with no ticket, passes by the same test: the request was asked here
 /// at its first ask.
 ///
+/// One request that does not fit is held all the same under no load
+/// limit that reads a report ([`LoadLimits::reads_reports`]): the one
+/// that the call asking a controller hands to its host's own engine with
+/// no answer ([`unjudged`]). A host under a controller hears no load
+/// report, so such a load limit counts no worker there. The request goes
+/// on in either mode: it takes no ticket, books no part and counts no
+/// answer. Under load limits that count sends alone it is judged as any
+/// arrival is, by this host's own count.
+///
 /// Under `count-only` the same judgment counts and holds nothing. A request
 /// that does not pass is counted `would-hold` and decided at once, with
 /// no part booked: no ticket is issued, and none is taken back. At a pool
@@ -649,6 +658,16 @@ fn step_as<'m>(
                 booked.then_some((part, booked_on)),
             );
         }
+    }
+    // A request that the call asking a controller hands on with no answer
+    // is held under no load limit that reads a report ([`unjudged`]). Its
+    // host hears no load report under a controller, so such a load limit
+    // counts no worker there, and would hold the request to its longest
+    // wait. The request goes on, with no ticket and no count. The test
+    // stands behind the load limits' own pass: a request that fits pays
+    // nothing for it.
+    if unjudged(late) && load_limits.reads_reports() {
+        return Step::Go;
     }
     if !enforce {
         // No ticket under `count-only`: the count says what the file of

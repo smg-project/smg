@@ -547,5 +547,6 @@ The engine writes it with the admissions' families, under a spec that writes the
 
 - A gateway under a controller counts the requests that it decides alone, or holds on a ticket of its own.
   So one request may show on two pages, as an admission's request does.
+  A request behind a pick that it gives up counts nothing there: its controller judged it.
 
 - On a controller the count is a replica's own.
