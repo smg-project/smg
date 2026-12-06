@@ -1310,6 +1310,13 @@ impl Made<'_, '_> {
         self.request.ticket.is_none() && !self.request.asked_again
     }
 
+    /// Whether the call that asked a controller handed the request on
+    /// behind a pick that it gave up ([`PlaceRequest::passed`]): its
+    /// controller charged that request, and no limit of this engine did.
+    pub(super) fn passed(&self) -> bool {
+        self.request.passed
+    }
+
     /// Writes `amount` in the cell that the call's request lends, as the
     /// amount that a limit's refusal of it names
     /// ([`PlaceRequest::refusal_amount_kept`]). The limits' step says it where

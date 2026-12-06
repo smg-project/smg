@@ -452,6 +452,8 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - Under `enforce` the gateway's own engine counts no second answer of that request: where it decides it there, and behind a controller's answer that the gateway gives up.
   A ticket that the engine then issues counts as a ticket alone: its end, its wait and the gauge.
 
+- A request with no such ticket counts nothing either behind a pick that the gateway gives up, under either mode: its controller judged it.
+
 - A spec that turns the admission to `count-only` while such a ticket waits counts its request by its own mode, where the gateway's own engine decides it.
   It counts a request on the engine's own ticket so.
 

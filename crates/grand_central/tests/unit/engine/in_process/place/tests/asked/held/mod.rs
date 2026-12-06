@@ -30,6 +30,7 @@ use crate::{
 };
 
 mod asked_again;
+mod given_up;
 mod kept_asks;
 mod own_bands;
 mod own_counts;
