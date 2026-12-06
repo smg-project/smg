@@ -440,6 +440,13 @@ pub(super) fn drop_thinking_messages(
 /// otherwise `string="false"` with its JSON. Never errors (unlike V3.2, which
 /// propagates a parse error).
 pub(super) fn encode_arguments_to_dsml(arguments: &Value, tags: &DsmlTags) -> String {
+    let mut out = String::new();
+    push_arguments_dsml(&mut out, arguments, tags);
+    out
+}
+
+/// [`encode_arguments_to_dsml`] written onto the end of `out`.
+pub(super) fn push_arguments_dsml(out: &mut String, arguments: &Value, tags: &DsmlTags) {
     let mut parsed = Cow::Borrowed(arguments);
     // Tolerate JSON strings, including double-encoded ones.
     for _ in 0..2 {
@@ -459,7 +466,6 @@ pub(super) fn encode_arguments_to_dsml(arguments: &Value, tags: &DsmlTags) -> St
             .collect(),
         None => vec![("arguments", arguments)],
     };
-    let mut out = String::new();
     for (index, (key, value)) in parameters.into_iter().enumerate() {
         if index > 0 {
             out.push('\n');
@@ -468,13 +474,22 @@ pub(super) fn encode_arguments_to_dsml(arguments: &Value, tags: &DsmlTags) -> St
             Value::String(text) => ("true", Cow::Borrowed(text.as_str())),
             other => ("false", Cow::Owned(to_json(other))),
         };
-        let _ = write!(
-            out,
-            "<{DSML}{p} name=\"{key}\" string=\"{is_str}\">{value_str}</{DSML}{p}>",
-            p = tags.parameter,
-        );
+        out.extend([
+            "<",
+            DSML,
+            tags.parameter,
+            " name=\"",
+            key,
+            "\" string=\"",
+            is_str,
+            "\">",
+            &*value_str,
+            "</",
+            DSML,
+            tags.parameter,
+            ">",
+        ]);
     }
-    out
 }
 
 /// Python's `to_json`: `json.dumps(value, ensure_ascii=False)`, spaced
