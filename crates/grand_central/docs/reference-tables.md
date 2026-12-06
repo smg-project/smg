@@ -16,6 +16,7 @@ A *soft* filter is skipped when it would remove the last workers.
 | `has-capacity` | Hard | Prefill workers under the gateway's limit of prefill requests in flight, with no older request queued; with no limit set, every worker. |
 | `has-room` | Soft | Decode workers that can run one more request now or have a place reserved for it; with a rule from the spec, workers whose load fits the rule's capacity. |
 | `not-tried` | Soft | Workers that no earlier attempt of the request tried, and that the [host](glossary.md#first-words) did not just fail to reach. |
+| `prefer-labels` | Soft | Workers matching `labels` and `without`, spilling to the rest when no preferred worker fits `cap`. |
 <!-- filters: end -->
 
 By default, a decision lifts the overload veto when its filters left no worker and it runs them again.

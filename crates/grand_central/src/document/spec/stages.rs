@@ -16,11 +16,11 @@ use serde::{
 
 use super::{
     keyed_once, COST_PARAMETER_LIMIT, FILTERS, PICKERS, RELATIVE_MARGIN_LIMIT, SCORERS,
-    SIGNAL_NAME_PATTERN, TYPED_PICKERS,
+    SIGNAL_NAME_PATTERN, TYPED_FILTERS, TYPED_PICKERS,
 };
 use crate::stages::{
     cost_terms::{CostTerm, SIGNAL_FAMILY},
-    filters::HasRoomRule,
+    filters::{HasRoomRule, PreferLabels},
     scorers::LeastCost,
 };
 
@@ -747,12 +747,14 @@ impl From<FilterStage> for FilterSpec {
 }
 
 /// A built-in filter with its parameters, keyed by the filter's name:
-/// `{ has-room: { used, capacity } }`. One key per entry.
+/// `{ has-room: { used, capacity } }` or `{ prefer-labels: { labels,
+/// without, cap } }`. One key per entry.
 #[derive(Clone, Debug, PartialEq, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum FilterStage {
     HasRoom(HasRoomParams),
+    PreferLabels(PreferLabelsParams),
 }
 
 impl FilterStage {
@@ -760,8 +762,67 @@ impl FilterStage {
     pub fn name(&self) -> &'static str {
         match self {
             Self::HasRoom(_) => HasRoomRule::NAME,
+            Self::PreferLabels(_) => PreferLabels::NAME,
         }
     }
+}
+
+/// Soft worker-label preference with optional load-bounded spillover
+/// (`cap`). Keeps preferred workers where `labels` match and `without`
+/// do not, spilling over when no preferred worker stands under `cap` or
+/// when none remains.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[serde(expecting = "a rule with `labels` or `without`")]
+#[non_exhaustive]
+pub struct PreferLabelsParams {
+    /// Worker labels a preferred candidate carries, each listed in `view.labels`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("uniqueItems" = true))]
+    pub labels: Vec<String>,
+    /// Worker labels a preferred candidate does not carry, each listed in `view.labels`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("uniqueItems" = true))]
+    pub without: Vec<String>,
+    /// Optional load cap on preferred workers: once no preferred worker
+    /// stands under `under`, the filter spills over to the other kept
+    /// workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<LoadCapParams>,
+}
+
+/// Load bound for `prefer-labels.cap`: keeps preferred workers where `used < under`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct LoadCapParams {
+    /// What a worker holds: field names and their coefficients, summed. At
+    /// least one is required. A name written `signal.<name>` reads a
+    /// signal the document declares. Under a fixed numeric `under`, a
+    /// field or a signal of the worker is required: the request's own
+    /// values alone read nothing of a worker there. A worker that lacks a
+    /// named value does not fit the cap.
+    #[serde(deserialize_with = "keyed_once")]
+    #[schemars(extend(
+        "minProperties" = 1,
+        "propertyNames" = {
+            "anyOf": [
+                { "enum": room_fields() },
+                { "pattern": signal_pattern() }
+            ]
+        },
+        "additionalProperties" = {
+            "type": "number",
+            "format": "double",
+            "minimum": -COST_PARAMETER_LIMIT,
+            "maximum": COST_PARAMETER_LIMIT,
+            "not": { "const": 0 }
+        }
+    ))]
+    pub used: BTreeMap<String, f64>,
+    /// Upper bound (exclusive) in the units of `used`: a number above zero,
+    /// or `signal.<name>`.
+    pub under: Capacity,
 }
 
 /// `has-room` by a rule: a worker has room where what it holds is at most
@@ -985,6 +1046,7 @@ impl Serialize for FilterSpec {
                 let mut map = serializer.serialize_map(Some(1))?;
                 match stage {
                     FilterStage::HasRoom(p) => map.serialize_entry(stage.name(), p)?,
+                    FilterStage::PreferLabels(p) => map.serialize_entry(stage.name(), p)?,
                 }
                 map.end()
             }
@@ -1180,6 +1242,44 @@ impl<'de> Deserialize<'de> for RoomRule {
     }
 }
 
+/// What a document wrote under `prefer-labels`: the rule. A null there is
+/// refused ahead of the rule's own read, so an empty map and a null each
+/// report at the rule's path.
+struct PreferRule(PreferLabelsParams);
+
+impl<'de> Deserialize<'de> for PreferRule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RuleVisitor;
+
+        impl<'de> Visitor<'de> for RuleVisitor {
+            type Value = PreferRule;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a rule with `labels` or `without`")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<PreferRule, E> {
+                let expected: &dyn de::Expected = &self;
+                Err(E::custom(format_args!(
+                    "invalid type: null, expected {expected}"
+                )))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, rule: A) -> Result<PreferRule, A::Error> {
+                PreferLabelsParams::deserialize(de::value::MapAccessDeserializer::new(rule))
+                    .map(PreferRule)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, rule: A) -> Result<PreferRule, A::Error> {
+                PreferLabelsParams::deserialize(de::value::SeqAccessDeserializer::new(rule))
+                    .map(PreferRule)
+            }
+        }
+
+        deserializer.deserialize_any(RuleVisitor)
+    }
+}
+
 impl<'de> Deserialize<'de> for FilterSpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct FilterVisitor;
@@ -1206,6 +1306,9 @@ impl<'de> Deserialize<'de> for FilterSpec {
                 let entry = if name == HasRoomRule::NAME {
                     let RoomRule(rule) = map.next_value()?;
                     FilterSpec::Params(FilterStage::HasRoom(rule))
+                } else if name == PreferLabels::NAME {
+                    let PreferRule(rule) = map.next_value()?;
+                    FilterSpec::Params(FilterStage::PreferLabels(rule))
                 } else {
                     let Written(written) = map.next_value()?;
                     FilterSpec::Added { name, written }
@@ -1229,18 +1332,24 @@ impl JsonSchema for FilterSpec {
     }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        // A name is open: a host adds names. The stock filters stand as
-        // the open string's examples, listed and not enforced.
+        let names: Vec<&str> = FILTERS
+            .iter()
+            .copied()
+            .filter(|name| *name != PreferLabels::NAME)
+            .collect();
+        // A name is open: a host adds names. The stock filters a document
+        // names bare stand as the open string's examples, listed and not
+        // enforced.
         json_schema!({
             "description": "A filter: its bare name, a built-in mapped to its parameters, or the name of a filter the host adds mapped to its parameters.",
             "anyOf": [
-                { "type": "string", "examples": FILTERS },
+                { "type": "string", "examples": names },
                 generator.subschema_for::<FilterStage>(),
                 {
                     "type": "object",
                     "minProperties": 1,
                     "maxProperties": 1,
-                    "propertyNames": { "not": { "const": HasRoomRule::NAME } },
+                    "propertyNames": { "not": { "enum": TYPED_FILTERS } },
                     "additionalProperties": { "type": "object" }
                 }
             ]

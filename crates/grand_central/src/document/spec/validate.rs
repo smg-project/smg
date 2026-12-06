@@ -155,7 +155,7 @@ fn check_header_outside(
 }
 
 /// Each name once.
-fn check_unique<'a>(
+pub(super) fn check_unique<'a>(
     names: impl IntoIterator<Item = &'a String>,
     path: &str,
 ) -> Result<(), SpecError> {

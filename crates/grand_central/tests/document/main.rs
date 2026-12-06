@@ -11,6 +11,7 @@ mod filter_params;
 mod has_room_rule;
 mod least_cost;
 mod picker_params;
+mod prefer_labels;
 mod schema;
 mod scorer_params;
 mod signal_terms;

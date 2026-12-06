@@ -19,10 +19,11 @@ A *soft* filter steps aside when it would drop the last ones.
 | `has-capacity` | Hard | The host's bit for a free prefill admission slot. | Workers whose bit is open. |
 | `has-room` | Soft | Written bare, the host's bit for a room in the decode running window. Written with a rule, the values the rule names. | Workers with room. |
 | `not-tried` | Soft | Earlier attempts and the host's exclusions. | Workers outside both lists, while any remain. |
+| `prefer-labels` | Soft | Worker label bits from `view.labels`, and optionally the `cap.used` values. | Workers matching `labels` and `without`, spilling to the rest if none fit `cap`. |
 <!-- filters: end -->
 
 No filter takes a parameter under its bare name.
-`has-room` alone can be written with a rule.
+`has-room` and `prefer-labels` take rules, and `prefer-labels` requires one.
 
 ### `not-overloaded`
 
@@ -110,6 +111,49 @@ profiles:
 
 - A profile that names the rule is asked a filter at a time.
   The bare name still folds into the one test of a row.
+
+### `prefer-labels`
+
+`prefer-labels` prefers workers matching label selectors from `view.labels`:
+
+```yaml
+apiVersion: smg.policy/v1
+view:
+  labels: [pp_size=8]
+profiles:
+  heavy-prefill:
+    filter:
+      - healthy
+      - prefer-labels:
+          labels: [pp_size=8]
+          cap:
+            used: { candidate.in_flight: 1 }
+            under: 2
+    score: [least-load]
+    pick: best
+```
+
+- `labels` names selectors a preferred worker carries, and `without` names selectors a preferred worker lacks.
+  At least one list is non-empty.
+
+- Both lists are unique, disjoint, and listed in `view.labels`.
+
+- Without `cap`, the filter keeps preferred workers when any stand, or leaves the rest otherwise.
+
+- With `cap`, `used` sums fields and signals as `has-room` does, and keeps preferred workers where `used < under`.
+
+- `under` is a number above zero, or a declared signal written `signal.<name>`.
+  A worker with a missing, stale, or non-positive limit does not fit `cap`.
+
+- Under a numeric `under`, `used` names at least one field or signal of the worker.
+  A worker lacking a named value does not fit `cap`.
+
+- When no preferred worker fits `cap`, the filter spills over to the non-preferred workers.
+  If none exist, it keeps the preferred workers instead of shedding.
+
+- `cap.used` with a `sent.` term reads the profile's tally of sends, and `view.max_report_age_ms` limits report age.
+
+- Unlike `match.labels`, `prefer-labels` acts on one profile alone, so a pair's decode side stays unaffected.
 
 ## Scorers
 

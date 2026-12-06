@@ -930,3 +930,101 @@ async fn the_start_asks_no_band_of_an_admission_of_limits_alone() {
         .expect("a gateway counts a rate limit of an admission that is on");
     assert_eq!(stated_by(&app).priority, 0);
 }
+
+/// A gateway spec using `prefer-labels` routes requests to preferred workers
+/// until they reach `cap.under`, then spills over to the general pool and
+/// returns to preferred workers once the in-flight guards drop.
+#[tokio::test]
+async fn prefer_labels_routes_and_spills_over_when_preferred_hits_cap() {
+    use std::collections::HashMap;
+
+    const PREFERRED: &str = "http://preferred-1.invalid:8000";
+    const GENERAL: &str = "http://general-1.invalid:8000";
+
+    let document: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "labels": ["tier=high"] },
+        "profiles": {
+            "default": {
+                "filter": [
+                    "healthy",
+                    {
+                        "prefer-labels": {
+                            "labels": ["tier=high"],
+                            "cap": {
+                                "used": { "candidate.in_flight": 1 },
+                                "under": 2
+                            }
+                        }
+                    }
+                ],
+                "pick": "passthrough"
+            }
+        }
+    }))
+    .expect("a policy spec");
+
+    let config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(document),
+        ..RouterConfig::default()
+    };
+    let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
+        .await
+        .expect("the gateway starts with prefer-labels");
+
+    let register = |url: &str, labels: HashMap<String, String>| {
+        let worker = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .labels(labels)
+            .build();
+        app.worker_registry
+            .register(Arc::new(worker))
+            .expect("the worker registers");
+    };
+    register(GENERAL, HashMap::new());
+    register(
+        PREFERRED,
+        HashMap::from([("tier".to_owned(), "high".to_owned())]),
+    );
+
+    let place = || {
+        select_single(
+            &app.worker_registry,
+            &app.policy_registry,
+            MODEL,
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        )
+        .expect("a worker is picked")
+    };
+
+    let held_1 = place();
+    assert_eq!(held_1.worker().url(), PREFERRED);
+    held_1.worker().increment_load();
+    let held_2 = place();
+    assert_eq!(held_2.worker().url(), PREFERRED);
+    held_2.worker().increment_load();
+
+    // Both slots under `cap.under: 2` are held -> spills over to `GENERAL`.
+    let spilled = place();
+    assert_eq!(spilled.worker().url(), GENERAL);
+
+    held_1.worker().decrement_load();
+    held_2.worker().decrement_load();
+    drop(held_1);
+    drop(held_2);
+    drop(spilled);
+
+    let recovered = place();
+    assert_eq!(recovered.worker().url(), PREFERRED);
+}
