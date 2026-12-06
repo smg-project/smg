@@ -307,6 +307,7 @@ Three things skew the `log-only` counts:
 To go back from `enforce`, write `mode: log-only` again, or `enabled: false`.
 A gateway that runs alone needs a restart for that too, and it refuses the requests it still holds at its shutdown.
 Under a controller the push ends the hold at once, and each held request's turn comes.
+So up to `queue_size` requests held at the controller are placed together, and no line paces them.
 
 ## What the client sees
 
@@ -401,6 +402,8 @@ The gateway also writes a log entry where a line crosses or clears, and a warnin
 |---|---|
 | The load reports stop. | A line that reads a `load.` name has no room: under `enforce` each request of a band that may wait waits. Alert on `smg_policy_admission_line_workers` at 0 with `smg_policy_admission_line_use_ratio` at 1. |
 | Requests end sooner than reports come. | A line counts a send past its request's end where the host tells no end or the profile sets `sent_ttl_ms`, and reads high; read loads more often with `--load-monitor-interval`. |
+| A worker's load figures lag behind its work. | A report then misses the newest sends, and the line reads low until one states them. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag, where a stage reads the tally. |
+| `sent_report_delay_ms` is longer than that lag. | The line counts a send beside the report that states it, and reads high by each such send until a report sampled past the delay: requests that fit wait. |
 | One worker fills while others have room. | A line counts the pool, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |
 | Higher bands keep arriving, and the lowest never gets its turn. | `queue_timeout_ms` bounds the wait; the counts by band show it. |
 | The hold fills. | A new request that would wait is refused: 429 `policy_hold_full`, counted as `full`. Alert on `full` rising, or on `smg_policy_admission_held` near `queue_size`: the controller's series, where there is one. |
@@ -417,6 +420,8 @@ The gateway also writes a log entry where a line crosses or clears, and a warnin
 
 - A hold under the `epd` plan where gateways ask a controller: the controller holds the request, and no case of the gateway's own proves it yet.
 - A `sent.` value in a line of the `encode` pool: no program counts what it sends to an encode worker, and a spec that uses such a line is refused.
+- `sent.uncached_tokens` in a line of the `prefill` or `decode` pool: a spec that uses it there is refused.
+  A controller refuses every spec that uses the name.
 - [Admissions](policy-spec.md#admissions) lists the other specs that this build refuses, such as two admissions with lines for one model's requests under one plan.
 
 [Admissions](policy-spec.md#admissions) has every field and rule, and [the admission step](admission.md) is the design.
