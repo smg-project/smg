@@ -423,6 +423,25 @@ pub(crate) fn decode_as_issued(prefill: &Lease, first: &Target, session: Session
     })
 }
 
+/// The decode side as its host lends it with a pair's lease: as issued
+/// beside the prefill's ([`decode_as_issued`]), under the three sizes the
+/// side itself was issued under. `None` where the pick's first target names
+/// no pair.
+///
+/// Inlined at each of its two places: a pair's every word builds this
+/// lease, and it pays no call for it.
+#[inline(always)]
+fn decode_lent(held: &HeldDecision<'_>) -> Option<Lease> {
+    let first = held.decision.pick()?.targets.first()?;
+    let issued = decode_as_issued(held.lease, first, held.decode.session)?;
+    Some(Lease {
+        tokens: held.decode.tokens,
+        chars: held.decode.chars,
+        bytes: held.decode.bytes,
+        ..issued
+    })
+}
+
 /// The decode a pair's pick names first, as the target a count of sends
 /// takes the side's issue under ([`Engine::decode_issued`]): the decode's
 /// worker and the rank of it. `None` for a decision that picks no pair.
@@ -496,17 +515,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
     micros: impl Fn(Instant) -> u64,
 ) {
     let prefill = held.lease;
-    let first = held.decision.pick().and_then(|pick| pick.targets.first());
-    // The decode side as its host lends it with a pair's lease, under the
-    // three sizes it was issued under.
-    let decode = first
-        .and_then(|first| decode_as_issued(prefill, first, held.decode.session))
-        .map(|issued| Lease {
-            tokens: held.decode.tokens,
-            chars: held.decode.chars,
-            bytes: held.decode.bytes,
-            ..issued
-        });
+    let decode = decode_lent(held);
     let chosen = held.decode.chosen;
     match said {
         Said::Dispatched(dispatch, at) => {
@@ -911,18 +920,9 @@ fn send_ended(sends: &Engine, decision: &Decision, sent: Sent<'_>) {
 #[inline(never)]
 pub(crate) fn released_send_ended(sends: &Engine, held: &HeldDecision<'_>, side: Side) {
     if side == Side::Decode {
-        // The decode side as its host lends it, under the three sizes it
-        // was issued under ([`pair`]), on the decode it went to.
-        let first = held.decision.pick().and_then(|pick| pick.targets.first());
-        let decode = first
-            .and_then(|first| decode_as_issued(held.lease, first, held.decode.session))
-            .map(|issued| Lease {
-                tokens: held.decode.tokens,
-                chars: held.decode.chars,
-                bytes: held.decode.bytes,
-                ..issued
-            });
-        if let (Some(decode), Some(pair)) = (decode, held.target.pair) {
+        // The decode side as its host lends it ([`decode_lent`]), on the
+        // decode it went to.
+        if let (Some(decode), Some(pair)) = (decode_lent(held), held.target.pair) {
             let went = (pair.decode_id, pair.decode_dp_rank);
             send_ended(sends, held.decision, Sent::of(&decode, went, Side::Decode));
         }
