@@ -574,6 +574,11 @@ message GetServerInfoResponse {
   // for every other processor and for the Python servicer. Flattened into the
   // `mm_item_detail` worker label.
   bool mm_item_detail = 33;
+
+  // The engine's requested gateway policy: "requested" or "always".
+  // Empty leaves the gateway default unchanged. Flattened into the
+  // constrained_decoding worker label; explicit worker configuration wins.
+  string constrained_decoding = 34;
 }
 
 // =====================
