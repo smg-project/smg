@@ -14,7 +14,7 @@ Every word here is one the crate's own pages use.
 | Grand Central | The part of the SMG gateway that chooses a worker for each request; the same library also runs as a standalone service. | |
 | worker | One model server that can answer requests. | |
 | policy spec | The YAML or JSON document that holds Grand Central's rules. The reference and the design call it the policy document, or the document. | |
-| classic | The gateway's own routing policies, which choose the workers while Grand Central is off. The pages also call them the built-in policies. | |
+| built-in policies | The gateway's own routing policies, which choose the workers while Grand Central is off. The design and the pages on metrics, stages and embedding call them classic. | |
 | controller | The standalone service, the `smg-grand-central` program, which gateways ask for decisions over gRPC. The pages also call it the service, the stock controller or a served controller. | |
 | engine | Grand Central's decision code: it takes a spec, a request and a list of workers, and answers with a decision. | A worker's engine, which is the model server itself. A runtime family, in `view.engines`, the first name of `view.runtimes`, and in the label value `engines`. |
 | host | A program that embeds the engine: the SMG gateway, the standalone service, or any program that links the library. | |
