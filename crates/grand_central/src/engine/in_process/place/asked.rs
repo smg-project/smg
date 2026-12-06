@@ -97,7 +97,7 @@ use super::{
 use crate::{
     document::spec::AppliedSpec,
     engine::{
-        decision::{Decision, Pick, Target},
+        decision::{Decision, Pick, Target, ADMISSION_LIMIT},
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         framework::{EncodeItems, EncodePlaced},
         in_process::{
@@ -1967,7 +1967,7 @@ impl<G: Generation> Asked<'_, G> {
                     // host that lent the request a cell for it. A shed of
                     // a controller older than the wire's field names none,
                     // and the cell then reads none.
-                    refused @ Decision::Shed(shed) if shed.emptied_by == super::ADMISSION_LIMIT => {
+                    refused @ Decision::Shed(shed) if shed.emptied_by == ADMISSION_LIMIT => {
                         super::names_amount(request, refused);
                         unplaced
                     }

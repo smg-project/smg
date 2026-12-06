@@ -83,6 +83,7 @@ pub(super) mod start;
 mod task;
 mod tickets;
 mod told_loads;
+pub(super) mod unplaced;
 mod with_shadow;
 
 use std::{
@@ -2731,7 +2732,7 @@ impl Loaded<'_, '_> {
         profile: AloneProfile,
         facts: &mut super::view::RequestFacts<'_>,
         now: Instant,
-    ) -> Result<super::decision::Target, place::Unplaced> {
+    ) -> Result<super::decision::Target, unplaced::Unplaced> {
         let spec = &self.document.spec;
         let engine = spec.engine();
         let records = members.records(spec, &self.clock);
@@ -2768,7 +2769,7 @@ impl Loaded<'_, '_> {
     /// # Errors
     ///
     /// The decision's shed or its queue ([`place::picked`]), and
-    /// [`place::Unplaced::NoWorkers`] for a pick that names no target.
+    /// [`unplaced::Unplaced::NoWorkers`] for a pick that names no target.
     #[inline(never)]
     fn first_decided(
         self,
@@ -2776,7 +2777,7 @@ impl Loaded<'_, '_> {
         workers: &[Arc<dyn Worker>],
         live: super::records::Live<'_>,
         facts: &mut super::view::RequestFacts<'_>,
-    ) -> Result<super::decision::Target, place::Unplaced> {
+    ) -> Result<super::decision::Target, unplaced::Unplaced> {
         let document = self.document;
         let live = live
             .unread(!document.reads_best_rows())
@@ -2785,7 +2786,7 @@ impl Loaded<'_, '_> {
         let engine = document.spec.engine();
         let decision = super::records::decide(engine, records, workers, &live, facts, &cx);
         let first = place::picked(&decision)?.targets.as_slice().first();
-        first.copied().ok_or(place::Unplaced::NoWorkers)
+        first.copied().ok_or(unplaced::Unplaced::NoWorkers)
     }
 
     /// The decision's pass: the place it answers, or its whole decision

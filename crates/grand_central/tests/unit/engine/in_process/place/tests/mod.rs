@@ -55,7 +55,10 @@ use crate::{
         ShadowSpec, MANUAL_SESSION_HEADER,
     },
     engine::{
-        decision::{Queue, Shed, Target, Targets, Trace},
+        decision::{
+            Queue, Shed, Target, Targets, Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT,
+            BINDING, PROFILE_OVERRIDE, TARGET_WORKER,
+        },
         decision_engine::{Decided, DecisionEngine},
         demands::Demands,
         framework::{EncodeItems, Filter, Picker, Place, PoolWord, Scorer, TieBand, DRAW_FROM},
@@ -63,6 +66,7 @@ use crate::{
             lists::PublishedList,
             request::{HeaderRead, Prompt, PromptEntry, RuleCell},
             single::tests::{keyed_cache_aware, ruled_ahead},
+            unplaced::Declined,
         },
         prompt_hashes::HashSeeds,
         records::worker_id,

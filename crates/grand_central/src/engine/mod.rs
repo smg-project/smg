@@ -76,11 +76,9 @@ pub use in_process::overlap::{self, Affinity, CacheIndex, CacheIndexes, PoolAffi
 #[cfg(feature = "in-process")]
 pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
 #[cfg(feature = "in-process")]
-pub use in_process::place::Declined;
+pub use in_process::place::Asked;
 #[cfg(feature = "follower")]
 pub use in_process::place::DecodeAsked;
-#[cfg(feature = "in-process")]
-pub use in_process::place::{Asked, GivenUp, Refusal, Turn, Unplaced};
 #[cfg(feature = "in-process")]
 pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
 #[cfg(feature = "in-process")]
@@ -93,6 +91,8 @@ pub use in_process::request::{HeaderRead, PlaceRequest, Prompt, PromptEntry, Tic
 pub use in_process::request_hold::RequestHold;
 #[cfg(feature = "in-process")]
 pub use in_process::start::WorkerData;
+#[cfg(feature = "in-process")]
+pub use in_process::unplaced::{Declined, GivenUp, Refusal, Turn, Unplaced};
 #[cfg(feature = "in-process")]
 pub use in_process::{
     InProcess, LendsLists, SpecHandle, WorkerLists, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,

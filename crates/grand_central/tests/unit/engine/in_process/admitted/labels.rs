@@ -11,7 +11,7 @@ use crate::{
     document::spec::Bounds,
     engine::{
         decision::ShedReason,
-        in_process::{place::Unplaced, request::Prompt},
+        in_process::{request::Prompt, unplaced::Unplaced},
     },
 };
 

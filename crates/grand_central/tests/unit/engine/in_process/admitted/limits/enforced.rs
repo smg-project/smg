@@ -6,7 +6,7 @@ use super::*;
 use crate::engine::{
     decision::{Decision, LimitAmount, Shed, ShedReason, Trace},
     framework::limits::NoRoom,
-    in_process::{admitted::limited, place::Unplaced},
+    in_process::{admitted::limited, unplaced::Unplaced},
 };
 
 /// The answer for a request that a limit refused with the hint

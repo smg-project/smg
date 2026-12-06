@@ -83,8 +83,8 @@ use crate::{
         },
         in_process::{
             document::InForce,
-            place::{Turn, Unplaced},
             request::{PlaceRequest, Ticket},
+            unplaced::{Turn, Unplaced},
             InProcess, WorkerLists,
         },
         view::Phase,
