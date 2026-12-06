@@ -41,9 +41,12 @@
 //! that a profile's count took, on the worker that count names: at a
 //! completion, which a host's guard says of a side that went, and at the
 //! release of a decode that was issued and never sent, which was counted
-//! at its issue. A release of any other side is said in the place of its
-//! dispatch, and ends no send. Neither does a word of a decode that
-//! stands chosen: its pick names it, and no call has issued it yet. The
+//! at its issue. A guard says the release of any other side in the place
+//! of its dispatch, and that release ends no send. A controller's file
+//! releases a side behind its dispatch too, by a word no guard says: its
+//! teller ends that side's send ahead of the release
+//! (`released_send_ended`). No word of a decode that stands chosen ends a
+//! send: its pick names it, and no call has issued it yet. The
 //! admissions' own count hears no end: a send it took leaves a line at a
 //! report of its worker, at the count's time limit or with its row.
 
@@ -361,8 +364,10 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
             };
             engine.completed(&lease, &outcome);
         }
-        // A release is said in the place of a dispatch: no count took a
-        // send of the request, and no send ends here.
+        // A guard says a release in the place of a dispatch: no count took
+        // a send of the request, and no send ends here. A file that
+        // releases a lease behind its dispatch ends that send ahead of
+        // this word (`released_send_ended`).
         Said::Released(_, reason) => {
             if let Some(engine) = hearers.issuing {
                 if I::BOOKS {
@@ -709,7 +714,9 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
 /// a side's dispatch, and ends a send for a decode alone: one that was
 /// issued was counted at its issue, on the decode of the pick's first
 /// target. A decode that stood chosen was never issued: no count took
-/// it, and no word of it ends a send.
+/// it, and no word of it ends a send. A prefill that a file releases
+/// behind its dispatch ends its send ahead of this rule
+/// (`released_send_ended`).
 ///
 /// Out of line: the rule of a pair's words tests the engine's byte
 /// first ([`Engine::ends_sends`]), so a pair under a document that
@@ -812,6 +819,45 @@ fn send_ended(sends: &Engine, decision: &Decision, sent: Sent<'_>) {
         };
         sends.send_ended(lease, went, side, holding);
     }
+}
+
+/// Tells the counts of `sends`, the engine in force, the end of a send
+/// whose lease is released behind its dispatch: a single's, or the
+/// prefill's of a pair, under `side`. `held` is the lease as its host
+/// lends it with that release.
+///
+/// No guard says such a release: a guard ends a side it sent by a
+/// completion. A controller's file releases a lease it finds dispatched
+/// by its own word, where the lease's gateway is let go or lists the
+/// lease no more, and takes the same release off a gateway's frame. The
+/// side's dispatch entered the counts, and no completion follows. So the
+/// send ends here as that completion would have ended it
+/// ([`send_ended`]): on the worker the lease books, under the lease the
+/// release is lent with. The file's teller reads first whether the side
+/// stood dispatched, and calls ahead of the rule's own word of the
+/// release ([`single`], [`pair`]). It calls for no side whose dispatch
+/// named no target of its pick: that dispatch entered no count.
+///
+/// A pair's decode is none of this function's: the rule ends the send of
+/// a decode that was issued at any release ([`pair_send_ended`]).
+///
+/// Its caller asks first whether a count of `sends` hears an end
+/// ([`Engine::ends_sends`]), as the rule's own ends are asked: no lease
+/// is lent where none does.
+///
+/// Cold and out of line: a send ends by its completion, and a release
+/// behind a dispatch is rare.
+#[cfg(feature = "controller")]
+#[cold]
+#[inline(never)]
+pub(crate) fn released_send_ended(sends: &Engine, held: &HeldDecision<'_>, side: Side) {
+    let sent = Sent {
+        lease: held.lease,
+        went: (held.target.id, held.target.dp_rank),
+        side,
+        index: usize::from(held.index),
+    };
+    send_ended(sends, held.decision, sent);
 }
 
 #[cfg(test)]

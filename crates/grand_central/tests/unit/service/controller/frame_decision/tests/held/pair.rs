@@ -254,6 +254,86 @@ fn a_later_decode_books_until_its_dispatch_its_decode_call_or_its_prefills_end()
     assert_eq!(booked_on(store), (vec![3.0, 2.0], 0));
 }
 
+/// A pair's prefill that is released behind its dispatch ends its send,
+/// on the prefills' line alone: no completion will follow that release.
+/// A gateway's `Released` frame that names the side says one, and so does
+/// the controller's own word where the pair's gateway is let go. That word
+/// ends the decode's send too, as the release of a decode that was issued
+/// did before. Each line is read behind the engine's upkeep.
+#[test]
+fn a_pairs_prefill_released_behind_its_dispatch_ends_its_send() {
+    let bed = held_pairs((TURNS, TURNS), 4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let now = Instant::now();
+    let in_flight = |n: u8| {
+        let filed = filed_pair(&bed, (n, false), 1).expect("the store files the leases");
+        let (prefill, _) = filed.expect("a pick");
+        for side in [proto::Side::Prefill, proto::Side::Decode] {
+            let frame = sent(&prefill, side, 0);
+            lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+        }
+        prefill
+    };
+    let swept = || {
+        store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+        booked_on(store)
+    };
+    let named = in_flight(1);
+    in_flight(2);
+    assert_eq!(swept(), (vec![2.0, 2.0], 0), "four sends in flight");
+
+    let frame = released_side(&named, proto::Side::Prefill);
+    lifecycle::released(store, &hand, &frame).expect("the frame reads");
+    assert_eq!(swept(), (vec![1.0, 2.0], 0), "the named prefill's send");
+
+    assert_eq!(store.drop_gateways(&[GATEWAY]), [2]);
+    assert_eq!(swept(), (vec![0.0, 0.0], 0), "every send of the gateway");
+}
+
+/// A pair's prefill that is released behind a dispatch which named no
+/// target of its pick ends no send. The file marks that prefill
+/// dispatched, and tells nothing of the dispatch: no count took the side's
+/// send. So its release leaves the prefills' line with the sends of the
+/// pairs in flight, on the prefill that holds one of them too.
+#[test]
+fn a_pairs_prefill_released_behind_a_dispatch_that_named_no_target_ends_no_send() {
+    let bed = held_pairs((TURNS, TURNS), 4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let now = Instant::now();
+    let swept = || {
+        store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+        booked_on(store)
+    };
+    // A pair in flight on each prefill.
+    for n in 1..=2 {
+        let filed = filed_pair(&bed, (n, false), 1).expect("the store files the leases");
+        let (prefill, _) = filed.expect("a pick");
+        for side in [proto::Side::Prefill, proto::Side::Decode] {
+            let frame = sent(&prefill, side, 0);
+            lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+        }
+    }
+    assert_eq!(swept(), (vec![2.0, 2.0], 0), "four sends in flight");
+
+    let filed = filed_pair(&bed, (3, false), 1).expect("the store files the leases");
+    let (unnamed, _) = filed.expect("a pick");
+    let frame = sent(&unnamed, proto::Side::Prefill, 7);
+    lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+    let on_file = MemoryStore::get(store, GATEWAY, unnamed.id).expect("on file");
+    assert!(
+        matches!(on_file.state, LeaseState::Dispatched { .. }),
+        "{on_file:?}"
+    );
+    let stood = swept();
+    assert_eq!(stood.0[..1], [2.0], "no count took its send: {stood:?}");
+
+    let frame = released_side(&unnamed, proto::Side::Prefill);
+    lifecycle::released(store, &hand, &frame).expect("the frame reads");
+    assert_eq!(swept(), stood, "no send ended with it");
+}
+
 /// A pair's pick that is filed no lease books no part from there, on
 /// either pool. The store refuses a lease under a term above its own, and
 /// the booking the decision kept on both pools ends with the refusal.

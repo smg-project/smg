@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod pair;
+mod sends;
 
 /// The term the cases' requests are judged under.
 const TERM: u64 = 3;

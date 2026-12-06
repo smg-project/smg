@@ -62,9 +62,11 @@ impl LeaseState {
 /// pick stated of its first target, where its issuer hands that
 /// (`Self::stating`): the dispatch a file tells later is lent it. A
 /// controller's record keeps the pick's word that its request's part
-/// stands booked on an admission's lines. Kept inline: a record is filed
-/// inside a decision's clock. The default is a pick of one target at rank
-/// 0 that states nothing.
+/// stands booked on an admission's lines. It keeps too the word that a
+/// dispatch of its own side named no target of the pick
+/// (`Self::untaken`). Kept inline: a record is filed inside a decision's
+/// clock. The default is a pick of one target at rank 0 that states
+/// nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PickRecord {
     /// The pick's targets behind its first, in the pick's order;
@@ -80,6 +82,13 @@ pub struct PickRecord {
     /// behind the words its file tells of the lease.
     #[cfg(feature = "controller")]
     booked: bool,
+    /// Whether a dispatch of the record's own side named no target of
+    /// the pick. The file marks that side dispatched all the same and
+    /// tells nothing of the dispatch, so no count took the side's send. A
+    /// controller's teller ends no send at a release that finds the side
+    /// so.
+    #[cfg(feature = "controller")]
+    untaken: bool,
 }
 
 impl PickRecord {
@@ -104,6 +113,20 @@ impl PickRecord {
     #[cfg(feature = "controller")]
     pub(crate) const fn booked(&self) -> bool {
         self.booked
+    }
+
+    /// Whether no count took the send of the record's own side: its
+    /// dispatch named no target of the pick ([`Self::leave_untaken`]).
+    #[cfg(feature = "controller")]
+    pub(crate) const fn untaken(&self) -> bool {
+        self.untaken
+    }
+
+    /// Says that the dispatch of the record's own side named no target of
+    /// the pick ([`LeaseRecord::untaken_at`]).
+    #[cfg(feature = "controller")]
+    fn leave_untaken(&mut self) {
+        self.untaken = true;
     }
 
     /// What a pair's decode side keeps of the pick `targets`: the decode
@@ -320,6 +343,19 @@ impl LeaseRecord {
         Lease {
             booked: self.target,
             ..self.lease
+        }
+    }
+
+    /// Says, at a dispatch of the record's own side under `index`, that
+    /// no count takes its send where the index names no target of the
+    /// pick ([`PickRecord::untaken`]). The file's door says it where it
+    /// marks such a side dispatched: its teller is lent that dispatch only
+    /// where the index names a target ([`Sides::with_held_single`],
+    /// [`Sides::with_held_pair`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn untaken_at(&mut self, index: u8) {
+        if self.target_at(index).is_none() {
+            self.picked.leave_untaken();
         }
     }
 }
