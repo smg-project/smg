@@ -176,7 +176,7 @@ pub struct ModelMetadata<'a> {
 }
 
 impl<'a> ModelMetadata<'a> {
-    pub(crate) fn token_id(&self, token: &str) -> RegistryResult<TokenId> {
+    pub fn token_id(&self, token: &str) -> RegistryResult<TokenId> {
         self.tokenizer
             .token_to_id(token)
             .map(|id| id as TokenId)
@@ -190,11 +190,7 @@ impl<'a> ModelMetadata<'a> {
     /// tokenizer that cannot encode it is the request's error, never an
     /// empty splice: a replacement missing a stamp would reach the engine
     /// with a layout its reference processor does not write.
-    pub(crate) fn encode_plain(
-        &self,
-        spec: &'static str,
-        text: &str,
-    ) -> RegistryResult<Vec<TokenId>> {
+    pub fn encode_plain(&self, spec: &'static str, text: &str) -> RegistryResult<Vec<TokenId>> {
         let ids = self.tokenizer.encode_text(text).ok_or_else(|| {
             ModelRegistryError::TextEncodingFailed {
                 spec,
@@ -204,7 +200,7 @@ impl<'a> ModelMetadata<'a> {
         Ok(ids.into_iter().map(|id| id as TokenId).collect())
     }
 
-    pub(crate) fn config_u32(&self, path: &[&str]) -> Option<u32> {
+    pub fn config_u32(&self, path: &[&str]) -> Option<u32> {
         Self::find_value(self.config, path).and_then(|value| value.as_u64().map(|v| v as u32))
     }
 
@@ -238,7 +234,7 @@ impl<'a> ModelMetadata<'a> {
         })
     }
 
-    pub(crate) fn config_model_type(&self) -> Option<&str> {
+    pub fn config_model_type(&self) -> Option<&str> {
         Self::find_value(self.config, &["model_type"]).and_then(Value::as_str)
     }
 
