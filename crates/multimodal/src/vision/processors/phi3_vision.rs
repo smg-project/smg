@@ -24,7 +24,7 @@
 use std::borrow::Cow;
 
 use image::{DynamicImage, GenericImageView, RgbImage};
-use ndarray::{Array3, IxDyn};
+use ndarray::IxDyn;
 
 use crate::{
     buffer_pool,
@@ -269,20 +269,6 @@ impl Phi3VisionProcessor {
         padded
     }
 
-    /// Create global image by bicubic interpolation to 336x336.
-    ///
-    /// The reference interpolates the normalized tensor with
-    /// `torch.nn.functional.interpolate(mode='bicubic')`: no antialiasing,
-    /// `align_corners=False`, the `a = -0.75` cubic; `resize_bicubic_torch_f32`
-    /// is that kernel bit for bit.
-    #[expect(
-        clippy::unused_self,
-        reason = "method logically belongs to the processor; keeps API consistent"
-    )]
-    fn create_global_image(&self, tensor: &Array3<f32>) -> Array3<f32> {
-        transforms::resize_bicubic_torch_f32(tensor, TILE_SIZE as usize, TILE_SIZE as usize)
-    }
-
     /// Calculate number of image tokens for given HD size.
     ///
     /// Formula: `((h//336)*(w//336)+1)*144 + 1 + (h//336+1)*12`
@@ -317,38 +303,23 @@ impl Phi3VisionProcessor {
         let hd_image = self.hd_transform(&image);
         let (hd_w, hd_h) = hd_image.dimensions();
 
-        // 3. To tensor [0, 1] and normalize, in torchvision's steps (the
-        //    reference composes `ToTensor` and `Normalize`: three roundings)
-        let tensor = transforms::to_tensor_then_normalize(&hd_image, &self.mean, &self.std);
+        // 3. to 5. The global image (336x336) first, then the HD image's
+        //    tiles, row-major: the tiles normalized straight from the bytes,
+        //    in torchvision's steps (the reference composes `ToTensor` and
+        //    `Normalize`: three roundings), the global image read from them.
+        let tile = TILE_SIZE as usize;
+        let (h, w) = (hd_h as usize, hd_w as usize);
+        let end = values.len() + (self.num_crops + 1) * 3 * tile * tile;
+        let table = transforms::to_tensor_then_normalize_table(&self.mean, &self.std);
+        extend_global_and_tiles(values, &hd_image, tile, &table);
         // The HD image has been read for the last time: its buffer is offered
         // to the pool, which keeps a padding's canvas for the next request
         // (`padding_336` says what the buffer of an unpadded image is).
         buffer_pool::recycle_image(hd_image);
 
-        // 4. The global image (336x336) comes first
-        let tile = TILE_SIZE as usize;
-        let end = values.len() + (self.num_crops + 1) * 3 * tile * tile;
-        let (global, _) = self.create_global_image(&tensor).into_raw_vec_and_offset();
-        values.extend_from_slice(&global);
-
-        // 5. The HD image's tiles, row-major, as far as the crops go
-        let (h, w) = (hd_h as usize, hd_w as usize);
-        let (planes, _) = tensor.into_raw_vec_and_offset();
-        'tiles: for grid_y in 0..h / tile {
-            for grid_x in 0..w / tile {
-                if values.len() + 3 * tile * tile > end {
-                    break 'tiles;
-                }
-                for plane in planes.chunks_exact(h * w) {
-                    for row in plane.chunks_exact(w).skip(grid_y * tile).take(tile) {
-                        values.extend_from_slice(&row[grid_x * tile..(grid_x + 1) * tile]);
-                    }
-                }
-            }
-        }
-        scratch::give_f32(planes);
-
-        // 6. Zeros for the crops the image does not fill
+        // 6. As far as the crops go, and zeros for the crops the image does
+        //    not fill
+        values.truncate(end);
         values.resize(end, 0.0);
 
         // Calculate token count
@@ -357,6 +328,35 @@ impl Phi3VisionProcessor {
         // The returned size is the HD-transformed image size.
         ((h, w), num_tokens)
     }
+}
+
+/// Append the global image and the tiles of an HD image to `values`: the
+/// `[3, tile, tile]` global image, then every `tile` x `tile` tile of the
+/// image in row-major order, each as its three planes. The tiles are
+/// normalized straight from the image's bytes by `table` and the global image
+/// is the reference's bicubic interpolation (`align_corners=False`, no
+/// antialiasing) read from them: the planar tensor of the image, its
+/// interpolation and the copy of its tiles, bit for bit, with no tensor of
+/// the image's own. The HD image is whole tiles on both sides: `hd_target`
+/// makes its width whole tiles and `padding_336` its height.
+fn extend_global_and_tiles(
+    values: &mut Vec<f32>,
+    image: &DynamicImage,
+    tile: usize,
+    table: &[[f32; 256]; 3],
+) {
+    let (width, height, rgb) = transforms::rgb_bytes(image);
+    let start = values.len();
+    let global = 3 * tile * tile;
+    values.resize(start + global, 0.0);
+    transforms::extend_tiles_by_table(values, &rgb, width, tile, table);
+    let (global_values, tiles) = values[start..].split_at_mut(global);
+    transforms::resize_bicubic_torch_f32_tiles(
+        tiles,
+        (tile, width / tile, height / tile),
+        (tile, tile),
+        global_values,
+    );
 }
 
 impl VisionPreProcessor for Phi3VisionProcessor {
@@ -636,6 +636,54 @@ mod tests {
             .preprocess(&images.iter().collect::<Vec<_>>())
             .unwrap();
         assert_eq!(batch.encoder_input.as_f32().as_slice().unwrap(), joined);
+    }
+
+    /// The tiles normalized straight from the bytes and the global image read
+    /// from them are the planar path's floats bit for bit: the image's planar
+    /// tensor, its bicubic interpolation to one tile and its tiles copied in
+    /// row-major order, on small tiles of either orientation; the values
+    /// ahead of the image stay.
+    #[test]
+    fn the_tiles_and_their_global_image_are_the_planar_path_bit_for_bit() {
+        let table = transforms::to_tensor_then_normalize_table(&CLIP_MEAN, &CLIP_STD);
+        for (tile, grid_w, grid_h, seed) in [
+            (4, 3, 2, 1),
+            (5, 2, 3, 2),
+            (3, 1, 1, 3),
+            (6, 4, 1, 4),
+            (2, 1, 5, 5),
+            (7, 2, 2, 6),
+        ] {
+            let (width, height) = (grid_w * tile, grid_h * tile);
+            let image = crate::test_support::lcg_rgb_image(width as u32, height as u32, seed);
+            let tensor = transforms::to_tensor_then_normalize(&image, &CLIP_MEAN, &CLIP_STD);
+            let (mut planar, _) =
+                transforms::resize_bicubic_torch_f32(&tensor, tile, tile).into_raw_vec_and_offset();
+            let planes = tensor.as_slice().expect("a standard layout");
+            for grid_y in 0..grid_h {
+                for grid_x in 0..grid_w {
+                    for plane in planes.chunks_exact(width * height) {
+                        for row in plane.chunks_exact(width).skip(grid_y * tile).take(tile) {
+                            planar.extend_from_slice(&row[grid_x * tile..(grid_x + 1) * tile]);
+                        }
+                    }
+                }
+            }
+
+            let mut values = vec![-9.5];
+            extend_global_and_tiles(&mut values, &image, tile, &table);
+
+            let shape = format!("{grid_w}x{grid_h} tiles of {tile}");
+            assert_eq!(
+                values[0].to_bits(),
+                (-9.5f32).to_bits(),
+                "{shape}: the value ahead"
+            );
+            assert_eq!(values.len() - 1, planar.len(), "{shape}: the length");
+            for (at, (tiled, planar)) in values[1..].iter().zip(&planar).enumerate() {
+                assert_eq!(tiled.to_bits(), planar.to_bits(), "{shape}: value {at}");
+            }
+        }
     }
 
     #[test]
