@@ -120,7 +120,7 @@ A refusal names its reason and, as a rule, the stage or check that stopped the d
 The gateway's answers:
 
 - A request no worker can take answers 503 `no_available_workers`, or the overload refusal's 503.
-- A full hold answers 429 `policy_hold_full`, and a wait that ran out answers 429 `policy_hold_timeout`.
+- A full hold answers 429 `policy_hold_full`, as does a band at its own cap under `bands`, and a wait that ran out answers 429 `policy_hold_timeout`.
   Both carry `Retry-After`.
 - A request over a rate limit answers 429 `policy_rate_limit_exceeded`, with `Retry-After`.
   A request that asks more than a whole budget gets no `Retry-After`: no retry helps it.
@@ -136,7 +136,7 @@ Some names a refusal can carry:
 | `binding-labels` | No worker carries the labels the binding asks for. |
 | `target-worker` | The request named a worker by number, and that worker cannot take it. |
 | `profile-override` | The request named a profile that its binding cannot take. |
-| `admission` | The admission's hold is full. |
+| `admission` | The admission's hold is full, or the request's band is at its own cap under `bands`. |
 | `admission-limit` | The request is over a rate limit. |
 
 When the profile itself removes every worker, the refusal as a rule names the filter that removed the last one.
