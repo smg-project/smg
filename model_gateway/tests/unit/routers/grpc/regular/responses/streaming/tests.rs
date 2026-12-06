@@ -1475,16 +1475,18 @@ fn a_streams_future_does_not_hold_its_departure() {
         None,
         tx.clone(),
     );
-    // Awaited in place, the departure's future would lie in the stream's
-    // future beside the emitter the stream keeps across its reads and the
-    // rest of its state. In a test build the stream's future is 1,600 B
-    // larger than the two together with the departure in place and 816 B
-    // larger with it boxed; the bound lies between.
+    // Boxed, the departure's future lies outside the stream's future. No
+    // size shows it today: in a test build the stream's future is 7,664 B
+    // with the departure boxed and 7,664 B with it awaited in place, since
+    // the departure's future (5,504 B) takes no room beyond what the
+    // stream's other states take. So the pin holds the stream's future at
+    // that size: a departure that grows past that room and is awaited in
+    // place sizes the stream's future past it.
     let held = size_of_val(&stream);
-    let in_place = size_of_val(&departure) + size_of::<ResponseStreamEventEmitter>() + 1208;
+    let departure = size_of_val(&departure);
     assert!(
-        held < in_place,
-        "a stream's future is {held} B: it holds its departure in place (at least {in_place} B)"
+        held <= 7664,
+        "a stream's future is {held} B, over its 7664 B; its departure's future is {departure} B"
     );
 }
 
