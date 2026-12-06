@@ -86,6 +86,14 @@ const LIMIT_TOKENS: Family = Family {
     kind: "counter",
     help: "Tokens of a rate limit's charged requests at their ends, by kind.",
 };
+/// Requests whose stated priority band stood over the highest band of
+/// their tenant (`tenants`), each at its first decision. No label: a
+/// document may name 1,024 tenants.
+const TENANT_CUTS: Family = Family {
+    name: "smg_policy_tenant_priority_cut_total",
+    kind: "counter",
+    help: "Requests whose stated priority band was cut to their tenant's highest.",
+};
 
 /// The ends of a ticket, as [`TICKETS`] labels them, in the order the
 /// engine counts them by ([`admission::TicketEnd`]).
@@ -106,6 +114,20 @@ struct Family {
 }
 
 impl Engine {
+    /// Appends the family of the requests whose band was cut to their
+    /// tenant's highest ([`TENANT_CUTS`]) to `out`: its two head lines and
+    /// its one row, `count`. The count is its caller's: the engine over
+    /// worker lists keeps it for its life, across documents. An engine
+    /// whose document states no such band (`tenants`) leaves `out` as it
+    /// was.
+    pub(crate) fn render_tenant_cuts(&self, count: u64, out: &mut String) {
+        let Family { name, kind, help } = TENANT_CUTS;
+        if self.tenant_bands().is_some() {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+            let _ = writeln!(out, "{name} {count}");
+        }
+    }
+
     /// Appends the series this engine keeps to `out`, a scrape's page in
     /// the Prometheus text form: the one body of every host's page. The
     /// families and their labels are listed where a gateway's own process

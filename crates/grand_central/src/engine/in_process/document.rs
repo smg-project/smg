@@ -344,6 +344,12 @@ pub(in crate::engine) struct InForce {
     /// and for a first ask its host may hold for its controller alone
     /// ([`Self::holds_band`]).
     held_bands: (i32, i32),
+    /// Whether the document states a tenant's highest band (`tenants`),
+    /// read once, here. The engine then cuts each request's band to its
+    /// tenant's, once, where the request enters a call
+    /// ([`Loaded::cut_copy`], [`Loaded::made`]). A request under a document
+    /// that states none pays one test of this word there.
+    pub(super) cuts_bands: bool,
     /// Whether an admission of the document that is on states a limit of
     /// tokens
     /// ([`Admitted::trues_up`](crate::engine::framework::admission::Admitted::trues_up)),
@@ -767,6 +773,7 @@ impl InForce {
             || (spec.engine().matches_requests() && needs.affinity);
         let engine = spec.engine();
         let held_bands = engine.admitted().and_then(|admitted| admitted.held_bands());
+        let cuts_bands = engine.tenant_bands().is_some();
         let on = engine.admitted();
         let settles = on.is_some_and(|on| on.trues_up());
         let admits = on.is_some();
@@ -873,6 +880,7 @@ impl InForce {
             },
             // No band lies in a range whose ends are crossed.
             held_bands: held_bands.unwrap_or((1, 0)),
+            cuts_bands,
             settles,
             tells_ends,
             tells_in_line: spec.generation(),

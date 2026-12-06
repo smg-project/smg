@@ -847,6 +847,10 @@ impl<'a> PairLists<'a> {
     /// The call writes the widest budget into the facts of a request that
     /// states none: a decision in process is unbounded
     /// ([`Request::facts`]), and a stage reads the number as the time left.
+    ///
+    /// Under a document that states a tenant's highest band (`tenants`)
+    /// the call cuts the band in the request's facts to it, ahead of the
+    /// admission's judge. A first decision whose band it lowers is counted.
     pub fn decide(
         &self,
         engine: &InProcess,
@@ -857,6 +861,9 @@ impl<'a> PairLists<'a> {
     ) -> Decision {
         let document = engine.in_force();
         let engine = engine.under(&document);
+        if engine.cuts_bands() {
+            engine.cut_made(request, held.is_none());
+        }
         let sides = (
             engine.members_of(self.prefill),
             engine.members_of(self.decode),

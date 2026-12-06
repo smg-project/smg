@@ -27,7 +27,8 @@ Decision 6 of that design lets a gateway decide by itself when its controller is
 [A request's size](#a-requests-size) proposes a term by which a load limit sizes a request at the tokens its worker must compute.
 [One fact, three readers](#one-fact-three-readers) makes that estimate a fact of the request, which a match can read.
 [Two labelled pools](#two-labelled-pools) notes what a spec states of two pools today, and [A word for lines](#a-word-for-lines) says why a spec writes `load_limits` and `rate_limits`.
-Built: both words, the fact, its match, a `single` load limit's term and a band's own queue, as far as [Build order](#build-order) says.
+
+Built: both words, the fact, its match, a `single` load limit's term, a band's own queue and a tenant's highest band, as far as [Build order](#build-order) says.
 No build has the rest, and this page removes, renames and changes no flag.
 
 ## What the step does
@@ -98,6 +99,7 @@ The engine reads no header for it.
 
 - A range that takes band 0 holds unmarked requests too.
   A caller then leaves the hold by stating a higher band, as far as its host lets it.
+  A spec's `tenants` bounds that band by tenant too: [A scheduler by band](#a-scheduler-by-band).
 
 Two places for the class were weighed:
 
@@ -900,8 +902,8 @@ A shed reason of the hold's own would need no kept name, but `ShedReason` is clo
 ## A scheduler by band
 
 **An admission keeps the words of the gateway's priority scheduler, by band.**
-Built: the list `bands`, and an entry's `priority`, `queue_size` and `queue_timeout_ms`, as far as [Build order](#build-order) says.
-Proposed and not built: `reserved_share`, `starvation_threshold_ms` and the section `tenants`.
+Built: the list `bands`, an entry's `priority`, `queue_size` and `queue_timeout_ms`, and the section `tenants`, as far as [Build order](#build-order) says.
+Proposed and not built: `reserved_share` and `starvation_threshold_ms`.
 
 That scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
 An admission states the same in a list `bands`, of at most four entries.
@@ -924,7 +926,7 @@ Decisions 29 to 34 are this section's.
 | `queue_size`, `queue_timeout_ms` | A count of tickets by entry. A ticket states its wait already. | One compare where a ticket is issued. | It keeps one count for the fleet, and the wait runs on the gateway's clock. With no controller each gateway counts alone. |
 | `reserved_share` | One ceiling for each load limit and entry, restated where the load limit's ceiling moves. | Nothing more: it reads its entry's ceiling where it read the load limit's. | A band's ceiling is one number for the fleet. With no controller each gateway takes it inside its `share`. |
 | `starvation_threshold_ms` | Nothing more: a ticket keeps its arrival. | One compare an entry, where a turn is chosen. | It ages a ticket by its own clock, from the ticket's filing. |
-| `max_priority` | A map from a tenant's id to its band. | One lookup by tenant, where the section is written. | It cuts the band of each ask, by one table for the fleet. |
+| `max_priority` | A map from a tenant's id to its band. | One lookup by tenant where its band is cut, and one more at each walk of bindings that match by a fact. | It cuts the band of each ask, by one table for the fleet. |
 
 - **A band with no entry** reads the admission's own `queue_size` and `queue_timeout_ms`.
   It reserves nothing and does not age.
@@ -948,7 +950,9 @@ Decisions 29 to 34 are this section's.
 
 - **A tenant's highest band.**
   The engine cuts the band that a request states to its tenant's `max_priority`, ahead of every match.
-  An id is compared byte for byte, and an empty one is refused.
+
+- **An id is found as `match.tenant` finds one**: by its fingerprint, and byte for byte where the request states its text.
+  An empty id is refused.
   An SMG gateway holds each to its two rules for an id, as a canary's `tenants`.
 
 - **Who is bound.**
@@ -956,12 +960,16 @@ Decisions 29 to 34 are this section's.
   Only a host that states tenants and bands takes the section.
   The gateway's own bound stays, so the lower of the two holds.
 
+- **Who reads the cut band.**
+  A binding's match, an admission's range and its counts, a plugin and a gateway's own ticket under a controller all read it.
+  An ask states the band as its host stated it, and the controller cuts it by its own spec.
+
 - **Preemption.**
   The scheduler cancels a lower class's request that has sent no byte.
   Here that needs the wire's reserved `Preempt`, a host's word that no byte was sent, a worker's cancel and a refusal of its own.
   Decision 34 recommends later.
 
-No build reads the entries below.
+A build refuses the entries below: each states `reserved_share` or `starvation_threshold_ms`.
 They give three bands numbers of the scheduler's defaults, in an admission that holds every band up to 100.
 
 ```yaml
@@ -1492,9 +1500,16 @@ A spec lists at most 16, so no label is folded.
 | `smg_policy_admission_wait_seconds{admission}` | How long a ticket waited, as a histogram. |
 | `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}` | A load limit's use over its ceiling, in one model's pool. At 1 the load limit is crossed. An encoders' load limit that closes nothing reads 0. |
 | `smg_policy_admission_load_limit_workers{admission,model,load_limit}` | The workers the load limit counts in that pool. Zero says its reports are stale, or that the encoders' pool has no list with a worker. |
+| `smg_policy_tenant_priority_cut_total` | Requests whose stated band stood above their tenant's highest, each at its first decision. No label, and no such family under a spec with no `tenants`. |
 
 - `band` is one of the contract's four bands, or `other`.
   A controller shows the same families on its own metrics page.
+
+- The counter of cut requests counts each once, at its first decision.
+  In a host's own process a retry, a stated ticket, an ask made again and a pair's decode decided again count nothing.
+
+- A controller counts a frame that states no retry, hands back no ticket and asks no later decode, so a request asked again there can count twice.
+  A gateway under it counts what it decides alone or holds on its own ticket: one request can show on two pages.
 
 - `model` names one pool where an admission holds many models.
   The two load limit gauges are the first series on the crate's metrics page with a model label, by decision 17.
@@ -1683,7 +1698,6 @@ Log lines come at an edge, and none at a request:
 - **The scheduler's words, as proposed.**
   A held band's request reads its entry's ceiling where it read the load limit's.
   A turn's choice compares one age an entry, and `first-fit` reads 32 tickets at most.
-  A spec with `tenants` pays one lookup a request.
   Each word lands with its bench cells.
 
 - **A band's own queue, as built.**
@@ -1695,6 +1709,14 @@ Log lines come at an edge, and none at a request:
   Those cells read 3.1 more and 13.8 fewer: the C library's compare counts by its operands' addresses.
 
 - **A request that takes no ticket pays nothing for the entries**: an open gate reads fewer by both readings, and main's six cells read level.
+
+- **A tenant's highest band, as built.**
+  Under a spec with `tenants` no maker's word that a request is plain is taken: each is built.
+  It looks its tenant up at the cut, and again at each walk of bindings that match by a fact.
+  No cell counts such a spec.
+
+- **A spec with no `tenants` pays one test at each such place**: 6.7 instructions more a decision at the most in main's six cells, and 8.1 by the placing call.
+  Served, no function of the crate reads 3 or more for a stream, and a pair's entry reads 3 more.
 
 - **A request's size, as built on a `single` load limit.**
   A held band's request takes its binding's naming of holders ahead of the load limits, where one reads the new term.
@@ -2072,8 +2094,9 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11 and 12 are built i
    In the crate, behind enforce: `bands` with a band's queue, its reserve and its ageing, then the section `tenants`.
    Each lands with its checks, the schema and its bench cells.
 
-   Built so far: `bands`, with a band's own `queue_size` and `queue_timeout_ms`, in the engine that a host runs in its own process and that a controller runs.
-   No case asks a controller over the wire with an entry yet, and none of the gateway's own reads one.
+   Built so far: `bands`, with a band's `queue_size` and `queue_timeout_ms`, and the section `tenants`, in the engine that a host runs in its own process and that a controller runs.
+   The gateway's cases hold a band's wait and cap alone, and under a controller its wait and the cap of the gateway's own tickets.
+   No case of the gateway reads a spec's `tenants` yet.
 
 9. **`first-fit`**, behind the ageing of piece 8.
 
@@ -2088,7 +2111,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11 and 12 are built i
     A pair's lookup reads its prefill list, and its decode decided again states the count that the pair's first call took.
     An encode request's lookup reads the prefill list of its three lists, with an item or with none, and its decode decided again states its first call's count too.
 
-    The field stands beside an `enforce` admission that states a load limit: a ticket keeps the depth that its request's lookup read, and the call at its turn matches by it.
+    The field stands beside an `enforce` admission that states a load limit: a ticket keeps the depth its request's lookup read, and the call at its turn matches by it.
     It stands beside `override: allowed` too: for a request that names its profile, the lookup of its binding takes the call's one estimate, and the placing states that count.
     A controller refuses a spec that states it, until piece 13.
 

@@ -485,6 +485,11 @@ impl InProcess {
         first: Option<Box<KeptAsk>>,
     ) -> Option<Unplaced> {
         let document = self.in_force();
+        // The request in the band that the document's `tenants` cut it
+        // to: the ticket is held, counted and kept in that band.
+        let own = self.under(&document);
+        let cut = own.cuts_bands().then(|| own.cut_copy(request, false));
+        let (stated, request) = (request, cut.as_ref().unwrap_or(request));
         let (admission, longest) = Self::asked_holding(&document, request)?;
         let admitted = document.spec.engine().admitted()?;
         // The admission's own table says all the ticket reads: its name,
@@ -497,6 +502,9 @@ impl InProcess {
             queue_size: hold.queue_size,
             retry_after: hold.retry_after_s,
         };
+        // The host answers the request itself from here: its first
+        // decision of it, where a cut of its band is counted.
+        own.count_cut(stated, request.priority);
         // The ticket's wait counts from its request's first frame where
         // it keeps that ask. It holds the ask to that wait here, at its
         // mint: the spec in force may hold a request no longer than the
@@ -618,7 +626,11 @@ impl InProcess {
         &self,
         request: &PlaceRequest<'_>,
     ) -> Option<Duration> {
-        let (_, wait) = Self::asked_holding(&self.in_force(), request)?;
+        let document = self.in_force();
+        // The request's band as the document's `tenants` cut it.
+        let own = self.under(&document);
+        let cut = own.cuts_bands().then(|| own.cut_copy(request, false));
+        let (_, wait) = Self::asked_holding(&document, cut.as_ref().unwrap_or(request))?;
         Some(wait)
     }
 

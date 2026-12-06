@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::{
-    document::spec::{Admission, BindingAdmission},
+    document::spec::{Admission, BindingAdmission, TenantSpec},
     engine::{
         decision::{ADMISSION_LIMIT, BINDING},
         framework::admission::{AdmissionResult, LoadLimits},
@@ -108,7 +108,9 @@ fn admitting_over(
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     Host::under(applied.expect("the document validates"), 2, 2, encoders)
 }
@@ -230,6 +232,47 @@ fn an_encode_request_is_asked_once_at_each_entry_of_its_decision() {
     let (leased, _) = leased.expect("a decision");
     assert!(shed_by_its_limit(&leased.decision) && leased.lease.is_none());
     assert_eq!(asked(), ((3, 0), (3, 3)), "refused, and not judged");
+}
+
+/// An encode request that its host hands made, over its own lists, is cut
+/// to its tenant's highest band ahead of its admission's ask, in the
+/// host's own request (`tenants`). The admission judges it in the band it
+/// was cut to, and the engine counts the call.
+#[test]
+fn an_encode_request_handed_made_is_asked_in_its_band_as_cut() {
+    let mut document = stock();
+    let highest = TenantSpec {
+        max_priority: Some(-100),
+    };
+    document.tenants.insert("*".to_owned(), highest);
+    let host = admitting_under(document, 100, 100, 1.0);
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let mut placed = EncodePlaced::new();
+    let (entry, now) = (&host.engine, Instant::now());
+    let mut request = Request {
+        id: b"",
+        facts: RequestFacts {
+            model: "model-a",
+            phase: Phase::Prefill,
+            priority: 7,
+            ..RequestFacts::default()
+        },
+        constraints: Constraints::default(),
+    };
+    let lists = host.lists(said);
+    let decided = lists.decide(entry, None, now, &mut request, items, &mut placed);
+    assert!(decided.pick().is_some(), "no pick: {decided:?}");
+    assert_eq!(request.facts.priority, -100, "in the host's own request");
+    assert_eq!(judged(entry), (1, 0), "asked in the band it was cut to");
+    let mut page = String::new();
+    entry.render_series(&mut page);
+    let counted = "smg_policy_tenant_priority_cut_total 1\n";
+    assert!(page.contains(counted), "the call is counted: {page}");
 }
 
 /// An admission under `count-only` at a `share` under 1 keeps a booking. At

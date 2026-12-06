@@ -1692,6 +1692,12 @@ impl InProcess {
     /// the call began. A document put in force during the call decides
     /// the next call ([`InProcess::apply`]).
     ///
+    /// Under a document that states a tenant's highest band (`tenants`)
+    /// the call decides the request in the lower of that band and the one
+    /// it states ([`PlaceRequest::priority`]): the band is cut once, ahead
+    /// of every read of it, and a first attempt whose band was cut is
+    /// counted ([`Self::render_series`]).
+    ///
     /// # Errors
     ///
     /// [`Unplaced`]: why the request has no worker. Where a decision
@@ -1834,11 +1840,19 @@ impl InProcess {
 /// [`InProcess::place`] under the document `own` reads: the one in force,
 /// or the one that document holds for the profile a request names
 /// ([`InProcess::place_overriding`]).
+///
+/// Under a document that states a tenant's highest band (`tenants`) the
+/// call goes on out of line, with a copy of the request cut to it
+/// ([`placed_cut`]). A request under any other document pays this one
+/// test, and so does such a copy.
 #[inline(always)]
 fn placed_under<'a>(
     own: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
 ) -> Result<Placement<'a>, Unplaced> {
+    if own.cuts_bands() && !request.band_cut {
+        return placed_cut(own, request);
+    }
     match request.lists {
         // Whether a binding names a target source was decided when the
         // document was applied: under one that names none, a request
@@ -1880,6 +1894,20 @@ fn placed_under<'a>(
         }
         WorkerLists::Encode(ref lists) => encode::three(own, request, lists),
     }
+}
+
+/// [`placed_under`] under a document that states a tenant's highest band
+/// (`tenants`): the call goes on with a copy of `request` whose band is
+/// cut to it (`Loaded::cut_copy`). Out of line and cold, with a body of
+/// its own, so a request under a document that states no such band runs
+/// none of it: no word of the copy stands in the body that places it.
+#[cold]
+#[inline(never)]
+fn placed_cut<'a>(
+    own: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+) -> Result<Placement<'a>, Unplaced> {
+    placed_under(own, &own.cut_copy(request, true))
 }
 
 #[cfg(test)]

@@ -89,6 +89,8 @@ mod profiles;
 mod request_match;
 #[cfg(feature = "in-process")]
 mod series;
+#[cfg(feature = "in-process")]
+mod tenant_bands;
 mod vetoed;
 
 #[cfg(feature = "in-process")]
@@ -6849,6 +6851,12 @@ pub struct Engine {
     /// ([`Self::admit`]): none under a document that turns none on.
     #[cfg(feature = "in-process")]
     admitted: Option<Arc<admission::Admitted>>,
+    /// Each tenant's highest priority band, as the document's `tenants`
+    /// states it ([`Self::bound_tenants`]): none under a document that
+    /// writes no such section. The walk of the bindings holds it too
+    /// ([`ByModel::walked`]).
+    #[cfg(feature = "in-process")]
+    tenant_bands: Option<Arc<tenant_bands::TenantBands>>,
     /// Beside each profile, the place in `sent_credits` of the tally its
     /// stages read, where one asked for it at the build.
     #[cfg(feature = "in-process")]
@@ -7697,6 +7705,13 @@ struct ByModel {
     /// alone is ([`Engine::canary_decode`]).
     #[cfg(feature = "in-process")]
     canary_decode_by_request: bool,
+    /// Each tenant's highest priority band, under a document that states
+    /// them (`tenants`) beside a request field
+    /// ([`Engine::match_requests`]): a binding's match reads a request's
+    /// band as cut to it ([`Self::walked`]). `None` under every other
+    /// document.
+    #[cfg(feature = "in-process")]
+    bands: Option<Arc<tenant_bands::TenantBands>>,
 }
 
 impl ByModel {
@@ -7738,6 +7753,8 @@ impl ByModel {
             decode_by_first: false,
             #[cfg(feature = "in-process")]
             canary_decode_by_request: false,
+            #[cfg(feature = "in-process")]
+            bands: None,
         }
     }
 
@@ -8869,6 +8886,8 @@ impl Engine {
             tells: Tells::Whole,
             #[cfg(feature = "in-process")]
             admitted: None,
+            #[cfg(feature = "in-process")]
+            tenant_bands: None,
             #[cfg(feature = "in-process")]
             sent_of: Vec::new(),
             #[cfg(feature = "in-process")]

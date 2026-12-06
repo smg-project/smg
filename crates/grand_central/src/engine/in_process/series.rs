@@ -2,6 +2,8 @@
 //! of a gateway's own process to the engine's one text writer
 //! ([`Engine::render_series`](crate::engine::Engine::render_series)).
 
+use std::sync::atomic::Ordering;
+
 use super::InProcess;
 
 impl InProcess {
@@ -112,6 +114,19 @@ impl InProcess {
     ///   alone adds to `output`. A count goes on across an applied document
     ///   as the limit's counters do.
     ///
+    /// One more, under a document that states a tenant's highest band
+    /// (`tenants`), with an admission or with none:
+    ///
+    /// - `smg_policy_tenant_priority_cut_total`, a counter with no label:
+    ///   the requests whose stated band stood over the highest band of
+    ///   their tenant, a count of zero too. A request is counted once, at
+    ///   its first decision: a retry, a request that states a ticket, an
+    ///   ask made again and a pair's decode decided again count nothing.
+    ///   The count is the engine's own, for its life, so it goes on
+    ///   across the documents put in force. A host under a controller
+    ///   counts the requests it decides or holds itself, and its
+    ///   controller counts each first frame it decides.
+    ///
     /// Each family is written once, with its `# HELP` and its `# TYPE`
     /// line ahead of its rows, and a family with no row is not written.
     /// A label's value is escaped as the format asks: a backslash, a
@@ -124,6 +139,7 @@ impl InProcess {
     pub fn render_series(&self, out: &mut String) {
         let document = self.in_force();
         let engine = document.spec.engine();
+        engine.render_tenant_cuts(self.band_cuts.load(Ordering::Relaxed), out);
         if engine.admitted().is_none() {
             return;
         }

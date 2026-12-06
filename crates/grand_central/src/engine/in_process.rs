@@ -87,6 +87,7 @@ mod single;
 mod stands_alone;
 pub(super) mod start;
 mod task;
+mod tenant_cut;
 mod tickets;
 mod told_loads;
 pub(super) mod unplaced;
@@ -267,6 +268,11 @@ pub struct InProcess {
     /// of the registry's follow, or a telling of load reports
     /// ([`Self::upkeep_faults`]). The engine's own, for its life.
     held: HeldFaults,
+    /// The requests whose stated priority band stood over their tenant's
+    /// highest (`tenants`), each counted once, at its first decision
+    /// (`tenant_cut`). The engine's own, for its life: the count goes on
+    /// across the documents put in force.
+    band_cuts: AtomicU64,
     /// The last lease id reserved. A pair's lease writes it, and a thread
     /// once for a run of its single requests' ids (`single::lease_id`):
     /// one atomic step, on cache lines of its own. It starts at the bit of
@@ -921,6 +927,7 @@ impl InProcess {
             epochs: AtomicU64::new(0),
             clock: DecisionClock::new(),
             held: HeldFaults::default(),
+            band_cuts: AtomicU64::new(0),
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -2045,10 +2052,22 @@ impl<'d> Loaded<'_, 'd> {
     /// The request `maker` makes, as this engine decides it. A request that
     /// states no budget is made with the widest one: a stage reads the
     /// number as the time left ([`budget::shown`]).
+    ///
+    /// Under a document that states a tenant's highest band the request's
+    /// band is cut to it here (`tenant_cut`). `cut` says that the request
+    /// is cut elsewhere. The engine's own placing call makes it of a cut
+    /// copy, whose tenant is looked up no second time. A controller's
+    /// entries and an encode request's cut it themselves, behind its
+    /// making. `first` says that the call may be the request's first
+    /// decision, where a band the cut lowers is counted: a pair's decode
+    /// that is decided again counts nothing.
     #[inline(always)]
-    fn made<'w>(&'w self, maker: &'w impl RequestMaker) -> Request<'w> {
+    fn made<'w>(&'w self, maker: &'w impl RequestMaker, cut: bool, first: bool) -> Request<'w> {
         let mut request = maker.make(&self.document.spec);
         request.facts.budget_micros = budget::shown(request.facts.budget_micros);
+        if !cut && self.document.cuts_bands {
+            self.cut_made(&mut request, first);
+        }
         request
     }
 }
@@ -2088,6 +2107,11 @@ impl InProcess {
     /// the catch hands the place back, and a whole decision is written
     /// beside it. A place that is kept as a sample ([`Self::explained`])
     /// reads the clock for its record.
+    ///
+    /// Under a document that states a tenant's highest band (`tenants`)
+    /// the maker's word that its request is plain is not taken: every
+    /// request is made, so its band is cut to its tenant's and the cut is
+    /// counted. A plain request states neither its tenant nor its band.
     ///
     /// In the crate's own test program the maker comes in behind `dyn` and
     /// goes on as one type. The cases' many maker types then share one copy
@@ -2305,7 +2329,9 @@ impl Loaded<'_, '_> {
         let maker = &Handed(maker);
         let own = self;
         self.caught(|| {
-            let mut request = own.made(maker);
+            // A controller's frame is cut here, where its request is made.
+            let mut request = own.made(maker, true, false);
+            own.cut_asked(&mut request, asker);
             let mut said = None;
             let decision = match (request.facts.phase, maker.workers()) {
                 // A single, and a request of a phase its plan pairs no side
@@ -2508,7 +2534,7 @@ impl Loaded<'_, '_> {
         let maker = &Handed(maker);
         let own = self;
         self.caught(|| {
-            let mut request = own.made(maker);
+            let mut request = own.made(maker, false, false);
             let decided = Ok(match maker.workers() {
                 WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }) => {
                     let read = own.loads_read(maker);
@@ -2974,8 +3000,12 @@ impl Loaded<'_, '_> {
             },
         };
         // The place one pick decides, with the list's value it was picked
-        // over and what its request states.
-        let found = match (plain(), single()) {
+        // over and what its request states. Under a document that states
+        // a tenant's highest band a host's own maker is not taken at its
+        // word that its request is plain: the request is made, and its
+        // band cut. The engine's own call says what its cut copy states.
+        let cuts = late.is_none() && self.document.cuts_bands;
+        let found = match (plain().filter(|_| !cuts), single()) {
             (Some(plain), Some(lent)) if plain.phase == Phase::Single => {
                 // The engine's own value of the list, asked of its cell.
                 let members = self.members_of(lent);
@@ -3129,7 +3159,8 @@ impl Loaded<'_, '_> {
                 place::unnoted(self, made, members);
             }
         }
-        let mut request = self.made(maker);
+        // The engine's own call makes its request of a cut copy.
+        let mut request = self.made(maker, late.is_some(), true);
         let later = request.constraints.decode_later;
         // A single, and a request of a phase its plan pairs no side of: one
         // profile over its host's one list. The list is asked for by
@@ -3333,7 +3364,7 @@ impl InProcess {
         let maker = &Handed(maker);
         let own = self.under(document);
         self.caught(|| {
-            let mut request = own.made(maker);
+            let mut request = own.made(maker, false, false);
             Ok(match maker.workers() {
                 // An encode request's decode is asked again over its
                 // pair's two lists.

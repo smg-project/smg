@@ -511,8 +511,9 @@ type Judge = Box<dyn Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync>;
 /// here later asks nothing of a host that was written before it.
 pub trait Callers: Send + Sync {
     /// Why no request of this host is of the tenant `id`. The validator
-    /// asks it of a binding's `match.tenant` and of each entry of a
-    /// canary's `tenants`.
+    /// asks it of a binding's `match.tenant`, of each entry of a canary's
+    /// `tenants`, and of each id of the document's own `tenants`. The key
+    /// `"*"` of that section names no tenant, and is not asked.
     fn tenant(&self, _id: &str) -> Option<&'static str> {
         None
     }
@@ -601,6 +602,10 @@ impl StageRegistry {
     /// no tenant such a binding, or such a canary, would take no request.
     /// Over any other it also refuses a limit by tenant of an admission
     /// that is on, at the limit's `by`: such a limit would count nobody.
+    /// A document's `tenants`, which states a tenant's highest priority
+    /// band, is taken over a catalog that says this word and the band's
+    /// ([`Self::stating_priorities`]). Over any other the section is
+    /// refused as not in this build: no band would be cut.
     /// The word is said of every plan the host places: a pair's request
     /// and an encode request state their tenant as a single request does,
     /// and a `pd-pair` or an `epd` binding matches by it.
@@ -630,9 +635,10 @@ impl StageRegistry {
     /// The validator takes a binding that states `match.priority` over
     /// this catalog. Over any other it refuses the field as not in this
     /// build: under a host that states no band every request is in band
-    /// zero. The word is said of every plan the host places, a pair's
-    /// request and an encode request too: a `pd-pair` or an `epd` binding
-    /// matches by the band.
+    /// zero. A document's `tenants` needs this word beside the tenant's
+    /// ([`Self::stating_tenants`]). The word is said of every plan the
+    /// host places, a pair's request and an encode request too: a
+    /// `pd-pair` or an `epd` binding matches by the band.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the band its

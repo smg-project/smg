@@ -3,6 +3,7 @@
 //! and a limit's refusal under a number of the mint.
 
 use super::*;
+use crate::document::spec::TenantSpec;
 
 /// A request of a band the host's own document holds is not placed by the
 /// host where its first ask gets no answer: only its controller places
@@ -95,6 +96,48 @@ async fn a_request_the_hosts_document_does_not_hold_is_decided_by_the_host() {
         let placement = placed.expect("the host's engine decides");
         assert!(host.decided_itself(&placement));
     }
+}
+
+/// Under a document that states a tenant's highest band (`tenants`) the
+/// host's own ticket reads the band cut to it. A request that states a
+/// band above the admission's is held as one of the band it is cut to: it
+/// waits on the host's own ticket, and the host counts it once. Its frame
+/// states the band as the host stated it: the controller cuts it by its
+/// own document.
+#[tokio::test(start_paused = true)]
+async fn the_hosts_own_ticket_reads_a_band_cut_to_its_tenants_highest() {
+    let mut document = admitting("enforce");
+    let highest = TenantSpec {
+        max_priority: Some(TOP),
+    };
+    document.tenants.insert("*".to_owned(), highest);
+    document.generation = 1;
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities()
+        .holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = InProcess::new(applied.expect("the document validates"));
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(engine, 2, &peer);
+    let above = PlaceRequest {
+        priority: TOP + 1,
+        ..host.request()
+    };
+    let busy = Answer::Busy(proto::Busy::default());
+    let (sent, asked) = host.asked_beside(&mut peer, &above, busy, None).await;
+    let stated = sent.facts.expect("the request's facts").priority;
+    assert_eq!(stated, TOP + 1, "the band as the host stated it");
+    let answered = asked.place(&above).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = answered else {
+        panic!("the host's own document holds the cut band: {answered:?}");
+    };
+    assert_ne!(ticket.id & LeaseId::OWN, 0, "a number of the host's own");
+    let mut page = String::new();
+    host.engine.render_series(&mut page);
+    let counted = "smg_policy_tenant_priority_cut_total 1\n";
+    assert!(page.contains(counted), "counted once, by the host: {page}");
 }
 
 /// An admission under `count-only` holds no request. The host decides by

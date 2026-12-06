@@ -23,6 +23,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `plugins` | map of name to plugin | Each a plugin loaded under that name | Empty | The plugins the spec's profiles name. |
 | `profiles` | map of name to profile | 1 to 65535; a name of one character or more | Required | The profiles. |
 | `admissions` | map of name to admission | At most 16; a name is written as a signal's | Empty | The holds and rate limits that bindings refer to. |
+| `tenants` | map of tenant id to tenant | At most 1,024 ids, each of one character or more; the key `"*"` stands beside them | Empty | What the spec states of each tenant. |
 | `plans` | map | See below | See below | The plans' rules. |
 | `bindings` | list of bindings | Not empty where the spec has several profiles | `[]` | The bindings in order; the first match wins. With none, the spec's one profile serves every request that takes one worker. |
 | `explain` | map | See below | See below | Which decisions are kept for explain. |
@@ -194,6 +195,14 @@ A band that no entry names reads the admission's own `queue_size` and `queue_tim
 | `cached_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on under a controller, or that an `epd` binding names | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
 | `output_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on under a controller, or that an `epd` binding names | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
+
+## `tenants.<id>`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `max_priority` | integer | A signed 32-bit integer | Unset: no bound | The tenant's highest priority band: the engine cuts the band a request of the tenant states to it. |
+
+The key `"*"` is every request that no id names, and a request of no tenant too.
 
 ## `plans.pd-pair`
 

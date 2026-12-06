@@ -596,6 +596,8 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
    - the request is plain and a single one;
 
+   - the document states no tenant's highest band (`tenants`), or the engine's own placing call asks: under such a document a request that its host's maker hands is built, so that its band is cut;
+
    - the host handed one list;
 
    - every worker of the list is dialed over a protocol the request states (where it states any);

@@ -245,7 +245,7 @@ impl InProcess {
             if lent.is_none_or(|lent| Arc::ptr_eq(lent, sent)) {
                 return Ok(None);
             }
-            let request = own.made(maker);
+            let request = own.made(maker, false, false);
             let gone = single::shed(own, &request, ShedReason::NoEndpoints, PREFILL_GONE);
             let gone = gone.of_side(PairSide::Prefill);
             Ok(Some(single::issued(own, gone, &request, now)))
@@ -314,7 +314,7 @@ impl InProcess {
             Some(Err(_)) => {
                 let own = self.under(&document);
                 self.caught(|| {
-                    let request = own.made(maker);
+                    let request = own.made(maker, false, false);
                     let declined = single::declined(own, &request, PROFILE_OVERRIDE);
                     Ok(single::issued(own, declined, &request, now))
                 })
