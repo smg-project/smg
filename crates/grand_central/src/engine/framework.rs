@@ -1907,6 +1907,158 @@ impl Buffers {
         self.kept.is_empty()
     }
 
+    /// Whether every row of a pool of `rows` is kept.
+    #[inline(always)]
+    fn kept_all(&self, rows: usize) -> bool {
+        self.kept.len() == rows
+    }
+
+    /// Whether `row` is kept.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn keeps(&self, row: u32) -> bool {
+        self.kept.contains(&row)
+    }
+
+    /// How many rows are kept, as a trace counts its survivors.
+    #[inline(always)]
+    fn survivors(&self) -> Survivors {
+        Survivors::counted(self.kept.len() as u32)
+    }
+
+    /// The first row kept that `test` answers for, in the rows' order.
+    #[inline(always)]
+    fn kept_where(&self, mut test: impl FnMut(u32) -> bool) -> Option<u32> {
+        self.kept.iter().copied().find(|&row| test(row))
+    }
+
+    /// What `of` makes of the first row kept that it makes something of,
+    /// in the rows' order.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn first_kept<T>(&self, mut of: impl FnMut(u32) -> Option<T>) -> Option<T> {
+        self.kept.iter().find_map(|&row| of(row))
+    }
+
+    /// The least of what `of` makes of the rows kept, over the rows it
+    /// makes something of.
+    #[inline(always)]
+    fn least_kept<T: Ord>(&self, mut of: impl FnMut(u32) -> Option<T>) -> Option<T> {
+        self.kept.iter().filter_map(|&row| of(row)).min()
+    }
+
+    /// Whether `test` answers for a row kept.
+    #[inline(always)]
+    fn any_kept(&self, mut test: impl FnMut(u32) -> bool) -> bool {
+        self.kept.iter().any(|&row| test(row))
+    }
+
+    /// Whether `test` answers for every row kept.
+    #[inline(always)]
+    fn all_kept(&self, mut test: impl FnMut(u32) -> bool) -> bool {
+        self.kept.iter().all(|&row| test(row))
+    }
+
+    /// The rows kept as a turn reads them from the first row `first`
+    /// answers for: that row with the rows behind it, then the rows ahead
+    /// of it. `None` where it answers for no row kept.
+    #[inline(always)]
+    fn turned_at(
+        &self,
+        mut first: impl FnMut(u32) -> bool,
+    ) -> Option<impl Iterator<Item = u32> + '_> {
+        let at = self.kept.iter().position(|&row| first(row))?;
+        let (before, from) = self.kept.split_at(at);
+        Some(from.iter().chain(before).copied())
+    }
+
+    /// The first `rows` rows kept alone: the rows behind them leave.
+    #[inline(always)]
+    fn keep_front(&mut self, rows: usize) {
+        self.kept.truncate(rows);
+    }
+
+    /// The scorer's own pass over a pool, into the rows kept
+    /// ([`Scorer::own`]): what the pass answers comes back. Its caller
+    /// emptied the list first ([`Self::reserve_empty`]).
+    #[inline(always)]
+    fn own_by<S: Scorer + ?Sized>(
+        &mut self,
+        stage: &S,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+    ) -> bool {
+        stage.own(facts, pool, candidates, keep, &mut self.kept)
+    }
+
+    /// The picker's narrowing of the rows kept, which it writes anew
+    /// ([`Picker::narrow`]): how many rows lead as the set it compares and
+    /// how many follow them as alternates, each no more than the rows left.
+    #[inline(always)]
+    fn narrow<P: Picker + ?Sized>(
+        &mut self,
+        picker: &P,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+    ) -> (usize, usize) {
+        let narrowed = picker.narrow(facts, candidates, &mut self.kept);
+        let compared = narrowed.compared.min(self.kept.len());
+        let alternates = narrowed.alternates.min(self.kept.len() - compared);
+        (compared, alternates)
+    }
+
+    /// The set a picker compares: the first `compared` rows kept
+    /// ([`Self::narrow`]).
+    #[inline(always)]
+    fn compared(&self, compared: usize) -> &[u32] {
+        &self.kept[..compared]
+    }
+
+    /// The rows a picker passed over: `alternates` rows behind the first
+    /// `compared` ([`Self::narrow`]).
+    #[inline(always)]
+    fn alternates(&self, compared: usize, alternates: usize) -> &[u32] {
+        &self.kept[compared..compared + alternates]
+    }
+
+    /// No veto lifted for the rows kept: a decision that reads the mark
+    /// clears it first.
+    #[inline(always)]
+    fn no_lift(&mut self) {
+        self.lifted = LiftedVeto::None;
+    }
+
+    /// The overload veto lifted for the rows a pass kept.
+    #[inline(always)]
+    fn lift_overload(&mut self) {
+        self.lifted = LiftedVeto::Overload;
+    }
+
+    /// The liveness veto lifted for the rows a pass kept.
+    #[inline(always)]
+    fn lift_liveness(&mut self) {
+        self.lifted = LiftedVeto::Liveness;
+    }
+
+    /// The rows of `read` that `stands` answers for, as the rows kept of a
+    /// pass that lifts `lifted`: the set opens with the places the request
+    /// is held to ([`Self::open`]), and the mark is left with the rows.
+    #[inline(always)]
+    fn keep_lifted(
+        &mut self,
+        lifted: LiftedVeto,
+        read: &[Candidate],
+        cx: &Constraints<'_>,
+        mut stands: impl FnMut(&Candidate) -> bool,
+    ) {
+        self.keep_none();
+        self.open(read.len(), cx);
+        self.retain(|at| stands(&read[at as usize]));
+        self.lifted = lifted;
+    }
+
     /// No row kept. A pass empties the list ahead of each set it writes
     /// into it: [`Self::open`], [`Self::keep_rows`] and
     /// [`Self::keep_among`] write behind the rows that stand and empty
@@ -1975,6 +2127,20 @@ impl Buffers {
         keep_side_folded(tests, facts, candidates, classes, cx, &mut self.kept)
     }
 
+    /// [`keep_side_held`], lent the rows kept, which it writes anew: what it
+    /// answers comes back.
+    #[inline(always)]
+    fn keep_side_held(
+        &mut self,
+        tests: RowTests,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        classes: &[u32],
+        cx: &Constraints<'_>,
+    ) -> bool {
+        keep_side_held(tests, facts, candidates, classes, cx, &mut self.kept)
+    }
+
     /// [`Self::reserve`], and no row kept: for a pass that writes the rows
     /// kept itself. A picker's draw is one ([`Self::draw_first`]), and
     /// [`engines::run_owned`] another.
@@ -1998,6 +2164,44 @@ impl Buffers {
         draw: &mut Draw,
     ) -> bool {
         picker.draw_first(facts, pool, candidates, keep, &mut self.kept, draw)
+    }
+
+    /// The picker's draw for a pool's turn, among the rows kept
+    /// ([`Picker::draw_first`]): what the draw answers comes back. The rows
+    /// it draws stand where a soft filter's rows stood ([`Self::drawn`]),
+    /// which nothing reads behind the filters, and the rows kept stay as
+    /// they are. `passes` is the draw's own test of a row; the draw takes
+    /// a row that passes it and is one of the rows kept. The rows kept name
+    /// a row once, so as many as the rows is every row.
+    #[inline(always)]
+    fn draw_turn<P: Picker + ?Sized>(
+        &mut self,
+        picker: &P,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        mut passes: impl FnMut(&Candidate) -> bool,
+        draw: &mut Draw,
+    ) -> bool {
+        let Self {
+            kept,
+            before_soft: drawn,
+            ..
+        } = self;
+        drawn.clear();
+        let all = kept.len() == candidates.len();
+        let mut keeps = |row: &Candidate| {
+            let passed = passes(row);
+            let at = candidates.element_offset(row);
+            passed && (all || at.is_some_and(|at| kept.contains(&(at as u32))))
+        };
+        picker.draw_first(facts, pool, candidates, &mut keeps, drawn, draw)
+    }
+
+    /// The rows a pool's turn drew ([`Self::draw_turn`]).
+    #[inline(always)]
+    fn drawn(&self) -> &[u32] {
+        &self.before_soft
     }
 
     /// The rows a host named join the rows kept, which a picker drew
@@ -2573,17 +2777,16 @@ fn score_and(
     targets: &mut Targets,
     pick: impl FnOnce(&[u32], &[f32], TieBand, &mut Targets),
 ) {
-    let narrowed = profile.picker.narrow(facts, candidates, &mut buf.kept);
-    let compared = narrowed.compared.min(buf.kept.len());
-    let alternates = narrowed.alternates.min(buf.kept.len() - compared);
+    let (compared, alternates) = buf.narrow(&*profile.picker, facts, candidates);
     let band = buf.combine_compared(profile, facts, candidates, compared);
     let before = targets.len();
-    pick(&buf.kept[..compared], buf.scores(), band, targets);
+    pick(buf.compared(compared), buf.scores(), band, targets);
     if targets.len() == before {
         return;
     }
     // A full list keeps what it has: the walk is bounded by the list's size.
-    for &i in buf.kept[compared..compared + alternates]
+    for &i in buf
+        .alternates(compared, alternates)
         .iter()
         .take(MAX_TARGETS)
     {
@@ -3011,9 +3214,7 @@ fn rank_survivors(
     // The profile and its ranks are read here, by the index.
     let at = usize::from(index);
     let (profile, order) = (&engine.profiles[at], engine.orders[at]);
-    let narrowed = profile.picker.narrow(facts, candidates, &mut buf.kept);
-    let compared = narrowed.compared.min(buf.kept.len());
-    let alternates = narrowed.alternates.min(buf.kept.len() - compared);
+    let (compared, alternates) = buf.narrow(&*profile.picker, facts, candidates);
     let (band, few) = buf.combine_ranked(profile, order, facts, candidates, compared);
 
     let mut targets = Targets::new();
@@ -3021,7 +3222,7 @@ fn rank_survivors(
         profile.picker.pick(
             facts,
             candidates,
-            &buf.kept[..compared],
+            buf.compared(compared),
             buf.scores(),
             band,
             &mut targets,
@@ -3043,7 +3244,8 @@ fn rank_survivors(
         return shed(ShedReason::PolicyDeclined, profile.picker.name(), trace);
     }
     // A full list keeps what it has: the walk is bounded by the list's size.
-    for &i in buf.kept[compared..compared + alternates]
+    for &i in buf
+        .alternates(compared, alternates)
         .iter()
         .take(MAX_TARGETS)
     {
@@ -4215,7 +4417,7 @@ fn fold_side_held(
         return false;
     }
     buf.reserve(candidates.len());
-    keep_side_held(tests, facts, candidates, classes, cx, &mut buf.kept)
+    buf.keep_side_held(tests, facts, candidates, classes, cx)
 }
 
 /// What a side's run asks of its profile's fold ([`side_fold`]).
@@ -4545,15 +4747,13 @@ fn keep_first(
     first: (WorkerId, u16),
     targets: &mut Targets,
 ) -> bool {
-    let stands = buf.kept.iter().position(|&row| {
+    let Some(turned) = buf.turned_at(|row| {
         let row = &candidates[row as usize];
         (row.id, row.dp_rank) == first
-    });
-    let Some(at) = stands else {
+    }) else {
         return false;
     };
-    let (before, from) = buf.kept.split_at(at);
-    for &row in from.iter().chain(before).take(MAX_TARGETS) {
+    for row in turned.take(MAX_TARGETS) {
         targets.push(target_of(&candidates[row as usize]));
     }
     buf.score_alike();
@@ -4744,7 +4944,7 @@ fn whole_pass(
             // pass pays that one test.
             let turned = buf
                 .whole_of(candidates)
-                .filter(|_| engine.set_turns[at] && buf.kept.len() == candidates.len());
+                .filter(|_| engine.set_turns[at] && buf.kept_all(candidates.len()));
             if let Some(whole) = turned {
                 return turn_whole(profile, index, facts, pool, candidates, buf, whole.key);
             }
@@ -5650,7 +5850,7 @@ fn run_drawn_written(
                 // asks about it, but a row the draw kept, which is written.
                 let holders = named.holders.iter().map(|holder| holder.row);
                 for place in holders.chain(named.warming.iter().copied()) {
-                    if buf.kept.contains(&place) {
+                    if buf.keeps(place) {
                         continue;
                     }
                     let at = place as usize;
@@ -5877,7 +6077,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
         return None;
     }
     if ONE {
-        buf.kept.truncate(1);
+        buf.keep_front(1);
     }
     let band = buf.combine(profile, facts, rows);
     *room = Decision::Pick(Pick {
@@ -12138,22 +12338,24 @@ impl Engine {
                 // drawn: each row of the worker is found by its id, read
                 // where the draw did not keep it, and asked the draw's
                 // test.
-                let kept = &scratch.single.kept;
+                let single = &scratch.single;
+                let kept = &single.kept;
                 let stands = if pick.trace.drew_first() {
                     let of_owner = fixed.iter().filter(|head| head.id == owner);
                     of_owner
                         .filter_map(|head| {
                             let row = rows.get_mut(head.position as usize)?;
-                            if !kept.contains(&head.position) {
+                            if !single.keeps(head.position) {
                                 once(head, row);
                             }
                             Some(*row)
                         })
                         .find(keeps)
                 } else {
-                    kept.iter()
-                        .map(|&row| rows[row as usize])
-                        .find(|row| row.id == owner)
+                    single.first_kept(|row| {
+                        let row = rows[row as usize];
+                        (row.id == owner).then_some(row)
+                    })
                 };
                 if let Some(row) = stands {
                     if Self::at_cap(rule, &row) {
@@ -12992,8 +13194,7 @@ impl Engine {
         let owner = pins
             .iter()
             .filter(|p| **p != WorkerId(0))
-            .find_map(|p| buf.kept.iter().find(|&&i| candidates[i as usize].id == *p))
-            .copied();
+            .find_map(|p| buf.kept_where(|i| candidates[i as usize].id == *p));
         if let Some(i) = owner {
             let c = &candidates[i as usize];
             if Self::at_cap(rule, c) {
@@ -13016,7 +13217,7 @@ impl Engine {
             targets.by_rule(rule.rule_placed);
             let mut trace = Trace {
                 profile: index,
-                survivors: Survivors::counted(buf.kept.len() as u32),
+                survivors: buf.survivors(),
                 seed: facts.seed,
                 generation: pool.generation,
                 ..Trace::default()
@@ -13079,10 +13280,8 @@ impl Engine {
                     // A rule with no cap asks no walk for the pin's row.
                     let capped = rule.inflight_cap != 0
                         && buf
-                            .kept
-                            .iter()
-                            .find(|&&i| candidates[i as usize].id == first)
-                            .is_some_and(|&i| Self::at_cap(rule, &candidates[i as usize]));
+                            .kept_where(|i| candidates[i as usize].id == first)
+                            .is_some_and(|i| Self::at_cap(rule, &candidates[i as usize]));
                     if capped {
                         if let Some(handed) = self.hand_on::<KEPT>(
                             profile, index, rule, placing, facts, pool, set, cx, buf, all_vetoed,
@@ -13135,11 +13334,7 @@ impl Engine {
                             scratch.sessions_found.standing = held;
                             scratch.sessions_found.stood = true;
                         }
-                        if let Some(&i) = buf
-                            .kept
-                            .iter()
-                            .find(|&&i| candidates[i as usize].id == owner)
-                        {
+                        if let Some(i) = buf.kept_where(|i| candidates[i as usize].id == owner) {
                             let c = &candidates[i as usize];
                             if owner != first {
                                 pick.targets.lead(Target {
@@ -13262,7 +13457,7 @@ impl Engine {
                     // The fold's pass asks for the buffers' room first, as
                     // the whole pass's does.
                     buf.reserve(candidates.len());
-                    keep_folded(tests, facts, candidates, cx, &mut buf.kept)
+                    buf.keep_folded(tests, facts, candidates, cx)
                 })
         } else {
             // A side's fold, asked as the side's own run asks it
@@ -13355,7 +13550,7 @@ impl Engine {
             }
             let taken = pick.targets.first().map(|target| target.id);
             let under_the_cap = |id: WorkerId| {
-                buf.kept.iter().any(|&k| {
+                buf.any_kept(|k| {
                     let c = &candidates[k as usize];
                     c.id == id && !Self::at_cap(rule, c)
                 })
@@ -13463,8 +13658,9 @@ impl Engine {
     /// ([`Set::plain`]), whose request with no session value never draws:
     /// its sessions rotate through the survivors, as that request does.
     ///
-    /// The rows drawn stand in `buf.before_soft`, which nothing reads behind
-    /// the filters: `buf.kept` stays the survivors, which the callers read.
+    /// The rows drawn stand where a soft filter's rows stood
+    /// ([`Buffers::drawn`]), which nothing reads behind the filters: the
+    /// rows kept stay the survivors, which the callers read.
     /// A picker that takes turns draws by its rotation and reads no value of
     /// the seed's stream, so the stages are handed the request's own seed.
     /// The profile is read here, by the index, as [`run_drawn`] reads it.
@@ -13491,12 +13687,6 @@ impl Engine {
             return None;
         }
         let (profile, tests) = (&self.profiles[at], self.row_tests[at]);
-        let Buffers {
-            kept,
-            before_soft: drawn,
-            ..
-        } = buf;
-        drawn.clear();
         // A row the draw takes passes two tests, and neither says the other.
         // The draw's own, as a request with no session value is asked it:
         // the profile's fold where the build made one, else a call a
@@ -13511,19 +13701,15 @@ impl Engine {
         // draw asks beside a fold that holds the health filter, is not
         // asked again beside the fold: that filter asked it in the pass,
         // under these constraints, and no row it kept is under the mask.
-        // The survivors name a row once, so as many as the rows is every row.
-        let all = kept.len() == candidates.len();
-        let mut keeps = |row: &Candidate| {
-            let passes = match tests {
-                Some(tests) => tests.keeps(facts, row, cx),
-                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
-            };
-            let at = candidates.element_offset(row);
-            passes && (all || at.is_some_and(|at| kept.contains(&(at as u32))))
+        // The buffers ask the second test, and clear the rows drawn first
+        // ([`Buffers::draw_turn`]).
+        let passes = |row: &Candidate| match tests {
+            Some(tests) => tests.keeps(facts, row, cx),
+            None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
         };
         let mut draw = Draw::new(facts.seed);
         let picker = &profile.picker;
-        let drew = picker.draw_first(facts, pool, candidates, &mut keeps, drawn, &mut draw);
+        let drew = buf.draw_turn(&**picker, facts, pool, candidates, passes, &mut draw);
         // Asked on both arms: the stages behind a draw that keeps nobody are
         // handed the request's own seed too.
         debug_assert_eq!(draw.state(), facts.seed, "a turn reads no drawn value");
@@ -13535,7 +13721,7 @@ impl Engine {
         picker.order_drawn(
             facts,
             candidates,
-            &buf.before_soft,
+            buf.drawn(),
             buf.scores(),
             band,
             &mut targets,
@@ -13544,15 +13730,8 @@ impl Engine {
             return None;
         }
         // The pass ran before the draw: its survivors are counted.
-        let mut trace = trace_drawn(
-            index,
-            facts,
-            pool,
-            candidates,
-            &buf.before_soft,
-            buf.traced(),
-        );
-        trace.survivors = Survivors::counted(buf.kept.len() as u32);
+        let mut trace = trace_drawn(index, facts, pool, candidates, buf.drawn(), buf.traced());
+        trace.survivors = buf.survivors();
         Some(Decision::Pick(Pick {
             targets,
             trace,
