@@ -294,4 +294,72 @@ mod tests {
             .expect("bootstrap task present");
         joined.expect("bootstrap handler task completes cleanly");
     }
+
+    #[test]
+    fn a_full_room_registry_forgets_its_oldest_room() {
+        let rooms = EncodeRooms::new();
+        let last = i64::try_from(MAX_ENCODE_ROOMS).expect("bound fits") + 1;
+        for room in 1..=last {
+            rooms.record(room);
+        }
+        assert!(!rooms.contains(1), "the oldest room is forgotten");
+        assert!(rooms.contains(2));
+        assert!(rooms.contains(last));
+    }
+
+    #[test]
+    fn room_zero_is_never_recorded() {
+        let rooms = EncodeRooms::new();
+        rooms.record(0);
+        assert!(!rooms.contains(0));
+    }
+
+    #[tokio::test]
+    async fn a_header_without_the_rendezvous_magic_is_closed_unanswered() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind bootstrap listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let rooms = Arc::new(EncodeRooms::new());
+        let (_stop, stopped) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let (conn, _) = listener.accept().await.expect("accept client");
+            handle_encode_bootstrap_conn(conn, rooms, stopped).await;
+        });
+
+        let mut client = TcpStream::connect(addr)
+            .await
+            .expect("connect to bootstrap");
+        let mut header = [0u8; 24];
+        header[..16].copy_from_slice(b"NOT_THE_MAGIC_V1");
+        header[16..24].copy_from_slice(&42_i64.to_le_bytes());
+        client.write_all(&header).await.expect("write header");
+
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut answer))
+            .await
+            .expect("the handler closes a connection with a foreign header")
+            .expect("read to the end");
+        assert!(answer.is_empty(), "{answer:?}");
+        let joined = tasks.join_next().await.expect("bootstrap task present");
+        joined.expect("bootstrap handler ends");
+    }
+
+    #[tokio::test]
+    async fn a_port_that_only_accepts_and_closes_lets_the_prefill_go_on() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind bootstrap listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let (stop, stopped) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        tasks.spawn(accept_and_close(listener, stopped));
+
+        assert_eq!(await_encode_room("127.0.0.1", port, 42).await, Ok(()));
+
+        stop.send(true).expect("stop the bootstrap server");
+        let joined = tasks.join_next().await.expect("bootstrap task present");
+        joined.expect("bootstrap server ends");
+    }
 }
