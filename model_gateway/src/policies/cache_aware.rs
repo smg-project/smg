@@ -1356,19 +1356,24 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         self.select_worker_scanned(workers, info)
     }
 
+    /// A request's end reaches the accounting, the load scorer and the
+    /// selection policy.
     fn on_request_complete(&self, worker_url: &str) {
         if let Some(accounting) = &self.accounting {
             accounting.release(worker_url);
         }
+        self.load_scorer.on_request_complete(worker_url);
         self.selection.on_request_complete(worker_url);
     }
 
-    /// Yes only while the policy books dispatches: its optimistic accounting
-    /// stands (`selection_accounting_ttl_ms > 0`) or the picker of its
-    /// selection policy acts on a request's end. Else `on_request_complete`
-    /// does nothing, and a registry need not walk to it.
+    /// Yes: the least_load scorer the policy places its requests through
+    /// counts its picks until their requests end. The optimistic accounting
+    /// (`selection_accounting_ttl_ms > 0`) and the picker of the selection
+    /// policy may act on a request's end as well.
     fn hears_request_complete(&self) -> bool {
-        self.accounting.is_some() || self.selection.hears_request_complete()
+        self.load_scorer.hears_request_complete()
+            || self.accounting.is_some()
+            || self.selection.hears_request_complete()
     }
 
     fn name(&self) -> &'static str {
@@ -1425,11 +1430,14 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         self.selection.on_worker_removed(url);
     }
 
+    /// The load poll reaches the accounting, the load scorer and the
+    /// selection policy.
     fn reconcile_in_flight(&self, worker_url: &str, in_flight: usize) {
         let released = self
             .accounting
             .as_ref()
             .map_or(0, |accounting| accounting.reconcile(worker_url, in_flight));
+        self.load_scorer.reconcile_in_flight(worker_url, in_flight);
         self.selection.reconcile_in_flight(worker_url, in_flight);
         if released > 0 {
             Metrics::record_policy_inflight_reconciled(self.name(), released);

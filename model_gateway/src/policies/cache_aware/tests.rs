@@ -4626,8 +4626,10 @@ fn hash_mode_short_request_stays_dark_fleet_expected_wait() {
     }
 
     let tokens: Vec<u32> = (0..8).collect();
+    // Each request ends before the next arrives.
     for _ in 0..5 {
         assert_eq!(route_tokens(&policy, &workers, &tokens), 1);
+        policy.on_request_complete(workers[1].url());
     }
     assert!(policy.placement_index.is_empty());
 }
@@ -4644,11 +4646,30 @@ fn hash_mode_untokenized_text_stays_dark_fleet_expected_wait() {
         request_text: Some("system prompt plus a user question"),
         ..Default::default()
     };
+    // Each request ends before the next arrives.
     for _ in 0..5 {
         assert_eq!(policy.select_worker(&workers, &info), Some(1));
+        policy.on_request_complete(workers[1].url());
     }
     assert!(policy.placement_index.is_empty());
     assert_eq!(policy.trees.string_tree_count(), 0);
+}
+
+/// w1 holds one request; each pick on w2 is dropped before its guard is
+/// taken, and the second poll that follows sets w2 back to the router's zero.
+#[test]
+fn the_load_poll_releases_a_pick_the_router_never_dispatched() {
+    let policy = CacheAwarePolicy::with_config(hash_config(&[16]));
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    workers[0].increment_load();
+
+    let tokens: Vec<u32> = (0..8).collect();
+    for _ in 0..50 {
+        assert_eq!(route_tokens(&policy, &workers, &tokens), 1);
+        for _ in 0..2 {
+            policy.reconcile_in_flight(workers[1].url(), workers[1].load());
+        }
+    }
 }
 
 #[test]
@@ -5448,15 +5469,15 @@ fn accounting_books_the_dispatch_until_completion() {
     assert_eq!(accounting.pending_prefill_tokens("http://w1:8000"), 0);
 }
 
-/// The policy acts on a request's end only while it books dispatches. With
-/// no accounting, the default, its hook does nothing and it says so, which
-/// lets a registry report a request's end to no policy.
+/// The policy acts on a request's end whether or not it books dispatches:
+/// its least_load scorer counts the picks it places until their requests
+/// end, so with no accounting, the default, it hears one too.
 #[test]
-fn the_policy_hears_a_request_end_only_while_it_books() {
+fn the_policy_hears_a_request_end_whether_or_not_it_books() {
     assert_eq!(CacheAwareConfig::default().selection_accounting_ttl_ms, 0);
     let quiet = CacheAwarePolicy::with_config(test_config());
     assert!(quiet.accounting.is_none());
-    assert!(!quiet.hears_request_complete());
+    assert!(quiet.hears_request_complete());
 
     let booking = CacheAwarePolicy::with_config(CacheAwareConfig {
         selection_accounting_ttl_ms: 60_000,
