@@ -6,6 +6,9 @@
 //! controller's answer places a pair by its request's own binding. Where
 //! such bindings state a routing key each, it decodes a pair by the key of
 //! the pair's own binding.
+//! Each side's shadow of the controller's spec is decided beside each pair
+//! the controller decides, and a canary by `tenants` takes its tenant's
+//! pairs whole.
 //! Under a spec that picks the decode after its prefill, the route asks its
 //! controller for the pair's decode again behind the prefill's answer.
 //! A pair that an admission holds waits in the route under a controller's
@@ -794,6 +797,253 @@ async fn a_controller_decodes_a_pair_of_the_pair_route_by_the_key_of_its_own_bin
                 assert_eq!(decoded.len() == 1, kept == own, "{row}: {decoded:?}");
             }
         }
+        assert!(stands(&app), "the session stood throughout");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// The tenant whose pairs the canary of [`shadowed_by_side`] takes.
+const CANARIED: &str = "auth:canaried";
+
+/// The two sides of a pair, as the controller's shadow series names them.
+const SIDES: [&str; 2] = ["prefill", "decode"];
+
+/// A spec whose one `pd-pair` binding names a shadow on each side: `twin`,
+/// a twin of its live profile `live`. Where `canaried`, the binding names
+/// a canary by `tenants` too: its profile `next` takes each side of the
+/// pairs of [`CANARIED`], and each side's shadow is asked beside every
+/// pair the canary does not decide. Each profile takes its workers in
+/// turn.
+fn shadowed_by_side(canaried: bool) -> PolicySpec {
+    let in_turn = || json!({ "filter": ["healthy"], "pick": "round-robin" });
+    let on_each_side = |profile: &str| json!({ "prefill": profile, "decode": profile });
+    let mut profiles = json!({ "live": in_turn(), "twin": in_turn() });
+    let mut binding = json!({
+        "match": { "model": "*" },
+        "plan": "pd-pair",
+        "profiles": on_each_side("live"),
+        "shadow": on_each_side("twin"),
+    });
+    if canaried {
+        profiles["next"] = in_turn();
+        binding["canary"] = json!({
+            "profiles": on_each_side("next"),
+            "tenants": [CANARIED],
+        });
+    }
+    let spec = json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": profiles,
+        "bindings": [binding],
+    });
+    serde_json::from_value(spec).expect("a policy spec")
+}
+
+/// A gateway of the pair mode under a controller that holds `document`,
+/// started, with its pair router. The controller is told one prefill and
+/// one decode, each a stub that answers every chat, and the gateway runs
+/// the controller's spec as pushed. `listeners` are the controller's
+/// gateway listener and its control listener.
+async fn pair_under(
+    document: &PolicySpec,
+    (store, holder): (&Arc<MemoryStore>, &Objects<Members>),
+    [address, control]: [SocketAddr; 2],
+) -> (Arc<AppContext>, PDRouter) {
+    for role in [Role::Prefill, Role::Decode] {
+        let (url, _sent) = spawn_recording_stub("{}").await;
+        tell_worker(holder, store, &url, role);
+    }
+    let (app, router) = gateway_following(address).await;
+    let (_, took, refused) = answer_at(control).await;
+    assert!(took, "the gateway takes the pushed spec: {refused}");
+    let pushed = document.digest().expect("the spec's digest");
+    let engine = app.policy_registry.engine().expect("the engine runs");
+    let in_force = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", in_force).await;
+    (app, router)
+}
+
+/// One read of a controller's admin page, at its admin listener `admin`:
+/// the series its engine keeps, as the page's text. A case that holds two
+/// counts against each other reads both off one read.
+async fn page_of(admin: SocketAddr) -> String {
+    let client = crate::server::http_client_builder().no_proxy().build();
+    let page = client
+        .expect("a client")
+        .get(format!("http://{admin}/metrics"));
+    let page = page.send().await.expect("the admin listener answers");
+    page.text().await.expect("the page's text")
+}
+
+/// The shadow decisions `page` tells of the side `side` of the spec's one
+/// binding: under `kind` where one is named, and else under every kind.
+fn side_shadows_in(page: &str, side: &str, kind: Option<&str>) -> u64 {
+    let side = format!(r#"side="{side}""#);
+    let kind = kind.map(|kind| format!(r#"kind="{kind}""#));
+    let told = |row: &&str| {
+        row.starts_with("smg_policy_shadow_decisions_total{")
+            && row.contains(&side)
+            && kind.as_ref().is_none_or(|kind| row.contains(kind))
+    };
+    let count = |row: &str| -> u64 {
+        let count = row.rsplit(' ').next().and_then(|count| count.parse().ok());
+        count.expect("a series row ends in its count")
+    };
+    page.lines().filter(told).map(count).sum()
+}
+
+/// One chat by the caller `tenant` through the pair route, counted in
+/// `asked`. The route must answer it 200, whoever places its pair. Says
+/// whether its controller's own answer placed the pair ([`chat_of`]). A
+/// chat whose pair the gateway's own engine placed is followed by a short
+/// wait: its controller's answer came behind the route's wait, or the link
+/// held no credit for the ask.
+async fn chat_once(router: &PDRouter, tenant: &str, asked: &mut u64) -> bool {
+    let (status, answered) = chat_of(router, tenant, None).await;
+    *asked += 1;
+    assert_eq!(status, StatusCode::OK, "chat {asked}");
+    if !answered {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    answered
+}
+
+/// Chats through the pair route, one behind the other, until its
+/// controller's own answer has placed the pairs of `wanted` of them
+/// ([`chat_once`]): the chats it asked. Each is by the caller `tenant`
+/// names for it. The controller counts a pair whose answer came late too,
+/// so a case holds a count between `wanted` and the chats asked.
+async fn chats_until_answered(
+    router: &PDRouter,
+    wanted: u64,
+    mut tenant: impl FnMut() -> &'static str,
+) -> u64 {
+    let (mut asked, mut answered) = (0_u64, 0_u64);
+    let all = async {
+        while answered < wanted {
+            answered += u64::from(chat_once(router, tenant(), &mut asked).await);
+        }
+    };
+    let all = tokio::time::timeout(WITHIN, all).await;
+    assert!(
+        all.is_ok(),
+        "its controller answers {wanted} chats: {answered} of {asked} asked"
+    );
+    asked
+}
+
+/// Holds what `page` tells of each side's shadow: one decision for each
+/// pair the controller decided, `least` at the least and `asked` at the
+/// most, and none that picked another worker or made another outcome.
+fn each_side_is_shadowed(page: &str, least: u64, asked: u64) {
+    for side in SIDES {
+        let all = side_shadows_in(page, side, None);
+        assert!(
+            (least..=asked).contains(&all),
+            "one {side} shadow for each pair its controller decides: {all} of {asked} asked"
+        );
+        let apart = side_shadows_in(page, side, Some("other-target"))
+            + side_shadows_in(page, side, Some("other-outcome"));
+        assert_eq!(apart, 0, "the {side} twin picks its live side's worker");
+    }
+}
+
+/// Under a controller whose spec names a shadow on each side of its
+/// `pd-pair` binding, each side's shadow is decided beside each pair of
+/// the HTTP pair route. The gateway runs that spec as pushed and asks its
+/// controller for each chat's pair. The controller's admin page tells each
+/// side's shadow decisions: the case chats until that page tells five
+/// under `agreed` on each side, and the route answers every chat. That
+/// read holds each side's decisions between the chats its controller's own
+/// answer placed and the chats asked. Each side's twin takes the one
+/// worker its live profile takes, so no decision picked another worker.
+#[tokio::test]
+async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_http_pair() {
+    const AGREED: u64 = 5;
+    let document = shadowed_by_side(false);
+    let (controller, listeners, _file) = controller_holding(&document).await;
+    let admin = controller.addresses().admin;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, router) = pair_under(&document, (&store, &holder), listeners).await;
+        let agreed = |page: &str| SIDES.map(|side| side_shadows_in(page, side, Some("agreed")));
+        let (mut asked, mut answered) = (0_u64, 0_u64);
+        let mut page = page_of(admin).await;
+        let told = async {
+            while agreed(&page).iter().any(|count| *count < AGREED) {
+                if chat_once(&router, "auth:third", &mut asked).await {
+                    answered += 1;
+                    page = page_of(admin).await;
+                }
+            }
+        };
+        let told = tokio::time::timeout(WITHIN, told).await;
+        assert!(
+            told.is_ok(),
+            "the page tells {AGREED} shadows that agreed on each side: {:?} of {answered} answered, {asked} asked",
+            agreed(&page)
+        );
+        each_side_is_shadowed(&page, answered, asked);
+        assert!(stands(&app), "the session stood throughout");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// Under a controller whose spec gives the pairs of [`CANARIED`] to a
+/// canary by `tenants`, the canary takes that tenant's pairs of the HTTP
+/// pair route whole, and no others. The route's ask states its caller's
+/// tenant. A pair the canary decides asks no shadow, so the shadow's count
+/// says who decided: the listed tenant's chats first, until the
+/// controller's own answer has placed four pairs, and the page tells no
+/// shadow of either side. Then chats of two other tenants, until it has
+/// placed four more: each side's decisions stand between four and the
+/// chats asked, and none picked another worker. The route answers every
+/// chat.
+#[tokio::test]
+async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_http_pairs() {
+    const ANSWERED: u64 = 4;
+    let document = shadowed_by_side(true);
+    let (controller, listeners, _file) = controller_holding(&document).await;
+    let admin = controller.addresses().admin;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, router) = pair_under(&document, (&store, &holder), listeners).await;
+
+        chats_until_answered(&router, ANSWERED, || CANARIED).await;
+        let page = page_of(admin).await;
+        let beside = SIDES.map(|side| side_shadows_in(&page, side, None));
+        assert_eq!(beside, [0, 0], "no shadow beside the canary's own pairs");
+
+        let mut turns = 0_u32;
+        let others = || {
+            turns += 1;
+            if turns % 2 == 1 {
+                "auth:third"
+            } else {
+                "auth:other"
+            }
+        };
+        let asked = chats_until_answered(&router, ANSWERED, others).await;
+        each_side_is_shadowed(&page_of(admin).await, ANSWERED, asked);
         assert!(stands(&app), "the session stood throughout");
         stop.send(()).expect("the controller still serves");
     };
