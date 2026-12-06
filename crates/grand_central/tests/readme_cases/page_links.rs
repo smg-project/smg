@@ -115,6 +115,20 @@ fn every_link_of_a_page_resolves_heading_and_all() {
             dead.join("\n")
         );
     }
+    // No other walk reads the design's pages, so their links are held here
+    // too. A name of the list that `docs/` does not hold is refused first.
+    for (name, path) in design() {
+        assert!(
+            path.is_file(),
+            "the list of the design's pages names {name}, and `docs/` holds no such page"
+        );
+        let dead = dead_links(&path);
+        assert!(
+            dead.is_empty(),
+            "the design's page {name} holds links that lead nowhere:\n{}",
+            dead.join("\n")
+        );
+    }
     // The reading itself, on short texts: a heading's anchor and a link's
     // target are what the forge makes of them.
     assert_eq!(

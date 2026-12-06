@@ -213,8 +213,10 @@ const DECISION_DOCUMENTS: usize = 0;
 /// Its two commands are fenced as `sh` and its refusal as text.
 const IN_GATEWAY_DOCUMENTS: usize = 0;
 
-/// The design's pages under `docs/`: each is held to one sentence a row,
-/// and no other walk of this file reads it.
+/// The design's pages under `docs/`. Each is held to one sentence a row, as
+/// every page there is, and to links that resolve. No other walk of this
+/// file reads a page of this list, and each name of the list is a page: the
+/// case of the links refuses a name that `docs/` does not hold.
 const DESIGN: [&str; 13] = [
     "admission.md",
     "design-controller.md",
@@ -230,6 +232,15 @@ const DESIGN: [&str; 13] = [
     "design.md",
     "rate-limit.md",
 ];
+
+/// The design's pages, each by its name and its path under `docs/`.
+fn design() -> Vec<(&'static str, PathBuf)> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    DESIGN
+        .iter()
+        .map(|name| (*name, folder.join(name)))
+        .collect()
+}
 
 /// The mark by which a page the folder gained states the documents it
 /// shows running, up to the count. A page without the mark shows none.
