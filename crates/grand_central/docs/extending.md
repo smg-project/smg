@@ -176,7 +176,7 @@ This holds there in this build:
   So does a load limit whose side's profile sets `sent_ttl_ms`: it counts each send to that limit, whatever its host tells.
 
 - A sessions rule can keep a pick from its profile (`rule_placed: untold`).
-  No end is told of such a pick: its load limit counts it until a report states it.
+  Such a pick leaves its load limit at its request's end too: the admissions count it in a tally of their own.
 
 - A worker list's load limits are those of the model the list was first asked for.
   A request of another model over the same list is not judged.

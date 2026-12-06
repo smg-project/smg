@@ -85,8 +85,9 @@ pub struct PickRecord {
     /// Whether a dispatch of the record's own side named no target of
     /// the pick. The file marks that side dispatched all the same and
     /// tells nothing of the dispatch, so no count took the side's send. A
-    /// controller's teller ends no send at a release that finds the side
-    /// so.
+    /// controller's teller ends no send at a release or a completion that
+    /// finds the side so. A pair's decode side keeps the word in its own
+    /// record.
     #[cfg(feature = "controller")]
     untaken: bool,
 }
@@ -123,7 +124,7 @@ impl PickRecord {
     }
 
     /// Says that the dispatch of the record's own side named no target of
-    /// the pick ([`LeaseRecord::untaken_at`]).
+    /// the pick ([`LeaseRecord::untaken_at`], [`DecodeSide::untaken_at`]).
     #[cfg(feature = "controller")]
     fn leave_untaken(&mut self) {
         self.untaken = true;
@@ -225,6 +226,21 @@ impl DecodeSide {
     /// ([`LeaseRecord::target_at`], for this side).
     pub fn target_at(&self, index: u8) -> Option<(WorkerId, u16)> {
         self.picked.at(self.target, self.target_index, index)
+    }
+
+    /// Says, at a dispatch of the side under `index`, that no count takes
+    /// its send where the index names no target of the side's pick
+    /// ([`PickRecord::untaken`], of the side's own record). The file's
+    /// door says it where it marks such a side dispatched: its teller is
+    /// lent that dispatch only where the index names a target
+    /// ([`Sides::with_held_pair`]). The admissions' own count takes a
+    /// side its sessions rule keeps from the profile at that dispatch
+    /// alone, so it holds no send of such a side.
+    #[cfg(feature = "controller")]
+    pub(crate) fn untaken_at(&mut self, index: u8) {
+        if self.target_at(index).is_none() {
+            self.picked.leave_untaken();
+        }
     }
 
     /// Builds the side's lease from the shared fields on `prefill` and

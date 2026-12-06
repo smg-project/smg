@@ -385,7 +385,10 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   `has-room` and a profile's other stages read the tally whole, and keep their answers.
 
 - **Where an end takes nothing**, a send counts until a report states the work, or to its time limit.
-  That holds for a host that tells no end, under `sent_ttl_ms`, and for a pick kept from its profile.
+  That holds for a host that tells no end, under `sent_ttl_ms`, and for a pair's decode kept from its profile, where a controller's release finds it dispatched.
+
+- **An end takes a send only from a tally that counted it.**
+  Under a controller a request can end with no dispatch told, and a tally that counts a send at its dispatch holds none of that request.
 
 - **A place that holds no lease states its send, and no end.**
   [Cost](#cost) says which place holds none.
@@ -492,9 +495,21 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   Where an admission with a load limit is on, the admissions count such a pick's send in a tally of their own.
   A load limit reads the two as one sum.
 
+- **A kept pick's send leaves its load limit at its request's end**, as any send does.
+  Its end is told to the admissions' own tally alone.
+
+- **That tally goes on across a push under the same `sent_ttl_ms` and `sent_report_delay_ms`.**
+  Under any other push it starts anew: with no send where it has no time limit, and with its sends as they stand under `sent_ttl_ms`, ended or not.
+
+- **So under no time limit a changed delay costs it the kept picks in flight**, where a profile's tally goes on in place.
+  The load limit reads low by each of them, until that pick ends or its worker reports.
+
 - **A kept pick can miss a push.**
-  Told across the push's end, it lands in the old tally alone where the push changes a profile's `sent_ttl_ms` or `sent_report_delay_ms`, or where it is its worker's first.
-  The load limit reads low by it until it ends or its worker reports.
+  Told across the push's end, it lands in the old tally alone where the push changes a profile's `sent_ttl_ms` or `sent_report_delay_ms`.
+  Where the push states the pool's first load limit, it lands in no tally.
+
+- **The load limit reads low by such a pick** until it ends or its worker reports.
+  Its end takes no other send out.
 
 - **A request's part.**
   A request adds to a load limit what its send adds to the load limit's `sent.` terms: one request, and its prompt's tokens.
@@ -1252,8 +1267,8 @@ For those bands that changes the design's decision 6, which lets a gateway decid
   An answer behind its ask's wait is not taken, so a shorter wait would lose a turn's pick.
   A pick more than a lease's dispatch deadline behind its ask is not placed.
 
-- A gateway's gRPC routes hold that wait to `--queue-timeout-secs` as well, as they hold any ask's.
-  A controller that answers no ask inside it ends the request with that bound's 503, and its ticket is given up.
+- A gateway's gRPC routes hold that wait to `--queue-timeout-secs` too: one bound for all of a request's asks.
+  A request that gets no worker inside it ends with that bound's 503, and its ticket is given up.
   A ticket's wait for its turn is no part of that bound.
 
 - When a session stands, a gateway asks once for each ticket it holds, in its own order.
@@ -1519,7 +1534,9 @@ Log lines come at an edge, and none at a request:
 | A gateway shuts down while it holds requests. | It closes the step first and refuses each request at once. The client retries elsewhere. |
 | The load feed stops. | No fresh report closes the gate, for the held bands alone. The step adds no feed of its own. `load_limit_workers` at zero is the alarm. |
 | Requests end sooner than reports come. | A load limit lets a send go at its request's end, and hands the room out between two reports. With no end told, it holds until the next report. |
-| A gateway leaves a controller with requests in flight. | No end is told for them. The controller releases its leases one grace period after its session ends, and each one found dispatched ends its send. |
+| A worker's load figures lag behind its work. | A report sampled behind a send ends its count and may not state it: the load limit reads low until one does. [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above the lag keeps it counted. |
+| `sent_report_delay_ms` is longer than a worker's lag. | A send counts on beside the report that states it. The load limit reads high by each such send until a report sampled past the delay, and holds requests that fit. |
+| A gateway leaves a controller with requests in flight. | No end is told for them. The controller releases its leases one grace period after its session ends, and each one found dispatched ends its send, except a kept decode's. |
 | Workers are replaced under held requests. | Tickets belong to the admission and the model. An empty pool sheds them at once. One engine writes the series, by admission. |
 | A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. `queue_timeout_ms` bounds the wait, and the counts by band show it. [A scheduler by band](#a-scheduler-by-band) proposes ageing for it. |
 | A reserve is set too high, and a pool idles while low bands wait. | Count-only comes first. `load_limit_use_ratio` then stands under one less the reserves, while `would-hold` counts the low bands. |
@@ -1639,6 +1656,15 @@ Log lines come at an edge, and none at a request:
   So does a send whose worker has no row in the tally yet, from the copy's start.
 
 - **That wait grows** with the workers and the sends that the tally holds, and no cell counts it.
+
+- **A kept pick under a held load limit pays 200.0 to 205.1 instructions more as a single request**, and 412.6 to 420.9 as a pair.
+  Most of that is its end, which the admissions' own tally takes.
+
+- **A pair that keeps no pick reads 3.0 to 6.7 instructions more under a held load limit**: one register more is saved where its sends end.
+  Three of its twelve cells, at 64 workers, read level, and eight read 4.0 or less.
+  A single request reads 0.6 to 2.0 fewer there.
+
+- **With no admission on, none of this costs**: 27 of the 28 cells read level by their ranges, and the other stands within 0.1 of main.
 
 - **The scheduler's words, as proposed.**
   A held band's request reads its entry's ceiling where it read the load limit's.

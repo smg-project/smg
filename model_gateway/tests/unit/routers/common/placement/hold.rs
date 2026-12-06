@@ -15,8 +15,8 @@
 //!
 //! The last two cases stand a load limit beside a sessions rule that keeps its
 //! picks from the profile. The load limit counts the send of a request the rule
-//! kept. The second pins a limit: that send leaves the load limit at a worker's
-//! report, and not at the request's end.
+//! kept. In the second that send leaves the load limit at its request's end,
+//! with no report of a worker.
 //!
 //! Six helpers serve the cases of other modules too. [`holding_spec`] and
 //! [`holding_spec_by`] write a spec that holds, and [`limited_spec`] puts
@@ -694,22 +694,19 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_fills_its_admissions_li
     assert!(hold.waits(), "the kept request's send is counted");
 }
 
-/// A pin of a limit, with no red form. The end of a request that a sessions
-/// rule kept from the profile is told to no count of sends: the admissions'
-/// own count keeps its send until a worker's report states it. The load
-/// limit is filled as in the case above, by the key's first request and by
-/// the one the rule kept, and a request with no key waits. The kept request
-/// then ends, and the engine's upkeeps restate the load limit for five
-/// seconds of the case's own clock: it still reads two sends of two, and
-/// the request waits on. The key's first request stays in flight, so no
-/// room is of its end. A report of the key's worker sampled behind the two
-/// sends states both, and the turn comes. A turn books its request's part
-/// in the same step: the load limit reads that one part of two.
+/// The end of a request that a sessions rule kept from the profile is told
+/// to the admissions' own count, which took its send: the send leaves the
+/// load limit at that end, as any send does. The load limit is filled as in
+/// the case above, by the key's first request and by the one the rule kept,
+/// and a request with no key waits. The kept request then ends, and the
+/// turn comes at the engine's upkeep, inside five seconds of the case's own
+/// clock. No worker reports in the case, and the key's first request stays
+/// in flight: the room is of the kept request's end alone. A turn books its
+/// request's part in the same step: the load limit reads the first
+/// request's send and that part, two of two.
 #[tokio::test(start_paused = true)]
-async fn pinned_limit_a_kept_requests_send_leaves_its_line_at_a_report_not_at_its_end() {
-    use std::collections::HashMap;
-
-    use smg_worker::load::state::{one_rank_load_reqs_only, TestFeed};
+async fn a_request_a_sessions_rule_kept_from_the_profile_leaves_its_line_at_its_end() {
+    use smg_worker::load::state::TestFeed;
 
     let registry = Arc::new(pd_registry(&[
         ("http://w:1", WorkerType::Regular, None),
@@ -719,8 +716,9 @@ async fn pinned_limit_a_kept_requests_send_leaves_its_line_at_a_report_not_at_it
     let engine = engine_under(&registry, &keeping_spec());
     policies.set_engine(engine);
     // The engine's task takes the channel and reads the registry at its
-    // first run, ahead of the case's first request.
-    let feed = TestFeed::attached_to(|loads| engine.set_loads(loads.expect("the feed's channel")));
+    // first run, ahead of the case's first request. The feed publishes
+    // nothing: no worker reports.
+    let _feed = TestFeed::attached_to(|loads| engine.set_loads(loads.expect("the feed's channel")));
     tokio::task::yield_now().await;
     let lines = || {
         let mut lines = Vec::new();
@@ -736,25 +734,20 @@ async fn pinned_limit_a_kept_requests_send_leaves_its_line_at_a_report_not_at_it
     let first = ask(Some(&keyed), None).expect("the load limit has room for two");
     let _first = first.guard(None);
     let kept = ask(Some(&keyed), None).expect("the key's pin places its next request");
+    assert_eq!(kept.url(), first.url(), "the pin's worker, not the turn's");
     let kept_sent = kept.guard(None);
     let hold = RequestHold::default();
     assert!(ask(None, Some(&hold)).is_err());
     let wait = turn(hold, &policies).expect("the load limit is full: the request waits");
-    tokio::pin!(wait);
 
     drop(kept_sent);
-    let waits = tokio::time::timeout(Duration::from_secs(5), &mut wait).await;
-    assert!(waits.is_err(), "the kept request's end opens no room");
-    assert_eq!(lines(), [(2.0, 2.0)], "its send stands behind the upkeeps");
-
-    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
-    report.sampled_at = Some(tokio::time::Instant::now().into_std());
-    feed.publish(&HashMap::from([(first.url().to_owned(), report)]));
-    let hold = wait.await.expect("the report opens room: the turn comes");
+    let turned = tokio::time::timeout(Duration::from_secs(5), wait).await;
+    let hold = turned.expect("the kept request's end opens room");
+    let hold = hold.expect("the turn comes");
     assert_eq!(
         lines(),
-        [(1.0, 2.0)],
-        "the report states both sends, and the turn books one part"
+        [(2.0, 2.0)],
+        "the first request's send and the part the turn books"
     );
     assert!(
         ask(None, Some(&hold)).is_ok(),

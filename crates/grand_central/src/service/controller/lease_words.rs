@@ -196,6 +196,20 @@ pub(crate) fn issuing<'a>(world: &'a StoreSnapshot, lease: &Lease) -> Option<Sto
 /// holds it again. The case is read first and told out of line
 /// ([`tell_again`]): a dispatch reads the state of the side it names for
 /// it, and no other word reads one.
+///
+/// It answers one question of the rule beside: whether the side that a
+/// completion names was dispatched ([`Hearers::dispatched`]), by that
+/// side's state as the file found it ahead of the word. The file lends
+/// the end of a side that stands issued too ([`Sides::with_held_pair`]),
+/// and a count that takes a side at its dispatch holds no send of that
+/// one. Neither does a count hold a send of a side whose dispatch named
+/// no target of its pick ([`PickRecord::untaken`], by that side's own
+/// record): the file marked the side dispatched and told nothing of the
+/// dispatch, so the answer is no there too. The rule asks under a
+/// document whose admission states a load limit: under any other, no
+/// completion reads a state.
+///
+/// [`PickRecord::untaken`]: crate::store::PickRecord
 fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(WorkerId, u16) -> bool) {
     if let Some(at) = found.filed_again_by(said) {
         return tell_again(world, found, said, at, listed);
@@ -204,6 +218,16 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         issuing: issuing(world, &found.record.lease),
         sends: world.spec().engine(),
         listed,
+        // A side stands dispatched with no send where its dispatch named
+        // no target of its pick: no count took that one. Each side's own
+        // record keeps the word.
+        dispatched: |side| {
+            let untaken = match side {
+                Side::Decode => found.decode.is_some_and(|decode| decode.picked.untaken()),
+                Side::Single | Side::Prefill | Side::Encode => found.record.picked.untaken(),
+            };
+            !untaken && found.side(side).is_none_or(|(_, state)| !state.is_issued())
+        },
     };
     // A request that booked its part on an admission's load limits: its booking
     // ends behind the word, at the drop of the value made below.

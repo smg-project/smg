@@ -1052,6 +1052,7 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - No profile's tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
 
 - Where an admission with a load limit is on, the admissions count that dispatch in a tally of their own, which their load limits alone read.
+  Each reads that tally less each pick whose request has ended, where its host tells that end and its profile sets no `sent_ttl_ms`.
 
 - The session table can still hear that dispatch.
 

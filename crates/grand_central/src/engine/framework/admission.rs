@@ -14,7 +14,8 @@
 //!   The send of a pick that a sessions rule keeps from the profile is in
 //!   no side's count: the admissions keep a count of their own for it
 //!   ([`Admitted::untold_count`]), and a restate reads the two as one.
-//!   No end is told to that count.
+//!   That count takes the pick's end where its request completes
+//!   ([`Admitted::untold_ended`]).
 //! - **A worker joins or leaves** ([`Admitted::staffed`]). A pool is the
 //!   workers of the lists that stand for its model and side: under
 //!   bindings that hold their workers to labels, those of them that carry
@@ -75,9 +76,9 @@
 //!
 //! A count with a time limit (`sent_ttl_ms`) takes no end: its load limit
 //! reads each send to that limit, as it did. A host that tells no end
-//! keeps that reading too. So does the send of a pick that a sessions
-//! rule keeps from the profile: the admissions' own count took it, and
-//! no end is told to that count.
+//! keeps that reading too. The send of a pick that a sessions rule
+//! keeps from the profile leaves its load limit as any send does: the
+//! admissions' own count took it, and takes its end.
 //!
 //! **The store that tightens goes first.** A request is judged under no
 //! lock, while a restate writes. Where a change takes two stores of one
@@ -255,12 +256,15 @@
 //!   membership change. A copy that is told on takes such a word from
 //!   the count it was read of. Any other copy's load limits read nothing of
 //!   it.
-//!   The admissions' own counts take over once more at that step too
-//!   ([`Admitted::succeed_untold`]). A pick kept from its profile that
-//!   is told to the engine that stood behind it lands in that engine's
-//!   count alone, where the push changes the count's settings or the
-//!   pick is its worker's first: the use reads low by it until its
-//!   request ends.
+//!   The admissions' own counts take over at that step too
+//!   ([`Admitted::succeed_untold`]). One under the settings the push
+//!   keeps reads and writes the standing own count's entries from the
+//!   push's first step on: a pick kept from its profile lands in the
+//!   one set of them, whichever engine is told it, and its end finds
+//!   its row. Where the push changes the count's settings, such a pick
+//!   told to the engine that stood behind this step lands in that
+//!   engine's count alone: the use reads low by it until its request
+//!   ends, and that end takes nothing of the next count.
 //!
 //! **An admission's rate limits.** An admission that states rate limits has
 //! them kept here too, apart from its load limits ([`Limited`]): one that
@@ -475,12 +479,13 @@ impl LoadLimitRule {
     /// `cells` are the worker's named values, as its report states them:
     /// a load limit that names a signal reads them ([`Self::by_signals`]).
     ///
-    /// The side's count, where it takes ends, is read as each rank's
-    /// sends less its ended ones, the sends in flight
-    /// ([`DispatchCreditPass::flying`]): the count holds an ended send
-    /// until the worker's next report. So is the count that the load limit's
-    /// own term reads ([`Self::left`]): an end gives back there what its
-    /// send put in, the remainder. A term never reads under zero.
+    /// Each of the two counts, the side's and the admissions' own, is
+    /// read where it takes ends as each rank's sends less its ended
+    /// ones, the sends in flight ([`DispatchCreditPass::flying`]): the
+    /// count holds an ended send until the worker's next report. So is
+    /// the count that the load limit's own term reads ([`Self::left`]): an end
+    /// gives back there what its send put in, the remainder. A term
+    /// never reads under zero.
     ///
     /// [`DispatchCreditPass::flying`]: crate::tracking::dispatch_credit::DispatchCreditPass::flying
     fn part(
@@ -501,18 +506,17 @@ impl LoadLimitRule {
             used = self.terms.report_sum(row)?;
         }
         // The side's count and the admission's own, one sum: a send is in
-        // one of the two, by whether its pick's stages heard of it. The
-        // load limit's own term reads the side's count that credits a
-        // remainder, and the admission's own, which counts each send whole.
-        // No end is told to the admission's own: each term reads every send
-        // it holds.
+        // one of the two, by whether its pick's stages heard of it, and
+        // its end is told to that one. The load limit's own term reads the
+        // side's count that credits a remainder, and the admission's own,
+        // which counts each send whole.
         let own = self.uncached != 0.0;
         let counts = [
-            (&self.sent, true, true, false),
-            (&self.left, true, false, true),
-            (&self.untold, false, true, own),
+            (&self.sent, true, false),
+            (&self.left, false, true),
+            (&self.untold, true, own),
         ];
-        for (sent, told, whole, left) in counts {
+        for (sent, whole, left) in counts {
             let Some(sent) = sent else {
                 continue;
             };
@@ -521,7 +525,7 @@ impl LoadLimitRule {
                 ..RequestFacts::default()
             };
             let pass = sent.pass(&facts);
-            let ends = told && sent.takes_ends();
+            let ends = sent.takes_ends();
             let mut row = Candidate {
                 id,
                 load: report.map(|(row, _)| *row),
@@ -1518,11 +1522,11 @@ impl Admitted {
     /// from the profile ([`Self::dispatched_untold`]). It is a count of
     /// that kind under the same two settings, and lets a send go as that
     /// count does: at a report sampled at or after the send, at the time
-    /// limit, and with its row. No end of a request is told to it
-    /// ([`Engine::send_ended`]): a load limit reads each of its sends until
-    /// one of the three. It counts every send whole, whatever `sent`
-    /// credits: no profile's stage named what such a send's worker
-    /// holds.
+    /// limit, and with its row. It takes a send's end as that count
+    /// does too ([`Self::untold_ended`]): under no time limit a load limit
+    /// reads each of its sends until the send's request completes. It
+    /// counts every send whole, whatever `sent` credits: no profile's
+    /// stage named what such a send's worker holds.
     pub(crate) fn untold_count(
         &mut self,
         pool: usize,
@@ -1960,6 +1964,13 @@ impl Admitted {
     /// send to the load limits' sums behind this ([`Self::sent`]): a
     /// restate takes those sums first and reads the counts second, so it
     /// finds the send in one of the two.
+    ///
+    /// A send under a lease of a generation the count takes no end of
+    /// is born ended there, as it is in a count of sends
+    /// ([`DispatchCredit::ahead`]): it was decided ahead of the push
+    /// that started the count's ends, and a load limit reads nothing of it.
+    /// No copy of an own count is told on, so its words name no
+    /// teller: none is handed to an heir.
     pub(crate) fn dispatched_untold(
         &self,
         lease: &crate::tracking::Lease,
@@ -1969,8 +1980,32 @@ impl Admitted {
         present: &impl Fn() -> bool,
     ) {
         let pool = usize::from(side == crate::tracking::Side::Decode);
+        let since = since_decision_micros;
         for (_, count) in self.untold.iter().filter(|(of, _)| *of == pool) {
-            count.dispatched(lease, target, side, since_decision_micros, present);
+            if count.ahead(lease) {
+                count.dispatched_from::<true>((0, 0), lease, target, side, since, present);
+            } else {
+                count.dispatched(lease, target, side, since, present);
+            }
+        }
+    }
+
+    /// The end of a send that [`Self::dispatched_untold`] counted: the
+    /// send of the side `side` under `lease`, to the worker and the
+    /// rank `went`. Each of the admissions' own counts of the side's
+    /// pool takes the end as a count of sends takes one
+    /// ([`DispatchCredit::send_ended`]), by the size it took: the send
+    /// whole. The other pool's counts hear nothing of it, and no heir
+    /// does: the end names no teller, as the send named none.
+    pub(crate) fn untold_ended(
+        &self,
+        lease: &crate::tracking::Lease,
+        went: (WorkerId, u16),
+        side: crate::tracking::Side,
+    ) {
+        let pool = usize::from(side == crate::tracking::Side::Decode);
+        for (_, count) in self.untold.iter().filter(|(of, _)| *of == pool) {
+            count.send_ended(0, went, lease, side, 0);
         }
     }
 
@@ -2019,8 +2054,9 @@ impl Admitted {
     /// document is spent under this one, as the standing limits settled
     /// it at the push ([`Self::settle`]).
     ///
-    /// The admissions' own counts of sends go on too
-    /// ([`Self::succeed_untold`]).
+    /// The admissions' own counts of sends go on apart, at the
+    /// engine's own call ([`Self::succeed_untold`]): they go on behind
+    /// an engine that holds no admission too.
     pub(crate) fn succeed(&self, standing: &Self) {
         for own in &self.admissions {
             let mut stood = standing.admissions.iter();
@@ -2038,28 +2074,53 @@ impl Admitted {
                 own.succeed(stood);
             }
         }
-        self.succeed_untold(standing);
     }
 
     /// The admissions' own counts of sends go on from those of
-    /// `standing`, each as a count of sends does ([`Engine::succeed`]):
-    /// one takes over the entries of the standing count of its pool
-    /// under the same two settings, and one that finds none takes a copy
-    /// of the sends that pool's standing counts hold. A push runs it
-    /// twice, as it runs the counts of sends' part: where the engine
-    /// takes over, and once more as its last step
-    /// ([`Engine::succeed_again`]). The second run takes the same map
-    /// again, or makes the copy anew in the place of the first: a pick
-    /// that the standing engine was told ahead of either run is counted
-    /// once.
-    pub(crate) fn succeed_untold(&self, standing: &Self) {
+    /// `standing`, each as a count of sends that an engine keeps does
+    /// (`Engine::keep_from`). One under the two settings of a standing
+    /// count of its pool reads and writes that count's entries from here
+    /// on ([`DispatchCredit::follow`]). So a kept pick told to either
+    /// engine lands in the one set of them, and a rank first heard
+    /// later stands once. The end of a send finds the row that counted
+    /// it. The count follows the count the standing one follows, where
+    /// that one follows ([`DispatchCredit::leader`]): no chain grows.
+    /// One that finds none takes a copy of the sends that pool's
+    /// standing counts hold. A push runs this twice, as it runs the
+    /// counts of sends' part: where the engine takes over, and once
+    /// more as its last step ([`Engine::succeed_again`]). The second
+    /// run finds a count that follows as it left it, and makes a copy
+    /// anew in the place of the first. A pick that the standing engine
+    /// was told ahead of either run is counted once.
+    ///
+    /// `standing` is `None` behind an engine that holds no admission:
+    /// each count then stands as one that finds none. `ends_behind` is
+    /// the engine's rule for a count's ends behind a take-over, asked of
+    /// each count with the generation the standing count that handed it
+    /// rows took ends from (`Engine::ends_behind`).
+    pub(crate) fn succeed_untold(
+        &self,
+        standing: Option<&Self>,
+        ends_behind: impl Fn(&DispatchCredit, Option<u64>),
+    ) {
+        let stood = standing.map_or(&[][..], |standing| &standing.untold[..]);
         for (pool, count) in &self.untold {
-            let of_pool = standing.untold.iter().filter(|(of, _)| of == pool);
-            let prior: Vec<_> = of_pool.map(|(_, stood)| Arc::clone(stood)).collect();
-            match prior.iter().find(|stood| stood.settings == count.settings) {
-                Some(stood) => count.succeed(stood),
-                None => count.copy_fullest(&prior),
+            let of_pool = stood.iter().filter(|(of, _)| of == pool);
+            let of_pool = of_pool.map(|(_, stood)| stood);
+            let mut under = of_pool.clone();
+            let handed = under.find(|stood| stood.settings == count.settings);
+            match handed.map(DispatchCredit::leader) {
+                // A push's second run: the count follows it already.
+                Some(leader) if Arc::ptr_eq(count.leader(), leader) => {}
+                Some(leader) => count.follow(leader),
+                None => {
+                    // A copy is of counts that follow none: each standing
+                    // count by the count whose entries it reads.
+                    let prior: Vec<_> = of_pool.map(|stood| Arc::clone(stood.leader())).collect();
+                    count.copy_fullest(&prior);
+                }
             }
+            ends_behind(count, handed.map(|stood| stood.ends_since()));
         }
     }
 

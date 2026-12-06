@@ -3828,6 +3828,12 @@ impl Leases {
                         side.target = target;
                     }
                     side.target_index = dispatch.target_index;
+                } else {
+                    // No target of the side's pick: the file's teller is
+                    // lent nothing of this dispatch, and the side's own
+                    // record says that no count took the send.
+                    #[cfg(feature = "controller")]
+                    side.untaken_at(dispatch.target_index);
                 }
             }
             Side::Decode if decode.side.state.is_chosen() => {

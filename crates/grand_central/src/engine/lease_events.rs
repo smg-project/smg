@@ -38,17 +38,27 @@
 //! what a load limit reads of its count where its request ends. The counts are
 //! those of the engine in force, as a dispatch's are, and they are told
 //! ahead of what hears at the issuing engine. An end is told of a send
-//! that a profile's count took, on the worker that count names: at a
-//! completion, which a host's guard says of a side that went, and at the
-//! release of a decode that was issued and never sent, which was counted
-//! at its issue. A guard says the release of any other side in the place
-//! of its dispatch, and that release ends no send. A controller's file
-//! releases a side behind its dispatch too, by a word no guard says: its
-//! teller ends that side's send ahead of the release
-//! (`released_send_ended`). No word of a decode that stands chosen ends a
-//! send: its pick names it, and no call has issued it yet. The
-//! admissions' own count hears no end: a send it took leaves a load limit at a
-//! report of its worker, at the count's time limit or with its row.
+//! that a count took, on the worker that count names. A count takes a
+//! side at its dispatch, so the completion of a side that was
+//! dispatched ends its send. A decode its stages heard of was counted
+//! at its issue: its completion ends that send, dispatched or not, and
+//! so does its release where it was never sent. The lease's host says
+//! whether a side was dispatched ([`Hearers::dispatched`]). A guard
+//! says the dispatch ahead of every completion. A controller's file
+//! lends the completion of a side that stands issued too, and that one
+//! ends no send: no count holds one of it ([`ends_a_send`]). A guard
+//! says the release of any other side in the place of its dispatch, and
+//! that release ends no send. A controller's file releases a side
+//! behind its dispatch too, by a word no guard says: its teller ends
+//! that side's send ahead of the release (`released_send_ended`). No
+//! word of a decode that stands chosen ends a send: its pick names it,
+//! and no call has issued it yet. The
+//! end of a side that its sessions rule keeps from the profile is told
+//! to the admissions' own counts, which took its send at its dispatch
+//! ([`Engine::untold_ended`]): at its completion, and for a single or a
+//! prefill at a file's release behind its dispatch too. A kept decode
+//! that a file releases behind its dispatch ends no send: the own count
+//! holds it to its worker's next report.
 
 use std::time::Instant;
 
@@ -196,7 +206,7 @@ impl Stated for PairSend<'_> {
 /// Who hears a lease's words, as the lease's host says it. The rule tells
 /// them in its one order ([`single`], [`pair`]): a host says which engine
 /// is which.
-pub(crate) struct Hearers<'a, I, L> {
+pub(crate) struct Hearers<'a, I, L, D> {
     /// The engine the lease was issued under, or behind a later document's
     /// start what that document kept of its stages ([`Issuing`]): its
     /// session table and its stages hear the lease's words. A stage built
@@ -211,6 +221,14 @@ pub(crate) struct Hearers<'a, I, L> {
     /// Whether a worker stands at a rank. A count of sends asks it of a
     /// rank it does not know ([`Engine::dispatched_sent`]).
     pub listed: L,
+    /// Whether a side of the lease was dispatched ahead of the word:
+    /// its host heard that dispatch. A count takes a single, a pair's
+    /// prefill and a side its sessions rule keeps from the profile at
+    /// the dispatch, so the end of one that was not dispatched ends no
+    /// send ([`ends_a_send`]). The rule asks it at a completion alone,
+    /// of the side that completion names, under an engine whose
+    /// admission states a load limit.
+    pub dispatched: D,
 }
 
 /// The hearers of a host that holds its decisions. `issuing` is what stood
@@ -218,15 +236,20 @@ pub(crate) struct Hearers<'a, I, L> {
 /// behind a later document the stages that document kept. `sends` is the
 /// engine in force: each of its counts of sends takes the dispatch once,
 /// and a count takes a send at a rank it does not know yet. The test is a
-/// type of no size: such a host pays for none.
+/// type of no size: such a host pays for none. So is the word of a
+/// side's dispatch: a guard says the dispatch first where an end comes
+/// with none
+/// ([`DecisionGuard::completed`](crate::tracking::DecisionGuard::completed)),
+/// so each side such a host ends was dispatched.
 pub(crate) fn of_host<I: Issuing>(
     issuing: I,
     sends: &Engine,
-) -> Hearers<'_, I, impl Fn(WorkerId, u16) -> bool + Copy> {
+) -> Hearers<'_, I, impl Fn(WorkerId, u16) -> bool + Copy, impl Fn(Side) -> bool> {
     Hearers {
         issuing: Some(issuing),
         sends,
         listed: |_, _| true,
+        dispatched: |_| true,
     }
 }
 
@@ -261,8 +284,8 @@ pub(crate) fn sent_of_host(sends: &Engine, sent: RankSend) {
 /// and to no other stage. An end is told first to the counts of sends of
 /// the engine in force, where an admission of its document states a load limit
 /// ([`send_ended`]).
-pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
-    hearers: &Hearers<'_, I, L>,
+pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) -> bool>(
+    hearers: &Hearers<'_, I, L, D>,
     held: &HeldDecision<'_>,
     said: Said,
 ) {
@@ -342,8 +365,11 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
         }
         Said::Completed(outcome) => {
             // The request's one send ended: the counts of the engine in
-            // force take it, ahead of what the issuing engine hears.
-            if hearers.sends.ends_sends() {
+            // force take it, ahead of what the issuing engine hears. A
+            // request that no count took ends none (`ends_a_send`).
+            if hearers.sends.ends_sends()
+                && ends_a_send(&hearers.dispatched, held.decision, Side::Single)
+            {
                 let went = (held.target.id, held.target.dp_rank);
                 let index = usize::from(held.index);
                 let sent = Sent {
@@ -465,8 +491,8 @@ pub(crate) fn decode_target(decision: &Decision) -> Option<Target> {
 /// Every word behind a side's issue carries the instant of the pair's first
 /// decision, as a lease on file does. The decode's end names the index its
 /// host holds, which is the one its dispatch took.
-pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
-    hearers: &Hearers<'_, I, L>,
+pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) -> bool>(
+    hearers: &Hearers<'_, I, L, D>,
     held: &HeldDecision<'_>,
     said: Said,
     micros: impl Fn(Instant) -> u64,
@@ -618,7 +644,10 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
             // The side's send ended: the counts of the engine in force
             // are told first. An engine that states no load limit pays this
             // test of its byte and nothing else, and no dispatch pays it.
-            if hearers.sends.ends_sends() {
+            // A side that no count took ends none (`ends_a_send`).
+            if hearers.sends.ends_sends()
+                && ends_a_send(&hearers.dispatched, held.decision, outcome.side)
+            {
                 pair_send_ended(hearers.sends, held, said, decode);
             }
             match (hearers.issuing, outcome.side) {
@@ -706,6 +735,21 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
     }
 }
 
+/// Whether the completion of `side` ends a send that a count took,
+/// asked under an engine whose admission states a load limit. A count takes
+/// a single, a prefill and a side its sessions rule keeps from the
+/// profile at the dispatch. So the lease's host is asked whether the
+/// side was dispatched ([`Hearers::dispatched`]), and asked first: a
+/// guard's answer is a constant, and its completion reads no pick
+/// here. The end of a side that was not dispatched ends no send: no
+/// count holds one of it. A decode its stages heard of is the one
+/// exception. It was counted at its issue, and its end takes that
+/// send out.
+#[inline(always)]
+fn ends_a_send(dispatched: &impl Fn(Side) -> bool, decision: &Decision, side: Side) -> bool {
+    dispatched(side) || (side == Side::Decode && stages_hear(decision, Side::Decode))
+}
+
 /// The end of a pair's send by the word `said`, told to the counts of
 /// `sends`, the engine in force ([`send_ended`]). `decode` is the decode
 /// side's lease as its host lends it. A completion ends the send of the
@@ -714,9 +758,13 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
 /// a side's dispatch, and ends a send for a decode alone: one that was
 /// issued was counted at its issue, on the decode of the pick's first
 /// target. A decode that stood chosen was never issued: no count took
-/// it, and no word of it ends a send. A prefill that a file releases
-/// behind its dispatch ends its send ahead of this rule
-/// (`released_send_ended`).
+/// it, and no word of it ends a send. A decode that its sessions rule
+/// keeps from the profile was counted at its dispatch, by the
+/// admissions' own count: its completion ends that send. A release said
+/// in the place of its dispatch ends none, and neither does a file's
+/// release behind its dispatch: the own count then holds the send to
+/// its worker's next report. A prefill that a file releases behind its
+/// dispatch ends its send ahead of this rule (`released_send_ended`).
 ///
 /// Out of line: the rule of a pair's words tests the engine's byte
 /// first ([`Engine::ends_sends`]), so a pair under a document that
@@ -754,7 +802,11 @@ fn pair_send_ended(sends: &Engine, held: &HeldDecision<'_>, said: Said, decode: 
             _ => {}
         },
         Said::Released(None | Some(Side::Decode), _) => {
+            // Of a decode its stages heard of alone: no count took a
+            // kept decode ahead of its dispatch.
+            let told = stages_hear(held.decision, Side::Decode);
             let first = held.decision.pick().and_then(|pick| pick.targets.first());
+            let first = first.filter(|_| told);
             if let (Some(decode), Some(pair)) = (decode, first.and_then(|first| first.pair)) {
                 let issued_on = (pair.decode_id, pair.decode_dp_rank);
                 send_ended(
@@ -798,12 +850,17 @@ impl<'a> Sent<'a> {
 
 /// Tells the counts of `sends`, the engine in force, that a send ended:
 /// `sent`, the send of one side under its lease, to the worker and the
-/// rank it names ([`Engine::send_ended`]). Its caller has tested that an
-/// admission of that engine states a load limit ([`Engine::ends_sends`]). No
-/// end is told of a pick that its sessions rule keeps from the profile
-/// ([`stages_hear`]): no profile's count took its send, and the
-/// admissions' own count, which took it, hears no end. Such a send
-/// leaves a load limit as that count lets it go.
+/// rank it names. Its caller has tested that an admission of that
+/// engine states a load limit ([`Engine::ends_sends`]), and at a completion
+/// that a count took the side ([`ends_a_send`]). The end of a side its
+/// stages hear of goes to the counts of sends ([`Engine::send_ended`]).
+/// The end of a side that its sessions rule keeps from the profile
+/// ([`stages_hear`]) goes to the admissions' own counts, which took its
+/// send, and to no count of sends ([`Engine::untold_ended`]). A kept
+/// side ends at its completion, and a kept single or prefill at a
+/// file's release behind its dispatch too (`released_send_ended`). The
+/// rule's own release reaches this for a decode its stages heard of
+/// alone ([`pair_send_ended`]).
 #[inline(always)]
 fn send_ended(sends: &Engine, decision: &Decision, sent: Sent<'_>) {
     let Sent {
@@ -818,6 +875,8 @@ fn send_ended(sends: &Engine, decision: &Decision, sent: Sent<'_>) {
             Side::Single | Side::Prefill | Side::Encode => held_at(decision, lease, index),
         };
         sends.send_ended(lease, went, side, holding);
+    } else {
+        sends.untold_ended(lease, went, side);
     }
 }
 

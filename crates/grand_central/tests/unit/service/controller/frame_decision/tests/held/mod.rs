@@ -352,6 +352,41 @@ fn the_words_of_a_filed_lease_end_the_booking_of_its_request() {
     assert_eq!(booked_on(store), (vec![1.0], 0), "an end leaves none");
 }
 
+/// An end that no dispatch came ahead of ends no send: a count takes a
+/// single at its dispatch, and this one never went. So the request of
+/// its worker that is in flight counts on across the upkeep's pass.
+#[test]
+fn an_end_that_no_dispatch_came_ahead_of_takes_nothing_of_a_send_in_flight() {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
+    document.generation = 1;
+    let load_limits = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 4 }]);
+    let bed = bed_of(holding_with(
+        document,
+        load_limits,
+        StageRegistry::builtin(),
+    ));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let lease = |id: u8| {
+        let filed = filed(&bed, id, 1).expect("the store files the lease");
+        filed.expect("a pick")
+    };
+    let now = Instant::now();
+    // The two workers take turns: each holds a send, whichever the
+    // third request books.
+    let sent = [lease(1), lease(2)];
+    assert_ne!(sent[0].booked, sent[1].booked, "a send a worker");
+    for lease in &sent {
+        let frame = a_dispatched(lease.id.0);
+        lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+    }
+    let unsent = lease(3);
+    assert_eq!(booked_on(store), (vec![3.0], 1), "two sends and a part");
+    completed(store, &hand, &a_completed(unsent.id.0, unsent.booked)).expect("the frame reads");
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    assert_eq!(booked_on(store), (vec![2.0], 0), "both sends count on");
+}
+
 /// A pick that is filed no lease books no part from there. The store
 /// refuses a lease under a term above its own, and the booking the
 /// decision kept ends with the refusal.

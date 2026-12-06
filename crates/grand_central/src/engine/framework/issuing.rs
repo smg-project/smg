@@ -457,13 +457,36 @@ impl Engine {
         Self::load_limits_take(admitted, lease, target, side, stated, Some(0));
     }
 
+    /// The end of a send that the admissions' own counts took: the send
+    /// of a side that its sessions rule keeps from the profile, under
+    /// `lease`, to the worker and the rank its dispatch counted it on
+    /// ([`Self::dispatched_untold`]). Each own count of the side's pool
+    /// takes the end as a count of sends takes one
+    /// ([`Admitted::untold_ended`]), and a load limit reads that count less
+    /// its ended sends. No count of sends hears it: none took the send.
+    ///
+    /// Cold and out of line, as that dispatch's road is. The rule of a
+    /// lease's words calls it for the completion of a kept side alone,
+    /// under a document whose admission states a load limit
+    /// ([`Self::ends_sends`]).
+    ///
+    /// [`Admitted::untold_ended`]: super::admission::Admitted::untold_ended
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn untold_ended(&self, lease: &Lease, went: (WorkerId, u16), side: Side) {
+        if let Some(admitted) = &self.admitted {
+            admitted.untold_ended(lease, went, side);
+        }
+    }
+
     /// The last step of a push, ahead of the store that puts this
     /// engine's document in force, under a document that states a
     /// load limit. Each count takes over once more what the counts of
     /// `standing` hold, and its ends by the same rule, as
     /// [`Self::succeed`] had it do first (`Engine::succeed_counts`).
-    /// The admissions' own counts take over with them
-    /// ([`Admitted::succeed_untold`]).
+    /// The admissions' own counts take over with them, and take their
+    /// ends by the same rule ([`Self::succeed_untold`]).
     /// Then each count built new hears `list`, the workers that stand,
     /// where the push told one: the second take-over brought back each
     /// row under an id that stands no more. A count kept is the standing
@@ -498,18 +521,13 @@ impl Engine {
     /// The list states no instant here. A row it drops is noted at the
     /// instant the row counted its sends through, and the note the
     /// push's first list left stands where it is later.
-    ///
-    /// [`Admitted::succeed_untold`]: super::admission::Admitted::succeed_untold
     #[cfg(feature = "in-process")]
     pub(crate) fn succeed_again(&self, standing: &Engine, list: Option<&Membership<'_>>) {
         if !self.ends_sends() {
             return;
         }
         self.succeed_counts(standing);
-        let own = self.admitted.as_ref();
-        if let Some((own, stood)) = own.zip(standing.admitted.as_ref()) {
-            own.succeed_untold(stood);
-        }
+        self.succeed_untold(standing);
         let Some(list) = list else {
             return;
         };
@@ -523,8 +541,32 @@ impl Engine {
         }
         // The push's first list reached none of the admissions' own
         // counts: each drops here what stands under an id that is gone.
-        if let Some(own) = own {
+        if let Some(own) = &self.admitted {
             own.membership(list);
+        }
+    }
+
+    /// The admissions' own counts' part of a take-over, at both runs of
+    /// a push ([`Self::succeed`], [`Self::succeed_again`]). Each goes on
+    /// from the own counts of `standing`
+    /// ([`Admitted::succeed_untold`]), and then takes its ends by the
+    /// rule of a count of sends ([`Self::ends_behind`]). A count that
+    /// goes on with the entries of the standing own count under its
+    /// settings takes ends on as that one did. Every other reads each send it
+    /// holds as ended and takes the ends of this engine's own leases
+    /// and of later ones: a copy, and a count where none stood, behind
+    /// an engine that holds no admission too. So a pick kept from its
+    /// profile that was sent ahead of such a push takes nothing at its
+    /// end, of a row that a later one laid.
+    ///
+    /// [`Admitted::succeed_untold`]: super::admission::Admitted::succeed_untold
+    #[cfg(feature = "in-process")]
+    pub(crate) fn succeed_untold(&self, standing: &Engine) {
+        if let Some(own) = &self.admitted {
+            let stood = standing.admitted.as_deref();
+            own.succeed_untold(stood, |count, since| {
+                self.ends_behind(standing, count, since);
+            });
         }
     }
 
