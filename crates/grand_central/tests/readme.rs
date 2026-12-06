@@ -164,7 +164,7 @@ const README_DOCUMENTS: usize = 1;
 const DOCUMENTS: usize = 2;
 
 /// The documents the policy spec's page shows running, counted the same way.
-const PAGE_DOCUMENTS: usize = 10;
+const PAGE_DOCUMENTS: usize = 11;
 
 /// The documents the stages' page shows running, counted the same way.
 const STAGES_DOCUMENTS: usize = 1;
