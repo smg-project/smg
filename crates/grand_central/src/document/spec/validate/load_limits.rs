@@ -40,7 +40,7 @@ use crate::{
         limits::Limit,
     },
     load::signals::SignalColumn,
-    stages::cost_terms::Coefficients,
+    stages::cost_terms::{Coefficients, CostTerm},
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
@@ -139,6 +139,21 @@ pub(super) fn admitted_of(
                 super::profile::capacity_of(&load_limit.capacity, signals, &at)?;
             reads |= !signal_terms.is_empty() || by_signal.is_some();
             let side = load_limit.pool.as_deref().unwrap_or("single");
+            // A decode worker prefills nothing: a request is sized whole on
+            // a load limit of the decodes, and a decode's send counts whole.
+            // The load limit's own term reads the side's whole tokens there,
+            // one count with `sent.tokens`, and the first pool alone keeps
+            // the tokens left to prefill.
+            if side == "decode" && uncached != 0.0 {
+                let whole = terms
+                    .iter_mut()
+                    .find(|(term, _)| matches!(term, CostTerm::SentTokens));
+                match whole {
+                    Some((_, coefficient)) => *coefficient += uncached,
+                    None => terms.push((CostTerm::SentTokens, uncached)),
+                }
+                uncached = 0.0;
+            }
             let counts = terms.iter().any(|(term, _)| term.reads_sent());
             if side == "encode" && counts {
                 deferred.note(at.field("used"), ENCODE_LOAD_LIMIT_COUNTS_SENDS);

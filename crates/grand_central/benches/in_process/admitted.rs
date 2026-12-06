@@ -71,9 +71,10 @@
 //! at its prompt less what its worker holds, and a held request is sized by
 //! its estimate of that, where its decision is handed its named rows. The
 //! count beside the same run under `tokens` is what that term costs a
-//! request of its load limits. A single request's cell takes `uncached`: no
-//! other side has the term. A run that times a ticket keeps its load limit
-//! of requests.
+//! request of its load limits. A single request's cell and a pair's take
+//! `uncached`: a pair is sized by its prefills' column, and its decodes read
+//! whole tokens. An encode request's cell has no such term. A run that times
+//! a ticket keeps its load limit of requests.
 //!
 //! `--limit admission|tenant|no-tenant`: the cell's admission states one
 //! limit, of requests and of tokens. Each request takes its whole decision
@@ -189,8 +190,8 @@ pub(super) fn fits(run: &Run) {
         "--bands: a run that times a ticket"
     );
     assert!(
-        run.line != Term::Uncached || !by_its_file,
-        "--line uncached: a single request's cell"
+        run.line != Term::Uncached || !run.cell.name.starts_with("encode_"),
+        "--line uncached: a single request's cell or a pair's"
     );
 }
 

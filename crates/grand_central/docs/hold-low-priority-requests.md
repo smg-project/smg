@@ -435,7 +435,7 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 ## Not built yet
 
 - A `sent.` value in a load limit of the `encode` pool: no program counts what it sends to an encode worker, and a spec that uses one is refused.
-- `sent.uncached_tokens` in a load limit of the `prefill` or `decode` pool: a spec that uses it there is refused.
+- `sent.uncached_tokens` in a load limit of an admission that an `epd` binding names: a spec that uses it there is refused.
   A controller refuses every spec that uses the name.
 - [Admissions](policy-spec.md#admissions) lists the other specs that this build refuses, such as two admissions with load limits for one model's requests under one plan.
 

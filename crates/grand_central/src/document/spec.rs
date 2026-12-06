@@ -1625,7 +1625,10 @@ pub struct AdmissionLoadLimit {
     /// is read, no coefficient is zero, and none is under zero on a
     /// `sent.` term. A load limit of the `single` side takes one name more,
     /// `sent.uncached_tokens`: a send counts there at the prompt left to
-    /// prefill, and a request at its estimate of that.
+    /// prefill, and a request at its estimate of that. A load limit of the
+    /// `prefill` or `decode` side takes it too where `pd-pair` bindings
+    /// alone name its admission. A decode worker prefills nothing, so the
+    /// name reads whole tokens on that side.
     #[serde(deserialize_with = "keyed_once")]
     #[schemars(extend(
         "minProperties" = 1,
