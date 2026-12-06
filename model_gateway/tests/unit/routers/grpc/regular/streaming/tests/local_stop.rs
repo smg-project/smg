@@ -170,6 +170,97 @@ async fn a_local_stop_ends_the_chat_read_and_the_engine_request() {
     assert_eq!(usage["completion_tokens"], 8, "{usage}");
 }
 
+/// The gateway's entry copies nothing of a request's stop rules: the stream
+/// reads them from the spec it borrows when it opens, and builds them there
+/// once. So the entry allocates the same for a request with stop strings and
+/// stop ids as for one with none, and the stream still stops at the string.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn the_chat_entry_copies_no_stop_rule_and_the_stream_stops_by_the_spec() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let processor = Arc::new(processor(false));
+    // The bytes the entry allocates for one request, its body not yet polled.
+    let entry = |spec: ChatResponseSpec| {
+        let (gate_tx, stream, server) = runtime.block_on(stream_past_a_local_stop());
+        let dispatch = dispatch();
+        let source = utils::StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_CHAT);
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
+        let mut response = None;
+        let bytes = bytes_allocated_during(|| {
+            response = Some(
+                runtime.block_on(Arc::clone(&processor).process_streaming_response(
+                    context::ExecutionResult::Single {
+                        stream,
+                        dispatch_start: Instant::now(),
+                    },
+                    spec,
+                    dispatch,
+                    tokenizer,
+                    false,
+                    None,
+                    None,
+                    source,
+                )),
+            );
+        });
+        (bytes, response.expect("a response"), gate_tx, server)
+    };
+    let mut with_rules = single_choice_spec();
+    with_rules.stop = Some(StringOrArray::Array(vec![
+        "STOP".to_string(),
+        "\u{2042}".to_string(),
+    ]));
+    with_rules.stop_token_ids = Some(vec![900_001]);
+
+    // The first request pays for what is built lazily.
+    let (_, warm, warm_gate, warm_server) = entry(single_choice_spec());
+    drop((warm, warm_gate));
+    warm_server.abort();
+    let (plain, plain_response, plain_gate, plain_server) = entry(single_choice_spec());
+    drop((plain_response, plain_gate));
+    plain_server.abort();
+    let (ruled, response, gate_tx, server) = entry(with_rules);
+    assert_eq!(
+        ruled, plain,
+        "the entry allocates nothing for the request's stop rules"
+    );
+
+    let body = runtime
+        .block_on(async {
+            timeout(
+                Duration::from_secs(5),
+                axum::body::to_bytes(response.into_body(), usize::MAX),
+            )
+            .await
+        })
+        .expect("the stream ends at the stop, without the engine's tail")
+        .expect("the body");
+    server.abort();
+    drop(gate_tx);
+    let events: Vec<Value> = std::str::from_utf8(&body)
+        .expect("UTF-8 frames")
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).expect("a JSON event"))
+        .collect();
+    assert_eq!(chat_text(&events, 0, "content"), "abc");
+    assert_eq!(
+        finish_reasons(&events),
+        [(0, "stop".to_string())],
+        "{events:?}"
+    );
+}
+
 /// A stop the gateway hits with the engine streaming on leaves a whole
 /// answer. The reader lets the engine go there, and Grand Central hears
 /// one good end, the worker's 200, though the stream is dropped before its
