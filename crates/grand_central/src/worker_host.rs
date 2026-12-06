@@ -190,9 +190,9 @@ pub(crate) use objects::RowLent;
 #[cfg(feature = "controller")]
 pub(crate) use sent_trees::SentTrees;
 pub use steps::{
-    registrant_of, registration_into_store, removal_from_store, remover_of, DrainWorkersInStore,
-    RegistrantError, RemoveWorkersFromStore, WriteWorkersToStore, DISCOVERY,
-    DRAIN_WORKERS_IN_STORE_STEP, REMOVE_WORKERS_FROM_STORE_STEP, WRITE_WORKERS_TO_STORE_STEP,
+    registrant_of, registration_into_store, removal_from_store, remover_of, RegistrantError,
+    DISCOVERY, DRAIN_WORKERS_IN_STORE_STEP, REMOVE_WORKERS_FROM_STORE_STEP,
+    WRITE_WORKERS_TO_STORE_STEP,
 };
 
 #[cfg(all(test, feature = "controller"))]

@@ -40,7 +40,7 @@ pub struct Version {
 }
 
 /// This build's version.
-pub const VERSION: Version = Version {
+pub(crate) const VERSION: Version = Version {
     name: "smg-grand-central",
     version: env!("CARGO_PKG_VERSION"),
     protocol: PROTOCOL_PACKAGE,

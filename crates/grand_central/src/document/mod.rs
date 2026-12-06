@@ -44,8 +44,7 @@ pub use spec::{
     PlanName, PlansSpec, PluginFailure, PolicySpec, PrefixAffinityParams, ProfileSpec, RateLimitBy,
     Recovery, ResidentWorkParams, RoutingKeySpec, RulePlaced, ScoreSpec, ScoreStage, SessionsSpec,
     ShadowSpec, ShedWordDiffers, SignalSpec, SpecError, SpillParams, Unreported, ViewListPositions,
-    ViewLists, ViewSpec, WarmupSliceParams, Weight, API_VERSION, DENIED_HEADERS,
-    DENIED_KEY_HEADERS, FILTERS, KEY_BYTES, MANUAL_SESSION_HEADER, MAX_ADMISSIONS,
-    MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES,
+    ViewLists, ViewSpec, WarmupSliceParams, Weight, API_VERSION, DENIED_HEADERS, FILTERS,
+    KEY_BYTES, MANUAL_SESSION_HEADER, MAX_ADMISSIONS, MAX_BLOCK_HASHES, MAX_ENGINES, MAX_HEADERS,
     MAX_LABELS, MAX_SIGNALS, MAX_ZONES, OVERLOAD_WAITING_REQUESTS, PICKERS, PRESETS, SCORERS,
 };

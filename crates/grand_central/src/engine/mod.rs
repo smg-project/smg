@@ -61,7 +61,6 @@ pub use framework::{
     EncoderFacts, Engine, Filter, FirstPartners, FirstPartnersError, InTheWay, NotAlone, PairPools,
     PairTable, PairTableError, Picker, Place, Plan, PoolRows, PoolWord, Profile, ScoreFront,
     ScoreSpread, Scorer, Scratch, Shortlist, TieBand, WeightedScorer, DRAW_BOUND, DRAW_FROM,
-    RANK_FROM,
 };
 #[cfg(feature = "in-process")]
 pub use in_process::encode::EncodeLists;
@@ -103,7 +102,7 @@ pub use prompt_hashes::{HashSeeds, PromptHashes};
 pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords};
 pub use sticky_sessions::{
     DecodeVerdict, SessionExpiry, SessionPins, SessionRule, SessionSides, SessionTable,
-    SessionVerdict, ABSENT_WORKER_PIN_TTL_MICROS,
+    SessionVerdict,
 };
 pub use view::{
     fingerprint, key_of_session, permille, AffinityFacts, AffinityHolder, AffinityRows, Candidate,
