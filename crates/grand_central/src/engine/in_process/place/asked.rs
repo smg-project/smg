@@ -232,6 +232,12 @@ impl Unfiled {
             _ => None,
         }
     }
+
+    /// The second half took the queue: the file says the ticket's word from
+    /// here, as kept or as given up, so this guard says none at its drop.
+    fn taken(&mut self) {
+        self.ticket = 0;
+    }
 }
 
 impl Drop for Unfiled {
@@ -1952,8 +1958,8 @@ impl<G: Generation> Asked<'_, G> {
                     // queue's ticket from here: it files it, or gives it
                     // up.
                     Decision::Queue(queue) => {
-                        if let Some(taken) = &mut unfiled {
-                            taken.ticket = 0;
+                        if let Some(guard) = &mut unfiled {
+                            guard.taken();
                         }
                         engine.asked_held(link, request, queue)
                     }
@@ -1991,8 +1997,8 @@ impl<G: Generation> Asked<'_, G> {
             // the request stated ends with it: nobody waits on either. The
             // file says that word, so the queue's own guard says none.
             if let Decision::Queue(queue) = held.decision() {
-                if let Some(taken) = &mut unfiled {
-                    taken.ticket = 0;
+                if let Some(guard) = &mut unfiled {
+                    guard.taken();
                 }
                 engine.asked_declined(link, request.ticket, queue);
             }
