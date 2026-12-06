@@ -78,25 +78,35 @@ fn push_chat_rows(
         let bytes = Some(token_text.as_bytes().to_vec());
 
         // The position's candidates, in the engine's order, cut to the requested
-        // count before any is decoded: the list is sized from the cut.
-        let top_logprobs = position
+        // count before any is decoded: the list is sized from the cut, where a
+        // collect would start a short list at four entries. An empty cut, the
+        // usual request, skips the sizing call. A cut of three keeps the room
+        // of four: three entries round up to a smaller allocator size class,
+        // whose thread cache refills more often when a response builds many
+        // rows at once.
+        let kept = position
             .top_logprobs
-            .iter()
-            .take(requested.unwrap_or(usize::MAX))
-            .map(|(token_id, logprob)| {
+            .len()
+            .min(requested.unwrap_or(usize::MAX));
+        let top_logprobs = if kept == 0 {
+            Vec::new()
+        } else {
+            let mut top_logprobs = Vec::with_capacity(if kept == 3 { 4 } else { kept });
+            for (token_id, logprob) in position.top_logprobs.iter().take(kept) {
                 let text = if token_id == position.token_id {
                     token_text.clone()
                 } else {
                     decode_token(token_id)
                 };
                 let bytes = Some(text.as_bytes().to_vec());
-                TopLogProb {
+                top_logprobs.push(TopLogProb {
                     token: text,
                     logprob,
                     bytes,
-                }
-            })
-            .collect();
+                });
+            }
+            top_logprobs
+        };
 
         content_items.push(ChatLogProbsContent {
             token: token_text,
