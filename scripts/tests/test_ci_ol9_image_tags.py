@@ -92,6 +92,19 @@ def test_gateway_backfill_builds_the_tagged_source_and_publishes_only_its_versio
     assert by_id["build"]["with"]["platforms"] == "linux/amd64,linux/arm64"
     for name in ("build-slurm", "build-controller", "build-ol9"):
         assert "!inputs.gateway_release_tag" in by_id[name]["if"]
+    summary = next(s for s in release if s.get("name") == "Summary")
+    report = run_step(
+        summary,
+        tmp_path,
+        **env,
+        PUSH="true",
+        PUBLISH_OUTCOME="success",
+        VERSION=version,
+        DIGEST=DIGEST,
+    )
+    assert report.returncode == 0, report.stderr
+    assert "::warning::" not in report.stdout
+    assert DIGEST in (tmp_path / "summary").read_text()
     for incompatible in [
         {"GATEWAY_RELEASE_TAG": "v1.16.0"},
         {"GATEWAY_RELEASE_TAG": "main"},
