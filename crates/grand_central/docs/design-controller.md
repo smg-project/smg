@@ -598,12 +598,12 @@ A control call's record with its checks on was dialed by nobody: it is pending u
 
 A replica whose first take finds no record in its store leads a list that nobody has proven: its registrations are still to come, and a record may wait for its probes.
 The store holds one word for that list, said at the take ahead of the term's rise, and the word goes one way.
-The list is unproven from that take.
+The list is unproven from that take, and its bound counts from where the replica's lead first opens: no record is written ahead of that.
 It is proven once a record stands, none is pending, and no record and no status has been written for 5 seconds: the task that wakes the worker watch's streams looks once a second while the word stands.
-It is proven 120 seconds after the take whatever the records read, and each reader holds the word to that bound itself.
+It is proven 120 seconds after that opening whatever the records read, and each reader holds the word to that bound itself.
 A first take over a record leaves the list proven: a standby holds its leader's records and their statuses.
-A later take of the replica turns nothing.
-A leader that gives its lead up and takes it again, as one does where a gateway states a term floor above its term (section 5.3), proved no record by that: its list stays unproven for the rest of the first take's 120 seconds.
+A later take of the replica turns nothing, and neither does a later opening.
+A leader that gives its lead up and takes it again, as one does where a gateway states a term floor above its term (section 5.3), proved no record by that: its list stays unproven for the rest of those 120 seconds.
 The leader does not know which registrations are still to come, so a worker registered behind the proof is told as an event.
 Section 11 says what a gateway sees while the list is unproven.
 

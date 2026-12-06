@@ -374,7 +374,7 @@ async fn a_standby_that_takes_the_lead_over_its_leaders_rows_holds_no_watch() {
     );
     // The election's report tells the store a take ahead of its term.
     let taken = clock();
-    standby.store.lead_taken(taken);
+    standby.store.lead_taken();
     standby.store.set_term(2);
     standby.lag.forget();
     standby.role.send_replace(Some(2));
