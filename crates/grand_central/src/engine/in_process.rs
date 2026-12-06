@@ -3746,8 +3746,6 @@ fn pass_listed<'w, N>(
     passed.clear();
     let mut set = RoundRobin::KEY_OF_NONE;
     for (worker, at, name) in listed {
-        #[cfg(test)]
-        PASS_READS.with(|reads| reads.set(reads.get() + 1));
         if admits(worker.routing_state()) {
             passed.push(at);
             set = RoundRobin::key_with(set, named(name));
@@ -3765,14 +3763,6 @@ thread_local! {
     /// calling thread's own list, so a pass allocates nothing after a
     /// thread's first picks.
     static PASSED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many workers the passes of this thread read ([`pass_listed`]):
-    /// a case reads it to tell a pick by a set's turn from one by the
-    /// pass.
-    pub(super) static PASS_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;

@@ -371,6 +371,21 @@ fn trip(worker: &Arc<dyn Worker>) {
     assert!(worker.routing_state().healthy && !ready(worker.as_ref()));
 }
 
+/// What `asked` answers, and what the last pass it ran on this thread
+/// kept: the places of the workers that passed, in their list's order, or
+/// `None` where it ran no pass. It reads the thread's own list of a pass
+/// ([`PASSED`](crate::engine::in_process::PASSED)). A pass empties that
+/// list first, so a place no list holds, written there ahead of the call,
+/// still stands behind a call that ran none.
+fn passed_by<T>(asked: impl FnOnce() -> T) -> (Option<Vec<u32>>, T) {
+    use crate::engine::in_process::PASSED;
+    const NO_PLACE: u32 = u32::MAX;
+    PASSED.set(vec![NO_PLACE]);
+    let answer = asked();
+    let kept = PASSED.take();
+    ((kept != [NO_PLACE]).then_some(kept), answer)
+}
+
 /// A document whose binding reads a routing value from a header, then from
 /// the request's own id, and a client's value from a second header.
 fn keyed() -> InProcess {
