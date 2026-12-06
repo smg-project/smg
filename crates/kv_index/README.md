@@ -144,7 +144,11 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
   a clear, stores parent-first with the original fields, consecutive sequence numbers ending at
   the relay's cursor, cut atomically under the lock that admits batches; live events continue from
   the next sequence with no gap and no duplicate. A fresh gateway in front of warm engines starts
-  with their whole resident cache.
+  with their whole resident cache. Only the cut is taken in the subscribe call: the copy runs on
+  the blocking pool in steps of 16k slots, each a short hold of that lock, and a slot changed before
+  its step is copied as it stood at the cut. Subscribers from zero that come while a snapshot is
+  built or served share it, and get each rank's window since its cut after its chunks; a restart
+  since the cut, or a window that no longer reaches back to it, starts a snapshot of their own.
 - **Slow joiner.** A ZMQ subscriber sees nothing published before it joined, so the relay asks the
   engine's replay for everything from zero at start, after a detected publisher restart, and when
   a subscription from zero finds it holding nothing; what the replay no longer has is marked in the
