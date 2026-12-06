@@ -300,7 +300,13 @@ impl<const N: usize> Counter<N> {
 /// no room, the first `N` of [`AMOUNTS`]: the ones a counter of that lock
 /// keeps. Counted under that lock, so a judged request writes no word of
 /// its own for its count.
+///
+/// Its counts lie in their written order, the pass count first: the one
+/// that every charged request writes then lies on the cache line of the
+/// lock it is counted under, in a limit's state and in a shard
+/// ([`State`], [`Shard`]).
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 struct Judged<const N: usize> {
     passed: u64,
     refused: [u64; N],
@@ -622,7 +628,14 @@ impl<const N: usize> Counters<N> {
 
 /// What a limit keeps across the documents that hold it at one place by
 /// one key: its counters, and the requests it passed for want of a tenant.
+///
+/// On cache lines of its own, as a [`Shard`] is: every request of an
+/// admission's bindings takes the one lock of a limit by admission, and no
+/// write beside the state lands on that lock's lines. A request that such
+/// a limit charges writes the first of them alone: the lock's byte, the
+/// counter and the pass count ([`Judged`]).
 #[derive(Debug)]
+#[repr(align(128))]
 struct State {
     counters: Counters<{ AMOUNTS.len() }>,
     no_tenant: AtomicU64,
