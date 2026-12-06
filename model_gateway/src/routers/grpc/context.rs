@@ -345,6 +345,12 @@ pub(crate) struct ProcessingState {
     /// `multimodal_refs`; worker selection and the retry pin read it.
     pub media_refs_hints: bool,
 
+    /// With forwarded references: they carry non-`auto` per-item `detail`, so
+    /// only a worker that applies `detail` (`mm_item_detail`, or a
+    /// prepared-input encoder) may take the plan. Set in preparation with
+    /// `multimodal_refs`; worker selection and the retry pin read it.
+    pub media_refs_detail: bool,
+
     /// `Some` iff the request is multimodal EPD and worker selection produced
     /// encode assignments: the encode stage's plan, by handoff. Request building
     /// injects a rendezvous plan's bootstrap info and drops the prefill pixels;
@@ -438,11 +444,14 @@ pub(crate) struct RoutingSnapshot {
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
 
 impl WireConstraint {
+    /// Capture the wire-compatibility constraints implied by `workers` and the
+    /// request's media-reference flags so retries keep compatible candidates.
     fn of(
         workers: &WorkerSelection,
         requires_media_refs: bool,
         pipeline: PipelinePin,
         hints: bool,
+        detail: bool,
     ) -> Self {
         match workers {
             WorkerSelection::Single { worker } => Self {
@@ -451,6 +460,7 @@ impl WireConstraint {
                 requires_media_refs,
                 pipeline,
                 hints,
+                detail,
             },
             // The prefill side builds the request, so its transport is the
             // plan's (a gRPC servicer, or a TokenSpeed engine's ZMQ wire).
@@ -464,6 +474,7 @@ impl WireConstraint {
                 requires_media_refs,
                 pipeline,
                 hints,
+                detail,
             },
         }
     }
@@ -1470,6 +1481,7 @@ impl RequestContext {
                 PipelinePin::Any
             },
             self.state.media_refs_forwarded && self.state.media_refs_hints,
+            self.state.media_refs_forwarded && self.state.media_refs_detail,
         );
         let request_id =
             super::common::stages::helpers::middleware_request_id(tenant_request_meta.as_ref())

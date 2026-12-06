@@ -100,6 +100,10 @@ pub(crate) struct WireConstraint {
     /// only a worker that applies them may take the plan; the gRPC selection
     /// helpers derive their candidate predicate from it as from the pin.
     pub hints: bool,
+    /// With `requires_media_refs`: the references carry a non-`auto` per-item
+    /// `detail` override, so only a worker that applies `detail`
+    /// (`mm_item_detail` or a prepared-input encoder) may take the plan.
+    pub detail: bool,
 }
 
 /// Which of the workers that process media references a forwarded plan may
