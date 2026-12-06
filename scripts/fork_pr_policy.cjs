@@ -48,13 +48,24 @@ async function checkPull(github, repo, pr, now) {
 
 module.exports = async function enforce({github, context, core}, now = Date.now()) {
   const repo = context.repo;
-  const pulls = context.eventName === 'pull_request_target'
-    ? [(await github.rest.pulls.get({...repo, pull_number: context.payload.number})).data]
-    : await github.paginate(github.rest.pulls.list, {...repo, state: 'open', per_page: 100});
+  const query = {...repo, state: 'open', per_page: 100};
+  const run = context.payload.workflow_run;
+  if (context.eventName === 'workflow_run') {
+    if (run?.path !== '.github/workflows/api-review-events.yml' || run.event !== 'pull_request' ||
+        run.conclusion !== 'success' || !run.head_repository?.id ||
+        run.head_repository.id === context.payload.repository.id ||
+        !run.head_repository.owner?.login || !run.head_branch) return [];
+    // GitHub leaves a fork's workflow_run.pull_requests empty. Find the current PR by its fork and branch.
+    query.head = `${run.head_repository.owner.login}:${run.head_branch}`;
+  } else if (context.eventName !== 'schedule') {
+    return [];
+  }
+  const pulls = await github.paginate(github.rest.pulls.list, query);
 
   const closed = [];
   for (const pr of pulls) {
     try {
+      if (query.head && (pr.head.repo?.id !== run.head_repository.id || pr.head.ref !== run.head_branch)) continue;
       const warning = await checkPull(github, repo, pr, now);
       if (warning) {
         closed.push(pr.number);
