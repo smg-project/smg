@@ -3,7 +3,7 @@
 This page is for an operator who runs one SMG gateway today and wants Grand Central to choose its workers.
 It covers the three flags, what runs when you write no spec, and what changes when you supply one.
 Here Grand Central runs *in process*: inside the gateway's own program.
-Remote mode, where gateways ask a standalone service, has [its own page](service.md).
+Remote mode, where gateways ask a standalone service, has [its own page](run-as-a-service.md).
 
 ## What your flags already mean
 
@@ -15,6 +15,7 @@ The gateway prints that spec with `--print-policy-spec`, and starts nothing:
 ```
 
 The commands on this page run the debug build that [the try-it page](try-it.md#before-you-start) makes.
+For production, install the gateway by one of the ways that [the repository's README](../../../README.md#quick-start) lists: an image, a Helm chart, `pip install smg` or `cargo install smg`.
 
 The same line with other `--policy` values prints these profiles:
 
@@ -50,7 +51,7 @@ The start then refuses `--policy-spec`: a spec runs under `on` alone.
 `--print-policy-spec` needs neither `--grand-central on` nor `--host` and `--port`.
 The command line refuses it together with `--policy-spec`.
 
-A gateway that only forwards to an outside provider (`--backend openai`, `anthropic` or `gemini`) starts no Grand Central even with `on`, and says so in one log line.
+A gateway that only forwards to an outside provider (`--backend openai`, `anthropic` or `gemini`, without `--enable-igw`) starts no Grand Central even with `on`, and says so in one log line.
 Beside `--policy-spec`, such a gateway refuses to start.
 
 ## Turn it on with no spec
@@ -97,6 +98,25 @@ Some facts about the file:
   A start that refuses the file prints that line too, then an `Error:` line that holds `Grand Central:` and the reason.
 - Once the gateway has taken the spec, one log line says `Grand Central decides in process, by the policy spec policy.yaml`.
 - Under `--enable-igw`, or a discovery flag that turns IGW mode on, the start prints no `Policy:` line.
+
+## Check it, restart it, turn it off
+
+Three signs show that Grand Central places the gateway's requests.
+At the start, one log line begins `Grand Central decides in process`.
+While the gateway runs, `/policy/explain/{id}` answers each caller it admits with a record, or with a 404 whose code is not `GRAND_CENTRAL_OFF`.
+[Reading a decision](#reading-a-decision) says whom the route answers.
+Under your own spec, the `policy` label of `smg_worker_selection_total` holds a profile's name.
+
+A restart reads the spec again.
+At the stop signal the gateway fails `/readiness`, and still takes new connections for five seconds by default (`--shutdown-settle-secs`), and never for more than half of `--shutdown-grace-period-secs`.
+Requests in flight then get the rest of `--shutdown-grace-period-secs` to finish: 180 seconds by default, counted from the signal.
+A request that the spec holds in a queue is refused at once: a 503 with the code `server_shutting_down`.
+
+A fleet of gateways with no controller takes a new spec one restart at a time, in any order.
+Each gateway reads its own file and decides alone, so the old spec and the new one run side by side until the last restart.
+
+To turn Grand Central off again, restart with `--grand-central off`, or without the flag.
+Take `--policy-spec` out, and put back the routing flags that the spec replaced: the built-in policies choose, as before.
 
 ## What the start refuses
 
