@@ -144,6 +144,13 @@ pub(super) struct Made<'r, 'a> {
     /// ([`RequestMaker::sends_to_encoder`]): the call takes these answers,
     /// and reads none of those encoders again.
     pub(super) encoders: RefCell<Answered>,
+    /// The instant a decision of this request was dated at, with its count
+    /// on the engine's clock in microseconds: kept where the decision's
+    /// records are dated ([`Self::date`]). The send that a placement owes
+    /// states its decision's instant on that clock, and reads the count
+    /// here ([`Self::micros_at`]): the instant is turned into the count
+    /// once a decision.
+    pub(super) dated: Cell<Option<(Instant, u64)>>,
     /// Whether the request is a pair's decode decided again: a target's
     /// prefill was sent already, and its decode alone is asked.
     pub(super) decode_alone: bool,
@@ -261,6 +268,7 @@ impl<'r, 'a> Made<'r, 'a> {
             sent: Cell::new(Sent::NONE),
             decodes: Cell::new(Sent::NONE),
             encoders: RefCell::new(Answered(Vec::new())),
+            dated: Cell::new(None),
             decode_alone: false,
             held_first: 0,
             sized: false,
@@ -305,6 +313,23 @@ impl<'r, 'a> Made<'r, 'a> {
     /// ([`Loaded::placed_or`]). None where no ask ahead ran the lookup.
     pub(super) fn lent(&self) -> Option<usize> {
         self.lent.get()
+    }
+
+    /// Keeps `now`, the instant a decision of this request is dated at,
+    /// with `micros`, its count on the engine's clock.
+    #[inline]
+    pub(super) fn date(&self, now: Instant, micros: u64) {
+        self.dated.set(Some((now, micros)));
+    }
+
+    /// The count of `now` on the engine's clock, where a decision of this
+    /// request was dated at that very instant. `None` for any other
+    /// instant, and where no decision was dated: the reader then counts
+    /// the instant on the clock itself.
+    #[inline]
+    pub(super) fn micros_at(&self, now: Instant) -> Option<u64> {
+        let (at, micros) = self.dated.get()?;
+        (at == now).then_some(micros)
     }
 
     /// What a request that the crate's own rotation held ahead of its
