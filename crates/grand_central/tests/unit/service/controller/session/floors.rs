@@ -137,12 +137,13 @@ async fn the_floors_word_logs_one_line_a_rising_floor() {
 /// run before, is held under the new term.
 #[tokio::test]
 async fn a_floor_that_makes_a_fresh_leader_take_again_leaves_its_list_unproven() {
-    /// Waits until the store of `shared` entered `term` and its replica
-    /// leads under it: the take's report tells the store the take, then
-    /// its term.
+    /// Waits until the store of `shared` entered `term`, its replica leads
+    /// under it and the list's bound is dated: the take's report tells the
+    /// store the take, then its term, then the opening of its lead.
     async fn leads_under(shared: &Shared, store: &MemoryStore, term: u64) {
+        let dated = || !store.list_unproven(Instant::now() + MemoryStore::UNPROVEN_FOR);
         let begun = Instant::now();
-        while store.term() != term || shared.leading(Instant::now()) != Some(term) {
+        while store.term() != term || shared.leading(Instant::now()) != Some(term) || !dated() {
             let waited = begun.elapsed();
             assert!(waited < Duration::from_secs(5), "no lead under {term}");
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -172,8 +173,8 @@ async fn a_floor_that_makes_a_fresh_leader_take_again_leaves_its_list_unproven()
         (Code::FailedPrecondition, refusal.to_owned())
     );
     leads_under(&shared, &store, 6).await;
-    // The word stands, and its bound is the first take's: that take came
-    // ahead of `first`.
+    // The word stands, and its bound is the first opening's: that opening
+    // came ahead of `first`, and the later one dated nothing anew.
     assert!(store.list_unproven(Instant::now()), "a take proved no row");
     assert!(!store.list_unproven(first + MemoryStore::UNPROVEN_FOR));
 

@@ -775,8 +775,10 @@ async fn a_place_of_the_run_before_is_told_to_start_again() {
 /// which leaves its list unproven.
 fn fresh(first: u64) -> Leader {
     let (store, log, feed) = journaled_from(&LeasePlace::Process, first);
-    // The election's report tells the store a take ahead of its term.
-    store.lead_taken(clock());
+    // The election's report tells the store a take ahead of its term,
+    // then the opening of its lead.
+    store.lead_taken();
+    store.lead_opened(clock());
     leading((store, log, feed))
 }
 

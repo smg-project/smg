@@ -1065,7 +1065,7 @@ The controller also records it on the served worker's circuit breaker, under a l
   Where the lease lives in the process two runs share a term, which rules nothing out.
 
 - The list is proven once a row stands, no row is pending, and no row and no status has been written for 5 seconds.
-  It also counts as proven 120 seconds after the take, whatever its rows read.
+  It also counts as proven 120 seconds after the replica's lead first opens, whatever its rows read.
   No flag sets either time.
 
 - The held watch then gets `SnapshotRequired`, and its watcher asks for the new list.
