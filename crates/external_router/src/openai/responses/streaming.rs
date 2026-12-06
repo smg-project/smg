@@ -39,10 +39,12 @@ use tracing::warn;
 
 use super::{
     accumulator::StreamingResponseAccumulator,
-    common::{extract_output_index, get_event_type, parse_sse_block, ChunkProcessor},
+    common::{
+        extract_output_index, get_event_type, parse_sse_block, read_event_type, ChunkProcessor,
+    },
     utils::{
         patch_response_with_request_metadata, response_tool_to_value, restore_original_tools,
-        rewrite_streaming_block,
+        rewrite_parsed_block, rewrite_streaming_block,
     },
 };
 use crate::{
@@ -705,6 +707,51 @@ struct CompletedEventPayload<'a> {
     response: &'a Value,
 }
 
+/// Rewrites one relayed block and hands its event to `accumulator` where that
+/// keeps something of it. The payload is parsed once, and only for an event
+/// the rewrite or the accumulator reads; any other event is relayed as it came
+/// on its type alone. A payload whose type that read cannot settle, or that
+/// does not parse, takes both steps whole, as before.
+fn rewrite_and_record<'a>(
+    raw_block: &'a str,
+    original_body: &ResponsesRequest,
+    original_previous_response_id: Option<&str>,
+    accumulator: Option<&mut StreamingResponseAccumulator>,
+) -> Cow<'a, str> {
+    let trimmed = raw_block.trim();
+    let (event_name, data) = parse_sse_block(trimmed);
+    if let Ok(event_type) = read_event_type(&data) {
+        let rewrites = is_response_event(event_type.unwrap_or_default());
+        let records = accumulator.is_some()
+            && StreamingResponseAccumulator::keeps(event_name.or(event_type).unwrap_or_default());
+        if !rewrites && !records {
+            return Cow::Borrowed(raw_block);
+        }
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(&data) {
+            let rewritten = if rewrites {
+                rewrite_parsed_block(
+                    trimmed,
+                    &mut parsed,
+                    original_body,
+                    original_previous_response_id,
+                )
+            } else {
+                None
+            };
+            if let Some(accumulator) = accumulator.filter(|_| records) {
+                accumulator.ingest_parsed(event_name, &parsed);
+            }
+            return rewritten.map_or(Cow::Borrowed(raw_block), Cow::Owned);
+        }
+    }
+    let block = rewrite_streaming_block(raw_block, original_body, original_previous_response_id)
+        .map_or(Cow::Borrowed(raw_block), Cow::Owned);
+    if let Some(accumulator) = accumulator {
+        accumulator.ingest_block(&block);
+    }
+    block
+}
+
 /// Simple pass-through streaming without MCP interception
 pub(super) async fn handle_simple_streaming_passthrough(
     client: &reqwest::Client,
@@ -776,18 +823,12 @@ pub(super) async fn handle_simple_streaming_passthrough(
                     chunk_processor.push_chunk(&chunk);
 
                     while let Some(raw_block) = chunk_processor.next_block() {
-                        let block_cow = match rewrite_streaming_block(
+                        let block_cow = rewrite_and_record(
                             raw_block,
                             &original_request,
                             previous_response_id.as_deref(),
-                        ) {
-                            Some(modified) => Cow::Owned(modified),
-                            None => Cow::Borrowed(raw_block),
-                        };
-
-                        if should_store {
-                            accumulator.ingest_block(&block_cow);
-                        }
+                            should_store.then_some(&mut accumulator),
+                        );
 
                         if receiver_connected {
                             let chunk_to_send = format!("{block_cow}\n\n");
