@@ -595,20 +595,20 @@ fn render_assistant(
 /// The tool calls block after a blank line: each call's invoke tags around
 /// its DSML arguments, inside the dialect's block tags.
 fn tool_calls_block(tool_calls: &[Value]) -> String {
-    let calls: Vec<String> = tool_calls
-        .iter()
-        .map(|tool_call| {
-            let name = text(tool_call, "name");
-            let arguments = tool_call.get("arguments").unwrap_or(&Value::Null);
-            let args = encode_arguments_to_dsml(arguments, &DSML_TAGS);
-            format!(
-                "<{DSML}{invoke} name=\"{name}\">\n{args}\n</{DSML}{invoke}>",
-                invoke = DSML_TAGS.invoke,
-            )
-        })
-        .collect();
-    let joined = calls.join("\n");
-    format!("\n\n<{DSML}{TOOL_CALLS_BLOCK_NAME}>\n{joined}\n</{DSML}{TOOL_CALLS_BLOCK_NAME}>")
+    let mut block = String::new();
+    block.extend(["\n\n<", DSML, TOOL_CALLS_BLOCK_NAME, ">\n"]);
+    for (index, tool_call) in tool_calls.iter().enumerate() {
+        if index > 0 {
+            block.push('\n');
+        }
+        let name = text(tool_call, "name");
+        let arguments = tool_call.get("arguments").unwrap_or(&Value::Null);
+        block.extend(["<", DSML, DSML_TAGS.invoke, " name=\"", name, "\">\n"]);
+        block.push_str(&encode_arguments_to_dsml(arguments, &DSML_TAGS));
+        block.extend(["\n</", DSML, DSML_TAGS.invoke, ">"]);
+    }
+    block.extend(["\n</", DSML, TOOL_CALLS_BLOCK_NAME, ">"]);
+    block
 }
 
 /// What follows the turn: nothing when a next message exists and is not an

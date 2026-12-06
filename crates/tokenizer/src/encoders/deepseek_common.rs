@@ -440,14 +440,14 @@ pub(super) fn drop_thinking_messages(
 /// otherwise `string="false"` with its JSON. Never errors (unlike V3.2, which
 /// propagates a parse error).
 pub(super) fn encode_arguments_to_dsml(arguments: &Value, tags: &DsmlTags) -> String {
-    let mut parsed = arguments.clone();
+    let mut parsed = Cow::Borrowed(arguments);
     // Tolerate JSON strings, including double-encoded ones.
     for _ in 0..2 {
-        let Value::String(text) = &parsed else {
+        let Value::String(text) = parsed.as_ref() else {
             break;
         };
         match serde_json::from_str::<Value>(text) {
-            Ok(value) => parsed = value,
+            Ok(value) => parsed = Cow::Owned(value),
             Err(_) => break,
         }
     }
@@ -459,18 +459,22 @@ pub(super) fn encode_arguments_to_dsml(arguments: &Value, tags: &DsmlTags) -> St
             .collect(),
         None => vec![("arguments", arguments)],
     };
-    let mut parts = Vec::with_capacity(parameters.len());
-    for (key, value) in parameters {
+    let mut out = String::new();
+    for (index, (key, value)) in parameters.into_iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
         let (is_str, value_str) = match value {
-            Value::String(text) => ("true", text.clone()),
-            other => ("false", to_json(other)),
+            Value::String(text) => ("true", Cow::Borrowed(text.as_str())),
+            other => ("false", Cow::Owned(to_json(other))),
         };
-        parts.push(format!(
+        let _ = write!(
+            out,
             "<{DSML}{p} name=\"{key}\" string=\"{is_str}\">{value_str}</{DSML}{p}>",
             p = tags.parameter,
-        ));
+        );
     }
-    parts.join("\n")
+    out
 }
 
 /// Python's `to_json`: `json.dumps(value, ensure_ascii=False)`, spaced
