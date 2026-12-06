@@ -102,7 +102,9 @@ pub(crate) enum MmRefsError {
     /// url that is empty or begins with whitespace or a control character, a
     /// data URL whose header names no base64 payload or whose payload is
     /// empty, an inline part whose media type is not one `type/subtype` pair
-    /// or whose payload itself opens with a data URL header. The request's
+    /// or whose payload itself opens with a data URL header, a URL whose host
+    /// the media fetch policy refuses by what the URL itself says (see
+    /// `check_forwarded_hosts`). The request's
     /// own fault, under the code the router-side pipeline answers invalid
     /// media with (`invalid_multimodal_request`); the media type read has no
     /// router-side counterpart (see `check_forwarded_references`).
@@ -697,6 +699,9 @@ pub(crate) fn resolve_mm_processing_for(
         // a shape no engine serves is refused here, in the connector's
         // words, before a worker is selected.
         check_forwarded_references(plan)?;
+        // And their hosts, held to the media fetch policy the router-side
+        // placement fetches under, as far as a URL's own text says.
+        check_forwarded_hosts(plan, &components.media_connector)?;
     }
 
     if resolved == MmProcessing::Router && placeholders.is_worker_only() {
@@ -1102,6 +1107,42 @@ pub(crate) fn check_forwarded_references(plan: &MediaPlan) -> Result<(), MmRefsE
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+/// The hosts of the URLs a forwarded plan carries, held to the media fetch
+/// policy by what each URL's text says, in the router-side fetch's words.
+/// Nothing is fetched or looked up here: the worker that fetches judges the
+/// address a name resolves to and the target of a redirect. The worker
+/// placement asks it in [`resolve_mm_processing_for`], the prepared-input
+/// encode road ahead of its encode.
+pub(crate) fn check_forwarded_hosts(
+    plan: &MediaPlan,
+    connector: &media::MediaConnector,
+) -> Result<(), MmRefsError> {
+    for (index, part) in plan.parts().iter().enumerate() {
+        let (MediaContentPart::ImageUrl { url, .. }
+        | MediaContentPart::VideoUrl { url, .. }
+        | MediaContentPart::AudioUrl { url, .. }) = part
+        else {
+            continue;
+        };
+        if opens_a_data_url(url) {
+            continue;
+        }
+        connector
+            .check_as_written(url)
+            .map_err(|cause| MmRefsError::InvalidReference {
+                index,
+                cause: match cause {
+                    MediaConnectorError::InvalidUrl(_) => {
+                        MediaConnectorError::InvalidUrl(echoed_url(url))
+                    }
+                    cause => cause,
+                }
+                .to_string(),
+            })?;
     }
     Ok(())
 }
