@@ -254,7 +254,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 
 | Released | Group | Model | Also | Table | bellwether set | Status | SMG today |
 |---|---|---|---|---|---:|---|---|
-| 2026-11-23 | [ergo](https://github.com/smg-project/bellwether/tree/main/fixtures/ergo) | Amazon-FMR/Ergo | Ergo-bf16, Ergo-mxfp8 | `ergo` | — | awaiting fixtures | none |
+| 2026-11-23 | [ergo](https://github.com/smg-project/bellwether/tree/main/fixtures/ergo) | Amazon-FMR/Ergo | Ergo-bf16, Ergo-mxfp8 | `ergo` | 488,181 | replaying the set | none |
 | 2026-11-11 | [singvl-s1-4b](https://github.com/smg-project/bellwether/tree/main/fixtures/singvl-s1-4b) | inclusionAI/SingVL_S1_4B |  | `qwen3`, tagged calls | 28 | replaying the set | none |
 | 2026-11-10 | [zoomgain-9b](https://github.com/smg-project/bellwether/tree/main/fixtures/zoomgain-9b) | inclusionAI/ZoomGain-9B | ZoomGain-4B | `qwen3`, tagged calls | 28 | replaying the set | none |
 | 2026-11-08 | [minimax-h3-image-pe](https://github.com/smg-project/bellwether/tree/main/fixtures/minimax-h3-image-pe) | MiniMaxAI/MiniMax-H3-Image-PE |  | `qwen3`, tagged calls | 28 | replaying the set | `minimax_m2`, `minimax` |
@@ -269,7 +269,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-10-26 | [otel-2.0-llm-31b-it](https://github.com/smg-project/bellwether/tree/main/fixtures/otel-2.0-llm-31b-it) | RedHatAI/OTel-2.0-LLM-31B-IT |  | `gemma4` | 31 | replaying the set | none |
 | 2026-10-24 | [d1-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/d1-2b) | LiquidAI/d1-2B |  | `qwen3`, tagged calls | 9 | replaying the set | none |
 | 2026-10-24 | [d1-omni-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/d1-omni-2b) | LiquidAI/d1-Omni-2B |  | `qwen3`, tagged calls | — | awaiting fixtures | none |
-| 2026-10-24 | [lfm3-1.7b-nvfp4](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm3-1.7b-nvfp4) | LiquidAI/LFM3-1.7B-NVFP4 |  | `qwen3`, tagged calls | — | awaiting fixtures | none |
+| 2026-10-24 | [lfm3-1.7b-nvfp4](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm3-1.7b-nvfp4) | LiquidAI/LFM3-1.7B-NVFP4 |  | `qwen3`, tagged calls | 28 | replaying the set | none |
 | 2026-10-24 | [nanbeige4.3-33b](https://github.com/smg-project/bellwether/tree/main/fixtures/nanbeige4.3-33b) | Nanbeige/Nanbeige4.3-33B |  | `qwen3`, tagged calls | 28 | replaying the set | none |
 | 2026-10-23 | [atria-dawn](https://github.com/smg-project/bellwether/tree/main/fixtures/atria-dawn) | internlm/Atria-Dawn |  | `glm` | 32 | replaying the set | none |
 | 2026-10-23 | [lfm3-1.7b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm3-1.7b) | LiquidAI/LFM3-1.7B |  | `qwen3`, tagged calls | 32 | replaying the set | none |
@@ -334,7 +334,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-09-14 | [qwen3.8-27b-w4a16-autoround-rtx3090](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3.8-27b-w4a16-autoround-rtx3090) | grevinden/qwen3.8-27b-w4a16-autoround-rtx3090 |  | `qwen3`, tagged calls | 28 | replaying the set | `qwen_xml`, `qwen3` |
 | 2026-09-11 | [atria-dawn-preview](https://github.com/smg-project/bellwether/tree/main/fixtures/atria-dawn-preview) | internlm/Atria-Dawn-Preview | Atria-Dawn-Preview-Ascend-w8a8 | `glm` | 503,273 | replaying the set | none |
 | 2026-09-10 | [deepseek-v4.1-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/deepseek-v4.1-flash) | deepseek-ai/DeepSeek-V4.1-Flash | DeepSeek-V4.1-Flash-1017, nvidia/DeepSeek-V4.1-Flash-1017-NVFP4, nvidia/DeepSeek-V4.1-Flash-NVFP4 | `deepseek_v4.1` | 589,671 | ready | `deepseek_v41`, `deepseek_v41` |
-| 2026-09-08 | [lfm3-audio-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm3-audio-2b) | LiquidAI/LFM3-Audio-2B |  | `qwen3`, tagged calls | — | awaiting fixtures | none |
+| 2026-09-08 | [lfm3-audio-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm3-audio-2b) | LiquidAI/LFM3-Audio-2B |  | `qwen3`, tagged calls | 23 | replaying the set | none |
 | 2026-09-08 | [qwen3-8b-djinnsdf-dolci](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3-8b-djinnsdf-dolci) | EleutherAI/qwen3-8b-djinnsdf-dolci |  | `qwen3` | 583,086 | replaying the set | `qwen`, `qwen3` |
 | 2026-09-06 | [minicpm5-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/minicpm5-2b) | openbmb/MiniCPM5-2B |  | `minicpm5` | 589,289 | replaying the set | none |
 | 2026-09-03 | [recon2reason-reasoning-4b](https://github.com/smg-project/bellwether/tree/main/fixtures/recon2reason-reasoning-4b) | BAAI/Recon2Reason-Reasoning-4B |  | `qwen3` | 576,772 | replaying the set | none |
@@ -710,7 +710,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2024-09-16 | [qwen2.5-0.5b-instruct](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen2.5-0.5b-instruct) | Qwen/Qwen2.5-0.5B-Instruct | EssentialAI/eai-distill-0.5b, Qwen2.5-1.5B-Instruct, Qwen2.5-3B-Instruct, Qwen2.5-7B-Instruct, Qwen2.5-14B-Instruct, Qwen2.5-32B-Instruct, Qwen2.5-72B-Instruct, Qwen2.5-Coder-0.5B-Instruct, Qwen2.5-Coder-1.5B-Instruct, Qwen2.5-Coder-3B-Instruct, Qwen2.5-Coder-7B-Instruct, Qwen2.5-Coder-14B-Instruct, Qwen2.5-Coder-32B-Instruct | `qwen2.5` | 576,772 | replaying the set | `qwen`, `qwen3` |
 | 2024-07-23 | [meta-llama-3.1-8b-instruct-fp8](https://github.com/smg-project/bellwether/tree/main/fixtures/meta-llama-3.1-8b-instruct-fp8) | RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8 |  | `json` | 458,188 | replaying the set | `json`, none |
 | 2024-07-18 | [llama-3.1-8b-instruct](https://github.com/smg-project/bellwether/tree/main/fixtures/llama-3.1-8b-instruct) | meta-llama/Llama-3.1-8B-Instruct | fixie-ai/turntaking-pretraining-it-multilingual-3c, Llama-3.1-70B-Instruct, Llama-3.1-405B-Instruct, Meta-Llama-3.1-8B-Instruct, Meta-Llama-3.1-70B-Instruct, Meta-Llama-3.1-405B-Instruct | `json` | 458,185 | replaying the set | `json`, none |
-| 2024-05-22 | [mistral-7b-instruct-v0.3](https://github.com/smg-project/bellwether/tree/main/fixtures/mistral-7b-instruct-v0.3) | mistralai/Mistral-7B-Instruct-v0.3 |  | `mistral` | — | awaiting fixtures | `mistral`, none |
+| 2024-05-22 | [mistral-7b-instruct-v0.3](https://github.com/smg-project/bellwether/tree/main/fixtures/mistral-7b-instruct-v0.3) | mistralai/Mistral-7B-Instruct-v0.3 |  | `mistral` | 2 | replaying the set | `mistral`, none |
 | 2024-03-11 | [c4ai-command-r-v01](https://github.com/smg-project/bellwether/tree/main/fixtures/c4ai-command-r-v01) | CohereLabs/c4ai-command-r-v01 |  | `command` | 2 | replaying the set | `cohere`, `cohere_cmd` |
 | 2023-12-30 | [tinyllama-1.1b-chat-v1.0](https://github.com/smg-project/bellwether/tree/main/fixtures/tinyllama-1.1b-chat-v1.0) | TinyLlama/TinyLlama-1.1B-Chat-v1.0 |  | `plain` | 328,664 | replaying the set | `json`, none |
 | 2023-12-05 | [llava-1.5-7b-hf](https://github.com/smg-project/bellwether/tree/main/fixtures/llava-1.5-7b-hf) | llava-hf/llava-1.5-7b-hf |  | — | — | pending | none |
