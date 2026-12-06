@@ -68,8 +68,8 @@ Five things follow, and they are the first work of section 16.
    The 1 of `manual` replays as classic recorded now: a sessions rule runs on the two sides of a pair, each side by its own session and under its own cap.
    One answer under a cap differs from classic's, by decision 13 (section 15): the engine moves a prefill side's pin where the pair forms, and classic where it selects the prefill.
 
-   Each of the 23 is made equal to classic or named as an accepted difference: two in stage 1, one at stage 3, the 20 in stage 4.
-3. **Five policies have no sheet over a healthy pool**: `round_robin`, `random`, `passthrough`, `least_load` and `consistent_hashing`.
+   Each of the 23 is made equal to classic or named as an accepted difference, and the rows above say where each stands.
+3. **Four policies have no sheet over a healthy pool**: `random`, `passthrough`, `least_load` and `consistent_hashing`.
    Their only recorded lines are over pools in trouble.
    New recorders are decision 2.
 

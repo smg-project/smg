@@ -254,10 +254,10 @@ request ──> route (HTTP or gRPC, any family)
   No worker is sent the header in either case.
   The gateway writes the header in a layer of its own, inside its edge layers and behind the layer that chooses the id.
   It installs that layer under a document that keeps a sample or issues session ids, and under no other.
-  The choice is made once, at the gateway's start: a document put in force later on the running engine does not move it.
+  The choice is made once, at the gateway's start: a document that a worker's `policy` label puts in force later on the running engine does not move it.
   Where a later document does either and the start's did neither, the engine reads what stands under that name, as its bytes.
   The explain route asks by UTF-8 text, so a decision kept under bytes that are no UTF-8 text is not found through it.
-  No path of the gateway puts such a later document in force today, and the piece that adds one makes the write follow the document.
+  A controller's pushed document is the exception: under a controller the write follows the document in force.
   The function that fills the engine's request states the header's name.
   The engine reads the id off the headers a route already hands its placement, under a document that keeps a sample or issues session ids, and under no other.
   Under one that issues ids it derives the request's session id of it, through the value the placement lends the request.
@@ -478,7 +478,7 @@ gateway                                           controller (leader)
 - The gateway keeps what is its own: the connections to the workers it dials, its circuit breakers, its in-flight counts and its rate limits.
   It runs no discovery, no health checker and no load monitor.
 
-- A rate limiter is no part of this design: the gateway keeps its own.
+- The gateway's own rate limiter is no part of this design: the gateway keeps it.
   Its later home stands in the schema: the list `rate_limits` of an admission, which a document may write (section 14).
   The engine counts such a limit at a request's first decision, and one in `enforce` refuses a request over its budget there, decided with the placement.
   It stands on three things.
@@ -541,7 +541,7 @@ gateway                                           controller (leader)
   The contract's worker entry has no field for one.
 
 On main the controller's half is served (section 10.1): `Decide`, `Session` in part and `WatchWorkers`.
-The gateway's half is built in part: the option, the worker list and the pushed document.
+The gateway's half is built in part: the option, the worker list, the pushed document and the asks its routes make.
 Under the option a gateway follows the controller's list into its own registry, and runs no discovery, no health checker and no load monitor.
 The option needs `--grand-central on`, and is refused beside worker URLs, a discovery provider or a mesh.
 

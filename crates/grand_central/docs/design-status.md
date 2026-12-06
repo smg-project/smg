@@ -27,13 +27,15 @@ The record writer and its tests are 3,354 more.
 
 ## 14. Status
 
+[What works where](what-works-where.md) sets each feature of a policy spec against the four programs that run one, and says where a test of the gateway runs it.
+
 | Part | Mark | What is missing |
 |---|---|---|
 | The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
 | Bindings by a fact of the request: its prompt size, its estimated uncached tokens, tenant, priority or a header (`match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A binding that holds its workers to labels (`match.labels`) | **[partly]** | [below](#what-is-missing-part-by-part) |
-| A session id issued by the engine (`issue_session_id`) | **[built]** | [below](#what-is-missing-part-by-part) |
+| A session id issued by the engine (`issue_session_id`) | **[built]** | |
 | `canary` | **[partly]** | [below](#what-is-missing-part-by-part) |
 | An `admission` switched on | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A request that names its profile (`override: allowed`) | **[partly]** | [below](#what-is-missing-part-by-part) |
@@ -138,7 +140,7 @@ The record writer and its tests are 3,354 more.
   A side that its binding's sessions rule or its picker's assignment places reads no word of the first decision: a keyed pair nobody can take, whose key the rule leaves to the rotation, takes that list's turn.
   A side that its binding's canary picks by another picker reads no word of the first decision either, nor does one that another pair binding of its model picks by another picker.
   A pair nobody can take takes that list's turn there, whichever profile decides it.
-  A ruled single request of a model whose first binding states a fact of the request (section 3.1) is not held to its rule's workers ahead of its decision either: 600 such requests go 0, 400 and 200 over three workers with the first refused
+  A ruled single request of a model whose first binding states a fact of the request (section 3.1) is not held to its rule's workers ahead of its decision either, a fault that stands: 600 such requests go 0, 400 and 200 over three workers with the first refused, where a document that states no such fact sends them 300 and 300
 
 - `cache_aware` on that engine: a single request whose maker names its entry by token ids (`RequestMaker::token_key`) can be decided in the host's token tree, where the host lends it, the model has no index of cache events and the profile reads sent prefixes and names the holders' rows, as the preset does: the record's first two faults do not reach it.
   A single request of token ids under a model whose index of cache events holds a block reads the index alone, where the table its decision takes read the index as holding one and a prefix stage of its profile reads cache events.
@@ -174,10 +176,13 @@ The record writer and its tests are 3,354 more.
   the entry declines a request held to a wire that a worker of its pair's two lists is not dialed on, places its items on the encoders dialed on a wire it states, declines a request with items where the list holds encoders and none is, and declines one that states the later decode where its decode is held to the workers that take images, or where it carries items and demands vision or a way of processing its references: a decode asked again takes no items
 
 - The host contract of section 8.2 (`place`, `Placement`): `Placement` is built, with its call for a pair's decode decided again, and `place` for a single request, for a pair and for an encode request, with the route's rule and the decision made again, three decisions a call at most, and the later decisions of a single request, of a pair and of an encode request held to the workers the route's rule takes;
-  an encode request's header for a target holds its pair, but under a binding whose decode side alone reads it for a request with an item or a decode held to images (section 8.2)
+  an encode request's header for a target holds its pair, but under a binding whose decode side alone reads it for a request with an item or a decode held to images, which is shed under `target-worker` for the decode's side (section 8.2);
+  a controller's served decision reads no number for an encode request's frame (section 8.2)
 
 - The gateway as a host: section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a realtime session's set-up, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals);
-  every classic test of the gateway with the engine on (the bar's fourth point) is not met yet
+  every classic test of the gateway with the engine on (the bar's fourth point) is not met yet;
+  it hands the engine no worker lists by model yet (section 8.1's step 4);
+  on the gRPC encode stage three parts are planned: the gateway's whole rule at the first ask of a request that names its worker, the class rule's read of a decode, which ends the stage's second ask, and one fleet that differs from classic still, an encoder over its thresholds beside one under them (section 9)
 
 - The controller: service, election, replication, document apply and roll back: a session restores a gateway's single leases and its pairs' sides from the pages behind its hello, and the reference link lists both;
   a session restores the pins those pages list too, and the reference link lists them, for at least the 32,768 keys it sent last and 65,536 at the most;
@@ -190,7 +195,9 @@ The record writer and its tests are 3,354 more.
 - The controller finding its own workers: a found gRPC worker's channel is clear text, so the start's client identity and its private CAs reach found HTTP workers alone
 
 - A gateway under a controller: behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, refuses one with a shadow outside the `single` phase as its start does, and asks the controller for a single request's worker on the regular HTTP router, a realtime session's set-up among them, and on the gRPC routes, a retry and a request held to one runtime and transport among them, for a pair's two on the HTTP pair router and on the gRPC routes, and for an encode request on the gRPC encode stage unless it carries an item and names its worker, the gRPC pair and the encode request at a first attempt and at a retry, held to one runtime and transport or to none, for a pair's later decode on both pair routes, and for an encode request's later decode on the gRPC encode stage;
-  an encode request with an item that names its worker, and a pair or an encode request whose held workers the controller reads by two numbers, are decided by the gateway's own engine (section 11)
+  an encode request with an item that names its worker, and a pair or an encode request whose held workers the controller reads by two numbers, are decided by the gateway's own engine (section 11);
+  the gateway presents no certificate of its own to the controller (section 11);
+  the gateway judges no followed worker overloaded, so a binding's `overload.enabled` has no reader there (section 11)
 
 - User stages in WebAssembly and over gRPC: a document names a plugin of either kind that its host loaded in code (section 12);
   no stock program takes a list of plugins
@@ -276,4 +283,4 @@ Change 2 is a series, each behind the one before.
 One more change ran beside them: the types both engines share moved out of the old engine's file and the store's lease file into the kept engine's modules, with no behaviour change (section 5.7).
 
 Behind them, in the crate: `random` and `round_robin` details of the short path; pairs and encode requests over worker lists; the hash ring a host lends (decision 3).
-Waiting for a decision: new recorders (2), the controller's parts (10), shadow and explain on the kept engine (7).
+Waiting for a decision: new recorders (2), round robin's order across deciding threads (14), the workers a session's first request reads (15).

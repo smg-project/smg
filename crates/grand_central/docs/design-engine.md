@@ -463,7 +463,7 @@ pub struct Trace {
 ```
 
 `Queue` (the request waits) is answered by the engine over worker lists under an admission in `enforce`, where its host holds requests ([the admission step](admission.md)).
-No built-in stage issues one **[partly]**.
+No built-in stage issues one.
 
 A pair's refusal names the side it is for (`Shed::side`): the role the gateway's own pair selection names in the same refusal, for which a host answers.
 It is the prefill side where the prefill's picker declined, and where the prefills stand at their admission limit.
@@ -754,7 +754,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Where the draw is not asked, the decision runs whole over the same facts, under the same binding.
    A request no binding takes is built and declined as before.
 4. **The binding.**
-   The first binding in document order whose model pattern and phase match gives the plan and the profile.
+   The first binding in document order that takes the request gives the plan and the profile: its model pattern and phase match, and every fact of the request that its `match` states holds.
    No match is a refusal, `PolicyDeclined`, naming `binding`.
 
 5. **Short answers for a routing key.**

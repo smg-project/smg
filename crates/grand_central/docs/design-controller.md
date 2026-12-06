@@ -131,7 +131,7 @@ The answers come in a pair's order, and a request with a key takes its encoders'
 
 A decode asked again names its lease and states no items.
 A frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan, are answered `Busy`.
-By the contract the gateway decides such a request locally (`crates/grand_central/contracts/grand_central.proto`) **[planned]**: the gateway's two pair routes ask for a pair's later decode, and its gRPC encode stage for an encode request and for that request's later decode.
+By the contract the gateway decides such a request locally (`crates/grand_central/contracts/grand_central.proto`) **[built]**: the gateway's two pair routes ask for a pair's later decode, and its gRPC encode stage for an encode request and for that request's later decode.
 No gateway asks for an encode request with an item that names its worker, yet.
 
 The crate's own client states the items.
@@ -218,7 +218,8 @@ The crate's placing call makes it over a link (section 11), and such a handle ma
 
 - **The order is the controller's list.**
   The number counts in the order the workers registered with the controller (10.2), and a gateway's own process counts in the order of its own list.
-  It ends when a gateway under a controller follows the controller's list and keeps its order (section 11) **[planned]**.
+  It ends when a gateway under a controller follows the controller's list and keeps its order (section 11) **[partly]**.
+  Such a gateway follows the list, and nothing holds its own list to the controller's order yet.
 
 - **A named prefill at its admission limit is not waited for.**
   A gateway's own process can wait for it (section 8.2).
@@ -304,7 +305,7 @@ The membership log tells the data once more:
 |---|---|---|
 | the worker record | the store's table of records (`store/memory.rs`) | the code that keeps the objects, among its reads: a record's status where a leader's log tells it, and a first copy, for the status the log told of each record; and the store itself, for its published copy and the membership log's event |
 | the worker object | the worker-crate registry | the health checker, the follower of cache events, a decision, and a watcher's, a standby's and an operator's first copy |
-| the remainder: 20 of the 26 facts and one bit of a twenty-first, with the record's id and revision | beside each worker object (`worker_host/remainder.rs`) | a decision, for the record's id, whether the worker takes images, its wire modes and from where it is reached. A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too, and for a record that states no descriptor the pairing facts its worker object derives of its labels. They read the prepared-input contract of the worker object alone. What the worker states for a request's hard demands is lent with the list, and a frame that states a demand is held to it. The follower of cache events asks here whether a worker's events are indexed: its signals stand here and its models on the object (`worker_host/kv_feed.rs:182`, through `Objects::row_of`) |
+| the remainder: 20 of the 26 facts and one bit of a twenty-first, with the record's id and revision | beside each worker object (`worker_host/remainder.rs`) | a decision, for the record's id, whether the worker takes images, its wire modes and from where it is reached. A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too, and for a record that states no descriptor the pairing facts its worker object derives of its labels. They read the prepared-input contract of the worker object alone. What the worker states for a request's hard demands is lent with the list, and a frame that states a demand is held to it. The follower of cache events asks here whether a worker's events are indexed: its signals stand here and its models on the object (`stream_of` in `worker_host/kv_feed.rs`, through `Objects::row_of`) |
 | the published copy: of a record its id alone, in a controller's list of the members and in a gateway's vetoes; with them the generation and the clock | the store | a decision, for its gateway's vetoes and to test its pick against the list of members; every other loader reads the generation; no row of a record stands in it and no request is decided over it. A pick's booking reads no copy: the lease's file asks the code that keeps the objects for the worker's count, and keeps the handle it is answered |
 | the membership log's event | `service/replication/log.rs` | a watcher behind its first copy; a standby |
 
@@ -475,8 +476,9 @@ Four steps, each small:
    The store's own machine for a health outcome is deleted **[built]**.
    A decision reads the object's status, as a single request's does on main.
 
-4. The table of records is taken apart in removals.
+4. The table of records is taken apart in removals **[partly]**.
    The second copy of the facts, the two conversions between a record and an object, and the task that follows the table are deleted.
+   The road the cases read the table by is not removed yet.
    The removals come in this order.
 
    First the store's log of its changes **[built]**, then a cut's read back **[built]** and the store's own write entries **[built]**.
