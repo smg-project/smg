@@ -2,5 +2,11 @@
 //!
 //! Compiled only when the opt-in `gateway-api` Cargo feature is enabled.
 
+pub mod config;
 pub mod listeners;
 pub mod service_proxy;
+
+pub use config::{
+    GatewayApiArgs, GatewayApiConfig, GatewayRef, DEFAULT_GATEWAY_CLASS_NAME,
+    DEFAULT_GATEWAY_CONTROLLER_NAME, DEFAULT_LEASE_NAME_PREFIX,
+};
