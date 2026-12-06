@@ -157,7 +157,7 @@ The `least-cost` weight is at most 1e15.
 | `queue_timeout_ms` | integer | 1 to 3599999 | Unset; required with a load limit | The longest a held request waits. |
 | `queue_size` | integer | 1 to 65535 | Unset; required with a load limit | The most requests the admission holds at one time: in one gateway, or at a controller for all its gateways. |
 | `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Unset; required with a load limit | The range a refusal's retry hint is drawn from, in seconds. |
-| `bands` | list of entries | At most 4; only with a load limit | `[]` | What a range of the held bands states of its own tickets. |
+| `bands` | list of entries | At most 4; only with a load limit | `[]` | What a range of the held bands states of its own tickets, and the room it reserves. |
 | `share` | number | Above 0, at most 1 | `1` | The part of a load limit's room and a rate limit's budget one host may use. |
 | `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
@@ -181,8 +181,9 @@ Every other load limit refuses it.
 | `priority` | map of `min` and `max` | Inside the admission's `priority`; no band in two entries | Required | The entry's bands. |
 | `queue_size` | integer | 1 to the admission's `queue_size` | The admission's | The most tickets of the entry's bands at one time, beside the admission's own cap over every band. |
 | `queue_timeout_ms` | integer | 1 to 3599999 | The admission's | The longest a held request of the entry's bands waits. |
+| `reserved_share` | number | 0 to under 1; an admission's shares sum under 1; above 0 only where a held band lies under the entry | `0` | The share of every load limit's ceiling that the bands under the entry leave free. |
 
-A band that no entry names reads the admission's own `queue_size` and `queue_timeout_ms`.
+A band that no entry names reads the admission's own `queue_size` and `queue_timeout_ms`, and reserves nothing.
 
 ### `admissions.<name>.rate_limits[]`
 
@@ -191,9 +192,9 @@ A band that no entry names reads the admission's own `queue_size` and `queue_tim
 | `by` | string | `tenant` or `admission` | `tenant` | Whose budget the limit is. |
 | `requests_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in requests a minute. |
 | `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens of every kind together a minute. |
-| `uncached_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on and that an `epd` binding names, or a `pd-pair` binding under a controller | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |
-| `cached_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on and that an `epd` binding names, or a `pd-pair` binding under a controller | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
-| `output_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on and that an `epd` binding names, or a `pd-pair` binding under a controller | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
+| `uncached_tokens_per_minute` | integer | 1 to 4294967295; refused under a controller in an admission that is on and that a `pd-pair` or an `epd` binding names | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |
+| `cached_tokens_per_minute` | integer | 1 to 4294967295; refused under a controller in an admission that is on and that a `pd-pair` or an `epd` binding names | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
+| `output_tokens_per_minute` | integer | 1 to 4294967295; refused under a controller in an admission that is on and that a `pd-pair` or an `epd` binding names | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
 
 ## `tenants.<id>`

@@ -68,12 +68,12 @@ use super::{
     },
     floor::Floors,
     gateways::{Gateways, Presence, Refused, SessionPlace},
-    generations::{
-        Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
-    },
     hello_pages::{self, Asserted, KeysRead, Pages, Pinned},
     lifecycle::{self, OwnFailed},
     membership::MembershipCalls,
+    policy::generations::{
+        Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
+    },
     principal::{self, Layer, Principal},
     replication::{Batches, Replication},
     session,

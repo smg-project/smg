@@ -329,9 +329,38 @@ pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<Reporte
         return None;
     }
 
+    parse_route_usage(route, &body_usage(body)?)
+}
+
+/// The counts of the `usage` object of a whole JSON answer: `None` for a
+/// body that is not JSON, and for a `usage` that is absent, `null` or not
+/// an object. The rest of the answer is scanned past, not built.
+pub(crate) fn body_usage(body: &[u8]) -> Option<UsageCounts> {
     let raw_usage = serde_json::from_slice::<UsageOnly<'_>>(body).ok()?.usage?;
-    let usage = read_usage(raw_usage.get()).ok()??;
-    parse_route_usage(route, &usage)
+    read_usage(raw_usage.get()).ok()?
+}
+
+/// How many entries a `/generate` answer holds and the sums of their
+/// `meta_info.prompt_tokens` and `meta_info.completion_tokens`.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct GenerateCounts {
+    pub(crate) entries: u64,
+    pub(crate) prompt_tokens: u64,
+    pub(crate) completion_tokens: u64,
+}
+
+/// The counts of a whole `/generate` answer: one entry, or a non-empty
+/// array of them, each reporting both counts of its `meta_info` as `u32`s.
+/// `None` for a body that is not JSON and for an answer of any other shape.
+/// The body is read whole and as a `serde_json::Value` reads it, but no
+/// tree is built: the text of an entry is scanned past.
+pub(crate) fn generate_counts(body: &[u8]) -> Option<GenerateCounts> {
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let GenerateAnswer(counts) = whole::<GenerateAnswer>()
+        .deserialize(&mut deserializer)
+        .ok()?;
+    deserializer.end().ok()?;
+    counts
 }
 
 fn parse_route_usage(route: &str, usage: &UsageCounts) -> Option<ReportedUsage> {
@@ -378,20 +407,23 @@ fn parse_messages_usage(usage: &UsageCounts) -> Option<ReportedUsage> {
 }
 
 /// Reads the counts of a usage value from its text: `None` where the value
-/// is not an object. Every value is read whole and checked as a
-/// `serde_json::Value` checks it, so the text a `Value` refuses is refused,
-/// but no tree is built. The one exception: an object whose first key is the
-/// private raw-value token of `serde_json` reads here as a plain object.
+/// is not an object. Every value is read whole and as a `serde_json::Value`
+/// reads it, so the text a `Value` refuses is refused, but no tree is built.
 fn read_usage(text: &str) -> serde_json::Result<Option<UsageCounts>> {
+    read_text::<Usage>(text).map(|Usage(counts)| counts)
+}
+
+/// Reads a JSON text whole, as `T` takes it.
+fn read_text<T: Take>(text: &str) -> serde_json::Result<T> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    let Usage(counts) = whole::<Usage>().deserialize(&mut deserializer)?;
+    let value = whole::<T>().deserialize(&mut deserializer)?;
     deserializer.end()?;
-    Ok(counts)
+    Ok(value)
 }
 
 /// One count of a usage object, as `serde_json::Value::as_u64` reads it.
 #[derive(Debug, Clone, Copy, Default)]
-enum Count {
+pub(crate) enum Count {
     /// The key is absent or its value is `null`.
     #[default]
     Missing,
@@ -403,16 +435,21 @@ enum Count {
 
 impl Count {
     /// A count the usage must state.
-    fn required(self) -> Option<u64> {
+    pub(crate) fn required(self) -> Option<u64> {
         match self {
             Self::Number(count) => Some(count),
             Self::Missing | Self::Invalid => None,
         }
     }
 
+    /// A count the usage must state, where a `u32` holds it.
+    pub(crate) fn as_u32(self) -> Option<u32> {
+        u32::try_from(self.required()?).ok()
+    }
+
     /// A count the usage may leave out or state as `null`: any other value
     /// voids the read.
-    fn optional(self) -> Option<Option<u64>> {
+    pub(crate) fn optional(self) -> Option<Option<u64>> {
         match self {
             Self::Missing => Some(None),
             Self::Number(count) => Some(Some(count)),
@@ -424,20 +461,26 @@ impl Count {
 /// The counts of a usage object the routes read. A repeated key keeps its
 /// last value, as in a `serde_json::Value`.
 #[derive(Debug, Default)]
-struct UsageCounts {
-    prompt_tokens: Count,
-    completion_tokens: Count,
+pub(crate) struct UsageCounts {
+    pub(crate) prompt_tokens: Count,
+    pub(crate) completion_tokens: Count,
     /// The `cached_tokens` of `prompt_tokens_details`.
     prompt_cached: Count,
-    input_tokens: Count,
-    output_tokens: Count,
+    pub(crate) input_tokens: Count,
+    pub(crate) output_tokens: Count,
     /// The `cached_tokens` of `input_tokens_details`.
     input_cached: Count,
-    cache_read_input_tokens: Count,
-    cache_creation_input_tokens: Count,
+    pub(crate) cache_read_input_tokens: Count,
+    pub(crate) cache_creation_input_tokens: Count,
+    /// The totals of an Interactions usage.
+    pub(crate) total_input_tokens: Count,
+    pub(crate) total_output_tokens: Count,
+    pub(crate) total_thought_tokens: Count,
+    pub(crate) total_tool_use_tokens: Count,
 }
 
-/// A key of a usage object or of its details.
+/// A key of a usage object or of its details, or of an entry of a
+/// `/generate` answer or of its `meta_info`.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum UsageKey {
@@ -450,6 +493,16 @@ enum UsageKey {
     CacheReadInputTokens,
     CacheCreationInputTokens,
     CachedTokens,
+    TotalInputTokens,
+    TotalOutputTokens,
+    TotalThoughtTokens,
+    TotalToolUseTokens,
+    MetaInfo,
+    /// The key `serde_json` (its `raw_value` feature) reads an object by,
+    /// where it comes first, as the JSON text of its one value: a `Value`
+    /// parses `{"$serde_json::private::RawValue": "[1, 2]"}` as `[1, 2]`.
+    #[serde(rename = "$serde_json::private::RawValue")]
+    RawValue,
     #[serde(other)]
     Other,
 }
@@ -467,11 +520,15 @@ trait Take: Sized {
         Self::OTHER
     }
 
-    fn object<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
-        while map
-            .next_entry_seed(whole::<Skip>(), whole::<Skip>())?
-            .is_some()
-        {}
+    fn object<'de, A: MapAccess<'de>>(mut keys: Keys<A>) -> Result<Self, A::Error> {
+        while keys.next()?.is_some() {
+            keys.skip()?;
+        }
+        Ok(Self::OTHER)
+    }
+
+    fn array<'de, A: SeqAccess<'de>>(mut items: A) -> Result<Self, A::Error> {
+        while items.next_element_seed(whole::<Skip>())?.is_some() {}
         Ok(Self::OTHER)
     }
 }
@@ -506,14 +563,12 @@ impl Take for Details {
         Self(Count::Missing)
     }
 
-    fn object<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+    fn object<'de, A: MapAccess<'de>>(mut keys: Keys<A>) -> Result<Self, A::Error> {
         let mut cached = Count::Missing;
-        while let Some(key) = map.next_key::<UsageKey>()? {
+        while let Some(key) = keys.next()? {
             match key {
-                UsageKey::CachedTokens => cached = map.next_value_seed(whole())?,
-                _ => {
-                    map.next_value_seed(whole::<Skip>())?;
-                }
+                UsageKey::CachedTokens => cached = keys.value()?,
+                _ => keys.skip()?,
             }
         }
         Ok(Self(cached))
@@ -526,34 +581,156 @@ struct Usage(Option<UsageCounts>);
 impl Take for Usage {
     const OTHER: Self = Self(None);
 
-    fn object<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+    fn object<'de, A: MapAccess<'de>>(mut keys: Keys<A>) -> Result<Self, A::Error> {
         let mut counts = UsageCounts::default();
-        while let Some(key) = map.next_key::<UsageKey>()? {
+        while let Some(key) = keys.next()? {
             match key {
-                UsageKey::PromptTokens => counts.prompt_tokens = map.next_value_seed(whole())?,
-                UsageKey::CompletionTokens => {
-                    counts.completion_tokens = map.next_value_seed(whole())?;
-                }
+                UsageKey::PromptTokens => counts.prompt_tokens = keys.value()?,
+                UsageKey::CompletionTokens => counts.completion_tokens = keys.value()?,
                 UsageKey::PromptTokensDetails => {
-                    counts.prompt_cached = map.next_value_seed(whole::<Details>())?.0;
+                    counts.prompt_cached = keys.value::<Details>()?.0;
                 }
-                UsageKey::InputTokens => counts.input_tokens = map.next_value_seed(whole())?,
-                UsageKey::OutputTokens => counts.output_tokens = map.next_value_seed(whole())?,
-                UsageKey::InputTokensDetails => {
-                    counts.input_cached = map.next_value_seed(whole::<Details>())?.0;
-                }
-                UsageKey::CacheReadInputTokens => {
-                    counts.cache_read_input_tokens = map.next_value_seed(whole())?;
-                }
+                UsageKey::InputTokens => counts.input_tokens = keys.value()?,
+                UsageKey::OutputTokens => counts.output_tokens = keys.value()?,
+                UsageKey::InputTokensDetails => counts.input_cached = keys.value::<Details>()?.0,
+                UsageKey::CacheReadInputTokens => counts.cache_read_input_tokens = keys.value()?,
                 UsageKey::CacheCreationInputTokens => {
-                    counts.cache_creation_input_tokens = map.next_value_seed(whole())?;
+                    counts.cache_creation_input_tokens = keys.value()?;
                 }
-                UsageKey::CachedTokens | UsageKey::Other => {
-                    map.next_value_seed(whole::<Skip>())?;
-                }
+                UsageKey::TotalInputTokens => counts.total_input_tokens = keys.value()?,
+                UsageKey::TotalOutputTokens => counts.total_output_tokens = keys.value()?,
+                UsageKey::TotalThoughtTokens => counts.total_thought_tokens = keys.value()?,
+                UsageKey::TotalToolUseTokens => counts.total_tool_use_tokens = keys.value()?,
+                UsageKey::CachedTokens
+                | UsageKey::MetaInfo
+                | UsageKey::RawValue
+                | UsageKey::Other => keys.skip()?,
             }
         }
         Ok(Self(Some(counts)))
+    }
+}
+
+/// A `/generate` answer: its counts where it is one entry or a non-empty
+/// array of entries that each report both counts.
+struct GenerateAnswer(Option<GenerateCounts>);
+
+impl Take for GenerateAnswer {
+    const OTHER: Self = Self(None);
+
+    fn object<'de, A: MapAccess<'de>>(keys: Keys<A>) -> Result<Self, A::Error> {
+        let Entry(counts) = Entry::object(keys)?;
+        Ok(Self(
+            counts.map(|counts| GenerateCounts::default().add(counts)),
+        ))
+    }
+
+    fn array<'de, A: SeqAccess<'de>>(mut items: A) -> Result<Self, A::Error> {
+        let mut sums = Some(GenerateCounts::default());
+        while let Some(Entry(counts)) = items.next_element_seed(whole())? {
+            sums = sums.zip(counts).map(|(sums, counts)| sums.add(counts));
+        }
+        Ok(Self(sums.filter(|sums| sums.entries > 0)))
+    }
+}
+
+impl GenerateCounts {
+    /// These counts with one entry more, of `prompt` and `completion`.
+    fn add(self, (prompt, completion): (u32, u32)) -> Self {
+        Self {
+            entries: self.entries + 1,
+            prompt_tokens: self.prompt_tokens + u64::from(prompt),
+            completion_tokens: self.completion_tokens + u64::from(completion),
+        }
+    }
+}
+
+/// An entry of a `/generate` answer: the counts of its `meta_info`.
+struct Entry(Option<(u32, u32)>);
+
+impl Take for Entry {
+    const OTHER: Self = Self(None);
+
+    fn object<'de, A: MapAccess<'de>>(mut keys: Keys<A>) -> Result<Self, A::Error> {
+        let mut counts = None;
+        while let Some(key) = keys.next()? {
+            match key {
+                UsageKey::MetaInfo => counts = keys.value::<MetaInfo>()?.0,
+                _ => keys.skip()?,
+            }
+        }
+        Ok(Self(counts))
+    }
+}
+
+/// The `meta_info` of a `/generate` entry: its `prompt_tokens` and
+/// `completion_tokens` where both are `u32`s.
+struct MetaInfo(Option<(u32, u32)>);
+
+impl Take for MetaInfo {
+    const OTHER: Self = Self(None);
+
+    fn object<'de, A: MapAccess<'de>>(mut keys: Keys<A>) -> Result<Self, A::Error> {
+        let (mut prompt, mut completion) = (Count::Missing, Count::Missing);
+        while let Some(key) = keys.next()? {
+            match key {
+                UsageKey::PromptTokens => prompt = keys.value()?,
+                UsageKey::CompletionTokens => completion = keys.value()?,
+                _ => keys.skip()?,
+            }
+        }
+        Ok(Self(prompt.as_u32().zip(completion.as_u32())))
+    }
+}
+
+/// The keys of an object a usage read takes apart, the first one already
+/// read: the visitor reads it first to see whether it is
+/// [`UsageKey::RawValue`].
+struct Keys<A> {
+    first: Option<UsageKey>,
+    map: A,
+}
+
+impl<'de, A: MapAccess<'de>> Keys<A> {
+    fn next(&mut self) -> Result<Option<UsageKey>, A::Error> {
+        match self.first.take() {
+            Some(key) => Ok(Some(key)),
+            None => self.map.next_key(),
+        }
+    }
+
+    /// The value of the key last read, as `T` takes it.
+    fn value<T: Take>(&mut self) -> Result<T, A::Error> {
+        self.map.next_value_seed(whole())
+    }
+
+    /// Walks the value of the key last read to its end.
+    fn skip(&mut self) -> Result<(), A::Error> {
+        self.value::<Skip>().map(|Skip| ())
+    }
+}
+
+/// The value of an object keyed first by [`UsageKey::RawValue`]: a string
+/// whose JSON text is read as the object.
+struct RawText<T>(PhantomData<T>);
+
+impl<'de, T: Take> DeserializeSeed<'de> for RawText<T> {
+    type Value = T;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<T: Take> Visitor<'_> for RawText<T> {
+    type Value = T;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON text")
+    }
+
+    fn visit_str<E: Error>(self, text: &str) -> Result<T, E> {
+        read_text(text).map_err(E::custom)
     }
 }
 
@@ -603,13 +780,17 @@ impl<'de, T: Take> Visitor<'de> for Whole<T> {
         Ok(T::OTHER)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
-        while seq.next_element_seed(whole::<Skip>())?.is_some() {}
-        Ok(T::OTHER)
+    fn visit_seq<A: SeqAccess<'de>>(self, items: A) -> Result<T, A::Error> {
+        T::array(items)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-        T::object(map)
+    /// An object whose first key is [`UsageKey::RawValue`] reads as the JSON
+    /// text of its value, as a `Value` reads it.
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<T, A::Error> {
+        match map.next_key()? {
+            Some(UsageKey::RawValue) => map.next_value_seed(RawText(PhantomData)),
+            first => T::object(Keys { first, map }),
+        }
     }
 }
 

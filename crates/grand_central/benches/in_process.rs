@@ -70,7 +70,12 @@
 //! place`) of a single request's cell. `--bands 1` has the admission of
 //! such a run list an entry of `bands` for the requests' band, with a cap
 //! and a longest wait of its own: each ticket then reads its entry's words
-//! and is counted under its entry. `--admission shared` names one under
+//! and is counted under its entry. `--reserve 1` has an admission that
+//! holds the requests' band list an entry of `bands` over that band, which
+//! reserves a quarter of every load limit: each request is then judged
+//! under its band's own ceiling. `--reserve 2` has that entry list the
+//! band under the requests' instead: each request then reads its level
+//! and the load limit's own ceiling. `--admission shared` names one under
 //! `count-only` at a `share` under 1 that holds their band: each request
 //! books its part as under `enforced`. `--admission shared-unheld` names
 //! that one where it holds no band of theirs. `--admission elsewhere` names
@@ -1920,6 +1925,10 @@ struct Run {
     /// of `bands` for the band of the cell's requests: the bench's
     /// `admitted` file reads it.
     bands: bool,
+    /// Where the cell's admission lists an entry of `bands` that reserves a
+    /// share of every load limit: 1 over the band of the cell's requests,
+    /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
+    reserve: u8,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -2013,6 +2022,7 @@ fn run() -> Run {
         elsewhere: false,
         elsewhere_encoders: false,
         bands: false,
+        reserve: 0,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -2103,6 +2113,14 @@ fn run() -> Run {
             "--overloaded" => run.overloaded = number() != 0,
             "--publish-ms" => run.publish_ms = number(),
             "--refused" => run.refused = pair::Refused::named(&value),
+            "--reserve" => {
+                let reserve = number();
+                assert!(
+                    reserve <= 2,
+                    "--reserve: 1 over the requests' band, 2 under"
+                );
+                run.reserve = reserve as u8;
+            }
             "--shadow" => {
                 run.shadow = match value.as_str() {
                     "twin" => Shadowed::Twin,

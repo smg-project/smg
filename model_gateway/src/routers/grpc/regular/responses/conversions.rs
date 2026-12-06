@@ -114,8 +114,27 @@ pub(super) struct FoldedInput {
     messages: Vec<ChatMessage>,
     items: usize,
     started: bool,
-    /// The fold met no image: the loop keeps nothing and converts whole.
-    whole: bool,
+    /// The fold met no image: each turn hands its messages to the request
+    /// and keeps nothing; a turn folds from the start unless the request
+    /// came back (`take_back`).
+    lent: bool,
+}
+
+impl FoldedInput {
+    /// Takes back the request the last turn sent where nothing else holds it
+    /// any more: its messages are the fold of the items that turn saw, which
+    /// nothing changes behind the `Arc`, so the next turn folds the items
+    /// behind them alone. A request still held elsewhere is left to its
+    /// holder, and the next turn folds from the start.
+    pub(super) fn take_back(&mut self, request: Arc<ChatCompletionRequest>) {
+        if !self.lent {
+            return;
+        }
+        if let Some(request) = Arc::into_inner(request) {
+            self.messages = request.messages;
+            self.started = true;
+        }
+    }
 }
 
 /// [`responses_to_chat`] for a turn of the MCP tool loop. The MCP tools the
@@ -128,11 +147,12 @@ pub(super) struct FoldedInput {
 /// and this turn folds the items behind them alone. The request holds a
 /// copy of the kept messages; an image's text is shared between the two, so
 /// it is copied once a request, not once a turn. A plain text input converts
-/// as it always did: the loop turns it into items on its first build. So does
-/// a loop whose first fold holds no image: a copy shares no other text, so
-/// the kept list would cost such a loop a copy of every appended item and
-/// its own lifetime; its first turn hands the folded messages to the request
-/// and every later turn converts whole.
+/// as it always did: the loop turns it into items on its first build. A loop
+/// whose first fold holds no image keeps no copy, since a copy shares no
+/// other text: each turn hands the folded messages to its request and takes
+/// them back behind the turn ([`FoldedInput::take_back`]); a turn whose
+/// request did not come back folds from the start, as the whole conversion
+/// does.
 pub(super) fn responses_to_chat_in_tool_loop(
     req: &ResponsesRequest,
     mcp_chat_tools: &[Tool],
@@ -141,9 +161,6 @@ pub(super) fn responses_to_chat_in_tool_loop(
     let ResponseInput::Items(items) = &req.input else {
         return responses_to_chat_with_tools(req, Some(mcp_chat_tools));
     };
-    if folded.whole {
-        return responses_to_chat_with_tools(req, Some(mcp_chat_tools));
-    }
     if !folded.started || items.len() < folded.items {
         folded.messages.clear();
         folded.items = 0;
@@ -154,8 +171,9 @@ pub(super) fn responses_to_chat_in_tool_loop(
         push_item(&mut folded.messages, item)?;
         folded.items += 1;
     }
-    if !folded.messages.iter().any(holds_image) {
-        folded.whole = true;
+    if folded.lent || !folded.messages.iter().any(holds_image) {
+        folded.lent = true;
+        folded.started = false;
         let messages = std::mem::take(&mut folded.messages);
         return chat_request_over(req, messages, Some(mcp_chat_tools));
     }
@@ -165,7 +183,7 @@ pub(super) fn responses_to_chat_in_tool_loop(
 /// Whether a folded message holds an image, the part whose text a copy of
 /// the message shares. An image part of a user message alone counts: a loop
 /// whose first fold holds another media part, or an image in a message of
-/// another role, converts whole.
+/// another role, lends its messages as a loop with no image does.
 fn holds_image(message: &ChatMessage) -> bool {
     matches!(
         message,

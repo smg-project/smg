@@ -237,8 +237,10 @@ async fn a_decision_whose_budget_ended_while_it_was_made_leaves_as_busy_and_is_c
 /// list unproven, and its fleet registered behind the take.
 fn unproven(steps: impl IntoIterator<Item = Step>) -> Bed {
     let journaled = journaled_at(&LeasePlace::Process, 0, 2);
-    // The election's report tells the store a take ahead of its term.
-    journaled.0.lead_taken(Instant::now());
+    // The election's report tells the store a take ahead of its term,
+    // then the opening of its lead.
+    journaled.0.lead_taken();
+    journaled.0.lead_opened(Instant::now());
     bed_over(journaled, Some(preset("random", 1)), true, (2, 8), steps)
 }
 
@@ -306,7 +308,7 @@ async fn a_lead_that_ends_under_the_hold_keeps_the_word_across_the_next_take() {
     let tick = bed.elector.tick(bed.script.taken).expect("the take");
     assert_eq!(tick, TickOutcome::Acquired { term: 2 });
     // The election's report tells the store each take, then its term.
-    bed.store.lead_taken(bed.script.taken);
+    bed.store.lead_taken();
     bed.store.set_term(2);
     let answer = bed.ask(frame(2, 1)).await;
     assert_eq!((busy(&answer), answer.term), (Reason::Unspecified, 2));

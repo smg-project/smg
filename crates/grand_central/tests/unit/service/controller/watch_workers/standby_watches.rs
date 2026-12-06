@@ -364,7 +364,7 @@ async fn a_standbys_held_watch_is_told_to_start_again_at_its_own_replicas_take()
         standby.elector.tick(Instant::now()).expect("a tick"),
         TickOutcome::Acquired { term: 2 }
     );
-    standby.store.lead_taken(clock());
+    standby.store.lead_taken();
     standby.store.set_term(2);
     standby.lag.forget();
     standby.role.send_replace(Some(2));
@@ -403,8 +403,11 @@ async fn a_standby_that_takes_the_lead_over_no_row_holds_its_held_watch_on() {
         standby.elector.tick(Instant::now()).expect("a tick"),
         TickOutcome::Acquired { term: 2 }
     );
-    standby.store.lead_taken(clock());
+    // The take's own step opens the lead: the list's bound counts from
+    // there.
+    standby.store.lead_taken();
     standby.store.set_term(2);
+    standby.store.lead_opened(clock());
     standby.lag.forget();
     standby.role.send_replace(Some(2));
     parks(&mut stream, Waker::noop());

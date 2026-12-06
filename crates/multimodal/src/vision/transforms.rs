@@ -10,7 +10,7 @@ use fast_image_resize::{
     IntoImageView, PixelType, ResizeAlg, ResizeOptions, Resizer,
 };
 use image::{imageops::FilterType, DynamicImage, GenericImageView, Rgb, RgbImage};
-use ndarray::{s, Array3, Array4};
+use ndarray::{s, Array3, Array4, Axis};
 
 use super::{
     execution::{scope as parallel_scope, task_count},
@@ -3671,8 +3671,21 @@ fn pil_resample_horizontal<const C: usize>(
     kernel: &FixedKernel,
     buffers: Buffers,
 ) -> Vec<u8> {
+    let mut out = buffers.output(rows * out_w * C);
+    pil_resample_horizontal_into::<C>(src, rows, in_w, out_w, kernel, &mut out);
+    out
+}
+
+/// [`pil_resample_horizontal`] written into `out`, `rows * out_w * C` bytes.
+fn pil_resample_horizontal_into<const C: usize>(
+    src: &[u8],
+    rows: usize,
+    in_w: usize,
+    out_w: usize,
+    kernel: &FixedKernel,
+    out: &mut [u8],
+) {
     let row_out = out_w * C;
-    let mut out = buffers.output(rows * row_out);
     let pass = &WidthPass::new::<C>(kernel);
     let tasks = par_threads(out.len(), rows);
     if tasks <= 1 {
@@ -3682,14 +3695,14 @@ fn pil_resample_horizontal<const C: usize>(
             in_w,
             out_w,
             0,
-            &mut out,
+            out,
             &mut BandScratch::default(),
         );
-        return out;
+        return;
     }
     let band_rows = rows.div_ceil(tasks);
     parallel_scope(|scope| {
-        let mut rest = out.as_mut_slice();
+        let mut rest = out;
         let mut y0 = 0;
         while y0 < rows {
             let n = band_rows.min(rows - y0);
@@ -3710,7 +3723,6 @@ fn pil_resample_horizontal<const C: usize>(
             y0 += n;
         }
     });
-    out
 }
 
 /// `src` (rows of `width` interleaved pixels of `C` channels) resampled along
@@ -3723,17 +3735,29 @@ fn pil_resample_vertical<const C: usize>(
     kernel: &FixedKernel,
     buffers: Buffers,
 ) -> Vec<u8> {
+    let mut out = buffers.output(out_h * width * C);
+    pil_resample_vertical_into::<C>(src, out_h, width, kernel, &mut out);
+    out
+}
+
+/// [`pil_resample_vertical`] written into `out`, `out_h * width * C` bytes.
+fn pil_resample_vertical_into<const C: usize>(
+    src: &[u8],
+    out_h: usize,
+    width: usize,
+    kernel: &FixedKernel,
+    out: &mut [u8],
+) {
     let row_len = width * C;
-    let mut out = buffers.output(out_h * row_len);
     let pass = HeightPass::new();
     let tasks = par_threads(out.len(), out_h);
     if tasks <= 1 {
-        pass.rows(src, 0, kernel, row_len, 0, &mut out);
-        return out;
+        pass.rows(src, 0, kernel, row_len, 0, out);
+        return;
     }
     let band_rows = out_h.div_ceil(tasks);
     parallel_scope(|scope| {
-        let mut rest = out.as_mut_slice();
+        let mut rest = out;
         let mut y0 = 0;
         while y0 < out_h {
             let n = band_rows.min(out_h - y0);
@@ -3744,7 +3768,6 @@ fn pil_resample_vertical<const C: usize>(
             y0 += n;
         }
     });
-    out
 }
 
 /// Bytes of width-pass rows a band of the height pass reads at a time when
@@ -3862,8 +3885,31 @@ fn pil_resample_both<const C: usize>(
     band_bytes: usize,
     buffers: Buffers,
 ) -> Vec<u8> {
+    let mut out = buffers.output(out_h * out_w * C);
+    pil_resample_both_into::<C>(
+        src,
+        (in_w, in_h),
+        (out_w, out_h),
+        (width, height),
+        band_bytes,
+        buffers,
+        &mut out,
+    );
+    out
+}
+
+/// [`pil_resample_both`] written into `out`, `out_h * out_w * C` bytes; the
+/// band buffers are `buffers`'.
+fn pil_resample_both_into<const C: usize>(
+    src: &[u8],
+    (in_w, in_h): (usize, usize),
+    (out_w, out_h): (usize, usize),
+    (width, height): (&FixedKernel, &FixedKernel),
+    band_bytes: usize,
+    buffers: Buffers,
+    out: &mut [u8],
+) {
     let row_len = out_w * C;
-    let mut out = buffers.output(out_h * row_len);
     let passes = &BandedPasses::<C> {
         src,
         in_w,
@@ -3878,12 +3924,12 @@ fn pil_resample_both<const C: usize>(
     };
     let tasks = par_threads(out.len(), out_h);
     if tasks <= 1 {
-        passes.rows(0, &mut out);
-        return out;
+        passes.rows(0, out);
+        return;
     }
     let band_rows = out_h.div_ceil(tasks);
     parallel_scope(|scope| {
-        let mut rest = out.as_mut_slice();
+        let mut rest = out;
         let mut y0 = 0;
         while y0 < out_h {
             let n = band_rows.min(out_h - y0);
@@ -3894,7 +3940,6 @@ fn pil_resample_both<const C: usize>(
             y0 += n;
         }
     });
-    out
 }
 
 /// Pillow-exact BICUBIC resize (RGB8), matching
@@ -4111,21 +4156,25 @@ pub fn resize_bilinear_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> Dyna
     )
 }
 
-/// [`resize_bilinear_pil`] with the result and the passes' band buffers
-/// taken from the crate's pool, for a caller that offers the image back to
-/// the pool once it has read it.
-pub(crate) fn resize_bilinear_pil_pooled(
+/// [`resize_bilinear_pil`]'s bytes written into `out` (`out_w * out_h * 3`
+/// bytes, every one of them written) in place of a buffer of their own, for
+/// a caller that lays the image inside a larger buffer; the passes' band
+/// buffers are taken from the crate's pool.
+pub(crate) fn resize_bilinear_pil_pooled_into(
     image: &DynamicImage,
     out_w: u32,
     out_h: u32,
-) -> DynamicImage {
-    resize_pil_image(
-        image,
-        out_w,
-        out_h,
-        PilResizeFilter::Bilinear,
+    out: &mut [u8],
+) {
+    let (in_w, in_h, rgb) = rgb_bytes(image);
+    resize_pil_bytes_into::<3>(
+        &rgb,
+        (in_w as u32, in_h as u32),
+        (out_w, out_h),
+        (PilResizeFilter::Bilinear, KernelQuantization::Pillow),
         Buffers::Pooled,
-    )
+        out,
+    );
 }
 
 /// `data` (`in_w` x `in_h` interleaved pixels of `C` channels) resampled to
@@ -4152,9 +4201,44 @@ fn resize_pil_bytes_in<const C: usize>(
     data: &[u8],
     (in_w, in_h): (u32, u32),
     (out_w, out_h): (u32, u32),
-    (filter, quantization): (PilResizeFilter, KernelQuantization),
+    kernel: (PilResizeFilter, KernelQuantization),
     buffers: Buffers,
 ) -> Vec<u8> {
+    let len = out_w as usize * out_h as usize * C;
+    if len == 0 {
+        // A zero-sized target has no pixels; the band resamplers would panic
+        // on a zero chunk size. The fallible entry points
+        // (`resize_bicubic_pil_rgb`, `pad_to_size_pil_rgb`) reject it up
+        // front; the infallible ones are only called with planned, non-zero
+        // sizes.
+        return Vec::new();
+    }
+    if (in_w, in_h) == (out_w, out_h) {
+        return data.to_vec();
+    }
+    let mut out = buffers.output(len);
+    resize_pil_bytes_into::<C>(
+        data,
+        (in_w, in_h),
+        (out_w, out_h),
+        kernel,
+        buffers,
+        &mut out,
+    );
+    out
+}
+
+/// [`resize_pil_bytes_in`] written into `out` (`out_w * out_h * C` bytes,
+/// every one of them written) in place of a buffer of its own; the passes'
+/// band buffers are taken from `buffers`.
+fn resize_pil_bytes_into<const C: usize>(
+    data: &[u8],
+    (in_w, in_h): (u32, u32),
+    (out_w, out_h): (u32, u32),
+    (filter, quantization): (PilResizeFilter, KernelQuantization),
+    buffers: Buffers,
+    out: &mut [u8],
+) {
     const {
         assert!(
             C == 1 || C == 3 || C == 4,
@@ -4162,33 +4246,29 @@ fn resize_pil_bytes_in<const C: usize>(
         );
     }
     let (in_w, in_h, out_w, out_h) = (in_w as usize, in_h as usize, out_w as usize, out_h as usize);
-    if out_w == 0 || out_h == 0 {
-        // A zero-sized target has no pixels; the band resamplers would panic
-        // on a zero chunk size. The fallible entry points
-        // (`resize_bicubic_pil_rgb`, `pad_to_size_pil_rgb`) reject it up
-        // front; the infallible ones are only called with planned, non-zero
-        // sizes.
-        Vec::new()
+    debug_assert_eq!(out.len(), out_w * out_h * C);
+    if out.is_empty() {
+        // A zero-sized target has no pixels to write.
     } else if in_w == out_w && in_h == out_h {
-        data.to_vec()
+        out.copy_from_slice(data);
     } else if in_w == out_w {
         let kernel = FixedKernel::new(in_h, out_h, filter, quantization);
-        pil_resample_vertical::<C>(data, out_h, in_w, &kernel, buffers)
+        pil_resample_vertical_into::<C>(data, out_h, in_w, &kernel, out);
     } else if in_h == out_h {
         let kernel = FixedKernel::new(in_w, out_w, filter, quantization);
-        pil_resample_horizontal::<C>(data, in_h, in_w, out_w, &kernel, buffers)
+        pil_resample_horizontal_into::<C>(data, in_h, in_w, out_w, &kernel, out);
     } else {
         let width = FixedKernel::new(in_w, out_w, filter, quantization);
         let height = FixedKernel::new(in_h, out_h, filter, quantization);
-        pil_resample_both::<C>(
+        pil_resample_both_into::<C>(
             data,
             (in_w, in_h),
             (out_w, out_h),
-            &width,
-            &height,
+            (&width, &height),
             PIL_BAND_BYTES,
             buffers,
-        )
+            out,
+        );
     }
 }
 
@@ -4571,6 +4651,27 @@ pub(crate) fn resize_bicubic_torch_aa(
     out_w: u32,
     out_h: u32,
 ) -> DynamicImage {
+    resize_bicubic_torch_aa_in(image, out_w, out_h, Buffers::Fresh)
+}
+
+/// [`resize_bicubic_torch_aa`] with the result and the passes' band buffers
+/// taken from the crate's pool on x86-64, for a caller that offers the image
+/// back to the pool once it has read it.
+pub(crate) fn resize_bicubic_torch_aa_pooled(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+) -> DynamicImage {
+    resize_bicubic_torch_aa_in(image, out_w, out_h, Buffers::Pooled)
+}
+
+/// [`resize_bicubic_torch_aa`] with its buffers from `buffers`.
+fn resize_bicubic_torch_aa_in(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    buffers: Buffers,
+) -> DynamicImage {
     let (in_w, in_h, data) = rgb_bytes(image);
     let output = resize_torch_uint8_rgb(
         &data,
@@ -4579,7 +4680,7 @@ pub(crate) fn resize_bicubic_torch_aa(
         out_w,
         out_h,
         PilResizeFilter::Bicubic,
-        Buffers::Fresh,
+        buffers,
     );
     #[expect(
         clippy::expect_used,
@@ -5125,6 +5226,8 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     // summed and never copied out. A value still adds its own taps in the
     // order above, so no bit moves.
     const BAND: usize = 8;
+    // The pixels of the band filled together: 8 KiB of it.
+    const BAND_TILE: usize = 64;
     // The height pass reads a source row only while the taps of an output
     // row cover it, and an output row's taps never start or end before those
     // of the row above. So the width pass keeps a window of `kept` rows, the
@@ -5157,12 +5260,27 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     let (mut written, mut in_strip) = (0, 0);
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
         let dst = &mut rows[(index * BAND % kept) * out_w * 3..][..src.len() / in_w * out_w];
+        // The band is filled `BAND_TILE` pixels at a time, every row of them
+        // before the next pixels. The rows of a pixel lie side by side, so a
+        // row filled across the whole width writes one value a cache line,
+        // and on a wide image the band has left the first cache level before
+        // the next row comes back to the same lines.
+        for first in (0..in_w).step_by(BAND_TILE) {
+            let tile = first..(first + BAND_TILE).min(in_w);
+            for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                let (pixels, _) = src.as_chunks::<3>();
+                let nexts = pixels.get(first + 1..).unwrap_or_default();
+                for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
+                    .iter_mut()
+                    .zip(&pixels[tile.clone()])
+                    .zip(nexts)
+                {
+                    values[row] = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                }
+            }
+        }
         for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
             let (pixels, _) = src.as_chunks::<3>();
-            let nexts = pixels.get(1..).unwrap_or_default();
-            for ((values, &[r, g, b]), &[next, _, _]) in band.iter_mut().zip(pixels).zip(nexts) {
-                values[row] = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
-            }
             if let (Some(values), Some(&[r, g, b])) = (band.get_mut(in_w - 1), pixels.last()) {
                 values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
             }
@@ -5565,9 +5683,15 @@ pub(crate) fn pad_to_size_pil_rgb(
 
 /// Stack multiple [C, H, W] tensors into [B, C, H, W].
 ///
-/// All tensors must have the same shape.
-pub(crate) fn stack_batch(tensors: &[Array3<f32>]) -> Result<Array4<f32>> {
-    TransformError::if_empty(tensors)?;
+/// All tensors must have the same shape. One tensor in standard layout is the
+/// batch as it stands: a move, with no copy.
+pub(crate) fn stack_batch(mut tensors: Vec<Array3<f32>>) -> Result<Array4<f32>> {
+    TransformError::if_empty(&tensors)?;
+    if tensors.len() == 1 && tensors[0].is_standard_layout() {
+        if let Some(tensor) = tensors.pop() {
+            return Ok(tensor.insert_axis(Axis(0)));
+        }
+    }
 
     let shape = tensors[0].shape();
     let (c, h, w) = (shape[0], shape[1], shape[2]);
@@ -5586,7 +5710,7 @@ pub(crate) fn stack_batch(tensors: &[Array3<f32>]) -> Result<Array4<f32>> {
     // once; a zeroed batch assigned tensor by tensor paid the allocator's page
     // faults for a zero fill the copies then overwrote.
     let mut data = Vec::with_capacity(tensors.len() * c * h * w);
-    for tensor in tensors {
+    for tensor in &tensors {
         match tensor.as_slice() {
             Some(values) => data.extend_from_slice(values),
             None => data.extend(tensor.iter()),
@@ -5700,7 +5824,7 @@ fn torch_cubic_passes(
     // a row are exact chunks, each zipped with an axis of its own length.
     let mut out = scratch::take_f32_for_whole_write(channels * out_h * out_w);
     for (channel, plane) in out.chunks_exact_mut(out_h * out_w).enumerate() {
-        let source = tensor.index_axis(ndarray::Axis(0), channel);
+        let source = tensor.index_axis(Axis(0), channel);
         for ((rows, row_weights), out_row) in y_axis.iter().zip(plane.chunks_exact_mut(out_w)) {
             for ((columns, column_weights), value) in x_axis.iter().zip(out_row.iter_mut()) {
                 let along_rows =
@@ -7822,7 +7946,7 @@ mod tests {
         let t1 = Array3::<f32>::zeros((3, 10, 10));
         let t2 = Array3::<f32>::ones((3, 10, 10));
 
-        let batch = stack_batch(&[t1, t2]).unwrap();
+        let batch = stack_batch(vec![t1, t2]).unwrap();
 
         assert_eq!(batch.shape(), &[2, 3, 10, 10]);
     }
@@ -7840,7 +7964,7 @@ mod tests {
         assert!(third.as_slice().is_none());
         let tensors = [first, second, third];
 
-        let batch = stack_batch(&tensors).unwrap();
+        let batch = stack_batch(tensors.to_vec()).unwrap();
 
         // The zeroed form: a zero batch with every tensor assigned.
         let mut expected = Array4::<f32>::zeros((3, 3, 4, 5));
@@ -7852,8 +7976,28 @@ mod tests {
 
     #[test]
     fn test_stack_batch_empty() {
-        let result = stack_batch(&[]);
+        let result = stack_batch(Vec::new());
         assert!(matches!(result, Err(TransformError::EmptyBatch)));
+    }
+
+    #[test]
+    fn one_tensor_in_standard_layout_is_its_own_batch() {
+        let tensor =
+            Array3::<f32>::from_shape_fn((3, 4, 5), |(c, y, x)| (c * 100 + y * 10 + x) as f32);
+        let (storage, expected) = (tensor.as_ptr(), tensor.clone().insert_axis(Axis(0)));
+
+        let batch = stack_batch(vec![tensor]).unwrap();
+
+        assert_eq!(batch, expected);
+        assert_eq!(batch.as_ptr(), storage, "the tensor is moved, not copied");
+
+        // One tensor in another layout is copied into the standard one.
+        let reversed =
+            Array3::<f32>::from_shape_fn((5, 4, 3), |(x, y, c)| (c * 1000 + y * 10 + x) as f32)
+                .reversed_axes();
+        let batch = stack_batch(vec![reversed.clone()]).unwrap();
+        assert!(batch.is_standard_layout());
+        assert_eq!(batch, reversed.insert_axis(Axis(0)));
     }
 
     #[test]
@@ -8396,6 +8540,12 @@ mod tests {
             (4, 8),
             (7, 5),
             (9, 16),
+            // The band is filled 64 pixels at a time: a last group of one
+            // pixel, two whole groups, and three groups over two whole bands
+            // and a short one.
+            (65, 9),
+            (128, 3),
+            (131, 17),
         ] {
             let data: Vec<u8> = (0..width * height * 3)
                 .map(|i| u8::try_from(i * 89 % 256).unwrap())

@@ -720,7 +720,11 @@ What the table says beyond the others:
   `--parser symphony`, and the registry picks this one for the v13 groups.
 
 What the table leaves open: whether every engine takes a tag whose `end` is empty (xgrammar's
-structural tag allows it; the Symphony e2e lane says so for the engines it runs).
+structural tag allows it; the Symphony e2e lane says so for the engines it runs). An argument
+string that holds `[TOOL_CALLS]` ends the first call there: the table enters a call at that marker
+wherever it stands, so the call's arguments stop at it and their rest is read as content, where the
+reference keeps the string whole (one case of Mistral Large 4's native set; the fixture test lists
+it).
 
 ## Mistral, the list (`mistral`)
 
@@ -1280,7 +1284,9 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   holds it, on the commentary channel or the analysis channel, and the name runs to the next space
   or marker, so a name with a dash or a dot is read whole.
 - **Everything between two messages is framing.** The headers, `<|start|>assistant` and a channel
-  the table does not name are dropped; the body of an unnamed channel is content.
+  the table does not name are dropped; the body of an unnamed channel is content. The table names
+  `analysis` and `commentary` by their prefix, so a channel whose name begins with either and runs
+  on (`analysisX`) is read as that channel: its body is the thought.
 - **A preamble and the model's own tools are the thought.** A commentary message with no recipient,
   a message to `python`, `browser` or `container` on any channel, and an analysis or commentary
   message to any other recipient that is no function read as reasoning, as the gateway's former

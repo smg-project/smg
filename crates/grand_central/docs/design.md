@@ -18,7 +18,7 @@ Every part has one of three marks:
 
 - **[planned]**: not on main.
 
-Section 14 collects the marks in one table.
+Section 14 holds a table of the crate's parts, each with its mark and what it is missing.
 Section 15 lists the decisions that are open, each with its options, their cost and one recommendation.
 Section 16 is the order of work.
 
@@ -62,6 +62,7 @@ The same engine is meant to run in two places:
 | Engine in the gateway | the engine, inside the gateway | the gateway, in the same structures as classic | **[partly]** |
 | Engine in a controller | the controller | the controller | **[partly]** |
 
+Section 14 says what each of the two modes marked **[partly]** is missing.
 On main the gateway calls the engine behind an option that is off by default (section 9).
 It once called the engine through an earlier integration.
 That integration was taken out first (stage 0 of section 16), so that the crate could be finished before the gateway depended on it.
@@ -140,9 +141,9 @@ It does not depend on the gateway.
 
 Moved to [`design-status.md`](design-status.md#the-crate-today-by-size).
 
-## 3. The policy document **[built]**
+## 3. The policy document **[partly]**
 
-Moved to [`design-document.md`](design-document.md#3-the-policy-document-built).
+Moved to [`design-document.md`](design-document.md#3-the-policy-document-partly).
 
 ## 4. The data the engine reads
 

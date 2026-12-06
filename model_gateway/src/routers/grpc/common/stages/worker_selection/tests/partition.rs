@@ -354,6 +354,7 @@ async fn a_pd_pair_needs_a_prefill_with_the_encoder_and_the_fields() {
         pipeline: PipelinePin::Any,
         refs_stripped_decode: false,
         hints: false,
+        detail: false,
     };
     let (status, code) = refusal_code(stage.pd_selection_failure(model_id, failure, media)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -418,6 +419,7 @@ fn an_epd_pair_needs_a_decode_with_vision_and_the_fields() {
         pipeline: PipelinePin::Any,
         refs_stripped_decode: false,
         hints: false,
+        detail: false,
     };
     let Ok((_, _, decode, _)) = pick(refs, false) else {
         panic!("the pair that lists the salt takes the request");

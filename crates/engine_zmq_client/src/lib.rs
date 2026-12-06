@@ -50,5 +50,5 @@ pub use load_signal::LoadSignal;
 pub use startup::{EngineLiveness, StartupBudget};
 pub use transport::{
     check_engine_layouts, connect_handshake, ConnectedEngine, EngineCount, EngineId,
-    ENGINE_CORE_DEAD_SENTINEL,
+    HandshakeConfig, ENGINE_CORE_DEAD_SENTINEL,
 };

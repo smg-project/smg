@@ -51,7 +51,6 @@ mod frame_loads;
 mod frame_request;
 mod gateway_places;
 mod gateways;
-mod generations;
 mod hello_pages;
 #[cfg(test)]
 #[path = "../../../tests/unit/service/controller/kv_feed/mod.rs"]
@@ -60,6 +59,7 @@ mod lease_words;
 mod lifecycle;
 mod membership;
 pub(crate) mod metrics;
+mod policy;
 mod principal;
 pub(crate) mod readiness;
 mod replication;
@@ -67,7 +67,6 @@ mod run;
 mod service;
 mod session;
 mod snapshot;
-mod spec_file;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 mod standby;
 pub(crate) mod tls;
@@ -105,10 +104,10 @@ pub use self::{
 };
 use self::{
     election::ElectionObservation,
+    policy::spec_file::SpecFile,
     principal::Layer,
     readiness::Phase,
     service::{Service, Shared},
-    spec_file::SpecFile,
     spec_store::SpecStore,
     standby::{Lag, LagWriter, Standby},
 };

@@ -34,9 +34,13 @@
 //! and nothing else (no medium, group or spec fields), one per radix node
 //! (here: per contiguous run of blocks a request completed); a `BlockRemoved`
 //! carries one node's hashes (here: one per evicted block); the batch's third
-//! slot (`attn_dp_rank`) is nil; the publisher starts with an
-//! `AllBlocksCleared` batch, as the scheduler does; replay replies are
-//! `[routing…, seq, payload]` and `[routing…, END, b""]`.
+//! slot (`attn_dp_rank`) names the rank of a ZMQ rank past rank 0 or of one
+//! of several ZMQ ranks of the process, as SGLang names it under attention
+//! DP, and is nil otherwise (a gRPC worker; a ZMQ rank 0 alone in its
+//! process, also as rank 0 of a group split over processes, which the
+//! process cannot tell from an engine of one rank); the publisher starts
+//! with an `AllBlocksCleared` batch, as the scheduler does; replay replies
+//! are `[routing…, seq, payload]` and `[routing…, END, b""]`.
 
 use std::{cmp::Ordering, collections::VecDeque};
 
@@ -80,10 +84,15 @@ pub(crate) struct KvZmqConfig {
     pub(crate) replay: bool,
     pub(crate) topic: String,
     pub(crate) buffer_steps: usize,
-    /// The rank written into the vLLM wire's `data_parallel_rank` slot (a
-    /// gRPC worker is rank 0, a ZMQ rank is the engine index it advertises);
-    /// the SGLang wire writes a nil `attn_dp_rank` whatever the value.
-    pub(crate) dp_rank: i32,
+    /// The rank a ZMQ rank advertises (its engine index) where its process
+    /// shows an engine of several ranks (a rank past rank 0, or one of
+    /// several ZMQ ranks of the process); `None` otherwise: a gRPC worker,
+    /// and a ZMQ rank 0 alone in its process, also as rank 0 of a group split
+    /// over processes, which the process cannot tell from an engine of one
+    /// rank. The vLLM wire's `data_parallel_rank` slot carries it, 0 for
+    /// `None`; the SGLang wire's `attn_dp_rank` slot carries it, nil for
+    /// `None`.
+    pub(crate) dp_rank: Option<i32>,
     pub(crate) wire: Wire,
 }
 
@@ -197,12 +206,12 @@ struct Publisher {
     ahead: Option<(Vec<u8>, bool)>,
     buffer: VecDeque<(u64, Vec<u8>)>,
     buffer_steps: usize,
-    dp_rank: i32,
+    dp_rank: Option<i32>,
     wire: Wire,
 }
 
 impl Publisher {
-    fn new(topic: Vec<u8>, buffer_steps: usize, dp_rank: i32, wire: Wire) -> Self {
+    fn new(topic: Vec<u8>, buffer_steps: usize, dp_rank: Option<i32>, wire: Wire) -> Self {
         Self {
             topic,
             seq: 0,
@@ -363,11 +372,12 @@ fn startup_cleared() -> common::KvEventBatch {
 }
 
 /// The engine's `EventBatch` for a proto batch: `[ts, events, rank]`, the
-/// rank being `data_parallel_rank` on the vLLM wire and a nil `attn_dp_rank`
-/// on SGLang's, written straight into the payload as MessagePack.
+/// rank being `data_parallel_rank` on the vLLM wire (0 for `None`, an engine
+/// of one rank) and `attn_dp_rank` on SGLang's (nil for `None`), written
+/// straight into the payload as MessagePack.
 pub fn encode_batch(
     batch: &common::KvEventBatch,
-    dp_rank: i32,
+    dp_rank: Option<i32>,
     wire: Wire,
     spans: &[(usize, Vec<u32>)],
 ) -> Vec<u8> {
@@ -433,9 +443,10 @@ pub fn encode_batch(
             (None, _) => {}
         }
     }
-    match wire {
-        Wire::Vllm => msgpack::int(&mut buf, i64::from(dp_rank)),
-        Wire::Sglang => msgpack::nil(&mut buf),
+    match (wire, dp_rank) {
+        (Wire::Vllm, rank) => msgpack::int(&mut buf, i64::from(rank.unwrap_or(0))),
+        (Wire::Sglang, Some(rank)) => msgpack::int(&mut buf, i64::from(rank)),
+        (Wire::Sglang, None) => msgpack::nil(&mut buf),
     }
     buf
 }
@@ -756,7 +767,7 @@ mod tests {
 
     #[test]
     fn encodes_vllm_event_batches_field_for_field() {
-        let payload = encode_batch(&sample_batch(), 3, Wire::Vllm, &[]);
+        let payload = encode_batch(&sample_batch(), Some(3), Wire::Vllm, &[]);
         let value = rmpv::decode::read_value(&mut payload.as_slice()).expect("msgpack");
         let Value::Array(batch) = value else {
             panic!("batch is array-like");
@@ -765,7 +776,7 @@ mod tests {
         assert!(batch[0].as_f64().is_some_and(|ts| ts > 1.7e9));
         let mut stamped = sample_batch();
         stamped.timestamp = 1_700_000_000.25;
-        let again = encode_batch(&stamped, 3, Wire::Vllm, &[]);
+        let again = encode_batch(&stamped, Some(3), Wire::Vllm, &[]);
         let Value::Array(again) = rmpv::decode::read_value(&mut again.as_slice()).expect("msgpack")
         else {
             panic!("array");
@@ -844,7 +855,7 @@ mod tests {
             _ => panic!("the sample batch starts with a store"),
         };
         let span: Vec<u32> = (100..124).collect();
-        let payload = encode_batch(&batch, 0, Wire::Vllm, &[(0, span.clone())]);
+        let payload = encode_batch(&batch, None, Wire::Vllm, &[(0, span.clone())]);
         let Value::Array(root) =
             rmpv::decode::read_value(&mut payload.as_slice()).expect("msgpack")
         else {
@@ -899,10 +910,10 @@ mod tests {
                 .map(|t| t.as_u64().expect("token"))
                 .collect()
         };
-        let plain = encode_batch(&batch, 0, Wire::Vllm, &[]);
+        let plain = encode_batch(&batch, None, Wire::Vllm, &[]);
         let spanned = encode_batch(
             &batch,
-            0,
+            None,
             Wire::Vllm,
             &[(2, vec![200, 201]), (4, vec![400])],
         );
@@ -910,7 +921,7 @@ mod tests {
         assert_eq!(tokens(&spanned, 4), [400]);
         let unordered = encode_batch(
             &batch,
-            0,
+            None,
             Wire::Vllm,
             &[(4, vec![400]), (2, vec![200, 201])],
         );
@@ -936,7 +947,7 @@ mod tests {
         if let Some(common::kv_cache_event::Data::Removed(removed)) = &mut batch.events[1].data {
             removed.group_idx = Some(2);
         }
-        let payload = encode_batch(&batch, 0, Wire::Vllm, &[]);
+        let payload = encode_batch(&batch, None, Wire::Vllm, &[]);
         let Value::Array(root) =
             rmpv::decode::read_value(&mut payload.as_slice()).expect("msgpack")
         else {
@@ -962,8 +973,13 @@ mod tests {
 
     #[test]
     fn the_relay_normalizes_the_payload_back_into_the_proto() {
-        let payload = encode_batch(&sample_batch(), 0, Wire::Vllm, &[]);
+        let payload = encode_batch(&sample_batch(), None, Wire::Vllm, &[]);
         let wire: WireBatch = rmp_serde::from_slice(&payload).expect("the relay decodes it");
+        assert_eq!(
+            wire.dp_rank,
+            Some(0),
+            "the vLLM wire writes rank 0 for `None`"
+        );
         let mut event_id = 0;
         let relayed = Normalizer::new().normalize_batch(wire, 7, &mut event_id);
         assert_eq!(relayed.sequence_number, 7);
@@ -1032,7 +1048,7 @@ mod tests {
             }
             batch.events.push(gone);
         }
-        let payload = encode_batch(&batch, 0, Wire::Vllm, &[]);
+        let payload = encode_batch(&batch, None, Wire::Vllm, &[]);
         let wire: WireBatch = rmp_serde::from_slice(&payload).expect("the relay decodes it");
         let mut relay = Normalizer::new();
         let mut event_id = 0;
@@ -1086,7 +1102,7 @@ mod tests {
 
     #[test]
     fn replay_answers_from_the_start_sequence_and_ends_with_the_marker() {
-        let mut publisher = Publisher::new(b"kv".to_vec(), 3, 0, Wire::Vllm);
+        let mut publisher = Publisher::new(b"kv".to_vec(), 3, None, Wire::Vllm);
         for _ in 0..5 {
             let message = publisher.publish(&sample_batch(), &[]);
             assert_eq!(message.len(), 3);
@@ -1143,7 +1159,7 @@ mod tests {
     /// next one (a caught-up peer reads the end marker alone).
     #[test]
     fn replay_answers_the_kept_batches_in_order_from_any_start() {
-        let mut publisher = Publisher::new(b"kv".to_vec(), 4, 0, Wire::Vllm);
+        let mut publisher = Publisher::new(b"kv".to_vec(), 4, None, Wire::Vllm);
         let seq_of =
             |frame: &Bytes| u64::from_be_bytes(frame.as_ref().try_into().expect("8 bytes"));
         let sent: Vec<(u64, Vec<u8>)> = (0..7u8)
@@ -1223,11 +1239,11 @@ mod tests {
             times
                 .iter()
                 .zip(0..)
-                .map(|(at, seq)| (seq, encode_batch(&batch(*at), 0, Wire::Vllm, &[])))
+                .map(|(at, seq)| (seq, encode_batch(&batch(*at), None, Wire::Vllm, &[])))
                 .collect()
         }
 
-        let mut publisher = Publisher::new(b"kv".to_vec(), 8, 0, Wire::Vllm);
+        let mut publisher = Publisher::new(b"kv".to_vec(), 8, None, Wire::Vllm);
         let once = publisher.released(&item(1.0, Place::InTurn, false));
         let again = publisher.released(&item(1.0, Place::Again, false));
         assert_eq!((sent(&once), sent(&again)), (vec![0], vec![0]));
@@ -1265,7 +1281,7 @@ mod tests {
 
     #[test]
     fn sglang_wire_encodes_signed_hashes_without_group_or_spec_fields() {
-        let payload = encode_batch(&sample_batch(), 0, Wire::Sglang, &[]);
+        let payload = encode_batch(&sample_batch(), None, Wire::Sglang, &[]);
         let value = rmpv::decode::read_value(&mut payload.as_slice()).expect("msgpack");
         let Value::Array(batch) = value else {
             panic!("batch is array-like");
@@ -1297,8 +1313,52 @@ mod tests {
     }
 
     #[test]
+    fn a_zmq_rank_of_several_names_its_rank_on_the_sglang_wire() {
+        use crate::config::Config;
+
+        // The `attn_dp_rank` slot of the first batch the publisher of worker
+        // `index` sends, in a process of `grpc_count` gRPC workers and
+        // `zmq_count` ZMQ ranks.
+        let slot = |grpc_count: u16, zmq_count: u16, index: u16, rank: i32| {
+            let cfg = Config {
+                realistic: true,
+                kv_events_zmq_base_port: Some(19_000),
+                kv_events_wire: Wire::Sglang,
+                grpc_count,
+                zmq_count,
+                ..Config::default()
+            };
+            let kv = cfg.kv_zmq_for(index, rank).expect("a publisher");
+            let mut publisher =
+                Publisher::new(kv.topic.into_bytes(), kv.buffer_steps, kv.dp_rank, kv.wire);
+            let payload = publisher
+                .publish(&sample_batch(), &[])
+                .into_vec()
+                .pop()
+                .expect("the payload frame");
+            let mut bytes: &[u8] = payload.as_ref();
+            let Value::Array(batch) = rmpv::decode::read_value(&mut bytes).expect("msgpack") else {
+                panic!("batch is array-like");
+            };
+            batch[2].clone()
+        };
+        assert_eq!(slot(0, 2, 0, 0), Value::from(0), "rank 0 of two ZMQ ranks");
+        assert_eq!(slot(0, 2, 1, 1), Value::from(1), "rank 1 of two ZMQ ranks");
+        assert_eq!(
+            slot(0, 1, 0, 3),
+            Value::from(3),
+            "a lone ZMQ rank past rank 0"
+        );
+        assert!(slot(0, 1, 0, 0).is_nil(), "a lone ZMQ rank 0 runs one rank");
+        assert!(
+            slot(1, 2, 0, 0).is_nil(),
+            "a gRPC worker beside them runs one rank"
+        );
+    }
+
+    #[test]
     fn the_relay_normalizes_the_sglang_payload_too() {
-        let payload = encode_batch(&sample_batch(), 0, Wire::Sglang, &[]);
+        let payload = encode_batch(&sample_batch(), None, Wire::Sglang, &[]);
         let wire: WireBatch = rmp_serde::from_slice(&payload).expect("the relay decodes it");
         assert_eq!(wire.dp_rank, None);
         let mut event_id = 0;
@@ -1327,7 +1387,7 @@ mod tests {
 
     #[test]
     fn sglang_replay_frames_carry_no_topic() {
-        let mut publisher = Publisher::new(b"kv".to_vec(), 10, 0, Wire::Sglang);
+        let mut publisher = Publisher::new(b"kv".to_vec(), 10, None, Wire::Sglang);
         publisher.publish(&startup_cleared(), &[]);
         publisher.publish(&sample_batch(), &[]);
         let mut request = ZmqMessage::from(b"peer".to_vec());
@@ -1369,7 +1429,7 @@ mod tests {
             replay: true,
             topic: String::new(),
             buffer_steps: 100,
-            dp_rank: 0,
+            dp_rank: None,
             wire: Wire::Sglang,
         };
         #[expect(
@@ -1440,7 +1500,7 @@ mod tests {
             replay: true,
             topic: "kv".to_string(),
             buffer_steps: 100,
-            dp_rank: 0,
+            dp_rank: None,
             wire: Wire::Vllm,
         };
         #[expect(
@@ -1636,11 +1696,11 @@ mod tests {
                 batch.timestamp = 1_764_806_400.25;
             }
             for wire in [Wire::Vllm, Wire::Sglang] {
-                for rank in [0, 3, 300, -1] {
+                for rank in [None, Some(0), Some(3), Some(300), Some(-1)] {
                     assert_eq!(
                         encode_batch(&batch, rank, wire, &spans),
                         value_form::encode(&batch, rank, wire, &spans),
-                        "{wire:?} rank {rank} spans {}",
+                        "{wire:?} rank {rank:?} spans {}",
                         spans.len()
                     );
                 }
@@ -1654,11 +1714,11 @@ mod tests {
         use super::*;
 
         /// The engine's `EventBatch` for a proto batch: `[ts, events, rank]`, the
-        /// rank being `data_parallel_rank` on the vLLM wire and a nil `attn_dp_rank`
-        /// on SGLang's.
+        /// rank being `data_parallel_rank` on the vLLM wire (0 for `None`) and
+        /// `attn_dp_rank` on SGLang's (nil for `None`).
         pub(super) fn encode(
             batch: &common::KvEventBatch,
-            dp_rank: i32,
+            dp_rank: Option<i32>,
             wire: Wire,
             spans: &[(usize, Vec<u32>)],
         ) -> Vec<u8> {
@@ -1701,9 +1761,10 @@ mod tests {
                     (None, _) => {}
                 }
             }
-            let rank = match wire {
-                Wire::Vllm => Value::from(dp_rank),
-                Wire::Sglang => Value::Nil,
+            let rank = match (wire, dp_rank) {
+                (Wire::Vllm, rank) => Value::from(rank.unwrap_or(0)),
+                (Wire::Sglang, Some(rank)) => Value::from(rank),
+                (Wire::Sglang, None) => Value::Nil,
             };
             // The batch's own creation time, as the engines' `ts`; a batch without one
             // (the startup clear) is stamped now.

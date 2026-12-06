@@ -1926,19 +1926,22 @@ impl Engine {
     /// list does). Nearly every event has nothing among its bytes and goes out as it is, without
     /// a list of its own.
     fn push_carried_out<'d>(&mut self, mut event: Event<'d>, out: &mut Events<'d>) {
+        // An event without text has no tokens to count and goes out as it came.
         let Some(text) = event_text(&mut event) else {
-            out.push(self.tokens.relabel(event));
+            out.push(event);
             return;
         };
         if text.text.is_empty() {
-            out.push(self.tokens.relabel(event));
+            self.tokens.count(text);
+            out.push(event);
             return;
         }
         let from = self.region.out;
         let to = from + text.text.len();
         self.region.out = to;
         if self.region.carried.is_empty() {
-            out.push(self.tokens.relabel(event));
+            self.tokens.count(text);
+            out.push(event);
             return;
         }
         let (within, after): (Vec<_>, Vec<_>) = std::mem::take(&mut self.region.carried)
@@ -1946,7 +1949,8 @@ impl Engine {
             .partition(|(at, _)| *at <= to);
         self.region.carried = after;
         if within.is_empty() {
-            out.push(self.tokens.relabel(event));
+            self.tokens.count(text);
+            out.push(event);
             return;
         }
         let bytes = std::mem::take(&mut text.text);

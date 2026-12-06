@@ -3,7 +3,7 @@
 This page is for an operator who runs one SMG gateway today and wants Grand Central to choose its workers.
 It covers the three flags, what runs when you write no spec, and what changes when you supply one.
 Here Grand Central runs *in process*: inside the gateway's own program.
-Remote mode, where gateways ask a standalone service, has [its own page](service.md).
+Remote mode, where gateways ask a standalone service, has [its own page](run-as-a-service.md).
 
 ## What your flags already mean
 
@@ -15,6 +15,7 @@ The gateway prints that spec with `--print-policy-spec`, and starts nothing:
 ```
 
 The commands on this page run the debug build that [the try-it page](try-it.md#before-you-start) makes.
+For production, install the gateway by one of the ways that [the repository's README](../../../README.md#quick-start) lists: an image, a Helm chart, `pip install smg` or `cargo install smg`.
 
 The same line with other `--policy` values prints these profiles:
 
@@ -50,8 +51,9 @@ The start then refuses `--policy-spec`: a spec runs under `on` alone.
 `--print-policy-spec` needs neither `--grand-central on` nor `--host` and `--port`.
 The command line refuses it together with `--policy-spec`.
 
-A gateway that only forwards to an outside provider (`--backend openai`, `anthropic` or `gemini`) starts no Grand Central even with `on`, and says so in one log line.
-Beside `--policy-spec`, such a gateway refuses to start.
+A gateway that only forwards to an outside provider (`--backend openai`, `anthropic` or `gemini`, without `--enable-igw`) starts no Grand Central even with `on`, and says so in one log line.
+Add `--policy-spec`, and such a gateway refuses to start: no routing policy places its requests, so the spec would go unused.
+`--enable-igw` turns on IGW (Inference Gateway) mode, the gateway's mode for several models.
 
 ## Turn it on with no spec
 
@@ -60,6 +62,7 @@ The gateway builds the spec those flags mean, the same one `--print-policy-spec`
 Grand Central then places the gateway's requests.
 
 With no spec file, a worker's `policy` label still names the policy of its model's *single* requests, those that one worker answers alone, as with the built-in policies.
+A worker's *labels* are the `key=value` pairs that it registers with: the body of a `POST /workers` call carries them as a JSON object, `"labels": {"policy": "round_robin"}`.
 
 ## Turn it on with your own spec
 
@@ -98,6 +101,25 @@ Some facts about the file:
 - Once the gateway has taken the spec, one log line says `Grand Central decides in process, by the policy spec policy.yaml`.
 - Under `--enable-igw`, or a discovery flag that turns IGW mode on, the start prints no `Policy:` line.
 
+## Check it, restart it, turn it off
+
+Three signs show that Grand Central places the gateway's requests.
+At the start, one log line begins `Grand Central decides in process`.
+While the gateway runs, `/policy/explain/{id}` answers each caller it admits with a record, or with a 404 whose code is not `GRAND_CENTRAL_OFF`.
+[Reading a decision](#reading-a-decision) says whom the route answers.
+Under your own spec, the `policy` label of `smg_worker_selection_total` holds a profile's name.
+
+A restart reads the spec again.
+At the stop signal the gateway fails `/readiness`, and still takes new connections for five seconds by default (`--shutdown-settle-secs`), and never for more than half of `--shutdown-grace-period-secs`.
+Requests in flight then get the rest of `--shutdown-grace-period-secs` to finish: 180 seconds by default, counted from the signal.
+A request that the spec holds in a queue is refused at once: a 503 with the code `server_shutting_down`.
+
+A fleet of gateways with no controller takes a new spec one restart at a time, in any order.
+Each gateway reads its own file and decides alone, so the old spec and the new one run side by side until the last restart.
+
+To turn Grand Central off again, restart with `--grand-central off`, or without the flag.
+Take `--policy-spec` out, and put back the routing flags that the spec replaced: the built-in policies choose, as before.
+
 ## What the start refuses
 
 The gateway checks the spec before it serves a request.
@@ -107,10 +129,10 @@ It refuses to start on any of these, and names the field:
 |---|---|
 | Bindings that differ on `overload.enabled` or `overload.shed_when_all_vetoed` | One gateway builds its workers with one set of overload thresholds, and its routes read one value of `overload.shed_when_all_vetoed`. |
 | A `match.tenant` that is not of the form `auth:`, `header:`, `ip:` or `anonymous` | No request can have another form. |
-| A `header:` tenant while the trusted tenant header is off | No request has that form then. |
-| A `match.priority` range that holds none of the bands 200, 100, 0 and -100 | No request is in such a range. |
+| A `header:` tenant while the trusted tenant header is off (`--trust-tenant-header`) | No request has that form then. |
+| A `match.priority` range that holds none of the [priority bands](glossary.md#writing-a-spec) 200, 100, 0 and -100 | No request is in such a range. |
 | A spec that reads a priority band, where the gateway cannot read its priority scheduler's settings | The gateway cannot tell a request's band. |
-| An admission in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
+| An [admission](glossary.md#holding-requests) in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
 | A profile whose name begins with `audit/` | A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-audit). |
 
 The table is not the whole list.
@@ -119,7 +141,7 @@ For a field's own rules, see [the policy spec's page](policy-spec.md).
 The gateway starts with a spec that has no binding for single requests, and says so in one warning.
 It then refuses every single request: the answer is a 501 with the code `no_policy_plan_for_model`.
 A prefill-decode gateway serves a request by a *pair* of workers: one reads the prompt (prefill) and another writes the answer (decode).
-Over HTTP, the token-count request of such a gateway is a single request, and it is refused too.
+Over HTTP, the token-count request of such a gateway (`/v1/messages/count_tokens`, which counts a prompt's tokens) is a single request, and it is refused too.
 
 ## What changes for your metrics
 
@@ -165,4 +187,4 @@ A request whose body states an id of its own, on a route that reads it, is kept 
 [The try-it page](try-it.md) walks through it.
 
 With no key of any kind configured, this route answers anyone who can reach the port that serves it.
-With per-tenant keys alone (`--tenant-api-key`) and no shared key (`--api-key`), it answers nobody.
+With per-tenant keys alone (`--tenant-api-key`), no shared key (`--api-key`) and no control-plane auth (`--control-plane-api-keys` or `--jwt-issuer`), it answers nobody.

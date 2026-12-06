@@ -9,28 +9,30 @@ Work inside the crate goes on where a decision is not needed for it.
 
 All nineteen at a glance.
 An answer can be as short as the numbers with their letters.
+The last column says what of each is on main, and names the option that stands there.
+Its marks are the design's three: **[built]** is on main as described, **[partly]** is on main in part, and **[planned]** is not on main.
 
-| # | Decision | Recommended | Needed for |
-|---|---|---|---|
-| 1 | The name of a cache partition | (a) the host hands the entry already named | the host's two trees, read for `cache_aware` (both trees' entries are built) |
-| 2 | Recorders for the sheets that are missing | (a) new recorders beside classic's code, for the ring, the sticky override and `least_load`; (b) a crate test that names classic's rule, for `round_robin`, `random` and `passthrough` | proof against classic for those policies |
-| 3 | The hash ring | (a) the host lends its ring now; (b) one shared ring with the controller's switch | `consistent_hashing` and `prefix_hash` |
-| 4 | Where a placement stays during a request | (a) inside the load guard | the gateway's integration (stage 3) |
-| 5 | How the controller comes onto the one engine | (a) whole, in one switch | stage 4 |
-| 6 | No answer in time under a controller | (b) the gateway decides by itself with the same engine | stage 5 |
-| 7 | Shadow and explain | (a) built on the kept engine before the old one is deleted | stage 4 |
-| 8 | User stages in WebAssembly and over gRPC | (a) left as library code | nothing now |
-| 9 | The gateway's options | three with stage 3, the address and TLS options with stage 5 | stages 3 and 5 |
-| 10 | What the controller needs in the worker crate | one list type, and a load monitor that can be stopped; the other worker facts are kept beside the object; recommended: one set of overload thresholds for each worker | stage 4 |
-| 11 | The crate in CI and in the published set | closed inside the crate: the feature `controller` takes the engine's feature; (a) out of the published set until stage 3, and as it went (b): the crate stayed in it | CI's run of the kept engine's tests; stage 0 |
-| 12 | The last report of a worker whose load call fails | (a) the engine alone reads it, about 40 seconds at most at the default poll | rule 6, for the documents whose stages read load reports |
-| 13 | Where a capped sessions rule moves a pair's prefill pin | (a) where the pair forms | rule 6, for a pair under a sessions rule that states a cap, and for an encode request under a sessions rule |
-| 14 | Round robin's order across deciding threads | recorded, the answer is open: (b) every pick takes one step of the counter | rule 6, for `round_robin` where several threads decide |
-| 15 | The workers a session's first request reads | recorded, the answer is open: (a) the workers its turn asks about | rule 6, for a sessions rule that leaves a new key to round robin |
-| 16 | `least_load`'s count of a request that is never sent | decided: (a) the engine counts a send at its dispatch; turned for a pair's decode alone: (b) it is counted where its side is issued | rule 6, for `least_load` where a route refuses a request behind its selection |
-| 17 | The pick among workers that tie at the fewest requests | decided: (a) the engine draws among them | rule 6, for `prefix_hash` where it places a request by load |
-| 18 | The workers a tree decision reads over a large list | decided: (a) the engine reads a draw of 16 and the workers its host names | rule 6, for `cache_aware` in a tree over more than 32 workers, with its `kv-pressure` gate off |
-| 19 | A worker whose card states a context window of 0 | decided: (a) a window of 0 states none, and such a card gives its worker's row no window | rule 6, for a found worker whose card states 0 itself |
+| # | Decision | Recommended | Needed for | On main |
+|---|---|---|---|---|
+| 1 | The name of a cache partition | (a) the host hands the entry already named | the host's two trees, read for `cache_aware` (both trees' entries are built) | (a) **[built]** |
+| 2 | Recorders for the sheets that are missing | (a) new recorders beside classic's code, for the ring, the sticky override and `least_load`; (b) a crate test that names classic's rule, for `round_robin`, `random` and `passthrough` | proof against classic for those policies | (a) **[partly]**: recorders for the sticky override and for `round_robin`'s turns |
+| 3 | The hash ring | (a) the host lends its ring now; (b) one shared ring with the controller's switch | `consistent_hashing` and `prefix_hash` | (a) **[built]**; (b) **[planned]** |
+| 4 | Where a placement stays during a request | (a) inside the load guard | the gateway's integration (stage 3) | (a) **[built]** |
+| 5 | How the controller comes onto the one engine | (a) whole, in one switch | stage 4 | **[partly]**: in steps, a single request first, then a pair and an encode request |
+| 6 | No answer in time under a controller | (b) the gateway decides by itself with the same engine | stage 5 | (b) **[built]** |
+| 7 | Shadow and explain | (a) built on the kept engine before the old one is deleted | stage 4 | (a) **[partly]** |
+| 8 | User stages in WebAssembly and over gRPC | (a) left as library code | nothing now | (b) **[partly]**: the `plugins` block, through a plugin its host loaded; a stock program's own list of plugins **[planned]** |
+| 9 | The gateway's options | three with stage 3, the address and TLS options with stage 5 | stages 3 and 5 | **[partly]**: the first three, the address and the root's file; a client certificate and its key **[planned]** |
+| 10 | What the controller needs in the worker crate | one list type, and a load monitor that can be stopped; the other worker facts are kept beside the object; recommended: one set of overload thresholds for each worker | stage 4 | **[built]** |
+| 11 | The crate in CI and in the published set | closed inside the crate: the feature `controller` takes the engine's feature; (a) out of the published set until stage 3, and as it went (b): the crate stayed in it | CI's run of the kept engine's tests; stage 0 | **[built]**: `controller` takes the engine's feature, and (b) for the published set |
+| 12 | The last report of a worker whose load call fails | (a) the engine alone reads it, about 40 seconds at most at the default poll | rule 6, for the documents whose stages read load reports | (a) **[built]** |
+| 13 | Where a capped sessions rule moves a pair's prefill pin | (a) where the pair forms | rule 6, for a pair under a sessions rule that states a cap, and for an encode request under a sessions rule | (a) **[built]** |
+| 14 | Round robin's order across deciding threads | recorded, the answer is open: (b) every pick takes one step of the counter | rule 6, for `round_robin` where several threads decide | (b) **[built]** |
+| 15 | The workers a session's first request reads | recorded, the answer is open: (a) the workers its turn asks about | rule 6, for a sessions rule that leaves a new key to round robin | (a) **[built]** |
+| 16 | `least_load`'s count of a request that is never sent | decided: (a) the engine counts a send at its dispatch; turned for a pair's decode alone: (b) it is counted where its side is issued | rule 6, for `least_load` where a route refuses a request behind its selection | (a) **[built]**; (b) **[built]** for a pair's decode |
+| 17 | The pick among workers that tie at the fewest requests | decided: (a) the engine draws among them | rule 6, for `prefix_hash` where it places a request by load | (a) **[built]** |
+| 18 | The workers a tree decision reads over a large list | decided: (a) the engine reads a draw of 16 and the workers its host names | rule 6, for `cache_aware` in a tree over more than 32 workers, with its `kv-pressure` gate off | (a) **[built]** |
+| 19 | A worker whose card states a context window of 0 | decided: (a) a window of 0 states none, and such a card gives its worker's row no window | rule 6, for a found worker whose card states 0 itself | (a) **[built]** |
 
 ### Decision 1: the name of a cache partition
 

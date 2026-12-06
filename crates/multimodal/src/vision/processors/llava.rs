@@ -531,9 +531,6 @@ impl VisionPreProcessor for LlavaProcessor {
             .map(|img| self.process_one_image(img))
             .collect::<Result<_, _>>()?;
 
-        // Stack into batch
-        let encoder_input = stack_batch(&tensors)?;
-
         // Each image counts the patch grid of the tensor it became.
         let feature_token_counts: Vec<usize> = tensors
             .iter()
@@ -542,6 +539,9 @@ impl VisionPreProcessor for LlavaProcessor {
                 self.grid_tokens(width as u32, height as u32)
             })
             .collect();
+
+        // Stack into batch: one image is its batch, with no copy.
+        let encoder_input = stack_batch(tensors)?;
 
         Ok(PreprocessedEncoderInputs::new(
             encoder_input,

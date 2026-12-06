@@ -1,13 +1,13 @@
 # Try it in five minutes
 
-You start two fake model servers and one gateway, and send a request.
-Then you read back why the gateway chose the server it did.
+You start two fake model servers and one gateway, the program that receives each request and sends it to a server.
+Then you send a request, and read back why the gateway chose the server it did.
 Last, you change one rule and watch the choice change.
 
 Grand Central is the part of the SMG gateway that chooses a worker for each request.
 A *worker* is one model server that can answer requests.
 On this page Grand Central runs *in process*: inside the gateway's own program.
-It can also run as a standalone service that many gateways ask; that is remote mode, and [Run the service](service.md) covers it.
+It can also run as a standalone service that many gateways ask; that is remote mode, and [Run Grand Central as a service](run-as-a-service.md) covers it.
 
 ## Before you start
 
@@ -109,7 +109,7 @@ error: the argument '--policy <POLICY>' cannot be used with '--policy-spec <FILE
 ```
 
 Do not add the two Grand Central flags to the print line of step 2 either: it fails the same way, and its `> policy.yaml` leaves the file empty.
-The spec replaces the routing flags, so `--policy` must leave the line.
+The spec replaces [the routing flags](run-in-the-gateway.md#turn-it-on-with-your-own-spec), so `--policy` must leave the line.
 In the third terminal, start the gateway with this line:
 
 ```sh
@@ -234,6 +234,7 @@ The profile keeps its old name, `round_robin`, only to keep the edit small.
 Restart: press Ctrl-C, then run the working line of step 4 again.
 The old gateway takes five seconds to stop, by its default for `--shutdown-settle-secs`, and holds its port until then.
 A restart empties the kept decisions: an id from before it answers 404 with `"No decision of that request id is in the ring"`.
+The *ring* is the gateway's store of kept decisions: an older one leaves as new ones arrive.
 
 Send six requests with two keys in turn, and print each decision on one line:
 

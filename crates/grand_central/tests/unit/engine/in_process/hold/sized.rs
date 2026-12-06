@@ -888,6 +888,60 @@ async fn a_ticket_keeps_the_part_it_was_issued_for() {
     );
 }
 
+/// An entry's reserve holds over a load limit of the tokens left to prefill
+/// as over any other. A band under the entry takes a ticket at its band's
+/// ceiling, and a request of the entry's band books into the reserve. The
+/// ticket's turn books the part of its issue under that ceiling, and every
+/// booking ends whole: nothing stands booked behind the last request.
+#[tokio::test]
+async fn a_reserve_holds_a_band_at_its_ceiling_of_the_tokens_left_to_prefill() {
+    // Three whole prompts fill the load limit. The bands from -10 to -1
+    // reserve a quarter of it: the bands under them read two prompts and a
+    // quarter.
+    let mut document = holding(stock("cache_aware"), 1, load_limits(), 8);
+    let entry = json!({ "priority": { "min": -10, "max": -1 }, "reserved_share": 0.25 });
+    let batch = document.admissions.get_mut("batch");
+    batch.expect("the admission").bands = vec![serde_json::from_value(entry).expect("an entry")];
+    let (engine, _tree) = lending(validated(&document));
+    let engine = kept(engine);
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, ticket: Option<Ticket>, first: u32| {
+        let tokens = prompt(first);
+        let entry = Entry(&tokens);
+        let placed = engine.place(&stating(priority, ticket, &members, &entry, &()));
+        placed.map(Placement::kept)
+    };
+    let whole = f64::from(PROMPT);
+    let mut low: Vec<_> = [1_000_000, 2_000_000]
+        .into_iter()
+        .map(|other| place(-100, None, other).expect("room"))
+        .collect();
+    let waits = place(-100, None, 0).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("its band's ceiling holds two prompts: {waits:?}");
+    };
+    assert_eq!(held(engine), (vec![2.0 * whole], 2), "a third stands free");
+    // The entry's own band reads the whole ceiling, past the ticket.
+    let high = place(-5, None, 3_000_000).expect("the reserve");
+    assert_eq!(held(engine), (vec![3.0 * whole], 3));
+
+    // The reserve empties: a third prompt is over the lower band's ceiling
+    // still, and the ticket waits on.
+    drop(high);
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine), (vec![2.0 * whole], 2), "no turn");
+    // A prompt of its own band ends: the turn books the ticket's part.
+    drop(low.pop());
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    assert_eq!(held(engine).0, [2.0 * whole], "the part of its issue");
+    let turned = place(-100, Some(ticket), 0).expect("its turn came");
+    assert_eq!(held(engine), (vec![2.0 * whole], 2));
+    drop((turned, low));
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine), (vec![0.0], 0), "every booking ended whole");
+}
+
 /// An end gives back what its send put in. A send to the worker that
 /// holds its prompt whole counts the floor on the load limit, and its request's
 /// end takes the floor out again. The send that nobody held stays whole

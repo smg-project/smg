@@ -182,11 +182,12 @@ impl ReserveBuf for BytesMut {
 }
 
 thread_local! {
-    /// The one-pass writer's scratch: the ids' varint bytes, kept per thread
-    /// with the room of the largest prompt it packed (three bytes an id and
-    /// one, where none was wider than three), up to [`SCRATCH_CAP`]. Nothing
-    /// else of a request enters it: the writer copies the prompt text from the
-    /// request into the frame, and prost writes every other field there.
+    /// The scratch of the one-pass writer and of [`with_packed`]: the ids'
+    /// varint bytes, kept per thread with the room of the largest prompt it
+    /// packed (three bytes an id and one, where none was wider than three), up
+    /// to [`SCRATCH_CAP`]. Nothing else of a request enters it: the writer
+    /// copies the prompt text from the request into the frame, and prost
+    /// writes every other field there.
     static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -201,6 +202,22 @@ const SCRATCH_CAP: usize = 1 << 20;
 #[cfg(test)]
 pub(crate) fn scratch_capacity() -> usize {
     PACKED.with(|packed| packed.borrow().capacity())
+}
+
+/// Pack `ids` as prost writes a packed `uint32` list, into this thread's
+/// scratch, and lend the bytes to `read`: the request digest of the media
+/// identity hashes a prompt's ids from here, not from a buffer of its own.
+/// The scratch keeps its room for the next caller, up to [`SCRATCH_CAP`].
+pub(crate) fn with_packed<T>(ids: &[u32], read: impl FnOnce(&[u8]) -> T) -> T {
+    PACKED.with(|packed| {
+        let mut packed = packed.borrow_mut();
+        pack_ids(ids, &mut packed);
+        let out = read(&packed);
+        if packed.capacity() > SCRATCH_CAP {
+            *packed = Vec::new();
+        }
+        out
+    })
 }
 
 /// prost's encoded length of a string field: nothing when empty.

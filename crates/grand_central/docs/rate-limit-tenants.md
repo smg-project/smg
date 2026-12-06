@@ -109,8 +109,11 @@ bindings:
 
 The tenant `auth:research` may send twenty million tokens a minute, with no budget of requests.
 Every other tenant keeps the two limits of the first example.
-`auth:research` is then counted in `research` alone: it leaves the limits of `shared`, the limit `by: admission` too.
+A request of `auth:research` matches the first binding, so the limits of `research` alone count it.
+No limit of `shared` counts it: not the limit `by: tenant`, and not the limit `by: admission` either.
 A binding may also name no admission: its requests then meet no limit of the spec.
+
+Only requests of `auth:research` reach `research`, so `by: tenant` and `by: admission` count alike there: each keeps one budget.
 
 An SMG gateway knows a caller as `auth:research` where its tenant API key was given as `--tenant-api-key research:KEY`.
 [The tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band) lists the four forms of a tenant id.
@@ -131,6 +134,7 @@ A limit sets one amount at least, of the five, and a request needs room in each.
 [A budget for one kind of token](#a-budget-for-one-kind-of-token) covers the last three.
 
 The admission's `mode`, `priority`, `queue_timeout_ms`, `queue_size`, `retry_after_s` and `bands` are settings of its hold, and switch no limit.
+Its `share` counts for a limit too: it is the part of each budget that one gateway may hand out, and [Several gateways](#several-gateways) covers it.
 [One tenant's own budget](#one-tenants-own-budget) shows a binding with `match.tenant` that names another admission.
 
 ## How a budget is counted
@@ -184,7 +188,7 @@ An HTTP `/generate` answer and an HTTP pair's answer state none: their whole inp
 A controller keeps these budgets for the single requests that it decides: it charges a whole prompt as uncached, and corrects each budget when the gateway reports the request's end.
 Two things are not built yet.
 A controller refuses a spec that sets one of these budgets in an admission that is on and that a `pd-pair` binding names: it corrects no pair's charge yet.
-Every program refuses one in an admission that an `epd` binding names: a request with an item to encode is charged and not corrected at its end.
+A controller refuses one of these budgets in an admission that an `epd` binding names: it corrects no request with an item to encode yet.
 [What works where](what-works-where.md) lists where each feature runs.
 
 ## The order of one decision
@@ -195,7 +199,7 @@ Every program refuses one in an admission that an `epd` binding names: a request
 4. The binding's profile chooses the worker.
 
 So a refused request never waits in the hold.
-A limit counts requests of every priority: `priority` lists only the priority bands that may wait.
+A limit counts requests of every priority: `priority` lists only the [priority bands](hold-low-priority-requests.md#which-requests-it-holds) that may wait.
 
 ## What the client sees
 
@@ -213,7 +217,7 @@ retry-after: 1
 
 The message ends with the amount that had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
 Where a controller refused the request, the message names the amount too.
-A controller older than the wire's field for the amount names none, and the message then names no amount.
+A controller built before its answer could carry the amount sends none, and the message then names no amount.
 
 `Retry-After` is the wait until every limit that refused has room for the request, rounded up to a whole second.
 Where no retry can help, because the request asks more than a whole budget, the gateway sends no `Retry-After`.
@@ -242,7 +246,10 @@ A request that the gateway's limiter refuses never reaches Grand Central.
 ## Who counts as a tenant
 
 The gateway works out each request's tenant when it checks who the caller is.
-[The tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band) lists the four forms of a tenant's key.
+[The tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band) lists the four forms of a tenant id.
+
+The gateway trusts a tenant header only where it runs with `--trust-tenant-header`.
+`--tenant-header-name` names that header, and its default is `x-smg-tenant-id`.
 A caller that shows no API key, and no tenant header that the gateway is set to trust, is known by its address.
 So such callers behind one proxy share one budget under a limit `by: tenant`.
 No series and no log entry names a tenant.
@@ -255,9 +262,9 @@ With no controller, each gateway counts alone.
 Set the admission's `share` to one over the number of gateways, or together they hand out that many budgets.
 
 Under a controller, the controller counts once for every gateway, and reads no `share`.
-A gateway there still decides some requests by itself, for example when the controller gives no answer within 5 ms or answers `Busy`.
+A gateway there still decides some requests by itself, for example when the controller gives no answer within 5 ms or answers `Busy`, its word that it decided nothing.
 It counts those requests itself, by `share`, so set `share` there too.
-A request of a band that an admission holds waits instead on the gateway's own ticket: the gateway waits for an answer still due, or asks again.
+A request of a band that an admission holds waits at its gateway instead: the gateway waits for the controller's answer still due, or asks it again.
 The last table of this page says what a change of the controller's leader does.
 
 ## Try a limit first in `count-only`
@@ -284,7 +291,7 @@ Under a controller, the controller pushes a changed spec, and no gateway restart
 | `admissions.NAME.rate_limits[N]` | A limit that sets no amount. |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, where the program that runs Grand Central tells it no tenant. An SMG gateway always tells one. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
-| `admissions.NAME.rate_limits[N].output_tokens_per_minute`, or the field of another kind | A budget for one kind of token in an admission that is on, where an `epd` binding names the admission, or a `pd-pair` binding under a controller. |
+| `admissions.NAME.rate_limits[N].output_tokens_per_minute`, or the field of another kind | A budget for one kind of token in an admission that is on, under a controller, where an `epd` or a `pd-pair` binding names the admission. |
 | `admissions.NAME` | An admission that is on, with no load limit and no rate limit. |
 | `admissions.NAME.mode`, `admissions.NAME.priority` | A hold setting that is not at its default, in an admission with no load limit. |
 | `admissions.NAME.queue_timeout_ms`, `admissions.NAME.queue_size`, `admissions.NAME.retry_after_s`, `admissions.NAME.bands` | A hold setting that is written, in an admission with no load limit. |

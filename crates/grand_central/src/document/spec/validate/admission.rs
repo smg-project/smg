@@ -74,12 +74,13 @@ const ENFORCED_UNDER_ONE: &str = "a rate limit in `enforce` whose amount times `
 /// limit by tenant would count nobody there.
 const BY_TENANT_WITH_NO_TENANT: &str = "a rate limit by tenant, under a host that states no tenant";
 
-/// What this build lacks for an admission that a binding of the plan `epd`
-/// names: a request with an item to encode is charged and not trued up, so
-/// a kind's budget would be charged its body whole and take nothing of
-/// what its end tells.
-const KIND_ON_EPD: &str =
-    "a rate limit's budget of one kind of token, in an admission that a binding of the plan `epd` names";
+/// What this build lacks under a host whose requests are made of frames,
+/// for an admission that a binding of the plan `epd` names: such a host
+/// charges a request with an item to encode and does not true it up, so a
+/// kind's budget would be charged its body whole and take nothing of what
+/// its end tells.
+const KIND_ON_EPD_BY_FRAMES: &str =
+    "a rate limit's budget of one kind of token, in an admission that a binding of the plan `epd` names, under a host whose requests are made of frames";
 
 /// What this build lacks under a host whose requests are made of frames,
 /// for an admission that a binding of the plan `pd-pair` names: such a
@@ -183,11 +184,11 @@ pub(super) fn check_admissions(
             let path = format!("{}.rate_limits[{index}].by", at.0);
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
         }
-        // A kind's budget is corrected at each request's end. No host
-        // trues up a request with an item to encode, which a binding of
-        // the plan `epd` takes, and a host of frames trues up a single
-        // request alone, so a pair's end corrects no kind there: the first
-        // such word is named.
+        // A kind's budget is corrected at each request's end. A host of
+        // frames trues up a single request alone. So there the end of a
+        // request with an item to encode, which a binding of the plan `epd`
+        // takes, corrects no kind, and neither does a pair's: the first
+        // such word is named. A host's own process trues up each of them.
         let kinds = admission
             .rate_limits
             .iter()
@@ -195,11 +196,11 @@ pub(super) fn check_admissions(
         let unheard = kinds
             .enumerate()
             .find_map(|(index, kind)| Some((index, kind?)));
-        if let Some((index, kind)) = unheard {
+        if let Some((index, kind)) = unheard.filter(|_| host.asks_by_frames) {
             let lacks = if named_by(spec, name, PlanName::Epd) {
-                Some(KIND_ON_EPD)
+                Some(KIND_ON_EPD_BY_FRAMES)
             } else {
-                let pairs = host.asks_by_frames && named_by(spec, name, PlanName::PdPair);
+                let pairs = named_by(spec, name, PlanName::PdPair);
                 pairs.then_some(KIND_ON_A_PAIR_BY_FRAMES)
             };
             if let Some(lacks) = lacks {
@@ -411,9 +412,11 @@ fn check_hold(
 
 /// The entries of an admission's `bands`, under `at`: four at the most,
 /// each a range of bands inside the admission's own, with no band in two
-/// of them, and each of an entry's two words in its range. An entry that
-/// states `priority` alone reads the admission's two. The admission's own
-/// range and its cap passed their checks ahead of this.
+/// of them, and each of an entry's words in its range. An entry that
+/// states `priority` alone reads the admission's two and reserves nothing.
+/// The entries' reserves sum under 1, and an entry reserves only where a
+/// held band lies under it. The admission's own range and its cap passed
+/// their checks ahead of this.
 fn check_bands(admission: &Admission, at: &At) -> Result<(), SpecError> {
     let listed = admission.bands.len();
     if listed > MAX_ADMISSION_BANDS {
@@ -448,6 +451,29 @@ fn check_bands(admission: &Admission, at: &At) -> Result<(), SpecError> {
         if let Some(ms) = entry.queue_timeout_ms.filter(waits) {
             return Err(at.bad("queue_timeout_ms", ms, "a whole number from 1 to 3599999"));
         }
+        if !(0.0..1.0).contains(&entry.reserved_share) {
+            let reason = "a number from 0 to under 1";
+            return Err(at.bad("reserved_share", entry.reserved_share, reason));
+        }
+        // A reserve keeps room from the held bands under its entry: where
+        // none lies under it, no request would read it.
+        if entry.reserved_share > 0.0 && least == held.0 {
+            let reason = "above 0 only where a held band lies under the entry";
+            return Err(at.bad("reserved_share", entry.reserved_share, reason));
+        }
+    }
+    // The lowest band keeps a part of every load limit: the reserves
+    // together stay under the whole of it. They are summed as the hold sums
+    // them, the highest entry first, so the part it keeps is above zero.
+    let shares = admission.bands.iter();
+    let mut shares: Vec<_> = shares
+        .map(|entry| (ends(&entry.priority).0, entry.reserved_share))
+        .collect();
+    shares.sort_unstable_by_key(|&(least, _)| core::cmp::Reverse(least));
+    let reserved: f64 = shares.iter().map(|&(_, share)| share).sum();
+    if reserved >= 1.0 {
+        let reason = "entries whose `reserved_share` sum under 1";
+        return Err(at.bad("bands", reserved, reason));
     }
     Ok(())
 }

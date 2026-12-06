@@ -29,10 +29,10 @@ pub use super::deepseek_v32::ThinkingMode;
 // own doc comments.
 use super::{
     deepseek_common::{
-        after_last_user, at_or_after_last_user, drop_thinking_messages, encode_arguments_to_dsml,
-        has_tools, merge_tool_messages, push_tools_and_response_format, render_system_message,
-        render_v4_tools_template, sort_tool_results_by_call_order, task_sp_token, text, to_json,
-        tool_schemas, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
+        after_last_user, at_or_after_last_user, drop_thinking_messages, has_tools,
+        merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
+        render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
+        task_sp_token, text, to_json, tool_schemas, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
     },
     truthy, RendererProfile,
 };
@@ -252,7 +252,7 @@ fn render_reasoning_effort(
 // ---------------------------------------------------------------------------
 /// Mirrors V4.1's `TOOLS_TEMPLATE`: the V4 family's text with this dialect's
 /// block name and spaced tags.
-fn render_tools(tools: &[Value]) -> String {
+fn render_tools(tools: &[&Value]) -> String {
     render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &tool_schemas(tools))
 }
 
@@ -272,18 +272,16 @@ fn render_tools(tools: &[Value]) -> String {
 /// image pass, and when they are its only content (no string content), their
 /// text blocks joined by a blank line become its content, as the reference
 /// fills it for every role.
-fn process_image_messages(messages: &[Value]) -> Result<Vec<Value>, DsEncodingError> {
-    let mut processed: Vec<Value> = Vec::with_capacity(messages.len());
-    for msg in messages {
-        let mut msg = msg.clone();
-        validate_no_image_sp_tokens(&msg)?;
+fn process_image_messages(mut messages: Vec<Value>) -> Result<Vec<Value>, DsEncodingError> {
+    for msg in &mut messages {
+        validate_no_image_sp_tokens(msg)?;
         let content_is_text = matches!(msg.get("content"), Some(Value::String(_)));
         let flattened = match msg.get("content") {
             Some(Value::Array(parts)) => Some(flatten_content_parts(parts)?),
             _ => None,
         };
         let blocks = match msg.get("content_blocks") {
-            Some(Value::Array(blocks)) => Some(process_content_blocks(text(&msg, "role"), blocks)?),
+            Some(Value::Array(blocks)) => Some(process_content_blocks(text(msg, "role"), blocks)?),
             _ => None,
         };
         if let Some(obj) = msg.as_object_mut() {
@@ -297,9 +295,8 @@ fn process_image_messages(messages: &[Value]) -> Result<Vec<Value>, DsEncodingEr
                 obj.insert("content_blocks".to_string(), Value::Array(blocks));
             }
         }
-        processed.push(msg);
     }
-    Ok(processed)
+    Ok(messages)
 }
 
 /// The text of processed content blocks as the reference writes it into a
@@ -585,30 +582,29 @@ fn render_assistant(
     }
     prompt.push_str(&mark_grounding_tokens(turn.content));
     if let Some(tool_calls) = &turn.tool_calls {
-        prompt.push_str(&tool_calls_block(tool_calls));
+        push_tool_calls_block(prompt, tool_calls);
     }
     if !turn.wo_eos() {
         prompt.push_str(EOS);
     }
 }
 
-/// The tool calls block after a blank line: each call's invoke tags around
-/// its DSML arguments, inside the dialect's block tags.
-fn tool_calls_block(tool_calls: &[Value]) -> String {
-    let calls: Vec<String> = tool_calls
-        .iter()
-        .map(|tool_call| {
-            let name = text(tool_call, "name");
-            let arguments = tool_call.get("arguments").unwrap_or(&Value::Null);
-            let args = encode_arguments_to_dsml(arguments, &DSML_TAGS);
-            format!(
-                "<{DSML}{invoke} name=\"{name}\">\n{args}\n</{DSML}{invoke}>",
-                invoke = DSML_TAGS.invoke,
-            )
-        })
-        .collect();
-    let joined = calls.join("\n");
-    format!("\n\n<{DSML}{TOOL_CALLS_BLOCK_NAME}>\n{joined}\n</{DSML}{TOOL_CALLS_BLOCK_NAME}>")
+/// The tool calls block after a blank line, written onto the end of
+/// `prompt`: each call's invoke tags around its DSML arguments, inside the
+/// dialect's block tags.
+fn push_tool_calls_block(prompt: &mut String, tool_calls: &[Value]) {
+    prompt.extend(["\n\n<", DSML, TOOL_CALLS_BLOCK_NAME, ">\n"]);
+    for (index, tool_call) in tool_calls.iter().enumerate() {
+        if index > 0 {
+            prompt.push('\n');
+        }
+        let name = text(tool_call, "name");
+        let arguments = tool_call.get("arguments").unwrap_or(&Value::Null);
+        prompt.extend(["<", DSML, DSML_TAGS.invoke, " name=\"", name, "\">\n"]);
+        push_arguments_dsml(prompt, arguments, &DSML_TAGS);
+        prompt.extend(["\n</", DSML, DSML_TAGS.invoke, ">"]);
+    }
+    prompt.extend(["\n</", DSML, TOOL_CALLS_BLOCK_NAME, ">"]);
 }
 
 /// What follows the turn: nothing when a next message exists and is not an
@@ -698,7 +694,7 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(messages, thinking_mode, params)
+    render_messages(messages.to_vec(), thinking_mode, params)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
@@ -708,10 +704,10 @@ pub fn encode_messages(
 /// lose any mark a client wrote into them first.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
-    reason = "the same signature as `encode_messages`"
+    reason = "borrows `params` as `encode_messages` does"
 )]
 pub(crate) fn render_messages(
-    messages: &[Value],
+    messages: Vec<Value>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
@@ -720,9 +716,9 @@ pub(crate) fn render_messages(
     // to its template path, which this encoder never takes), so the vendor
     // encoding's own rules apply: dropped before the last user-like turn with
     // the thinking, a user turn otherwise.
-    let messages = marks::without_marks(messages);
-    let normalized = process_image_messages(&messages)?;
-    let merged = merge_tool_messages(&normalized, IncomingBlocks::Kept);
+    let messages = marks::into_without_marks(messages);
+    let normalized = process_image_messages(messages)?;
+    let merged = merge_tool_messages(normalized, IncomingBlocks::Kept);
     let mut full_messages = sort_tool_results_by_call_order(merged);
     let mut prompt = if params.add_default_bos_token {
         BOS.to_string()
@@ -736,7 +732,7 @@ pub(crate) fn render_messages(
     }
     if thinking_mode == ThinkingMode::Thinking && effective_drop_thinking {
         let last_user_idx = find_last_turn_index(&full_messages);
-        full_messages = drop_thinking_messages(&full_messages, last_user_idx, KEPT_ROLES);
+        full_messages = drop_thinking_messages(full_messages, last_user_idx, KEPT_ROLES);
     }
     for idx in 0..full_messages.len() {
         prompt.push_str(&render_message(
@@ -1456,5 +1452,15 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    /// The image step edits the conversation it consumes in place: a message
+    /// with nothing to flatten keeps the very text it came with.
+    #[test]
+    fn the_image_step_keeps_a_plain_message_as_it_came() {
+        let conversation = vec![json!({ "role": "user", "content": "plain text" })];
+        let text = conversation[0]["content"].as_str().map(str::as_ptr);
+        let processed = process_image_messages(conversation).expect("no image token in the text");
+        assert_eq!(processed[0]["content"].as_str().map(str::as_ptr), text);
     }
 }

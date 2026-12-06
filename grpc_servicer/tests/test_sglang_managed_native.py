@@ -846,3 +846,154 @@ def test_managed_launcher_launch_wires_bootstrap_and_scheduler_metrics(monkeypat
     assert decode_launcher.scheduler_metrics is metrics_sentinel
     assert calls[0] == ("ranks", 5556, None)
     assert calls[1] == ("metrics", args)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_advertise_preserves_ready_response_struct_and_wire_payload(monkeypatch, role):
+    """AFTER hook on ready_response_for_scheduler must keep WireEngineCoreReadyResponse intact."""
+    msgspec = pytest.importorskip("msgspec")
+    pytest.importorskip("zmq")
+    from smg_grpc_servicer.sglang import zmq_msgpack as wire
+
+    verified = []
+    scheduler = SimpleNamespace(name=f"sched-{role}")
+    monkeypatch.setattr(plugin.native, "verify_contract", verified.append)
+    monkeypatch.setenv(plugin.ROLE_ENV, role)
+
+    original = wire.WireEngineCoreReadyResponse(
+        max_model_len=8192,
+        num_gpu_blocks=256,
+        block_size=16,
+        vllm_version="sglang-test",
+        data_parallel_size=4,
+        data_parallel_rank=2,
+    )
+    assert original.sglang_managed is None
+
+    advertised = plugin.advertise(original, scheduler)
+
+    assert verified == [scheduler]
+    assert isinstance(advertised, wire.WireEngineCoreReadyResponse)
+    assert original.sglang_managed is None
+    assert advertised.data_parallel_size == 4
+    assert advertised.data_parallel_rank == 2
+    assert advertised.max_model_len == 8192
+    expected_managed = {"version": 1, "role": role, "layout": plugin.native.LAYOUT}
+    assert advertised.sglang_managed == expected_managed
+
+    decoded = msgspec.msgpack.decode(wire.encode(advertised))
+    assert decoded["sglang_managed"] == expected_managed
+    assert decoded["data_parallel_size"] == 4
+    assert decoded["max_model_len"] == 8192
+
+    non_epd = msgspec.msgpack.decode(wire.encode(original))
+    assert non_epd["sglang_managed"] is None
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_advertise_ready_response_completes_zmq_msgpack_handshake(monkeypatch, role):
+    """Managed EPD ready response returned by advertise() must complete connect_msgpack_engine."""
+    import struct
+    import tempfile
+    import threading
+
+    msgspec = pytest.importorskip("msgspec")
+    zmq = pytest.importorskip("zmq")
+    from smg_grpc_servicer.sglang import zmq_msgpack as wire
+
+    monkeypatch.setattr(plugin.native, "verify_contract", lambda _scheduler: None)
+    monkeypatch.setenv(plugin.ROLE_ENV, role)
+    monkeypatch.setattr(wire, "INIT_TIMEOUT_MS", 5_000)
+    monkeypatch.setattr(wire, "INIT_POLL_SLICE_MS", 100)
+
+    ready = plugin.advertise(
+        wire.WireEngineCoreReadyResponse(
+            max_model_len=4096,
+            num_gpu_blocks=100,
+            block_size=64,
+            vllm_version="sglang-test",
+            data_parallel_size=4,
+        ),
+        SimpleNamespace(),
+    )
+
+    context = zmq.Context()
+    handshake = input_sock = output_sock = None
+    thread = None
+    recv = None
+    outcome = {}
+    sender = wire.MsgpackSendSocket()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            handshake = context.socket(zmq.ROUTER)
+            handshake.bind("tcp://127.0.0.1:0")
+            handshake_addr = handshake.getsockopt_string(zmq.LAST_ENDPOINT)
+
+            input_sock = context.socket(zmq.ROUTER)
+            input_addr = f"ipc://{os.path.join(tmp, 'in.sock')}"
+            input_sock.bind(input_addr)
+
+            output_sock = context.socket(zmq.PULL)
+            output_addr = f"ipc://{os.path.join(tmp, 'out.sock')}"
+            output_sock.bind(output_addr)
+
+            def engine_side():
+                try:
+                    outcome["recv"] = wire.connect_msgpack_engine(
+                        context, handshake_addr, 3, ready, 1000, sender
+                    )
+                except BaseException as exc:
+                    outcome["error"] = exc
+
+            thread = threading.Thread(target=engine_side, daemon=True)
+            thread.start()
+
+            assert handshake.poll(5000), (
+                f"timed out waiting for HELLO (engine error: {outcome.get('error')!r})"
+            )
+            identity, hello_raw = handshake.recv_multipart()
+            hello = msgspec.msgpack.decode(hello_raw)
+            assert identity == struct.pack("<H", 3)
+            assert (hello["status"], hello["engine_count"]) == ("HELLO", 4)
+
+            init = wire.WireHandshakeInitMessage(
+                addresses=wire.WireHandshakeAddresses(inputs=[input_addr], outputs=[output_addr])
+            )
+            handshake.send_multipart([identity, wire.encode(init)])
+
+            assert handshake.poll(5000), "timed out waiting for READY"
+            identity2, ready_raw = handshake.recv_multipart()
+            ready_msg = msgspec.msgpack.decode(ready_raw)
+            assert identity2 == identity
+            assert (ready_msg["status"], ready_msg["engine_count"]) == ("READY", 4)
+
+            assert input_sock.poll(5000), "timed out waiting for registration"
+            reg_identity, reg_raw = input_sock.recv_multipart()
+            registration = msgspec.msgpack.decode(reg_raw)
+            assert reg_identity == identity
+            assert registration["max_model_len"] == 4096
+            assert registration["data_parallel_size"] == 4
+            assert registration["sglang_managed"] == {
+                "version": 1,
+                "role": role,
+                "layout": plugin.native.LAYOUT,
+            }
+
+            thread.join(timeout=10)
+            assert not thread.is_alive(), "connect_msgpack_engine thread hung"
+            assert "error" not in outcome, f"handshake failed: {outcome.get('error')!r}"
+            recv = outcome["recv"]
+    finally:
+        if thread is not None:
+            thread.join(timeout=10.0)
+        recv = recv or outcome.get("recv")
+        if recv is not None:
+            recv.close()
+        sender.close()
+        for sock in (handshake, input_sock, output_sock):
+            if sock is not None:
+                sock.close(linger=0)
+        if thread is None or not thread.is_alive():
+            # Thread has exited, so destroy() is thread-safe and also closes
+            # any DEALER socket still held by outcome["error"].__traceback__.
+            context.destroy(linger=0)

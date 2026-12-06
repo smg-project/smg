@@ -2,7 +2,9 @@
 
 Section 3 of [the design](design.md), on a page of its own: section 3 and its parts are below, and any other section number names a section that `design.md` holds or points to.
 
-## 3. The policy document **[built]**
+## 3. The policy document **[partly]**
+
+Section 14 names the parts of it that are on main in part, each with what is missing.
 
 A policy document says how workers are chosen.
 It has a generation number.

@@ -35,6 +35,7 @@ use crate::{
 
 mod charged;
 mod limited;
+mod reserved;
 mod signals;
 
 const MODEL: &str = "model-a";
@@ -96,10 +97,19 @@ fn room(rules: Vec<LoadLimitRule>, workers: usize) -> Room {
 /// [`room`] whose rules are made over the admissions as they stand: a rule
 /// that reads the admissions' own count of sends asks them for it.
 fn room_of(rules: impl FnOnce(&mut Admitted) -> Vec<LoadLimitRule>, workers: usize) -> Room {
+    room_holding(LOG_ONLY, rules, workers)
+}
+
+/// [`room_of`], under the words `hold` of its admission.
+fn room_holding(
+    hold: Hold,
+    rules: impl FnOnce(&mut Admitted) -> Vec<LoadLimitRule>,
+    workers: usize,
+) -> Room {
     let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
     let mut admitted = Admitted::new(1, max_age);
     let rules = rules(&mut admitted);
-    admitted.admit("batch", (i32::MIN, -1), rules, LOG_ONLY, [0]);
+    admitted.admit("batch", (i32::MIN, -1), rules, hold, [0]);
     let load_limits = admitted.load_limits(0, MODEL).expect("the admission is on");
     let workers = list(0, workers);
     let ids = workers.iter().map(|worker| worker_id(&**worker)).collect();
