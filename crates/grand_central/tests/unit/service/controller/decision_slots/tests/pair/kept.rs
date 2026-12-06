@@ -8,12 +8,14 @@ use crate::{
     service::controller::lifecycle::tests::a_dispatched,
 };
 
-/// What each line of the bed's admission reads, the prefills' first, and
+/// What each load limit of the bed's admission reads, the prefills' first, and
 /// how many parts stand booked under its engine.
 fn booked_on(bed: &Bed) -> (Vec<f64>, usize) {
     bed.store.with_snapshot(|world| {
         let mut used = Vec::new();
-        world.front().admission_lines(|line| used.push(line.used));
+        world
+            .front()
+            .admission_load_limits(|load_limit| used.push(load_limit.used));
         let admitted = world.spec().engine().admitted();
         (used, booked_parts(admitted.expect("an admission is on")))
     })
@@ -44,11 +46,11 @@ async fn a_kept_decodes_issue_its_decider_takes_back_ends_its_part() {
     let rule = document.bindings[0].sessions.as_mut();
     let rule = rule.expect("the pair's rule");
     (rule.assignment, rule.rule_placed) = (Assignment::Delegate, RulePlaced::Untold);
-    let lines = serde_json::json!([
+    let load_limits = serde_json::json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
     ]);
-    let spec = holding_with(document, lines, StageRegistry::builtin());
+    let spec = holding_with(document, load_limits, StageRegistry::builtin());
     let mut bed = bed(Some(spec), true, (1, 8), []);
     let at = bed.script.taken;
     let hand = Hand::new(GATEWAY);

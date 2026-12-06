@@ -1541,7 +1541,7 @@ fn find<'a, T: ?Sized, B, F>(
 /// name, whether it issues session ids, whether it holds a binding's
 /// labels, whether it finds a pair's binding by its request, whether it
 /// hands a later decode its pair's first decision and whether its load
-/// reports restate an admission's lines. A factory has nothing to print.
+/// reports restate an admission's load limits. A factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")

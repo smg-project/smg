@@ -18,9 +18,9 @@ const RING: &str = "consistent_hashing";
 /// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// The lines of the cases' admission: one a pool, of `capacity` sends a
+/// The load limits of the cases' admission: one a pool, of `capacity` sends a
 /// worker.
-fn pool_lines(capacity: u32) -> serde_json::Value {
+fn pool_load_limits(capacity: u32) -> serde_json::Value {
     serde_json::json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": capacity },
         { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": capacity },
@@ -45,12 +45,12 @@ fn pair_bed(document: AppliedSpec) -> Bed {
 
 /// [`pair_bed`] under the stock pair of the presets `sides` as generation
 /// 1, whose admission holds every band under zero ([`holding_with`]) with
-/// [`pool_lines`] of `capacity`: twice `capacity` pairs fit a pool.
+/// [`pool_load_limits`] of `capacity`: twice `capacity` pairs fit a pool.
 fn held_pairs((prefill, decode): (&str, &str), capacity: u32) -> Bed {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets of this build");
     document.generation = 1;
     let catalog = StageRegistry::builtin();
-    pair_bed(holding_with(document, pool_lines(capacity), catalog))
+    pair_bed(holding_with(document, pool_load_limits(capacity), catalog))
 }
 
 /// The frame of the pair `n` at its prefill in the band -100, which sends
@@ -117,11 +117,11 @@ fn prefill_ended(lease: &Lease) -> proto::Completed {
     }
 }
 
-/// A pair that fits books its part on the lines of both its pools, under
+/// A pair that fits books its part on the load limits of both its pools, under
 /// its lease from the filing on. The prefills' part books on to the
 /// prefill's dispatch. A decode issued with its prefill is in the count of
 /// sends from that issue. So the decodes' part ends behind it, at the
-/// filing: the line reads the decode once.
+/// filing: the load limit reads the decode once.
 ///
 /// A pair given up ends its prefills' part, and no word takes a counted
 /// decode back. A prefill's end that no dispatch came ahead of leaves no
@@ -255,11 +255,11 @@ fn a_later_decode_books_until_its_dispatch_its_decode_call_or_its_prefills_end()
 }
 
 /// A pair's prefill that is released behind its dispatch ends its send,
-/// on the prefills' line alone: no completion will follow that release.
+/// on the prefills' load limit alone: no completion will follow that release.
 /// A gateway's `Released` frame that names the side says one, and so does
 /// the controller's own word where the pair's gateway is let go. That word
 /// ends the decode's send too, as the release of a decode that was issued
-/// did before. Each line is read behind the engine's upkeep.
+/// did before. Each load limit is read behind the engine's upkeep.
 #[test]
 fn a_pairs_prefill_released_behind_its_dispatch_ends_its_send() {
     let bed = held_pairs((TURNS, TURNS), 4);
@@ -294,7 +294,7 @@ fn a_pairs_prefill_released_behind_its_dispatch_ends_its_send() {
 /// A pair's prefill that is released behind a dispatch which named no
 /// target of its pick ends no send. The file marks that prefill
 /// dispatched, and tells nothing of the dispatch: no count took the side's
-/// send. So its release leaves the prefills' line with the sends of the
+/// send. So its release leaves the prefills' load limit with the sends of the
 /// pairs in flight, on the prefill that holds one of them too.
 #[test]
 fn a_pairs_prefill_released_behind_a_dispatch_that_named_no_target_ends_no_send() {
@@ -428,7 +428,7 @@ fn a_stage_that_unwinds_a_pairs_filing_leaves_its_booking_under_the_lease() {
     document.generation = 1;
     let prefills = document.profiles.get_mut("prefill");
     prefills.expect("the prefills' profile").pick = "unwinds".into();
-    let bed = pair_bed(holding_with(document, pool_lines(4), catalog));
+    let bed = pair_bed(holding_with(document, pool_load_limits(4), catalog));
     let store = &bed.0;
     let hand = open(store, GATEWAY);
 

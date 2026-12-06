@@ -741,12 +741,12 @@ async fn the_start_takes_a_band_match_with_the_scheduler_on_or_off() {
 /// The name of the one admission of these cases' specs.
 const ADMISSION: &str = "low";
 
-/// An admission, on or off: under `log-only`, with one line of four sends
+/// An admission, on or off: under `count-only`, with one load limit of four sends
 /// a worker. It holds the bands under zero.
 fn admission(enabled: bool) -> Admission {
     let admission = serde_json::json!({
         "enabled": enabled,
-        "lines": [{ "used": { "sent.requests": 1 }, "capacity": 4 }],
+        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 4 }],
         "queue_timeout_ms": 1000,
         "queue_size": 8,
         "retry_after_s": { "min": 1, "max": 2 },
@@ -837,7 +837,7 @@ async fn the_start_takes_admissions_that_are_off_and_decides_as_without_them() {
 }
 
 /// A spec reads a request's band where an admission of it is on and
-/// states a line, under log-only too, or where a binding matches by a
+/// states a load limit, under count-only too, or where a binding matches by a
 /// priority, and the gateway reads a band's class by the priority
 /// scheduler's settings. Where they are not read the start ends ahead of
 /// the spec's own check: by the admission's name, or with none such by
@@ -887,12 +887,12 @@ async fn the_start_asks_no_band_of_an_admission_of_limits_alone() {
     let file = file.to_str().expect("a path in UTF-8");
     let mut config = admitting(false, serde_json::json!({ "model": "other-*" }), file);
     let limit = serde_json::json!({ "requests_per_minute": 600 });
-    let limits = serde_json::json!({ "enabled": true, "limits": [limit] });
+    let limits = serde_json::json!({ "enabled": true, "rate_limits": [limit] });
     let limits: Admission = serde_json::from_value(limits).expect("an admission");
     let document = config.policy_spec.as_mut().expect("a supplied spec");
     document.admissions.insert(ADMISSION.to_owned(), limits);
     let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
         .await
-        .expect("a gateway counts a limit of an admission that is on");
+        .expect("a gateway counts a rate limit of an admission that is on");
     assert_eq!(stated_by(&app).priority, 0);
 }

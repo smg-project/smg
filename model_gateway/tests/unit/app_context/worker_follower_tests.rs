@@ -2579,11 +2579,11 @@ fn put_as_pushed(app: &AppContext, settings: &RouterConfig, mut spec: PolicySpec
 }
 
 /// With no answer of its controller, a gateway places no request of a held
-/// band: only the controller places one, and the gateway reads no line for
-/// it. The line of this spec reads a load report. The request of `kind`
-/// takes a ticket of the gateway's own, whose turn no controller tells: it
-/// waits its whole wait in its route, is answered the hold's 429, and its
-/// worker is sent nothing.
+/// band: only the controller places one, and the gateway reads no load
+/// limit for it. The load limit of this spec reads a load report. The
+/// request of `kind` takes a ticket of the gateway's own, whose turn no
+/// controller tells: it waits its whole wait in its route, is answered the
+/// hold's 429, and its worker is sent nothing.
 async fn a_request_no_controller_answers_waits_its_whole_wait(kind: Sent) {
     // No body is kept for a retry, so a request with a length streams.
     let settings = RouterConfig {
@@ -2622,12 +2622,12 @@ async fn a_transcription_no_controller_answers_waits_its_whole_wait() {
     Box::pin(a_request_no_controller_answers_waits_its_whole_wait(kind)).await;
 }
 
-/// Under a line of sends alone the line has room, and still the gateway
-/// places no request where its controller gives no answer: only the
-/// controller places a request of a held band, whatever a line reads. The
-/// request takes a ticket of the gateway's own, whose turn no controller
-/// tells. It waits its whole wait in its route, is answered the hold's
-/// 429, and no byte of it reaches the worker.
+/// Under a load limit of sends alone the load limit has room, and still the
+/// gateway places no request where its controller gives no answer: only the
+/// controller places a request of a held band, whatever a load limit reads.
+/// The request takes a ticket of the gateway's own, whose turn no
+/// controller tells. It waits its whole wait in its route, is answered the
+/// hold's 429, and no byte of it reaches the worker.
 #[tokio::test]
 async fn a_request_no_controller_answers_waits_though_its_line_has_room() {
     let spec = holding_spec(300, false);
@@ -2667,7 +2667,7 @@ async fn a_hold_made_ahead_of_a_push_that_holds_keeps_the_requests_ticket() {
     let hold = placement::RequestHold::default();
     put_as_pushed(&app, &settings, holding_spec(60_000, false));
     let ahead = placed_stating(&app, Stated::nothing().of_caller(0, 1)).await;
-    let (_ahead, by_controller) = ahead.expect("the line has room");
+    let (_ahead, by_controller) = ahead.expect("the load limit has room");
     assert!(!by_controller, "nobody answers the ask");
     let placer = placement::OwnPlacer(policies.engine());
     let placement::Decider::Controller(asking) = placer.decider(policies) else {
@@ -2857,18 +2857,18 @@ async fn a_request_its_controller_holds_waits_where_this_gateways_spec_holds_not
     .await;
 }
 
-/// [`holding_spec`] behind a line of two sends a worker, at a `share` of
+/// [`holding_spec`] behind a load limit of two sends a worker, at a `share` of
 /// one half: a host that reads the share may use half of that room, one
 /// send.
 fn holding_spec_at_half_a_share() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
-    batch["lines"][0]["capacity"] = 2.into();
+    batch["load_limits"][0]["capacity"] = 2.into();
     batch["share"] = 0.5.into();
     serde_json::from_value(text).expect("a policy spec")
 }
 
-/// A controller judges an admission's line at the whole `share`, whatever
+/// A controller judges an admission's load limit at the whole `share`, whatever
 /// its spec states: it keeps one room for every gateway. Its spec holds a
 /// request behind two sends on a worker at a `share` of one half
 /// ([`holding_spec_at_half_a_share`]), and the gateway takes that spec. A
@@ -2927,8 +2927,8 @@ async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
         let taken = || engine.spec().digest() == Some(pushed);
         until("the controller's spec in force", taken).await;
         let router = Router::new(&app).await.expect("the HTTP router");
-        // The line's whole room: two placements of the controller's, whose
-        // leases stand on its file together.
+        // The load limit's whole room: two placements of the controller's,
+        // whose leases stand on its file together.
         let first = kept_by_the_controller(&app).await;
         let second = kept_by_the_controller(&app).await;
         let both = |rows: &[LeaseRow]| (rows.len() >= 2).then_some(());
@@ -2981,7 +2981,7 @@ async fn generate_in_a_higher_band(router: &Router) -> StatusCode {
 /// a queue of 512 tickets ([`fleet_spec`]): the fleet's cap, which no
 /// gateway's own bound reads. So each gateway takes that spec and states
 /// its requests' bands, and a request of the band 100 is held by nothing:
-/// its worker answers it while a send ahead keeps the admission's line
+/// its worker answers it while a send ahead keeps the admission's load limit
 /// crossed. Each gateway sends eight, since an ask of that band with no
 /// answer in time is the gateway's own engine's and says nothing of the
 /// controller's.
@@ -3107,7 +3107,7 @@ async fn generate_at_the_front_door(app: &axum::Router, class: Option<&'static s
 /// A gateway bounded at two requests in flight keeps one of the two places
 /// for a request no admission holds. Its controller's spec holds the bands
 /// up to zero behind one send ([`holding_spec`]), and a send ahead keeps
-/// that line crossed. A request of band zero comes through the front
+/// that load limit crossed. A request of band zero comes through the front
 /// door, the bound's own layer, and waits: the gateway keeps one held
 /// request. The next request, of the band 100, finds the other place at
 /// the front door, reaches its route and is answered by its worker.
@@ -3391,21 +3391,21 @@ async fn a_streamed_request_that_waited_is_answered_where_it_misses() {
     apart.stopped().await;
 }
 
-/// A spec whose admission holds every band up to zero behind a line that
+/// A spec whose admission holds every band up to zero behind a load limit that
 /// reads a worker's queue beside its sends. A ticket waits three tenths of
 /// a second at the longest.
 const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "view":{"max_report_age_ms":15000},
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{"enabled":true,"mode":"enforce","priority":{"max":0},
-        "lines":[{"used":{"load.queued":1,"sent.requests":1},"capacity":4}],
+        "load_limits":[{"used":{"load.queued":1,"sent.requests":1},"capacity":4}],
         "queue_timeout_ms":300,"queue_size":1,
         "retry_after_s":{"min":3,"max":3}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
 /// With no answer of its controller, a gateway places no request of a
 /// band that its own spec holds. The request takes a ticket of the
-/// gateway's own, whatever the admission's lines read, and no controller
+/// gateway's own, whatever the admission's load limits read, and no controller
 /// tells its turn: it waits its whole wait in its route and is answered
 /// the hold's 429, and its worker is sent nothing. The controller is
 /// stopped here, so the ask finds no answer.
@@ -5046,7 +5046,7 @@ pub(crate) fn counted_here(app: &AppContext, result: &str) -> Option<u64> {
 /// limit states.
 fn limit_rows(page: &str, result: &str) -> Option<u64> {
     let row = format!(
-        r#"smg_policy_admission_limit_requests_total{{admission="batch",limit="0",result="{result}""#
+        r#"smg_policy_admission_rate_limit_requests_total{{admission="batch",rate_limit="0",result="{result}""#
     );
     let count = |line: &str| -> u64 {
         let (_, count) = line.rsplit_once(' ').expect("a row's count");

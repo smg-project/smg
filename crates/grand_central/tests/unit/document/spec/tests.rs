@@ -158,10 +158,10 @@ pub(in crate::document) fn doc(text: &str) -> PolicySpec {
     serde_json::from_str(text).expect("a well-formed document")
 }
 
-/// An admission that writes its required fields alone: one line, the
+/// An admission that writes its required fields alone: one load limit, the
 /// longest wait, the cap and the retry range.
 pub(in crate::document) fn least_admission() -> Admission {
-    let written = r#"{"lines":[{"used":{"sent.requests":1},"capacity":4}],
+    let written = r#"{"load_limits":[{"used":{"sent.requests":1},"capacity":4}],
         "queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{"min":1,"max":2}}"#;
     serde_json::from_str(written).expect("a well-formed admission")
 }

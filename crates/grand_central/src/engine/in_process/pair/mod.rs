@@ -2329,7 +2329,7 @@ fn issue_decode_caught(
 /// document one of whose admissions keeps a booking every lease comes
 /// here. The issue behind that document's own lease is told as ever, and
 /// where it issues a side its stages hear of, the pair's booking ends on
-/// the decodes' lines ([`hold::decode_taken`]): a count of sends took
+/// the decodes' load limits ([`hold::decode_taken`]): a count of sends took
 /// the decode at that issue. A side its sessions rule keeps from the
 /// profile books on to its send ([`hold::decode_kept`]). Under a document
 /// that states a limit of tokens the call says too that it issued the
@@ -2476,7 +2476,7 @@ pub(super) fn unanswered() -> DecideOutcome {
 /// admission on pays too. No call says here that it decides again, so
 /// each first decision is judged ([`admitted::pair_unleased`]). The judge
 /// counts for an admission that keeps no booking. A pair whose admission
-/// keeps one under `log-only` is counted against the room that the kept
+/// keeps one under `count-only` is counted against the room that the kept
 /// bookings leave, and its own part ends there: no lease is issued here
 /// whose word would end it. A request whose admission holds requests is
 /// the hold's, at the entries that ask it ([`decided_holding`]). `wires`

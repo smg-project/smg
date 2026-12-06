@@ -62,7 +62,7 @@ impl LeaseState {
 /// pick stated of its first target, where its issuer hands that
 /// (`Self::stating`): the dispatch a file tells later is lent it. A
 /// controller's record keeps the pick's word that its request's part
-/// stands booked on an admission's lines. It keeps too the word that a
+/// stands booked on an admission's load limits. It keeps too the word that a
 /// dispatch of its own side named no target of the pick
 /// (`Self::untaken`). Kept inline: a record is filed inside a decision's
 /// clock. The default is a pick of one target at rank 0 that states
@@ -78,7 +78,7 @@ pub struct PickRecord {
     /// ([`Pick::overlap`]), and nothing where its issuer handed none.
     stated: Overlap,
     /// Whether the pick bore the word that its request's part stands
-    /// booked on an admission's lines. A controller ends that booking
+    /// booked on an admission's load limits. A controller ends that booking
     /// behind the words its file tells of the lease.
     #[cfg(feature = "controller")]
     booked: bool,
@@ -109,7 +109,7 @@ impl PickRecord {
     }
 
     /// Whether the record's pick bore the word of a booked part: the
-    /// words of its lease end a booking on an admission's lines.
+    /// words of its lease end a booking on an admission's load limits.
     #[cfg(feature = "controller")]
     pub(crate) const fn booked(&self) -> bool {
         self.booked

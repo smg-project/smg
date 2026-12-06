@@ -66,7 +66,7 @@ async fn waits_past_the_queue_bound_and_is_placed(mode: WorkerSelectionMode) {
     let stage = stage.with_queue_timeout(Duration::from_secs(2));
     let mut first = accepted_now(&registry);
     let placed = stage.execute(&mut first).await;
-    assert!(placed.is_ok(), "the line has room");
+    assert!(placed.is_ok(), "the load limit has room");
     let mut held = accepted_now(&registry);
     {
         let waiting = stage.execute(&mut held);
@@ -87,7 +87,7 @@ async fn is_answered_429_where_its_wait_runs_out(mode: WorkerSelectionMode) {
     let (stage, registry) = holding_stage(mode, 50);
     let mut first = accepted_now(&registry);
     let placed = stage.execute(&mut first).await;
-    assert!(placed.is_ok(), "the line has room");
+    assert!(placed.is_ok(), "the load limit has room");
     let mut held = accepted_now(&registry);
     let Err(late) = stage.execute(&mut held).await else {
         panic!("no turn came");
@@ -260,7 +260,7 @@ fn holding_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"},
                     "twin":{"pick":"round-robin"}},
         "admissions":{"batch":{"enabled":true,"mode":"enforce","priority":{"max":0},
-            "lines":[{"pool":"prefill","used":{"sent.requests":1},"capacity":1}],
+            "load_limits":[{"pool":"prefill","used":{"sent.requests":1},"capacity":1}],
             "queue_timeout_ms":60000,"queue_size":4,
             "retry_after_s":{"min":3,"max":3}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
@@ -300,7 +300,7 @@ async fn a_held_request_with_an_item_is_asked_once_ahead_of_its_turn() {
     let (stage, registry) = holding_encode_stage();
     let mut first = accepted_now(&registry);
     let placed = stage.execute(&mut first).await;
-    assert!(placed.is_ok(), "the line has room");
+    assert!(placed.is_ok(), "the load limit has room");
     let mut held = accepted_now(&registry);
     held.state.multimodal_intermediate = Some(tests::image_intermediate(None));
     {
@@ -323,7 +323,7 @@ async fn a_held_request_with_an_item_is_asked_once_ahead_of_its_turn() {
     drop(held);
     let mut third = accepted_now(&registry);
     let placed = stage.execute(&mut third).await;
-    assert!(placed.is_ok(), "the line has room again");
+    assert!(placed.is_ok(), "the load limit has room again");
     let engine = stage.policy_registry.engine();
     let (mut passes, mut tickets) = (0, 0);
     engine

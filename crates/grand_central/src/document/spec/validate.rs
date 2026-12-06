@@ -46,7 +46,7 @@ use crate::{
 
 mod admission;
 #[cfg(feature = "in-process")]
-mod lines;
+mod load_limits;
 mod profile;
 
 /// A field path under construction, for the messages.
@@ -2613,14 +2613,14 @@ impl PolicySpec {
             })?;
             positions.insert(name.as_str(), position);
         }
-        // The pressure lines of the admissions that are on, each with the
+        // The load limits of the admissions that are on, each with the
         // count of sends its side's profiles keep: built while the build
         // still lists its counts, and handed to the engine behind it.
         #[cfg(feature = "in-process")]
         let admitted = {
             let sent = |settings| build.count_sent(settings);
             let shared = catalog.reads_share();
-            lines::admitted_of(self, &signal_columns, sent, shared, &mut deferred)?
+            load_limits::admitted_of(self, &signal_columns, sent, shared, &mut deferred)?
         };
         #[cfg(feature = "in-process")]
         if let Some((loads, sizes)) = admitted.as_ref().map(|admitted| admitted.needs()) {

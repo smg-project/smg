@@ -230,7 +230,7 @@ const TENANTS: &str = "<!-- a host that states tenants -->";
 /// page of a rate limit by tenant.
 const TENANT_DOCUMENTS: usize = 1;
 
-/// The mark on the line before a document that turns on a hold. It runs
+/// The mark on the load limit before a document that turns on a hold. It runs
 /// under a host that states each request's priority band and says that it
 /// holds requests, as an SMG gateway does with its priority scheduler off,
 /// and the stock catalog refuses it at the admission's `enabled`.
@@ -592,7 +592,7 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
             let words = refusal(&block.body);
             assert!(
                 words.as_deref().is_some_and(|words| words.ends_with(
-                    ".by: a limit by tenant, under a host that states no tenant is not in this build"
+                    ".by: a rate limit by tenant, under a host that states no tenant is not in this build"
                 )),
                 "the stock catalog on a document by tenant of the {name} says {words:?}"
             );
@@ -603,7 +603,8 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
                 .err()
                 .map(|error| error.to_string());
             // The engine over worker lists counts a limit. A build without
-            // it refuses a limit of an admission that is on, at its `limits`.
+            // it refuses a limit of an admission that is on, at its
+            // `rate_limits`.
             #[cfg(feature = "in-process")]
             assert_eq!(
                 refused, None,
@@ -612,7 +613,7 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
             #[cfg(not(feature = "in-process"))]
             assert!(
                 refused.as_deref().is_some_and(|words| words
-                    .ends_with(".limits: a limit of an admission that is on is not in this build")),
+                    .ends_with(".rate_limits: a rate limit of an admission that is on is not in this build")),
                 "a document by tenant of the {name}, in a build without the engine over worker lists, says {refused:?}"
             );
         }

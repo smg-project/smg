@@ -4,7 +4,7 @@ mod admitted;
 mod budget;
 mod by_request;
 mod canary;
-mod encoders_line;
+mod encoders_load_limit;
 mod held;
 mod limit;
 mod named;

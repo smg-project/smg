@@ -6,16 +6,17 @@
 use super::*;
 use crate::service::controller::frame_decision::{self, FrameBuffers};
 
-/// A leading bed whose document holds every band under zero, with its
-/// one line full. The line's whole limit is under a request's part, so the
-/// first request of such a band takes the idle line whole. The bed asks
-/// that one at the engine, where no lease is filed and its booking stands.
-/// Each request of such a band behind it takes a ticket.
+/// A leading bed whose document holds every band under zero, with its one
+/// load limit full. The load limit's whole ceiling is under a request's
+/// part, so the first request of such a band takes the idle load limit
+/// whole. The bed asks that one at the engine, where no lease is filed and
+/// its booking stands. Each request of such a band behind it takes a
+/// ticket.
 fn holds(steps: impl IntoIterator<Item = Step>) -> Bed {
     let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
     document.generation = 1;
-    let lines = serde_json::json!([{ "used": { "sent.requests": 8 }, "capacity": 1 }]);
-    let spec = holding_with(document, lines, StageRegistry::builtin());
+    let load_limits = serde_json::json!([{ "used": { "sent.requests": 8 }, "capacity": 1 }]);
+    let spec = holding_with(document, load_limits, StageRegistry::builtin());
     let bed = bed(Some(spec), true, (1, 8), steps);
     let fills = at_the_engine(&bed, held_frame(9, None));
     assert!(fills.pick().is_some(), "the idle line's room: {fills:?}");

@@ -542,23 +542,23 @@ pub(super) fn three<'a>(
             place(engine, request, lists, items, &mut Call::default())
         }
         // No item stated: the three lists are placed as their pair. Under
-        // a document a line of which reads the encoders' pool, their list
+        // a document a load limit of which reads the encoders' pool, their list
         // is asked its word first: the pair's road asks its two lists
         // alone.
-        None if engine.document.lines_encoders => asked_then_paired(engine, request, lists),
+        None if engine.document.load_limits_encoders => asked_then_paired(engine, request, lists),
         None => pair::place(engine, request, &lists.pair, &mut Call::default()),
     }
 }
 
-/// Three lists with no item under a document a line of which reads the
+/// Three lists with no item under a document a load limit of which reads the
 /// encoders' pool: the encoders' list is asked its word
 /// ([`admitted::encoders_asked`](super::super::admitted::encoders_asked)),
 /// and the lists are then placed as their pair. The list is asked where
-/// the lines of the request's own model may read that pool, as its
+/// the load limits of the request's own model may read that pool, as its
 /// prefills' list says. Out of line: with the ask in its own body,
 /// [`three`] paid 8 instructions more a request with an item under a
 /// document that turns no admission on, counted with Callgrind. A
-/// document with no such line now pays one test of its own word on the
+/// document with no such load limit now pays one test of its own word on the
 /// road of three lists with no item, and nothing on the other.
 #[inline(never)]
 fn asked_then_paired<'a>(

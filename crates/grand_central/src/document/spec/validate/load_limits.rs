@@ -1,25 +1,25 @@
-//! The pressure lines of the admissions that are on, and their limits,
+//! The load limits of the admissions that are on, and their rate limits,
 //! built for the engine that keeps them.
 //!
-//! An admission under `log-only` judges each request of a band it holds
-//! and counts what it would hold. It holds no request. Its lines are the
-//! document's: each line's sum by the names of `has-room`, its capacity
+//! An admission under `count-only` judges each request of a band it holds
+//! and counts what it would hold. It holds no request. Its load limits are the
+//! document's: each load limit's sum by the names of `has-room`, its capacity
 //! less the headroom, its reopen mark, the pool of its side and that
 //! side's count of sends.
 //!
 //! An admission under `enforce` holds requests, under a host that says it
-//! holds them: the engine keeps the words of its hold beside its lines
+//! holds them: the engine keeps the words of its hold beside its load limits
 //! ([`Hold`]).
 //!
 //! What this build does not run is noted by its path, behind the checks
 //! of the admissions' shape and of what they ask of a host
-//! ([`check_admissions`](super::admission::check_admissions)): a line of
+//! ([`check_admissions`](super::admission::check_admissions)): a load limit of
 //! the `encode` pool whose sum names a `sent.` term, and an admission
 //! whose bindings keep two counts of sends on one side.
 //!
 //! An admission's limits are built here too, each with its budget by the
-//! admission's `share` and in its own mode. The words of a line are asked
-//! of an admission that states one: an admission with no line holds no
+//! admission's `share` and in its own mode. The words of a load limit are asked
+//! of an admission that states one: an admission with no load limit holds no
 //! request, reads no pool, and keeps no count of sends.
 
 use std::sync::Arc;
@@ -32,11 +32,11 @@ use super::{
 };
 use crate::{
     document::spec::{
-        AdmissionLimit, AdmissionLine, AdmissionMode, BindingAdmission, BindingSpec, PolicySpec,
-        SpecError,
+        AdmissionLoadLimit, AdmissionMode, AdmissionRateLimit, BindingAdmission, BindingSpec,
+        PolicySpec, SpecError,
     },
     engine::framework::{
-        admission::{Admitted, Hold, LineRule},
+        admission::{Admitted, Hold, LoadLimitRule},
         limits::Limit,
     },
     load::signals::SignalColumn,
@@ -44,14 +44,14 @@ use crate::{
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
-/// What this build lacks under a line of the `encode` side whose sum
-/// names a `sent.` term: no count takes an encoder's send. A line of the
+/// What this build lacks under a load limit of the `encode` side whose sum
+/// names a `sent.` term: no count takes an encoder's send. A load limit of the
 /// encoders reads what they report, and only gates.
-const ENCODE_LINE_COUNTS_SENDS: &str =
-    "an admission that is on, whose line of the `encode` pool names a `sent.` term";
+const ENCODE_LOAD_LIMIT_COUNTS_SENDS: &str =
+    "an admission that is on, whose load limit of the `encode` pool names a `sent.` term";
 
 /// What this build lacks where two bindings of one admission keep two
-/// counts of sends on one side: an admission's line reads one count.
+/// counts of sends on one side: an admission's load limit reads one count.
 const SECOND_TALLY: &str = "an admission that is on, whose bindings' profiles of one side state \
                             another `sent_ttl_ms` or `sent_report_delay_ms`";
 
@@ -62,12 +62,12 @@ fn names(binding: &BindingSpec, name: &str) -> bool {
 
 /// What the engine keeps of the admissions `spec` turns on, each with the
 /// bindings that name it: `None` where it turns none on. An admission that
-/// no binding names does nothing. One that states lines is turned on with
-/// them, and one that states limits with those: an admission of both is
+/// no binding names does nothing. One that states load limits is turned on with
+/// them, and one that states rate limits with those: an admission of both is
 /// both. `signals` are the document's, resolved.
 /// `sent` hands out the count of sends under a profile's two settings: a
-/// line with a `sent.` term makes the profiles of its side keep that
-/// count, as a `least-cost` with such a term does. A line that names a
+/// load limit with a `sent.` term makes the profiles of its side keep that
+/// count, as a `least-cost` with such a term does. A load limit that names a
 /// signal, in its sum or as its capacity, has the engine keep the
 /// document's signals ([`Admitted::name_signals`]).
 /// `reads_share` is the host's word of an admission's `share`: for a
@@ -77,7 +77,7 @@ fn names(binding: &BindingSpec, name: &str) -> bool {
 ///
 /// # Errors
 ///
-/// A name of a line's sum that reads neither a field of this build nor a
+/// A name of a load limit's sum that reads neither a field of this build nor a
 /// signal the document declares, and a capacity that is neither a finite
 /// number above zero nor such a signal.
 pub(super) fn admitted_of(
@@ -100,26 +100,27 @@ pub(super) fn admitted_of(
             continue;
         };
         let at = At::new(format!("admissions.{name}"));
-        let lined = !admission.lines.is_empty();
+        let load_limited = !admission.load_limits.is_empty();
         let enforce = admission.mode == AdmissionMode::Enforce;
         for (place, binding) in &named {
             let path = || format!("bindings[{place}].admission");
-            // A line reads one count of sends a side: the first binding's.
-            if lined && !keep_one_tally(first, binding, &spec.profiles) {
+            // A load limit reads one count of sends a side: the first
+            // binding's.
+            if load_limited && !keep_one_tally(first, binding, &spec.profiles) {
                 deferred.note(path(), SECOND_TALLY);
             }
         }
-        let mut rules = Vec::with_capacity(admission.lines.len());
-        for (index, line) in admission.lines.iter().enumerate() {
-            let at = At::new(format!("{}.lines[{index}]", at.0));
-            let mut terms = Vec::with_capacity(line.used.len());
+        let mut rules = Vec::with_capacity(admission.load_limits.len());
+        for (index, load_limit) in admission.load_limits.iter().enumerate() {
+            let at = At::new(format!("{}.load_limits[{index}]", at.0));
+            let mut terms = Vec::with_capacity(load_limit.used.len());
             let mut signal_terms = Vec::new();
-            // The coefficient of the line's own term, which the names'
+            // The coefficient of the load limit's own term, which the names'
             // one resolver does not know: the shape's check took the name
-            // for this line, or refused it.
+            // for this load limit, or refused it.
             let mut uncached = 0.0;
-            for (written, &coefficient) in &line.used {
-                if written == AdmissionLine::UNCACHED_TOKENS {
+            for (written, &coefficient) in &load_limit.used {
+                if written == AdmissionLoadLimit::UNCACHED_TOKENS {
                     uncached = coefficient;
                     continue;
                 }
@@ -129,13 +130,14 @@ pub(super) fn admitted_of(
                 }
             }
             // Under a signal the capacity is one: each worker's value scales
-            // the line's bound.
-            let (capacity, by_signal) = super::profile::capacity_of(&line.capacity, signals, &at)?;
+            // the load limit's bound.
+            let (capacity, by_signal) =
+                super::profile::capacity_of(&load_limit.capacity, signals, &at)?;
             reads |= !signal_terms.is_empty() || by_signal.is_some();
-            let side = line.pool.as_deref().unwrap_or("single");
+            let side = load_limit.pool.as_deref().unwrap_or("single");
             let counts = terms.iter().any(|(term, _)| term.reads_sent());
             if side == "encode" && counts {
-                deferred.note(at.field("used"), ENCODE_LINE_COUNTS_SENDS);
+                deferred.note(at.field("used"), ENCODE_LOAD_LIMIT_COUNTS_SENDS);
                 continue;
             }
             // The side's count of sends, under the two settings of the
@@ -146,9 +148,9 @@ pub(super) fn admitted_of(
                 report_delay_ms: profile.sent_report_delay_ms,
                 uncached_floor: None,
             });
-            let pool = LineRule::pool_of(side);
+            let pool = LoadLimitRule::pool_of(side);
             let tally = settings.filter(|_| counts).map(&mut sent);
-            // The side's count for the line's own term: the same two
+            // The side's count for the load limit's own term: the same two
             // settings, under the floor of that profile's mean prefill.
             // A send stands there at the tokens left to prefill.
             let left = profile.filter(|_| uncached != 0.0).map(|profile| {
@@ -165,12 +167,12 @@ pub(super) fn admitted_of(
             // that drops the rule keeps the sends counted under it, and a
             // pick kept under an earlier spec is counted at its send.
             let beside = tally.as_ref().or(left.as_ref());
-            rules.push(LineRule {
+            rules.push(LoadLimitRule {
                 pool,
                 loads: terms.iter().any(|(term, _)| term.reads_load()),
                 terms: Coefficients::of(&terms),
-                bound: (1.0 - line.headroom) * capacity,
-                reopen: line.reopen,
+                bound: (1.0 - load_limit.headroom) * capacity,
+                reopen: load_limit.reopen,
                 untold: beside.map(|count| admitted.untold_count(pool, count)),
                 sent: tally,
                 uncached,
@@ -180,26 +182,30 @@ pub(super) fn admitted_of(
             });
         }
         let places = || named.iter().map(|(place, _)| *place);
-        if !admission.limits.is_empty() {
+        if !admission.rate_limits.is_empty() {
             // A host that counts for every gateway at once reads no share:
             // each budget there is the limit's whole amount.
             let share = if reads_share { admission.share } else { 1.0 };
-            let built = |limit: &AdmissionLimit| {
+            let built = |limit: &AdmissionRateLimit| {
                 let [(_, requests), (_, tokens), kinds @ ..] = limit.amounts();
                 let kinds = kinds.map(|(_, amount)| amount);
                 let enforces = limit.mode == AdmissionMode::Enforce;
                 let limit = Limit::new(limit.by, requests, tokens, share);
                 limit.with_kinds(kinds, share).enforcing(enforces)
             };
-            admitted.limit(name, admission.limits.iter().map(built).collect(), places());
+            admitted.limit(
+                name,
+                admission.rate_limits.iter().map(built).collect(),
+                places(),
+            );
         }
-        if lined {
+        if load_limited {
             let bands = &admission.priority;
             let bands = (bands.min.unwrap_or(i32::MIN), bands.max.unwrap_or(i32::MAX));
-            // The shape's check refused an admission with a line that leaves
-            // one of the three out: each is read with a word that holds
-            // nothing. An admission with no line states none, and builds no
-            // hold.
+            // The shape's check refused an admission with a load limit that
+            // leaves one of the three out: each is read with a word that
+            // holds nothing. An admission with no load limit states none,
+            // and builds no hold.
             let retry = admission.retry_after_s.as_ref();
             let least = retry.and_then(|retry| retry.min).unwrap_or(1);
             let most = retry.and_then(|retry| retry.max).unwrap_or(least);
@@ -214,7 +220,7 @@ pub(super) fn admitted_of(
         }
         any = true;
     }
-    // A line that names a signal reads each worker's named values, which
+    // A load limit that names a signal reads each worker's named values, which
     // are made under the document's whole list of signals.
     if reads {
         admitted.name_signals(signals);
@@ -223,5 +229,5 @@ pub(super) fn admitted_of(
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/unit/document/spec/validate/lines/tests.rs"]
+#[path = "../../../../tests/unit/document/spec/validate/load_limits/tests.rs"]
 mod tests;

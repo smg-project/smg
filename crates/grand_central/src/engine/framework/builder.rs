@@ -68,7 +68,7 @@ impl EngineBuilder {
     }
 
     /// The count of sends under `settings` for a reader that is no stage of
-    /// a profile, an admission's pressure line: the count an earlier
+    /// a profile, an admission's load limit: the count an earlier
     /// reader asked for under the same two ([`Self::sent_under`]), or a new
     /// one, which the engine then tells each send as it tells every count.
     #[cfg(feature = "in-process")]

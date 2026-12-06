@@ -352,7 +352,7 @@ fn uncached_floor(p: &ProfileSpec) -> Option<u32> {
 /// entry's where several write one, and the parameter's default where
 /// none does: the floor of a count that credits a send's remainder. It is
 /// the floor of the profile's own count ([`uncached_floor`]), and of the
-/// count an admission's line reads `sent.uncached_tokens` from, where the
+/// count an admission's load limit reads `sent.uncached_tokens` from, where the
 /// side's first binding names the profile.
 pub(super) fn mean_prefill(p: &ProfileSpec) -> u32 {
     let mean = p.score.iter().rev().find_map(|entry| match entry {
@@ -789,7 +789,7 @@ fn filter_of(
 /// One worker's capacity as the field `capacity` under `at` writes it: a
 /// finite number above zero, or a signal the document declares, with its
 /// column. Under a signal the number is that of a capacity of one: a
-/// row's value scales it. The rule of `has-room` and an admission's line
+/// row's value scales it. The rule of `has-room` and an admission's load limit
 /// write the field alike.
 pub(super) fn capacity_of(
     capacity: &Capacity,

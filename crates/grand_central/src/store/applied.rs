@@ -241,7 +241,7 @@ impl Applied {
 
     /// A snapshot the store's host read off its load monitor's channel,
     /// told to the store's engine at `now` under the engine's own catch
-    /// ([`InProcess::reported`]). The lines of an admission that is on
+    /// ([`InProcess::reported`]). The load limits of an admission that is on
     /// restate each worker whose report is new in `loads`. A controller
     /// tells each publication of its monitor, as the engine's own task
     /// does in a gateway's process.

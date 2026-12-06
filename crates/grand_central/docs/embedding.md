@@ -124,7 +124,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
 
 - Under a hash index a single request decided inside a placement map its host lends states nothing.
-  Under `spill.uncached_credit`, or an admission's line of `sent.uncached_tokens`, its pick of a worker the request's head names states the head in tokens (`OverlapSource::Map`).
+  Under `spill.uncached_credit`, or an admission's load limit of `sent.uncached_tokens`, its pick of a worker the request's head names states the head in tokens (`OverlapSource::Map`).
   A host observes no cache series from that source.
 
 - The word on the prefix margin stays `false`.
@@ -510,7 +510,7 @@ A placement made by a controller's answer asks that decode again over the link i
 An admission under `mode: enforce` can make a request of a held band wait.
 A host is handed such a spec only where its catalog says `StageRegistry::holding_requests`.
 That word promises the four steps below.
-A line that reads a `load.` name is fed by the engine's own task: a host that holds requests under such a line spawns it.
+A load limit that reads a `load.` name is fed by the engine's own task: a host that holds requests under such a load limit spawns it.
 
 1. `InProcess::place` answers `Unplaced::Held(ticket)`.
    The host keeps the request and its connection, and sends its client nothing.
@@ -567,10 +567,10 @@ That ticket's turn comes at once: its ask waits for the kept frame's answer, or 
 So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
 The link's credit and the admission's `queue_size` bound the asks that tickets keep.
 
-A request that passes books its part on the admission's lines until its send is counted.
+A request that passes books its part on the admission's load limits until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
-Such a request is in no line from that decision to its send.
+Such a request is in no load limit from that decision to its send.
 
 The placing calls alone take a ticket back.
 A request that a host decides by its own lists passes the same hold, and that call hands no ticket back.

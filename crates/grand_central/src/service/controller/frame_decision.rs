@@ -1654,7 +1654,7 @@ pub(crate) fn issue(
         untold: !hears,
         ..record_of(front, taken, term, (pick, first), Side::Single, sized)
     };
-    // A request that booked its part on an admission's lines keeps the
+    // A request that booked its part on an admission's load limits keeps the
     // booking under its seed until its lease is filed ([`rebooked`]).
     let booked = pick.targets.booked();
     let told = |lease: &Lease| {
@@ -1694,7 +1694,7 @@ pub(crate) fn issue(
 }
 
 /// At the filing of a pick whose request booked its part on an
-/// admission's lines. The decision kept that booking under the request's
+/// admission's load limits. The decision kept that booking under the request's
 /// seed. It stands under the number of the lease `filed` from here, where
 /// the words the file tells of the lease end it ([`lease_words`]). A pick
 /// that was filed no lease books no part from here, on either pool of a
@@ -1918,7 +1918,7 @@ pub(crate) fn issue_pair(
                 stages.decode_issued(lease, &target, || store.lists(target.id));
                 if booked {
                     // The counts of sends hold the decode from here, so
-                    // its part of the booking ends behind them: a line
+                    // its part of the booking ends behind them: a load limit
                     // reads the decode twice for an instant, and never in
                     // neither.
                     decode_taken(stages, lease.id);
@@ -2359,7 +2359,7 @@ pub(crate) fn issue_decode(
 
 /// Behind the issue of a pair's decode side that its stages hear of,
 /// under a document with an admission: the booking the pair's lease keeps
-/// ends on the decodes' lines. The issue is where a count of sends takes
+/// ends on the decodes' load limits. The issue is where a count of sends takes
 /// the decode.
 ///
 /// A decode issued with its prefill is taken at the pair's filing, behind
@@ -2377,10 +2377,10 @@ pub(crate) fn issue_decode(
 /// which ends what a kept side's issue left booked. A decider that takes
 /// its own issue back tells no word through the file, and ends that part
 /// by this function (`decision_slots::take_back`): the lease may leave
-/// the file at that write. The decodes' lines read one decode too few
+/// the file at that write. The decodes' load limits read one decode too few
 /// from there. Where the side's stages hear its issue, they do so until
 /// the pair's next decode call or its end. A kept side's next issue is
-/// counted nowhere and books nothing again: its lines read one too few
+/// counted nowhere and books nothing again: its load limits read one too few
 /// until that side's dispatch, or the pair's end.
 ///
 /// [`lease_words`]: super::lease_words

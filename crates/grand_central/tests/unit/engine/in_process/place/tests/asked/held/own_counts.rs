@@ -349,7 +349,7 @@ async fn an_ask_no_later_one_mends_ends_the_hosts_own_ticket_as_a_turn() {
 /// The host's own engine counts no second answer of a request the host
 /// held on a ticket of its own: the mint counted that request `held`. A
 /// controller's answer that is given up leaves the request to the engine,
-/// whose pass counts nothing more. Where the engine's own line holds the
+/// whose pass counts nothing more. Where the engine's own load limit holds the
 /// request, the ticket it takes counts as a ticket alone, with no second
 /// `held`. Behind the close the engine's refusal counts no `closed` among
 /// the requests. A request that states no ticket counts by the engine's
@@ -358,11 +358,11 @@ async fn an_ask_no_later_one_mends_ends_the_hosts_own_ticket_as_a_turn() {
 async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_ticket() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    // Two workers of one send each: the line's limit is two.
+    // Two workers of one send each: the load limit's ceiling is two.
     let mut tight = admitting("enforce");
     let line = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
     let batch = tight.admissions.get_mut("batch").expect("the admission");
-    batch.lines = serde_json::from_value(line).expect("a line");
+    batch.load_limits = serde_json::from_value(line).expect("a load limit");
     let host = Host::of(holds(tight), 2, &peer);
     let request = host.request();
     let stating = |own: Ticket| PlaceRequest {
@@ -386,7 +386,7 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     };
     assert_eq!(counted(&host), turned, "a pass behind an answer given up");
 
-    // A request that states no ticket takes the line's last room.
+    // A request that states no ticket takes the load limit's last room.
     let second = host.engine.place(&request).expect("room");
     let filled = Counted {
         passed: 1,
@@ -394,7 +394,7 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     };
     assert_eq!(counted(&host), filled, "a new arrival's pass");
 
-    // The engine's own line holds the next request the host held.
+    // The engine's own load limit holds the next request the host held.
     let own = own_ticket(&host, &mut peer, &request).await;
     let again = stating(own);
     let unasked = host
@@ -403,7 +403,7 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     let asked = unasked.await;
     let waits = asked.place(&again).map(|_| ());
     let Err(Unplaced::Held(engines)) = waits else {
-        panic!("the engine's line is full: {waits:?}");
+        panic!("the engine's load limit is full: {waits:?}");
     };
     assert_ne!(engines.id, own.id, "a ticket of the engine's own");
     let held_on = Counted {
@@ -434,7 +434,7 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     drop((first, second));
 }
 
-/// A spec that turns the admission to `log-only` while the host's own
+/// A spec that turns the admission to `count-only` while the host's own
 /// ticket waits counts its request by its own mode, where the host's own
 /// engine decides it: the requests' rows are the later mode's, as they
 /// are for a request on a ticket of the engine's own file. The ticket
@@ -447,7 +447,7 @@ async fn a_push_to_log_only_counts_the_request_on_the_hosts_own_ticket_by_its_mo
     let request = host.request();
     let own = own_ticket(&host, &mut peer, &request).await;
 
-    let mut next = admitting("log-only");
+    let mut next = admitting("count-only");
     next.generation = 2;
     let catalog = StageRegistry::builtin()
         .stating_priorities()

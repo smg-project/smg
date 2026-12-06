@@ -33,7 +33,7 @@ fn holding() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
 
 /// A store whose document is the preset `name` and holds every band under
 /// zero of [`BOOKED`] ([`holding_under`]), with two workers: two requests
-/// fit under its line.
+/// fit under its load limit.
 fn held_under(name: &str) -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     bed_of(holding_under(name, 1))
 }
@@ -249,7 +249,7 @@ fn a_released_ticket_leaves_the_file_at_its_own_gateways_word() {
 /// request is placed, and the request of the run before waits on.
 #[test]
 fn a_frame_that_states_a_number_of_the_run_before_is_a_new_arrival() {
-    // The run before: its line is full, and request 3 takes a ticket.
+    // The run before: its load limit is full, and request 3 takes a ticket.
     let before = holding();
     for id in 1..=2 {
         asked(&before, (id, GATEWAY), None, false);
@@ -257,7 +257,7 @@ fn a_frame_that_states_a_number_of_the_run_before_is_a_new_arrival() {
     let old = ticket_of(&asked(&before, (3, GATEWAY), None, false));
 
     // The run behind the restart, a store and an engine of its own under
-    // the same term: its line is full, and request 6 takes a ticket.
+    // the same term: its load limit is full, and request 6 takes a ticket.
     let behind = holding();
     let store = &behind.0;
     let hand = open(store, GATEWAY);
@@ -307,12 +307,14 @@ fn filed(
     })
 }
 
-/// What the one line of the store's document reads, and how many parts
+/// What the one load limit of the store's document reads, and how many parts
 /// stand booked under its engine.
 pub(super) fn booked_on(store: &MemoryStore) -> (Vec<f64>, usize) {
     store.with_snapshot(|world| {
         let mut used = Vec::new();
-        world.front().admission_lines(|line| used.push(line.used));
+        world
+            .front()
+            .admission_load_limits(|load_limit| used.push(load_limit.used));
         let admitted = world.spec().engine().admitted();
         (used, booked(admitted.expect("an admission is on")))
     })
@@ -320,7 +322,7 @@ pub(super) fn booked_on(store: &MemoryStore) -> (Vec<f64>, usize) {
 
 /// A request that books its part keeps the booking under its lease from
 /// the filing on, and the words the file tells of that lease end it. A
-/// dispatch moves the part to the count of sends: the line reads the
+/// dispatch moves the part to the count of sends: the load limit reads the
 /// request once. A release ends the part. An end that no dispatch came
 /// ahead of leaves no booking behind it.
 #[test]
@@ -407,9 +409,9 @@ fn a_seed_that_reads_as_a_leases_number_keeps_its_own_booking() {
 }
 
 /// A lease outlives the document it was issued under. Its request's part
-/// was booked on that document's lines, and the next document's lines
-/// never held it. The words of the lease move no booking there, and its
-/// dispatch is counted as any send.
+/// was booked on that document's load limits, and the next document's load
+/// limits never held it. The words of the lease move no booking there, and
+/// its dispatch is counted as any send.
 #[test]
 fn a_booked_lease_of_an_earlier_document_moves_no_booking_of_the_next() {
     let bed = holding();
@@ -486,8 +488,8 @@ fn a_stage_that_unwinds_a_lease_word_leaves_no_part_booked() {
     document.generation = 1;
     let profile = document.profiles.get_mut("random");
     profile.expect("the preset's profile").pick = "unwinds".into();
-    let line = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let bed = bed_of(holding_with(document, line, catalog));
+    let load_limit = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let bed = bed_of(holding_with(document, load_limit, catalog));
     let store = &bed.0;
     let hand = open(store, GATEWAY);
 
@@ -505,7 +507,7 @@ fn a_stage_that_unwinds_a_lease_word_leaves_no_part_booked() {
 /// A controller reads no `share`: it keeps one room for every gateway,
 /// and says so of itself over whatever catalog it is handed. Each hold is
 /// built at the whole share under that word. So under a spec that states
-/// a half both requests fit under the line of two, and the third takes a
+/// a half both requests fit under the load limit of two, and the third takes a
 /// ticket. That ticket's turn comes where one request's part ends, as
 /// the whole room has it. A host that reads the share passes one request
 /// under the same spec: the half of two.
@@ -516,8 +518,8 @@ fn a_controller_reads_no_share_and_hands_out_the_whole_room() {
     let halved = |catalog: StageRegistry| {
         let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
         document.generation = 1;
-        let line = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-        bed_of(holding_at(0.5, document, line, catalog))
+        let load_limit = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+        bed_of(holding_at(0.5, document, load_limit, catalog))
     };
     let alone = halved(StageRegistry::builtin());
     let fits = asked(&alone, (1, GATEWAY), None, false);
@@ -537,7 +539,7 @@ fn a_controller_reads_no_share_and_hands_out_the_whole_room() {
     assert!(second.is_some(), "both fit under the whole room");
     let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
     lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
-    // Time is no event of a line: the controller's tick wakes the order.
+    // Time is no event of a load limit: the controller's tick wakes the order.
     store.with_snapshot(|world| world.applied().sweep(Instant::now()));
     let turned = asked(&bed, (3, GATEWAY), Some(ticket), false);
     assert!(turned.pick().is_some(), "by the whole room: {turned:?}");

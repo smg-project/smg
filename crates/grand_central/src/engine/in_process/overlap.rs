@@ -98,7 +98,7 @@
 //! pass's test of them and of the decision.
 //!
 //! One decision takes a lock of another module inside the naming: a held
-//! request that its admission's lines size by its estimate takes its
+//! request that its admission's load limits size by its estimate takes its
 //! admission step there (`deepest`, the module `hold`), and that step may
 //! take the lock of the file of tickets. It is taken under no lock of
 //! this module, by the paragraph above, and the file takes none of these.
@@ -4149,7 +4149,7 @@ pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFact
 /// its entry's larger reading. Nothing where nobody is named among the
 /// places.
 ///
-/// An admission's line that reads the tokens left to prefill sizes a held
+/// An admission's load limit that reads the tokens left to prefill sizes a held
 /// request by it ([`super::hold`]): the pick may be another worker, and
 /// its send then counts more than the request booked.
 pub(super) fn deepest(feed: Feed<'_>, places: Option<&[u32]>, request_blocks: u32) -> Overlap {

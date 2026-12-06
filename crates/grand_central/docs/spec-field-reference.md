@@ -150,29 +150,29 @@ The `least-cost` weight is at most 1e15.
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `enabled` | boolean | | `false` | The switch. |
-| `mode` | string | `log-only` or `enforce` | `log-only` | Whether the admission holds requests, or only judges and counts. |
+| `mode` | string | `count-only` or `enforce` | `count-only` | Whether the admission holds requests, or only judges and counts. |
 | `priority` | map of `min` and `max` | Signed 32-bit integers, both inclusive | `{ max: -1 }` | The priority bands the admission may hold. |
-| `lines` | list of lines | At most 4 | `[]` | The pressure lines of the hold. |
-| `queue_timeout_ms` | integer | 1 to 3599999 | Unset; required with a line | The longest a held request waits. |
-| `queue_size` | integer | 1 to 65535 | Unset; required with a line | The most requests the admission holds at one time: in one gateway, or at a controller for all its gateways. |
-| `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Unset; required with a line | The range a refusal's retry hint is drawn from, in seconds. |
-| `share` | number | Above 0, at most 1 | `1` | The part of a line's room and a limit's budget one host may use. |
-| `limits` | list of limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
+| `load_limits` | list of load limits | At most 4 | `[]` | The load limits of the hold. |
+| `queue_timeout_ms` | integer | 1 to 3599999 | Unset; required with a load limit | The longest a held request waits. |
+| `queue_size` | integer | 1 to 65535 | Unset; required with a load limit | The most requests the admission holds at one time: in one gateway, or at a controller for all its gateways. |
+| `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Unset; required with a load limit | The range a refusal's retry hint is drawn from, in seconds. |
+| `share` | number | Above 0, at most 1 | `1` | The part of a load limit's room and a rate limit's budget one host may use. |
+| `rate_limits` | list of limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
-### `admissions.<name>.lines[]`
+### `admissions.<name>.load_limits[]`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `pool` | string | A side of the plan of each binding that names the admission | The one side of `single` | The side whose pool the line reads. |
+| `pool` | string | A side of the plan of each binding that names the admission | The one side of `single` | The side whose pool the load limit reads. |
 | `used` | map of value name to coefficient | At least one; no coefficient of 0 | Required | The pool's used amount, summed as `has-room` sums it. A `sent.` term leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
 | `capacity` | number, or `signal.<name>` | A number above 0 | Required | One worker's capacity, in the units of `used`. |
 | `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free. |
-| `reopen` | number | Above 0, at most 1 | `0.9` | The share of the limit at which a crossed line clears. |
+| `reopen` | number | Above 0, at most 1 | `0.9` | The share of the ceiling at which a crossed load limit clears. |
 
-One value name of `used` is a line's own: `sent.uncached_tokens`, on the `single` side in a host's own process.
-Every other line refuses it.
+One value name of `used` is a load limit's own: `sent.uncached_tokens`, on the `single` side in a host's own process.
+Every other load limit refuses it.
 
-### `admissions.<name>.limits[]`
+### `admissions.<name>.rate_limits[]`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
@@ -182,7 +182,7 @@ Every other line refuses it.
 | `uncached_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on under a controller, or that an `epd` binding names | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |
 | `cached_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on under a controller, or that an `epd` binding names | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
 | `output_tokens_per_minute` | integer | 1 to 4294967295; refused in an admission that is on under a controller, or that an `epd` binding names | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
-| `mode` | string | `log-only` or `enforce` | `log-only` | Whether the limit refuses, or only judges and counts. |
+| `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
 
 ## `plans.pd-pair`
 

@@ -1,4 +1,4 @@
-//! The cases of an admission that keeps a booking under a line that names
+//! The cases of an admission that keeps a booking under a load limit that names
 //! a signal, fed by the engine's own task.
 
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use crate::engine::in_process::task::tests::{monitor, settle, spawned};
 
 /// One report a worker of the list, sampled now: the worker at each place
 /// states the signal `held` at that value, in tokens. Each states `ahead`
-/// too, a signal that no line names.
+/// too, a signal that no load limit names.
 fn stating(held: &[f64]) -> HashMap<String, WorkerLoadResponse> {
     let sampled_at = Some(tokio::time::Instant::now().into_std());
     let value = |name: &str, value: f64| NamedValue {
@@ -45,18 +45,19 @@ fn declaring(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// Under `enforce`, a line that names a signal is crossed by what its
-/// workers state, and a request of a held band then waits on a ticket.
-/// The next snapshot the engine's task takes states less. Its restate
-/// clears the line at its reopen mark and gives the ticket its turn, with
-/// no request and no pass of the upkeep between. The document declares two
-/// signals and the line names the second by name: each worker's values are
-/// made under the document's whole list.
+/// Under `enforce`, a load limit that names a signal is crossed by what its
+/// workers state, and a request of a held band then waits on a ticket. The
+/// next snapshot the engine's task takes states less. Its restate clears
+/// the load limit at its reopen mark and gives the ticket its turn, with no
+/// request and no pass of the upkeep between. The document declares two
+/// signals and the load limit names the second by name: each worker's
+/// values are made under the document's whole list.
 #[tokio::test(start_paused = true)]
-async fn a_value_that_lands_clears_a_crossed_line_and_gives_a_ticket_its_turn() {
-    // Two workers of 100 tokens each: the line's limit is 200.
-    let lines = json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity": 100 }]);
-    let document = declaring(holding(stock("round_robin"), 1, lines, 1));
+async fn a_value_that_lands_clears_a_crossed_load_limit_and_gives_a_ticket_its_turn() {
+    // Two workers of 100 tokens each: the load limit's ceiling is 200.
+    let load_limits =
+        json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity": 100 }]);
+    let document = declaring(holding(stock("round_robin"), 1, load_limits, 1));
     let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -69,7 +70,7 @@ async fn a_value_that_lands_clears_a_crossed_line_and_gives_a_ticket_its_turn() 
     };
     let waits = place(None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the line is crossed: {waits:?}");
+        panic!("the load limit is crossed: {waits:?}");
     };
     assert_eq!(held(engine), (vec![210.0], 0), "what the two workers state");
     assert_eq!(counted(engine, AdmissionResult::Held), 1);
@@ -89,24 +90,24 @@ async fn a_value_that_lands_clears_a_crossed_line_and_gives_a_ticket_its_turn() 
     task.abort();
 }
 
-/// A line may name signals alone. The validator holds every admission
-/// with lines to one line that counts the engine's own sends, so the
-/// engine asks its host the load reports whatever its other lines read,
-/// and a worker's values come with them. Here the first line counts sends
-/// alone and stays open. The second reads the signal alone: what its
-/// workers state crosses it, and the next snapshot the engine's task
-/// takes clears it and gives the waiting ticket its turn. The turn books
-/// the request's part on the line that counts sends, and none on the
-/// other.
+/// A load limit may name signals alone. The validator holds every admission
+/// with load limits to one load limit that counts the engine's own sends,
+/// so the engine asks its host the load reports whatever its other load
+/// limits read, and a worker's values come with them. Here the first load
+/// limit counts sends alone and stays open. The second reads the signal
+/// alone: what its workers state crosses it, and the next snapshot the
+/// engine's task takes clears it and gives the waiting ticket its turn. The
+/// turn books the request's part on the load limit that counts sends, and
+/// none on the other.
 #[tokio::test(start_paused = true)]
-async fn a_line_of_signals_alone_is_fed_by_the_reports_its_admission_asks() {
-    // Two workers: the first line's limit is 2000 sends, the second's 200
-    // tokens.
-    let lines = json!([
+async fn a_load_limit_of_signals_alone_is_fed_by_the_reports_its_admission_asks() {
+    // Two workers: the first load limit's ceiling is 2000 sends, the
+    // second's 200 tokens.
+    let load_limits = json!([
         { "used": { "sent.requests": 1 }, "capacity": 1000 },
         { "used": { "signal.held": 1 }, "capacity": 100 },
     ]);
-    let document = declaring(holding(stock("round_robin"), 1, lines, 1));
+    let document = declaring(holding(stock("round_robin"), 1, load_limits, 1));
     let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -119,7 +120,7 @@ async fn a_line_of_signals_alone_is_fed_by_the_reports_its_admission_asks() {
     };
     let waits = place(None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the second line is crossed: {waits:?}");
+        panic!("the second load limit is crossed: {waits:?}");
     };
     assert_eq!(held(engine), (vec![0.0, 210.0], 0));
 
@@ -129,7 +130,7 @@ async fn a_line_of_signals_alone_is_fed_by_the_reports_its_admission_asks() {
     assert_eq!(
         held(engine).0,
         [1.0, 80.0],
-        "the part the turn books, on the first line alone"
+        "the part the turn books, on the first load limit alone"
     );
     let placed = place(Some(ticket)).expect("its turn came");
     assert_eq!(held(engine), (vec![1.0, 80.0], 1));
@@ -138,17 +139,19 @@ async fn a_line_of_signals_alone_is_fed_by_the_reports_its_admission_asks() {
     task.abort();
 }
 
-/// Under `log-only` at a `share` under 1, this host's share is a part of
-/// the room that the workers' values leave on a line that names a signal.
-/// What the workers state is the reports' part of the line, and each pass
+/// Under `count-only` at a `share` under 1, this host's share is a part of
+/// the room that the workers' values leave on a load limit that names a signal.
+/// What the workers state is the reports' part of the load limit, and each pass
 /// books beside it. A value that lands moves that room: the next requests
 /// are judged against it, and none waits on a ticket.
 #[tokio::test(start_paused = true)]
 async fn a_share_under_one_is_a_part_of_the_room_a_signals_values_leave() {
-    // Two workers of 100 each: the line's limit is 200, and a request adds
+    // Two workers of 100 each: the load limit's ceiling is 200, and a
+    // request adds
     // 10. The workers state 120, so 80 is left: this host's half is 40.
-    let lines = json!([{ "used": { "sent.requests": 10, "signal.held": 1 }, "capacity": 100 }]);
-    let document = declaring(logging(stock("round_robin"), 1, lines, 0.5));
+    let load_limits =
+        json!([{ "used": { "sent.requests": 10, "signal.held": 1 }, "capacity": 100 }]);
+    let document = declaring(logging(stock("round_robin"), 1, load_limits, 0.5));
     let engine = log_hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));

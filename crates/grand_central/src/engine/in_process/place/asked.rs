@@ -1747,7 +1747,7 @@ impl<G: Generation> Asked<'_, G> {
     /// admission that every binding of the request's model names, under
     /// `enforce`, for the request's band. A first ask of such a band that
     /// gets no answer is answered a ticket of the host's own
-    /// ([`Unplaced::Held`]), whatever the admission's lines read. No
+    /// ([`Unplaced::Held`]), whatever the admission's load limits read. No
     /// controller tells that ticket's turn: the request asks again as
     /// one that kept its ticket, and no word of the ticket crosses the
     /// wire. Its wait ends at the admission's longest wait, with the

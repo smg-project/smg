@@ -34,14 +34,14 @@ pub use routing_settings::{
 };
 pub use spec::{
     routing_key::{strip_lineage, DerivedKey, DerivedKeys, KeySource, KeySources, ISSUED_SESSION},
-    AcrossRanks, Admission, AdmissionLimit, AdmissionLine, AdmissionMode, AdmissionSpec,
+    AcrossRanks, Admission, AdmissionLoadLimit, AdmissionMode, AdmissionRateLimit, AdmissionSpec,
     AffinitySource, Assignment, BestParams, BestWithTemperatureParams, BindingAdmission,
     BindingSpec, BoundedLoadParams, Bounds, BucketParams, CanarySpec, Capacity,
     ConsistentHashParams, CostMargin, DecodePick, Digest, ExplainSpec, FilterSpec, FilterStage,
     HasRoomParams, HeaderMatch, IndexKind, IndexSpec, KeySourceSpec, KvPressureParams,
-    LeastCostParams, LeastLoadParams, LimitBy, Match, NamedPlugin, Needs, OverloadSpec,
-    OverloadSwitch, OverloadWord, OverloadWordDiffers, Override, Pairing, PdPairPlanSpec, PickSpec,
-    PickStage, PlanName, PlansSpec, PluginFailure, PolicySpec, PrefixAffinityParams, ProfileSpec,
+    LeastCostParams, LeastLoadParams, Match, NamedPlugin, Needs, OverloadSpec, OverloadSwitch,
+    OverloadWord, OverloadWordDiffers, Override, Pairing, PdPairPlanSpec, PickSpec, PickStage,
+    PlanName, PlansSpec, PluginFailure, PolicySpec, PrefixAffinityParams, ProfileSpec, RateLimitBy,
     Recovery, ResidentWorkParams, RoutingKeySpec, RulePlaced, ScoreSpec, ScoreStage, SessionsSpec,
     ShadowSpec, ShedWordDiffers, SignalSpec, SpecError, SpillParams, Unreported, ViewListPositions,
     ViewLists, ViewSpec, WarmupSliceParams, Weight, API_VERSION, DENIED_HEADERS,

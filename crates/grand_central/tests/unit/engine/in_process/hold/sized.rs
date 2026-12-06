@@ -1,11 +1,11 @@
-//! The cases of an admission's line that reads the tokens left to prefill
-//! (`sent.uncached_tokens`), in a host's own process. A send counts on such
-//! a line at its prompt's tokens less what its worker holds of them, never
-//! under the floor of the count that the term reads. A held request books
-//! its estimate of that number: its prompt's tokens less what the deepest
-//! holder its decision is named holds. The step is taken inside the
-//! decision's naming, so a request that takes a ticket leaves its ticket
-//! and its count, and nothing else.
+//! The cases of an admission's load limit that reads the tokens left to
+//! prefill (`sent.uncached_tokens`), in a host's own process. A send counts
+//! on such a load limit at its prompt's tokens less what its worker holds
+//! of them, never under the floor of the count that the term reads. A held
+//! request books its estimate of that number: its prompt's tokens less what
+//! the deepest holder its decision is named holds. The step is taken inside
+//! the decision's naming, so a request that takes a ticket leaves its
+//! ticket and its count, and nothing else.
 
 use std::{borrow::Cow, collections::HashMap, thread, time::Duration};
 
@@ -38,14 +38,14 @@ use crate::{
 /// carries hashes for.
 const PROMPT: u32 = 4_096;
 
-/// What a send counts on the line where its worker holds its prompt whole:
-/// the floor of the count that the term reads, the mean prefill that the
-/// profile's load stage states by default.
+/// What a send counts on the load limit where its worker holds its prompt
+/// whole: the floor of the count that the term reads, the mean prefill that
+/// the profile's load stage states by default.
 const FLOOR: f64 = 1_024.0;
 
-/// One line of the tokens left to prefill over two workers of 6,144 each:
-/// its limit is three whole prompts.
-fn lines() -> Value {
+/// One load limit of the tokens left to prefill over two workers of 6,144 each:
+/// its ceiling is three whole prompts.
+fn load_limits() -> Value {
     json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 6144 }])
 }
 
@@ -126,7 +126,7 @@ impl Road {
     }
 }
 
-/// The story each road is held to, over two workers and a line of three
+/// The story each road is held to, over two workers and a load limit of three
 /// whole prompts.
 ///
 /// A send of a prompt nobody holds counts whole. A held request of that
@@ -175,7 +175,7 @@ async fn told(road: Road) {
     let before = keeps(&list, &unseen);
     let waits = place(-100, None, &unseen).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the line has no room for it: {waits:?}");
+        panic!("the load limit has no room for it: {waits:?}");
     };
     assert_eq!(counted(engine, AdmissionResult::Held), 1);
     assert_eq!(keeps(&list, &unseen), before, "a ticket stores nothing");
@@ -204,9 +204,9 @@ async fn told(road: Road) {
 }
 
 /// The document of a preset whose first binding names the admission of
-/// these cases ([`lines`]), as a host that holds requests validates it.
+/// these cases ([`load_limits`]), as a host that holds requests validates it.
 fn sized(document: PolicySpec) -> AppliedSpec {
-    validated(&holding(document, 1, lines(), 8))
+    validated(&holding(document, 1, load_limits(), 8))
 }
 
 /// Inside the match of a token tree its host lends, a held request is
@@ -351,7 +351,7 @@ async fn a_ticketed_request_of_a_pinned_key_renews_no_pin() {
         };
 
         // The key's first request is its profile's, and its dispatch
-        // makes the pin. Two held requests of no key then fill the line.
+        // makes the pin. Two held requests of no key then fill the load limit.
         let mut first = place(0, &talks, None, 0).expect("a placement");
         first.sent(Side::Single);
         let made = idle();
@@ -361,7 +361,7 @@ async fn a_ticketed_request_of_a_pinned_key_renews_no_pin() {
 
         let waits = place(-100, &talks, None, 0).map(|_| ());
         let Err(Unplaced::Held(ticket)) = waits else {
-            panic!("{rule_placed:?}: the line is full: {waits:?}");
+            panic!("{rule_placed:?}: the load limit is full: {waits:?}");
         };
         assert_eq!(counted(engine, AdmissionResult::Held), 1);
         assert_eq!(idle(), made, "{rule_placed:?}: no pin is renewed");
@@ -407,7 +407,7 @@ async fn a_ticket_keeps_the_part_it_was_issued_for() {
     assert_eq!(held(engine), (vec![3.0 * whole], 3), "{booked:?}");
     let waits = place(-100, None, 0).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the line is full: {waits:?}");
+        panic!("the load limit is full: {waits:?}");
     };
 
     // A send of the same prompt, of a band that is not held: its worker
@@ -433,7 +433,7 @@ async fn a_ticket_keeps_the_part_it_was_issued_for() {
 }
 
 /// An end gives back what its send put in. A send to the worker that
-/// holds its prompt whole counts the floor on the line, and its request's
+/// holds its prompt whole counts the floor on the load limit, and its request's
 /// end takes the floor out again. The send that nobody held stays whole
 /// until its own end.
 #[test]
@@ -463,13 +463,13 @@ fn the_end_of_a_send_to_its_holder_gives_back_the_floor() {
 }
 
 /// A ticket that waits across a pushed spec keeps the part it was issued
-/// for. One that a line of `sent.tokens` issued states no tokens left to
-/// prefill. Where the later spec's line reads them, its turn books its
+/// for. One that a load limit of `sent.tokens` issued states no tokens left to
+/// prefill. Where the later spec's load limit reads them, its turn books its
 /// whole prompt, as a request with no estimate does, and the booking's end
 /// takes the same tokens out again: at its request's send, and where its
 /// request is given up.
 #[tokio::test]
-async fn a_ticket_of_a_line_of_whole_tokens_books_its_whole_prompt_under_the_term() {
+async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_the_term() {
     // Two workers of 6,144 tokens each: the limit is three whole prompts.
     let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity": 6144 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, whole_tokens, 8));
@@ -483,22 +483,30 @@ async fn a_ticket_of_a_line_of_whole_tokens_books_its_whole_prompt_under_the_ter
     let fitted = [(); 3].map(|()| place(None).expect("room"));
     let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
         Err(Unplaced::Held(ticket)) => ticket,
-        other => panic!("the line is full: {other:?}"),
+        other => panic!("the load limit is full: {other:?}"),
     };
     let [first, second, third] = [(); 3].map(|()| waits(place(None)));
 
-    // The later spec keeps the admission, and its line reads the tokens
+    // The later spec keeps the admission, and its load limit reads the tokens
     // left to prefill. One ticket's turn has the list asked, with nothing
-    // booked: the two others book by the later line.
-    let next = validated(&holding(stock("round_robin"), 2, lines(), 8));
+    // booked: the two others book by the later load limit.
+    let next = validated(&holding(stock("round_robin"), 2, load_limits(), 8));
     engine.apply(next).expect("a number above the standing");
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(first).await, Turn::Now);
     let asked = place(Some(first)).expect("its turn came");
     drop((fitted, asked));
     engine.sweep(Instant::now());
-    assert_eq!(engine.turn(second).await, Turn::Now, "by the later line");
-    assert_eq!(engine.turn(third).await, Turn::Now, "by the later line");
+    assert_eq!(
+        engine.turn(second).await,
+        Turn::Now,
+        "by the later load limit"
+    );
+    assert_eq!(
+        engine.turn(third).await,
+        Turn::Now,
+        "by the later load limit"
+    );
     let whole = f64::from(PROMPT);
     assert_eq!(held(engine), (vec![2.0 * whole], 0), "two whole prompts");
 
@@ -515,54 +523,55 @@ async fn a_ticket_of_a_line_of_whole_tokens_books_its_whole_prompt_under_the_ter
     assert_eq!(held(engine), (vec![whole], 0), "the send alone is left");
 }
 
-/// A spec whose line reads the tokens left to prefill is warned of once
+/// A spec whose load limit reads the tokens left to prefill is warned of once
 /// at its start, where its view reads 256 block hashes of a prompt or
 /// fewer: the estimate that sizes its held requests reads no deeper. The
-/// line says which reader of the estimate the spec holds, and a pushed
-/// spec is warned of as the first is. A deeper view gets no line, and
-/// neither does a spec whose line reads `sent.tokens`.
+/// load limit says which reader of the estimate the spec holds, and a pushed
+/// spec is warned of as the first is. A deeper view gets no load limit, and
+/// neither does a spec whose load limit reads `sent.tokens`.
 #[test]
-fn a_spec_whose_line_reads_the_term_is_warned_of_its_read_depth() {
+fn a_spec_whose_load_limit_reads_the_term_is_warned_of_its_read_depth() {
     let warned = |said: &str| {
-        let of_depth = |line: &&str| line.contains("estimated uncached tokens");
+        let of_depth = |load_limit: &&str| load_limit.contains("estimated uncached tokens");
         said.lines().filter(of_depth).count()
     };
     let mut engine = None;
-    let said = logged(|| engine = Some(hosted(&holding(stock("round_robin"), 1, lines(), 8))));
+    let said =
+        logged(|| engine = Some(hosted(&holding(stock("round_robin"), 1, load_limits(), 8))));
     assert_eq!(warned(&said), 1, "once: {said}");
     for stated in ["WARN", "depth_blocks=256", "by_match=false", "by_line=true"] {
         assert!(said.contains(stated), "{stated}: {said}");
     }
     let engine = engine.expect("the engine started");
-    let again = validated(&holding(stock("round_robin"), 2, lines(), 8));
+    let again = validated(&holding(stock("round_robin"), 2, load_limits(), 8));
     let said = logged(|| engine.apply(again).expect("a number above the standing"));
     assert_eq!(warned(&said), 1, "a pushed spec: {said}");
 
-    let mut deep = holding(stock("round_robin"), 1, lines(), 8);
+    let mut deep = holding(stock("round_robin"), 1, load_limits(), 8);
     deep.view.max_block_hashes = 257;
     let said = logged(|| _ = hosted(&deep));
     assert_eq!(warned(&said), 0, "a deeper view: {said}");
     let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity": 6144 }]);
     let plain = holding(stock("round_robin"), 1, whole_tokens, 8);
     let said = logged(|| _ = hosted(&plain));
-    assert_eq!(warned(&said), 0, "a line of whole tokens: {said}");
+    assert_eq!(warned(&said), 0, "a load limit of whole tokens: {said}");
 }
 
 /// A spec may hold both readers of the estimate: a binding that matches
 /// by a request's estimated uncached tokens, and an admission under
-/// `log-only` whose line reads the tokens left to prefill. Each takes a
+/// `count-only` whose load limit reads the tokens left to prefill. Each takes a
 /// number of its own: the match over the model's workers, ahead of the
-/// binding, and the line by the binding's own naming. A request finds
+/// binding, and the load limit by the binding's own naming. A request finds
 /// its binding once: the binding its estimate names decides it, the
-/// admission judges it once, and its send counts on the line.
+/// admission judges it once, and its send counts on the load limit.
 #[test]
-fn a_match_by_the_estimate_stands_beside_a_line_of_the_term() {
+fn a_match_by_the_estimate_stands_beside_a_load_limit_of_the_term() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "profiles":{
           "cold":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
         "admissions":{"batch":{"enabled":true,
-          "lines":[{"used":{"sent.uncached_tokens":1},"capacity":6144}],
+          "load_limits":[{"used":{"sent.uncached_tokens":1},"capacity":6144}],
           "queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{"min":1,"max":2}}},
         "bindings":[
           {"match":{"model":"*","uncached_tokens":{"min":4096}},"profile":"cold",
@@ -596,10 +605,11 @@ fn a_match_by_the_estimate_stands_beside_a_line_of_the_term() {
     assert_eq!(counted(engine, AdmissionResult::Passed), 2, "judged once");
 }
 
-/// A request that states no prompt asks nothing of such a line, and is
-/// judged against what the others left all the same: the judgment goes by
-/// the lines' own word, not by the size of the part. An open line passes
-/// it, booked at no token, and at a full line it takes a ticket.
+/// A request that states no prompt asks nothing of such a load limit, and
+/// is judged against what the others left all the same: the judgment goes
+/// by the load limits' own word, not by the size of the part. An open load
+/// limit passes it, booked at no token, and at a full load limit it takes a
+/// ticket.
 #[test]
 fn a_request_of_no_prompt_is_judged_against_what_the_others_left() {
     let (engine, _tree) = lending(sized(stock("cache_aware")));
@@ -607,7 +617,7 @@ fn a_request_of_no_prompt_is_judged_against_what_the_others_left() {
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let bare = request(-100, 0, None, WorkerLists::Single(members.lent()));
-    let fits = engine.place(&bare).expect("an open line passes it");
+    let fits = engine.place(&bare).expect("an open load limit passes it");
     assert_eq!(held(engine), (vec![0.0], 1), "booked at no token");
     drop(fits);
     let booked = [0, 1_000_000, 2_000_000].map(|first| {
@@ -621,7 +631,7 @@ fn a_request_of_no_prompt_is_judged_against_what_the_others_left() {
     let waits = engine.place(&bare).map(|_| ());
     assert!(
         matches!(waits, Err(Unplaced::Held(_))),
-        "a full line holds it: {waits:?}"
+        "a full load limit holds it: {waits:?}"
     );
     assert_eq!(held(engine), (vec![full], 3));
     drop(booked);
@@ -629,15 +639,15 @@ fn a_request_of_no_prompt_is_judged_against_what_the_others_left() {
 }
 
 /// A retry and a decision that a placing call makes again take no step
-/// under such lines, as under any. The call's first decision takes the
+/// under such load limits, as under any. The call's first decision takes the
 /// step inside its naming and books the request's part. The call can send
 /// to none of that decision's targets and gives it up, which ends the
 /// booking: the request is counted once, and placed by a later decision
 /// with nothing booked. A retry is neither judged nor counted. The send
-/// of each counts on the line.
+/// of each counts on the load limit.
 #[test]
 fn a_retry_and_a_decision_made_again_take_no_step() {
-    let engine = in_order(holding(stock("cache_aware"), 1, lines(), 8));
+    let engine = in_order(holding(stock("cache_aware"), 1, load_limits(), 8));
     let list = pool(14);
     for worker in &list[..8] {
         worker.set_status(WorkerStatus::NotReady);
@@ -669,20 +679,20 @@ fn a_retry_and_a_decision_made_again_take_no_step() {
 }
 
 /// A request that books its part and whose decision unwinds, places it
-/// nowhere or declines it ahead of its rows leaves no part on the lines.
-/// The step is taken inside the naming, and its booking stands outside
-/// it: the booking ends where the panic passes it, and where the call
-/// gives up a pick it can send to no target of. A decision that reaches
-/// no naming takes the step behind it, at the whole prompt. Each of these
-/// requests is counted once, and none is held behind a part that another
-/// left: each line's limit is three such parts, and each form runs six in
-/// a row.
+/// nowhere or declines it ahead of its rows leaves no part on the load
+/// limits. The step is taken inside the naming, and its booking stands
+/// outside it: the booking ends where the panic passes it, and where the
+/// call gives up a pick it can send to no target of. A decision that
+/// reaches no naming takes the step behind it, at the whole prompt. Each of
+/// these requests is counted once, and none is held behind a part that
+/// another left: each load limit's ceiling is three such parts, and each
+/// form runs six in a row.
 #[test]
 fn a_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
     let tokens = prompt(0);
     let entry = Entry(&tokens);
     let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));
-    let engine = panicking(holding(stock("cache_aware"), 1, lines(), 8));
+    let engine = panicking(holding(stock("cache_aware"), 1, load_limits(), 8));
     let members = PublishedList::new(pool(2));
     for _ in 0..6 {
         let placed = engine.place(&stating(-100, None, &members, &entry, &()));
@@ -691,9 +701,9 @@ fn a_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
     assert_eq!(counted(engine, AdmissionResult::Passed), 6);
     assert_eq!(held(engine), (vec![0.0], 0), "behind six panics");
 
-    // The line counts the two workers that are ready, and the three
+    // The load limit counts the two workers that are ready, and the three
     // decisions of a call name the twelve that are not.
-    let engine = in_order(holding(stock("cache_aware"), 1, lines(), 8));
+    let engine = in_order(holding(stock("cache_aware"), 1, load_limits(), 8));
     let list = pool(14);
     for worker in &list[..12] {
         worker.set_status(WorkerStatus::NotReady);
@@ -725,23 +735,23 @@ fn a_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
     assert_eq!(held(engine), (vec![0.0], 0), "behind six declines");
 }
 
-/// One trace of requests under `enforce` and under `log-only` at the whole
+/// One trace of requests under `enforce` and under `count-only` at the whole
 /// `share`: each admission judges a request by the same part, its
 /// estimate, so the two pass the same requests and the count
 /// `would-hold` says what `enforce` holds. A request that passes is sent
 /// at once. Three passes of the trace stand on the estimate: a judgment
 /// by the whole prompt would not pass them. The trace ends at its first
 /// hold: behind a waiting ticket `enforce` keeps the order, which
-/// `log-only` does not count.
+/// `count-only` does not count.
 #[test]
 fn log_only_counts_by_the_part_that_enforce_books() {
     // What an engine answers the trace: its passes, the requests it held
-    // or would hold, and its line's use at the end.
+    // or would hold, and its load limit's use at the end.
     let traced = |engine: &'static InProcess| {
         let list = pool(2);
         let members = PublishedList::new(Arc::clone(&list));
         // A miss, then its prompt again, a prompt nobody holds, and the
-        // first prompt four times more: the line's limit is reached at
+        // first prompt four times more: the load limit's ceiling is reached at
         // the last but one.
         let trace = [0, 0, 1_000_000, 0, 0, 0, 0];
         let mut sent = Vec::new();
@@ -754,7 +764,7 @@ fn log_only_counts_by_the_part_that_enforce_books() {
             let Ok(mut placement) = placed.map(Placement::kept) else {
                 continue;
             };
-            // A request that `log-only` would hold is given up unsent, as
+            // A request that `count-only` would hold is given up unsent, as
             // the one `enforce` holds is not sent.
             if at != 0 && counted(engine, AdmissionResult::Passed) == passed {
                 continue;
@@ -769,23 +779,27 @@ fn log_only_counts_by_the_part_that_enforce_books() {
     };
     let (enforcing, _tree) = lending(sized(stock("cache_aware")));
     let catalog = StageRegistry::builtin().stating_priorities();
-    let logged = logging(stock("cache_aware"), 1, lines(), 1.0);
+    let logged = logging(stock("cache_aware"), 1, load_limits(), 1.0);
     let logged = AppliedSpec::validate_in(&logged, &catalog, &[]);
     let (logging, _tree) = lending(logged.expect("the document validates"));
     let enforced = traced(kept(enforcing));
     let limit = 3.0 * f64::from(PROMPT);
-    assert_eq!(enforced, (5, 1, vec![limit]), "five passes fill the line");
+    assert_eq!(
+        enforced,
+        (5, 1, vec![limit]),
+        "five passes fill the load limit"
+    );
     assert_eq!(traced(kept(logging)), enforced);
 }
 
-/// Under `log-only` at a `share` under 1 a pass books its estimate, as
-/// under `enforce`: this host's half of the line is a prompt and a half,
+/// Under `count-only` at a `share` under 1 a pass books its estimate, as
+/// under `enforce`: this host's half of the load limit is a prompt and a half,
 /// so behind one whole send two requests of the held prompt pass and the
 /// third is counted `would-hold`. Sized whole, none would pass.
 #[test]
 fn a_share_under_one_books_a_pass_at_its_estimate() {
     let catalog = StageRegistry::builtin().stating_priorities();
-    let logged = logging(stock("cache_aware"), 1, lines(), 0.5);
+    let logged = logging(stock("cache_aware"), 1, load_limits(), 0.5);
     let logged = AppliedSpec::validate_in(&logged, &catalog, &[]);
     let (engine, _tree) = lending(logged.expect("the document validates"));
     let engine = kept(engine);
@@ -816,7 +830,7 @@ fn a_share_under_one_books_a_pass_at_its_estimate() {
 fn charging(mut document: PolicySpec) -> PolicySpec {
     let limits = json!([{ "by": "admission", "tokens_per_minute": 1_000_000 }]);
     for admission in document.admissions.values_mut() {
-        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
     document
 }
@@ -839,7 +853,7 @@ fn good() -> Outcome {
 }
 
 /// Under a limit of tokens a host keeps the word of each request's charge
-/// to the end of its lease. A request of lines that read the tokens left
+/// to the end of its lease. A request of load limits that read the tokens left
 /// to prefill takes its step inside its decision there too. It books its
 /// estimate, and its word is kept behind the same pick, under the same
 /// key. Its send ends the booking and counts what its worker leaves, and
@@ -848,7 +862,7 @@ fn good() -> Outcome {
 /// its turn keeps the word made again beside the part the turn booked.
 #[tokio::test]
 async fn a_charged_request_books_its_estimate_and_keeps_its_word() {
-    let document = charging(holding(stock("cache_aware"), 1, lines(), 8));
+    let document = charging(holding(stock("cache_aware"), 1, load_limits(), 8));
     let (engine, _tree) = lending(validated(&document));
     let engine = kept(engine);
     let list = pool(2);
@@ -895,12 +909,12 @@ async fn a_charged_request_books_its_estimate_and_keeps_its_word() {
         "one release ends both"
     );
 
-    // The line's limit is three whole prompts: one more fits, and the
+    // The load limit's ceiling is three whole prompts: one more fits, and the
     // next takes a ticket.
     let booked = place(-100, None, 2_000_000).expect("room");
     let waits = place(-100, None, 3_000_000).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the line has no room for it: {waits:?}");
+        panic!("the load limit has no room for it: {waits:?}");
     };
     assert_eq!(words(engine), 2, "a ticket leaves no word");
     drop(booked);
@@ -918,13 +932,13 @@ async fn a_charged_request_books_its_estimate_and_keeps_its_word() {
     assert_eq!((held(engine).1, words(engine)), (0, 0));
 }
 
-/// Under `log-only` at the whole `share` such a request is judged by its
+/// Under `count-only` at the whole `share` such a request is judged by its
 /// estimate with nothing booked, and its word is kept alone behind its
 /// pick: its end takes it.
 #[test]
 fn a_charged_request_under_log_only_is_judged_by_its_estimate() {
     let catalog = StageRegistry::builtin().stating_priorities();
-    let logged = charging(logging(stock("cache_aware"), 1, lines(), 1.0));
+    let logged = charging(logging(stock("cache_aware"), 1, load_limits(), 1.0));
     let logged = AppliedSpec::validate_in(&logged, &catalog, &[]);
     let (engine, _tree) = lending(logged.expect("the document validates"));
     let engine = kept(engine);
@@ -942,8 +956,9 @@ fn a_charged_request_under_log_only_is_judged_by_its_estimate() {
     let whole = f64::from(PROMPT);
     let mut first = place(0);
     first.sent(Side::Single);
-    // Two more sends of the held prompt reach the line's limit only where
-    // each counts whole: judged by its estimate, the third request passes.
+    // Two more sends of the held prompt reach the load limit's ceiling only
+    // where each counts whole: judged by its estimate, the third request
+    // passes.
     let mut sent: Vec<_> = (0..2).map(|_| place(-100)).collect();
     sent.iter_mut().for_each(|placed| placed.sent(Side::Single));
     let mut third = place(-100);
@@ -962,17 +977,17 @@ fn a_charged_request_under_log_only_is_judged_by_its_estimate() {
 /// A pair of a model whose one binding is of the `single` plan is asked
 /// of that binding's admission ahead of its decline: the ask reads the
 /// admission by the request's model and phase, whatever plan its binding
-/// states. Under a line that reads the tokens left to prefill such a pair
-/// has no estimate. It counts at its whole prompt, by the lines' own
-/// rule, and what its booking moves in, its end moves out: the line reads
-/// nothing behind it. So it is under `log-only` at the whole `share`,
+/// states. Under a load limit that reads the tokens left to prefill such a pair
+/// has no estimate. It counts at its whole prompt, by the load limits' own
+/// rule, and what its booking moves in, its end moves out: the load limit reads
+/// nothing behind it. So it is under `count-only` at the whole `share`,
 /// which books nothing, and at a `share` under 1 and under `enforce`,
 /// where the pair books its part until its decision declines it. Six
-/// pairs in a row pass a line of three whole prompts.
+/// pairs in a row pass a load limit of three whole prompts.
 #[test]
 fn a_pair_under_a_singles_binding_counts_at_its_whole_prompt() {
-    let logged = |share: f64| log_hosted(&logging(stock("round_robin"), 1, lines(), share));
-    let enforced = hosted(&holding(stock("round_robin"), 1, lines(), 8));
+    let logged = |share: f64| log_hosted(&logging(stock("round_robin"), 1, load_limits(), share));
+    let enforced = hosted(&holding(stock("round_robin"), 1, load_limits(), 8));
     let tokens = prompt(0);
     for engine in [logged(1.0), logged(0.5), enforced] {
         let sides = Sides::two();
@@ -988,7 +1003,11 @@ fn a_pair_under_a_singles_binding_counts_at_its_whole_prompt() {
             assert!(declined.is_err(), "no binding of its plan: {declined:?}");
         }
         assert_eq!(counted(engine, AdmissionResult::Passed), 6);
-        assert_eq!(held(engine), (vec![0.0], 0), "nothing stays on the line");
+        assert_eq!(
+            held(engine),
+            (vec![0.0], 0),
+            "nothing stays on the load limit"
+        );
     }
 }
 
@@ -1003,16 +1022,16 @@ fn idle(sampled: &[Instant]) -> HashMap<String, WorkerLoadResponse> {
     stated.map(|(at, report)| (url(at), report)).collect()
 }
 
-/// The sums of the tokens left to prefill stand at zero behind passes,
-/// a ticket, a refusal and the reports that end the sends, with parts of
+/// The sums of the tokens left to prefill stand at zero behind passes, a
+/// ticket, a refusal and the reports that end the sends, with parts of
 /// three sizes among them: a whole prompt, the floor and no token. Each
-/// worker's report ends its own sends and no other's. A request of the
-/// line's whole limit then passes, which holds only where no sum keeps a
+/// worker's report ends its own sends and no other's. A request of the load
+/// limit's whole ceiling then passes, which holds only where no sum keeps a
 /// token: not the booked ones, the sent ones or those of a request that
 /// tries to book.
 #[tokio::test(start_paused = true)]
 async fn the_sums_stand_at_zero_behind_passes_a_ticket_a_refusal_and_the_reports() {
-    let document = holding(stock("cache_aware"), 1, lines(), 1);
+    let document = holding(stock("cache_aware"), 1, load_limits(), 1);
     let (engine, _tree) = lending(validated(&document));
     let engine = kept(engine);
     let list = pool(2);
@@ -1047,7 +1066,7 @@ async fn the_sums_stand_at_zero_behind_passes_a_ticket_a_refusal_and_the_reports
     assert_eq!(held(engine), (vec![2.0 * whole + FLOOR], 2));
     let waits = place(-100, None, 2_000_000).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the line has no room for it: {waits:?}");
+        panic!("the load limit has no room for it: {waits:?}");
     };
     let refused = place(-100, None, 3_000_000).map(|_| ());
     assert!(
@@ -1086,7 +1105,7 @@ async fn the_sums_stand_at_zero_behind_passes_a_ticket_a_refusal_and_the_reports
     let limit: Vec<u32> = (5_000_000..5_000_000 + 3 * PROMPT).collect();
     let entry = Entry(&limit);
     let fits = engine.place(&stating(-100, None, &members, &entry, &()));
-    let fits = fits.expect("a part of the whole limit passes an empty line");
+    let fits = fits.expect("a part of the whole ceiling passes an empty load limit");
     assert_eq!(held(engine), (vec![3.0 * whole], 1));
     drop(fits);
     task.abort();

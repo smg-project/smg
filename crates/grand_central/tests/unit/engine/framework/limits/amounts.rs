@@ -9,7 +9,7 @@ use super::*;
 
 /// A limit by `by` in `enforce`, of `requests` requests and `tokens`
 /// tokens a minute, in a host that holds the whole of them.
-fn enforcing(by: LimitBy, requests: Option<u32>, tokens: Option<u32>) -> Limit {
+fn enforcing(by: RateLimitBy, requests: Option<u32>, tokens: Option<u32>) -> Limit {
     Limit::new(by, requests, tokens, 1.0).enforcing(true)
 }
 
@@ -62,7 +62,7 @@ fn an_amount_is_counted_at_its_place_in_the_refusals_order() {
 #[test]
 fn a_refusal_names_the_first_amount_with_no_room() {
     // Two requests and a hundred tokens a minute.
-    let limits = [enforcing(LimitBy::Admission, Some(2), Some(100))];
+    let limits = [enforcing(RateLimitBy::Admission, Some(2), Some(100))];
     assert_eq!(lacking(&limits, NOBODY, 60, MINUTE), None);
     assert_eq!(
         lacking(&limits, NOBODY, 60, MINUTE),
@@ -96,7 +96,7 @@ fn a_refusal_names_the_first_amount_with_no_room() {
 /// the limit counts the refusal.
 #[test]
 fn a_request_no_retry_helps_names_its_amount() {
-    let by_admission = [enforcing(LimitBy::Admission, Some(10), Some(100))];
+    let by_admission = [enforcing(RateLimitBy::Admission, Some(10), Some(100))];
     assert_eq!(
         refused(&by_admission, NOBODY, 101, MINUTE),
         Some(NoRoom {
@@ -104,7 +104,7 @@ fn a_request_no_retry_helps_names_its_amount() {
             amount: Some(LimitAmount::Tokens)
         })
     );
-    let by_tenant = [enforcing(LimitBy::Tenant, None, Some(100))];
+    let by_tenant = [enforcing(RateLimitBy::Tenant, None, Some(100))];
     assert_eq!(
         refused(&by_tenant, tenant(1), 101, MINUTE),
         Some(NoRoom {
@@ -125,8 +125,8 @@ fn several_limits_name_the_first_amount_in_the_order_whatever_their_place() {
     for tokens_first in [true, false] {
         // A hundred tokens a minute for the admission, and one request a
         // minute for each tenant.
-        let of_tokens = enforcing(LimitBy::Admission, None, Some(100));
-        let of_requests = enforcing(LimitBy::Tenant, Some(1), None);
+        let of_tokens = enforcing(RateLimitBy::Admission, None, Some(100));
+        let of_requests = enforcing(RateLimitBy::Tenant, Some(1), None);
         let (limits, tokens_at) = if tokens_first {
             ([of_tokens, of_requests], 0)
         } else {
@@ -158,8 +158,8 @@ fn several_limits_name_the_first_amount_in_the_order_whatever_their_place() {
 #[test]
 fn the_judge_that_marks_names_the_amount_too() {
     let limits = [
-        enforcing(LimitBy::Admission, None, Some(100)),
-        enforcing(LimitBy::Admission, Some(1), None),
+        enforcing(RateLimitBy::Admission, None, Some(100)),
+        enforcing(RateLimitBy::Admission, Some(1), None),
     ];
     assert_eq!(judge_marking(&limits, NOBODY, 90, MINUTE), Ok(0b11));
     assert_eq!(
@@ -177,7 +177,7 @@ fn the_judge_that_marks_names_the_amount_too() {
 #[test]
 fn a_limit_that_does_not_enforce_counts_what_it_would_refuse_by_amount() {
     // Two requests and a hundred tokens a minute, counted alone.
-    let limit = Limit::new(LimitBy::Admission, Some(2), Some(100), 1.0);
+    let limit = Limit::new(RateLimitBy::Admission, Some(2), Some(100), 1.0);
     let answers = [(60, Answer::Passed), (60, Answer::WouldRefuse)];
     for (tokens, answer) in answers.into_iter().chain([(10, Answer::Passed)]) {
         assert_eq!(limit.charge(NOBODY, tokens, MINUTE), answer);
@@ -191,8 +191,8 @@ fn a_limit_that_does_not_enforce_counts_what_it_would_refuse_by_amount() {
     // One request a minute is enforced, and fifty tokens a tenant are
     // counted.
     let limits = [
-        enforcing(LimitBy::Admission, Some(1), None),
-        Limit::new(LimitBy::Tenant, None, Some(50), 1.0),
+        enforcing(RateLimitBy::Admission, Some(1), None),
+        Limit::new(RateLimitBy::Tenant, None, Some(50), 1.0),
     ];
     let a = tenant(1);
     assert_eq!(lacking(&limits, a, 40, MINUTE), None);
@@ -229,7 +229,7 @@ fn a_limit_that_does_not_enforce_counts_what_it_would_refuse_by_amount() {
 fn the_counts_by_amount_sum_to_the_results_count_over_every_lock() {
     // One request a minute for each tenant: each tenant's second request
     // lacks a request, and none lacks a token.
-    let limits = [enforcing(LimitBy::Tenant, Some(1), Some(1_000))];
+    let limits = [enforcing(RateLimitBy::Tenant, Some(1), Some(1_000))];
     thread::scope(|scope| {
         for worker in 0..8_u64 {
             let limits = &limits;
@@ -251,9 +251,9 @@ fn the_counts_by_amount_sum_to_the_results_count_over_every_lock() {
 /// told by amount.
 #[test]
 fn the_rows_by_amount_are_those_of_the_amounts_a_limit_states() {
-    let both = Limit::new(LimitBy::Admission, Some(1), Some(10), 1.0);
-    let of_requests = Limit::new(LimitBy::Admission, Some(1), None, 1.0);
-    let of_tokens = Limit::new(LimitBy::Tenant, None, Some(10), 1.0);
+    let both = Limit::new(RateLimitBy::Admission, Some(1), Some(10), 1.0);
+    let of_requests = Limit::new(RateLimitBy::Admission, Some(1), None, 1.0);
+    let of_tokens = Limit::new(RateLimitBy::Tenant, None, Some(10), 1.0);
     for answer in [Answer::Refused, Answer::WouldRefuse] {
         assert_eq!(
             rows(&both, answer),
@@ -286,14 +286,14 @@ fn the_rows_by_amount_are_those_of_the_amounts_a_limit_states() {
 #[test]
 fn a_successor_keeps_the_row_of_an_amount_it_states_no_more() {
     // One request a minute, with no word of tokens: the second lacks one.
-    let standing = [enforcing(LimitBy::Admission, Some(1), None)];
+    let standing = [enforcing(RateLimitBy::Admission, Some(1), None)];
     assert_eq!(lacking(&standing, NOBODY, 10, MINUTE), None);
     assert_eq!(
         lacking(&standing, NOBODY, 10, MINUTE),
         Some(LimitAmount::Requests)
     );
     // The limit at its place under the next document states tokens alone.
-    let next = enforcing(LimitBy::Admission, None, Some(100));
+    let next = enforcing(RateLimitBy::Admission, None, Some(100));
     next.succeed(&standing[0]);
     assert_eq!(
         rows(&next, Answer::Refused),
@@ -321,7 +321,7 @@ fn a_refusal_no_retry_helps_names_the_first_amount_all_the_same() {
         })
     };
     // One request and a hundred tokens a minute.
-    let limits = [enforcing(LimitBy::Admission, Some(1), Some(100))];
+    let limits = [enforcing(RateLimitBy::Admission, Some(1), Some(100))];
     assert_eq!(lacking(&limits, NOBODY, 10, MINUTE), None);
     assert_eq!(
         refused(&limits, NOBODY, 101, MINUTE),

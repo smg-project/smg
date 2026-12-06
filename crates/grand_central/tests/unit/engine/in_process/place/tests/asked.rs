@@ -948,7 +948,7 @@ fn limited() -> InProcess {
         "admissions": { "batch": {
             "enabled": true,
             "share": 0.5,
-            "limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
+            "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
         } },
         "bindings": [{ "match": { "model": "*" }, "profile": "round_robin", "admission": "batch" }]
     }"#;

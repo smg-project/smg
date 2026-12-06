@@ -221,7 +221,7 @@ impl InProcess {
     /// requests. Each was held, and the task went on. A run of the upkeep
     /// at the tick of a host that spawns no task of the engine is held
     /// and counted with them, and so is that host's read of a load
-    /// snapshot for an admission's lines. While the upkeep's
+    /// snapshot for an admission's load limits. While the upkeep's
     /// panics raise the count it does not run whole: session keys past
     /// their end can stay on file, though every request is still answered.
     /// While the follow's raise it, a join whose answer of the host

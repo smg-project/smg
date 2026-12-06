@@ -13,10 +13,10 @@ use crate::{
 const KEY: u64 = 7;
 
 /// [`pair_bed`] under a pair plan whose admission holds every band under
-/// zero ([`holding_with`]) with [`pool_lines`] of `capacity`. Its sessions
-/// rule covers the decode side alone, leaves a new key to the side's
-/// profile and keeps what it places from the profile: the decode of a
-/// key's later pair follows the key's pin, and is filed under that word.
+/// zero ([`holding_with`]) with [`pool_load_limits`] of `capacity`. Its
+/// sessions rule covers the decode side alone, leaves a new key to the
+/// side's profile and keeps what it places from the profile: the decode of
+/// a key's later pair follows the key's pin, and is filed under that word.
 fn kept_pairs(capacity: u32) -> Bed {
     let document = r#"{
       "apiVersion": "smg.policy/v1",
@@ -42,7 +42,7 @@ fn kept_pairs(capacity: u32) -> Bed {
     rule.sides = Some(vec!["decode".to_owned()]);
     pair_bed(holding_with(
         document,
-        pool_lines(capacity),
+        pool_load_limits(capacity),
         StageRegistry::builtin(),
     ))
 }
@@ -73,7 +73,7 @@ fn goes(store: &MemoryStore, hand: &Hand, lease: &Lease, side: proto::Side) {
 
 /// The key's first pair, which each side's profile places: filed with its
 /// decode and sent on both sides, so the key's pin stands on its decode.
-/// Each line reads that pair once from here, and nothing stands booked.
+/// Each load limit reads that pair once from here, and nothing stands booked.
 fn pinned(bed: &Bed, hand: &Hand) {
     let store = &bed.0;
     let (first, decode) = filed_keyed(bed, (1, false));
@@ -102,7 +102,7 @@ fn decode_of(store: &MemoryStore, lease: &Lease) -> (bool, LeaseState) {
 }
 
 /// A kept decode that a decode call issues keeps its part booked behind
-/// the call: no count of sends took the side there. The decodes' line
+/// the call: no count of sends took the side there. The decodes' load limit
 /// reads the pair once from its decision to its decode's dispatch, where
 /// the admissions' own count takes the send and the part ends behind it.
 #[test]
@@ -142,7 +142,7 @@ fn a_kept_decode_a_call_issues_books_on_to_its_dispatch() {
 }
 
 /// A kept decode issued with its prefill goes at its own instant. Its
-/// prefill's dispatch and end leave its part booked: the decodes' line
+/// prefill's dispatch and end leave its part booked: the decodes' load limit
 /// reads the decode until its own dispatch takes it into the admissions'
 /// own count.
 #[test]
@@ -164,16 +164,16 @@ fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_end() {
     );
 
     completed(store, &hand, &prefill_ended(&pair)).expect("the frame reads");
-    let (lines, parts) = booked_on(store);
+    let (load_limits, parts) = booked_on(store);
     assert_eq!(
-        (lines[1], parts),
+        (load_limits[1], parts),
         (2.0, 1),
         "the decode waits for its dispatch: its part stays"
     );
 
     goes(store, &hand, &pair, proto::Side::Decode);
-    let (lines, parts) = booked_on(store);
-    assert_eq!((lines[1], parts), (2.0, 0), "the send is read once");
+    let (load_limits, parts) = booked_on(store);
+    assert_eq!((load_limits[1], parts), (2.0, 0), "the send is read once");
 }
 
 /// The release of a prefill that never went, by name, leaves the part of
@@ -228,8 +228,12 @@ fn a_kept_decode_leaves_with_a_whole_release_and_a_chosen_one_with_its_prefill()
         "the chosen decode books"
     );
     completed(store, &hand, &prefill_ended(&chosen)).expect("the frame reads");
-    let (lines, parts) = booked_on(store);
-    assert_eq!((lines[1], parts), (1.0, 0), "it leaves with its prefill");
+    let (load_limits, parts) = booked_on(store);
+    assert_eq!(
+        (load_limits[1], parts),
+        (1.0, 0),
+        "it leaves with its prefill"
+    );
 }
 
 /// An issue of a kept decode that the file takes back ends its part. The
@@ -283,8 +287,8 @@ fn a_kept_decode_that_is_never_sent_leaves_at_its_own_deadline() {
     goes(store, &hand, &pair, proto::Side::Prefill);
     completed(store, &hand, &prefill_ended(&pair)).expect("the frame reads");
     let waits = |why: &str| {
-        let (lines, parts) = booked_on(store);
-        assert_eq!((lines[1], parts), (2.0, 1), "{why}");
+        let (load_limits, parts) = booked_on(store);
+        assert_eq!((load_limits[1], parts), (2.0, 1), "{why}");
     };
     waits("the decode waits for its dispatch: its part stays");
 
@@ -296,8 +300,12 @@ fn a_kept_decode_that_is_never_sent_leaves_at_its_own_deadline() {
     waits("inside its own deadline");
     let ended = store.expire(first + DISPATCH_TTL);
     assert_eq!(ended.len(), 1, "the deadline ends the side that waited");
-    let (lines, parts) = booked_on(store);
-    assert_eq!((lines[1], parts), (1.0, 0), "its release ends its part");
+    let (load_limits, parts) = booked_on(store);
+    assert_eq!(
+        (load_limits[1], parts),
+        (1.0, 0),
+        "its release ends its part"
+    );
 }
 
 /// A kept decode whose end is said ahead of its dispatch ends its part
@@ -312,14 +320,14 @@ fn a_kept_decode_that_ends_ahead_of_its_dispatch_ends_its_part() {
     let (pair, decode) = filed_keyed(&bed, (2, false));
     let decode = decode.expect("the decode is issued with its prefill");
     goes(store, &hand, &pair, proto::Side::Prefill);
-    let (lines, parts) = booked_on(store);
-    assert_eq!((lines[1], parts), (2.0, 1), "the decode waits");
+    let (load_limits, parts) = booked_on(store);
+    assert_eq!((load_limits[1], parts), (2.0, 1), "the decode waits");
 
     let ended = proto::Completed {
         side: proto::Side::Decode.into(),
         ..a_completed(pair.id.0, decode.booked)
     };
     completed(store, &hand, &ended).expect("the frame reads");
-    let (lines, parts) = booked_on(store);
-    assert_eq!((lines[1], parts), (1.0, 0), "its own end");
+    let (load_limits, parts) = booked_on(store);
+    assert_eq!((load_limits[1], parts), (1.0, 0), "its own end");
 }

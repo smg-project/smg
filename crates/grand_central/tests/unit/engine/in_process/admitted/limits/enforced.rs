@@ -183,7 +183,7 @@ fn refused_ahead(document: &PolicySpec, first: SingleFirst) {
     assert_eq!(refused, Some(shed(retry_after_secs)));
     assert_eq!(limits_of(engine), [([2, 1, 0, 0, 0], 1)]);
     let own = engine.loaded().members_of(members.lent());
-    assert!(own.lines[0].get().is_none(), "no whole decision ran");
+    assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
     let again = PlaceRequest {
         asked_again: true,
         ..asked(Some("a"), 0, lists)
@@ -267,15 +267,15 @@ fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
     );
 }
 
-/// The budget comes first: a request that a limit refuses is not judged
-/// against its admission's lines, whatever its band.
+/// The budget comes first: a request that a rate limit refuses is not judged
+/// against its admission's load limits, whatever its band.
 #[test]
-fn a_request_that_a_limit_refuses_is_not_judged_against_the_lines() {
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
-    let mut document = admitting(stock("round_robin"), 1, lines);
+fn a_request_that_a_rate_limit_refuses_is_not_judged_against_the_load_limits() {
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
     for admission in document.admissions.values_mut() {
-        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
     let engine = hosted(&document);
     let list = pool(2);
@@ -299,18 +299,22 @@ fn a_request_that_a_limit_refuses_is_not_judged_against_the_lines() {
     assert_eq!(
         counted(engine, Some(-100)),
         (1, 0),
-        "the lines were not asked of the refused request"
+        "the load limits were not asked of the refused request"
     );
 }
 
-/// A pushed document that turns a limit from `log-only` to `enforce`, at
+/// A pushed document that turns a limit from `count-only` to `enforce`, at
 /// its place and by its key, keeps what was spent: the limit refuses from
 /// its next request on, and its counts go on.
 #[test]
 fn a_limit_that_a_pushed_document_turns_to_enforce_refuses_at_once() {
     let by_admission =
         |mode: &str| json!([{ "by": "admission", "requests_per_minute": 2, "mode": mode }]);
-    let engine = hosted(&limiting(stock("round_robin"), 1, by_admission("log-only")));
+    let engine = hosted(&limiting(
+        stock("round_robin"),
+        1,
+        by_admission("count-only"),
+    ));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = || {

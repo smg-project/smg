@@ -1,6 +1,6 @@
 //! An encode request's frame under an admission of its `epd` binding, in
 //! the standalone service. The deciding thread's entry asks the admission
-//! ahead of the decision. Under `log-only` the request is counted, and
+//! ahead of the decision. Under `count-only` the request is counted, and
 //! decided all the same. Under `enforce` the request takes the pair's
 //! step by its gateway's word: it books its pair's parts, or it takes a
 //! ticket and no encoder.
@@ -40,7 +40,7 @@ fn judged(store: &MemoryStore) -> [u64; 2] {
 /// A frame with items under an `epd` binding whose admission is on. The
 /// service asks the admission once a request, at the deciding thread's
 /// entry, and decides the request for its pair and its item's encoder.
-/// The line counts the prefills' sends against a capacity the case does
+/// The load limit counts the prefills' sends against a capacity the case does
 /// not reach, so each request is counted `passed`.
 #[test]
 fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
@@ -65,8 +65,8 @@ fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
 }
 
 /// A document of generation 1 whose `epd` binding names the admission
-/// `batch`: on under `enforce`, holding band 0 alone, with one line a side
-/// of the pair, of `capacity` sends a worker.
+/// `batch`: on under `enforce`, holding band 0 alone, with one load limit a
+/// side of the pair, of `capacity` sends a worker.
 fn holding_document(capacity: u32) -> PolicySpec {
     let document = format!(
         r#"{{
@@ -78,7 +78,7 @@ fn holding_document(capacity: u32) -> PolicySpec {
                 "enabled": true,
                 "mode": "enforce",
                 "priority": {{ "min": 0, "max": 0 }},
-                "lines": [
+                "load_limits": [
                   {{ "pool": "prefill", "used": {{ "sent.requests": 1 }}, "capacity": {capacity} }},
                   {{ "pool": "decode", "used": {{ "sent.requests": 1 }}, "capacity": {capacity} }}
                 ],
@@ -163,7 +163,7 @@ fn filed((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     filed.expect("a pick").0
 }
 
-/// The service's door takes an admission with a line under `enforce` on
+/// The service's door takes an admission with a load limit under `enforce` on
 /// an `epd` binding, as a host that holds requests in its own process
 /// takes it. A frame with an item takes the pair's step at the deciding
 /// thread's entry, so the service keeps the hold of such a spec.
@@ -180,7 +180,7 @@ fn the_services_door_takes_enforce_on_an_epd_binding() {
     assert!(taken.is_ok(), "a host's own process holds such a request");
 }
 
-/// An encode request that fits books its part on the lines of its
+/// An encode request that fits books its part on the load limits of its
 /// prefills and of its decodes, under its pair's lease from the filing
 /// on. The decode issued with its prefill is in the count of sends from
 /// that issue, so the decodes' part ends at the filing. A release of the
@@ -256,7 +256,7 @@ fn a_held_encode_request_is_placed_at_its_tickets_turn() {
     let ticket = ticket_of(&answered(&bed, held_frame(2, None)).0);
 
     lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
-    // Time is no event of a line: the controller's tick wakes the order.
+    // Time is no event of a load limit: the controller's tick wakes the order.
     store.with_snapshot(|world| world.applied().sweep(Instant::now()));
     let (turned, placed) = answered(&bed, held_frame(2, Some(ticket)));
     assert_eq!(pairs_of(&turned), [(p, d)], "its turn: {turned:?}");

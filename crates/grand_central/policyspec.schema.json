@@ -61,7 +61,7 @@
       }
     },
     "admissions": {
-      "description": "The admissions the document's bindings name, by name: a name is\nwritten as a signal's. At most 16. One name with a line is one\nhold.",
+      "description": "The admissions the document's bindings name, by name: a name is\nwritten as a signal's. At most 16. One name with a load limit is one\nhold.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/Admission"
@@ -1333,7 +1333,7 @@
       ]
     },
     "Admission": {
-      "description": "An admission of a document's `admissions`, which its bindings name: a\nhold, a list of limits, or both. With a line it is a hold: it keeps one\ncap in a host, and one order and its lines' sums for each model. An\nadmission that is off, and one that no binding names, is checked for\nits shape and does nothing.",
+      "description": "An admission of a document's `admissions`, which its bindings name: a\nhold, a list of rate limits, or both. With a load limit it is a hold: it\nkeeps one cap in a host, and one order and its load limits' sums for\neach model. An admission that is off, and one that no binding names, is\nchecked for its shape and does nothing.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -1341,23 +1341,23 @@
           "type": "boolean"
         },
         "mode": {
-          "description": "Whether the admission holds, or judges and counts alone (default\n`log-only`). A word of the hold: an admission with no line leaves\nit at its default.",
+          "description": "Whether the admission holds, or judges and counts alone (default\n`count-only`). A word of the hold: an admission with no load limit leaves\nit at its default.",
           "$ref": "#/$defs/AdmissionMode"
         },
         "priority": {
-          "description": "The bands the admission may hold: `min` and `max`, both inclusive\n(default `{ max: -1 }`, every band under 0). A word of the hold: an\nadmission with no line leaves it at its default.",
+          "description": "The bands the admission may hold: `min` and `max`, both inclusive\n(default `{ max: -1 }`, every band under 0). A word of the hold: an\nadmission with no load limit leaves it at its default.",
           "$ref": "#/$defs/Bounds_for_int32"
         },
-        "lines": {
-          "description": "The pressure lines of the hold: at most 4. An admission with no\nline holds no request, and one that is on then states a limit.",
+        "load_limits": {
+          "description": "The load limits of the hold: at most 4. An admission with no load\nlimit holds no request, and one that is on then states a rate limit.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/AdmissionLine"
+            "$ref": "#/$defs/AdmissionLoadLimit"
           },
           "maxItems": 4
         },
         "queue_timeout_ms": {
-          "description": "The longest a ticket waits, from its issue, in milliseconds: from 1\nto 3599999. An admission with a line that leaves it out is refused,\nand so is one with no line that writes it.",
+          "description": "The longest a ticket waits, from its issue, in milliseconds: from 1\nto 3599999. An admission with a load limit that leaves it out is\nrefused, and so is one with no load limit that writes it.",
           "type": [
             "integer",
             "null"
@@ -1367,7 +1367,7 @@
           "maximum": 3599999
         },
         "queue_size": {
-          "description": "The most tickets the admission holds in one host: from 1 to 65535.\nAn admission with a line that leaves it out is refused, and so is\none with no line that writes it.",
+          "description": "The most tickets the admission holds in one host: from 1 to 65535.\nAn admission with a load limit that leaves it out is refused, and so is\none with no load limit that writes it.",
           "type": [
             "integer",
             "null"
@@ -1377,7 +1377,7 @@
           "maximum": 65535
         },
         "retry_after_s": {
-          "description": "The range a refusal's retry hint is drawn from, in seconds: `min`\nand `max`, each from 1 to 65535, `min` at or under `max`. An\nadmission with a line that leaves it out is refused, and so is one\nwith no line that writes it.",
+          "description": "The range a refusal's retry hint is drawn from, in seconds: `min`\nand `max`, each from 1 to 65535, `min` at or under `max`. An\nadmission with a load limit that leaves it out is refused, and so is one\nwith no load limit that writes it.",
           "anyOf": [
             {
               "$ref": "#/$defs/Bounds_for_uint16"
@@ -1388,20 +1388,20 @@
           ]
         },
         "share": {
-          "description": "The part of a line's room and of a limit's budget one host may\nuse, where several hosts decide alone: above 0, at most 1 (default\n1).",
+          "description": "The part of a load limit's room and of a rate limit's budget one\nhost may use, where several hosts decide alone: above 0, at most 1\n(default 1).",
           "type": "number",
           "format": "double",
           "exclusiveMinimum": 0,
           "maximum": 1
         },
-        "limits": {
-          "description": "The limits: at most 4, each a budget for a minute. A key with\nnothing under it, and an empty list, read as the key left out.",
+        "rate_limits": {
+          "description": "The rate limits: at most 4, each a budget for a minute. A key with\nnothing under it, and an empty list, read as the key left out.",
           "type": [
             "array",
             "null"
           ],
           "items": {
-            "$ref": "#/$defs/AdmissionLimit"
+            "$ref": "#/$defs/AdmissionRateLimit"
           },
           "maxItems": 4
         }
@@ -1414,7 +1414,7 @@
         {
           "description": "The admission judges each request and counts what it would hold. A\nlimit judges each request and counts what it would refuse.",
           "type": "string",
-          "const": "log-only"
+          "const": "count-only"
         },
         {
           "description": "The admission also holds. A limit also refuses.",
@@ -1444,19 +1444,19 @@
       },
       "additionalProperties": false
     },
-    "AdmissionLine": {
-      "description": "One pressure line of an admission: what one side's pool holds against\nwhat it can hold. The line's limit is the capacity less the headroom,\nsummed over the pool's workers. A crossed line clears where the pool's\nuse is back at `reopen` of that limit.",
+    "AdmissionLoadLimit": {
+      "description": "One load limit of an admission: what one side's pool holds against what\nit can hold. The load limit's ceiling is the capacity less the headroom,\nsummed over the pool's workers. A crossed load limit clears where the\npool's use is back at `reopen` of that ceiling.",
       "type": "object",
       "properties": {
         "pool": {
-          "description": "The side whose pool the line reads: a side of the plan of each\nbinding that names the admission. Left out, it is the one side of\n`single`.",
+          "description": "The side whose pool the load limit reads: a side of the plan of each\nbinding that names the admission. Left out, it is the one side of\n`single`.",
           "type": [
             "string",
             "null"
           ]
         },
         "used": {
-          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term. A line of the `single` side takes one name more,\n`sent.uncached_tokens`: a send counts there at the prompt left to\nprefill, and a request at its estimate of that.",
+          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term. A load limit of the `single` side takes one name more,\n`sent.uncached_tokens`: a send counts there at the prompt left to\nprefill, and a request at its estimate of that.",
           "type": "object",
           "additionalProperties": {
             "type": "number",
@@ -1479,7 +1479,7 @@
           "exclusiveMaximum": 1
         },
         "reopen": {
-          "description": "The share of the limit at which a crossed line clears: above 0, at\nmost 1 (default 0.9).",
+          "description": "The share of the ceiling at which a crossed load limit clears: above\n0, at most 1 (default 0.9).",
           "type": "number",
           "format": "double",
           "exclusiveMinimum": 0,
@@ -1517,13 +1517,13 @@
       },
       "additionalProperties": false
     },
-    "AdmissionLimit": {
-      "description": "One limit of an admission's `limits`: a budget for a minute, in\nrequests, in tokens, in the tokens of one kind, or in several of them.\nThe validator holds its shape. The engine over worker lists runs a\nlimit of an admission that is on: it counts each request, and refuses\none over a budget in `enforce`.",
+    "AdmissionRateLimit": {
+      "description": "One limit of an admission's `rate_limits`: a budget for a minute, in\nrequests, in tokens, in the tokens of one kind, or in several of them.\nThe validator holds its shape. The engine over worker lists runs a\nlimit of an admission that is on: it counts each request, and refuses\none over a budget in `enforce`.",
       "type": "object",
       "properties": {
         "by": {
           "description": "Whose budget the limit is (default `tenant`).",
-          "$ref": "#/$defs/LimitBy"
+          "$ref": "#/$defs/RateLimitBy"
         },
         "requests_per_minute": {
           "description": "The budget in requests a minute: from 1 to 4294967295. Left out,\nrequests have no budget.",
@@ -1571,14 +1571,14 @@
           "minimum": 1
         },
         "mode": {
-          "description": "Whether the limit refuses a request over its budget, or judges and\ncounts alone (default `log-only`).",
+          "description": "Whether the limit refuses a request over its budget, or judges and\ncounts alone (default `count-only`).",
           "$ref": "#/$defs/AdmissionMode"
         }
       },
       "additionalProperties": false
     },
-    "LimitBy": {
-      "description": "Whose budget a limit of an admission is.",
+    "RateLimitBy": {
+      "description": "Whose budget a rate limit of an admission is.",
       "oneOf": [
         {
           "description": "Each tenant's own: one budget for each tenant a request states.",

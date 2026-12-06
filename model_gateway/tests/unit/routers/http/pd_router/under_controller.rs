@@ -1642,11 +1642,11 @@ async fn two_pairs_of_one_session_at_once_are_each_asked_under_their_own_id() {
 /// A pair that an admission holds waits in the pair route under a
 /// controller's address too. Nobody serves the address here, so the ask
 /// finds no answer and the gateway's own engine decides the pair, lent its
-/// hold. The spec's line reads a load report of the prefill pool, and none
-/// reaches a gateway under a controller: the line stands crossed. The pair
-/// takes a ticket of the gateway's own, whose turn never comes, waits its
-/// whole wait and is answered the hold's 429. Neither worker is sent a
-/// byte: no worker stands at either address.
+/// hold. The spec's load limit reads a load report of the prefill pool, and
+/// none reaches a gateway under a controller: the load limit stands
+/// crossed. The pair takes a ticket of the gateway's own, whose turn never
+/// comes, waits its whole wait and is answered the hold's 429. Neither
+/// worker is sent a byte: no worker stands at either address.
 #[tokio::test]
 async fn a_pair_no_controller_answers_waits_its_whole_wait() {
     let spec = holding_spec_by(true, 300, true);

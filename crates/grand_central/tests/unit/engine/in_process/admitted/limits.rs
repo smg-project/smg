@@ -53,9 +53,9 @@ mod trued;
 const PROMPT: [u32; 4] = [7; 4];
 
 /// `document` under the generation `number`, whose first binding names
-/// the admission `batch`: on, with no line, under `limits`.
+/// the admission `batch`: on, with no load limit, under `limits`.
 fn limiting(mut document: PolicySpec, number: u64, limits: Value) -> PolicySpec {
-    let written = json!({ "enabled": true, "limits": limits });
+    let written = json!({ "enabled": true, "rate_limits": limits });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
@@ -308,7 +308,7 @@ fn a_validated_document_says_whether_it_limits_tokens() {
 /// pick under the two stock pickers that one pick decides, its draw under
 /// the one that draws two rows, and its whole decision under the last,
 /// whether the profile counts sends or not.
-/// A document of limits alone leases no send for a line.
+/// A document of rate limits alone leases no send for a load limit.
 #[test]
 fn a_single_request_is_charged_under_each_stock_profile() {
     for name in ["round_robin", "random", "power_of_two", "least_load"] {
@@ -475,15 +475,15 @@ fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
 }
 
 /// A single request that its host asks again at one attempt is neither
-/// charged nor judged again: under a line and a limit, a request of a
-/// held band reads one charge and one judgement behind its two asks.
+/// charged nor judged again: under a load limit and a rate limit, a request
+/// of a held band reads one charge and one judgement behind its two asks.
 #[test]
 fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
-    let mut document = admitting(stock("round_robin"), 1, lines);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
     for admission in document.admissions.values_mut() {
-        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
     let engine = hosted(&document);
     let list = pool(2);
@@ -503,16 +503,16 @@ fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
 }
 
 /// A limit counts a request of every band: the band is the hold's word.
-/// Under an admission of a line and a limit, a request of a band the
-/// admission does not hold is charged and not judged against the line,
+/// Under an admission of a load limit and a rate limit, a request of a band the
+/// admission does not hold is charged and not judged against the load limit,
 /// and one of a held band is charged first and judged then.
 #[test]
-fn a_limit_counts_a_request_of_every_band_and_the_lines_judge_their_own() {
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
-    let mut document = admitting(stock("round_robin"), 1, lines);
+fn a_rate_limit_counts_a_request_of_every_band_and_the_load_limits_judge_their_own() {
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 2 }]);
     for admission in document.admissions.values_mut() {
-        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
     let engine = hosted(&document);
     let list = pool(2);
@@ -541,7 +541,7 @@ fn a_limit_counts_a_request_of_every_band_and_the_lines_judge_their_own() {
     assert_eq!(
         counted(engine, Some(-100)),
         (2, 0),
-        "and the line judges it as it judges any request of its band"
+        "and the load limit judges it as it judges any request of its band"
     );
 }
 
@@ -655,16 +655,16 @@ fn a_pushed_amount_pays_no_time_its_counter_idled_ahead_of_the_push() {
 fn a_document_says_whether_an_admission_that_is_on_states_a_limit() {
     let charges = |document: &PolicySpec| hosted(document).in_force().charges;
     let limits = json!([{ "by": "admission", "requests_per_minute": 3 }]);
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
     let limited = limiting(stock("round_robin"), 1, limits.clone());
     assert!(charges(&limited), "limits alone");
-    let lined = admitting(stock("round_robin"), 1, lines);
-    assert!(!charges(&lined), "lines alone");
-    let mut both = lined.clone();
+    let load_limited = admitting(stock("round_robin"), 1, load_limits);
+    assert!(!charges(&load_limited), "load limits alone");
+    let mut both = load_limited.clone();
     for admission in both.admissions.values_mut() {
-        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
-    assert!(charges(&both), "lines and limits");
+    assert!(charges(&both), "load limits and rate limits");
     let mut off = limited;
     for admission in off.admissions.values_mut() {
         admission.enabled = false;
@@ -678,10 +678,10 @@ fn a_document_says_whether_an_admission_that_is_on_states_a_limit() {
 /// charges none. The call that places a request charges the request and
 /// picks its place where nothing else stands in the way: the engine
 /// names the place's profile, and the document asks a request's place
-/// first. An admission that states a line
-/// beside its limits judges a request, and no pick decides its place.
-/// A document of limits alone reads no band, and leases no send for a
-/// line. It reads each request's tenant where a limit counts by it.
+/// first. An admission that states a load limit
+/// beside its rate limits judges a request, and no pick decides its place.
+/// A document of rate limits alone reads no band, and leases no send for a
+/// load limit. It reads each request's tenant where a limit counts by it.
 #[test]
 fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     let by = |key: &str| json!([{ "by": key, "requests_per_minute": 3 }]);
@@ -697,16 +697,18 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     assert!(asked.picks_charged() && asked.singles_alone());
     assert!(document.picks_charged);
     assert_eq!(document.single_first, SingleFirst::Place);
-    assert_eq!(asked.seat_flags() & ADMISSIONS, 0, "no line");
+    assert_eq!(asked.seat_flags() & ADMISSIONS, 0, "no load limit");
     assert_eq!(asked.asks_of_callers(), (false, false));
     let engine = hosted(&limiting(stock("round_robin"), 1, by("tenant")));
     let document = engine.in_force();
     assert_eq!(document.spec.engine().asks_of_callers(), (true, false));
-    // A line beside the limit: the admission judges, and no pick decides.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
-    let mut both = admitting(stock("round_robin"), 1, lines);
+    // A load limit beside the rate limit: the admission judges, and no pick
+    // decides.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let mut both = admitting(stock("round_robin"), 1, load_limits);
     for admission in both.admissions.values_mut() {
-        admission.limits = serde_json::from_value(by("admission")).expect("well-formed limits");
+        admission.rate_limits =
+            serde_json::from_value(by("admission")).expect("well-formed limits");
     }
     let engine = hosted(&both);
     let document = engine.in_force();
@@ -801,7 +803,7 @@ fn picked_and_charged(document: &PolicySpec, first: SingleFirst) {
     assert_eq!(limits_of(engine), six, "one charge a pick in each limit");
     let judged = || {
         let own = engine.loaded().members_of(members.lent());
-        own.lines[0].get().is_some()
+        own.load_limits[0].get().is_some()
     };
     assert!(!judged(), "no whole decision ran over the list");
     let again = PlaceRequest {
@@ -857,19 +859,20 @@ fn a_charged_pick_is_noted_where_its_own_stage_takes_a_lease() {
     }
     assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 1)], "one charge");
     let own = engine.loaded().members_of(members.lent());
-    assert!(own.lines[0].get().is_none(), "no whole decision ran");
+    assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
 }
 
 /// A charged place where a count of sends is all that takes a word on a
-/// lease: another binding's admission states a line over sends, and the
-/// model `plain` is bound under an admission of limits alone. A plain
+/// lease: another binding's admission states a load limit over sends, and the
+/// model `plain` is bound under an admission of rate limits alone. A plain
 /// request of that place is charged once and picked, and it holds no
 /// lease: it takes no id of the engine's counter, and its placement owes
-/// its send. That send is counted to the other binding's line by its
+/// its send. That send is counted to the other binding's load limit by its
 /// worker, as a dispatch is.
 #[test]
-fn a_charged_pick_beside_a_line_over_sends_holds_no_lease_and_its_send_is_in_the_line() {
-    let engine = hosted(&capped_beside_a_line());
+fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_in_the_load_limit()
+{
+    let engine = hosted(&capped_beside_a_load_limit());
     let in_force = engine.loaded().document;
     assert!(in_force.owes_sends_unadmitted && !in_force.owes_sends_alone);
     assert_eq!(
@@ -891,36 +894,45 @@ fn a_charged_pick_beside_a_line_over_sends_holds_no_lease_and_its_send_is_in_the
     let mut early = [plain(), plain()];
     assert_eq!(ids(), before, "neither takes an id");
     let own = engine.loaded().members_of(members.lent());
-    assert!(own.lines[0].get().is_none(), "no whole decision ran");
+    assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
     let twice = [("capped".to_owned(), 0, [2, 0, 0, 0, 0], 1)];
     assert_eq!(capped_of(engine), twice, "one charge a pick");
-    // A request of the lined binding is judged: its list staffs the lines.
+    // A request of the load-limited binding is judged: its list staffs the load
+    // limits.
     let judged = engine.place(&super::request(-100, 0, lists()));
     let mut judged = judged.expect("a placement");
-    assert!(ids() > before, "the line's own binding is leased");
-    assert_eq!(super::lines_of(engine), [(0.0, 200.0, 2)]);
+    assert!(ids() > before, "the load limit's own binding is leased");
+    assert_eq!(super::load_limits_of(engine), [(0.0, 200.0, 2)]);
     let mut sent = 0.0;
     for placement in &mut early {
         placement.sent(Side::Single);
         sent += 1.0;
-        let line = [(sent, 200.0, 2)];
-        assert_eq!(super::lines_of(engine), line, "its worker's line");
+        let load_limit = [(sent, 200.0, 2)];
+        assert_eq!(
+            super::load_limits_of(engine),
+            load_limit,
+            "its worker's load limit"
+        );
     }
     judged.sent(Side::Single);
     let three = [(3.0, 200.0, 2)];
-    assert_eq!(super::lines_of(engine), three, "a dispatch beside them");
+    assert_eq!(
+        super::load_limits_of(engine),
+        three,
+        "a dispatch beside them"
+    );
 }
 
 /// The spec of that case: the stock rotation's, whose binding's admission
-/// states a line over sends, with a binding of the model `plain` ahead of
-/// it under the admission `capped`, of limits alone.
-fn capped_beside_a_line() -> PolicySpec {
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
-    let lined = admitting(stock("round_robin"), 1, lines);
-    let mut document = super::beside_a_plain_model(lined);
+/// states a load limit over sends, with a binding of the model `plain` ahead of
+/// it under the admission `capped`, of rate limits alone.
+fn capped_beside_a_load_limit() -> PolicySpec {
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let load_limited = admitting(stock("round_robin"), 1, load_limits);
+    let mut document = super::beside_a_plain_model(load_limited);
     let capped = json!({
         "enabled": true,
-        "limits": [{ "by": "admission", "requests_per_minute": 600 }],
+        "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }],
     });
     let capped: Admission = serde_json::from_value(capped).expect("a well-formed admission");
     document.admissions.insert("capped".to_owned(), capped);
@@ -952,7 +964,7 @@ fn capped_of(engine: &InProcess) -> Vec<(String, usize, [u64; 5], usize)> {
 /// asked no pick: the request is made, charged once and leased, as before.
 #[test]
 fn a_charged_request_is_made_where_the_call_asks_first_for_a_place_that_owes_its_send() {
-    let mut document = capped_beside_a_line();
+    let mut document = capped_beside_a_load_limit();
     let mut free = document.bindings[0].clone();
     free.admission = None;
     "free".clone_into(&mut free.matcher.model);
@@ -983,7 +995,7 @@ fn a_charged_request_is_made_where_the_call_asks_first_for_a_place_that_owes_its
     }
     assert!(ids() > before, "each decision is leased");
     let own = engine.loaded().members_of(capped.lent());
-    assert!(own.lines[0].get().is_some(), "a whole decision ran");
+    assert!(own.load_limits[0].get().is_some(), "a whole decision ran");
 }
 
 /// The requests of that case under `document`, behind one of the model
@@ -1014,7 +1026,7 @@ fn a_pick_charges_the_binding_that_names_the_limit_alone() {
         "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
         "admissions":{"batch":{"enabled":true,
-          "limits":[{"by":"admission","requests_per_minute":600}]}},
+          "rate_limits":[{"by":"admission","requests_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free"},"profile":"turns"},
           {"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
@@ -1045,7 +1057,7 @@ fn a_limit_beside_a_matched_place_is_charged_by_its_decision() {
         "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
         "admissions":{"batch":{"enabled":true,
-          "limits":[{"by":"admission","requests_per_minute":600}]}},
+          "rate_limits":[{"by":"admission","requests_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"*"},"profile":"turns"},
           {"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
@@ -1106,7 +1118,7 @@ fn the_engines_upkeep_drops_the_counters_that_have_filled_again() {
 
 /// The page shows what each limit counted, under a limit's two families:
 /// a row for each result, a count of zero too, and the counters it holds.
-/// A document of limits alone shows none of the families of a line.
+/// A document of rate limits alone shows none of the families of a load limit.
 #[test]
 fn a_page_shows_what_each_limit_counted() {
     let limits = json!([
@@ -1122,21 +1134,21 @@ fn a_page_shows_what_each_limit_counted() {
     }
     let mut page = String::new();
     engine.render_series(&mut page);
-    let requests = "smg_policy_admission_limit_requests_total";
-    let counters = "smg_policy_admission_limit_counters";
+    let requests = "smg_policy_admission_rate_limit_requests_total";
+    let counters = "smg_policy_admission_rate_limit_counters";
     for row in [
-        format!(r#"{requests}{{admission="batch",limit="0",result="passed"}} 1"#),
+        format!(r#"{requests}{{admission="batch",rate_limit="0",result="passed"}} 1"#),
         format!(
-            r#"{requests}{{admission="batch",limit="0",result="refused",amount="requests"}} 0"#
+            r#"{requests}{{admission="batch",rate_limit="0",result="refused",amount="requests"}} 0"#
         ),
         format!(
-            r#"{requests}{{admission="batch",limit="0",result="would-refuse",amount="requests"}} 2"#
+            r#"{requests}{{admission="batch",rate_limit="0",result="would-refuse",amount="requests"}} 2"#
         ),
-        format!(r#"{requests}{{admission="batch",limit="1",result="passed"}} 2"#),
-        format!(r#"{requests}{{admission="batch",limit="1",result="no-tenant"}} 1"#),
-        format!(r#"{requests}{{admission="batch",limit="1",result="past-bound"}} 0"#),
-        format!(r#"{counters}{{admission="batch",limit="0"}} 1"#),
-        format!(r#"{counters}{{admission="batch",limit="1"}} 2"#),
+        format!(r#"{requests}{{admission="batch",rate_limit="1",result="passed"}} 2"#),
+        format!(r#"{requests}{{admission="batch",rate_limit="1",result="no-tenant"}} 1"#),
+        format!(r#"{requests}{{admission="batch",rate_limit="1",result="past-bound"}} 0"#),
+        format!(r#"{counters}{{admission="batch",rate_limit="0"}} 1"#),
+        format!(r#"{counters}{{admission="batch",rate_limit="1"}} 2"#),
     ] {
         let times = page.lines().filter(|line| **line == row).count();
         assert_eq!(times, 1, "{row}: {page}");
@@ -1175,7 +1187,7 @@ fn labelled_picked(pick: &str, limits: &str) -> (&'static InProcess, Arc<[Arc<dy
         "view":{"labels":["tier=gold"]},
         "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
           PICK}},
-        "admissions":{"batch":{"enabled":true,"limits":[LIMITS]}},
+        "admissions":{"batch":{"enabled":true,"rate_limits":[LIMITS]}},
         "bindings":[
           {"match":{"model":"*","labels":["tier=gold"]},"profile":"gold",
            "admission":"batch"}]}"#;
@@ -1217,7 +1229,7 @@ fn a_binding_that_lists_labels_is_charged_under_an_admission_of_limits_alone() {
     assert!(!document.spec.engine().picks_charged() && !document.picks_charged);
     assert!(document.picks_labelled && document.charges_labelled);
     let own = engine.loaded().members_of(members.lent());
-    assert!(own.lines[0].get().is_none(), "no whole decision ran");
+    assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
     // The list keeps the place's word apart from an uncharged place's.
     assert!(own.labelled(&document.spec, MODEL).is_none());
     let word = own.labelled_charged(&document.spec, MODEL);
@@ -1241,7 +1253,7 @@ fn a_labelled_request_is_refused_ahead_of_its_pick_and_charged_once() {
     );
     assert_eq!(limits_of(engine), [([1, 1, 0, 0, 0], 1)]);
     let own = engine.loaded().members_of(members.lent());
-    assert!(own.lines[0].get().is_none(), "no whole decision ran");
+    assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
 
     let (engine, list) = labelled_under(r#"{"by":"admission","requests_per_minute":9}"#);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1272,7 +1284,7 @@ fn a_labelled_place_is_charged_ahead_of_its_pick_under_each_own_picker() {
         let document = engine.in_force();
         assert!(document.picks_labelled && document.charges_labelled);
         let own = engine.loaded().members_of(members.lent());
-        let whole = own.lines[0].get().is_some();
+        let whole = own.load_limits[0].get().is_some();
         assert!(!whole, "{pick}: no whole decision ran");
         assert!(own.labelled(&document.spec, MODEL).is_none(), "{pick}");
         let word = own.labelled_charged(&document.spec, MODEL);
@@ -1305,6 +1317,6 @@ fn a_labelled_place_under_another_picker_is_decided_whole_under_a_limit() {
     assert!(!document.spec.engine().charges_labelled());
     assert!(!document.charges_labelled);
     let own = engine.loaded().members_of(members.lent());
-    assert!(own.lines[0].get().is_some(), "a whole decision ran");
+    assert!(own.load_limits[0].get().is_some(), "a whole decision ran");
     assert!(own.labelled_charged(&document.spec, MODEL).is_none());
 }

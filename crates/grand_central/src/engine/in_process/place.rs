@@ -3105,7 +3105,7 @@ pub(super) struct Call {
 /// Nor is the decision behind a charged pick that kept nobody, or that
 /// the pass could not note, whose road set the call's word
 /// ([`behind_pick`], [`charged_then`], [`unnoted`]): its request was
-/// charged ahead of that pick, at a place whose admission states no line
+/// charged ahead of that pick, at a place whose admission states no load limit
 /// to judge it against.
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
     let again = |call: &Call| call.spent.get() & ASKED_AGAIN != 0;
@@ -4371,7 +4371,7 @@ where
             let now = dated.unwrap_or_else(Instant::now);
             // A pick that was issued no lease under a document whose counts
             // of sends take a lease's dispatch owes them its send, beside
-            // the lines of an admission too: a decision over a request's
+            // the load limits of an admission too: a decision over a request's
             // bare facts holds none there. The walk asks behind its own
             // test of the lease: a leased decision reads nothing here.
             let owes = |rank| {
@@ -4773,7 +4773,7 @@ impl InProcess {
     /// laid for, with no item and its decode held to no images, is
     /// answered as a pair that names that worker is, by the pair's own
     /// entry. For any other the pair is counted
-    /// as a pair's is, by the same lines, and the call then asks as an
+    /// as a pair's is, by the same load limits, and the call then asks as an
     /// encode request's does, lent its three lists with the pair held to
     /// the places the number reached. Each side is counted among the
     /// workers that meet its part of the request's hard demands: where

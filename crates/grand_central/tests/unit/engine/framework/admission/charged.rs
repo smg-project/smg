@@ -12,7 +12,7 @@ use std::thread;
 
 use super::Admitted;
 use crate::{
-    document::spec::LimitBy,
+    document::spec::RateLimitBy,
     engine::{
         decision::{Decision, Pick, Target, Targets, Trace},
         decision_engine::{HeldDecision, HeldDecode},
@@ -36,7 +36,7 @@ const MINUTE: u64 = 60_000_000;
 /// tokens a minute by admission, counted alone.
 fn limited(tokens: u32) -> Admitted {
     let mut admitted = Admitted::new(1, u64::MAX);
-    let limit = Limit::new(LimitBy::Admission, None, Some(tokens), 1.0);
+    let limit = Limit::new(RateLimitBy::Admission, None, Some(tokens), 1.0);
     admitted.limit("budget", vec![limit], [0]);
     admitted
 }
@@ -306,7 +306,7 @@ fn a_decode_call_that_takes_no_decode_leaves_the_word_chosen_again() {
 #[test]
 fn an_engine_with_no_limit_of_tokens_keeps_no_word() {
     let mut admitted = Admitted::new(1, u64::MAX);
-    let requests = Limit::new(LimitBy::Admission, Some(10), None, 1.0);
+    let requests = Limit::new(RateLimitBy::Admission, Some(10), None, 1.0);
     admitted.limit("budget", vec![requests], [0]);
     assert!(!admitted.trues_up());
     let word = charged(&admitted, 100);

@@ -1248,7 +1248,7 @@ impl Controller {
             Ok(())
         });
         // The store's engine runs no task of its own, so this one tells it
-        // each publication of the load monitor: the lines of an admission
+        // each publication of the load monitor: the load limits of an admission
         // that is on read it (`frame_loads::tell_engine`).
         let (published, told_stop) = (shared.loads.clone(), stop.subscribe());
         let told = frame_loads::tell_engine(Arc::clone(&store), published, told_stop);

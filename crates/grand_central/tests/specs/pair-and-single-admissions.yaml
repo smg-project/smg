@@ -22,7 +22,7 @@ plans:
   pd-pair: { pairing: strict }
 admissions:
   pairs:
-    lines:
+    load_limits:
       - pool: prefill
         used: { load.queued: 1, sent.requests: 1 }
         capacity: 4
@@ -33,7 +33,7 @@ admissions:
     queue_size: 500
     retry_after_s: { min: 10, max: 30 }
   singles:
-    lines:
+    load_limits:
       - used: { load.queued: 1, sent.requests: 1 }
         capacity: 4
     queue_timeout_ms: 30000

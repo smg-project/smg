@@ -72,7 +72,7 @@ fn a_refused_request_reads_the_first_amount_with_no_room() {
 /// that lends no cell is judged alike and reads no amount.
 #[test]
 fn a_limit_of_requests_alone_names_its_requests_and_a_counted_one_names_nothing() {
-    for (mode, refuses) in [("enforce", true), ("log-only", false)] {
+    for (mode, refuses) in [("enforce", true), ("count-only", false)] {
         let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": mode }]);
         let engine = hosted(&limiting(stock("round_robin"), 1, limits));
         let list = pool(2);

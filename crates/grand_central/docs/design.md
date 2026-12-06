@@ -1379,17 +1379,17 @@ A stage built again under another name is no such stage: the check refuses its d
 A count of sends stands where the standing document holds one under the same settings, whether a profile that reads it is kept or not.
 A profile built new reads that count, and a send is counted once, whichever of the two engines is told it.
 A count under settings that no standing count has is built new, and takes a copy of the sends the standing counts hold (`Engine::succeed`).
-One count is the exception, where both documents state an admission's line: a line's count under another report delay.
+One count is the exception, where both documents state an admission's load limit: a load limit's count under another report delay.
 Under no time limit it goes on with a standing count, one under no time limit that counts each send whole.
-That is the count its line read, where the push leaves it behind or a count that no line reads keeps its settings, else one left behind.
+That is the count its load limit read, where the push leaves it behind or a count that no load limit reads keeps its settings, else one left behind.
 It reads that count's entries by its own delay (`Engine::keep_from`).
-Where a count that no line reads keeps those settings, that count is built new and takes a copy.
-Where a second line's count holds the count its line read, the line's count takes a copy of it and is told each later word (`DispatchCredit::copy_told`).
+Where a count that no load limit reads keeps those settings, that count is built new and takes a copy.
+Where a second load limit's count holds the count its load limit read, the load limit's count takes a copy of it and is told each later word (`DispatchCredit::copy_told`).
 Each profile that reads it is built anew, though its name and text did not change.
-The count that an admission's line of `sent.uncached_tokens` reads is no such count: it credits a send's remainder.
+The count that an admission's load limit of `sent.uncached_tokens` reads is no such count: it credits a send's remainder.
 Under settings that no standing count has it is built new and takes a copy.
-Under no time limit its line reads that copy as ended.
-Under a time limit the line reads each send of the copy to that limit, at the size the copied count gave it: whole, where that count counts whole.
+Under no time limit its load limit reads that copy as ended.
+Under a time limit the load limit reads each send of the copy to that limit, at the size the copied count gave it: whole, where that count counts whole.
 Profiles whose stages read a count under the same `sent_ttl_ms` and `sent_report_delay_ms` read one count.
 A document that states neither, as the one built from the routing settings does, puts them all under one.
 
@@ -2018,7 +2018,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A request that states none is picked there.
    One that states a key follows its key's settled pin there, where the rule's assignment decides its place's request with no key and the rule holds no cap (the short path, above).
    Any other one that states a key is made with the key that word derived, and its rule decides it: no source is read twice.
-   Where the counts of sends, with an admission's lines, are all that take a lease's events and no sample is kept, the call asks that pick ahead of its maker too, and the placement owes its send (section 6).
+   Where the counts of sends, with an admission's load limits, are all that take a lease's events and no sample is kept, the call asks that pick ahead of its maker too, and the placement owes its send (section 6).
    It does so where one pick decides a single place for every request and the request of every other single place is built.
    So no single place asks a key or is decided with no request built, and no binding matches by a fact of the request.
    A request of another place has no pick by its list's word, and is asked its decision behind that word.
@@ -2311,14 +2311,14 @@ For a single request it exists only where the document takes a lease event.
 Where a stage takes one, every pick has a lease.
 Where a count of sends is all that takes one and the document keeps no sample, a single request the one call decides has none, with no request made (section 5.6) or with the request the call built: its placement owes its send.
 `sent` counts that send in every count of sends in force, by the function a lease's dispatch counts it by, with the same worker, rank, instant and size.
-A count that credits a send's remainder (`spill.uncached_credit`, or an admission's line of `sent.uncached_tokens`) reads one thing more of a dispatch, what the decision says the worker holds.
+A count that credits a send's remainder (`spill.uncached_credit`, or an admission's load limit of `sent.uncached_tokens`) reads one thing more of a dispatch, what the decision says the worker holds.
 A send owed under no lease states that share too, so a request the call built holds no lease under such a count either, and a count of a later document that credits a remainder counts what is left of it.
-Under an admission whose lines take the sends, the counts and those lines may be all that take a lease event, in a document that keeps no sample.
+Under an admission whose load limits take the sends, the counts and those load limits may be all that take a lease event, in a document that keeps no sample.
 There the place one pick decides for a single request the one call places has none either, and neither has a decision of that call with no request made.
 The binding of the place one pick decides names no admission, or one that states limits alone, whose charge the pick is made behind.
 No binding that names an admission has a decision with no request made.
-The placement owes its send, which the lines take by its worker.
-A request the call built keeps its lease there, as a request whose binding names an admission with a line does.
+The placement owes its send, which the load limits take by its worker.
+A request the call built keeps its lease there, as a request whose binding names an admission with a load limit does.
 Every other pick of a document whose counts alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and the pick of a host that takes its own decisions.
 Where the session table alone takes one, a pick the table is told nothing of has none, a request with no session key among them.
 The short path's pick is one of them (section 5.6).
@@ -2502,7 +2502,7 @@ A sessions rule places some requests alone, behind the profile's filters and wit
 The rule says whether such a request is the profile's own (`rule_placed`).
 Under `told`, the default, it is: the stages that name them hear its issue and its dispatch, every count of sends takes it, and its prompt is recorded as behind any pick.
 Under `untold` it is kept from the profile: no stage hears its issue or its dispatch, no profile's count of sends takes it, and nothing takes its prompt: not the engine's record of sent prefixes, not a lent tree, not a lent placement map.
-Where an admission with a line is on, the admissions count its send in a count of their own, which their lines alone read.
+Where an admission with a load limit is on, the admissions count its send in a count of their own, which their load limits alone read.
 The session's pin still follows its dispatch, and its completion and its release are told as any request's, so a stage matches an end by the lease's id.
 
 The routing settings write `untold` for the sticky override's rule alone: a gateway's sticky map keeps a request it places from the gateway's policy.
@@ -3615,7 +3615,7 @@ A side whose answer several readers tell is reported through `reported_unless_fa
 A failure then stands against a good outcome reported behind it.
 
 A document takes an end where one of its stages does, or where one of its admissions states a limit of tokens.
-So does one that keeps a count of sends where one of its admissions states a line.
+So does one that keeps a count of sends where one of its admissions states a load limit.
 Under a document that takes none, a handle is empty and costs nothing: no allocation and no lock.
 Under one that does, a side shares its placement with its handles: one allocation a side.
 The document asked is the one the placement was decided under, whichever is in force when its host splits it.
@@ -3736,7 +3736,7 @@ request ──> route (HTTP or gRPC, any family)
   Classic observes a `cache_aware` selection that it decides by events or in a tree, so both sides of a pair where both make such a selection.
 
   Under a hash index a single request decided inside the placement map the gateway lends states no share, so the gateway observes nothing for it, as classic's hash decision observes none.
-  Under the uncached credit, or an admission's line of `sent.uncached_tokens`, its pick of a holder states the head the map names, for the count of sends, and the gateway observes nothing from it.
+  Under the uncached credit, or an admission's load limit of `sent.uncached_tokens`, its pick of a holder states the head the map names, for the count of sends, and the gateway observes nothing from it.
   A pair there is lent no map.
   Where its pick states a share, it states it by what its prefill's column holds: the engine's record of sent prefixes or the model's index of cache events.
   Classic's hash sides observe none.
@@ -4751,7 +4751,7 @@ gateway                                           controller (leader)
   It runs no discovery, no health checker and no load monitor.
 
 - A rate limiter is no part of this design: the gateway keeps its own.
-  Its later home stands in the schema: the list `limits` of an admission, which a document may write (section 14).
+  Its later home stands in the schema: the list `rate_limits` of an admission, which a document may write (section 14).
   The engine counts such a limit at a request's first decision, and one in `enforce` refuses a request over its budget there, decided with the placement.
   It stands on three things.
   A decision can already refuse a request, with a reason and a time to retry.
@@ -5289,7 +5289,7 @@ One tenant flooded a limit of 240 requests a minute by tenant, while three other
   Each of its 1,511 refusals in those minutes was a 429 under `policy_rate_limit_exceeded` with a `Retry-After` of 1 second, and no other tenant was refused.
   Between the controller's first and last read of those minutes, 239 seconds apart, its counters moved by 2,384 passed and 1,501 refused.
   The clients' rows of the same seconds count the same.
-- One gateway, `log-only`: nobody was refused, the flooding tenant got 1,298.2 answers a minute, and the controller counted 4,214 requests under `would-refuse`.
+- One gateway, `count-only`: nobody was refused, the flooding tenant got 1,298.2 answers a minute, and the controller counted 4,214 requests under `would-refuse`.
 - Three gateways, `enforce`: the tenant got 240 answers across the three in each of three whole minutes: one limit for all three, not one each.
   With a `share` of 0.333 written it got 240, 241 and 240: the controller's count reads no `share`.
 - Three gateways, `enforce`, the `share` of 0.333, and the controller's pod deleted under the load: every answer of the run was a 200 or the limit's 429.
@@ -5309,12 +5309,12 @@ An interactive tenant in band 0 sent from 16 clients, 15 with three gateways, th
 
 | The hold | Bulk answers a minute | Bulk refusals | Interactive first token p50 / p95 ms |
 |---|---|---|---|
-| `log-only` | 1,087.0 | 0 | 432.04 / 2,323.77 |
+| `count-only` | 1,087.0 | 0 | 432.04 / 2,323.77 |
 | `enforce` | 286.7 | 0 | 26.83 / 948.34 |
 | `enforce`, three gateways | 285.0 | 0 | 27.22 / 886.39 |
 | `enforce`, the controller's pod deleted under the load | 258.8 | 4 | 26.87 / 623.53 |
 
-- Under `log-only` the controller refused nobody and counted 2,156 requests under `would-hold`, every one in band -100.
+- Under `count-only` the controller refused nobody and counted 2,156 requests under `would-hold`, every one in band -100.
 - Under `enforce` the controller held every bulk request of the window on a ticket: 860 held, none passed at once, and nobody refused.
   Each of the 813 tickets that ended in the window ended by its turn.
   A ticket waited 8.09 seconds on average, the waits' sum over the tickets' count, and the bulk tenant's first token came at 8,164.09 ms p50.
@@ -5433,7 +5433,7 @@ The CPU and the bytes are a request's, with the controller's idle use taken off;
   the canary profile of a binding of one profile may read a hash ring by a place of its own, where no ring is lent and in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`): a request the canary takes is stated that profile's places on the lent ring, in the place of the binding's own;
   such a ring place stays refused by the canary's path on a pair's side, in a document that matches by a fact of the request, under a lender whose requests a maker of its own makes, and under a controller
 
-- An `admission` switched on: `mode: log-only` runs in an SMG gateway, in the standalone service and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
+- An `admission` switched on: `mode: count-only` runs in an SMG gateway, in the standalone service and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
   the gateway's metrics page and the service's show the counts;
   `enforce` runs in a host that says it holds requests: a host that links the library, and an SMG gateway whose priority scheduler is off, under a controller or under none, whose routes keep a held request until its turn;
   a gateway beside its priority scheduler refuses `enforce` at its `mode`;
@@ -5760,7 +5760,7 @@ A canary may name its requests in the place of a share: the tenants whose reques
 Nothing is drawn then.
 A session whose requests differ in the header falls on both sides, and a pinned key keeps its worker whichever profile decides.
 A document that writes any other `canary` is refused: no engine runs it.
-An `admission` switched on runs under `mode: log-only` in an SMG gateway, in the standalone service and in a host that links the library.
+An `admission` switched on runs under `mode: count-only` in an SMG gateway, in the standalone service and in a host that links the library.
 Under `enforce` it runs in a host that says it holds requests: such a host that links the library, and an SMG gateway whose priority scheduler is off.
 The standalone service takes that mode: an ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
 On an `epd` binding it takes that mode too: a frame with an item takes a ticket there.

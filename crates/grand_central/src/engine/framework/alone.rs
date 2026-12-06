@@ -117,7 +117,7 @@ pub enum InTheWay {
     /// over every worker its caller hands.
     Labels,
     /// The binding's admission, where it is on: a request of a band it
-    /// holds is judged against its pressure lines ahead of its decision,
+    /// holds is judged against its load limits ahead of its decision,
     /// and one pick reads no band. A request is charged in the
     /// admission's limits there too, and one pick charges none.
     Admission,
@@ -175,7 +175,7 @@ enum OnePick {
     /// No request, as [`Self::Unread`], but for the charge of the
     /// binding's admission: the same scorer or picker stands in the way,
     /// and the binding asks nothing beside the profile and an admission
-    /// that states a limit and no pressure line, so it holds no request.
+    /// that states a rate limit and no load limit, so it holds no request.
     /// The call that places a request charges the request it states
     /// itself, ahead of the decision that decides the place.
     UnreadCharged(InTheWay),
@@ -189,13 +189,13 @@ enum OnePick {
     /// alone: its pick is made over every worker it hands.
     ///
     /// Or nothing but the labels and the charge of the binding's
-    /// admission, which states a limit and no pressure line: that call
+    /// admission, which states a rate limit and no load limit: that call
     /// charges the request ahead of the pick, and the admission is what
     /// stands in such a caller's way ([`InTheWay::Admission`]).
     Labelled(InTheWay),
-    /// Every request, charged in the limits of the binding's admission
+    /// Every request, charged in the rate limits of the binding's admission
     /// ahead of its pick: nothing but the admission stands in the way, and
-    /// it states a limit and no pressure line, so it holds no request.
+    /// it states a rate limit and no load limit, so it holds no request.
     /// The call that places a request charges the request and picks its
     /// place ahead of the request's making. The admission stands in the
     /// way of a caller that asks for picks of a picker alone: its pick
@@ -766,8 +766,8 @@ impl Engine {
     }
 
     /// Whether one pick decides a single place the document names but for
-    /// the charge of its binding's admission, which states a limit and no
-    /// pressure line ([`OnePick::Charged`], [`Self::alone_for`]). The
+    /// the charge of its binding's admission, which states a rate limit and no
+    /// load limit ([`OnePick::Charged`], [`Self::alone_for`]). The
     /// engine of a gateway's own process asks it once, where a document
     /// is put in force: under a document that names no such place the call
     /// that places a request asks no charged pick. A place whose admission
@@ -830,7 +830,7 @@ impl Engine {
 
     /// Whether its picker's draw of two rows decides a single place the
     /// document names but for the charge of its binding's admission, which
-    /// states a limit and no pressure line
+    /// states a rate limit and no load limit
     /// ([`OnePick::UnreadCharged`], [`Self::drawn_charged_for`]). The
     /// engine of a gateway's own process asks it once, where a document is
     /// put in force: under a document that names no such place the call
@@ -1132,7 +1132,7 @@ impl Engine {
     ///
     /// A binding that asks nothing but the charge of its admission is
     /// answered apart too ([`OnePick::Charged`]): the admission is on and
-    /// states a limit and no pressure line, so it holds no request, and
+    /// states a rate limit and no load limit, so it holds no request, and
     /// the binding is of the single plan and states no label and no fact
     /// of the request. The call that places a request charges the request
     /// as its whole decision charges it, and picks the place by the
@@ -1253,7 +1253,7 @@ impl Engine {
     /// a request beside its profile's stages and that charge. The single
     /// plan, no sessions rule, no shadow, no canary, no label, no fact of
     /// the request in its `match`, and an admission that is on and states
-    /// a limit and no pressure line ([`Self::limits_alone_at`]). Such an
+    /// a rate limit and no load limit ([`Self::limits_alone_at`]). Such an
     /// admission holds no request: it charges one by the tenant and the
     /// size that the request states, which a request states with none
     /// made.
@@ -1371,7 +1371,7 @@ impl Engine {
     }
 
     /// Whether the admission that the binding at `at` names, which is on,
-    /// states a limit and no pressure line: it charges a request and holds
+    /// states a rate limit and no load limit: it charges a request and holds
     /// none.
     #[cfg(feature = "in-process")]
     fn limits_alone_at(&self, at: u32) -> bool {

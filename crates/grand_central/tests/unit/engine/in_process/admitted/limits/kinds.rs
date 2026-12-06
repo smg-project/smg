@@ -94,18 +94,18 @@ fn a_limit_by_kind_charges_corrects_and_names_its_kinds() {
 
     let mut page = String::new();
     engine.render_series(&mut page);
-    let requests = "smg_policy_admission_limit_requests_total";
-    let tokens = "smg_policy_admission_limit_tokens_total";
+    let requests = "smg_policy_admission_rate_limit_requests_total";
+    let tokens = "smg_policy_admission_rate_limit_tokens_total";
     let refused = |amount: &str, count: u64| {
         format!(
-            r#"{requests}{{admission="batch",limit="0",result="refused",amount="{amount}"}} {count}"#
+            r#"{requests}{{admission="batch",rate_limit="0",result="refused",amount="{amount}"}} {count}"#
         )
     };
     let told = |kind: &str, count: u64| {
-        format!(r#"{tokens}{{admission="batch",limit="0",kind="{kind}"}} {count}"#)
+        format!(r#"{tokens}{{admission="batch",rate_limit="0",kind="{kind}"}} {count}"#)
     };
     for row in [
-        format!(r#"{requests}{{admission="batch",limit="0",result="passed"}} 2"#),
+        format!(r#"{requests}{{admission="batch",rate_limit="0",result="passed"}} 2"#),
         refused("output_tokens", 1),
         refused("uncached_tokens", 1),
         refused("cached_tokens", 0),
@@ -137,7 +137,7 @@ fn a_limit_with_no_kind_tells_no_tokens_by_kind() {
     let mut page = String::new();
     engine.render_series(&mut page);
     assert!(
-        !page.contains("smg_policy_admission_limit_tokens_total"),
+        !page.contains("smg_policy_admission_rate_limit_tokens_total"),
         "{page}"
     );
     assert_eq!(page.matches("# TYPE ").count(), 2, "{page}");

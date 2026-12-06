@@ -1219,9 +1219,9 @@ impl AppContextBuilder {
     ///
     /// A document that reads a request's priority band ends the start too
     /// where the priority scheduler's settings are not read, with that
-    /// scheduler on or off. An admission that is on and states a line
-    /// judges a request by its band, under log-only as well: one of
-    /// limits alone reads no band. A binding that matches by a priority
+    /// scheduler on or off. An admission that is on and states a load limit
+    /// judges a request by its band, under count-only as well: one of
+    /// rate limits alone reads no band. A binding that matches by a priority
     /// takes a request by it. This gateway reads a band's class by those
     /// settings. The refusal names such an admission, or with none the
     /// first such binding's field, and the settings' own fault: the
@@ -1286,12 +1286,13 @@ impl AppContextBuilder {
             .policy_document_in_force_over(stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         // A spec that reads a request's band needs one this gateway can
-        // state: an admission that is on and states a line reads it, and
+        // state: an admission that is on and states a load limit reads it, and
         // so does a binding that matches by a priority. An admission of
         // limits alone holds no request and reads none. The scheduler's
         // settings are read here for that one question.
         let mut admissions = document.admissions.iter();
-        let on = admissions.find(|(_, admission)| admission.enabled && !admission.lines.is_empty());
+        let on = admissions
+            .find(|(_, admission)| admission.enabled && !admission.load_limits.is_empty());
         let on = on.map(|(name, _)| format!("admissions.{name}.enabled = true"));
         let mut bindings = document.bindings.iter();
         let banded = bindings.position(|binding| binding.matcher.priority.is_some());

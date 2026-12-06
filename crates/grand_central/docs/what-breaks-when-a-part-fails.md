@@ -17,7 +17,7 @@ Read [Run the service](service.md) first for the controller's parts.
 | A worker fails | The controller's circuit breaker for that worker opens, and the `healthy` filter keeps it out. | Fix the worker; the controller tries it again after 30 seconds. |
 | Every worker is filtered out | A `single` binding tries again, and lets in workers that are over their load thresholds. | Set the binding's `overload.shed_when_all_vetoed` to refuse instead. |
 | The load reports stop | With `view.max_report_age_ms` set, each load stage treats a worker whose report is older as unreported ([Old reports](route-by-load.md#old-reports)); without it, the last report counts at any age. | Set `view.max_report_age_ms`. |
-| The load reports stop, under an admission | An admission in `enforce` makes its low-priority requests wait once no worker has a fresh report. | Alarm when `smg_policy_admission_line_workers` reads 0 while `smg_policy_admission_line_use_ratio` reads 1. |
+| The load reports stop, under an admission | An admission in `enforce` makes its low-priority requests wait once no worker has a fresh report. | Alarm when `smg_policy_admission_load_limit_workers` reads 0 while `smg_policy_admission_load_limit_use_ratio` reads 1. |
 | A plugin fails | Its stage keeps its workers, or refuses the request, as the plugin's `failure` setting says. | Choose `open` or `closed` for each plugin. |
 | A new spec is refused | The old spec keeps running; a gateway that is starting does not start. | Read the refusal's field path, and fix it. |
 
@@ -193,14 +193,14 @@ A refusal says which stage or check removed the last worker.
 - A report older than `view.max_report_age_ms` no longer counts.
 - These stages then do what they do with no report, such as counting requests in flight.
 - They are `least-load`, `resident-work`, `least-cost`, `has-room` where the spec gives it a rule, and the load gates of `prefix-affinity` and `warmup-slice`.
-- An admission watches pressure lines: each sums the load of one pool of workers against a limit.
-- A line leaves out each worker with no fresh report.
+- An admission watches load limits: each sums the load of one pool of workers against a ceiling.
+- A load limit leaves out each worker with no fresh report.
 - Where no worker is left, the admission's low-priority requests wait, up to their longest wait.
-- `smg_policy_admission_line_workers` then reads 0 for that line.
+- `smg_policy_admission_load_limit_workers` then reads 0 for that load limit.
 - The age limit does not reach the overload check: its verdicts can still rest on older reports.
 
 Without `view.max_report_age_ms`, a report counts at any age.
-The validator refuses a spec whose pressure line reads a load report with no such limit.
+The validator refuses a spec whose load limit reads a load report with no such limit.
 
 ## A plugin fails
 
