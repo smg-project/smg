@@ -4160,7 +4160,9 @@ fn a_hosts_own_retry_config_stands_until_an_override_enters() {
 /// host's own on an empty and on a held entry, the last worker of a model
 /// that leaves, a settled override that enters, is replaced and leaves) the
 /// count is the number of entries a walk of the map finds that allow one,
-/// and the answer follows it on both sides.
+/// and the answer follows it on both sides. The count of stored entries
+/// is the length of the map, and the config each model reads is the one
+/// the map holds for it.
 #[test]
 fn the_retry_allowance_count_follows_every_write_of_the_overrides() {
     use std::sync::atomic::Ordering;
@@ -4178,6 +4180,21 @@ fn the_retry_allowance_count_follows_every_write_of_the_overrides() {
             "the count against the walk, {step}"
         );
         assert_eq!(walked > 0, expected, "the walk of the map, {step}");
+        assert_eq!(
+            registry.retry_overrides_stored.load(Ordering::Relaxed),
+            registry.model_retry_configs.len(),
+            "the stored count against the map, {step}"
+        );
+        for model in ["held", "settled"] {
+            assert_eq!(
+                registry.get_retry_config(model),
+                registry
+                    .model_retry_configs
+                    .get(model)
+                    .map(|entry| entry.value().config.clone()),
+                "the config of {model}, {step}"
+            );
+        }
         assert_eq!(
             registry.any_model_retry_override_enables_retries(),
             expected,
