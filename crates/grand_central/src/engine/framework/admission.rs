@@ -1140,6 +1140,74 @@ impl LoadLimits {
             }
         }
     }
+
+    /// Each load limit's rule beside its sums, in the document's order.
+    fn limits(&self) -> impl Iterator<Item = (&LoadLimitRule, &LoadLimitSums)> {
+        self.rules.iter().zip(&self.sums)
+    }
+
+    /// What a member holds of each load limit ahead of its first restate:
+    /// nothing, one place a load limit.
+    fn no_parts(&self) -> Vec<Option<(f64, f64)>> {
+        vec![None; self.rules.len()]
+    }
+
+    /// Counts the `part` of one send to a worker of `pool` since the
+    /// worker's last restate.
+    #[inline]
+    fn add_since(&self, pool: usize, part: Part) {
+        self.since[pool].add(part);
+    }
+
+    /// Counts the tokens `left` to prefill of one send beside its part
+    /// ([`Self::add_since`]), under load limits that read them
+    /// ([`Self::sized`]).
+    #[inline]
+    fn add_left_since(&self, left: i64) {
+        self.left.since.fetch_add(left, Release);
+    }
+
+    /// Takes a member's sends since its last restate out of the sum of
+    /// `pool`: `taken`, as the member's own sums held them
+    /// ([`Sums::take`]).
+    fn less_since(&self, pool: usize, taken: (i64, i64)) {
+        self.since[pool].less(taken);
+    }
+
+    /// Takes the tokens `left` to prefill of those sends out of the load
+    /// limits' sum of them ([`Self::add_left_since`]).
+    fn less_left_since(&self, left: i64) {
+        self.left.since.fetch_sub(left, Release);
+    }
+
+    /// Whether no pool of these load limits ever held a list: each count
+    /// is its zero, under the word that no list stands or not.
+    fn never_listed(&self) -> bool {
+        let mut counts = self.members.iter();
+        counts.all(|count| count.load(Relaxed) & !UNLISTED == 0)
+    }
+
+    /// States the workers of `pool` at a whole pass: `stand` of them, where
+    /// a list of the pool stands. A pool none of whose lists stands keeps
+    /// its count: one never asked its zero, and one between two lists of
+    /// its host the last list's, under the word that has the next list
+    /// asked ([`Self::unlisted`]). Load limits no request asked (`unasked`)
+    /// say that word too: a ticket of theirs has a list asked. A pool never
+    /// asked beside one that was says none: no request of its model asks
+    /// it.
+    fn staff(&self, pool: usize, stand: Option<usize>, unasked: bool) {
+        let members = &self.members[pool];
+        let Some(stand) = stand else {
+            if members.load(Relaxed) & !UNLISTED != 0 || unasked {
+                members.fetch_or(UNLISTED, Relaxed);
+            } else {
+                members.fetch_and(!UNLISTED, Relaxed);
+            }
+            return;
+        };
+        let stand = u32::try_from(stand).unwrap_or(u32::MAX);
+        members.store(stand.min(UNLISTED - 2) + 1, Relaxed);
+    }
 }
 
 /// A member's sends since its last restate, beside the pool's sum that
@@ -1161,7 +1229,7 @@ struct Since {
 impl Since {
     /// Takes the sends added so far out of the pool's sum.
     fn settle(&self) {
-        self.load_limits.since[self.pool].less(self.sums.take());
+        self.load_limits.less_since(self.pool, self.sums.take());
         self.settle_left();
     }
 
@@ -1170,7 +1238,7 @@ impl Since {
     fn settle_left(&self) {
         if self.load_limits.sized() {
             let taken = self.left.swap(0, Acquire);
-            self.load_limits.left.since.fetch_sub(taken, Release);
+            self.load_limits.less_left_since(taken);
         }
     }
 }
@@ -1194,6 +1262,12 @@ struct Member {
 /// A worker object as a count of sends names its first row: its id and its
 /// first rank. Two objects of one address, a rank each, are two.
 type Key = (WorkerId, u16);
+
+/// A worker object by where it stands in memory: what tells the object a
+/// list names from another that registered under its address.
+fn object(worker: &Arc<dyn Worker>) -> *const () {
+    Arc::as_ptr(worker).cast()
+}
 
 /// One worker object some load limit counts, as the restates keep it.
 #[derive(Debug)]
@@ -1271,11 +1345,7 @@ impl Held {
             let left = load_limits
                 .sized()
                 .then(|| member.since.left.swap(0, Acquire));
-            let rules = load_limits
-                .rules
-                .iter()
-                .zip(&load_limits.sums)
-                .zip(&mut member.parts);
+            let rules = load_limits.limits().zip(&mut member.parts);
             for ((rule, sums), part) in rules.filter(|((rule, _), _)| rule.pool == pool) {
                 let part_now = || {
                     rule.part(
@@ -1289,11 +1359,78 @@ impl Held {
                 };
                 sums.restated(part, ready.then(part_now).flatten());
             }
-            load_limits.since[pool].less(taken);
+            load_limits.less_since(pool, taken);
             if let Some(left) = left {
-                load_limits.left.since.fetch_sub(left, Release);
+                load_limits.less_left_since(left);
             }
         }
+    }
+
+    /// Whether the entry holds the object `worker`.
+    fn holds(&self, worker: &Arc<dyn Worker>) -> bool {
+        Arc::ptr_eq(&self.worker, worker)
+    }
+
+    /// The object held, by its address ([`object`]).
+    fn object(&self) -> *const () {
+        object(&self.worker)
+    }
+
+    /// Takes the object `worker` in the place of the one held, in the same
+    /// pools: its report is read anew.
+    fn stand_as(&mut self, worker: &Arc<dyn Worker>) {
+        let of = std::mem::take(&mut self.of);
+        *self = Self {
+            of,
+            ..Self::of(worker)
+        };
+    }
+
+    /// Joins `pool` of `load_limits` where the worker stands in it not
+    /// yet: with no send counted since and no part in a load limit.
+    fn join(&mut self, load_limits: &Arc<LoadLimits>, pool: usize) {
+        let stands =
+            |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
+        if !self.of.iter().any(stands) {
+            let since = Since {
+                load_limits: Arc::clone(load_limits),
+                pool,
+                sums: Sums::default(),
+                left: AtomicI64::new(0),
+            };
+            self.of.push(Member {
+                load_limits: Arc::clone(load_limits),
+                pool,
+                since: Arc::new(since),
+                parts: load_limits.no_parts(),
+            });
+        }
+    }
+
+    /// Keeps the pools the worker still stands in by `stands`, and hands
+    /// out its members of the pools it leaves.
+    fn leaving(&mut self, stands: impl FnMut(&Member) -> bool) -> Vec<Member> {
+        let (stay, leave) = self.of.drain(..).partition(stands);
+        self.of = stay;
+        leave
+    }
+
+    /// Whether the worker stands in a pool.
+    fn in_a_pool(&self) -> bool {
+        !self.of.is_empty()
+    }
+
+    /// Each rank the object stands for, from `first`, beside the sums of
+    /// its sends in every pool it stands in: where a send to that rank is
+    /// counted.
+    fn senders(
+        &self,
+        (id, first): Key,
+    ) -> impl Iterator<Item = ((WorkerId, u16), Arc<[Arc<Since>]>)> {
+        let pools = self.of.iter().map(|member| Arc::clone(&member.since));
+        let pools: Arc<[_]> = pools.collect();
+        let ranks = first..first.saturating_add(self.ranks);
+        ranks.map(move |rank| ((id, rank), Arc::clone(&pools)))
     }
 }
 
@@ -1811,35 +1948,15 @@ impl Admitted {
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         for ((_, key), worker) in members {
             let held = held.entry(key).or_insert_with(|| Held::of(worker));
-            if !Arc::ptr_eq(&held.worker, worker) {
+            if !held.holds(worker) {
                 // The address registered again: the list asked last holds
                 // the object that stands, and its report is read anew. A
                 // list asked behind its successor holds it only while it
                 // stands: a whole pass gives the entry of a list that fell
                 // the object a standing list names.
-                let of = std::mem::take(&mut held.of);
-                *held = Held {
-                    of,
-                    ..Held::of(worker)
-                };
+                held.stand_as(worker);
             }
-            let stands = |member: &Member| {
-                member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits)
-            };
-            if !held.of.iter().any(stands) {
-                let since = Since {
-                    load_limits: Arc::clone(load_limits),
-                    pool,
-                    sums: Sums::default(),
-                    left: AtomicI64::new(0),
-                };
-                held.of.push(Member {
-                    load_limits: Arc::clone(load_limits),
-                    pool,
-                    since: Arc::new(since),
-                    parts: vec![None; load_limits.rules.len()],
-                });
-            }
+            held.join(load_limits, pool);
         }
         known.lists[pool].push((Arc::downgrade(workers), keys));
         self.restated(&mut kept, loads, clock, now, true);
@@ -1908,33 +2025,14 @@ impl Admitted {
                 // document stands on such load limits.
                 let mut every = known.lists.iter().flatten();
                 let listed = every.any(|(list, _)| list.strong_count() != 0);
-                let mut counts = known.load_limits.members.iter();
-                let never = counts.all(|count| count.load(Relaxed) & !UNLISTED == 0);
-                let unasked = !listed && never;
+                let unasked = !listed && known.load_limits.never_listed();
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
                     lists.retain(|(list, _)| list.strong_count() != 0);
                     let keys = lists.iter().flat_map(|(_, keys)| keys.iter());
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
-                    // A pool none of whose lists stands keeps its count:
-                    // one never asked its zero, and one between two lists
-                    // of its host the last list's, under the word that has
-                    // the next list asked ([`LoadLimits::unlisted`]). Load
-                    // limits no request asked say that word too: a ticket
-                    // of theirs has a list asked. A pool never asked beside
-                    // one that was says none: no request of its model asks
-                    // it.
-                    let members = &known.load_limits.members[pool];
-                    if lists.is_empty() {
-                        if members.load(Relaxed) & !UNLISTED != 0 || unasked {
-                            members.fetch_or(UNLISTED, Relaxed);
-                        } else {
-                            members.fetch_and(!UNLISTED, Relaxed);
-                        }
-                    } else {
-                        let stand = u32::try_from(standing.len() - before).unwrap_or(u32::MAX);
-                        members.store(stand.min(UNLISTED - 2) + 1, Relaxed);
-                    }
+                    let stand = (!lists.is_empty()).then(|| standing.len() - before);
+                    known.load_limits.staff(pool, stand, unasked);
                 }
             }
             let at_of = |load_limits: &Arc<LoadLimits>| {
@@ -1949,7 +2047,6 @@ impl Admitted {
             let alive: Vec<_> = lists
                 .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
                 .collect();
-            let object = |worker: &Arc<dyn Worker>| Arc::as_ptr(worker).cast::<()>();
             let objects = alive.iter().flat_map(|(list, keys)| {
                 let places = keys.iter().map(|(place, _)| *place as usize);
                 places.filter_map(move |place| list.get(place)).map(object)
@@ -1960,9 +2057,8 @@ impl Admitted {
                     let at = at_of(&member.load_limits);
                     at.is_some_and(|at| standing.contains(&(at, member.pool, *key)))
                 };
-                let (stay, leave): (Vec<_>, Vec<_>) = held.of.drain(..).partition(stands);
-                held.of = stay;
-                if !named.contains(&object(&held.worker)) {
+                let leave = held.leaving(stands);
+                if !named.contains(&held.object()) {
                     // The address registered again and the list of the
                     // object held here fell: the entry takes the object a
                     // list that stands names, and reads its report anew.
@@ -1971,11 +2067,7 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        let of = std::mem::take(&mut held.of);
-                        *held = Held {
-                            of,
-                            ..Held::of(stands)
-                        };
+                        held.stand_as(stands);
                     }
                 }
                 // A member that leaves is in no sum from here on. Its part
@@ -1986,20 +2078,17 @@ impl Admitted {
                 // from before this pass lands on the member's sums still:
                 // they settle it when the last such table falls.
                 for mut member in leave {
-                    let sums = member.load_limits.sums.iter().zip(&mut member.parts);
-                    sums.for_each(|(sums, part)| sums.restated(part, None));
+                    let sums = member.load_limits.limits().zip(&mut member.parts);
+                    sums.for_each(|((_, sums), part)| sums.restated(part, None));
                     member.since.settle();
                 }
             }
-            workers.retain(|_, held| !held.of.is_empty());
+            workers.retain(|_, held| held.in_a_pool());
             // A send names the rank it went to: each rank an object stands
             // for leads to the object's pools.
             let mut senders = Senders::default();
-            for (&(id, first), held) in workers.iter() {
-                let pools = held.of.iter().map(|member| Arc::clone(&member.since));
-                let pools: Arc<[_]> = pools.collect();
-                let ranks = first..first.saturating_add(held.ranks);
-                senders.extend(ranks.map(|rank| ((id, rank), Arc::clone(&pools))));
+            for (key, held) in workers.iter() {
+                senders.extend(held.senders(*key));
             }
             // The hand-over of a send against a worker that joins: this
             // store and each member's read of the count of sends, at its
@@ -2059,13 +2148,13 @@ impl Admitted {
                 // The pool's sum first, the member's second: a restate
                 // lessens the pool by what the member's sum held, so it
                 // takes this part only once the pool has it.
-                since.load_limits.since[since.pool].add(part);
+                since.load_limits.add_since(since.pool, part);
                 since.sums.add(part);
                 // The first pool's load limits alone name their own term.
                 let load_limits = &since.load_limits;
                 if let Some(held) = held.filter(|_| since.pool == 0 && load_limits.sized()) {
                     let left = i64::from(load_limits.left(part.tokens, held));
-                    load_limits.left.since.fetch_add(left, Release);
+                    load_limits.add_left_since(left);
                     since.left.fetch_add(left, Release);
                 }
             }
@@ -2343,9 +2432,7 @@ impl Admitted {
                 continue;
             };
             let load_limits = &known.load_limits;
-            for (load_limit, (rule, sums)) in
-                load_limits.rules.iter().zip(&load_limits.sums).enumerate()
-            {
+            for (load_limit, (rule, sums)) in load_limits.limits().enumerate() {
                 let (used, ceiling) = load_limits.used(rule, sums);
                 let workers = sums.workers.load(Relaxed);
                 let idle = workers == 0
