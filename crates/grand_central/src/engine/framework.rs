@@ -741,7 +741,7 @@ pub const DRAW_FROM: usize = 16;
 /// The engine's own call is asked by rank under this size too on its first
 /// ask, where it reads the decision's first target and no other: one row in
 /// front is then a front, and spares the stages behind every other row.
-pub const RANK_FROM: usize = DRAW_FROM;
+pub(crate) const RANK_FROM: usize = DRAW_FROM;
 
 // A decision compares the pool's size with one floor for the draw and the
 // ranks.

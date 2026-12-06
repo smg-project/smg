@@ -81,7 +81,7 @@ pub const MAX_HEADERS: usize = 256;
 /// allow-list: a key read from it leaves as its fingerprint alone
 /// ([`DerivedKey`](crate::document::DerivedKey)). A host's tenant header is refused
 /// here as there.
-pub const DENIED_KEY_HEADERS: [&str; 6] = [
+pub(crate) const DENIED_KEY_HEADERS: [&str; 6] = [
     "authorization",
     "proxy-authorization",
     "set-cookie",
@@ -95,14 +95,14 @@ pub const DENIED_KEY_HEADERS: [&str; 6] = [
 pub const KEY_BYTES: u32 = 128;
 
 /// The most bytes an entry's `max_bytes` may ask for.
-pub const MAX_KEY_BYTES: u32 = 8192;
+pub(crate) const MAX_KEY_BYTES: u32 = 8192;
 
 /// The most sources one `routing_key` block lists, its client sources not
 /// counted.
-pub const MAX_KEY_SOURCES: usize = 8;
+pub(crate) const MAX_KEY_SOURCES: usize = 8;
 
 /// The most client sources one `routing_key` block lists.
-pub const MAX_CLIENT_SOURCES: usize = 4;
+pub(crate) const MAX_CLIENT_SOURCES: usize = 4;
 
 /// The highest `view.max_block_hashes`: the hashes a `DecideRequest` at
 /// the contract's bound of 64 KiB carries beside an id of one byte, at

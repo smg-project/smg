@@ -1059,7 +1059,7 @@ struct Held {
 
 /// How long a worker that left keeps its pins where no rule says a TTL:
 /// four hours, the TTL a rule takes where its document names none.
-pub const ABSENT_WORKER_PIN_TTL_MICROS: u64 = 14_400 * 1_000_000;
+pub(crate) const ABSENT_WORKER_PIN_TTL_MICROS: u64 = 14_400 * 1_000_000;
 
 /// The most workers a table holds as absent ([`SessionTable::left`]): past
 /// it the one that left first is forgotten at once, so the list is bounded
