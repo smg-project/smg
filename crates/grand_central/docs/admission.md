@@ -29,7 +29,7 @@ The plugin contract said a band is 0 without the gateway's priority scheduler: a
 [One fact, three readers](#one-fact-three-readers) makes that estimate a fact of the request, which a match can read.
 [Two labelled pools](#two-labelled-pools) notes what a spec states of two pools today, and [A word for lines](#a-word-for-lines) says why a spec writes `load_limits` and `rate_limits`.
 
-Built: both words, the fact, its match, a `single` load limit's term, a band's own queue and reserve, and a tenant's highest band, as far as [Build order](#build-order) says.
+Built: both words, the fact, its match, a `single` load limit's term, a band's own queue, reserve and ageing, and a tenant's highest band, as far as [Build order](#build-order) says.
 No build has the rest, and this page removes, renames and changes no flag.
 
 ## What the step does
@@ -49,7 +49,7 @@ No build has the rest, and this page removes, renames and changes no flag.
 
 5. The engine keeps the tickets in order: the higher band first, then the earlier arrival, which is first in, first out inside a band.
 
-6. When the pools have room again, the first ticket gets its turn.
+6. When the pools have room again, the first ticket gets its turn, or a starved one that fits goes ahead: [A scheduler by band](#a-scheduler-by-band).
    Its host asks the engine again, and the request is placed like any other.
 
 7. A ticket that waits past its longest wait is refused.
@@ -564,8 +564,8 @@ This section is a host's own process.
 
 - **Order.**
   Among a model's tickets the higher band goes first, then the earlier arrival.
-  No ticket passes the one ahead of it: only the first can take a turn.
-  [A scheduler by band](#a-scheduler-by-band) proposes ageing, and [The order inside a band](#the-order-inside-a-band) other orders.
+  No ticket passes the one ahead of it: only the first can take a turn, but for a starved ticket.
+  [A scheduler by band](#a-scheduler-by-band) has the ageing, and [The order inside a band](#the-order-inside-a-band) proposes other orders.
 
 - **Room.**
   The room of a load limit is its ceiling less its use.
@@ -698,8 +698,8 @@ A shed reason of the hold's own would need no kept name, but `ShedReason` is clo
 ## A scheduler by band
 
 **An admission keeps the words of the gateway's priority scheduler, by band.**
-Built: the list `bands`, an entry's `priority`, `queue_size`, `queue_timeout_ms` and `reserved_share`, and the section `tenants`, as far as [Build order](#build-order) says.
-Proposed and not built: `starvation_threshold_ms`.
+Built: the list `bands`, an entry's `priority`, `queue_size`, `queue_timeout_ms`, `reserved_share` and `starvation_threshold_ms`, and the section `tenants`, as far as [Build order](#build-order) says.
+Not built: preemption, which decision 34 recommends later.
 
 That scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
 An admission states the same in a list `bands`, of at most four entries.
@@ -713,7 +713,7 @@ Decisions 29 to 34 are this section's.
 | `queue_size` | `queue_size`: the most tickets of the entry's bands in one host. | 1 to the admission's `queue_size`. | The admission's |
 | `queue_timeout_secs` | `queue_timeout_ms`: the longest a ticket of those bands waits. | 1 to 3599999. | The admission's |
 | `reserved_floor`, `reserved_per_slot` | `reserved_share`: the share of every load limit's ceiling that lower bands leave free, but for a starved ticket. | 0 to under 1. An admission's shares sum under 1. Above 0 only where a held band lies under the entry. | 0 |
-| `starvation_threshold_secs` | `starvation_threshold_ms`: the age at which the entry's first ticket is tried first. | 1 to under the entry's `queue_timeout_ms`. | Unset: no ageing |
+| `starvation_threshold_secs` | `starvation_threshold_ms`: the age at which the entry's first ticket is tried first. | 1 to under the entry's longest wait: its `queue_timeout_ms`, or the admission's. | Unset: no ageing |
 | `can_preempt` | None: decision 34. | | |
 | `tenant_policies`, and the default class bound | `tenants.ID.max_priority`, in a section at the spec's top: that tenant's highest band. A key is a tenant id, as `match.tenant` reads one. | A band. At most 1,024 ids. `"*"` is every other request. | Unset: no bound |
 
@@ -722,7 +722,7 @@ Decisions 29 to 34 are this section's.
 | `priority` | A table from a band to its entry, built where the spec is applied. | One lookup of its entry. | It reads the band on each ask. |
 | `queue_size`, `queue_timeout_ms` | A count of tickets by entry. A ticket states its wait already. | One compare where a ticket is issued. | It keeps one count for the fleet, and the wait runs on the gateway's clock. With no controller each gateway counts alone. |
 | `reserved_share` | One factor for each level of reserve, five at the most, fixed where the spec is applied. A load limit's crossing is kept by level. | One multiply at each load limit, for a band under a reserve; a band above every reserve multiplies nothing. Without the word, a passing request is tested for nothing. | A band's ceiling is one number for the fleet. With no controller each gateway takes it inside its `share`. |
-| `starvation_threshold_ms` | Nothing more: a ticket keeps its arrival. | One compare an entry, where a turn is chosen. | It ages a ticket by its own clock, from the ticket's filing. |
+| `starvation_threshold_ms` | Nothing more: a ticket keeps its arrival. | For each entry that ages: one read of the order and one compare of its first ticket's age, where an order is woken or a request arrives behind a ticket. | It ages a ticket by its own clock, from the ticket's filing. |
 | `max_priority` | A map from a tenant's id to its band. | One lookup by tenant where its band is cut, and one more at each walk of bindings that match by a fact. | It cuts the band of each ask, by one table for the fleet. |
 
 - **A band with no entry** reads the admission's own `queue_size` and `queue_timeout_ms`.
@@ -741,7 +741,7 @@ Decisions 29 to 34 are this section's.
   A load limit that is crossed for a band is crossed for every band under it, and each level clears at `reopen` of its own ceiling.
   Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
 
-- **A part between two ceilings takes no reserved room.**
+- **A part between two ceilings takes no reserved room, unless starved.**
   Over its band's ceiling and at or under the load limit's, it fits no load limit by its band's ceiling.
   A part over the whole ceiling still fits a quiet load limit, at or under its band's `reopen` mark.
 
@@ -751,10 +751,16 @@ Decisions 29 to 34 are this section's.
   So a share stays free whoever fills the rest, but for a starved ticket.
 
 - **Ageing.**
-  A band's first ticket past its threshold is starved.
+  An entry's first ticket in the order is starved once it has waited the entry's threshold.
   Where room opens, starved tickets are tried first, the lowest band's before the others, each against the load limit's whole ceiling.
-  One that fits goes ahead of every higher band.
+
+- **A starved ticket that fits** goes ahead of every higher band, and ahead of an arriving request.
   Where none fits, the order goes on without them.
+  Its turn counts as `aged` where an ask takes it up, in the place of `turn`.
+
+- **No timer ages a ticket.**
+  One that turns starved between two events is tried at the upkeep's next pass.
+  Only an entry's first ticket is asked its age.
 
 - **A tenant's highest band.**
   The engine cuts the band that a request states to its tenant's `max_priority`, ahead of every match.
@@ -777,8 +783,7 @@ Decisions 29 to 34 are this section's.
   Here that needs the wire's reserved `Preempt`, a host's word that no byte was sent, a worker's cancel and a refusal of its own.
   Decision 34 recommends later.
 
-A build refuses the entries below: two of them state `starvation_threshold_ms`.
-They give three bands numbers of the scheduler's defaults, in an admission that holds every band up to 100.
+The entries below give three bands numbers of the scheduler's defaults, in an admission that holds every band up to 100.
 
 ```yaml
     priority: { max: 100 }
@@ -1236,7 +1241,7 @@ A spec lists at most 16, so no label is folded.
 | Series | What it shows |
 |---|---|
 | `smg_policy_admission_requests_total{admission,band,result}` | Requests of a held band by their first answer: `passed`, `held`, `full`, `closed` behind the close, and `would-hold` under count-only. |
-| `smg_policy_admission_tickets_total{admission,band,end}` | Tickets by their end: `turn`, `waited`, `closed`, `client` or `abandoned`. |
+| `smg_policy_admission_tickets_total{admission,band,end}` | Tickets by their end: `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under an entry that ages. |
 | `smg_policy_admission_held{admission}` | The tickets held now. |
 | `smg_policy_admission_wait_seconds{admission}` | How long a ticket waited, as a histogram. |
 | `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}` | A load limit's use over its ceiling, in one model's pool. At 1 the load limit is crossed. An encoders' load limit that closes nothing reads 0. |
@@ -1245,6 +1250,10 @@ A spec lists at most 16, so no label is folded.
 
 - `band` is one of the contract's four bands, or `other`.
   A controller shows the same families on its own metrics page.
+
+- `aged` is a starved ticket's turn that an ask took up, in the place of `turn`.
+  One that no ask takes up ends `abandoned`, and the close counts one that stands as `closed`.
+  The row is written for an admission whose entries age, or whose name counted one.
 
 - The counter of cut requests counts each once, at its first decision.
   In a host's own process a retry, a stated ticket, an ask made again and a pair's decode decided again count nothing.
@@ -1274,7 +1283,7 @@ A spec lists at most 16, so no label is folded.
   Under `enforce` that answer counts nothing more among the requests.
   A ticket that the engine then issues counts as a ticket alone: its end, its wait and the gauge.
 
-- Else it ends as `waited`, `closed` or `client`, and never as `abandoned`: no turn of the engine's own is its.
+- Else it ends as `waited`, `closed` or `client`, and never as `abandoned` or `aged`: no turn of the engine's own is its.
   The gauge counts it while it waits, beside the engine's own tickets.
   `queue_size` bounds each of the two counts, so the gauge can read up to twice that.
 
@@ -1294,7 +1303,7 @@ A spec lists at most 16, so no label is folded.
 Log lines come at an edge, and none at a request:
 
 - INFO where a load limit crosses and where it clears, with the admission, the model, the load limit, its use and its ceiling.
-  Under an entry's reserve each level has a line of its own, with that level's ceiling and the least band of the entry above it.
+  Under an entry's reserve each level has a line of its own, with its ceiling and, under a reserve, the least band of the entry above it.
 
 - WARN where a load limit's pool counts no worker, as where it loses its last fresh report, and INFO where it counts one again.
   An encoders' load limit with no list that holds a worker gets a WARN of its own: it closes nothing.
@@ -1315,7 +1324,7 @@ Log lines come at an edge, and none at a request:
 | A gateway leaves a controller with requests in flight. | No end is told for them. The controller releases its leases one grace period after its session ends, and each one found dispatched ends its send. |
 | A gateway starts again under its name within the grace period. | Its `Hello` says that it holds nothing. The controller releases each dispatched lease of the process before, and each ends its send. |
 | Workers are replaced under held requests. | Tickets belong to the admission and the model. An empty pool sheds them at once. One engine writes the series, by admission. |
-| A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. `queue_timeout_ms` bounds the wait, and the counts by band show it. [A scheduler by band](#a-scheduler-by-band) proposes ageing for it. |
+| A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. `queue_timeout_ms` bounds the wait, and the counts by band show it. A `starvation_threshold_ms` in the band's entry lets its first ticket go ahead. |
 | A reserve is set too high, and a pool idles while low bands wait. | Count-only comes first. `load_limit_use_ratio` then stands under one less the reserves, while `would-hold` counts the low bands. |
 | Refused requests retry together. | Each refusal draws its retry hint from a range, by its request's seed. A client that ignores the hint is not held back by it. |
 | A held stream distorts first-token figures. | The wait has its own series. The gateway's first-token clock for a held request is a decision. |
@@ -1323,7 +1332,7 @@ Log lines come at an edge, and none at a request:
 | Work that nobody marked floods the pool. | Not answered. A request with no band is in band 0, and the default does not hold it. |
 | A load limit is set too low or too high. | Count-only comes first. `load_limit_use_ratio` shows where the pool stands against the load limit. |
 | One request is larger than a load limit's whole ceiling. | It fits under the ceiling, at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
-| One request is larger than its band's ceiling under a reserve, and no larger than the load limit's. | Under `enforce` its ticket stays at the head of its band until its wait ends, and the tickets behind it wait. Under `count-only` it counts as `would-hold`. |
+| One request is larger than its band's ceiling under a reserve, and no larger than the load limit's. | Under `enforce` it waits at its band's head, with those behind it, for a larger pool, its entry's threshold or its ticket's end. Under `count-only` it counts as `would-hold`. |
 | A request waits twice: for its turn, then for a prefill slot. | Each wait has its own bound. A load limit that closes before the slots fill keeps the second wait short. |
 | A long request that was just placed still runs when pressure rises. | By design: the step puts no placed request out. The wire's `Preempt` stays reserved. |
 | The controller is late, gone or replaced. | With no answer the gateway holds a held band's request, keeps an ask that is out, and asks again where none is. Other bands are placed as today. |
@@ -1445,7 +1454,7 @@ Log lines come at an edge, and none at a request:
 - **With no admission on, none of this costs**: 27 of the 28 cells read level by their ranges, and the other stands within 0.1 of main.
 
 - **The scheduler's words, as proposed.**
-  A turn's choice compares one age an entry, and `first-fit` reads 32 tickets at most.
+  `first-fit` reads 32 tickets at most.
   Each word lands with its bench cells.
 
 - **A band's own queue, as built.**
@@ -1466,6 +1475,13 @@ Log lines come at an edge, and none at a request:
 
 - **A spec with no `bands` pays the entries' test at a ticket's issue**: 11 instructions more by the crate's own functions at 64 workers, and 18 across a turn.
   Those cells read 3.1 more and 13.8 fewer: the C library's compare counts by its operands' addresses.
+
+- **Ageing, as built.**
+  Under an entry that ages a ticket's turn pays 1,103 instructions more, with no ticket starved: 37,677.8 against 36,574.9.
+  Its issue reads level, at 4,085.7, and no cell counts a starved turn.
+
+- **A spec whose entries do not age pays one test at each such place**: 3.0 instructions more across a turn with no entry, and 5.8 with one.
+  A ticket's issue reads 1.0 to 1.7 fewer, an open gate 1.0 fewer, and main's six cells level.
 
 - **A request that takes no ticket pays nothing for the entries**: an open gate reads fewer by both readings, and main's six cells read level.
 
@@ -1872,6 +1888,9 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
    Built too: a band's reserve, `reserved_share`, in that engine.
    Under a controller one case of the gateway holds it, under `enforce`.
    No case of a gateway alone reads a reserve yet.
+
+   Built too: ageing, `starvation_threshold_ms`, in that engine.
+   No case of the gateway reads a threshold yet.
 
 9. **`first-fit`**, behind the ageing of piece 8.
 

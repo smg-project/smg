@@ -70,7 +70,9 @@
 //! place`) of a single request's cell. `--bands 1` has the admission of
 //! such a run list an entry of `bands` for the requests' band, with a cap
 //! and a longest wait of its own: each ticket then reads its entry's words
-//! and is counted under its entry. `--reserve 1` has an admission that
+//! and is counted under its entry. `--bands 2` has that entry state the age
+//! at which its first ticket is starved too: no ticket of the run waits so
+//! long, and each turn asks. `--reserve 1` has an admission that
 //! holds the requests' band list an entry of `bands` over that band, which
 //! reserves a quarter of every load limit: each request is then judged
 //! under its band's own ceiling. `--reserve 2` has that entry list the
@@ -1925,6 +1927,9 @@ struct Run {
     /// of `bands` for the band of the cell's requests: the bench's
     /// `admitted` file reads it.
     bands: bool,
+    /// Whether that entry states the age at which its first ticket is
+    /// starved, too (`--bands 2`).
+    ages: bool,
     /// Where the cell's admission lists an entry of `bands` that reserves a
     /// share of every load limit: 1 over the band of the cell's requests,
     /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
@@ -2022,6 +2027,7 @@ fn run() -> Run {
         elsewhere: false,
         elsewhere_encoders: false,
         bands: false,
+        ages: false,
         reserve: 0,
         callers: 1,
         canary: 0,
@@ -2078,7 +2084,7 @@ fn run() -> Run {
                     other => panic!("no admission {other}"),
                 };
             }
-            "--bands" => run.bands = number() != 0,
+            "--bands" => (run.bands, run.ages) = (number() != 0, number() == 2),
             "--callers" => run.callers = number() as usize,
             "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),

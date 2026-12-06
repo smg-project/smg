@@ -6,7 +6,9 @@
 //! one order: the higher band first, then the earlier arrival. Only the
 //! first takes a turn, where its part fits every load limit. The turn books
 //! that part in the same step ([`Room::book`]), so the room a load report
-//! opens is handed out once.
+//! opens is handed out once. One ticket goes ahead of that order: the first
+//! of an entry of `bands` that waited the age the entry states, a starved
+//! one ([`File::starved`]).
 //!
 //! Under a controller the request's host is a gateway, and nobody waits on
 //! the ticket here. Its turn is listed for the gateway that holds it
@@ -40,6 +42,8 @@
 //! behind it counts none. Its wait runs from its issue to the instant
 //! its waiting ended: its turn, its longest wait, the close or the
 //! give-up.
+//! A turn that came to its ticket starved is counted as aged, in a
+//! turn's place ([`Counts::Aged`]).
 //! The count goes to the room in force, and for a ticket the document
 //! holds no more to its admission's name, where that stands in the
 //! document ([`Rooms::unheld`]): a name keeps its counts through a push
@@ -92,7 +96,8 @@ pub(crate) trait Room {
     /// Books `part` on the load limits of `pools` where it fits every load
     /// limit, none of them crossed: whether it stands booked. `band` is the
     /// band of the part's request: it reads each load limit's ceiling less
-    /// the reserves of the entries over it.
+    /// the reserves of the entries over it. A starved ticket books as the
+    /// highest band, under no reserve.
     fn book(&self, part: Part, pools: u8, band: i32) -> bool;
     /// Ends such a booking.
     fn unbook(&self, part: Part, pools: u8);
@@ -109,8 +114,9 @@ pub(crate) trait Room {
     /// The admission's longest wait, its cap and its retry range.
     fn terms(&self) -> Terms;
     /// What the entries of the admission's `bands` say of their bands'
-    /// tickets: a band's own longest wait and its own cap. None where the
-    /// document lists no entry.
+    /// tickets: a band's own longest wait, its own cap, and the age at
+    /// which its first ticket is starved. None where the document lists
+    /// no entry.
     fn entries(&self) -> &BandEntries {
         &BandEntries::NONE
     }
@@ -619,6 +625,20 @@ enum Stands {
     Closed,
 }
 
+/// What a ticket on file still counts of its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Counts {
+    /// Its end, as it comes.
+    End,
+    /// Its end, and a turn's as aged ([`TicketEnd::Aged`]): its turn came
+    /// to it starved ([`File::starved`]).
+    Aged,
+    /// Nothing: its end was counted while it stayed on file, at the close,
+    /// or where a later document held it no more. No later end of it
+    /// counts.
+    Nothing,
+}
+
 #[derive(Debug)]
 struct Ticket {
     admission: Arc<str>,
@@ -634,9 +654,11 @@ struct Ticket {
     /// The number of the document it was issued under ([`Rooms::number`]):
     /// that document's limits charged its request.
     under: u64,
-    /// Its end was counted while it stayed on file: at the close, or where
-    /// a later document held it no more. No later end of it counts.
-    counted: bool,
+    /// What its end still counts. One byte holds the word: a byte more on
+    /// a ticket grows every entry of the file's map past a power of two,
+    /// and a ticket's leave paid 22 instructions for that, counted with
+    /// Callgrind.
+    counts: Counts,
     /// The count its request stated at its issue ([`Asked::held_blocks`]).
     /// The ask that hands the ticket back reads it
     /// ([`Tickets::held_blocks`]), and it leaves the file with the ticket.
@@ -650,6 +672,16 @@ impl Ticket {
         self.waiter.end(NOW);
     }
 
+    /// The end the ticket counts where it ends by `end`: aged in the place
+    /// of a turn's, where its turn came to it starved ([`Counts::Aged`]).
+    fn counted_as(&self, end: TicketEnd) -> TicketEnd {
+        if self.counts == Counts::Aged && end == TicketEnd::Turn {
+            TicketEnd::Aged
+        } else {
+            end
+        }
+    }
+
     /// How long the ticket waited, where its waiting ended at `until`: a
     /// ticket whose turn came waited until that turn.
     fn waited(&self, until: Instant) -> Duration {
@@ -661,11 +693,30 @@ impl Ticket {
     }
 
     /// Counts the ticket's `end` on `room`, behind the wait that ended at
-    /// `until` ([`Self::waited`]). A ticket whose end was counted while it
-    /// stayed on file counts none again.
+    /// `until` ([`Self::waited`]): as it comes, where the ticket counts
+    /// its end so ([`Counts::End`]). Any other ticket's is counted out of
+    /// line ([`Self::ended_else`]).
     fn ended(&self, room: &(impl Room + ?Sized), end: TicketEnd, until: Instant) {
-        if !self.counted {
+        if self.counts == Counts::End {
             room.ended(self.band, end, self.waited(until));
+        } else {
+            self.ended_else(room, end, until);
+        }
+    }
+
+    /// [`Self::ended`] of a ticket that does not count its end as it
+    /// comes. One whose end was counted while it stayed on file counts
+    /// none again, and one whose turn came to it starved counts that turn
+    /// as aged ([`Self::counted_as`]).
+    ///
+    /// Out of line: the end an ask counts for any other ticket stays one
+    /// the compiler knows. Read off the ticket there, it cost the take-up
+    /// of every turn 26 instructions, counted with Callgrind.
+    #[cold]
+    #[inline(never)]
+    fn ended_else(&self, room: &(impl Room + ?Sized), end: TicketEnd, until: Instant) {
+        if self.counts == Counts::Aged {
+            room.ended(self.band, self.counted_as(end), self.waited(until));
         }
     }
 
@@ -781,11 +832,26 @@ impl File {
     /// others wait. So it is on load limits no request asked yet, where a
     /// ticket waits across a pushed document ([`Tickets::applied`]).
     ///
+    /// Under a document whose entries of `bands` age, the starved tickets
+    /// are tried ahead of the order ([`Self::starved`]), where a turn
+    /// books its part: a turn with nothing booked is no starved ticket's.
+    /// `ages` is that word of the room's entries ([`BandEntries::ages`]).
+    /// The caller reads it off the room it holds by its type: read here
+    /// it is a call through the room's table at every turn.
+    ///
     /// `lent` is the number of the document that lends `room`. An order
     /// is woken on the rooms of the document the file last heard put in
     /// force, and on no other ([`Self::under`]): a turn booked on an
     /// earlier document's room would book load limits that went.
-    fn wake(&mut self, admission: &str, model: &str, room: &dyn Room, lent: u64, now: Instant) {
+    fn wake(
+        &mut self,
+        admission: &str,
+        model: &str,
+        room: &dyn Room,
+        ages: bool,
+        lent: u64,
+        now: Instant,
+    ) {
         if lent != self.under {
             return;
         }
@@ -797,6 +863,10 @@ impl File {
         };
         let unstaffed = room.unstaffed();
         let unlisted = !unstaffed && !order.is_empty() && room.unlisted();
+        if ages && !unstaffed && !unlisted && !order.is_empty() {
+            let waiting = (&mut *order, &mut held.waiting);
+            Self::starved(&mut self.tickets, &mut self.turned, waiting, room, now);
+        }
         while let Some(&(_, id)) = order.first() {
             let mut turned = false;
             if let Some(ticket) = self.tickets.get_mut(&id) {
@@ -818,8 +888,113 @@ impl File {
         room.waits(!order.is_empty());
     }
 
+    /// Gives the starved tickets of an order their turns, ahead of the
+    /// order: what the entries of `bands` that age say of it
+    /// ([`BandEntries::ageing`]). `waiting` is the order, and the count of
+    /// its admission's waiting tickets.
+    ///
+    /// An entry's first ticket in the order is starved once it waited the
+    /// entry's `starvation_threshold_ms`, from its issue in this file. The
+    /// starved tickets are tried the lowest band's first, each against
+    /// the room's whole limit, and one that books takes its turn ahead of
+    /// every higher band: the ask that takes that turn up counts it as
+    /// aged ([`Counts::Aged`]). The next ticket of its entry may be
+    /// starved too, so the pass starts again behind each turn. It ends
+    /// where no starved ticket books, and the order goes on without them.
+    ///
+    /// Only an entry's first ticket is asked its age: one compare an
+    /// entry. No timer is kept: a ticket that turns starved between two
+    /// events is tried at the upkeep's next pass ([`Tickets::sweep`]).
+    ///
+    /// Out of line: an order under a document whose entries do not age
+    /// runs none of it.
+    #[cold]
+    #[inline(never)]
+    fn starved(
+        tickets: &mut FxHashMap<u64, Ticket>,
+        turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        (order, waiting): (&mut BTreeSet<(Reverse<i32>, u64)>, &mut u32),
+        room: &dyn Room,
+        now: Instant,
+    ) {
+        let entries = *room.entries();
+        let mut went = true;
+        while went {
+            went = entries.ageing().any(|entry| {
+                let (lowest, highest) = entry.bands;
+                let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
+                let first = order.range(run).next().copied();
+                let Some((band, id)) = first else {
+                    return false;
+                };
+                let Some(ticket) = tickets.get_mut(&id) else {
+                    return false;
+                };
+                let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
+                let starved = now.saturating_duration_since(ticket.issued) >= threshold;
+                // Booked as the highest band: no entry lies over it, so a
+                // starved ticket reads each load limit's whole ceiling and
+                // takes the room that a reserve keeps from its own band.
+                if !starved || !room.book(ticket.part, ticket.pools, i32::MAX) {
+                    return false;
+                }
+                ticket.counts = Counts::Aged;
+                ticket.turn(now, Some(room.number()));
+                Self::tell(turned, ticket, id);
+                order.remove(&(band, id));
+                *waiting = waiting.saturating_sub(1);
+                true
+            });
+        }
+    }
+
+    /// [`Self::starved`] over the order of the arrival `asked`, ahead of
+    /// its own booking ([`Tickets::admit`]): a starved ticket that fits
+    /// goes ahead of an arriving request too, whatever its band. On the
+    /// room of the document in force alone, as an order is woken
+    /// ([`Self::wake`]): `lent` is that document's number.
+    ///
+    /// It answers what the arrival reads of the file behind that pass:
+    /// what the entry of its band says of its ticket
+    /// ([`Held::of_entry`]), whether the admission's queue stands full at
+    /// `cap`, and the order's first ticket. The arrival read them ahead of
+    /// the pass. A second read in the arrival's own road takes the file's
+    /// two lookups out of line there, and a ticket's issue paid 44
+    /// instructions for that, counted with Callgrind.
+    #[cold]
+    #[inline(never)]
+    fn starved_ahead(
+        &mut self,
+        asked: &Asked<'_>,
+        room: &dyn Room,
+        (lent, cap): (u64, u16),
+        now: Instant,
+    ) -> (OfEntry, bool, Option<(Reverse<i32>, u64)>) {
+        let entries = room.entries();
+        let Some(held) = self.held.get_mut(asked.admission) else {
+            return (Held::of_entry(None, asked.band, entries), false, None);
+        };
+        if lent == self.under {
+            if let Some(order) = held.orders.get_mut(asked.model) {
+                let waiting = (order, &mut held.waiting);
+                Self::starved(&mut self.tickets, &mut self.turned, waiting, room, now);
+            }
+        }
+        let full = held.waiting >= u32::from(cap);
+        let order = held.orders.get_mut(asked.model);
+        let first = order.and_then(|order| order.first().copied());
+        (
+            Held::of_entry(Some(&*held), asked.band, entries),
+            full,
+            first,
+        )
+    }
+
     /// Lists `ticket`, of number `id`, whose turn came, for the session of
     /// the gateway that holds it. A host's own ticket is listed nowhere.
+    // In line at its two callers: with the second one it went out of line,
+    // and every ticket's turn paid for the call, counted with Callgrind.
+    #[inline(always)]
     fn tell(turned: &mut FxHashMap<GatewayId, Arc<Turned>>, ticket: &Ticket, id: u64) {
         if ticket.gateway != GatewayId::LOCAL {
             if let Some(place) = ticket.place(id) {
@@ -860,8 +1035,9 @@ impl File {
     /// A call may be lent a later document than the file has heard put
     /// in force ([`Tickets::applied`]). Where that document holds the
     /// ticket no more, no room counts its end: its admission's name
-    /// does ([`Rooms::unheld`]), as the end it was. The push's own pass
-    /// finds the ticket on file no more.
+    /// does ([`Rooms::unheld`]), as the end it was, and a starved turn's
+    /// as aged ([`Ticket::counted_as`]). The push's own pass finds the
+    /// ticket on file no more.
     fn left(
         &mut self,
         ticket: &Ticket,
@@ -870,8 +1046,8 @@ impl File {
         now: Instant,
     ) {
         let Some(room) = rooms.room(&ticket.admission, &ticket.model, ticket.pools) else {
-            if !ticket.counted {
-                let waited = ticket.waited(until);
+            if ticket.counts != Counts::Nothing {
+                let (end, waited) = (ticket.counted_as(end), ticket.waited(until));
                 rooms.unheld(&ticket.admission, ticket.band, end, waited);
             }
             return;
@@ -880,7 +1056,15 @@ impl File {
         if matches!(ticket.stands, Stands::Turned(_, Some(on)) if on == room.number()) {
             room.unbook(ticket.part, ticket.pools);
         }
-        self.wake(&ticket.admission, &ticket.model, &room, rooms.number(), now);
+        let ages = room.entries().ages();
+        self.wake(
+            &ticket.admission,
+            &ticket.model,
+            &room,
+            ages,
+            rooms.number(),
+            now,
+        );
     }
 
     /// The orders that hold a ticket, by their two names and the pools
@@ -906,7 +1090,8 @@ impl File {
         }
         for (admission, model, pools) in self.orders() {
             if let Some(room) = rooms.room(&admission, &model, pools) {
-                self.wake(&admission, &model, &room, lent, now);
+                let ages = room.entries().ages();
+                self.wake(&admission, &model, &room, ages, lent, now);
             }
         }
     }
@@ -981,6 +1166,11 @@ impl Tickets {
     /// entry's longest wait. And it takes a ticket up to the entry's cap,
     /// counted over the entry's bands alone, beside the admission's cap
     /// over every band: at either, the admission's own refusal.
+    ///
+    /// Where an entry ages, its starved ticket that fits takes its turn
+    /// ahead of a new arrival, whatever the arrival's band
+    /// ([`File::starved_ahead`]). The arrival then passes with the room
+    /// that is left, or takes a ticket.
     ///
     /// Under a controller a new arrival may state a ticket that an older
     /// leader minted ([`of_an_older_term`]), of which this file holds no
@@ -1087,22 +1277,28 @@ impl Tickets {
         let mut terms = room.terms();
         let held = file.held.get(asked.admission);
         let mut full = held.is_some_and(|held| held.waiting >= u32::from(terms.queue_size));
-        let first = held
+        let mut first = held
             .and_then(|held| held.orders.get(asked.model))
             .and_then(BTreeSet::first)
             .copied();
-        // A kept number stands where its order has it: behind a higher
-        // band, and behind an older number of its own.
-        let ahead = first.is_some_and(|(Reverse(band), id)| match kept {
-            Some(kept) => (Reverse(band), id) < (Reverse(asked.band), kept),
-            None => band >= asked.band,
-        });
         // A band's own words, where the admission's `bands` lists an
         // entry: its ticket's longest wait, and its entry's cap, which
         // refuses as the admission's does.
         let entries = room.entries();
         if !entries.is_empty() {
-            match Held::of_entry(held, asked.band, entries) {
+            // The tickets that an entry has tried first go ahead of a new
+            // arrival too, where a ticket waits: out of line, and none of
+            // it under a document whose entries do not age. That pass
+            // answers what the arrival reads of the file behind it.
+            let of_entry = if entries.ages() && first.is_some() {
+                let lent = (rooms.number(), terms.queue_size);
+                let (of_entry, filled, heads) = file.starved_ahead(asked, room, lent, now);
+                (full, first) = (filled, heads);
+                of_entry
+            } else {
+                Held::of_entry(held, asked.band, entries)
+            };
+            match of_entry {
                 OfEntry::Unnamed => {}
                 OfEntry::Waits(millis) => {
                     terms.queue_timeout = Duration::from_millis(millis.into());
@@ -1110,6 +1306,12 @@ impl Tickets {
                 OfEntry::Full => full = true,
             }
         }
+        // A kept number stands where its order has it: behind a higher
+        // band, and behind an older number of its own.
+        let ahead = first.is_some_and(|(Reverse(band), id)| match kept {
+            Some(kept) => (Reverse(band), id) < (Reverse(asked.band), kept),
+            None => band >= asked.band,
+        });
         // The word first: a report that opens room behind the test below
         // reads it and wakes the order.
         room.waits(true);
@@ -1168,7 +1370,7 @@ impl Tickets {
                 stands: Stands::Waiting,
                 issued: now,
                 under: rooms.number(),
-                counted: false,
+                counts: Counts::End,
                 held_blocks: asked.held_blocks,
                 waiter,
             },
@@ -1432,13 +1634,13 @@ impl Tickets {
             let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
             match &room {
                 Some(room) => ticket.ended(room, TicketEnd::Closed, now),
-                None if !ticket.counted => {
+                None if ticket.counts != Counts::Nothing => {
                     let waited = ticket.waited(now);
                     rooms.unheld(&ticket.admission, ticket.band, TicketEnd::Closed, waited);
                 }
                 None => {}
             }
-            ticket.counted = true;
+            ticket.counts = Counts::Nothing;
             if ticket.stands == Stands::Waiting {
                 let terms = room.map_or(ticket.waiter.terms, |room| room.terms());
                 let hint = u32::from(terms.hint(ticket.waiter.seed));
@@ -1477,7 +1679,8 @@ impl Tickets {
     /// that document's step of the name does not decide its request, and
     /// an ask that hands the ticket back later counts none. So is the end
     /// of a ticket whose turn stood and whose band the later document
-    /// holds no more.
+    /// holds no more: as aged, where that turn came to it starved
+    /// ([`Ticket::counted_as`]).
     pub(crate) fn applied(&self, rooms: &impl Rooms, now: Instant) {
         let mut file = self.file.lock();
         let file = &mut *file;
@@ -1490,10 +1693,10 @@ impl Tickets {
             if room.is_some_and(|room| room.holds(ticket.band)) {
                 continue;
             }
-            if !ticket.counted {
-                let waited = ticket.waited(now);
-                rooms.unheld(&ticket.admission, ticket.band, TicketEnd::Turn, waited);
-                ticket.counted = true;
+            if ticket.counts != Counts::Nothing {
+                let (end, waited) = (ticket.counted_as(TicketEnd::Turn), ticket.waited(now));
+                rooms.unheld(&ticket.admission, ticket.band, end, waited);
+                ticket.counts = Counts::Nothing;
             }
             if ticket.stands == Stands::Waiting {
                 ticket.turn(now, None);

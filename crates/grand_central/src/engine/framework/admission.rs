@@ -759,10 +759,16 @@ pub(crate) enum TicketEnd {
     Client,
     /// Its turn came, and no ask took it up within the turn's bound.
     Abandoned,
+    /// The ask that followed its turn took the turn up, and the turn came
+    /// to it starved: past the age its entry of `bands` states
+    /// (`starvation_threshold_ms`), whether or not another ticket waited
+    /// ahead of it. It stands in the place of [`Self::Turn`] for such a
+    /// ticket.
+    Aged,
 }
 
 /// How many ends a ticket has ([`TicketEnd`]).
-pub(crate) const ENDS: usize = 5;
+pub(crate) const ENDS: usize = 6;
 
 /// The upper bounds of the buckets a ticket's wait is counted by, in
 /// microseconds: 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 300, 900 and 3600
@@ -2283,6 +2289,7 @@ impl Admitted {
             }
             each(TicketCounts {
                 admission: &admission.name,
+                ages: admission.hold.entries.ages(),
                 ended,
                 waits: counts.waits.each_ref().map(|cell| cell.load(Relaxed)),
                 waited_micros: counts.waited_micros.load(Relaxed),
@@ -2461,6 +2468,11 @@ impl Engine {
 pub(crate) struct TicketCounts<'a> {
     /// The admission's name in its document.
     pub(crate) admission: &'a str,
+    /// Whether an entry of the admission's `bands` ages
+    /// ([`BandEntries::ages`]): its tickets may end as
+    /// [`TicketEnd::Aged`]. An admission whose document states no such
+    /// word shows that end only where its name counted one.
+    pub(crate) ages: bool,
     /// For each band that is told, the contract's four by number and the
     /// others as `None`: its tickets that ended, by their end in
     /// [`TicketEnd`]'s order. `None` in the place of a band that is not

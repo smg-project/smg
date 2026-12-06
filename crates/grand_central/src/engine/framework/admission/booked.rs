@@ -77,6 +77,10 @@ pub(crate) struct BandTerms {
     /// The longest a ticket of those bands waits, in milliseconds
     /// (`queue_timeout_ms`).
     pub(crate) queue_timeout_ms: u32,
+    /// The age at which the first waiting ticket of those bands is
+    /// starved, in milliseconds (`starvation_threshold_ms`): zero where
+    /// the entry states none, and its tickets do not age.
+    pub(crate) starvation_threshold_ms: u32,
     /// The most tickets of those bands in one host (`queue_size`).
     pub(crate) queue_size: u16,
     /// The share of every load limit that the bands under the entry leave
@@ -98,6 +102,9 @@ pub(crate) struct BandEntries {
     entries: [BandTerms; Self::MOST],
     /// How many of them the document lists.
     listed: u8,
+    /// Whether one of them states the age at which its first ticket is
+    /// starved ([`Self::ages`]).
+    ages: bool,
     /// The lowest band of each entry that reserves a share
     /// (`reserved_share`), the highest entry first, and how many they are.
     floors: [i32; Self::MOST],
@@ -127,10 +134,12 @@ impl BandEntries {
         entries: [BandTerms {
             bands: (0, 0),
             queue_timeout_ms: 0,
+            starvation_threshold_ms: 0,
             queue_size: 0,
             reserved_share: 0.0,
         }; Self::MOST],
         listed: 0,
+        ages: false,
         floors: [0; Self::MOST],
         reserving: 0,
         factors: [1.0; Self::LEVELS],
@@ -142,6 +151,7 @@ impl BandEntries {
         for (kept, entry) in entries.entries.iter_mut().zip(listed) {
             *kept = entry;
             entries.listed += 1;
+            entries.ages |= entry.starvation_threshold_ms != 0;
         }
         // A level's factor leaves the reserves of the entries over it, the
         // highest entry first: ranges do not meet, so an entry lies wholly
@@ -223,6 +233,26 @@ impl BandEntries {
     /// Whether the document lists no entry.
     pub(crate) const fn is_empty(&self) -> bool {
         self.listed == 0
+    }
+
+    /// Whether an entry ages: the one word of the entries that a turn's
+    /// choice reads. Where none does, an order's turns are chosen as
+    /// under a document that lists no entry.
+    pub(crate) const fn ages(&self) -> bool {
+        self.ages
+    }
+
+    /// The entries that age, the lowest band's first: the order their
+    /// starved tickets are tried in. No band stands in two entries, so
+    /// the entries stand apart by their lowest band.
+    pub(crate) fn ageing(&self) -> impl Iterator<Item = BandTerms> {
+        let mut entries = self.entries;
+        let listed = usize::from(self.listed);
+        if let Some(listed) = entries.get_mut(..listed) {
+            listed.sort_unstable_by_key(|entry| entry.bands.0);
+        }
+        let listed = entries.into_iter().take(listed);
+        listed.filter(|entry| entry.starvation_threshold_ms != 0)
     }
 
     /// What the entry that names `band` says: `None` for a band that no

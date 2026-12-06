@@ -416,10 +416,16 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
 
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
-  `end` is `turn`, `waited`, `closed`, `client` or `abandoned`.
+  `end` is `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under an entry that ages.
 
 - `turn` is a turn that the request's next ask took up, and `abandoned` one that no ask took up within the turn's bound.
   `waited` is a ticket past its longest wait, `closed` one that was on file at the host's shutdown, and `client` one its host gave up.
+
+- An admission whose entries of `bands` state a `starvation_threshold_ms` writes a sixth end, `aged`.
+  It is a taken-up turn that came to its ticket starved, whether or not another ticket waited ahead of it.
+  It counts in the place of `turn`.
+
+- An admission that states no threshold writes that row only where its name counted one under an earlier spec.
 
 - A turn that no ask took up before the shutdown counts as `closed` there, by the wait to its turn.
   The ask that takes it up counts none.
@@ -447,7 +453,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   The end is `turn` where its controller's answer takes its place: a pick, a shed, or a ticket of the controller's.
 
 - It is `turn` too where the gateway's own engine decides the request, because no later ask would reach the controller.
-  Else it is `waited`, `closed` or `client` as above, and never `abandoned`.
+  Else it is `waited`, `closed` or `client` as above, and never `abandoned` or `aged`.
 
 - Under `enforce` the gateway's own engine counts no second answer of that request: where it decides it there, and behind a controller's answer that the gateway gives up.
   A ticket that the engine then issues counts as a ticket alone: its end, its wait and the gauge.
