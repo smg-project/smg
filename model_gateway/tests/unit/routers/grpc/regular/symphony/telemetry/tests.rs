@@ -1278,6 +1278,19 @@ fn an_output_of_no_bytes_is_empty_with_the_engines_finish() {
     assert!(logs_contain("bytes=0"));
 }
 
+/// The reader takes a stop sequence as another finish spelled `stop`, so that it closes no call;
+/// the line spells it as the API does, and any other finish the crate does not interpret as
+/// `other`.
+#[test]
+fn a_stop_sequences_finish_is_spelled_stop_on_the_line() {
+    assert_eq!(finish_label(&FinishReason::Stop), "stop");
+    assert_eq!(finish_label(&FinishReason::Other("stop".into())), "stop");
+    assert_eq!(
+        finish_label(&FinishReason::Other("content_filter".into())),
+        "other"
+    );
+}
+
 /// The empty lines have a bucket of their own: a flow of empty outputs past the burst
 /// suppresses no malformed line, whose `suppressed_lines` keeps counting malformed lines alone.
 #[test]
