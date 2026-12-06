@@ -54,6 +54,7 @@ use crate::{
         },
         elector::{Elector, TickOutcome, TERM_CEILING},
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome},
+        replication::Log,
     },
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
@@ -182,14 +183,20 @@ pub(crate) fn holder(store: &Arc<MemoryStore>) -> Arc<Objects<Members>> {
     WorkerObjects::new(Arc::clone(store)).holder()
 }
 
-/// A store and its feed with the holder of its worker objects and a
-/// load channel nobody publishes on, as the service's shared state takes
-/// the four.
+/// A store, its log and that log's feed with the holder of its worker
+/// objects and a load channel nobody publishes on, as the service's shared
+/// state takes the five.
 pub(crate) fn followed(
-    (store, feed): (Arc<MemoryStore>, Feed),
-) -> (Arc<MemoryStore>, Feed, Arc<Objects<Members>>, LoadReceiver) {
+    (store, log, feed): (Arc<MemoryStore>, Arc<Log>, Feed),
+) -> (
+    Arc<MemoryStore>,
+    Arc<Log>,
+    Feed,
+    Arc<Objects<Members>>,
+    LoadReceiver,
+) {
     let objects = holder(&store);
-    (store, feed, objects, frame_loads::tests::silent())
+    (store, log, feed, objects, frame_loads::tests::silent())
 }
 
 /// The four of a run loop's side, as the service's shared state takes
@@ -439,7 +446,7 @@ fn bed(
 /// deciders, as the case left it: the fleet is written behind what the
 /// case did there.
 fn bed_over(
-    (store, feed): (Arc<MemoryStore>, Feed),
+    (store, log, _): (Arc<MemoryStore>, Arc<Log>, Feed),
     spec: Option<AppliedSpec>,
     leads: bool,
     (deciders, depth): (usize, usize),
@@ -483,7 +490,7 @@ fn bed_over(
             "10.0.0.7:30100".to_owned(),
             &elector,
             stood,
-            Arc::clone(&feed.log),
+            log,
         ),
         clock,
         counts: Arc::default(),

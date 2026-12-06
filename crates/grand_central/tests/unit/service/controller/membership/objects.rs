@@ -23,10 +23,10 @@ async fn a_decision_behind_an_acknowledged_call_reads_the_fleet_the_call_left() 
 
     use crate::service::controller::decision_slots::tests::{frame, lent_pick, preset};
 
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     MemoryStore::set_term(store.as_ref(), TERM);
     let objects = holder(&store);
-    let door = MembershipCalls::based(Arc::clone(&store), feed.log, 0, Arc::clone(&objects));
+    let door = MembershipCalls::based(Arc::clone(&store), log, 0, Arc::clone(&objects));
     let door = Arc::new(door);
     store
         .apply(preset("round_robin", 1))
@@ -91,11 +91,11 @@ fn a_call_builds_a_rows_object_at_its_write_and_its_status_follows() {
 
     use crate::store::HealthPolicy;
 
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     MemoryStore::set_term(store.as_ref(), TERM);
     let objects = holder(&store);
     let mut events = objects.registry().subscribe_events();
-    let door = Arc::new(MembershipCalls::based(store, feed.log, 0, objects));
+    let door = Arc::new(MembershipCalls::based(store, log, 0, objects));
     // What the registry told since the last read, in its order.
     let mut told = move || -> Vec<&'static str> {
         let mut told = Vec::new();
@@ -200,10 +200,10 @@ fn listing(number: u64, listed: &[&str]) -> crate::document::AppliedSpec {
 /// The door of [`door`] with the holder it decides over: the rows a
 /// scrape counts.
 fn held_door() -> (Arc<MemoryStore>, MembershipCalls, Arc<Objects<Members>>) {
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     MemoryStore::set_term(store.as_ref(), TERM);
     let objects = holder(&store);
-    let door = MembershipCalls::based(Arc::clone(&store), feed.log, 0, Arc::clone(&objects));
+    let door = MembershipCalls::based(Arc::clone(&store), log, 0, Arc::clone(&objects));
     (store, door, objects)
 }
 

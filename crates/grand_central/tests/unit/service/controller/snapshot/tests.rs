@@ -139,7 +139,7 @@ fn laid(objects: &Objects<Members>, store: &MemoryStore, key: &str, model: &str)
 /// The readers of a feed of its own, with the snapshots' bound and a
 /// table of eight principals that no case of this module seats.
 fn readers() -> Arc<Readers> {
-    let (_, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (_, _, feed) = journaled_from(&LeasePlace::Process, 0);
     Arc::new(Readers::of(feed, 8, SNAPSHOTS_WAITING))
 }
 
@@ -862,7 +862,7 @@ async fn a_caller_that_leaves_frees_the_turn_no_earlier_than_its_take_ends() {
 /// last: the cut stays for that one.
 #[tokio::test]
 async fn the_last_call_out_is_the_one_that_leaves_no_call_let_in() {
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, _, feed) = journaled_from(&LeasePlace::Process, 0);
     let objects = holder();
     let readers = Arc::new(Readers::of(feed.clone(), 8, SNAPSHOTS_WAITING));
     let turn = readers.snapshots();

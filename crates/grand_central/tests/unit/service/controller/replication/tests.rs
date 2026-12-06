@@ -35,7 +35,7 @@ mod synced_waits;
 pub(in crate::service::controller) fn journaled_from(
     place: &LeasePlace,
     first: u64,
-) -> (Arc<MemoryStore>, watch_workers::Feed) {
+) -> (Arc<MemoryStore>, Arc<Log>, watch_workers::Feed) {
     journaled_at(place, first, 1)
 }
 
@@ -122,8 +122,8 @@ impl Leader {
         Self::over(journaled_from(&LeasePlace::File("shared".into()), 0))
     }
 
-    /// The same over a store and its feed as a run builds them.
-    fn over((store, feed): (Arc<MemoryStore>, watch_workers::Feed)) -> Self {
+    /// The same over a store, its log and its feed as a run builds them.
+    fn over((store, log, _): (Arc<MemoryStore>, Arc<Log>, watch_workers::Feed)) -> Self {
         let mut elector = Elector::alone(IDENTITY, ElectionSettings::default())
             .expect("the default settings are in order");
         let at = Instant::now();
@@ -134,7 +134,7 @@ impl Leader {
             elector,
             objects: holder(&store),
             store,
-            log: feed.log,
+            log,
             term,
             at,
         }
@@ -531,7 +531,7 @@ fn a_hello_at_the_last_believed_term_says_its_term_to_the_election() {
 /// once, and its log leads the new term.
 #[test]
 fn a_leader_shown_a_hello_above_its_term_leaves_for_a_take_above_it() {
-    let (store, feed) = journaled_from(&LeasePlace::File("shared".into()), 0);
+    let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
     let elector = Elector::alone(IDENTITY, ElectionSettings::default())
         .expect("the default settings are in order");
     let fence = elector.fence();
@@ -542,12 +542,7 @@ fn a_leader_shown_a_hello_above_its_term_leaves_for_a_take_above_it() {
     });
     let floors = Floors::default();
     floors.open(running.door());
-    let replication = Replication::new(
-        Arc::clone(&store),
-        Arc::clone(&feed.log),
-        Arc::clone(&fence),
-        holder(&store),
-    );
+    let replication = Replication::new(Arc::clone(&store), log, Arc::clone(&fence), holder(&store));
     let hello = proto::ReplicaHello {
         replica_id: STANDBY.to_owned(),
         last_applied_seq: 0,
@@ -1136,11 +1131,11 @@ fn a_store_under_a_later_term_than_the_calls_serves_no_call() {
 #[test]
 fn a_controller_whose_lease_lives_in_its_process_serves_no_standby() {
     let leader = Leader::elected();
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     store.set_term(leader.term);
-    assert!(feed.log.alone());
+    assert!(log.alone());
     let cut_from = holder(&store);
-    let refused = Replication::new(store, feed.log, leader.elector.fence(), cut_from)
+    let refused = Replication::new(store, log, leader.elector.fence(), cut_from)
         .cut(leader.term)
         .expect_err("no standby follows it");
     assert_eq!(refused.code(), Code::FailedPrecondition);
@@ -1153,14 +1148,14 @@ fn a_controller_whose_lease_lives_in_its_process_serves_no_standby() {
 #[test]
 fn a_controller_under_a_shared_lease_serves_a_standby_from_a_log_of_the_watched_kinds() {
     let leader = Leader::elected();
-    let (store, feed) = journaled_from(&LeasePlace::File("shared".into()), 0);
+    let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
     store.set_term(leader.term);
     // The lease's place alone says whether a standby may follow the
     // log.
-    assert!(!feed.log.alone());
-    let head = feed.log.head();
+    assert!(!log.alone());
+    let head = log.head();
     let cut_from = holder(&store);
-    let cut = Replication::new(store, feed.log, leader.elector.fence(), cut_from)
+    let cut = Replication::new(store, log, leader.elector.fence(), cut_from)
         .cut(leader.term)
         .expect("a standby may follow it");
     assert_eq!(cut.at, head);

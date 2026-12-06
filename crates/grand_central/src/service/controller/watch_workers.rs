@@ -115,7 +115,7 @@ use crate::{
     service::{
         elector::Fence,
         proto,
-        replication::{Entry, Event, Log, ReadStamp},
+        replication::{Entry, Event, Log, LogPositionLost, ReadStamp},
     },
     store::{GatewayId, MemoryStore, Position, StoreCheckpoint, WorkerRow},
     worker_host::{Members, Objects},
@@ -158,7 +158,10 @@ pub(crate) const WATCHES_MAX: usize = 4;
 /// move.
 #[derive(Clone, Debug)]
 pub(crate) struct Feed {
-    pub(crate) log: Arc<Log>,
+    /// The store's log, lent to nobody: a stream reads it by the feed's
+    /// own methods, and what is built over the log takes it where the two
+    /// are made ([`journaled_at`](super::replication::journaled_at)).
+    log: Arc<Log>,
     /// The wake of the feed's one task: one a watched write, issued once
     /// the store has let the write's locks go.
     landed: Arc<Notify>,
@@ -334,6 +337,46 @@ impl Feed {
         let kept = self.rows.lock();
         let head = self.log.head();
         kept.as_ref().filter(|cut| cut.at == head).cloned()
+    }
+
+    /// The earliest place a reader of the log continues from
+    /// ([`Log::floor`]): a stream names it in its word to start again.
+    fn floor(&self) -> Position {
+        self.log.floor()
+    }
+
+    /// Whether a standby's log stands behind `place` and may come to hold
+    /// it ([`Log::behind`]): a stream that resumes there waits.
+    fn behind(&self, place: Position) -> bool {
+        self.log.behind(place)
+    }
+
+    /// Whether a stream continues from `place` ([`Log::holds`]).
+    fn holds(&self, place: Position) -> bool {
+        self.log.holds(place)
+    }
+
+    /// Whether the log's own line of places passed `place` and retains it
+    /// no more ([`Log::passed`]): its watcher followed this history.
+    fn passed(&self, place: Position) -> bool {
+        self.log.passed(place)
+    }
+
+    /// One read of the log for the stream that stands at `after`
+    /// ([`Log::read_if_moved`]): at most `at_most` entries into `out`, and
+    /// none where the log stands as the read that set `stamp` left it.
+    ///
+    /// # Errors
+    ///
+    /// The log holds `after` no more.
+    fn read_if_moved(
+        &self,
+        stamp: &mut ReadStamp,
+        after: Position,
+        at_most: usize,
+        out: &mut Vec<Entry>,
+    ) -> Result<(), LogPositionLost> {
+        self.log.read_if_moved(stamp, after, at_most, out)
     }
 
     /// A membership entry the wire has no form for: no watch is told it,
@@ -646,7 +689,7 @@ impl Watching {
 
     /// The word to a watcher that cannot continue from its place.
     fn start_again(&mut self) -> Poll<Option<Told>> {
-        let floor = self.source.feed.log.floor();
+        let floor = self.source.feed.floor();
         self.last(Ok(worker_wire::start_again(floor)))
     }
 }
@@ -990,15 +1033,15 @@ impl Watching {
                 At::Ended => return Poll::Ready(None),
                 At::Start(Start::After(place)) => {
                     let place = *place;
-                    let log = &self.source.feed.log;
+                    let feed = &self.source.feed;
                     // A standby's log is its leader's as far as its applier
                     // landed it. A place it may yet come to holds the
                     // stream here until it does. A replica that leads reads
                     // its own history: a place past its head is another's.
-                    if self.source.term.is_none() && log.behind(place) {
+                    if self.source.term.is_none() && feed.behind(place) {
                         return Poll::Pending;
                     }
-                    if !log.holds(place) {
+                    if !feed.holds(place) {
                         // A leader whose list is unproven holds the stream
                         // here, as a standby does above, where the place
                         // is another history's: its watcher followed
@@ -1012,7 +1055,7 @@ impl Watching {
                         // watcher runs meanwhile: it was handed nothing.
                         // One line says the first watch held so, which is
                         // where the leader stops deciding.
-                        let another = self.source.term.is_some() && !log.passed(place);
+                        let another = self.source.term.is_some() && !feed.passed(place);
                         let (store, now) = (&self.source.store, now.into_std());
                         let first = !store.decides_nothing(now);
                         if another && store.holds_watch(now) {
@@ -1062,8 +1105,8 @@ impl Watching {
                     // A stream comes back to the log after each event and
                     // after each park. Where the log stands as its last
                     // read left it, the read takes nothing and no lock.
-                    let log = &self.source.feed.log;
-                    if log
+                    let feed = &self.source.feed;
+                    if feed
                         .read_if_moved(stamp, *place, HELD, &mut self.entries)
                         .is_err()
                     {

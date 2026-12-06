@@ -451,8 +451,8 @@ fn a_part_the_leader_did_not_announce_is_refused_by_its_path() {
 fn a_standby_that_asks_names_its_heads_number_past_zero_under_no_term() {
     // A log whose places start at the start: its head is zero under no
     // term, the place of a standby that applied nothing and no ask.
-    let (store, feed) = journaled_from(&LeasePlace::File("shared".into()), 0);
-    let follower = applier(&(store, Arc::clone(&feed.log)));
+    let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
+    let follower = applier(&(store, log));
     assert_eq!(follower.place(), Position::default());
     assert_eq!(follower.asking(), Position { seq: 1, term: 0 });
     // Past it, the head's own number.
