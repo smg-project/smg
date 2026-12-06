@@ -746,10 +746,12 @@ fn a_send_said_past_a_leases_deadline_is_counted_under_a_lease_and_under_none() 
             due.is_none_or(|due| due <= Instant::now()),
             "past its deadline"
         );
-        // As the call's ask walks its decision: the made request hands the
-        // count its decision was dated with.
-        let of_decision = made.micros_at(ago);
-        assert_eq!(of_decision, Some(engine.clock.micros(ago)), "the count");
+        // As the call's ask walks its decision: the request made hands the
+        // count of a decision that is issued no lease, and none of one
+        // whose lease carries it.
+        let of_decision = made.dated.micros_at(ago);
+        let kept = (!leased).then(|| engine.clock.micros(ago));
+        assert_eq!(of_decision, kept, "the count");
         let owes = |rank| {
             if loaded.document.owes_sends_alone {
                 owing(loaded, &again, ago, of_decision, rank)
@@ -789,29 +791,40 @@ fn a_send_said_past_a_leases_deadline_is_counted_under_a_lease_and_under_none() 
     }
 }
 
-/// A made request keeps the instant its decision was dated at with that
-/// instant's count on the engine's clock, and hands the count for that
-/// instant alone. So the send its placement owes states the number the
-/// decision's records were dated with, and a send owed at any other
-/// instant counts its own: ahead of a decision, and at an instant the
-/// decision did not read.
+/// A request its call states keeps the instant of a decision that is
+/// issued no lease, with that instant's count on the engine's clock, and
+/// hands the count for that instant alone: over its bare facts, and over
+/// the request made. So the send its placement owes states the number a
+/// lease of the decision would carry, and a send owed at any other instant
+/// counts its own: ahead of a decision, and at an instant the decision did
+/// not read. A decision that keeps its lease keeps no count beside the
+/// request: the lease carries it.
 #[test]
-fn a_made_request_hands_its_decisions_count_for_that_instant_alone() {
-    for engine in [heard().0, stock()] {
-        let list = pool(8);
-        let members = PublishedList::new(Arc::clone(&list));
-        let again = attempted(&members, Prompt::NONE, 1);
-        let ago = Instant::now().checked_sub(Duration::from_secs(6));
-        let ago = ago.expect("a clock six seconds old");
-        let loaded = engine.loaded();
-        let call = Call::default();
-        let made = Made::asked(loaded, &again, &call);
-        assert_eq!(made.micros_at(ago), None, "no decision is dated yet");
-        let mut whole = None;
-        let alone = loaded.decide_into(&made, Some(&made), || made.plain(), || ago, &mut whole);
-        assert!(matches!(alone, Ok(None)), "a whole decision");
-        assert_eq!(made.micros_at(ago), Some(engine.clock.micros(ago)));
-        assert_eq!(made.micros_at(Instant::now()), None, "another instant");
+fn a_request_keeps_the_count_of_a_decision_that_is_issued_no_lease() {
+    for (engine, leased) in [(heard().0, true), (stock(), false)] {
+        for attempt in ATTEMPTS {
+            let list = pool(8);
+            let members = PublishedList::new(Arc::clone(&list));
+            let asked = attempted(&members, Prompt::NONE, attempt);
+            let ago = Instant::now().checked_sub(Duration::from_secs(6));
+            let ago = ago.expect("a clock six seconds old");
+            let loaded = engine.loaded();
+            let call = Call::default();
+            let made = Made::asked(loaded, &asked, &call);
+            assert_eq!(made.dated.micros_at(ago), None, "no decision yet");
+            let mut whole = None;
+            let alone = loaded.decide_into(&made, Some(&made), || made.plain(), || ago, &mut whole);
+            assert!(matches!(alone, Ok(None)), "a whole decision");
+            let (decided, _) = whole.expect("the decision");
+            assert_eq!(decided.lease.is_some(), leased, "attempt {attempt}");
+            let kept = (!leased).then(|| engine.clock.micros(ago));
+            assert_eq!(made.dated.micros_at(ago), kept, "attempt {attempt}");
+            assert_eq!(
+                made.dated.micros_at(Instant::now()),
+                None,
+                "another instant"
+            );
+        }
     }
 }
 

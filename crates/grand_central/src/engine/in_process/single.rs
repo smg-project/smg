@@ -1122,12 +1122,6 @@ pub(super) fn decide(
         .turning(&members.rotation.0)
         .unread(unread)
         .first_alone(first_alone);
-    // The engine's own call keeps the instant's count beside the request:
-    // the send its placement may owe states this instant on the same clock
-    // (`place::single::owing`), and counts it no second time.
-    if let Some(made) = late {
-        made.date(now, live.now_micros());
-    }
     // A retry leaves every worker of the engines it tried: over a list
     // where an engine holds several, its facts name them all. And under a
     // document whose every profile turns the crate's own rotation, a retry
@@ -1862,18 +1856,26 @@ fn leased_by<const KEPT: bool>(
 /// decision is. Either way it is written into `whole`, the room its
 /// caller keeps, once and with no later decode ([`issued_into`]).
 ///
+/// `made` is the request as its call states it. Where the pick is issued
+/// no lease it keeps the decision's instant with the count the bare facts
+/// state of it, the two a lease would carry ([`Dated`]): the placement's
+/// send reads them there.
+///
 /// [`InForce::owes_sends_unadmitted`]: super::document::InForce
+/// [`Dated`]: super::made::Dated
 #[inline(always)]
 pub(super) fn issued_bare(
     own: Loaded<'_, '_>,
     decision: Decision,
     request: &Request<'_>,
+    made: &Made<'_, '_>,
     now: Instant,
     whole: &mut Option<(DecideOutcome, bool)>,
 ) {
     if !own.document.owes_sends_unadmitted {
         return issued_into(own, decision, request, now, false, whole);
     }
+    made.dated.keep(now, request.facts.now_micros);
     unleased(decision, false, whole);
 }
 

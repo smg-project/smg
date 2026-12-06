@@ -66,11 +66,14 @@ use crate::{
 /// one call: the ask of a request whose placement owes no send keeps its
 /// body.
 ///
-/// `counted` is `now` on the engine's clock, where the decision's records
-/// were dated at that very instant and its caller holds the count: the
-/// same number, made once ([`Made::micros_at`]). `None` counts the instant
-/// here. Counted here for every send owed, the clock's subtraction alone
-/// ran 36 instructions a decision, counted with Callgrind.
+/// `counted` is `now` on the engine's clock as the decision wrote it into
+/// its facts, where its caller holds that count: the number a lease of the
+/// decision would carry, and the one the clock counts of `now`, made once
+/// ([`Dated`]). `None` counts the instant here. Counted here for every send
+/// owed, the clock's subtraction alone ran 36 instructions a decision,
+/// counted with Callgrind.
+///
+/// [`Dated`]: crate::engine::in_process::made::Dated
 #[inline(never)]
 pub(super) fn owing(
     engine: Loaded<'static, '_>,
@@ -79,6 +82,10 @@ pub(super) fn owing(
     counted: Option<u64>,
     rank: (WorkerId, u16),
 ) -> Encoders {
+    debug_assert!(
+        counted.is_none_or(|counted| counted == engine.clock.micros(now)),
+        "a decision's facts state its instant as the engine's clock counts it"
+    );
     let prompt = request.prompt;
     let tokens = prompt_tokens_of(prompt.tokens);
     let stated = Unleased {
@@ -731,9 +738,9 @@ pub(super) fn drawn_ahead<'a>(
     let Some(plain) = plain_of(request, &[], None).filter(|_| unruled) else {
         return single(engine, request, Some(list), &mut Call::default());
     };
-    // The draw's instant on the engine's clock, as the draw dated its
-    // facts: the send owed states that instant, and counts it no second
-    // time.
+    // The draw's instant on the engine's clock, as the draw wrote it into
+    // its facts: the send owed states that count, and the instant is
+    // counted no second time.
     let counted = Cell::new(None);
     let drawn = engine.caught(|| {
         let members = engine.members_of(list);
@@ -1083,18 +1090,19 @@ where
             };
             let (key, sent) = (made.key(), made.sent.get());
             let now = dated.unwrap_or_else(Instant::now);
-            // The instant's count on the engine's clock, where the decision
-            // in this room dated its records at `now`: the send owed states
-            // that instant, and the count is made once.
-            let counted = made.micros_at(now);
             // A pick that was issued no lease under a document whose counts
             // of sends take a lease's dispatch owes them its send, beside
             // the load limits of an admission too: a decision over a request's
             // bare facts holds none there. The walk asks behind its own
             // test of the lease: a leased decision reads nothing here.
+            //
+            // The send states `now` on the engine's clock as the decision
+            // in this room kept it beside the request ([`Dated`]): read
+            // where a send is owed, of the one cell and nothing else of the
+            // request's making, whose call lends its misses to the walk.
             let owes = |rank| {
                 if engine.document.owes_sends_unadmitted {
-                    owing(engine, request, now, counted, rank)
+                    owing(engine, request, now, made.dated.micros_at(now), rank)
                 } else {
                     Encoders::default()
                 }
