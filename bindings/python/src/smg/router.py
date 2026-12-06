@@ -443,6 +443,12 @@ class Router:
             'smg.ai/kv-connector'
         kv_engine_id_annotation: Kubernetes annotation containing KV engine IDs,
             aligned with worker_ports_annotation. Default: 'smg.ai/kv-engine-id'
+        kv_events_external_tier: Admit KvCacheTier::External (cache_level >= 3)
+            and KvCacheLocality::Remote KV cache events into a bounded shared
+            external-tier prefix lane per model. Default: False
+        kv_index_external_max_blocks: Maximum distinct blocks retained per model
+            in the shared external-tier KV index lane before deterministic LRU
+            eviction. Default: 262144
         pairing_protocol_label: Kubernetes Pod label containing the worker's
             prefill/decode pairing protocol. A prefill and a decode pair only
             when their protocols are equal. A Pod without the label states

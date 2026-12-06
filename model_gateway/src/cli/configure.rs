@@ -1291,6 +1291,8 @@ impl CliArgs {
             .disable_pd_admission(self.workers.disable_pd_admission)
             .disable_load_monitoring(self.workers.disable_load_monitoring)
             .engine_metrics(self.workers.engine_metrics)
+            .kv_events_external_tier(self.routing.kv_events_external_tier)
+            .kv_index_external_max_blocks(self.routing.kv_index_external_max_blocks)
             .multimodal_tensor_transport(self.workers.multimodal_tensor_transport)
             .multimodal_shm_min_bytes(self.workers.multimodal_shm_min_bytes)
             .multimodal_max_inflight_bytes(self.workers.multimodal_max_inflight_bytes)

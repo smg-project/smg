@@ -78,6 +78,8 @@ const PLAIN: &[&str] = &[
     "worker_overload_token_usage",
     "worker_overload_shed",
     "engine_metrics",
+    "kv_events_external_tier",
+    "kv_index_external_max_blocks",
     "multimodal_tensor_transport",
     "multimodal_shm_min_bytes",
     "multimodal_max_inflight_bytes",

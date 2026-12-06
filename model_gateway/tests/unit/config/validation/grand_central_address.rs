@@ -257,7 +257,7 @@ type Change = fn(&mut RouterConfig);
 /// Each setting the address's warning watches, under the name the warning
 /// gives it, with a change that takes it off its default. The name is the
 /// field's own path, so one line states both.
-fn watched() -> [(&'static str, Change); 19] {
+fn watched() -> [(&'static str, Change); 21] {
     macro_rules! changes {
         ($($($field:ident).+ = $value:expr;)*) => {
             [$((
@@ -279,6 +279,8 @@ fn watched() -> [(&'static str, Change); 19] {
         load_monitor_interval_ms = Some(250);
         disable_load_monitoring = true;
         engine_metrics = true;
+        kv_events_external_tier = true;
+        kv_index_external_max_blocks = 1024;
         worker_stall_secs = 20;
         worker_stale_secs = 150;
         worker_overload_protection = false;

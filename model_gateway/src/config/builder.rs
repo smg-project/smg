@@ -416,6 +416,16 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn kv_events_external_tier(mut self, enabled: bool) -> Self {
+        self.config.kv_events_external_tier = enabled;
+        self
+    }
+
+    pub fn kv_index_external_max_blocks(mut self, max_blocks: usize) -> Self {
+        self.config.kv_index_external_max_blocks = max_blocks;
+        self
+    }
+
     /// Global multimodal tensor transport mode (per-worker specs can override).
     pub fn multimodal_tensor_transport(mut self, mode: Option<TransportMode>) -> Self {
         self.config.multimodal_tensor_transport = mode;
