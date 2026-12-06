@@ -1156,6 +1156,8 @@ A request that a gateway places by itself tells the controller no send.
 It reaches a line at the workers' next report.
 `share` is not read there.
 
+A send leaves the controller's lines where its lease ends, as at its gateway's `Completed` frame or at a release that finds the lease dispatched.
+
 | Word | On the wire today | For this step |
 |---|---|---|
 | `Decision.queue`, with `ticket` and `max_wait_micros` | Carried. A controller issues one. It gives up a ticket whose answer does not leave. | Used as it is. |
@@ -1180,6 +1182,10 @@ It reaches a line at the workers' next report.
   An older gateway's door reads that shed under `controller`, and the gateway answers by the pool's state, as today: 503 `no_available_workers`, or the overload shed's 503.
 
 - The controller drops a gateway's tickets when it lets the gateway go, one grace period after its session ends.
+
+- The controller releases a gateway's leases there too, and a dispatched lease that the pages of the gateway's `Hello` do not list.
+  No `Completed` frame follows such a release, so a lease that it finds dispatched ends its send there.
+  The line reads that end as it reads any other.
 
 - A gateway behind its own close gives up a ticket that its controller still answers, and refuses that request as it refuses the held ones.
 
@@ -1514,6 +1520,7 @@ Log lines come at an edge, and none at a request:
 | A gateway shuts down while it holds requests. | It closes the step first and refuses each request at once. The client retries elsewhere. |
 | The load feed stops. | No fresh report closes the gate, for the held bands alone. The step adds no feed of its own. `line_workers` at zero is the alarm. |
 | Requests end sooner than reports come. | A line lets a send go at its request's end, and hands the room out between two reports. With no end told, it holds until the next report. |
+| A gateway leaves a controller with requests in flight. | No end is told for them. The controller releases its leases one grace period after its session ends, and each one found dispatched ends its send. |
 | Workers are replaced under held requests. | Tickets belong to the admission and the model. An empty pool sheds them at once. One engine writes the series, by admission. |
 | A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. `queue_timeout_ms` bounds the wait, and the counts by band show it. [A scheduler by band](#a-scheduler-by-band) proposes ageing for it. |
 | A reserve is set too high, and a pool idles while low bands wait. | Log-only comes first. `line_use_ratio` then stands under one less the reserves, while `would-hold` counts the low bands. |

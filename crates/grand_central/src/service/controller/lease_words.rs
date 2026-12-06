@@ -20,7 +20,7 @@ use crate::{
         lease_events::{self, Hearers},
         view::WorkerId,
     },
-    store::{DecodeSide, MemoryStore, Sides, StoreSnapshot},
+    store::{DecodeSide, LeaseState, MemoryStore, Sides, StoreSnapshot},
     tracking::lease::{Lease, LeaseId, Said, Side},
 };
 
@@ -173,6 +173,19 @@ pub(crate) fn issuing<'a>(world: &'a StoreSnapshot, lease: &Lease) -> Option<Sto
 /// issue of a decode side sent with no call is dated: the store's own, at
 /// the read of the dispatch's frame.
 ///
+/// It says one rule of the counts of sends beside: a release that finds
+/// the record's own side dispatched ends that side's send
+/// ([`end_released`]). No guard says such a release, so the engine's rule
+/// ends no send at one. A file meets it where a gateway is let go or
+/// lists a lease no more, and in a gateway's own frame. The side's
+/// dispatch entered the counts, and no completion follows: the counts in
+/// force are told that send's end ahead of the rule's word, and an
+/// admission's line lets the request go at its worker's next restate. A
+/// dispatch that named no target of the pick entered no count, and its
+/// release ends no send. A release reads the side's state for it, as the
+/// file found it ahead of the word, and the end is told out of line: a
+/// dispatch and an end pay one test of the word, and read no state.
+///
 /// It says one rule of the stages' books beside: a dispatch on a side that
 /// stood released as abandoned is a lease filed again
 /// ([`Sides::filed_again_by`]), and the issue of each side its deadline's
@@ -196,6 +209,13 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     // ends behind the word, at the drop of the value made below.
     let booked = found.record.picked.booked();
     let lease = found.record.lease.id;
+    // A release behind a dispatch ends a send: the counts hear it first.
+    // A release alone reads the state, and the end is told out of line.
+    if matches!(said, Said::Released(..))
+        && matches!(found.record.state, LeaseState::Dispatched { .. })
+    {
+        end_released(world, found, &said);
+    }
     if found.decode.is_none() {
         let _ends = booked.then(|| Unbooks(world, lease, lease_events::FIRST_POOL));
         found.with_held_single(said, |held| lease_events::single(&hearers, held, said));
@@ -291,6 +311,60 @@ fn ended_by(said: Said, decode: Option<&DecodeSide>) -> u8 {
         Some(Side::Decode) => lease_events::DECODE_POOL,
         Some(Side::Single | Side::Encode) => 0,
     }
+}
+
+/// Ends the send of the record's own side behind `said`, a release that
+/// found that side dispatched: a single's send, or a pair's prefill's.
+/// Its caller read the state first, as the file found it ahead of the
+/// word ([`tell`]): a release that finds the side still waiting is said
+/// in the place of its dispatch, and ends no send. Neither does one that
+/// names a pair's decode alone: the engine's rule ends the send of a
+/// decode that was issued at any release.
+///
+/// The counts of sends in force are told that end on the worker the side
+/// went to ([`lease_events::released_send_ended`]). The lease is lent for
+/// it as the rule's word of that release is lent it, a single's whole and
+/// a pair's by side: a pair's decode is lent too where the release ends
+/// it, and nothing is told for it here. An engine whose counts hear no
+/// end of a send is told nothing, and its lease is not lent.
+///
+/// A side whose dispatch named no target of its pick stands dispatched
+/// too, and no count took its send: the teller was lent nothing of that
+/// dispatch. The record says so ([`PickRecord::untaken`]), and no end is
+/// told behind it: an end there would take the send of another request
+/// off its worker's line.
+///
+/// Cold and out of line: a lease in flight ends by its completion.
+///
+/// [`PickRecord::untaken`]: crate::store::PickRecord
+#[cold]
+#[inline(never)]
+fn end_released(world: &StoreSnapshot, found: &Sides, said: &Said) {
+    let sends = world.spec().engine();
+    if !sends.ends_sends() {
+        return;
+    }
+    // A dispatch that named no target of the pick entered no count.
+    if found.record.picked.untaken() {
+        return;
+    }
+    let said = *said;
+    if found.decode.is_none() {
+        found.with_held_single(said, |held| {
+            lease_events::released_send_ended(sends, held, Side::Single);
+        });
+        return;
+    }
+    // A release of a pair ends its prefill's send where it names that
+    // side or none.
+    if !matches!(said, Said::Released(None | Some(Side::Prefill), _)) {
+        return;
+    }
+    found.with_held_pair(said, |held, said| {
+        if matches!(said, Said::Released(Some(Side::Prefill), _)) {
+            lease_events::released_send_ended(sends, held, Side::Prefill);
+        }
+    });
 }
 
 /// [`tell`] for the dispatch `said` that filed its lease again

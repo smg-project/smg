@@ -3542,6 +3542,11 @@ impl Leases {
         // new count added before the first is taken; another rank of the
         // lease's own worker moves no count.
         let Some((target, _)) = held.record.target_at(dispatch.target_index) else {
+            // No target of the pick: the file's teller is lent nothing of
+            // this dispatch, and the record says that no count took the
+            // send.
+            #[cfg(feature = "controller")]
+            held.record.untaken_at(dispatch.target_index);
             return Some(found);
         };
         if target != held.record.target {
@@ -3800,6 +3805,13 @@ impl Leases {
                 // the pick holds no target at moves nothing.
                 if decode.side.target_at(dispatch.target_index).is_some() {
                     decode.taken = dispatch.target_index;
+                } else {
+                    // Where the index names no target of the prefill's
+                    // either, the file's teller is lent nothing of this
+                    // dispatch: the record says that no count took the
+                    // send.
+                    #[cfg(feature = "controller")]
+                    held.record.untaken_at(dispatch.target_index);
                 }
             }
             Side::Decode if decode.side.state.is_issued() => {
