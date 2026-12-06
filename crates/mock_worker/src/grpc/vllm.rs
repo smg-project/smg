@@ -13,6 +13,7 @@
 use std::pin::Pin;
 
 use futures::{Stream, StreamExt};
+use prost::Message;
 use serde_json::{json, Value};
 use smg_grpc_client::{common_proto as common, vllm_proto as vllm};
 use tonic::{Request, Response, Status};
@@ -21,13 +22,114 @@ use vllm::{
     vllm_engine_server::{VllmEngine, VllmEngineServer},
 };
 
-use super::{Frame, GenerateInput, LogProbs, MockScheduler, Rendezvous, TokenizerStream};
+use super::{
+    constraint, media_id, media_identity, media_of, Frame, GenerateInput, LogProbs, Media,
+    MediaSpan, MockScheduler, Rendezvous, Shaping, TokenizerStream,
+};
 use crate::{
     config::{Config, Role},
     drain::InFlight,
     engine::KvEventStream,
-    script::MatchedStop,
+    replay::f32_json,
+    script::{self, MatchedStop},
 };
+
+/// The gRPC paths of this wire's two info calls, as a recorder writes them
+/// beside a record file ([`script::recorded_info`]).
+const MODEL_INFO_CALL: &str = "/vllm.grpc.engine.VllmEngine/GetModelInfo";
+const SERVER_INFO_CALL: &str = "/vllm.grpc.engine.VllmEngine/GetServerInfo";
+const TOKENIZER_CALL: &str = "/vllm.grpc.engine.VllmEngine/GetTokenizer";
+
+/// The model of a record file made on this wire ([`super::recorded_model`]).
+pub(super) fn recorded_model() -> Option<super::RecordedModel> {
+    let recorded = script::recorded_info(MODEL_INFO_CALL)?;
+    let info = vllm::GetModelInfoResponse::decode(recorded).ok()?;
+    Some(super::RecordedModel {
+        max_context_length: i32::try_from(info.max_context_length).unwrap_or(i32::MAX),
+        max_req_input_len: info.max_req_input_len,
+        vocab_size: i32::try_from(info.vocab_size).unwrap_or(i32::MAX),
+        supports_vision: info.supports_vision,
+        model_type: info.model_type,
+        architectures: info.architectures,
+        eos_token_ids: info.eos_token_ids,
+        pad_token_id: info.pad_token_id,
+        bos_token_id: info.bos_token_id,
+        default_sampling_params_json: info.default_sampling_params_json,
+    })
+}
+
+/// What a `Generate` request asks beyond its prompt, under the names every
+/// wire's recorded lines use (`recorded.asked`): the recorder writes it and a
+/// replay keys on it ([`script::ask_fold`]). A media item reads as its
+/// content hash, a batch that states no hash as the one item with no hash
+/// it counts for, at its place, and a media reference as the fold of its
+/// modality and URL whatever its length, with its per-item hints when it
+/// carries some ([`media_id`]): a reference can carry a credential, and a
+/// record file keeps what this returns. A reference without hints folds as
+/// it did before hints existed.
+pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
+    use vllm::sampling_params::Constraint;
+    let batches = || request.mm_inputs.iter().chain(&request.extra_mm_inputs);
+    let references = || request.media_refs.iter().flat_map(|refs| &refs.items);
+    let media: Vec<String> = batches()
+        .flat_map(|batch| {
+            let unstated = batch.mm_hashes.is_empty().then(|| media_id("", &[]));
+            let stated = batch.mm_hashes.iter().map(|hash| media_id(hash, &[]));
+            stated.chain(unstated)
+        })
+        .chain(references().map(|item| {
+            let hints = item.item_hints();
+            let key = match (hints.max_long_side_pixel, hints.fps) {
+                (None, None) => format!("{}\n{}", item.modality, item.url),
+                (cap, fps) => format!(
+                    "{}\n{}\nmax_long_side_pixel={cap:?}\nfps={fps:?}",
+                    item.modality, item.url
+                ),
+            };
+            media_id("", key.as_bytes())
+        }))
+        .collect();
+    let unset = vllm::SamplingParams::default();
+    let params = request.sampling_params.as_ref().unwrap_or(&unset);
+    let shaping = Shaping {
+        min_p: params.min_p,
+        frequency_penalty: params.frequency_penalty,
+        presence_penalty: params.presence_penalty,
+        repetition_penalty: params.repetition_penalty,
+        min_new_tokens: params.min_tokens,
+        ignore_eos: params.ignore_eos,
+        no_stop_trim: params.include_stop_str_in_output,
+        logit_bias: (params.logit_bias.iter())
+            .map(|(token, bias)| (token.to_string(), *bias))
+            .collect(),
+        score_ids: &[],
+    };
+    shaping.join(json!({
+        "stream": request.stream,
+        "max_new_tokens": params.max_tokens,
+        "n": params.n,
+        "temperature": params.temperature.map(f32_json),
+        "top_p": f32_json(params.top_p),
+        "top_k": params.top_k,
+        "seed": params.seed,
+        "stop": params.stop,
+        "stop_token_ids": params.stop_token_ids,
+        "logprobs": params.logprobs,
+        // An item for each hash a batch states, as the other two wires
+        // count the same items, and one for a batch that states none.
+        "media": batches().map(|batch| batch.mm_hashes.len().max(1)).sum::<usize>()
+            + references().count(),
+        "media_ids": media,
+        "constraint": params.constraint.as_ref().map(|c| match c {
+            Constraint::JsonSchema(v) => constraint("json_schema", v.as_str()),
+            Constraint::Regex(v) => constraint("regex", v.as_str()),
+            Constraint::Grammar(v) => constraint("ebnf_grammar", v.as_str()),
+            Constraint::StructuralTag(v) => constraint("structural_tag", v.as_str()),
+            Constraint::JsonObject(v) => constraint("json_object", *v),
+            Constraint::Choice(v) => constraint("choice", v.choices.clone()),
+        }),
+    }))
+}
 
 pub(super) type Server = VllmEngineServer<MockScheduler>;
 type GenStream = Pin<Box<dyn Stream<Item = Result<vllm::GenerateResponse, Status>> + Send>>;
@@ -63,6 +165,7 @@ impl VllmEngine for MockScheduler {
         request: Request<vllm::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let mut req = request.into_inner();
+        let asked = script::recorded().then(|| asked(&req));
         // An encode worker answers the encoder's completion alone: nothing
         // reaches the core and no script is read, but the realistic engine's
         // fault and admission hooks apply as to the prefill role, and the
@@ -74,8 +177,9 @@ impl VllmEngine for MockScheduler {
             let in_flight = InFlight::enter_on(&self.in_flight);
             let request_id = std::mem::take(&mut req.request_id);
             let pin = req.data_parallel_rank;
+            let taken = media_taken(&req);
             let mut complete = encoder_completion(&self.cfg, self.port(), req)?;
-            let finish_error = self.admit_without_tokens(&request_id, pin).await?;
+            let (finish_error, rank) = self.admit_without_tokens(&request_id, pin).await?;
             if finish_error {
                 if let Some(vllm::generate_response::Response::Complete(complete)) =
                     complete.response.as_mut()
@@ -84,10 +188,47 @@ impl VllmEngine for MockScheduler {
                 }
             }
             self.ops.record_encode();
+            if !finish_error {
+                self.encode_media(rank, &taken).await;
+            }
             let stream: GenStream =
                 Box::pin(in_flight.until_done(futures::stream::once(async move { Ok(complete) })));
             return Ok(Response::new(stream));
         }
+        // One road for a request's media, chosen as the engine's servicer
+        // chooses it. Where a batch carries tensors (pixels, or the grid
+        // tensors the decode side of a pair keeps), the i-th hash of each
+        // such batch keys the batch's i-th placeholder span, the tokens of
+        // the batch's image token id alone where it names one, and a batch
+        // without tensors keys nothing.
+        let batches = || req.mm_inputs.iter().chain(&req.extra_mm_inputs);
+        let tensors = |batch: &&vllm::MultimodalInputs| {
+            batch.pixel_values.is_some() || !batch.model_specific_tensors.is_empty()
+        };
+        let mut media: Vec<MediaSpan> = batches()
+            .filter(tensors)
+            .flat_map(|batch| {
+                let spans = batch.mm_hashes.iter().zip(&batch.mm_placeholders);
+                spans.map(|(hash, span)| MediaSpan {
+                    identity: media_identity(hash.as_bytes()),
+                    offset: span.offset,
+                    length: span.length,
+                    slot: batch.im_token_id,
+                })
+            })
+            .collect();
+        // Where no batch carries tensors, as on the decode side of a pair
+        // that holds the language model alone, every batch's hashes, in
+        // order, salt the prompt as a whole, folded with its first token
+        // into the key of that token.
+        let salt = if batches().any(|batch| tensors(&batch)) {
+            String::new()
+        } else {
+            batches()
+                .flat_map(|batch| batch.mm_hashes.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         let (prompt_ids, rendered) = match req.input {
             Some(vllm::generate_request::Input::Tokenized(tokenized)) => {
                 (tokenized.input_ids, tokenized.original_text)
@@ -101,6 +242,14 @@ impl VllmEngine for MockScheduler {
             }
             None => (Vec::new(), String::new()),
         };
+        if let Some(first) = prompt_ids.first().filter(|_| !salt.is_empty()) {
+            media.push(MediaSpan {
+                identity: media_identity(format!("{first}:{salt}").as_bytes()),
+                offset: 0,
+                length: 1,
+                slot: None,
+            });
+        }
         let params = req.sampling_params.unwrap_or_default();
         // The pair's rendezvous on this wire is the connector's parameters,
         // opaque to the mock: present in either form, or absent. A typed
@@ -138,8 +287,15 @@ impl VllmEngine for MockScheduler {
                 logprobs: params.logprobs.map(|top| usize::try_from(top).unwrap_or(0)),
                 // This proto carries no scores row for requested token ids.
                 score_ids: Vec::new(),
+                named_logprobs: params.logprobs.map(i64::from),
+                named_score_ids: Vec::new(),
                 pin: req.data_parallel_rank,
                 rendezvous,
+                // The encoder answers before the gateway sends the prefill
+                // its handles: nothing is left to wait for.
+                encode_items: 0,
+                media: Box::new(move || media),
+                asked,
             })
             .await?;
         Ok(Response::new(Box::pin(
@@ -216,7 +372,18 @@ impl VllmEngine for MockScheduler {
         _request: Request<vllm::GetModelInfoRequest>,
     ) -> Result<Response<vllm::GetModelInfoResponse>, Status> {
         self.overrides.model_info().refusal("model info")?;
-        Ok(Response::new(vllm::GetModelInfoResponse {
+        // A replay of a record file made on this wire answers what the
+        // recorded engine did; a tokenizer stated on the command line is the
+        // one of this host, so its path goes in place of the engine's own.
+        if let Some(recorded) = script::recorded_info(MODEL_INFO_CALL) {
+            let mut info = vllm::GetModelInfoResponse::decode(recorded)
+                .map_err(|e| Status::internal(format!("the recorded model info: {e}")))?;
+            if super::own_tokenizer(&self.cfg) {
+                info.tokenizer_path.clone_from(&self.cfg.tokenizer_path);
+            }
+            return Ok(Response::new(info));
+        }
+        let mut info = vllm::GetModelInfoResponse {
             model_path: self.cfg.model_id.clone(),
             is_generation: true,
             max_context_length: self.cfg.context_length,
@@ -239,7 +406,20 @@ impl VllmEngine for MockScheduler {
             bos_token_id: 1,
             max_req_input_len: self.cfg.context_length.min(i32::MAX as u32) as i32,
             default_sampling_params_json: self.cfg.default_sampling_params_json.clone(),
-        }))
+        };
+        if let Some(model) = super::recorded_model() {
+            info.max_context_length = u32::try_from(model.max_context_length).unwrap_or(0);
+            info.max_req_input_len = model.max_req_input_len;
+            info.vocab_size = u32::try_from(model.vocab_size).unwrap_or(0);
+            info.supports_vision = model.supports_vision;
+            info.model_type = model.model_type;
+            info.architectures = model.architectures;
+            info.eos_token_ids = model.eos_token_ids;
+            info.pad_token_id = model.pad_token_id;
+            info.bos_token_id = model.bos_token_id;
+            info.default_sampling_params_json = model.default_sampling_params_json;
+        }
+        Ok(Response::new(info))
     }
 
     async fn get_server_info(
@@ -247,6 +427,11 @@ impl VllmEngine for MockScheduler {
         _request: Request<vllm::GetServerInfoRequest>,
     ) -> Result<Response<vllm::GetServerInfoResponse>, Status> {
         self.overrides.server_info().refusal("server info")?;
+        if let Some(recorded) = script::recorded_info(SERVER_INFO_CALL) {
+            return vllm::GetServerInfoResponse::decode(recorded)
+                .map(Response::new)
+                .map_err(|e| Status::internal(format!("the recorded server info: {e}")));
+        }
         let mut info = vllm::GetServerInfoResponse {
             server_type: SERVER_TYPE.to_string(),
             data_parallel_size: i32::try_from(self.dp_size()).unwrap_or(i32::MAX),
@@ -305,7 +490,7 @@ impl VllmEngine for MockScheduler {
         request: Request<vllm::GetLoadsRequest>,
     ) -> Result<Response<vllm::GetLoadsResponse>, Status> {
         let loads: Vec<vllm::SchedulerLoad> = self
-            .load_rows(request.into_inner().dp_rank)
+            .load_rows(request.into_inner().dp_rank)?
             .into_iter()
             .map(|(dp_rank, s)| vllm::SchedulerLoad {
                 dp_rank,
@@ -321,6 +506,7 @@ impl VllmEngine for MockScheduler {
                 utilization: s.token_usage,
                 max_running_requests: s.max_running_requests,
                 num_waiting_uncached_tokens: s.num_waiting_uncached_tokens,
+                values: self.load_values(dp_rank),
             })
             .collect();
         Ok(Response::new(vllm::GetLoadsResponse {
@@ -335,7 +521,12 @@ impl VllmEngine for MockScheduler {
         &self,
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        Err(Status::unimplemented("mock-worker"))
+        // A replay hands back the fetch its record holds; the mock has no
+        // tokenizer artifacts of its own to serve.
+        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
+            Some(chunks) => Ok(Response::new(chunks)),
+            None => Err(Status::unimplemented("mock-worker")),
+        }
     }
 
     async fn subscribe_kv_events(
@@ -398,6 +589,29 @@ fn logprobs(logprobs: LogProbs) -> vllm::OutputLogProbs {
             })
             .collect(),
     }
+}
+
+/// The media an encoder completion takes, by [`Media`] in its order: each
+/// media reference under its own modality, or each hash of a
+/// router-preprocessed batch under the batch's, as [`encoder_completion`]
+/// answers one hash per media item.
+fn media_taken(req: &vllm::GenerateRequest) -> [(Media, usize); 3] {
+    let mut taken = [(Media::Image, 0), (Media::Video, 0), (Media::Audio, 0)];
+    let mut take = |modality, references| taken[media_of(modality) as usize].1 += references;
+    if let Some(refs) = req
+        .media_refs
+        .as_ref()
+        .filter(|refs| !refs.items.is_empty())
+    {
+        for item in &refs.items {
+            take(item.modality(), 1);
+        }
+    } else {
+        for batch in req.mm_inputs.iter().chain(&req.extra_mm_inputs) {
+            take(batch.modality(), batch.mm_hashes.len());
+        }
+    }
+    taken
 }
 
 /// An encode worker's answer to a `Generate`: the encoder's token-less
@@ -512,15 +726,25 @@ fn encoder_completion(
 }
 
 /// The hash an encode worker gives a media reference: a digest of its
-/// modality and URL (FNV-1a over the bytes), hex under a `mock-` prefix, the
-/// same for the same reference.
+/// modality and URL (FNV-1a over the bytes), with its per-item hints when it
+/// carries some, hex under a `mock-` prefix, the same for the same
+/// reference. A reference without hints hashes as it did before hints
+/// existed.
 fn reference_hash(item: &vllm::MediaRef) -> String {
+    let hints = item.item_hints();
+    let hinted = hints.is_set().then(|| {
+        format!(
+            "\nmax_long_side_pixel={:?}\nfps={:?}",
+            hints.max_long_side_pixel, hints.fps
+        )
+    });
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in item
         .modality
         .to_le_bytes()
         .iter()
         .chain(item.url.as_bytes())
+        .chain(hinted.as_deref().unwrap_or_default().as_bytes())
     {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
@@ -622,6 +846,7 @@ fn set_field(info: &mut vllm::GetServerInfoResponse, key: &str, value: &Value) {
             }
         }
         "mm_device_do_normalize" => info.mm_device_do_normalize = flag(),
+        "mm_item_hints" => info.mm_item_hints = flag(),
         // The model info's, read there.
         "supports_vision" => {}
         other => tracing::warn!(
@@ -781,6 +1006,78 @@ mod tests {
             })
             .collect();
         assert_eq!(completions, vec![(0, vec![11]), (1, vec![12, 13])]);
+    }
+
+    /// A call on this wire that takes a scripted answer leaves what it asked
+    /// under its worker ([`script::asked`]): the choices as the request names
+    /// them (`n`), its token limit (`max_tokens`), the stream flag and the
+    /// top logprobs as it names them (`logprobs`: -1 here, every
+    /// alternative); this proto has no ids to score.
+    #[tokio::test]
+    async fn a_scripted_call_leaves_what_it_asked() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_474);
+        script::enqueue(
+            &service.name,
+            vec![
+                Answer::parse(&json!({"output_ids": [11], "logprobs": [-0.1]})).expect("an answer"),
+                Answer::parse(&json!({"output_ids": [12, 13], "logprobs": [-0.2, -0.3]}))
+                    .expect("an answer"),
+            ],
+        )
+        .expect("a registered worker");
+        let mut req = request("vw-asked", &[7, 8], true);
+        req.sampling_params = Some(vllm::SamplingParams {
+            n: 2,
+            max_tokens: Some(4),
+            logprobs: Some(-1),
+            ..Default::default()
+        });
+        let frames = read_frames(&service, req).await;
+        assert!(!frames.is_empty(), "the scripted answers stream");
+
+        assert_eq!(
+            script::asked(&service.name),
+            Some(vec![json!({
+                "request_id": "vw-asked",
+                "prompt_ids": [7, 8],
+                "n": 2,
+                "max_new_tokens": 4,
+                "stream": true,
+                "logprobs": -1,
+                "score_ids": [],
+            })])
+        );
+    }
+
+    /// A call is kept as it takes its answer, beside the hit: one whose
+    /// scripted text cannot go on the wire (no tokenizer is loaded here) is
+    /// refused, and what it asked stands under its worker all the same.
+    #[tokio::test]
+    async fn a_scripted_call_refused_at_the_encoding_is_kept() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_476);
+        script::enqueue(
+            &service.name,
+            vec![Answer::parse(&json!({"output_text": "no ids"})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let refused = match service
+            .generate(Request::new(request("vw-refused", &[7, 8], false)))
+            .await
+        {
+            Ok(stream) => stream
+                .into_inner()
+                .next()
+                .await
+                .expect("an item")
+                .expect_err("refused"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+        let status = script::status(&service.name).expect("a registered worker");
+        assert_eq!(status["hits"], 1, "{status}");
+        let asked = script::asked(&service.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["request_id"], "vw-refused");
     }
 
     /// The canned ids come as they do on every wire; a text prompt is the
@@ -1158,6 +1455,7 @@ mod tests {
                 .map(|url| vllm::MediaRef {
                     modality: common::Modality::Image as i32,
                     url: (*url).to_string(),
+                    ..Default::default()
                 })
                 .collect(),
         };
@@ -1289,6 +1587,7 @@ mod tests {
         set_field(&mut info, "dp_size", &json!("4"));
         set_field(&mut info, "kv_engine_id", &json!("engine-a"));
         set_field(&mut info, "mm_device_do_normalize", &json!(true));
+        set_field(&mut info, "mm_item_hints", &json!("true"));
         set_field(&mut info, "supports_ec_transfer", &json!("true"));
         set_field(&mut info, "ec_role", &json!("ec_consumer"));
         set_field(&mut info, "ec_connector", &json!("ECMooncakeConnector"));
@@ -1303,6 +1602,7 @@ mod tests {
             (8, 4, "engine-a")
         );
         assert!(info.mm_device_do_normalize);
+        assert!(info.mm_item_hints);
         assert_eq!(
             (
                 info.supports_ec_transfer,
@@ -1433,5 +1733,382 @@ mod tests {
             .await
             .expect_err("a service the worker does not serve");
         assert_eq!(unknown.code(), Code::NotFound);
+    }
+
+    /// A regular worker started with `--supports-vision true` reports it, and
+    /// the realistic engine keys a media item's tokens by the item's hash:
+    /// the same item is served from the cache, another item under the same
+    /// placeholder id parts the prompt at the item's first token.
+    #[tokio::test]
+    async fn a_media_items_tokens_are_cached_by_the_item() {
+        let (service, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                supports_vision: Some(true),
+                realistic: true,
+                engine: engine::EngineParams {
+                    timing: engine::TimingModel::linear(),
+                    ..Default::default()
+                },
+                ..Config::default()
+            },
+            65_261,
+        );
+        let info = service
+            .get_model_info(Request::new(vllm::GetModelInfoRequest {}))
+            .await
+            .expect("model info")
+            .into_inner();
+        assert!(info.supports_vision, "the start flag's answer");
+        // A block of text, two blocks under the image token id, text again.
+        let ids: Vec<u32> = (100..116).chain([9; 32]).chain(200..219).collect();
+        let mut events = service
+            .subscribe_kv_events(Request::new(common::SubscribeKvEventsRequest::default()))
+            .await
+            .expect("subscribed")
+            .into_inner();
+        // A batch as a request carries it: its hashes, its spans, the image
+        // token id it names and whether it carries pixels.
+        let batch = |hashes: &[&str], spans: &[(u32, u32)], slot, pixels: bool| {
+            let span = |&(offset, length)| vllm::PlaceholderRange { offset, length };
+            vllm::MultimodalInputs {
+                im_token_id: slot,
+                mm_hashes: hashes.iter().map(ToString::to_string).collect(),
+                mm_placeholders: spans.iter().map(span).collect(),
+                pixel_values: pixels.then(vllm::TensorData::default),
+                ..Default::default()
+            }
+        };
+        let image = [(16, 32)];
+        let mut cached = Vec::new();
+        // A request's batches and one token it sends by its place: 9 at 16 is
+        // the prompt as it stands. "b2" names the span twice: the hash that
+        // comes first keys it, so it is the prompt of "b". "m7" and "m8" name
+        // the image token id and send a marker first under the span, which
+        // stays as sent: the image of "b" behind another marker parts there.
+        // "o-p" and "o-q" name that marker's id for a second item over the
+        // first one's span: the marker is the second item's, and another
+        // such item parts the prompt there. "b-c" ends an item of no named
+        // id halfway under an item of "c" that names the image token id: the
+        // first keeps its tokens and the rest are the second's, the prompt
+        // of "b" for one block more. "a-x" carries a batch of hashes
+        // alone beside the pixels of "a": it keys nothing. The last five
+        // carry no tensor, as the decode side of a pair does: the hashes
+        // salt the whole prompt whether or not a span is named, and the last
+        // of them, under the hashes of "d-a1", differs from it in the first
+        // token alone.
+        for (id, at, token, batches) in [
+            (
+                "vw-media-a1",
+                16,
+                9,
+                vec![batch(&["a"], &image, None, true)],
+            ),
+            (
+                "vw-media-a2",
+                16,
+                9,
+                vec![batch(&["a"], &image, None, true)],
+            ),
+            ("vw-media-b", 16, 9, vec![batch(&["b"], &image, None, true)]),
+            (
+                "vw-media-b2",
+                16,
+                9,
+                vec![batch(&["b", "c"], &[(16, 32), (16, 32)], None, true)],
+            ),
+            (
+                "vw-media-m7",
+                16,
+                7,
+                vec![batch(&["b"], &image, Some(9), true)],
+            ),
+            (
+                "vw-media-m8",
+                16,
+                8,
+                vec![batch(&["b"], &image, Some(9), true)],
+            ),
+            (
+                "vw-media-o-p",
+                16,
+                7,
+                vec![
+                    batch(&["b"], &image, Some(9), true),
+                    batch(&["p"], &[(16, 1)], Some(7), true),
+                ],
+            ),
+            (
+                "vw-media-o-q",
+                16,
+                7,
+                vec![
+                    batch(&["b"], &image, Some(9), true),
+                    batch(&["q"], &[(16, 1)], Some(7), true),
+                ],
+            ),
+            (
+                "vw-media-b-c",
+                16,
+                9,
+                vec![
+                    batch(&["b"], &[(16, 16)], None, true),
+                    batch(&["c"], &image, Some(9), true),
+                ],
+            ),
+            (
+                "vw-media-a-x",
+                16,
+                9,
+                vec![
+                    batch(&["a"], &image, None, true),
+                    batch(&["x"], &[], None, false),
+                ],
+            ),
+            (
+                "vw-media-d-a1",
+                16,
+                9,
+                vec![batch(&["a"], &[], None, false)],
+            ),
+            (
+                "vw-media-d-a2",
+                16,
+                9,
+                vec![batch(&["a"], &[], None, false)],
+            ),
+            (
+                "vw-media-d-b1",
+                16,
+                9,
+                vec![batch(&["b"], &image, None, false)],
+            ),
+            (
+                "vw-media-d-b2",
+                16,
+                9,
+                vec![batch(&["b"], &[], None, false)],
+            ),
+            (
+                "vw-media-d-a3",
+                0,
+                99,
+                vec![batch(&["a"], &[], None, false)],
+            ),
+        ] {
+            let mut ids = ids.clone();
+            ids[at] = token;
+            let mut req = request(id, &ids, false);
+            let mut batches = batches.into_iter();
+            req.mm_inputs = batches.next();
+            req.extra_mm_inputs = batches.collect();
+            read_frames(&service, req).await;
+            cached.push(
+                engine::records_since(0, usize::MAX)
+                    .into_iter()
+                    .find(|record| record.request_id == id)
+                    .map(|record| record.cached_tokens),
+            );
+        }
+        let expected = [0, 64, 16, 64, 16, 16, 16, 16, 32, 64, 0, 64, 0, 64, 0].map(Some);
+        assert_eq!(cached, expected);
+        // The item is in a block's key alone: the stored-block events keep
+        // the ids as sent, as the gateway's index hashes a request's. The
+        // first request's second block is the image token id sixteen times.
+        let stored = loop {
+            let batch = events.next().await.expect("an item").expect("a batch");
+            let stored = batch.events.into_iter().find_map(|event| match event.data {
+                Some(common::kv_cache_event::Data::Stored(stored)) => Some(stored),
+                _ => None,
+            });
+            if let Some(stored) = stored {
+                break stored;
+            }
+        };
+        assert_eq!(stored.blocks[1].token_ids, [9; 16]);
+    }
+
+    #[test]
+    fn a_media_reference_keys_on_its_modality_and_its_url() {
+        let asked_with = |modality: common::Modality, url: &str| {
+            let mut req = request("r", &[1, 2, 3], false);
+            req.media_refs = Some(vllm::MediaRefs {
+                items: vec![vllm::MediaRef {
+                    modality: modality as i32,
+                    url: url.to_string(),
+                    ..Default::default()
+                }],
+            });
+            asked(&req)
+        };
+        let image = asked_with(common::Modality::Image, "http://a/1");
+        assert_eq!(image, asked_with(common::Modality::Image, "http://a/1"));
+        assert_ne!(image, asked_with(common::Modality::Image, "http://a/2"));
+        // The same URL under another modality asks another answer.
+        assert_ne!(image, asked_with(common::Modality::Video, "http://a/1"));
+        // A record file keeps the fold of a reference, never its URL.
+        assert!(!image.to_string().contains("http://"), "{image}");
+    }
+
+    /// An encode worker's hash of a reference folds its hints in when it
+    /// carries some, so two differently capped copies of one URL get two
+    /// handles; a reference without hints hashes as it did before hints
+    /// existed.
+    #[test]
+    fn a_hinted_reference_hashes_apart_and_a_plain_one_as_before() {
+        let reference = |hints: smg_grpc_client::MediaItemHints| {
+            let mut item = vllm::MediaRef {
+                modality: common::Modality::Image as i32,
+                url: "http://a/1".to_string(),
+                ..Default::default()
+            };
+            item.set_item_hints(hints);
+            item
+        };
+        let plain = reference(smg_grpc_client::MediaItemHints::default());
+        let capped = |cap| {
+            reference(smg_grpc_client::MediaItemHints {
+                max_long_side_pixel: Some(cap),
+                fps: None,
+            })
+        };
+        assert_ne!(reference_hash(&plain), reference_hash(&capped(504)));
+        assert_ne!(reference_hash(&capped(504)), reference_hash(&capped(1008)));
+        let mut legacy: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in plain
+            .modality
+            .to_le_bytes()
+            .iter()
+            .chain(plain.url.as_bytes())
+        {
+            legacy ^= u64::from(*byte);
+            legacy = legacy.wrapping_mul(0x0100_0000_01b3);
+        }
+        assert_eq!(reference_hash(&plain), format!("mock-{legacy:016x}"));
+    }
+
+    /// A reference's per-item hints are part of what it asks: a hinted copy
+    /// of a URL keys apart from the plain one and from another hint, and the
+    /// plain one keys as it did before hints existed.
+    #[test]
+    fn a_hinted_reference_keys_apart_from_the_plain_copy() {
+        let asked_with = |hints: smg_grpc_client::MediaItemHints| {
+            let mut item = vllm::MediaRef {
+                modality: common::Modality::Video as i32,
+                url: "http://a/1".to_string(),
+                ..Default::default()
+            };
+            item.set_item_hints(hints);
+            let mut req = request("r", &[1, 2, 3], false);
+            req.media_refs = Some(vllm::MediaRefs { items: vec![item] });
+            asked(&req)
+        };
+        let plain = asked_with(smg_grpc_client::MediaItemHints::default());
+        let capped = asked_with(smg_grpc_client::MediaItemHints {
+            max_long_side_pixel: Some(504),
+            fps: None,
+        });
+        let sampled = asked_with(smg_grpc_client::MediaItemHints {
+            max_long_side_pixel: None,
+            fps: Some(2.0),
+        });
+        assert_ne!(plain, capped);
+        assert_ne!(plain, sampled);
+        assert_ne!(capped, sampled);
+        let legacy = media_id(
+            "",
+            format!("{}\nhttp://a/1", common::Modality::Video as i32).as_bytes(),
+        );
+        assert_eq!(
+            plain["media_ids"][0],
+            Value::String(legacy),
+            "a plain reference folds as before hints existed"
+        );
+    }
+
+    /// An encode worker's completion counts each media reference under its
+    /// own modality in the admin answer, and each hash of a preprocessed
+    /// batch under the batch's; under `encode_ms_per_item` the completion
+    /// waits for them: still pending at its first poll, the media counted,
+    /// its wait the cost of each times the media counted, then out. At the
+    /// default 0 it is out at its first poll.
+    #[tokio::test]
+    async fn an_encode_worker_takes_its_media_at_the_cost_per_item() {
+        use std::time::Duration;
+
+        use common::Modality::{Image, Video};
+        use futures::FutureExt;
+
+        use crate::grpc::encode_wait;
+
+        let encode = |items: &[(common::Modality, &str)]| {
+            let mut req = request("vw-encode-cost", &[1, 2, 3], false);
+            req.media_refs = Some(vllm::MediaRefs {
+                items: items
+                    .iter()
+                    .map(|(modality, url)| vllm::MediaRef {
+                        modality: *modality as i32,
+                        url: (*url).to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            });
+            req.ec_transfer_params_json = Some("{}".to_string());
+            req
+        };
+        let worker = |encode_ms_per_item, port| {
+            MockScheduler::for_tests(
+                Config {
+                    role: Some(Role::Encode),
+                    grpc_wire: SchedulerWire::Vllm,
+                    encode_ms_per_item,
+                    ..Config::default()
+                },
+                port,
+            )
+        };
+        let media = [(Image, "https://x/a.png"), (Video, "https://x/v.mp4")];
+        let (free, _stop) = worker(0, 65_415);
+        VllmEngine::generate(&free, Request::new(encode(&media)))
+            .now_or_never()
+            .expect("no cost per item: out at the first poll")
+            .expect("the encoder's completion");
+        let mut batch = request("vw-encode-batch", &[1, 2], false);
+        batch.mm_inputs = Some(vllm::MultimodalInputs {
+            mm_hashes: vec!["h-a".to_string(), "h-b".to_string()],
+            modality: Video as i32,
+            ..Default::default()
+        });
+        batch.ec_transfer_params_json = Some("{}".to_string());
+        read_frames(&free, batch).await;
+        let status = free.ops.status();
+        assert_eq!(status["encodes"], 2);
+        assert_eq!(
+            status["encode_references"],
+            json!({"image": 1, "video": 3, "audio": 0})
+        );
+
+        let (priced, _stop) = worker(20, 65_416);
+        let call = VllmEngine::generate(&priced, Request::new(encode(&media)));
+        tokio::pin!(call);
+        assert!(
+            call.as_mut().now_or_never().is_none(),
+            "the completion waits for its media"
+        );
+        let status = priced.ops.status();
+        assert_eq!(status["encodes"], 1);
+        assert_eq!(
+            status["encode_references"],
+            json!({"image": 1, "video": 1, "audio": 0})
+        );
+        assert_eq!(
+            encode_wait(20, 2),
+            Duration::from_millis(40),
+            "the wait: 20 ms for each of the two counted"
+        );
+        tokio::time::timeout(Duration::from_secs(60), call)
+            .await
+            .expect("the priced completion comes")
+            .expect("the encoder's completion");
     }
 }

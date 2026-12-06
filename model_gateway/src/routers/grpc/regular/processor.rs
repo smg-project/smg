@@ -29,7 +29,7 @@ use crate::{
         error,
         grpc::{
             common::{response_collection, response_formatting},
-            context::{DispatchMetadata, ExecutionResult},
+            context::{self, DispatchMetadata, ExecutionResult},
             proto_wrapper::ProtoGenerateComplete,
             regular::symphony::{
                 engine_finish, finished,
@@ -39,7 +39,7 @@ use crate::{
             spec::{ChatResponseSpec, CompletionResponseSpec, MessagesResponseSpec},
             utils::{
                 self,
-                isolation::{isolated, isolated_sync, Panicked, READER_PANICKED_CODE},
+                isolation::{isolated, Panicked, READER_PANICKED_CODE},
             },
         },
     },
@@ -111,7 +111,8 @@ impl ResponseProcessor {
                 model,
                 tokenizer,
                 stop_decoder,
-            );
+            )
+            .await;
         }
         let Decoded {
             text: final_text,
@@ -124,13 +125,15 @@ impl ResponseProcessor {
             request_id,
             index as u32,
         )
+        .await
         .map_err(|e| e.to_string())?
         .with_eager_token_ends(
             original_request.separate_reasoning && reasoning_parser_available,
             tokenizer,
             complete.output_ids(),
             stop_decoder.skip_special_tokens(),
-        );
+        )
+        .await;
 
         // Steps 1 and 2: the reasoning split out, then the tool calls parsed
         // from the content (shared with the Messages reader).
@@ -198,13 +201,17 @@ impl ResponseProcessor {
         // token are in the list like the content: a client reads the
         // model's margin at every position of the output, and the list's
         // length is the completion's token count on both sides.
-        let logprobs = complete.output_logprobs().map(|proto_logprobs| {
-            utils::convert_proto_to_openai_logprobs(
-                proto_logprobs,
-                tokenizer,
-                original_request.top_logprobs,
-            )
-        });
+        let logprobs = match complete.output_logprobs() {
+            Some(proto_logprobs) => Some(
+                utils::chat_logprobs_in_chunks(
+                    proto_logprobs,
+                    Some(utils::requested_alternatives(original_request.top_logprobs)),
+                    utils::token_decoder(tokenizer),
+                )
+                .await,
+            ),
+            None => None,
+        };
 
         // Step 6: Build ChatChoice
         let choice = ChatChoice {
@@ -224,7 +231,7 @@ impl ResponseProcessor {
     /// The matched stop is set as on the older path, and the logprobs are the
     /// engine's, one entry per generated token, as the older path's are.
     #[expect(clippy::too_many_arguments)]
-    fn read_with_symphony(
+    async fn read_with_symphony(
         request_id: &str,
         assignment: &Assignment,
         complete: &ProtoGenerateComplete,
@@ -242,7 +249,9 @@ impl ResponseProcessor {
         let mut events = Events::new();
         let mut reader = Reader::new(assignment, tools, &mut events)?
             .first_call_only(original_request.first_tool_call_only);
-        let stopped = reader.read(stop_decoder, complete.output_ids(), &mut delta, &mut events)?;
+        let stopped = reader
+            .read_whole(stop_decoder, complete.output_ids(), &mut delta, &mut events)
+            .await?;
         // Complete token decoding, including bytes and a partial stop match, as
         // on the older path; the text it releases is the last token's.
         let tail = stop_decoder
@@ -267,13 +276,17 @@ impl ResponseProcessor {
         choice.matched_stop = matched_stop_value(stop_decoder, complete);
         // The output's logprobs as the engine reports them, one entry per generated token, as
         // on the older path: a message without content keeps them like any other.
-        choice.logprobs = complete.output_logprobs().map(|proto_logprobs| {
-            utils::convert_proto_to_openai_logprobs(
-                proto_logprobs,
-                tokenizer,
-                original_request.top_logprobs,
-            )
-        });
+        choice.logprobs = match complete.output_logprobs() {
+            Some(proto_logprobs) => Some(
+                utils::chat_logprobs_in_chunks(
+                    proto_logprobs,
+                    Some(utils::requested_alternatives(original_request.top_logprobs)),
+                    utils::token_decoder(tokenizer),
+                )
+                .await,
+            ),
+            None => None,
+        };
         Ok((choice, reasoning_tokens))
     }
 
@@ -287,7 +300,7 @@ impl ResponseProcessor {
     /// the caller counts the refusal under the table ([`telemetry::record_refused`]). A call whose
     /// arguments are a whole value of another kind than an object (a double-encoded or bare string,
     /// an array) carries `{}` with a word in the log ([`object_input`]), as on the older path.
-    fn read_messages_with_symphony(
+    async fn read_messages_with_symphony(
         dispatch: &DispatchMetadata,
         assignment: &Assignment,
         complete: &ProtoGenerateComplete,
@@ -300,7 +313,9 @@ impl ResponseProcessor {
         let mut reader = Reader::new(assignment, Arc::clone(&request.chat_tools), &mut events)?
             .first_call_only(request.first_tool_call_only);
         stop_decoder.reset();
-        let stopped = reader.read(stop_decoder, complete.output_ids(), &mut delta, &mut events)?;
+        let stopped = reader
+            .read_whole(stop_decoder, complete.output_ids(), &mut delta, &mut events)
+            .await?;
         let tail = stop_decoder
             .finish()
             .map_err(|e| reader.failed(format!("Failed to finish token decoding: {e}")))?;
@@ -510,12 +525,17 @@ impl ResponseProcessor {
             .build();
         // The answer's token and generation records, the ones a streamed
         // answer makes at its end; a collected answer shows no first token.
+        // Its dispatch wait needs none: it is read here, inside the request's
+        // future, against the dispatch the generation clock starts at.
+        let waited = context::dispatch_wait(started);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: self.backend_type,
             model_id: &dispatch.model,
             endpoint: metrics_labels::ENDPOINT_CHAT,
             ttft: None,
+            dispatch_wait: waited.map(|waited| waited.since_entry),
+            dispatch_wait_after_body: waited.map(|waited| waited.since_body),
             generation_duration: started.elapsed(),
             input_tokens: Some(u64::from(counts.prompt)),
             cached_tokens: Some(u64::from(counts.cached)),
@@ -709,6 +729,7 @@ impl ResponseProcessor {
         for complete in all_responses {
             let decoded =
                 decode_complete(stop_decoder, complete.output_ids(), &dispatch.request_id, 0)
+                    .await
                     .map_err(|e| error::internal_error("process_tokens_failed", e.to_string()))?;
             let decoded_text = decoded.text;
 
@@ -765,14 +786,18 @@ impl ResponseProcessor {
 
         // The records a streamed generate answer makes at its end, from the
         // counters the settlement reads: the prompt and its cache hit once
-        // per request, the completion tokens of every choice.
+        // per request, the completion tokens of every choice. No first
+        // token, and the dispatch wait, as the collected chat answer.
         let counts = response_formatting::TokenCounts::of_generated(&result_array);
+        let waited = context::dispatch_wait(started);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: self.backend_type,
             model_id: &dispatch.model,
             endpoint: metrics_endpoint,
             ttft: None,
+            dispatch_wait: waited.map(|waited| waited.since_entry),
+            dispatch_wait_after_body: waited.map(|waited| waited.since_body),
             generation_duration: started.elapsed(),
             input_tokens: Some(u64::from(counts.prompt)),
             cached_tokens: Some(u64::from(counts.cached)),
@@ -838,14 +863,18 @@ impl ResponseProcessor {
         // The engine's counters, for the settlement, whichever reader builds the message.
         let counts = response_formatting::TokenCounts::of(std::slice::from_ref(&complete));
         // The records a streamed message makes at its end; a collected one
-        // shows no first token. Made once the read succeeded, on either path.
+        // shows no first token and records its dispatch wait, as the
+        // collected chat answer. Made once the read succeeded, on either path.
         let record = || {
+            let waited = context::dispatch_wait(started);
             Metrics::record_streaming_metrics(StreamingMetricsParams {
                 router_type: metrics_labels::ROUTER_GRPC,
                 backend_type: self.backend_type,
                 model_id: &dispatch.model,
                 endpoint: metrics_labels::ENDPOINT_MESSAGES,
                 ttft: None,
+                dispatch_wait: waited.map(|waited| waited.since_entry),
+                dispatch_wait_after_body: waited.map(|waited| waited.since_body),
                 generation_duration: started.elapsed(),
                 input_tokens: Some(u64::from(counts.prompt)),
                 cached_tokens: Some(u64::from(counts.cached)),
@@ -855,15 +884,14 @@ impl ResponseProcessor {
         if let Some(assignment) = &messages_request.symphony {
             // The reading, isolated: a panic in it is this request's 500,
             // not the connection's end (see `utils::isolation`).
-            let read = isolated_sync(|| {
-                Self::read_messages_with_symphony(
-                    &dispatch,
-                    assignment,
-                    &complete,
-                    &messages_request,
-                    stop_decoder,
-                )
-            });
+            let read = isolated(Self::read_messages_with_symphony(
+                &dispatch,
+                assignment,
+                &complete,
+                &messages_request,
+                stop_decoder,
+            ))
+            .await;
             return match read {
                 Ok(Ok(message)) => {
                     record();
@@ -977,6 +1005,7 @@ impl ResponseProcessor {
             stopped,
             held: _,
         } = decode_complete(stop_decoder, complete.output_ids(), &dispatch.request_id, 0)
+            .await
             .map_err(|e| {
                 if let DecodeFailure::Process(_) = e {
                     error!(function = "process_non_streaming_messages_response", error = %e.detail(), "Failed to process tokens");
@@ -988,7 +1017,8 @@ impl ResponseProcessor {
                 tokenizer,
                 complete.output_ids(),
                 stop_decoder.skip_special_tokens(),
-            );
+            )
+            .await;
 
         // Steps 1 and 2: the reasoning split out, then the tool calls parsed
         // from the content (shared with the chat reader); the Messages tool
@@ -1194,6 +1224,7 @@ impl ResponseProcessor {
                     &dispatch.request_id,
                     index_offset + i as u32,
                 )
+                .await
                 .map_err(|e| error::internal_error("process_tokens_failed", e.to_string()))?;
                 let decoded_text = decoded.text;
                 let stopped = decoded.stopped;
@@ -1232,16 +1263,23 @@ impl ResponseProcessor {
                 } else {
                     0
                 };
-                let logprobs = completion_req.logprobs.and_then(|top_logprobs| {
-                    complete.output_logprobs().map(|proto_logprobs| {
-                        utils::convert_proto_to_completion_logprobs(
+                let scored = completion_req.logprobs.and_then(|top_logprobs| {
+                    complete
+                        .output_logprobs()
+                        .map(|proto_logprobs| (top_logprobs, proto_logprobs))
+                });
+                let logprobs = match scored {
+                    Some((top_logprobs, proto_logprobs)) => Some(
+                        utils::completion_logprobs_in_chunks(
                             proto_logprobs,
-                            tokenizer,
                             top_logprobs,
                             &mut text_offset,
+                            utils::token_decoder(tokenizer),
                         )
-                    })
-                });
+                        .await,
+                    ),
+                    None => None,
+                };
 
                 choices.push(CompletionChoice {
                     text,
@@ -1257,13 +1295,17 @@ impl ResponseProcessor {
         }
 
         // The records a streamed completion makes at its end; a collected
-        // one shows no first token.
+        // one shows no first token and records its dispatch wait, as the
+        // collected chat answer (a batch's ends at its earliest dispatch).
+        let waited = context::dispatch_wait(started);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: self.backend_type,
             model_id: &dispatch.model,
             endpoint: metrics_labels::ENDPOINT_COMPLETIONS,
             ttft: None,
+            dispatch_wait: waited.map(|waited| waited.since_entry),
+            dispatch_wait_after_body: waited.map(|waited| waited.since_body),
             generation_duration: started.elapsed(),
             input_tokens: Some(u64::from(total_prompt)),
             cached_tokens: Some(u64::from(total_cached)),
@@ -1299,7 +1341,8 @@ impl ResponseProcessor {
 /// single RPC's dispatch. A batch uses its earliest member. The shapes
 /// that carry no dispatch instant (an embedding answer, an empty batch)
 /// read the clock here, so a generated answer reads it once, at the
-/// dispatch.
+/// dispatch. A collected answer's dispatch wait ends at the same instant
+/// (see [`context::dispatch_wait`]).
 pub(crate) fn generation_start(execution_result: &ExecutionResult) -> Instant {
     match execution_result {
         ExecutionResult::Single { dispatch_start, .. } => *dispatch_start,
@@ -1389,7 +1432,7 @@ impl Decoded {
     /// The token ends as the tokenizer's eager boundaries when byte buffering
     /// released several tokens at once (see `eager_token_ends`); `wanted` is
     /// the caller's rule for when the spans matter at all.
-    fn with_eager_token_ends(
+    async fn with_eager_token_ends(
         mut self,
         wanted: bool,
         tokenizer: &Arc<dyn Tokenizer>,
@@ -1402,7 +1445,9 @@ impl Decoded {
                 &output_ids[..self.token_ends.len()],
                 skip_special_tokens,
                 &self.text,
-            ) {
+            )
+            .await
+            {
                 self.token_ends = ends;
             }
         }
@@ -1439,8 +1484,9 @@ impl std::fmt::Display for DecodeFailure {
 /// run the tokens with an early break on a stop, finish the decoding (bytes
 /// and a partial stop match; the tail is the last token's), warn about
 /// detokenize recoveries, and note a stop the decoder found at any token or
-/// in the tail.
-fn decode_complete(
+/// in the tail. The tokens run a chunk at a time, the runtime worker handed
+/// back between two chunks ([`utils::decode_in_chunks`]).
+async fn decode_complete(
     stop_decoder: &mut StopSequenceDecoder,
     output_ids: &[u32],
     request_id: &str,
@@ -1448,22 +1494,22 @@ fn decode_complete(
 ) -> Result<Decoded, DecodeFailure> {
     stop_decoder.reset();
     let mut text = String::new();
-    let mut stopped = false;
     let mut held = false;
     let mut token_ends = Vec::with_capacity(output_ids.len());
-    for &token_id in output_ids {
-        match stop_decoder
-            .process_token_into(token_id, &mut text)
-            .map_err(|e| DecodeFailure::Process(e.to_string()))?
-        {
-            SequenceDecoderStep::Held => held = true,
-            step => stopped |= step.stopped(),
+    let mut stopped = utils::decode_in_chunks(output_ids, |chunk| {
+        for &token_id in chunk {
+            let step = stop_decoder
+                .process_token_into(token_id, &mut text)
+                .map_err(|e| DecodeFailure::Process(e.to_string()))?;
+            held |= matches!(step, SequenceDecoderStep::Held);
+            token_ends.push(text.len());
+            if step.stopped() {
+                return Ok(true);
+            }
         }
-        token_ends.push(text.len());
-        if stopped {
-            break;
-        }
-    }
+        Ok(false)
+    })
+    .await?;
 
     let tail = stop_decoder
         .finish_into(&mut text)
@@ -1525,7 +1571,9 @@ fn matched_stop_string(
 // Byte buffering can release several tokens at once. Observe their original
 // eager boundaries only for accounting; canonical text and stops stay with the
 // stable decoder. A mismatched observation keeps the existing span estimate.
-fn eager_token_ends(
+// The tokens are replayed a chunk at a time, the runtime worker handed back
+// between two chunks ([`utils::decode_in_chunks`]).
+async fn eager_token_ends(
     tokenizer: &Arc<dyn Tokenizer>,
     token_ids: &[u32],
     skip_special_tokens: bool,
@@ -1536,21 +1584,23 @@ fn eager_token_ends(
     let mut prefix_index = 0;
     let mut observed = String::new();
     let mut ends = Vec::with_capacity(token_ids.len());
-    for &token_id in token_ids {
-        if let Some(delta) = tokenizer
-            .decode_step_eager(
+    utils::decode_in_chunks(token_ids, |chunk| {
+        for &token_id in chunk {
+            if let Some(delta) = tokenizer.decode_step_eager(
                 token_id,
                 &mut ids,
                 &mut prefix,
                 &mut prefix_index,
                 skip_special_tokens,
-            )
-            .ok()?
-        {
-            observed.push_str(&delta);
+            )? {
+                observed.push_str(&delta);
+            }
+            ends.push(observed.len().min(text.len()));
         }
-        ends.push(observed.len().min(text.len()));
-    }
+        anyhow::Ok(false)
+    })
+    .await
+    .ok()?;
     observed.starts_with(text).then_some(ends)
 }
 
@@ -1621,7 +1671,9 @@ fn messages_usage_from_counts(
         messages::Usage::from_counts(prompt_tokens.saturating_sub(cached_tokens), output_tokens)
             .with_cache_read_input_tokens(cached_tokens);
     match thinking_tokens {
-        Some(thinking_tokens) => usage.with_thinking_tokens(thinking_tokens),
+        // A part of the output, even when a count of reasoning ran past the
+        // engine's count of its output.
+        Some(thinking_tokens) => usage.with_thinking_tokens(thinking_tokens.min(output_tokens)),
         None => usage,
     }
 }
@@ -1698,571 +1750,21 @@ fn object_inputs(content: &mut [messages::ContentBlock], function: &'static str)
 }
 
 #[cfg(test)]
-mod tool_use_input_tests {
-    use serde_json::json;
-    use symphony::{adapt, Event, Events, FinishReason, Text};
-
-    use super::{messages, object_inputs, tool_use_input};
-
-    /// An answer's `tool_use.input` is always an object, as the request side
-    /// requires it: the parsed object as it is; an empty object for missing
-    /// arguments, arguments that are not JSON, and arguments that are JSON
-    /// but not an object (a double-encoded string, a bare string, an array, a
-    /// number, null).
-    #[test]
-    fn a_tool_use_input_is_always_an_object() {
-        assert_eq!(
-            tool_use_input(Some(r#"{"city":"Paris"}"#), "call_1"),
-            json!({"city": "Paris"})
-        );
-        assert_eq!(tool_use_input(Some("{}"), "call_1"), json!({}));
-        for arguments in [
-            None,
-            Some("not json"),
-            Some(r#""{\"city\":\"Paris\"}""#),
-            Some(r#""Paris""#),
-            Some(r#"["Paris"]"#),
-            Some("1"),
-            Some("null"),
-        ] {
-            assert_eq!(
-                tool_use_input(arguments, "call_1"),
-                json!({}),
-                "{arguments:?}"
-            );
-        }
-    }
-
-    /// The Symphony reader's collected answer keeps the same contract: the
-    /// adapter holds a whole value of any kind as the block's `input` (an
-    /// object as it is, `"Paris"` or `[1, 2]` as written, none of them
-    /// refused), and the reader leaves every non-object as `{}`.
-    #[test]
-    fn a_symphony_tool_use_input_is_an_object() {
-        for (arguments, expected) in [
-            (r#"{"city":"Paris"}"#, json!({"city": "Paris"})),
-            (r#""Paris""#, json!({})),
-            (r#""{\"city\":\"Paris\"}""#, json!({})),
-            ("[1, 2]", json!({})),
-        ] {
-            let mut events = Events::new();
-            events.push(Event::ToolCallStart {
-                index: 0,
-                id: "call_1".into(),
-                name: "f".into(),
-                source: Text::new("", 0),
-            });
-            events.push(Event::ToolCallArguments {
-                index: 0,
-                json: arguments.into(),
-                source: Text::new("", 0),
-            });
-            events.push(Event::ToolCallEnd {
-                index: 0,
-                source: Text::new("", 0),
-            });
-            events.push(Event::Finish {
-                reason: FinishReason::ToolCalls,
-                tool_calls: 1,
-                reasoning_tokens: 0,
-            });
-            let mut output = adapt::messages::output(&events);
-            assert!(
-                output.refused.is_empty(),
-                "{arguments}: the adapter holds the value"
-            );
-            object_inputs(&mut output.content, "read_messages_with_symphony");
-            let messages::ContentBlock::ToolUse { input, .. } = &output.content[0] else {
-                panic!("{arguments}: no tool_use block");
-            };
-            assert_eq!(input, &expected, "{arguments}");
-        }
-    }
-}
+#[path = "../../../../tests/unit/routers/grpc/regular/processor/tool_use_input_tests.rs"]
+mod tool_use_input_tests;
 
 #[cfg(test)]
-mod content_normalization_tests {
-    use super::normalize_assistant_content;
-
-    #[test]
-    fn whitespace_only_is_none_real_text_kept_verbatim() {
-        assert_eq!(normalize_assistant_content("\n\n".to_string()), None);
-        assert_eq!(normalize_assistant_content("  \t".to_string()), None);
-        assert_eq!(
-            normalize_assistant_content("\n\nDone.".to_string()),
-            Some("\n\nDone.".to_string())
-        );
-    }
-}
+#[path = "../../../../tests/unit/routers/grpc/regular/processor/content_normalization_tests.rs"]
+mod content_normalization_tests;
 
 #[cfg(test)]
-mod reasoning_span_tests {
-    use super::reasoning_span_tokens;
-
-    #[test]
-    fn reasoning_span_tokens_skips_the_delimiters_and_keeps_held_tokens() {
-        // Tokens: "<think>" | "a" | "" (text held back) | "b" | "</think>" | "c"
-        let text = "<think>ab</think>c";
-        assert_eq!(
-            reasoning_span_tokens(&[7, 8, 8, 9, 17, 18], text, "ab", "c"),
-            3
-        );
-        // Reasoning cut off before its end: every token is reasoning.
-        assert_eq!(reasoning_span_tokens(&[7, 8, 9], "<think>ab", "ab", ""), 2);
-        // The span text is not in the output verbatim: everything before the
-        // normal text, delimiters included.
-        assert_eq!(
-            reasoning_span_tokens(&[7, 8, 9, 17, 18], text, "xy", "c"),
-            4
-        );
-        // Text the stop decoder held back to the end ("ST" of a partial
-        // "STOP") went to the last token at the flush: the held tokens before
-        // it are zero-width inside the span, or at its start.
-        assert_eq!(
-            reasoning_span_tokens(&[7, 9, 9, 11], "<think>abST", "abST", ""),
-            3
-        );
-        assert_eq!(reasoning_span_tokens(&[7, 7, 9], "<think>ST", "ST", ""), 2);
-        assert_eq!(reasoning_span_tokens(&[0, 2], "ST", "ST", ""), 2);
-    }
-}
+#[path = "../../../../tests/unit/routers/grpc/regular/processor/reasoning_span_tests.rs"]
+mod reasoning_span_tests;
 
 #[cfg(test)]
-mod messages_usage_wire_tests {
-    use super::messages_usage_from_counts;
-
-    /// The contract is about the serialized JSON, not the Rust struct: cache
-    /// counters must be present as integer zeros (a struct-level Some(0) that
-    /// a serde attr silently skipped would still fail here).
-    #[test]
-    fn cache_counters_serialize_as_integer_zeros() {
-        let v = serde_json::to_value(messages_usage_from_counts(25, 150, 0, None)).unwrap();
-        assert_eq!(v["input_tokens"], 25);
-        assert_eq!(v["output_tokens"], 150);
-        assert_eq!(v["cache_creation_input_tokens"], 0);
-        assert_eq!(v["cache_read_input_tokens"], 0);
-    }
-
-    /// The engine's whole prompt and its hit become the wire's split: the
-    /// input outside the cache beside the hit as the cache-read counter, their
-    /// sum the prompt; a miss leaves the whole prompt as input beside an
-    /// integer zero; a hit an engine reports above its prompt count leaves no
-    /// negative input; the creation counter stays zero throughout.
-    #[test]
-    fn cache_read_input_tokens_is_the_engines_prefix_cache_hit() {
-        let v = serde_json::to_value(messages_usage_from_counts(945, 12, 896, None)).unwrap();
-        assert_eq!(v["input_tokens"], 49);
-        assert_eq!(v["cache_read_input_tokens"], 896);
-        assert_eq!(v["cache_creation_input_tokens"], 0);
-        let v = serde_json::to_value(messages_usage_from_counts(945, 12, 0, None)).unwrap();
-        assert_eq!(v["input_tokens"], 945);
-        assert_eq!(v["cache_read_input_tokens"], 0);
-        let v = serde_json::to_value(messages_usage_from_counts(10, 1, 16, None)).unwrap();
-        assert_eq!(v["input_tokens"], 0);
-        assert_eq!(v["cache_read_input_tokens"], 16);
-    }
-
-    /// The public API writes these keys on every message; a typed client
-    /// reads a missing `cache_creation` as a decode error, not as zero.
-    #[test]
-    fn always_present_usage_keys_are_written_without_thinking() {
-        let v = serde_json::to_value(messages_usage_from_counts(25, 150, 0, None)).unwrap();
-        assert_eq!(
-            v["cache_creation"],
-            serde_json::json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0})
-        );
-        assert_eq!(v["service_tier"], "standard");
-        assert_eq!(v["inference_geo"], "not_available");
-        let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
-        assert!(
-            !keys.contains(&"output_tokens_details".to_string()),
-            "{keys:?}"
-        );
-        assert!(!keys.contains(&"server_tool_use".to_string()), "{keys:?}");
-    }
-
-    /// A turn that ran with thinking reports its thinking tokens, zero
-    /// included: the key says thinking was on, the count says how much.
-    #[test]
-    fn thinking_tokens_are_written_when_the_turn_ran_with_thinking() {
-        let v = serde_json::to_value(messages_usage_from_counts(25, 150, 0, Some(40))).unwrap();
-        assert_eq!(v["output_tokens_details"]["thinking_tokens"], 40);
-        let v = serde_json::to_value(messages_usage_from_counts(25, 150, 0, Some(0))).unwrap();
-        assert_eq!(v["output_tokens_details"]["thinking_tokens"], 0);
-    }
-}
+#[path = "../../../../tests/unit/routers/grpc/regular/processor/messages_usage_wire_tests.rs"]
+mod messages_usage_wire_tests;
 
 #[cfg(test)]
-mod responses_finish_reason_tests {
-    use openai_protocol::chat::ChatCompletionRequest;
-    use smg_grpc_client::tokenspeed_proto::GenerateComplete;
-
-    use super::*;
-
-    #[expect(
-        dead_code,
-        reason = "this shared fixture also supports multi-turn MCP tests"
-    )]
-    mod scripted_tokenizer {
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/test_harness/src/scripted_tokenizer.rs"
-        ));
-    }
-
-    /// The Messages tool choice read as its chat form decides the JSON-schema
-    /// path exactly as the chat choice does: a named tool and `any` force a
-    /// call, `auto` and `none` do not, and a native format never takes it.
-    #[test]
-    fn a_messages_choice_forces_a_call_as_its_chat_form_does() {
-        let named = messages::ToolChoice::Tool {
-            name: "lookup".to_string(),
-            disable_parallel_tool_use: None,
-        };
-        let any = messages::ToolChoice::Any {
-            disable_parallel_tool_use: None,
-        };
-        let auto = messages::ToolChoice::Auto {
-            disable_parallel_tool_use: None,
-        };
-        for (choice, forces) in [
-            (named, true),
-            (any, true),
-            (auto, false),
-            (messages::ToolChoice::None, false),
-        ] {
-            let chat = ToolChoice::from(&choice);
-            assert_eq!(
-                forced_call_shapes_output(false, Some(&chat)),
-                forces,
-                "{choice:?}"
-            );
-            assert!(
-                !forced_call_shapes_output(true, Some(&chat)),
-                "{choice:?} native"
-            );
-        }
-        assert!(!forced_call_shapes_output(false, None));
-    }
-
-    /// Without a parser the split leaves the text whole.
-    #[test]
-    fn splitting_without_a_reasoning_parser_leaves_the_text_whole() {
-        let processor = ResponseProcessor::new(
-            ToolParserFactory::new(),
-            ReasoningParserFactory::new(),
-            utils::ParserResolver::disabled(),
-        );
-        let split = processor.split_reasoning(
-            "<think>a</think>b".to_string(),
-            &[8, 9, 17],
-            ReasoningSource {
-                wanted: true,
-                in_prefill: false,
-                json_mode: false,
-                parser_name: None,
-                model: "no-such-model",
-            },
-        );
-        assert_eq!(split.content, "<think>a</think>b");
-        assert_eq!((split.reasoning, split.reasoning_tokens), (None, 0));
-    }
-
-    /// One decode for every reader: the text, where each token's text ends,
-    /// whether a stop fired; the finish and the matched stop read from it.
-    #[test]
-    fn decoding_a_choice_reports_its_text_token_ends_and_stop() {
-        let tokenizer: Arc<dyn Tokenizer> =
-            Arc::new(scripted_tokenizer::ScriptedTokenizer::from_chunks(vec![
-                "Hel".into(),
-                "lo ".into(),
-                "world".into(),
-                "!".into(),
-            ]));
-        let complete = ProtoGenerateComplete::TokenSpeed(GenerateComplete {
-            finish_reason: "length".into(),
-            ..Default::default()
-        });
-
-        // Without a stop: every token's text end, the last at the text's end.
-        let mut decoder = StopSequenceDecoder::new(
-            tokenizer.clone(),
-            llm_tokenizer::StopSequenceConfig::default(),
-            false,
-        );
-        let decoded = decode_complete(&mut decoder, &[100, 101, 102, 103], "req", 0).unwrap();
-        assert_eq!(decoded.text, "Hello world!");
-        assert_eq!(decoded.token_ends, vec![3, 6, 11, 12]);
-        assert!(!decoded.stopped);
-        assert_eq!(
-            finish_after_local_stop(decoded.stopped, &complete),
-            "length"
-        );
-        assert_eq!(matched_stop_value(&decoder, &complete), None);
-
-        // A string stop: the text ends before it, the stop fired and is the
-        // finish and the matched stop, whatever the engine said.
-        let mut decoder = StopSequenceDecoder::new(
-            tokenizer.clone(),
-            llm_tokenizer::StopSequenceConfig {
-                stop_sequences: vec!["world".to_string()],
-                ..Default::default()
-            },
-            false,
-        );
-        let decoded = decode_complete(&mut decoder, &[100, 101, 102, 103], "req", 0).unwrap();
-        assert_eq!(decoded.text, "Hello ");
-        assert!(decoded.stopped);
-        assert_eq!(decoded.token_ends.last(), Some(&decoded.text.len()));
-        assert_eq!(finish_after_local_stop(decoded.stopped, &complete), "stop");
-        assert_eq!(
-            matched_stop_value(&decoder, &complete),
-            Some(serde_json::Value::String("world".into()))
-        );
-        assert_eq!(
-            matched_stop_string(&decoder, &complete).as_deref(),
-            Some("world")
-        );
-    }
-
-    #[tokio::test]
-    async fn parsed_tool_call_preserves_engine_length_finish() {
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(scripted_tokenizer::ScriptedTokenizer::new(
-            "<tool_call>\n{\"name\":\"user_tool\",\"arguments\":{}}\n</tool_call>",
-        ));
-        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model":"test-model","messages":[{"role":"user","content":"call the tool"}],
-            "tools":[{"type":"function","function":{"name":"user_tool","parameters":{"type":"object","properties":{}}}}]
-        })).unwrap();
-        let processor = ResponseProcessor::new(
-            ToolParserFactory::new(),
-            ReasoningParserFactory::new(),
-            utils::ParserResolver::disabled(),
-        );
-        for (finish, expected) in [("stop", "tool_calls"), ("length", "length")] {
-            let complete = ProtoGenerateComplete::TokenSpeed(GenerateComplete {
-                output_ids: vec![100],
-                finish_reason: finish.into(),
-                ..Default::default()
-            });
-            let mut decoder = StopSequenceDecoder::new(
-                tokenizer.clone(),
-                llm_tokenizer::StopSequenceConfig::default(),
-                false,
-            );
-            let (choice, _) = processor
-                .process_single_choice(
-                    "test-request",
-                    &complete,
-                    0,
-                    &ChatResponseSpec::from(&request),
-                    "test-model",
-                    &tokenizer,
-                    &mut decoder,
-                    0,
-                    false,
-                    true,
-                    None,
-                    Some("qwen"),
-                )
-                .await
-                .unwrap();
-            assert_eq!(choice.finish_reason.as_deref(), Some(expected));
-            assert_eq!(choice.message.tool_calls.as_ref().unwrap().len(), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn vllm_json_tool_nonstream_keeps_prefilled_reasoning() {
-        let processor = ResponseProcessor::new(
-            ToolParserFactory::new(),
-            ReasoningParserFactory::new(),
-            utils::ParserResolver::disabled(),
-        );
-        for (tool_choice, output) in [
-            (
-                serde_json::json!("required"),
-                r#"plan</think>[{"name":"lookup","parameters":{"q":"Paris"}}]"#,
-            ),
-            (
-                serde_json::json!({"type":"function", "function":{"name":"lookup"}}),
-                r#"plan</think>{"q":"Paris"}"#,
-            ),
-        ] {
-            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-                "model":"test-model", "messages":[], "separate_reasoning":true,
-                "tool_choice":tool_choice,
-                "tools":[{"type":"function","function":{"name":"lookup",
-                    "parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}]
-            }))
-            .unwrap();
-            let mut spec = ChatResponseSpec::from(&request);
-            spec.reasoning_in_prefill = true;
-            let tokenizer: Arc<dyn Tokenizer> =
-                Arc::new(scripted_tokenizer::ScriptedTokenizer::new(output));
-            let complete = ProtoGenerateComplete::TokenSpeed(GenerateComplete {
-                output_ids: vec![100],
-                finish_reason: "stop".into(),
-                ..Default::default()
-            });
-            let mut decoder = StopSequenceDecoder::new(
-                tokenizer.clone(),
-                llm_tokenizer::StopSequenceConfig::default(),
-                false,
-            );
-            let (choice, _) = processor
-                .process_single_choice(
-                    "test-request",
-                    &complete,
-                    0,
-                    &spec,
-                    "test-model",
-                    &tokenizer,
-                    &mut decoder,
-                    0,
-                    true,
-                    true,
-                    Some("qwen3"),
-                    Some("qwen_coder"),
-                )
-                .await
-                .unwrap();
-            assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
-            assert!(choice.message.content.is_none());
-            assert_eq!(choice.message.reasoning_content.as_deref(), Some("plan"));
-            let calls = choice.message.tool_calls.unwrap();
-            assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].function.name, "lookup");
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(
-                    calls[0].function.arguments.as_deref().unwrap()
-                )
-                .unwrap(),
-                serde_json::json!({"q":"Paris"})
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn gemma4_nonstream_native_tool_choices_preserve_reasoning_and_arguments() {
-        let output = r#"<|channel>thought
-plan<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>"#;
-        let tokenizer: Arc<dyn Tokenizer> =
-            Arc::new(scripted_tokenizer::ScriptedTokenizer::new(output));
-        let processor = ResponseProcessor::new(
-            ToolParserFactory::new(),
-            ReasoningParserFactory::new(),
-            utils::ParserResolver::disabled(),
-        );
-        for tool_choice in [
-            serde_json::json!("auto"),
-            serde_json::json!("required"),
-            serde_json::json!({"type":"function", "function":{"name":"get_weather"}}),
-        ] {
-            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-                "model":"test-model", "messages":[], "separate_reasoning":true,
-                "tool_choice":tool_choice,
-                "tools":[{"type":"function","function":{"name":"get_weather",
-                    "parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
-            }))
-            .unwrap();
-            let complete = ProtoGenerateComplete::TokenSpeed(GenerateComplete {
-                output_ids: vec![100],
-                finish_reason: "stop".into(),
-                ..Default::default()
-            });
-            let mut decoder = StopSequenceDecoder::new(
-                tokenizer.clone(),
-                llm_tokenizer::StopSequenceConfig::default(),
-                false,
-            );
-            let (choice, _) = processor
-                .process_single_choice(
-                    "test-request",
-                    &complete,
-                    0,
-                    &ChatResponseSpec::from(&request),
-                    "test-model",
-                    &tokenizer,
-                    &mut decoder,
-                    0,
-                    true,
-                    true,
-                    Some("gemma4"),
-                    Some("gemma4"),
-                )
-                .await
-                .unwrap();
-            assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
-            assert!(choice.message.content.is_none());
-            assert_eq!(choice.message.reasoning_content.as_deref(), Some("plan"));
-            let calls = choice.message.tool_calls.unwrap();
-            assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].function.name, "get_weather");
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(
-                    calls[0].function.arguments.as_deref().unwrap()
-                )
-                .unwrap(),
-                serde_json::json!({"city":"Paris"})
-            );
-        }
-    }
-
-    /// `parallel_tool_calls: false` returns the first of the calls a model
-    /// writes; unset or true, all of them.
-    #[tokio::test]
-    async fn parallel_tool_calls_false_returns_the_first_call() {
-        let call = |q: u32| {
-            format!(
-                "<tool_call>\n{{\"name\":\"user_tool\",\"arguments\":{{\"q\":{q}}}}}\n</tool_call>"
-            )
-        };
-        let tokenizer: Arc<dyn Tokenizer> = Arc::new(scripted_tokenizer::ScriptedTokenizer::new(
-            &format!("{}\n{}", call(1), call(2)),
-        ));
-        let processor = ResponseProcessor::new(
-            ToolParserFactory::new(),
-            ReasoningParserFactory::new(),
-            utils::ParserResolver::disabled(),
-        );
-        for (parallel, calls) in [(None, 2), (Some(true), 2), (Some(false), 1)] {
-            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-                "model":"test-model","messages":[{"role":"user","content":"call the tool"}],
-                "tools":[{"type":"function","function":{"name":"user_tool","parameters":{"type":"object","properties":{"q":{"type":"integer"}}}}}],
-                "parallel_tool_calls": parallel
-            })).unwrap();
-            let complete = ProtoGenerateComplete::TokenSpeed(GenerateComplete {
-                output_ids: vec![100],
-                finish_reason: "stop".into(),
-                ..Default::default()
-            });
-            let mut decoder = StopSequenceDecoder::new(
-                tokenizer.clone(),
-                llm_tokenizer::StopSequenceConfig::default(),
-                false,
-            );
-            let (choice, _) = processor
-                .process_single_choice(
-                    "test-request",
-                    &complete,
-                    0,
-                    &ChatResponseSpec::from(&request),
-                    "test-model",
-                    &tokenizer,
-                    &mut decoder,
-                    0,
-                    false,
-                    true,
-                    None,
-                    Some("qwen"),
-                )
-                .await
-                .unwrap();
-            let got = choice.message.tool_calls.unwrap();
-            assert_eq!(got.len(), calls, "{parallel:?}");
-            assert_eq!(got[0].function.arguments.as_deref(), Some("{\"q\":1}"));
-            assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
-        }
-    }
-}
+#[path = "../../../../tests/unit/routers/grpc/regular/processor/responses_finish_reason_tests.rs"]
+mod responses_finish_reason_tests;

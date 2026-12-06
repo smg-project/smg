@@ -5,8 +5,12 @@
 
 use std::sync::Arc;
 
+use smg_worker::{
+    identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+    load::monitor::WorkerLoadManager,
+};
+
 use super::DPRankLoadPolicy;
-use crate::worker::{Worker, WorkerLoadManager};
 
 #[derive(Debug)]
 pub struct MinimumTokensPolicy {
@@ -23,9 +27,20 @@ impl MinimumTokensPolicy {
 
 impl DPRankLoadPolicy for MinimumTokensPolicy {
     fn select_dp_rank(&self, worker: &dyn Worker, estimated_cost: isize) -> Option<isize> {
-        if let Some(worker_load) = self.worker_load_manager.as_ref() {
-            return worker_load.select_and_increment_lowest_dp_load(worker, estimated_cost);
-        }
-        None
+        let loads = self.worker_load_manager.as_ref()?;
+        // A grouped SGLang prefill follows bootstrap_room % dp_size. Only pick
+        // a rank for which the HTTP router can mint a matching room.
+        let width = if *worker.connection_mode() == ConnectionMode::Http
+            && worker.metadata().spec.runtime_type == RuntimeType::Sglang
+            && *worker.worker_type() == WorkerType::Prefill
+            && worker.dp_rank().is_none()
+        {
+            Some(worker.dp_size().filter(|&size| {
+                size > 0 && i64::try_from(size).is_ok_and(|size| size < i64::MAX)
+            })?)
+        } else {
+            None
+        };
+        loads.select_and_increment_dp_load_within(worker, estimated_cost, width)
     }
 }

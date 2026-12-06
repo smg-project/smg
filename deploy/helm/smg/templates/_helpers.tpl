@@ -233,6 +233,40 @@ consul provider has a TLS Secret.
 {{- end }}
 
 {{/*
+The root of the controller's certificate -- the name of the existing Secret
+router.grandCentralCaCert names, and empty when it names none: the router
+then dials its controller in clear. The router pod mounts the Secret's one
+key as /etc/smg/grand-central-ca/ca.crt, and smg.routerArgs passes that
+path. Refused at render: a root with no router.grandCentralAddress, which
+the gateway refuses at its start, and a Secret named with an empty key. The
+value is absent when an upgrade reuses the values of a release from before
+it, and so is its key when such an upgrade names the Secret alone: a key
+that is absent is not empty (smg.grandCentralCaKey).
+*/}}
+{{- define "smg.grandCentralCaSecret" -}}
+{{- $root := .Values.router.grandCentralCaCert | default dict -}}
+{{- with $root.existingSecret -}}
+{{- if not $.Values.router.grandCentralAddress -}}
+{{- fail "router.grandCentralCaCert.existingSecret needs router.grandCentralAddress: the root proves a controller's certificate, and the gateway refuses it with no controller's address" -}}
+{{- end -}}
+{{- if and (kindIs "string" $root.secretKey) (not $root.secretKey) -}}
+{{- fail "router.grandCentralCaCert.existingSecret needs router.grandCentralCaCert.secretKey: the key of that Secret which holds the root as a PEM file. Leave the value out for ca.crt" -}}
+{{- end -}}
+{{- . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The key of that Secret which holds the root: router.grandCentralCaCert.secretKey,
+and ca.crt where the value is absent or null, as an upgrade that reuses the
+values of an older release leaves it.
+*/}}
+{{- define "smg.grandCentralCaKey" -}}
+{{- $root := .Values.router.grandCentralCaCert | default dict -}}
+{{- $root.secretKey | default "ca.crt" -}}
+{{- end }}
+
+{{/*
 Router CLI arguments -- builds the full args list from values.
 Called from the router Deployment template.
 */}}
@@ -270,21 +304,56 @@ Called from the router Deployment template.
 {{- end }}
 - "--policy"
 - {{ .Values.router.policy | quote }}
+{{- /* A router under a controller: the address of the controller's gateway
+     listener. The gateway takes the address with Grand Central on alone, and
+     the chart has no other value for that switch, so the switch goes with
+     it. What the gateway refuses beside the address (worker URLs, a
+     discovery provider, the mesh) it refuses at its start. Absent when an
+     upgrade reuses the values of a release from before this value. */}}
+{{- with .Values.router.grandCentralAddress }}
+- "--grand-central"
+- "on"
+- "--grand-central-address"
+- {{ . | quote }}
+{{- end }}
+{{- /* The root of that controller's certificate, where an existing Secret
+     holds one: the file the pod mounts its key as. With none the dial to
+     the controller is plain. */}}
+{{- if include "smg.grandCentralCaSecret" . }}
+- "--grand-central-ca-cert-path"
+- "/etc/smg/grand-central-ca/ca.crt"
+{{- end }}
+{{- with .Values.router.engineCount }}
+- "--engine-count"
+- {{ . | quote }}
+{{- end }}
 {{- with .Values.router.disaggregation }}
 {{- $mode := .mode | default "" }}
 {{- /* The role flags of disaggregated serving, typed: a role given without
      its mode would be ignored by the gateway with a warning, so the chart
      refuses it at render; the encode role exists only under epd. */}}
-{{- if and (not $mode) (or .prefillPolicy .decodePolicy .encodePolicy .prefill .decode .encode) -}}
+{{- if and (not $mode) (or .prefillPolicy .decodePolicy .encodePolicy .prefillEngineCount .decodeEngineCount .encodeEngineCount .prefill .decode .encode (ne .prefillDpAware nil) (ne .decodeDpAware nil) (ne .encodeDpAware nil)) -}}
 {{- fail "router.disaggregation names a role (a policy or workers) without router.disaggregation.mode: set mode to pd or epd" -}}
 {{- end }}
-{{- if and (ne $mode "epd") (or .encodePolicy .encode) -}}
+{{- if and (ne $mode "epd") (or .encodePolicy .encodeEngineCount .encode (ne .encodeDpAware nil)) -}}
 {{- fail (printf "router.disaggregation.encodePolicy and router.disaggregation.encode need router.disaggregation.mode=epd (mode is %q)" $mode) -}}
 {{- end }}
 {{- if eq $mode "pd" }}
 - "--pd-disaggregation"
 {{- else if eq $mode "epd" }}
 - "--epd-disaggregation"
+{{- end }}
+{{- with .prefillEngineCount }}
+- "--prefill-engine-count"
+- {{ . | quote }}
+{{- end }}
+{{- with .decodeEngineCount }}
+- "--decode-engine-count"
+- {{ . | quote }}
+{{- end }}
+{{- with .encodeEngineCount }}
+- "--encode-engine-count"
+- {{ . | quote }}
 {{- end }}
 {{- if .prefillPolicy }}
 - "--prefill-policy"
@@ -297,6 +366,18 @@ Called from the router Deployment template.
 {{- if .encodePolicy }}
 - "--encode-policy"
 - {{ .encodePolicy | quote }}
+{{- end }}
+{{- if ne .prefillDpAware nil }}
+- "--prefill-dp-aware"
+- {{ .prefillDpAware | quote }}
+{{- end }}
+{{- if ne .decodeDpAware nil }}
+- "--decode-dp-aware"
+- {{ .decodeDpAware | quote }}
+{{- end }}
+{{- if ne .encodeDpAware nil }}
+- "--encode-dp-aware"
+- {{ .encodeDpAware | quote }}
 {{- end }}
 {{- range .prefill }}
 - "--prefill"
@@ -984,47 +1065,79 @@ Used by smg.routerArgs when workers are defined but workerUrls is empty.
 {{- end }}
 
 {{/*
-Policy controller name -- its Deployment, its Service, its budget and its
+Grand Central name -- its Deployment, its Service, its budget and its
 ServiceMonitor.
 */}}
-{{- define "smg.policyControllerName" -}}
-{{- printf "%s-policy-controller" (include "smg.fullname" .) -}}
+{{- define "smg.grandCentralName" -}}
+{{- printf "%s-grand-central" (include "smg.fullname" .) -}}
 {{- end }}
 
 {{/*
-Policy controller election -- "true" when policyController.election.enabled
+Grand Central election -- "true" when grandCentral.election.enabled
 is set; empty when it is not, and over values that hold no election block.
 */}}
-{{- define "smg.policyControllerElection" -}}
-{{- if ((.Values.policyController).election).enabled -}}true{{- end -}}
+{{- define "smg.grandCentralElection" -}}
+{{- if ((.Values.grandCentral).election).enabled -}}true{{- end -}}
 {{- end }}
 
 {{/*
-Policy controller Lease name -- policyController.election.leaseName, or the
+Grand Central Lease name -- grandCentral.election.leaseName, or the
 controller's full name when it is empty: two releases in one namespace never
 share a Lease. No revision is in it: a name that moved at an upgrade would
 elect a second leader beside the first.
 */}}
-{{- define "smg.policyControllerLeaseName" -}}
-{{- default (include "smg.policyControllerName" .) ((.Values.policyController).election).leaseName -}}
+{{- define "smg.grandCentralLeaseName" -}}
+{{- default (include "smg.grandCentralName" .) ((.Values.grandCentral).election).leaseName -}}
 {{- end }}
 
 {{/*
-Policy controller selector labels -- the release's selector labels with the
+Grand Central replica count -- the count as a reader of the rendered
+manifest takes it, a whole number: a count given as text that reads there
+as a number (2e0, or a 2 after a blank) counts as that number. Zero for a
+null and for a text that reads as no number. Every place that judges the
+count asks here.
+*/}}
+{{- define "smg.grandCentralReplicaCount" -}}
+{{- int (fromYaml (printf "count: %v" .Values.grandCentral.replicas)).count -}}
+{{- end }}
+
+{{/*
+Grand Central replicas -- more than one only with the election on. With
+it off every replica is a controller of its own, and two would each lead
+alone: the render refuses them. The count is compared as a reader of the
+rendered manifest takes it: a text that reads there as a number above one
+(2e0, or a 2 after a blank) is refused as that number is. It is written as
+the values hold it: a null stays the API's default. Beside a spec store the
+refusal says one way out, not two: a store takes no election.
+*/}}
+{{- define "smg.grandCentralReplicas" -}}
+{{- $replicas := .Values.grandCentral.replicas -}}
+{{- $read := include "smg.grandCentralReplicaCount" . -}}
+{{- if and (gt (int $read) 1) (not (include "smg.grandCentralElection" .)) -}}
+{{- if include "smg.grandCentralSpecStore" . -}}
+{{- fail (printf "grandCentral.replicas is %v beside grandCentral.specStoreClaim: each replica would lead alone, and a spec store holds one controller's generations. Keep one replica" $replicas) -}}
+{{- end -}}
+{{- fail (printf "grandCentral.replicas is %v with grandCentral.election.enabled off: each replica would lead alone. Turn the election on, or keep one replica" $replicas) -}}
+{{- end -}}
+{{- $replicas -}}
+{{- end }}
+
+{{/*
+Grand Central selector labels -- the release's selector labels with the
 controller's own component, so no router or worker selector takes its pods.
 */}}
-{{- define "smg.policyControllerSelectorLabels" -}}
+{{- define "smg.grandCentralSelectorLabels" -}}
 {{ include "smg.selectorLabels" . }}
-app.kubernetes.io/component: policy-controller
+app.kubernetes.io/component: grand-central
 {{- end }}
 
 {{/*
-Policy controller image -- policyController.image, each part falling back to
+Grand Central image -- grandCentral.image, each part falling back to
 the router's image: the global registry, the global repository, and the
-router's tag with -policy-controller appended, the tag a release publishes
+router's tag with -grand-central appended, the tag a release publishes
 the controller under. One version names both images: a release publishes one
-controller image, so the router's -slurm variant takes it too, its own
-suffix cut first. The default tag belongs to the router's repository and
+controller image, so the router's -slurm or -ol9 variant takes it too, its
+own suffix cut first. The default tag belongs to the router's repository and
 stands on the router's tag, so a repository of the operator's own is refused
 without its tag, and so is a router image named by a digest. No release
 older than the first that publishes a controller image has one, so a tag
@@ -1032,48 +1145,108 @@ that names such a release is refused too. Only the three numbers a release
 tag starts with are compared, each of nine digits at most, a number the
 comparer can hold: any other tag takes the default.
 */}}
-{{- define "smg.policyControllerImage" -}}
-{{- $image := .Values.policyController.image -}}
+{{- define "smg.grandCentralImage" -}}
+{{- $image := .Values.grandCentral.image -}}
 {{- $routerTag := .Values.global.image.tag | default .Chart.AppVersion -}}
 {{- if and $image.repository (not $image.tag) -}}
-{{- fail "policyController.image.repository needs policyController.image.tag: the default tag is the router's with -policy-controller appended, and it belongs to the router's repository" -}}
+{{- fail "grandCentral.image.repository needs grandCentral.image.tag: the default tag is the router's with -grand-central appended, and it belongs to the router's repository" -}}
 {{- end -}}
 {{- if and (not $image.tag) (contains "@" $routerTag) -}}
-{{- fail "policyController.image.tag is needed: global.image.tag names the router's image by a digest, and the controller's default tag is the router's tag with -policy-controller appended" -}}
+{{- fail "grandCentral.image.tag is needed: global.image.tag names the router's image by a digest, and the controller's default tag is the router's tag with -grand-central appended" -}}
 {{- end -}}
 {{- $firstRelease := "1.16.0" -}}
 {{- $release := regexFind "^[0-9]{1,9}\\.[0-9]{1,9}\\.[0-9]{1,9}(-|$)" $routerTag | trimSuffix "-" -}}
 {{- if and (not $image.tag) $release -}}
 {{- if semverCompare (printf "<%s" $firstRelease) $release -}}
-{{- fail (printf "policyController.image.tag is needed: global.image.tag %s is older than %s, the first release that publishes a policy controller image" $routerTag $firstRelease) -}}
+{{- fail (printf "grandCentral.image.tag is needed: global.image.tag %s is older than %s, the first release that publishes a Grand Central image" $routerTag $firstRelease) -}}
 {{- end -}}
 {{- end -}}
 {{- $registry := $image.registry | default .Values.global.image.registry -}}
 {{- $repository := $image.repository | default .Values.global.image.repository -}}
-{{- $tag := $image.tag | default (printf "%s-policy-controller" (trimSuffix "-slurm" $routerTag)) -}}
+{{- $tag := $image.tag | default (printf "%s-grand-central" ($routerTag | trimSuffix "-slurm" | trimSuffix "-ol9")) -}}
 {{- printf "%s/%s:%s" $registry $repository $tag -}}
 {{- end }}
 
 {{/*
-Policy controller CLI arguments -- every argument is a flag of
-smg-policy-controller, each from a value. The controller's id is not here:
+Grand Central spec document -- grandCentral.spec as the bytes of the
+file the controller reads. The controller refuses a start that names no
+source of its spec, so values that hold no document are refused here, by
+name: a null, an empty map, or values with no such key. A value that is no
+map is refused as written, also one that reads as empty (false, 0, an empty
+text or list). The schema names each first, and the helper does where the
+schema's check is skipped. The chart reads no line of the document and
+writes none: whether it runs is the controller's word, and a generation
+line is the document's own.
+*/}}
+{{- define "smg.grandCentralSpec" -}}
+{{- $spec := (.Values.grandCentral).spec -}}
+{{- if not (or (kindIs "invalid" $spec) (kindIs "map" $spec)) -}}
+{{- fail (printf "grandCentral.spec is %s: the policy spec document as a map" (toJson $spec)) -}}
+{{- end -}}
+{{- if not $spec -}}
+{{- fail "grandCentral.spec holds no document: the controller refuses a start that names no source of its policy spec" -}}
+{{- end -}}
+{{- toYaml $spec -}}
+{{- end }}
+
+{{/*
+Grand Central spec store -- the claim named in
+grandCentral.specStoreClaim, and empty when none is named: the
+controller then runs the document of grandCentral.spec from its file. A
+store is the other source of the controller's spec. The controller is
+passed --spec-store on the claim's mount: it starts on the newest
+generation on file, and writes each generation an operator applies there.
+What the controller refuses at start beside a store is refused here, in
+its reasons: a document in grandCentral.spec, since a start names one
+source of its spec, and the election, since a standby does not follow an
+applied generation yet and the controller takes no store beside a lease
+another replica can take. More than one replica is refused where the count
+is judged. A value that is no text is refused as written, where the
+schema's check is skipped.
+*/}}
+{{- define "smg.grandCentralSpecStore" -}}
+{{- $claim := (.Values.grandCentral).specStoreClaim -}}
+{{- if not (or (kindIs "invalid" $claim) (kindIs "string" $claim)) -}}
+{{- fail (printf "grandCentral.specStoreClaim is %s: the name of a PersistentVolumeClaim, as text" (toJson $claim)) -}}
+{{- end -}}
+{{- if $claim -}}
+{{- if (.Values.grandCentral).spec -}}
+{{- fail (printf "grandCentral.specStoreClaim names %s and grandCentral.spec holds a document: the controller refuses a start that names two sources of its policy spec. Set grandCentral.spec to null and upgrade with --reset-then-reuse-values or --reset-values, which drops the release's other overrides: give them again (an empty map does not clear a reused document, and under --reuse-values a null does not either), or leave the claim unnamed" $claim) -}}
+{{- end -}}
+{{- if include "smg.grandCentralElection" . -}}
+{{- fail (printf "grandCentral.specStoreClaim names %s with grandCentral.election.enabled on: another replica can take the controller's lease, and a standby does not follow an applied generation in this build. Turn the election off, or keep the spec document" $claim) -}}
+{{- end -}}
+{{- $claim -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Grand Central CLI arguments -- every argument is a flag of
+smg-grand-central, each from a value. The controller's id is not here:
 the flag reads HOSTNAME, the pod's name. What the controller refuses at
 start is refused at render: two listeners on one port, a settle window
 over half the grace period (the controller's own default of 5 seconds when
-shutdownSettleSeconds is null) and, by the schema, a listener named to take
-identities as told that is none of the three. Those listeners are a set,
+shutdownSettleSeconds is null) and a listener named to take identities as
+told that is none of the three: the schema names it first, and the helper
+does where the schema's check is skipped. A value that is no list is
+refused there as written, also one that reads as empty (false, 0, an empty
+text or map): null alone is the value left out. Those listeners are a set,
 said in the listeners' own order however the value was written: a reorder
 rolls no pod. With the election on the Lease is named,
 and the pod's own address, which the kubelet writes in place of $(POD_IP):
-the holder of the Lease is named by an address the others can dial.
+the holder of the Lease is named by an address the others can dial. The
+spec file named is the one the Deployment mounts the document as: the one
+key of the document's ConfigMap, under the mount's directory. Where a spec
+store's claim is named the store's directory is passed in the file's
+place: the claim's mount.
 */}}
-{{- define "smg.policyControllerArgs" -}}
-{{- $controller := .Values.policyController -}}
+{{- define "smg.grandCentralArgs" -}}
+{{- $controller := .Values.grandCentral -}}
 {{- $seen := dict -}}
 {{- range $listener := list "gateway" "control" "replication" "admin" -}}
 {{- $port := index $controller.ports $listener | int | toString -}}
 {{- with index $seen $port -}}
-{{- fail (printf "policyController.ports.%s %s equals policyController.ports.%s: the controller refuses two listeners on one port" $listener $port .) -}}
+{{- fail (printf "grandCentral.ports.%s %s equals grandCentral.ports.%s: the controller refuses two listeners on one port" $listener $port .) -}}
 {{- end -}}
 {{- $_ := set $seen $port $listener -}}
 {{- end -}}
@@ -1082,15 +1255,27 @@ the holder of the Lease is named by an address the others can dial.
 {{- if not (kindIs "invalid" $controller.shutdownSettleSeconds) -}}
 {{- $settle = int $controller.shutdownSettleSeconds -}}
 {{- end -}}
-{{- $elected := include "smg.policyControllerElection" . -}}
+{{- $elected := include "smg.grandCentralElection" . -}}
 {{- $told := list -}}
+{{- $named := list -}}
+{{- if not (kindIs "invalid" $controller.identityAsTold) -}}
+{{- $named = $controller.identityAsTold -}}
+{{- end -}}
+{{- if not (kindIs "slice" $named) -}}
+{{- fail (printf "grandCentral.identityAsTold is %s: a list of listeners' names (gateway, control, replication)" (toJson $named)) -}}
+{{- end -}}
+{{- range $name := $named -}}
+{{- if not (has $name (list "gateway" "control" "replication")) -}}
+{{- fail (printf "grandCentral.identityAsTold names %v, none of the chart's listeners (gateway, control, replication)" $name) -}}
+{{- end -}}
+{{- end -}}
 {{- range $listener := list "gateway" "control" "replication" -}}
-{{- if has $listener ($controller.identityAsTold | default list) -}}
+{{- if has $listener $named -}}
 {{- $told = append $told $listener -}}
 {{- end -}}
 {{- end -}}
 {{- if gt (mul $settle 2) $grace -}}
-{{- fail (printf "policyController: a settle window of %d s is over half the grace period of %d s (shutdownSettleSeconds, 5 when null, and shutdownGracePeriodSeconds): the controller refuses it" $settle $grace) -}}
+{{- fail (printf "grandCentral: a settle window of %d s is over half the grace period of %d s (shutdownSettleSeconds, 5 when null, and shutdownGracePeriodSeconds): the controller refuses it" $settle $grace) -}}
 {{- end -}}
 - "--gateway-listen"
 - {{ printf "0.0.0.0:%d" (int $controller.ports.gateway) | quote }}
@@ -1121,11 +1306,55 @@ the holder of the Lease is named by an address the others can dial.
 {{- end }}
 {{- if $elected }}
 - "--lease-name"
-- {{ include "smg.policyControllerLeaseName" . | quote }}
+- {{ include "smg.grandCentralLeaseName" . | quote }}
 - "--advertise-address"
 - "$(POD_IP)"
+{{- end }}
+{{- if include "smg.grandCentralSpecStore" . }}
+- "--spec-store"
+- "/var/lib/smg/spec"
+{{- else }}
+- "--spec-file"
+- "/etc/smg/policy-spec/spec.yaml"
 {{- end }}
 {{- range $controller.extraArgs }}
 - {{ . | quote }}
 {{- end }}
+{{- end }}
+
+{{/*
+Grand Central replication as told -- "true" when the controller's
+arguments name the replication listener among those that take identities as
+told; empty when they do not. A replica that does not lead follows its
+leader only where they do. The arguments are read whole, as the controller
+reads them: grandCentral.identityAsTold and an --identity-as-told flag
+of grandCentral.extraArgs name alike. The flag's value is the next
+argument or stands behind an equals sign, one name or several between
+commas.
+*/}}
+{{- define "smg.grandCentralReplicationAsTold" -}}
+{{- $told := list -}}
+{{- $value := false -}}
+{{- range $argument := include "smg.grandCentralArgs" . | fromYamlArray -}}
+{{- if $value -}}
+{{- $told = concat $told (splitList "," $argument) -}}
+{{- else if hasPrefix "--identity-as-told=" $argument -}}
+{{- $told = concat $told (splitList "," (trimPrefix "--identity-as-told=" $argument)) -}}
+{{- end -}}
+{{- $value = eq $argument "--identity-as-told" -}}
+{{- end -}}
+{{- if has "replication" $told -}}true{{- end -}}
+{{- end }}
+
+{{/*
+Grand Central TLS -- "true" when the controller's arguments hand its
+gRPC listeners a server certificate (--tls-cert, its value the next
+argument or behind an equals sign); empty when they do not. A standby's
+dial has no credential yet, so a replica whose replication listener serves
+TLS follows no leader.
+*/}}
+{{- define "smg.grandCentralServesTls" -}}
+{{- range $argument := include "smg.grandCentralArgs" . | fromYamlArray -}}
+{{- if or (eq $argument "--tls-cert") (hasPrefix "--tls-cert=" $argument) -}}true{{- end -}}
+{{- end -}}
 {{- end }}

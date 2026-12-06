@@ -5,24 +5,25 @@ use std::{
 
 use axum::Router;
 use llm_tokenizer::registry::TokenizerRegistry;
+use openai_protocol::model_card::ModelCard;
 use reqwest::Client;
 use smg::{
-    app_context::AppContext,
+    app_context::{AppContext, AppContextBuilder},
     config::RouterConfig,
-    health,
     middleware::{AuthConfig, TokenBucket},
     policies::PolicyRegistry,
-    routers::RouterTrait,
-    server::{build_app, build_apps, AppState, GatewayApps},
-    worker::{
-        BasicWorkerBuilder, ModelCard, RuntimeType, Worker, WorkerMonitor, WorkerRegistry,
-        WorkerType,
+    routers::{
+        common::snapshot::{WorkerMonitor, WorkerRegistry},
+        grpc::backend_client::BasicWorkerBuilder,
+        RouterTrait,
     },
+    server::{build_app, build_apps, health, AppState, GatewayApps},
 };
 use smg_data_connector::{
     MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
 };
 use smg_mcp::{McpConfig, McpOrchestrator};
+use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
 
 /// Create a test Axum application using the actual server's build_app function
 #[expect(
@@ -266,6 +267,13 @@ pub async fn create_test_app_context() -> Arc<AppContext> {
 /// payload cap, policy or timeouts), no server bound. Borrowed: an async fn
 /// keeps a by-value argument twice in its future, and the callers' futures
 /// sit close to the size lint.
+///
+/// A run that turns Grand Central on for the harness's contexts
+/// ([`crate::GRAND_CENTRAL_ENV`]) turns it on for this one too. Its
+/// configuration then says so, its policy registry is that
+/// configuration's, and the engine is started over the stock stages by
+/// the gateway's own start for a context with no load monitor, which this
+/// one is.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -298,9 +306,31 @@ pub async fn create_test_app_context_with_config(router_config: &RouterConfig) -
         .expect("Failed to create MCP orchestrator");
     mcp_orchestrator_lock.set(Arc::new(mcp_orchestrator)).ok();
 
+    // Under the harness's value the context runs Grand Central, as the
+    // harness's other builders make theirs. Made behind the await above:
+    // the future holds no second configuration.
+    let forced = crate::grand_central_forced().then(|| RouterConfig {
+        grand_central: true,
+        ..router_config.clone()
+    });
+    let router_config = forced.as_ref().unwrap_or(router_config);
+
     // Initialize registries
     let worker_registry = Arc::new(WorkerRegistry::new());
-    let policy_registry = Arc::new(PolicyRegistry::new(router_config.policy.clone()));
+    let policy_registry = Arc::new(if forced.is_some() {
+        PolicyRegistry::of_config(router_config)
+    } else {
+        PolicyRegistry::new(router_config.policy.clone())
+    });
+    if forced.is_some() {
+        AppContextBuilder::start_engine_for_bench(
+            router_config,
+            &policy_registry,
+            &worker_registry,
+            None,
+        )
+        .expect("Grand Central starts");
+    }
 
     // Initialize storage backends
     let response_storage = Arc::new(MemoryResponseStorage::new());

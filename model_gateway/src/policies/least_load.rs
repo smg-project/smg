@@ -10,6 +10,10 @@ use openai_protocol::worker::WorkerLoadResponse;
 use rand::SeedableRng;
 use rand::{rngs::StdRng, RngExt};
 use rustc_hash::FxHashMap;
+use smg_worker::{
+    identity::basic::{Worker, WorkerType},
+    load::state::{LoadReceiver, LoadSnapshot},
+};
 use tracing::debug;
 
 use super::{get_healthy_worker_indices, LoadBalancingPolicy, SelectWorkerInfo};
@@ -17,18 +21,12 @@ use super::{get_healthy_worker_indices, LoadBalancingPolicy, SelectWorkerInfo};
 pub use crate::policies::expected_wait::{
     DEFAULT_KV_PRESSURE_WEIGHT, DEFAULT_MEAN_PREFILL_TOKENS, DEFAULT_THROUGHPUT,
 };
-use crate::{
-    observability::cache_trace,
-    policies::expected_wait::ExpectedWait,
-    worker::{
-        load::state::{LoadReceiver, LoadSnapshot},
-        Worker, WorkerType,
-    },
-};
+use crate::{observability::cache_trace, policies::expected_wait::ExpectedWait};
 
 /// Dispatches kept per worker between reports. A worker that never reports
 /// (a dark fleet is scored by its live in-flight count instead) would
-/// otherwise accumulate them without end; past this the oldest are dropped.
+/// otherwise accumulate them without end; past this the oldest entry is
+/// folded into the one behind it.
 const SINCE_POLL_DISPATCHES_KEPT: usize = 8_192;
 
 /// Expected waits within this of the minimum are one tie and are drawn from
@@ -55,63 +53,118 @@ const HELD_GUARD_CANDIDATES: usize = 7;
 
 /// Since-report dispatch tally for one worker: the token-work and request
 /// count of the dispatches no report has reflected yet, with each dispatch's
-/// instant, so a report that says when the engine was sampled releases
-/// exactly the dispatches it saw and keeps the later ones as credit.
+/// instant, so a report that says when the engine was sampled releases the
+/// dispatches it saw and keeps the later ones as credit. A full history
+/// folds its oldest entry into the one behind it, which keeps its own
+/// instant: the newest dispatches, the ones a report is least likely to
+/// reflect yet, keep an entry each. A report sampled at or after a folded
+/// entry's instant releases it whole. One sampled before it seals it: the
+/// history then folds behind it, so the next report can release it, and
+/// the tally exceeds the dispatches no report reflects by at most what one
+/// sealed entry holds.
 #[derive(Clone, Debug, Default)]
 struct SincePollDispatch {
     tokens: u64,
     requests: u64,
-    /// `(dispatched_at, tokens)` per dispatch, oldest first: the instant is
-    /// read under the tally's write guard, so the pushes keep the clock's order.
+    /// `(dispatched_at, tokens)` per entry, oldest first: the instant is
+    /// read under the tally's write guard, so the entries keep the clock's
+    /// order. An entry of several dispatches holds the last one's.
     dispatches: VecDeque<(Instant, u64)>,
+    /// The dispatches folded into the first entry and into the second,
+    /// beyond each entry's own. A fold lands in the first entry, or in the
+    /// second behind a sealed first, so every later entry is one dispatch.
+    folded: [u64; 2],
+    /// The oldest entry is a fold that a report's sample did not reach.
+    sealed: bool,
 }
 
 impl SincePollDispatch {
+    /// Record one dispatch. A full history first folds its oldest entry
+    /// into the one behind it.
+    ///
+    /// Inlined into the decision explicitly: with the fold in its body the
+    /// inliner leaves it a call, which every dispatch then pays (measured
+    /// on the instruction count of one pick).
+    #[inline(always)]
     fn record(&mut self, at: Instant, tokens: u64) {
         debug_assert!(
             self.dispatches.back().is_none_or(|&(last, _)| last <= at),
             "a dispatch recorded out of clock order"
         );
+        // The token total stops at its type's bound and the entry takes what
+        // the total took, so the total stays the sum of the entries.
+        let tokens = tokens.min(u64::MAX - self.tokens);
         self.tokens += tokens;
         self.requests += 1;
-        self.dispatches.push_back((at, tokens));
-        if self.dispatches.len() > SINCE_POLL_DISPATCHES_KEPT {
-            self.pop_oldest();
+        if self.dispatches.len() >= SINCE_POLL_DISPATCHES_KEPT {
+            // A sealed fold stays first and takes no more: the entry behind
+            // it is the oldest one that folds.
+            if self.sealed {
+                self.dispatches.swap(0, 1);
+            }
+            let oldest = self.dispatches.pop_front();
+            if let (Some((_, held)), Some((_, next_held))) =
+                (oldest, self.dispatches.get_mut(usize::from(self.sealed)))
+            {
+                *next_held += held;
+                self.folded = if self.sealed {
+                    [self.folded[0], self.folded[1] + 1]
+                } else {
+                    [self.folded[0] + self.folded[1] + 1, 0]
+                };
+            }
         }
+        self.dispatches.push_back((at, tokens));
     }
 
     /// Release the dispatches a report sampled at `sampled_at` already
-    /// reflects: those made at or before it. Idempotent: the dispatches are
+    /// reflects: the entries at or before it. Idempotent: the entries are
     /// kept oldest first, so the same report read again, or an older sample
-    /// read after a newer one, releases nothing more.
+    /// read after a newer one, releases nothing more. A fold the sample did
+    /// not reach is sealed.
     fn release_through(&mut self, sampled_at: Instant) {
-        while self
-            .dispatches
-            .front()
-            .is_some_and(|&(at, _)| at <= sampled_at)
-        {
+        while let Some(&(at, _)) = self.dispatches.front() {
+            if at > sampled_at {
+                // Stored once for a fold, not on every read: each decision
+                // passes here, and a store would dirty the record for the
+                // other callers.
+                if self.folded[0] > 0 && !self.sealed {
+                    self.sealed = true;
+                }
+                break;
+            }
             self.pop_oldest();
         }
     }
 
     /// The credit a decision reads, `(tokens, requests, release)`: the tally
-    /// less the dispatches made at or before `sampled_at`, which a report
+    /// less the entries at or before `sampled_at`, which a report
     /// sampled then already reflects, read without releasing them.
-    /// `release` says whether any such dispatch is held, so the decision's
-    /// write phase can pop them ([`Self::release_through`]) once it holds
-    /// the guard. No sample instant (no report) reads the whole tally.
+    /// `release` says whether any such entry is held, or a fold to seal,
+    /// so the decision's write phase can pop and seal
+    /// ([`Self::release_through`]) once it holds the guard. No sample
+    /// instant (no report) reads the whole tally.
     fn credit_after(&self, sampled_at: Option<Instant>) -> (u64, u64, bool) {
         let (mut tokens, mut requests) = (self.tokens, self.requests);
         let mut release = false;
         if let Some(sampled_at) = sampled_at {
+            let mut reflected = 0;
             for &(at, dispatched) in &self.dispatches {
                 if at > sampled_at {
                     break;
                 }
                 tokens -= dispatched;
-                requests -= 1;
-                release = true;
+                reflected += 1;
             }
+            // An entry is one dispatch and what was folded into it: the
+            // first two entries alone hold folds.
+            let folded = match reflected {
+                0 => 0,
+                1 => self.folded[0],
+                _ => self.folded[0] + self.folded[1],
+            };
+            requests -= reflected + folded;
+            release = reflected > 0 || (self.folded[0] > 0 && !self.sealed);
         }
         (tokens, requests, release)
     }
@@ -119,7 +172,11 @@ impl SincePollDispatch {
     fn pop_oldest(&mut self) {
         if let Some((_, tokens)) = self.dispatches.pop_front() {
             self.tokens -= tokens;
-            self.requests -= 1;
+            // The entry's own dispatch and the ones folded into it. The
+            // second entry is the first now, and none behind it holds a fold.
+            self.requests -= 1 + self.folded[0];
+            self.folded = [self.folded[1], 0];
+            self.sealed = false;
         }
     }
 }
@@ -253,9 +310,10 @@ struct Candidate {
     since_poll_tokens: u64,
     since_poll_requests: u64,
     /// The report's sample instant, and whether the tally still holds
-    /// dispatches made at or before it for the decision's write phase to
-    /// release (a read under the held guard released them as it read). A
-    /// report without a reading keeps its instant.
+    /// dispatches made at or before it, or a fold to seal, for the
+    /// decision's write phase to release (a read under the held guard
+    /// released them as it read). A report without a reading keeps its
+    /// instant.
     sampled_at: Option<Instant>,
     release: bool,
 }
@@ -613,7 +671,7 @@ impl LeastLoadPolicy {
     fn live_drain_rate(worker: &Arc<dyn Worker>, load: &WorkerLoadResponse) -> Option<f64> {
         if worker.worker_type() == &WorkerType::Prefill {
             // Partial DP reports cannot represent aggregate engine capacity.
-            if load.loads.is_empty() || load.loads.len() < load.dp_rank_count.max(0) as usize {
+            if !load.lists_every_rank() {
                 return None;
             }
             let rate = load.loads.iter().try_fold(0.0, |sum, rank| {
@@ -1125,6 +1183,10 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
         self.select_min_expected_wait(workers, &healthy, info, self.name())
     }
 
+    fn hears_request_complete(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &'static str {
         "least_load"
     }
@@ -1170,21 +1232,25 @@ mod tests {
     use std::collections::HashMap;
 
     use openai_protocol::worker::SchedulerLoadSnapshot;
+    use smg_worker::{
+        identity::basic::WorkerType,
+        load::state::{one_rank_load, one_rank_load_reqs_only, TestFeed},
+        test_support::no_health_check,
+    };
 
     use super::*;
     use crate::{
         policies::test_support::{fed_pair, make_worker},
-        worker::{
-            load::state::{one_rank_load, one_rank_load_reqs_only, TestFeed},
-            test_support::{no_health_check, worker_of},
-            BasicWorkerBuilder, WorkerType,
+        routers::{
+            common::snapshot::test_support::worker_of, grpc::backend_client::BasicWorkerBuilder,
         },
     };
 
     /// The selection's debug line names the worker it selected masked.
     #[test]
-    #[tracing_test::traced_test]
     fn the_selection_line_names_the_worker_masked() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let workers = [
             make_worker("http://user:s3cret@a:8000/v1?token=s3cret"),
             make_worker("http://user:s3cret@b:8000/v1?token=s3cret"),
@@ -1193,10 +1259,10 @@ mod tests {
             .select_worker(&workers, &SelectWorkerInfo::default())
             .expect("one of two healthy workers");
         let host = ["a", "b"][selected];
-        assert!(logs_contain(&format!(
+        assert!(logs.contain(&format!(
             "least_load selected http://***@{host}:8000/v1 (score"
         )));
-        assert!(!logs_contain("s3cret"));
+        assert!(!logs.contain("s3cret"));
     }
 
     /// Invalid or incomplete rank capacity falls back to the fleet input rate.
@@ -1247,7 +1313,7 @@ mod tests {
     #[test]
     fn prefill_fleet_rate_overflow_uses_configured_capacity() {
         let policy = LeastLoadPolicy::with_params(0.15, 1024, 4_000.0);
-        let feed = TestFeed::attached_to(&policy);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let workers: Vec<Arc<dyn Worker>> = ["http://p1:1", "http://p2:2", "http://p3:3"]
             .into_iter()
             .map(|url| {
@@ -1319,7 +1385,7 @@ mod tests {
             (unmeasured, 3_024.0 / 40_000.0, 1),
         ] {
             let policy = LeastLoadPolicy::with_params(0.15, 1024, 1_000.0);
-            let feed = TestFeed::attached_to(&policy);
+            let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
             let workers: Vec<Arc<dyn Worker>> = ["http://p1:1", "http://p2:2"]
                 .into_iter()
                 .map(|url| worker_of(url, WorkerType::Prefill))
@@ -1349,7 +1415,7 @@ mod tests {
     #[test]
     fn prefill_ignores_generation_rate() {
         let policy = LeastLoadPolicy::with_params(0.15, 1024, 4_000.0);
-        let feed = TestFeed::attached_to(&policy);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let workers: Vec<Arc<dyn Worker>> = ["http://prefill:1", "http://missing:2"]
             .into_iter()
             .map(|url| worker_of(url, WorkerType::Prefill))
@@ -1377,7 +1443,7 @@ mod tests {
     #[test]
     fn generation_rate_still_prices_decode_and_regular() {
         let policy = LeastLoadPolicy::new();
-        let feed = TestFeed::attached_to(&policy);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         for role in [WorkerType::Decode, WorkerType::Regular] {
             let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
                 BasicWorkerBuilder::new("http://worker:1")
@@ -1497,7 +1563,7 @@ mod tests {
         // Four idle workers whose reports differ by a KV digit far below the
         // epsilon; an exact-equality tie handed everything to the first.
         let policy = LeastLoadPolicy::new().with_tie_break_seed(7);
-        let feed = TestFeed::attached_to(&policy);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let workers: Vec<Arc<dyn Worker>> = (0..4)
             .map(|i| make_worker(&format!("http://w{i}:8000")))
             .collect();
@@ -1529,7 +1595,7 @@ mod tests {
         let mut seen = [false; 3];
         for _ in 0..150 {
             let policy = LeastLoadPolicy::new();
-            let feed = TestFeed::attached_to(&policy);
+            let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
             let workers: Vec<Arc<dyn Worker>> = urls.iter().map(|u| make_worker(u)).collect();
             let mut loads = HashMap::new();
             for url in urls {
@@ -1563,7 +1629,7 @@ mod tests {
         let mut seen = [0usize; 3];
         for _ in 0..150 {
             let policy = LeastLoadPolicy::new();
-            let feed = TestFeed::attached_to(&policy);
+            let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
             let workers: Vec<Arc<dyn Worker>> = urls.iter().map(|u| make_worker(u)).collect();
             let mut loads = HashMap::new();
             loads.insert(
@@ -1642,7 +1708,7 @@ mod tests {
         // `a` must read as 40 requests of work, not as an idle peer of `b`:
         // every pick goes to `b` until its own credit has grown to the same.
         let policy = LeastLoadPolicy::with_params(0.0, 1024, 2000.0).with_tie_break_seed(1);
-        let feed = TestFeed::attached_to(&policy);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let a = make_worker("http://a:8000");
         let b = make_worker("http://b:8000");
         for _ in 0..40 {
@@ -1674,7 +1740,7 @@ mod tests {
         // running rather than queued, ties with `b` on the estimate, and a
         // third worker that holds nothing wins outright.
         let policy = LeastLoadPolicy::with_params(0.0, 1024, 2000.0);
-        let feed = TestFeed::attached_to(&policy);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let a = make_worker("http://a:8000");
         let b = make_worker("http://b:8000");
         let c = make_worker("http://c:8000");
@@ -1721,7 +1787,7 @@ mod tests {
         // and the six water-fill evenly: the floor steers off the hidden
         // backlogs, not onto a favourite.
         let policy = LeastLoadPolicy::with_params(0.0, 1024, 2000.0);
-        let feed = TestFeed::attached_to(&policy);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let workers: Vec<Arc<dyn Worker>> = (0..8)
             .map(|i| make_worker(&format!("http://w{i}:8000")))
             .collect();
@@ -1753,7 +1819,7 @@ mod tests {
     #[test]
     fn a_report_releases_the_dispatches_made_up_to_its_sample_and_keeps_the_rest() {
         let policy = LeastLoadPolicy::new();
-        let feed = TestFeed::attached_to(&policy);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let workers = vec![make_worker("http://a:8000")];
         let info = SelectWorkerInfo::default();
         let mut loads = HashMap::new();
@@ -1795,14 +1861,56 @@ mod tests {
     fn the_tally_keeps_a_bounded_history_for_a_worker_that_never_reports() {
         let mut dispatch = SincePollDispatch::default();
         let at = Instant::now();
-        for _ in 0..(SINCE_POLL_DISPATCHES_KEPT + 100) {
+        let later = at + std::time::Duration::from_millis(1);
+        let kept = SINCE_POLL_DISPATCHES_KEPT as u64;
+        for _ in 0..kept {
             dispatch.record(at, 7);
         }
+        for _ in 0..100 {
+            dispatch.record(later, 7);
+        }
+        // Past the bound the oldest entry is folded into the one behind it:
+        // the tally counts every dispatch, and a report sampled at the first
+        // instant releases the folded entry and leaves the 100 later ones.
         assert_eq!(dispatch.dispatches.len(), SINCE_POLL_DISPATCHES_KEPT);
-        assert_eq!(dispatch.requests as usize, SINCE_POLL_DISPATCHES_KEPT);
-        assert_eq!(dispatch.tokens as usize, 7 * SINCE_POLL_DISPATCHES_KEPT);
+        assert_eq!(
+            (dispatch.tokens, dispatch.requests),
+            (7 * (kept + 100), kept + 100)
+        );
+        assert_eq!(dispatch.credit_after(Some(at)), (7 * 100, 100, true));
         dispatch.release_through(at);
-        assert_eq!((dispatch.tokens, dispatch.requests), (0, 0));
+        assert_eq!((dispatch.tokens, dispatch.requests), (7 * 100, 100));
+
+        // A worker that takes 10,000 dispatches a report, each report sampled
+        // 9,000 dispatches back: the fold a sample does not reach is sealed
+        // and the next report releases it. The tally settles at 18,190 where
+        // 9,000 dispatches are unreported, and each read asks for the write
+        // phase, the first one for the seal alone.
+        let mut steady = SincePollDispatch::default();
+        let (mut now, mut asked) = (later, Vec::new());
+        for charged in [10_000, 18_191, 18_190, 18_190] {
+            let mut sampled_at = now;
+            for dispatched in 1..=10_000 {
+                now += std::time::Duration::from_nanos(1);
+                steady.record(now, 1);
+                if dispatched == 1_000 {
+                    sampled_at = now;
+                }
+            }
+            asked.push(steady.credit_after(Some(sampled_at)).2);
+            // The read prices what the release leaves, and a report sampled
+            // now leaves nothing: the folds of both entries count in it.
+            assert_eq!(
+                steady.credit_after(Some(sampled_at)),
+                (charged, charged, true)
+            );
+            assert_eq!(steady.credit_after(Some(now)), (0, 0, true));
+            steady.release_through(sampled_at);
+            assert_eq!((steady.tokens, steady.requests), (charged, charged));
+            // Sealed once: a further read of the same report asks for nothing.
+            assert!(!steady.credit_after(Some(sampled_at)).2);
+        }
+        assert_eq!(asked, [true; 4]);
     }
 
     #[test]
@@ -1832,7 +1940,7 @@ mod tests {
         // rate of the CANDIDATES (b's 100 tok/s -> 20.48s > b's 10.04s), not
         // a fleet-wide mean that c's 100k tok/s would dominate (0.04s < b).
         let policy = LeastLoadPolicy::new();
-        let feed = TestFeed::attached_to(&policy);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let a = make_worker("http://a:8000");
         for _ in 0..2 {
             a.increment_load();
@@ -2074,7 +2182,7 @@ mod tests {
         // live in-flight. Scoring b on raw count (5) would wrongly beat a's 40s;
         // scoring it as drain time (5 * p̄ / nominal ≈ 51s) keeps the lighter a.
         let policy = LeastLoadPolicy::new(); // p̄ = 1024
-        let feed = TestFeed::attached_to(&policy);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let a = make_worker("http://a:8000");
         let b = make_worker("http://b:8000");
         for _ in 0..5 {
@@ -2591,7 +2699,7 @@ mod tests {
             3, 7, 4, 0, 0, 0, 0, 8, 2, 6, 8, 2, 6, 0, 2,
         ];
         let policy = LeastLoadPolicy::with_params(0.15, 1024, 2_000.0).with_tie_break_seed(11);
-        let feed = TestFeed::attached_to(&policy);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let workers: Vec<Arc<dyn Worker>> = (0..WORKERS)
             .map(|i| {
                 let role = if i == PREFILL {
@@ -2665,7 +2773,7 @@ mod tests {
     #[test]
     fn a_decision_releases_what_its_reports_reflect_and_a_read_does_not() {
         let policy = LeastLoadPolicy::new();
-        let feed = TestFeed::attached_to(&policy);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let workers = vec![make_worker("http://a:8000"), make_worker("http://b:8000")];
         let info = SelectWorkerInfo::default();
         let mut loads = HashMap::new();
@@ -2716,7 +2824,7 @@ mod tests {
 
     fn threads_land_their_credit(fleet: usize) {
         let policy = Arc::new(LeastLoadPolicy::new());
-        let feed = TestFeed::attached_to(policy.as_ref());
+        let feed = TestFeed::attached_to(|rx| policy.as_ref().set_load_receiver(rx));
         let workers: Arc<Vec<Arc<dyn Worker>>> = Arc::new(
             (0..fleet)
                 .map(|i| make_worker(&format!("http://w{i}:8000")))
@@ -2759,7 +2867,7 @@ mod tests {
         assert_eq!(HELD_GUARD_CANDIDATES, 7);
         let decide_twice = |candidates: usize| {
             let policy = LeastLoadPolicy::new();
-            let feed = TestFeed::attached_to(&policy);
+            let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
             let workers: Vec<Arc<dyn Worker>> = (0..9)
                 .map(|i| make_worker(&format!("http://w{i}:8000")))
                 .collect();

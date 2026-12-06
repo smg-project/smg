@@ -25,7 +25,7 @@ pub(super) const AUDIO_PAD_TOKEN: &str = "<|audio_pad|>";
 pub(super) struct Qwen3OmniSpec;
 
 impl Qwen3OmniSpec {
-    fn token_id(metadata: &ModelMetadata, field: &str) -> RegistryResult<TokenId> {
+    pub(super) fn token_id(metadata: &ModelMetadata, field: &str) -> RegistryResult<TokenId> {
         metadata
             .config_u32(&["thinker_config", field])
             .or_else(|| metadata.config_u32(&[field]))
@@ -35,7 +35,11 @@ impl Qwen3OmniSpec {
             })
     }
 
-    fn token(metadata: &ModelMetadata, field: &str, fallback: &str) -> RegistryResult<String> {
+    pub(super) fn token(
+        metadata: &ModelMetadata,
+        field: &str,
+        fallback: &str,
+    ) -> RegistryResult<String> {
         let token_id = Self::token_id(metadata, field)?;
         if let Some(token) = metadata.tokenizer.id_to_token(token_id as u32) {
             return Ok(token);
@@ -44,7 +48,7 @@ impl Qwen3OmniSpec {
         Ok(fallback.to_string())
     }
 
-    fn replacements(
+    pub(super) fn replacements(
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
         modality: Modality,
@@ -103,10 +107,7 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
             Modality::Image => Self::token(metadata, "image_token_id", IMAGE_PAD_TOKEN),
             Modality::Video => Self::token(metadata, "video_token_id", VIDEO_PAD_TOKEN),
             Modality::Audio => Self::token(metadata, "audio_token_id", AUDIO_PAD_TOKEN),
-            Modality::ImageEmbeds => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            Modality::ImageEmbeds => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -119,10 +120,7 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
             Modality::Image => Self::token_id(metadata, "image_token_id"),
             Modality::Video => Self::token_id(metadata, "video_token_id"),
             Modality::Audio => Self::token_id(metadata, "audio_token_id"),
-            Modality::ImageEmbeds => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            Modality::ImageEmbeds => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -166,13 +164,19 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            Modality::Image | Modality::Video => Ok(Box::new(
-                Qwen3OmniVisionProcessor::from_config_for(preprocessor_config, modality),
-            )),
-            _ => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            Modality::Image | Modality::Video => {
+                let processor =
+                    Qwen3OmniVisionProcessor::from_config_for(preprocessor_config, modality);
+                processor.validate().map_err(|error| {
+                    ModelRegistryError::InvalidPreprocessorConfig {
+                        spec: self.name(),
+                        modality,
+                        reason: error.to_string(),
+                    }
+                })?;
+                Ok(Box::new(processor))
+            }
+            _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -232,10 +236,7 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
                 "audio_token_id",
                 AUDIO_PAD_TOKEN,
             ),
-            Modality::ImageEmbeds => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            Modality::ImageEmbeds => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 

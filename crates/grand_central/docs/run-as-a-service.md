@@ -1,0 +1,260 @@
+# Run Grand Central as a service
+
+This page is for an operator with several gateways who wants one place to decide for all of them.
+In *remote mode*, each gateway asks a standalone program, the *controller*, which worker gets each request.
+The controller is the `smg-grand-central` binary.
+It keeps the worker list, the policy spec and one set of request counts for all the gateways.
+For one gateway by itself, run Grand Central in the gateway's own process: see [Run Grand Central inside the gateway](run-in-the-gateway.md).
+
+[Run the service](service.md) is the reference behind this page: it lists every flag and every call.
+[The glossary](glossary.md#as-a-service) explains the terms.
+
+## What remote mode looks like
+
+Take two gateways and one controller.
+A request reaches the first gateway:
+
+| Step | Who | What happens |
+|---|---|---|
+| 1 | Gateway | Asks the controller for a worker, and waits 5 ms for the answer. |
+| 2 | Controller | Runs the policy spec over its worker list, and answers with a worker. |
+| 3 | Gateway | Sends the request to that worker itself. |
+| 4 | Gateway | Tells the controller when the request went out and how it ended. |
+
+Both gateways follow one worker list, and the controller counts the requests it decides for both.
+
+With no answer in time, the gateway decides by itself, over the worker list it got from the controller.
+A copy of Grand Central runs inside each gateway for that: this page calls it the gateway's own *engine*.
+So when the controller is slow or unreachable, a gateway that has a worker list still serves its requests.
+One kind of request is an exception: a request that the spec holds in a queue.
+[Holds under the controller](#holds-under-the-controller) says how such a request waits.
+
+## 1. Build and start the controller
+
+Build it from a checkout, with `protoc` installed, the Protocol Buffers compiler:
+
+```sh
+cargo build --release --locked -p smg-grand-central --features controller,discovery
+```
+
+Without the `controller` feature, cargo builds no binary.
+The `discovery` feature lets the controller find workers by itself, and turns `controller` on.
+
+Save a policy spec as `policy.yaml`: [Write a policy spec](write-a-spec.md) shows how.
+Then start the controller with that file and its four listeners:
+
+```sh
+target/release/smg-grand-central --controller-id controller-0 --spec-file policy.yaml \
+  --gateway-listen 127.0.0.1:30100 --control-listen 127.0.0.1:30101 \
+  --replication-listen 127.0.0.1:30102 --admin-listen 127.0.0.1:30103 \
+  --identity-as-told gateway,control
+```
+
+| Listener | Default | Who uses it |
+|---|---|---|
+| `--gateway-listen` | `0.0.0.0:30100` | Gateways: their connections, their requests for a worker, and the worker list. |
+| `--control-listen` | `0.0.0.0:30101` | Operators: worker registration and the spec's calls. |
+| `--replication-listen` | `0.0.0.0:30102` | Standby controllers, which copy the leader's state. |
+| `--admin-listen` | `0.0.0.0:30103` | Health probes and `/metrics`, over HTTP. |
+
+`--identity-as-told` lists the listeners that accept the name a caller gives, with no check.
+Use it on a loopback address, or behind a proxy or service mesh that checks callers first.
+A listener that is not listed refuses each call that needs a caller's name.
+A gateway presents no certificate, so list the gateway listener for your gateways.
+
+Each start needs exactly one source of the spec: `--spec-file` or `--spec-store`.
+On Kubernetes, [the deployment chart](../../../deploy/helm/smg/README.md#grand-central) can deploy the controller, and its value `router.grandCentralAddress` puts the chart's gateway under one.
+
+## 2. Give the controller its workers
+
+The controller keeps the worker list.
+A gateway under it does not register, discover or health-check workers.
+There are two ways to fill the list:
+
+- Let the controller discover the workers: start it with `--discovery-provider` set to `kubernetes`, `file`, `slurm` or `consul`.
+  [Worker discovery](service.md#worker-discovery) lists each provider's flags.
+- Register each worker: call `RegisterWorker` on the control listener.
+  No command-line client is included, so use a gRPC client of your own with [the controller's contract](../contracts/grand_central.proto).
+  [The controller's wire test](../tests/controller_cases/decisions.rs) shows the call in Rust.
+
+A controller that starts again has none of the workers it had before.
+Its discovery registers each worker again.
+A worker that a call registered is gone until a caller registers it again.
+
+A gateway that was connected before the restart keeps the worker list it had.
+It decides its requests by itself until the controller's new list has settled.
+In the first moments after the restart, the controller can refuse a request for which it has no worker yet.
+
+The list has settled once workers have registered again, none still waits for its health checks, and nothing has changed for 5 seconds.
+A worker that discovery registered waits for none: it is ready when its registration ends.
+A worker that a call registered waits for two passed checks, about a minute by default.
+After 120 seconds the list counts as settled in any case.
+
+## 3. Point a gateway at the controller
+
+Add two flags to each gateway's start line:
+
+```text
+--grand-central on --grand-central-address 127.0.0.1:30100
+```
+
+The address is the controller's gateway listener, as `HOST:PORT`.
+The gateway then follows the controller's worker list, and runs the spec that the controller sends it.
+Until the first spec arrives, it runs [the spec that its own routing flags amount to](run-in-the-gateway.md#what-your-flags-already-mean).
+The start waits for no worker list: the gateway keeps dialing the controller for as long as it runs.
+
+The gateway refuses to start with the address in these cases, among others:
+
+- without `--grand-central on`;
+- on a system other than Linux or macOS;
+- together with the gateway's own worker URLs: `--worker-urls`, `--encode`, `--prefill` or `--decode`;
+- together with `--service-discovery` or `--discovery-provider`.
+
+What else changes on the gateway:
+
+- Adding, changing or removing a worker at the gateway answers 409 `WORKER_CONTROLLER_OWNED`: do it at the controller.
+- `/loads` and `/get_loads` answer 409 `LOADS_CONTROLLER_OWNED`: the gateway polls no worker's load.
+- `/readiness` answers 503 until the controller's first worker list has arrived.
+- The gateway's health check, load and overload settings apply to no worker of the list.
+  The controller probes and polls those workers.
+- The gateway's circuit breaker still applies to each worker of the list.
+  When the controller answers with a worker that this breaker refuses, the gateway skips that worker.
+  Where another worker can serve, it tells the controller, which stops giving it that worker while the breaker stays open.
+- The gateway gives the controller a name: the value of `HOSTNAME`, a dash and its listen port.
+  With no `HOSTNAME` it makes up a random name.
+  It logs the name once at its start.
+  Two gateways with one name keep ending each other's connection to the controller.
+
+By default the gateway connects to the controller without TLS.
+With `--grand-central-ca-cert-path PATH` it uses TLS: it trusts only that root certificate, and checks the controller's certificate against the address's host.
+Start the controller with `--tls-cert` and `--tls-key` in that case.
+List the gateway listener in the controller's `--identity-as-told` in both cases.
+
+## 4. What the gateway still decides by itself
+
+The gateway asks the controller for the worker of a single request, and for the workers of a request that several workers serve together.
+A *pair* is such a request: one worker reads the prompt (prefill) and another writes the answer (decode).
+[Prefill-decode and encode](prefill-decode-and-encode.md) explains pairs.
+The gateway waits 5 ms for each answer, and no option changes that wait.
+It decides a request by itself, under the spec it runs, in these cases:
+
+| Case | What the gateway does |
+|---|---|
+| It has no connection to the controller | Its own engine decides, over the worker list it has. |
+| No answer comes in time | Its own engine decides. |
+| The answer gives workers, and the gateway can send to none of them | Its own engine decides. |
+| The controller answers `Busy`: it decided nothing | Its own engine decides. |
+
+A refusal by the controller is the request's answer: the gateway refuses the request too, and decides nothing by itself.
+
+A request that the spec holds in a queue is the exception, to the wait and to the table.
+[Holds under the controller](#holds-under-the-controller) describes it.
+For a few kinds of request the gateway never asks the controller.
+[A gateway that calls the service](service.md#a-gateway-that-calls-the-service) lists them, route by route.
+
+## 5. Change the spec
+
+A controller reads its spec from one of two sources:
+
+| Source | How you change the spec | What else |
+|---|---|---|
+| `--spec-file PATH` | Edit the file: the controller looks at it every second. | A changed file that is not valid is rejected, and the running spec stays. |
+| `--spec-store DIR` | Call `ApplyPolicySpec` on the control listener. | The store keeps the last 8 specs, and `RollbackPolicySpec` runs one of them again. |
+
+A spec store with nothing in it starts too.
+Until the first `ApplyPolicySpec` call the controller decides no request: it answers `Busy`, and each gateway decides by itself.
+A spec store serves one controller only: the start refuses it together with `--lease-file` or `--lease-name`.
+[Updating a spec](guarantees.md#updating-a-spec) describes the calls and their modes.
+
+The controller sends its running spec to each gateway that follows it.
+A gateway checks that spec with the validator and the stages it checks its own spec with at its start.
+Two rules of the start do not apply to it: the refusal of a profile under `audit/`, and the gateway's rule on the spec's `overload` blocks.
+A spec that passes takes effect on the gateway's own engine.
+A spec that fails changes nothing there: the gateway keeps the spec it ran, and the controller receives the refusal.
+
+## 6. Run more than one controller
+
+Several controllers can run as replicas: one of them leads and decides, and the others are standbys.
+They elect the leader over a *lease*, a lock that one replica holds at a time.
+With no lease flag a controller runs alone and leads itself.
+
+| Flag | What it does |
+|---|---|
+| `--lease-file` | Elects a leader over a file, for the replicas on one host. |
+| `--lease-name` | Elects a leader over a Kubernetes `Lease`. It needs the `kubernetes` feature. |
+| `--advertise-address` | This replica's address as others dial it. A lease flag needs it when the gateway listener listens on every address, as `0.0.0.0` does. |
+
+A standby copies its leader's worker list only under two conditions.
+`--identity-as-told` lists `replication`, and the controllers start without `--tls-cert`.
+Nothing is checked on that listener then, so let only the replicas reach its port.
+Otherwise a standby that takes over starts with no worker.
+Give every replica the same spec file: a standby that copies its leader runs the leader's spec, and any replica applies its own file once it leads.
+
+## 7. Watch it
+
+The admin listener serves `/liveness`, `/health`, `/readiness`, `/version` and `/metrics`.
+`/readiness` answers 200 for a leader and for a ready standby, and 503 otherwise.
+[Watch it](watch-it.md) lists the controller's series and what to alert on.
+
+To read why a request went to a worker, ask the program that decided it:
+
+- The controller's `Explain` call, on the control listener, reads a decision that the controller kept.
+  The call needs the gateway's name and the request's id.
+- The gateway's `/policy/explain/{id}` reads only the decisions of the gateway's own engine.
+  For a request with no decision there it answers 404, and under a controller that answer ends with the gateway's name.
+
+Each of the two keeps decisions only under a spec that sets `explain.sample`: under `sample: N` it keeps one decision in every N.
+[Under a controller](watch-it.md#under-a-controller) has the details of both.
+
+## Rate limits under the controller
+
+A policy spec can set *rate limits*: budgets of requests or tokens a minute, for each caller or for all callers together.
+They work in remote mode.
+The controller keeps one count for all its gateways together, and charges each request that it decides.
+A gateway's own engine charges the requests that the gateway decides by itself.
+A budget for one kind of token does not work there yet: the controller refuses a spec that sets one in an admission that is on.
+
+The spec's `share` is the part of each budget that one gateway may hand out by itself.
+The controller ignores `share`: its budget is the limit's full amount.
+So set `share` to one over the number of gateways.
+A caller can then spend at most two budgets, the controller's and the gateways' together, or three in the minute of a leader's change: the new leader's counters start full.
+A request can be charged twice, at the controller and at its gateway, when its answer came late or went unused.
+
+[Several gateways](rate-limit-tenants.md#several-gateways) has the rules next to a worked spec, and [the rate limit](rate-limit.md) is the design.
+
+## Holds under the controller
+
+A policy spec can also *hold* low-priority requests in a queue while the workers are busy.
+An admission of the spec in the mode `enforce` does that: [Admissions](policy-spec.md#admissions) has its fields.
+Holds work in remote mode.
+The controller keeps one queue for all its gateways together, and judges the workers' load once for all of them.
+
+A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) cannot hold requests for a spec: that scheduler is the gateway's own queue by priority.
+It refuses a spec with an admission in `enforce`, at its start and when the controller sends one.
+
+- A held request waits at its gateway with a *ticket* from the controller: its place in the queue.
+  When the ticket's turn comes, the gateway asks the controller again, with the ticket.
+- This time the gateway waits for the answer as long as the ticket still has time, not 5 ms.
+  With no answer the request keeps its ticket, and the gateway asks again.
+- When its first question gets no answer, the gateway does not decide by itself a request in a priority class that its own spec holds.
+  It holds the request on its own ticket, which keeps a question still out: it waits for that answer, and asks again where none is.
+- A gateway holds at most one request fewer than its limit on requests in flight (`--max-concurrent-requests`).
+  A request over that count gets a 429 `policy_hold_full` at once, with the header `Retry-After: 1`.
+- A gateway's admission metrics count a request held on the gateway's own ticket as `held`.
+  The controller counts that request once for each question it is sent.
+  [Admissions](metrics.md#admissions) lists the series.
+
+[Under a controller](admission.md#under-a-controller) is the full design, with what a change of leader does to a held request.
+
+## What remote mode cannot do yet
+
+| What | Today |
+|---|---|
+| Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
+| Count a response's tokens in a rate limit | The controller charges a request its prompt alone. A gateway also counts the answer's tokens where its route reports them, but only for a request that it decides by itself. |
+| Limit one kind of token | The controller refuses a spec that sets such a budget in an admission that is on. A gateway that runs with no controller keeps one. |
+| Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
+| Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
+| Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
+| Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
+| Size a held request by the tokens its worker still has to compute | A controller refuses a spec whose pressure line reads `sent.uncached_tokens`. |

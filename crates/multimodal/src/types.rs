@@ -15,7 +15,7 @@ use crate::{
     audio::DecodedAudio,
     buffer_pool,
     error::MediaConnectorError,
-    media::{apply_transparency, decode_image_bytes},
+    media::{apply_transparency, decode_frame_bytes},
     minimax_resize::resize_image,
     vision::{execution, transforms::resize_bicubic_pil},
 };
@@ -49,6 +49,22 @@ pub enum ImageDetail {
     Auto,
     Low,
     High,
+}
+
+impl ImageDetail {
+    /// Parse an OpenAI or MiniMax detail string (`auto`, `default`, `low`, or `high`)
+    /// case-insensitively, mapping `"default"` to [`ImageDetail::Auto`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default") {
+            Some(Self::Auto)
+        } else if raw.eq_ignore_ascii_case("low") {
+            Some(Self::Low)
+        } else if raw.eq_ignore_ascii_case("high") {
+            Some(Self::High)
+        } else {
+            None
+        }
+    }
 }
 
 /// A normalized content part understood by the tracker.
@@ -120,6 +136,9 @@ pub enum MediaContentPart {
     VideoUrl {
         /// The URL or `data:` URL, shared with the request that carries it.
         url: Arc<String>,
+        /// Optional per-clip detail hint (`auto`/`default`, `low`, or `high`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ImageDetail>,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
         /// MiniMax-M3 extension: frames per second to sample at.
@@ -184,7 +203,8 @@ pub enum TransparencyPolicy {
     KeepAlpha,
     /// Composite over opaque white with the integer paste-through-mask blend
     /// `(src * a + 255 * (255 - a) + 127) / 255`; a truecolour PNG with a
-    /// `tRNS` colour key keeps its stored colour, as that loader keeps it.
+    /// `tRNS` colour key is composited too, as that loader does, except at
+    /// 16 bits a sample, where it keeps its stored colour.
     CompositeOverWhite,
     /// Drop the alpha channel and keep every pixel's stored colour (Pillow's
     /// `convert("RGB")`): a fully transparent pixel reads as its stored
@@ -228,6 +248,9 @@ pub struct ImageFrame {
     /// Decode directly to the M3 source-policy dimensions in `size`.
     minimax_resize: bool,
     minimax_sglang_resize: bool,
+    /// The orientation tag the header read found, for the decode to apply
+    /// without a second parse of the header.
+    pub(crate) header_orientation: Option<image::metadata::Orientation>,
 }
 
 /// Decoded audio payload captured by the media connector.
@@ -317,7 +340,7 @@ impl DecodedRgbVideo {
             .collect()
     }
 
-    pub fn to_dynamic_images(&self) -> Result<Vec<DynamicImage>, String> {
+    pub(crate) fn to_dynamic_images(&self) -> Result<Vec<DynamicImage>, String> {
         let mut images = Vec::with_capacity(self.frames.len());
         for frame in &self.frames {
             let end = frame
@@ -379,7 +402,7 @@ impl VideoClip {
         Self::new_rgb_with_sample_fps(rgb_video, raw_bytes, source, hash, 2.0)
     }
 
-    pub fn new_rgb_with_sample_fps(
+    pub(crate) fn new_rgb_with_sample_fps(
         rgb_video: DecodedRgbVideo,
         raw_bytes: bytes::Bytes,
         source: VideoSource,
@@ -440,14 +463,6 @@ impl VideoClip {
             .ok_or_else(|| "video clip has no decoded frames".to_string())?
             .to_dynamic_images()
             .map(Cow::Owned)
-    }
-
-    pub fn raw_bytes(&self) -> &[u8] {
-        &self.raw_bytes
-    }
-
-    pub fn source(&self) -> &VideoSource {
-        &self.source
     }
 }
 
@@ -511,6 +526,7 @@ impl ImageFrame {
             from_pixels: true,
             minimax_resize: false,
             minimax_sglang_resize: false,
+            header_orientation: None,
         }
     }
 
@@ -536,7 +552,17 @@ impl ImageFrame {
             from_pixels: false,
             minimax_resize: false,
             minimax_sglang_resize: false,
+            header_orientation: None,
         }
+    }
+
+    /// Hand the decode the orientation tag the header read found.
+    pub(crate) fn with_header_orientation(
+        mut self,
+        orientation: Option<image::metadata::Orientation>,
+    ) -> Self {
+        self.header_orientation = orientation;
+        self
     }
 
     /// Mark an encoded frame for one direct resize to its planned dimensions.
@@ -555,13 +581,18 @@ impl ImageFrame {
     /// not vouch for fails here, as the caller's input.
     pub fn image(&self) -> Result<&DynamicImage, MediaConnectorError> {
         self.decoded.get_or_try_init(|| {
-            let image = decode_image_bytes(
+            let image = decode_frame_bytes(
                 &self.raw_bytes,
                 self.max_long_side_pixel,
                 self.transparency(),
+                self.header_orientation,
             )?;
             Ok(if self.minimax_sglang_resize {
-                resize_bicubic_pil(&image, self.size.width, self.size.height)
+                let resized = resize_bicubic_pil(&image, self.size.width, self.size.height);
+                // The cell holds the resized image, so the frame's drop would
+                // not return the decoder's buffer.
+                buffer_pool::recycle_image(image);
+                resized
             } else if self.minimax_resize {
                 resize_image(image, self.size.width, self.size.height)
             } else {
@@ -597,21 +628,38 @@ impl ImageFrame {
             if self.from_pixels {
                 // The cell is empty after `take`, so this first `set` holds.
                 let _ = self.decoded.set(apply_transparency(pixels, &[], policy));
+            } else {
+                // The decode under `policy` takes this buffer back.
+                buffer_pool::recycle_image(pixels);
             }
         }
         self
     }
-    /// Decode the pixels of every frame that is still encoded, in parallel on
-    /// the preprocessing pool (inline under `Parallelism::Inline`), instead of
-    /// one photo after another on the calling thread. [`image`](Self::image)
-    /// is a lookup for each of them afterwards.
+    /// Decode the pixels of every frame that is still encoded: in parallel on
+    /// the preprocessing pool, and one photo after another on the calling
+    /// thread where the pool's queue is long enough that the caller is done
+    /// sooner (and under `Parallelism::Inline`), so a call does not queue
+    /// its photos behind many other calls' while its own thread waits.
+    /// [`image`](Self::image) is a lookup for each of them afterwards.
     pub fn decode_all(frames: &[Arc<Self>]) -> Result<(), MediaConnectorError> {
         let pending = Self::undecoded(frames);
-        if pending.len() < 2 {
-            return pending
-                .into_iter()
-                .try_for_each(|frame| frame.image().map(|_| ()));
-        }
+        // A photo is one whole task: its decoded size is not known before
+        // it runs, so the photos count and no size does.
+        let counted = (pending.len() >= 2)
+            .then(|| execution::pool_takes(pending.len()))
+            .flatten();
+        // Counted as asked of the pool until this call ends, fails or unwinds.
+        let Some(_counted) = counted else {
+            // Every photo is tried, as on the pool, and the first failure in
+            // their order is the answer.
+            let mut first = None;
+            for frame in pending {
+                if let Err(error) = frame.image() {
+                    first.get_or_insert(error);
+                }
+            }
+            return first.map_or(Ok(()), Err);
+        };
         let failures: Vec<OnceLock<MediaConnectorError>> =
             pending.iter().map(|_| OnceLock::new()).collect();
         execution::scope(|spawner| {
@@ -717,7 +765,7 @@ impl EncoderFieldLayouts {
     ///
     /// Existing vision specs use `pixel_values` for the primary encoder input.
     /// New specs should construct [`Self`] directly instead.
-    pub fn from_legacy_fields(mut fields: HashMap<String, FieldLayout>) -> Self {
+    pub(crate) fn from_legacy_fields(mut fields: HashMap<String, FieldLayout>) -> Self {
         let encoder_input = fields
             .remove("pixel_values")
             .unwrap_or(FieldLayout::Batched);
@@ -773,7 +821,7 @@ pub struct PromptReplacement {
 }
 
 impl PromptReplacement {
-    pub fn repeated(
+    pub(crate) fn repeated(
         modality: Modality,
         placeholder_token: &str,
         token_id: TokenId,
@@ -831,7 +879,7 @@ impl PromptReplacement {
     /// placeholder and should be included in its reported range. See
     /// [`Self::structural_prefix`].
     #[must_use]
-    pub fn with_structural_prefix(mut self, n: usize) -> Self {
+    pub(crate) fn with_structural_prefix(mut self, n: usize) -> Self {
         self.structural_prefix = n;
         self
     }
@@ -1066,10 +1114,11 @@ mod tests {
                         for _ in 0..2 {
                             waiting_rx.recv().expect("pool waiter ready");
                         }
-                        decode_image_bytes(
+                        decode_frame_bytes(
                             &frame.raw_bytes,
                             frame.max_long_side_pixel,
                             frame.transparency(),
+                            frame.header_orientation,
                         )
                     })
                     .expect("decode and cap")
@@ -1241,6 +1290,187 @@ mod tests {
         assert!(ImageFrame::decode_all(&frames).is_err());
         assert!(good.image().is_ok());
     }
+
+    /// An encoded frame whose bytes decode to no image.
+    fn undecodable(bytes: &'static [u8]) -> Arc<ImageFrame> {
+        Arc::new(ImageFrame::encoded(
+            bytes::Bytes::from_static(bytes),
+            ImageDetail::Auto,
+            ImageSource::InlineBytes,
+            String::new(),
+            ImageSize::new(1, 1),
+            None,
+        ))
+    }
+
+    /// Two undecoded photos, one of them not an image, and what a call of
+    /// `decode_all` over them did: how many scopes its thread entered, its
+    /// answer, and whether it decoded the good photo.
+    fn decode_two_counted() -> (usize, bool, bool) {
+        let bad = undecodable(b"not an image");
+        let good = Arc::new(encoded_fixture());
+        let before = execution::scopes_entered();
+        let failed = ImageFrame::decode_all(&[bad, Arc::clone(&good)]).is_err();
+        let entered = execution::scopes_entered() - before;
+        (entered, failed, good.decoded.get().is_some())
+    }
+
+    /// Run `call` while `holds` tasks that wait for a word are counted busy
+    /// on a pool of `threads`: `call` starts once every hold a thread can
+    /// take has begun, and the holds are released before this returns, so a
+    /// failed assertion behind it leaves none. A hold that does not begin,
+    /// or that gives up before `call` has returned, fails the case: `call`
+    /// then did not run on the pool it was promised.
+    fn while_the_pool_holds<R>(threads: usize, holds: usize, call: impl FnOnce() -> R) -> R {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Mutex,
+        };
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (started, running) = mpsc::channel::<()>();
+        let gave_up = AtomicBool::new(false);
+        std::thread::scope(|holder| {
+            holder.spawn(|| {
+                execution::scope(|spawner| {
+                    for _ in 0..holds {
+                        spawner.spawn(|_| {
+                            let _ = started.send(());
+                            // Bounded: a pool that could not be built runs
+                            // its tasks here, where no release reaches them.
+                            let word = held.lock().expect("receiver").recv_timeout(HOLD);
+                            if matches!(word, Err(mpsc::RecvTimeoutError::Timeout)) {
+                                gave_up.store(true, Ordering::Relaxed);
+                            }
+                        });
+                    }
+                });
+            });
+            // The pool's own thread runs a hold only once all are spawned,
+            // so these words say that every hold is counted as well.
+            for _ in 0..holds.min(threads) {
+                let begun = running.recv_timeout(GIVE_UP);
+                assert!(begun.is_ok(), "a hold did not begin on the pool");
+            }
+            let result = call();
+            let held_throughout = !gave_up.load(Ordering::Relaxed);
+            for _ in 0..holds {
+                let _ = release.send(());
+            }
+            drop(release);
+            assert!(
+                held_throughout,
+                "a hold gave up while the call ran: the pool was not held throughout"
+            );
+            result
+        })
+    }
+
+    /// How long a case of `decode_all` retries or waits before it gives up:
+    /// a bound that only ends a hang, wide enough for a loaded machine, and
+    /// never what a case asserts.
+    const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// How long a hold of `while_the_pool_holds` waits for its word before
+    /// it gives up: well beyond the `GIVE_UP` a case retries for, so that a
+    /// hold ends by its word. One that gives up while its call still runs
+    /// fails the case.
+    const HOLD: std::time::Duration = GIVE_UP.saturating_mul(4);
+
+    #[test]
+    fn decode_all_keeps_its_photos_on_its_caller_behind_a_long_queue() {
+        use std::time::Instant;
+        let _serial = execution::POOL_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let execution::Parallelism::Pool(threads) = execution::parallelism() else {
+            return;
+        };
+        let threads = threads.get();
+        // All but one of the pool's threads are held and nothing waits: the
+        // pool takes the two photos. Other tests of the binary spawn on the
+        // pool for an instant, so the call is repeated until one finds the
+        // queue that short.
+        let on_the_pool = while_the_pool_holds(threads, threads - 1, || {
+            let deadline = Instant::now() + GIVE_UP;
+            std::iter::from_fn(|| (Instant::now() < deadline).then(decode_two_counted))
+                .find(|(entered, ..)| *entered == 1)
+        });
+        assert_eq!(
+            on_the_pool,
+            Some((1, true, true)),
+            "a pool with one thread free and no queue decodes the photos of a call"
+        );
+
+        // One whole task short of two for each of the pool's threads is
+        // asked ahead: the pool still takes the two photos of a call.
+        let short = execution::whole_tasks_ahead(2 * threads - 1);
+        let deadline = Instant::now() + GIVE_UP;
+        let behind_a_short_queue =
+            std::iter::from_fn(|| (Instant::now() < deadline).then(decode_two_counted))
+                .find(|(entered, ..)| *entered == 1);
+        drop(short);
+        assert_eq!(
+            behind_a_short_queue,
+            Some((1, true, true)),
+            "a queue one whole task short of the caller's own time leaves the photos to the pool"
+        );
+
+        // Two whole tasks for each of the pool's threads are asked ahead:
+        // that queue is as long as the two decodes of a call on its caller.
+        let long = execution::whole_tasks_ahead(2 * threads);
+        let on_the_caller = decode_two_counted();
+        drop(long);
+        assert_eq!(
+            on_the_caller,
+            (0, true, true),
+            "a call behind a long queue enters no scope: its photos decode on its caller, \
+             each of them tried and the first failure reported"
+        );
+    }
+
+    #[test]
+    fn decode_all_reports_the_first_of_two_different_failures() {
+        use std::time::{Duration, Instant};
+        let _serial = execution::POOL_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = execution::whole_tasks_counted();
+        // Two photos that fail in different ways: the answer of a call over
+        // them, and the failure of the first alone.
+        let answered = || {
+            let first = undecodable(b"not an image");
+            let second = undecodable(b"\x89PNG\r\n\x1a\nnot a picture");
+            let first_alone = first.image().expect_err("no image").to_string();
+            let second_alone = second.image().expect_err("no image").to_string();
+            assert_ne!(first_alone, second_alone, "the photos fail the same way");
+            let answer = ImageFrame::decode_all(&[first, second])
+                .expect_err("neither photo decodes")
+                .to_string();
+            (answer, first_alone)
+        };
+        let (answer, first_alone) = answered();
+        assert_eq!(answer, first_alone, "a call reports its first failure");
+        if let execution::Parallelism::Pool(threads) = execution::parallelism() {
+            let long = execution::whole_tasks_ahead(2 * threads.get());
+            let (answer, first_alone) = answered();
+            drop(long);
+            assert_eq!(
+                answer, first_alone,
+                "a call behind a long queue reports its first failure"
+            );
+        }
+        // A call that failed left nothing counted. Other tests' calls stand
+        // in the count for an instant, so it is read until it is back.
+        let deadline = Instant::now() + GIVE_UP;
+        while execution::whole_tasks_counted() > before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            execution::whole_tasks_counted() <= before,
+            "a failed call left its photos counted as asked of the pool"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1269,6 +1499,69 @@ mod buffer_pool_tests {
             assert_eq!(MINE.held(), 4 << 20);
             let again = buffer_pool::take(1024 * 768 * 3);
             assert_eq!(again.as_ptr(), address);
+        });
+    }
+
+    /// An encoded frame of a 320x320 PNG, whose decode is the pool's 512 KiB
+    /// class with or without an alpha channel, planned at `side` pixels.
+    fn square_png_frame(alpha: bool, side: u32) -> ImageFrame {
+        let square = if alpha {
+            DynamicImage::ImageRgba8(image::RgbaImage::from_fn(320, 320, |x, y| {
+                image::Rgba([x as u8, y as u8, (x ^ y) as u8, (x + y) as u8])
+            }))
+        } else {
+            DynamicImage::ImageRgb8(RgbImage::from_fn(320, 320, |x, y| {
+                image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+            }))
+        };
+        let mut png = Vec::new();
+        square
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode");
+        ImageFrame::encoded(
+            png.into(),
+            ImageDetail::Auto,
+            ImageSource::InlineBytes,
+            String::new(),
+            ImageSize::new(side, side),
+            None,
+        )
+    }
+
+    /// A frame resized at its decode holds the resized image, so the
+    /// decoder's buffer is back in the pool once the pixels are asked for,
+    /// under either resize.
+    #[test]
+    fn a_frame_resized_at_its_decode_returns_the_decoders_buffer() {
+        static MINE: BufferPool = BufferPool::new();
+        buffer_pool::with_pool(&MINE, || {
+            let direct = square_png_frame(false, 160).with_minimax_resize();
+            assert_eq!(direct.image().expect("decoded").width(), 160);
+            assert_eq!(MINE.held(), 512 << 10);
+            let exact = square_png_frame(false, 160).with_minimax_sglang_resize(true);
+            assert_eq!(exact.image().expect("decoded").width(), 160);
+            assert_eq!(MINE.held(), 512 << 10);
+        });
+    }
+
+    /// A decoded frame given another policy drops its pixels for the next
+    /// decode: their buffer goes back to the pool, and that decode takes it.
+    #[test]
+    fn a_decode_dropped_for_another_policy_returns_the_decoders_buffer() {
+        static MINE: BufferPool = BufferPool::new();
+        buffer_pool::with_pool(&MINE, || {
+            let frame = square_png_frame(true, 320);
+            let address = frame.image().expect("decoded").as_bytes().as_ptr();
+            assert_eq!(MINE.held(), 0);
+            let frame = frame.with_transparency(TransparencyPolicy::KeepAlpha);
+            assert_eq!(MINE.held(), 0, "the same policy keeps the decode");
+            let frame = frame.with_transparency(TransparencyPolicy::DropAlpha);
+            assert_eq!(MINE.held(), 512 << 10);
+            let again = buffer_pool::take(320 * 320 * 4);
+            assert_eq!(again.as_ptr(), address);
+            buffer_pool::recycle(again);
+            assert!(!frame.image().expect("decoded").color().has_alpha());
+            assert_eq!(MINE.held(), 512 << 10);
         });
     }
 }

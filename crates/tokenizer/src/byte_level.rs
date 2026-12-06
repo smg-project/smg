@@ -13,19 +13,19 @@
 //! That is the rule `tokenizers`' `DecodeStream` applies to its window, and
 //! the window's already-emitted prefix always consists of complete
 //! sequences, so the lossy decode of the pending bytes alone is the text the
-//! reference would emit: the same pieces at the same tokens, and over a
-//! whole stream exactly `decode(all_ids)`: the pending buffer holds at most
-//! the bytes since the last emission, normally one partial character, and
-//! the stream's end releases it as `decode` renders the same bytes, a
-//! character the end cut short as one replacement character.
+//! reference would emit at each step. The pending buffer holds at most the
+//! bytes since the last emission, normally one partial character; the
+//! stream's end emits its complete prefix and drops an incomplete suffix.
 
 use std::{
     borrow::Cow,
+    hash::BuildHasher,
     ops::Range,
     sync::{Arc, LazyLock},
 };
 
 use anyhow::{anyhow, Result};
+use rustc_hash::FxBuildHasher;
 use tokenizers::{decoders::DecoderWrapper, Tokenizer as HfTokenizer};
 
 use crate::{
@@ -112,6 +112,7 @@ impl Piece<'_> {
 /// in a text store, so the decoder reads each as `&str` with no validation
 /// per token; the others live in a byte store. About 9 bytes per id plus the
 /// token bytes themselves.
+#[derive(Default)]
 pub(crate) struct ByteLevelTable {
     /// `spans[id]` indexes the store `kind[id]` names for token `id`.
     spans: Vec<(u32, u32)>,
@@ -270,19 +271,16 @@ impl ByteLevelTable {
     }
 
     /// Decode a complete HF sequence using the same bytes as incremental decode.
-    /// Unknown IDs are dropped, as in tokenizers; lossy UTF-8 conversion happens
-    /// only after concatenation so characters may span token boundaries.
+    /// Unknown IDs are dropped, as in tokenizers; bytes that are not whole on
+    /// their own are converted per run, so characters may span token boundaries.
     pub(crate) fn decode(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> String {
-        let mut bytes = Vec::with_capacity(self.decode_capacity(ids, skip_special_tokens));
-        for &id in ids {
-            if let Some((token_bytes, special)) = self.token_bytes(id) {
-                if !skip_special_tokens || !special {
-                    bytes.extend_from_slice(token_bytes);
-                }
-            }
-        }
-        text_of(bytes).0
+        self.concat(ids, skip_special_tokens, false)
+            .unwrap_or_default()
+            .0
     }
+
+    /// Bytes the decode copies at once for a short token.
+    const WINDOW: usize = 16;
 
     /// The ids of one streamed chunk: few enough that the exact sizing pass
     /// of [`Self::decode_capacity`] reads the entries the concatenation reads
@@ -330,21 +328,61 @@ impl ByteLevelTable {
     /// `None` at the first id without an entry, before anything is rendered,
     /// so the caller decodes the whole sequence its own way (the tiktoken
     /// backend's crate decode, with its unknown-id error and its lossy
-    /// fallback); otherwise the same bytes, concatenated and converted once,
-    /// with whether the conversion was lossy, for the caller's log.
+    /// fallback); otherwise the same text, with whether a conversion was
+    /// lossy, for the caller's log.
     pub(crate) fn decode_known(
         &self,
         ids: &[TokenIdType],
         skip_special_tokens: bool,
     ) -> Option<(String, bool)> {
-        let mut bytes = Vec::with_capacity(self.decode_capacity(ids, skip_special_tokens));
+        self.concat(ids, skip_special_tokens, true)
+    }
+
+    /// The text of `ids` and whether a conversion was lossy; `None` at an id
+    /// the vocabulary lacks when `known` is set (dropped otherwise). A token
+    /// that is whole on its own is appended as text, so nothing validates it
+    /// again. The others wait in a run that is converted when a whole token
+    /// or the end closes it: a whole token neither ends nor continues a
+    /// character, so the runs convert as the whole sequence would.
+    #[inline(always)]
+    fn concat(&self, ids: &[TokenIdType], skip: bool, known: bool) -> Option<(String, bool)> {
+        let mut text = String::with_capacity(self.decode_capacity(ids, skip));
+        let mut run = Vec::new();
+        let mut lossy = false;
         for &id in ids {
-            let (token_bytes, special) = self.token_bytes(id)?;
-            if !skip_special_tokens || !special {
-                bytes.extend_from_slice(token_bytes);
+            let Some((kind, span)) = self.locate(id) else {
+                if known {
+                    return None;
+                }
+                continue;
+            };
+            if skip && kind.special() {
+                continue;
+            }
+            if !kind.text() {
+                run.extend_from_slice(&self.bytes[span]);
+                continue;
+            }
+            if !run.is_empty() {
+                lossy |= close_run(&mut run, &mut text);
+            }
+            // A short token goes as one fixed window with the length cut
+            // back, where the buffer has the room: a copy call for a few
+            // bytes costs more than the bytes.
+            let room = text.capacity() - text.len() >= Self::WINDOW;
+            match self.text.get(span.start..span.start + Self::WINDOW) {
+                Some(window) if room && span.len() <= Self::WINDOW => {
+                    let end = text.len() + span.len();
+                    text.push_str(window);
+                    text.truncate(end);
+                }
+                _ => text.push_str(&self.text[span]),
             }
         }
-        Some(text_of(bytes))
+        if !run.is_empty() {
+            lossy |= close_run(&mut run, &mut text);
+        }
+        Some((text, lossy))
     }
 
     /// Where `id` lives: its kind and its span in the store the kind names;
@@ -361,13 +399,13 @@ impl ByteLevelTable {
     }
 
     /// The bytes of `id` from whichever store holds them, and whether it is
-    /// special. The whole-sequence decode reads every id through this rather
-    /// than through [`Self::entry`]: its loop stays one kind test, one span
-    /// and one slice of the store the kind picks; the step's piece, with the
-    /// text slice's boundary checks, is not built for a decode that only
-    /// concatenates bytes.
+    /// special. The sizing pass of a chunk's decode ([`Self::decoded_len`])
+    /// reads every id through this rather than through [`Self::entry`]: one
+    /// kind test, one span and one slice of the store the kind picks; the
+    /// step's piece, with the text slice's boundary checks, is not built for
+    /// a pass that only sums lengths.
     #[inline]
-    fn token_bytes(&self, id: TokenIdType) -> Option<(&[u8], bool)> {
+    pub(crate) fn token_bytes(&self, id: TokenIdType) -> Option<(&[u8], bool)> {
         let (kind, span) = self.locate(id)?;
         let store = if kind.text() {
             self.text.as_bytes()
@@ -392,14 +430,132 @@ impl ByteLevelTable {
     }
 }
 
-/// The text of concatenated token bytes: one UTF-8 conversion, lossy only
-/// when the sequence is not valid UTF-8 (a character cut by the sequence's
-/// end, or bytes that never formed one); the flag says it was lossy.
-fn text_of(bytes: Vec<u8>) -> (String, bool) {
-    match String::from_utf8(bytes) {
-        Ok(text) => (text, false),
-        Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
+/// A store of every id's bytes that a [`TextIndex`] is built over and asked
+/// through: a [`ByteLevelTable`], the listing of a vocabulary.
+pub(crate) trait TextStore {
+    /// How many ids the store covers (`0..ids`).
+    fn ids(&self) -> u32;
+
+    /// The bytes of `id`; `None` for an id the store lacks.
+    fn bytes_of(&self, id: u32) -> Option<&[u8]>;
+}
+
+impl TextStore for ByteLevelTable {
+    fn ids(&self) -> u32 {
+        self.kind.len() as u32
     }
+
+    #[inline]
+    fn bytes_of(&self, id: u32) -> Option<&[u8]> {
+        self.token_bytes(id).map(|(bytes, _)| bytes)
+    }
+}
+
+/// The ids of a [`TextStore`] by their bytes, the store holding every id's
+/// bytes: one array of 32-bit slots, open-addressed, a slot the id and, in
+/// the bits the ids leave free, bits of the hash of its bytes, so that a
+/// probe reads the store only where those bits agree. Six bytes an id, where
+/// a map by text holds every text a second time.
+pub(crate) struct TextIndex {
+    slots: Box<[u32]>,
+    /// Bits of a slot the id takes: enough for the count of ids itself, so
+    /// that the id of all ones is never one of them and [`Self::EMPTY`] is
+    /// no slot's value.
+    id_bits: u32,
+}
+
+impl TextIndex {
+    const EMPTY: u32 = u32::MAX;
+
+    /// The index of every id `store` has bytes for, of two ids with the same
+    /// bytes the lower; and whether two ids had the same bytes.
+    pub(crate) fn build<S: TextStore>(store: &S) -> (Self, bool) {
+        let ids = store.ids();
+        // Two thirds full: a miss walks about five slots, a hit two.
+        let room = ids as usize + ids as usize / 2 + 1;
+        let mut index = Self {
+            slots: vec![Self::EMPTY; room].into_boxed_slice(),
+            id_bits: u32::BITS - ids.leading_zeros(),
+        };
+        let mask = index.id_mask();
+        let mut twice = false;
+        for id in 0..ids {
+            let Some(bytes) = store.bytes_of(id) else {
+                continue;
+            };
+            let (mut at, tag) = index.place(bytes);
+            loop {
+                let slot = index.slots[at];
+                if slot == Self::EMPTY {
+                    index.slots[at] = tag | id;
+                    break;
+                }
+                if slot & !mask == tag && store.bytes_of(slot & mask) == Some(bytes) {
+                    twice = true;
+                    break;
+                }
+                at = index.after(at);
+            }
+        }
+        (index, twice)
+    }
+
+    /// The id whose bytes in `store`, the store of the build, are `bytes`.
+    pub(crate) fn get<S: TextStore>(&self, store: &S, bytes: &[u8]) -> Option<TokenIdType> {
+        let (mut at, tag) = self.place(bytes);
+        let mask = self.id_mask();
+        loop {
+            let slot = self.slots[at];
+            if slot == Self::EMPTY {
+                return None;
+            }
+            if slot & !mask == tag && store.bytes_of(slot & mask) == Some(bytes) {
+                return Some(slot & mask);
+            }
+            at = self.after(at);
+        }
+    }
+
+    fn id_mask(&self) -> u32 {
+        u32::MAX.checked_shr(u32::BITS - self.id_bits).unwrap_or(0)
+    }
+
+    fn after(&self, at: usize) -> usize {
+        if at + 1 == self.slots.len() {
+            0
+        } else {
+            at + 1
+        }
+    }
+
+    /// Where the probe of `bytes` starts, and the bits of their hash as a
+    /// slot holds them.
+    fn place(&self, bytes: &[u8]) -> (usize, u32) {
+        let hash = FxBuildHasher
+            .hash_one(bytes)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let at = ((hash >> 32) * self.slots.len() as u64) >> 32;
+        let tag = (hash as u32).checked_shl(self.id_bits).unwrap_or(0);
+        (at as usize, tag)
+    }
+}
+
+/// Appends the text of a run of token bytes and empties the run: one UTF-8
+/// conversion, lossy only when the run is not valid UTF-8 (a character cut by
+/// the run's end, or bytes that never formed one); true when it was lossy.
+fn close_run(run: &mut Vec<u8>, text: &mut String) -> bool {
+    let lossy = match std::str::from_utf8(run) {
+        Ok(whole) => {
+            text.push_str(whole);
+            false
+        }
+        Err(_) => {
+            text.push_str(&String::from_utf8_lossy(run));
+            true
+        }
+    };
+    run.clear();
+    lossy
 }
 
 /// The bytes a token string stands for: its chars mapped through the
@@ -433,10 +589,74 @@ pub(crate) enum UnknownId {
     Reject,
 }
 
+/// The bytes a stream withholds, with how far they were read.
+#[derive(Default)]
+struct Withheld {
+    bytes: Vec<u8>,
+    /// How many leading bytes render the same whatever follows
+    /// ([`cut_start`] of `bytes`): every character and every invalid
+    /// sequence in them is complete. A step reads the bytes behind them
+    /// alone, so a run that stays withheld costs each token its own bytes.
+    checked: usize,
+    /// Whether the text of the `checked` bytes ends in U+FFFD, written in
+    /// the bytes or standing for an invalid sequence.
+    ends_replaced: bool,
+}
+
+impl Withheld {
+    /// Whether the lossy text of the bytes is [`settled`], read from the
+    /// bytes behind `checked` alone: the text of the bytes before them is
+    /// final, so the whole is converted once, at the step that emits it,
+    /// and not at every token of a run that stays withheld (a run of U+FFFD
+    /// tokens, or of bytes that never form a character).
+    fn settled(&mut self) -> bool {
+        let mut rest = &self.bytes[self.checked..];
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    #[cfg(test)]
+                    count_validated(rest.len());
+                    self.checked = self.bytes.len();
+                    if !text.is_empty() {
+                        self.ends_replaced = text.ends_with(char::REPLACEMENT_CHARACTER);
+                    }
+                    return self.checked != 0 && !self.ends_replaced;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    let Some(invalid) = error.error_len() else {
+                        // The start of a character whose other bytes have
+                        // not come: it renders as U+FFFD until they do.
+                        #[cfg(test)]
+                        count_validated(rest.len());
+                        self.checked += valid;
+                        if valid != 0 {
+                            self.ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
+                        }
+                        return false;
+                    };
+                    #[cfg(test)]
+                    count_validated(valid + invalid);
+                    self.checked += valid + invalid;
+                    self.ends_replaced = true;
+                    rest = &rest[valid + invalid..];
+                }
+            }
+        }
+    }
+
+    /// Forgets the bytes with what was read of them.
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.checked = 0;
+        self.ends_replaced = false;
+    }
+}
+
 /// One stream's state: the bytes of a character that is still incomplete.
 pub(crate) struct ByteLevelIncremental {
     table: Arc<ByteLevelTable>,
-    pending: Vec<u8>,
+    pending: Withheld,
     /// The text a run of pending bytes decoded to once it settled, kept so
     /// the next run's text needs no allocation.
     text: String,
@@ -456,7 +676,7 @@ impl ByteLevelIncremental {
     ) -> Self {
         Self {
             table,
-            pending: Vec::new(),
+            pending: Withheld::default(),
             text: String::new(),
             skip_special_tokens,
             unknown,
@@ -468,8 +688,28 @@ impl ByteLevelIncremental {
     /// Bytes withheld because their lossy decode still ends in U+FFFD.
     #[cfg(test)]
     fn pending(&self) -> &[u8] {
-        &self.pending
+        &self.pending.bytes
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes the streams of this thread handed to UTF-8 validation: the
+    /// decode work a unit test counts, with the harness running each test on
+    /// a thread of its own.
+    static VALIDATED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `bytes` handed to UTF-8 validation on this thread.
+#[cfg(test)]
+fn count_validated(bytes: usize) {
+    VALIDATED_BYTES.with(|count| count.set(count.get() + bytes as u64));
+}
+
+/// The bytes this thread's streams handed to UTF-8 validation so far.
+#[cfg(test)]
+pub(crate) fn validated_bytes() -> u64 {
+    VALIDATED_BYTES.with(std::cell::Cell::get)
 }
 
 /// Whether `text` is something the reference emits: non-empty and not ending
@@ -490,9 +730,9 @@ fn settled(text: &str) -> bool {
 /// before it render as `String::from_utf8_lossy` renders them, a complete
 /// character as it is and an invalid sequence (a stray byte the model wrote)
 /// as the replacement character; the bytes from it on are the start of a
-/// character the model never finished, which a byte-level stream's end
-/// renders as one replacement character, as `decode` does, and which a
-/// ByteFallback vocabulary's window counts to keep off its end.
+/// character the model never finished, which a byte-level stream drops at
+/// its end and which a ByteFallback vocabulary's window counts to keep off
+/// its end.
 pub(crate) fn cut_start(bytes: &[u8]) -> usize {
     let mut index = 0;
     while index < bytes.len() {
@@ -523,20 +763,25 @@ impl ByteLevelIncremental {
         if self.skip_special_tokens && special {
             return Ok(None);
         }
-        if self.pending.is_empty() {
+        if self.pending.bytes.is_empty() {
             // The common case: a token whole on its own (the table knows it
             // since load), borrowed as it is, no validation and no copy.
             if let Piece::Text(text) = piece {
                 return Ok(Some(text));
             }
         }
-        self.pending.extend_from_slice(piece.as_bytes());
+        self.pending.bytes.extend_from_slice(piece.as_bytes());
+        if !self.pending.settled() {
+            return Ok(None);
+        }
         self.text.clear();
-        match String::from_utf8_lossy(&self.pending) {
-            Cow::Borrowed(text) if settled(text) => self.text.push_str(text),
+        #[cfg(test)]
+        count_validated(self.pending.bytes.len());
+        match String::from_utf8_lossy(&self.pending.bytes) {
+            Cow::Borrowed(text) => self.text.push_str(text),
             // A replacement inside settled text stands for bytes no later
             // token can complete: say so once per stream, not once per token.
-            Cow::Owned(text) if settled(&text) => {
+            Cow::Owned(text) => {
                 if !self.reported {
                     self.reported = true;
                     tracing::warn!(
@@ -546,7 +791,6 @@ impl ByteLevelIncremental {
                 }
                 self.text = text;
             }
-            _ => return Ok(None),
         }
         self.pending.clear();
         Ok(Some(&self.text))
@@ -569,17 +813,15 @@ impl IncrementalDecoder for ByteLevelIncremental {
     }
 
     fn finish_into(&mut self, out: &mut String) -> Result<bool> {
-        if self.pending.is_empty() {
+        if self.pending.bytes.is_empty() {
             return Ok(false);
         }
-        // The emitted text ends at a character boundary, so the pending
-        // bytes alone are the tail `decode` renders for the whole stream:
-        // the complete characters among them as they are, an invalid
-        // sequence and a sequence the end cut short (the start of a
-        // character the model never finished) as the replacement character.
-        out.push_str(&String::from_utf8_lossy(&self.pending));
+        // Keep complete text and invalid bytes, but not the start of a
+        // character for which the stream supplied no remaining bytes.
+        let end = cut_start(&self.pending.bytes);
+        out.push_str(&String::from_utf8_lossy(&self.pending.bytes[..end]));
         self.pending.clear();
-        Ok(true)
+        Ok(end != 0)
     }
 
     fn reset(&mut self) {
@@ -667,6 +909,16 @@ pub(crate) mod tests {
     /// character) and "ï¿½" (the three bytes of a literal U+FFFD), so
     /// characters get split across tokens in every way the fixtures show.
     pub(crate) fn byte_level_tokenizer() -> HfTokenizer {
+        byte_level_tokenizer_with(&[])
+    }
+
+    /// [`byte_level_tokenizer`] with the runs of two, three and four literal
+    /// U+FFFD as single tokens behind its own merges.
+    fn replacement_runs_tokenizer() -> HfTokenizer {
+        byte_level_tokenizer_with(&[("ï¿½", "ï¿½"), ("ï¿½ï¿½", "ï¿½"), ("ï¿½ï¿½", "ï¿½ï¿½")])
+    }
+
+    fn byte_level_tokenizer_with(more_merges: &[(&str, &str)]) -> HfTokenizer {
         let mut vocab = Vocab::default();
         for (id, ch) in alphabet().into_iter().enumerate() {
             vocab.insert(ch.to_string(), id as u32);
@@ -688,7 +940,7 @@ pub(crate) mod tests {
             ("ï¿", "½"),
         ];
         let mut merges = Merges::new();
-        for (a, b) in merge_pairs {
+        for &(a, b) in merge_pairs.iter().chain(more_merges) {
             let merged = format!("{a}{b}");
             let next = vocab.len() as u32;
             vocab.insert(merged, next);
@@ -849,6 +1101,48 @@ pub(crate) mod tests {
         let mut dec = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
         assert_eq!(dec.step(id("hello")).unwrap(), "hello");
         assert!(dec.pending().is_empty());
+    }
+
+    /// The index answers every byte string of its table with the lowest id
+    /// that holds it and no other string, at every count of ids from none
+    /// on (the powers of two among them): every fifth id is absent, an odd
+    /// id repeats the bytes of the even id below it, and every other pair's
+    /// bytes are not UTF-8. Some probe goes round the end of the slots.
+    #[test]
+    fn the_text_index_answers_every_byte_string_with_its_lowest_id() {
+        let mut wrapped = false;
+        for ids in 0..=64_u32 {
+            let mut builder = ByteLevelTableBuilder::with_capacity(ids as usize);
+            let mut lowest = HashMap::new();
+            for id in 0..ids {
+                if id % 5 == 4 {
+                    builder.push_absent();
+                    continue;
+                }
+                let pair = id / 2;
+                let bytes = if pair % 2 == 0 {
+                    format!("t{pair}").into_bytes()
+                } else {
+                    vec![0xFF, pair as u8]
+                };
+                builder.push(&bytes, false);
+                lowest.entry(bytes).or_insert(id);
+            }
+            let table = builder.finish();
+            let (index, _) = TextIndex::build(&*table);
+            for (bytes, &id) in &lowest {
+                assert_eq!(index.get(&*table, bytes), Some(id), "of {ids} ids");
+                let at = index
+                    .slots
+                    .iter()
+                    .position(|slot| slot & index.id_mask() == id);
+                wrapped |= at.is_some_and(|at| at < index.place(bytes).0);
+            }
+            for miss in [&b""[..], b"t1", &[0xFF]] {
+                assert_eq!(index.get(&*table, miss), None, "of {ids} ids");
+            }
+        }
+        assert!(wrapped, "no probe went round the end of its slots");
     }
 
     #[test]
@@ -1051,19 +1345,17 @@ pub(crate) mod tests {
     }
 
     /// A character the end of the stream cut short, two, three and four
-    /// bytes long, and a lone continuation byte: the end renders each as
-    /// `decode` renders the same ids, one replacement character after the
-    /// text before it, and holds the bytes until then.
+    /// bytes long, is dropped; a lone invalid continuation byte is rendered.
     #[test]
-    fn the_end_renders_a_cut_character_as_decode_does() {
+    fn the_end_drops_cut_characters_and_renders_invalid_bytes() {
         let tokenizer = byte_level_tokenizer();
         let table = ByteLevelTable::build(&tokenizer).expect("table");
         let id = |token: &str| tokenizer.token_to_id(token).expect("token");
         let h = id("h");
         let cases: [(Vec<u32>, &str); 4] = [
-            (vec![h, id("Ã")], "h\u{FFFD}"),
-            (vec![h, id("Ġà"), id("¤")], "h \u{FFFD}"),
-            (vec![h, id("ðŁ"), id(&byte_token(0x98))], "h\u{FFFD}"),
+            (vec![h, id("Ã")], "h"),
+            (vec![h, id("Ġà"), id("¤")], "h "),
+            (vec![h, id("ðŁ"), id(&byte_token(0x98))], "h"),
             (vec![h, id("©")], "h\u{FFFD}"),
         ];
         for (ids, text) in cases {
@@ -1073,17 +1365,28 @@ pub(crate) mod tests {
                 dec.step_into(id, &mut out).expect("step");
             }
             assert_eq!(out, "h", "{ids:?}: the cut bytes are held");
-            assert!(dec.finish_into(&mut out).expect("finish"));
+            assert_eq!(dec.finish_into(&mut out).expect("finish"), text.len() > 1);
             assert_eq!(out, text, "{ids:?}");
-            assert_eq!(
-                out,
-                tokenizer.decode(&ids, false).expect("decode"),
-                "{ids:?}: as decode renders the ids"
-            );
             assert!(dec.pending().is_empty());
             assert!(!dec.finish_into(&mut out).expect("a second finish"));
             assert_eq!(out, text);
         }
+    }
+
+    #[test]
+    fn the_end_drops_a_cut_character_and_keeps_complete_text() {
+        let tokenizer = byte_level_tokenizer();
+        let table = ByteLevelTable::build(&tokenizer).expect("table");
+        let id = |token: &str| tokenizer.token_to_id(token).expect("token");
+        let mut dec = ByteLevelIncremental::new(table, false, UnknownId::Drop);
+        let mut out = String::new();
+
+        assert!(dec.step_into(id("h"), &mut out).expect("step"));
+        assert!(!dec.step_into(id("Ġà"), &mut out).expect("step"));
+        assert_eq!(out, "h");
+        assert!(dec.finish_into(&mut out).expect("finish"));
+        assert_eq!(out, "h ");
+        assert!(!out.contains(char::REPLACEMENT_CHARACTER));
     }
 
     /// The three piece-timing shapes the reference fixtures exercise, each
@@ -1190,6 +1493,202 @@ pub(crate) mod tests {
                 assert_eq!(out, steps.concat(), "{text:?} skip={skip}");
                 assert_eq!(into.pending(), pending.as_slice(), "{text:?} skip={skip}");
             }
+        }
+    }
+
+    /// A run that stays withheld (U+FFFD tokens of one to four characters,
+    /// or bytes that form no character) costs each token about its own
+    /// bytes, through the decoder itself, a sequence and the stop decoder:
+    /// the bytes handed to UTF-8 validation stay within four times the
+    /// bytes of the tokens, where every token had the whole run read again,
+    /// and above zero, so each of the three is shown to count its work here.
+    #[test]
+    fn a_withheld_run_costs_each_token_its_own_bytes() {
+        use crate::{sequence::Sequence, StopSequenceConfig, StopSequenceDecoder};
+
+        let hf = replacement_runs_tokenizer();
+        let table = ByteLevelTable::build(&hf).expect("table");
+        let id = |token: &str| hf.token_to_id(token).expect("a token of the fixture");
+        let one = "ï¿½";
+        let folds = [1, 2, 3, 4].map(|fold| id(&one.repeat(fold)));
+        let (hello, lead, stray) = (id("hello"), id("Ã"), id(&byte_token(0x80)));
+        let tokenizer: Arc<dyn crate::traits::Tokenizer> =
+            Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(hf.clone()));
+        // The tokens a run cycles through, and whether an invalid byte
+        // stands ahead of it.
+        let runs: [(&str, &[u32], bool); 5] = [
+            ("one U+FFFD a token", &folds[..1], false),
+            ("one to four U+FFFD a token", &folds, false),
+            (
+                "one to four U+FFFD a token behind an invalid byte",
+                &folds,
+                true,
+            ),
+            ("a lead byte a token", &[lead], false),
+            ("an invalid byte a token", &[stray], false),
+        ];
+        for (name, cycle, invalid_ahead) in runs {
+            for tokens in [1_024usize, 4_096, 16_384, 131_072] {
+                let mut ids = vec![hello];
+                if invalid_ahead {
+                    ids.push(stray);
+                }
+                ids.extend(cycle.iter().copied().cycle().take(tokens));
+                ids.push(hello);
+                let bound = 4 * bytes_of(&hf, &ids, true).len() as u64;
+                let text = hf.decode(&ids, true).expect("decode");
+
+                let mut out = String::new();
+                let before = validated_bytes();
+                let mut decoder =
+                    ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+                for &id in &ids {
+                    decoder.step_into(id, &mut out).expect("step");
+                }
+                decoder.finish_into(&mut out).expect("finish");
+                let work = validated_bytes() - before;
+                assert_eq!(out, text, "{name}, {tokens} tokens");
+                assert!(
+                    work > 0 && work <= bound,
+                    "{name}, {tokens} tokens: the decoder validated {work} bytes, not within 1 to {bound}"
+                );
+
+                out.clear();
+                let before = validated_bytes();
+                let mut sequence = Sequence::new_with_options(tokenizer.clone(), true);
+                for &id in &ids {
+                    sequence.append_token_into(id, &mut out).expect("step");
+                }
+                out.push_str(&sequence.finish().expect("finish"));
+                let work = validated_bytes() - before;
+                assert_eq!(out, text, "{name}, {tokens} tokens");
+                assert!(
+                    work > 0 && work <= bound,
+                    "{name}, {tokens} tokens: the sequence validated {work} bytes, not within 1 to {bound}"
+                );
+
+                out.clear();
+                let before = validated_bytes();
+                let mut stops = StopSequenceDecoder::new(
+                    tokenizer.clone(),
+                    StopSequenceConfig::default(),
+                    true,
+                );
+                for &id in &ids {
+                    stops.process_token_into(id, &mut out).expect("step");
+                }
+                stops.finish_into(&mut out).expect("finish");
+                let work = validated_bytes() - before;
+                assert_eq!(out, text, "{name}, {tokens} tokens");
+                assert!(
+                    work > 0 && work <= bound,
+                    "{name}, {tokens} tokens: the stop decoder validated {work} bytes, not within 1 to {bound}"
+                );
+            }
+        }
+    }
+
+    /// Streams made mostly of what keeps text withheld (U+FFFD tokens of one
+    /// to four characters, lead, continuation and invalid bytes) with
+    /// ordinary tokens between: the same piece at the same token as the
+    /// reference stream, the bytes it withholds, the full decode, and the
+    /// end of the stream.
+    #[test]
+    fn withheld_runs_match_the_reference_step_for_step() {
+        let tokenizer = replacement_runs_tokenizer();
+        let table = ByteLevelTable::build(&tokenizer).expect("table");
+        let id = |token: &str| {
+            tokenizer
+                .token_to_id(token)
+                .expect("a token of the fixture")
+        };
+        let one = "ï¿½";
+        let mut withheld: Vec<u32> = [1, 2, 3, 4].map(|fold| id(&one.repeat(fold))).to_vec();
+        withheld.extend(
+            [
+                0xC3, 0xE6, 0xF0, 0x80, 0x9F, 0xA9, 0xBD, 0xBF, 0xEF, 0xC0, 0xFF,
+            ]
+            .map(|byte| id(&byte_token(byte))),
+        );
+        let plain = ["hello", "Ġworld", "Ã©", "ðŁ", "Ġà", "a", SPECIAL, ADDED].map(id);
+        let mut state = 0x2545_F491u32;
+        let mut cases = 0;
+        for round in 0..3_000usize {
+            let ids: Vec<u32> = (0..1 + round % 96)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    let pick = (state >> 8) as usize;
+                    if state.is_multiple_of(8) {
+                        plain[pick % plain.len()]
+                    } else {
+                        withheld[pick % withheld.len()]
+                    }
+                })
+                .collect();
+            for skip in [false, true] {
+                let (steps, pending) = stream(&table, &ids, skip);
+                assert_eq!(
+                    steps,
+                    hf_steps(&tokenizer, &ids, skip),
+                    "ids={ids:?} skip={skip}"
+                );
+                let emitted = steps.concat();
+                assert_eq!(
+                    format!("{emitted}{}", String::from_utf8_lossy(&pending)),
+                    tokenizer.decode(&ids, skip).expect("decode"),
+                    "ids={ids:?} skip={skip}"
+                );
+                let mut decoder =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
+                let mut out = String::new();
+                for &id in &ids {
+                    decoder.step_into(id, &mut out).expect("step");
+                }
+                decoder.finish_into(&mut out).expect("finish");
+                let kept = &pending[..cut_start(&pending)];
+                assert_eq!(
+                    out,
+                    format!("{emitted}{}", String::from_utf8_lossy(kept)),
+                    "ids={ids:?} skip={skip}"
+                );
+                assert!(decoder.pending().is_empty(), "ids={ids:?} skip={skip}");
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 6_000);
+    }
+
+    /// The end of a stream and a reset forget a withheld run with what was
+    /// read of it: the next stream starts on its own first token.
+    #[test]
+    fn the_end_and_a_reset_forget_a_withheld_run() {
+        let tokenizer = byte_level_tokenizer();
+        let table = ByteLevelTable::build(&tokenizer).expect("table");
+        let id = |token: &str| {
+            tokenizer
+                .token_to_id(token)
+                .expect("a token of the fixture")
+        };
+        let (hello, replacement, lead) = (id("hello"), id("ï¿½"), id("Ã"));
+        let mut decoder = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+        for ended_by_reset in [true, false] {
+            for id in [replacement, replacement, lead] {
+                assert_eq!(decoder.step(id).expect("step"), "");
+            }
+            assert_eq!(decoder.pending().len(), 7);
+            let mut out = String::new();
+            if ended_by_reset {
+                decoder.reset();
+            } else {
+                assert!(decoder.finish_into(&mut out).expect("finish"));
+                assert_eq!(out, "\u{FFFD}\u{FFFD}");
+            }
+            assert!(decoder.pending().is_empty());
+            assert_eq!(decoder.step(lead).expect("step"), "");
+            assert_eq!(decoder.step(hello).expect("step"), "\u{FFFD}hello");
+            assert_eq!(decoder.step(hello).expect("step"), "hello");
         }
     }
 }

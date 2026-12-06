@@ -1502,6 +1502,412 @@ fn accepts(grammar: &Grammar, text: &str) -> bool {
     ends(grammar, text, 0).contains(&text.len())
 }
 
+/// The registry's tagged table, by the acceptor above: the tag of a required call takes one call
+/// and two calls, with one newline between them, two or none, and no other text after a call,
+/// wherever the prompt and the engine leave the model, after what the thought owes there; a tag
+/// of one call takes one and no second.
+#[test]
+fn a_required_tag_takes_its_calls_and_no_text_after_them() {
+    const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    const BLOCK: &str = "<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>";
+    let tools = [Tool {
+        tool_type: "function".to_string(),
+        function: Function {
+            name: "get_weather".to_string(),
+            description: None,
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            })),
+            strict: None,
+            extra: Default::default(),
+        },
+    }];
+    let format = symphony::formats::Table::Qwen3Tagged.format();
+    for start in [
+        GrammarStart::Unknown,
+        GrammarStart::Either,
+        GrammarStart::AfterReasoning,
+        GrammarStart::FirstToken,
+    ] {
+        for (reasoning_open, thought_closed) in [(false, false), (true, false), (false, true)] {
+            // What the thought owes before the calls: its text and close where the engine starts
+            // the grammar inside it, the template's two newlines after a close the prompt did not
+            // write, nothing where the prompt wrote them itself.
+            let before = match (reasoning_open, thought_closed, start) {
+                (true, _, GrammarStart::FirstToken) => "\nNo tool fits.\n</think>\n\n",
+                (true, ..) | (false, false, GrammarStart::AfterReasoning) => "\n\n",
+                _ => "",
+            };
+            let tag = |one_call| {
+                format
+                    .grammar_for(
+                        &tools,
+                        Options {
+                            at_least_one: true,
+                            reasoning_open,
+                            thought_closed,
+                            one_call,
+                            start,
+                        },
+                    )
+                    .expect("a tag")
+            };
+            let (required, one) = (tag(false), tag(true));
+            let what = format!("{start:?}, thought open {reasoning_open}, closed {thought_closed}");
+            assert!(
+                accepts(&required, &format!("{before}{CALL}")),
+                "{what}: one call"
+            );
+            assert!(
+                accepts(&required, &format!("{before}{CALL}{CALL}")),
+                "{what}: two calls"
+            );
+            assert!(
+                accepts(&required, &format!("{before}{CALL}\n{CALL}")),
+                "{what}: two calls with the template's spacing"
+            );
+            assert!(
+                accepts(&required, &format!("{before}{CALL}\n")),
+                "{what}: the template's spacing before the turn ends"
+            );
+            assert!(
+                accepts(&required, &format!("{before}{CALL}\n\n{CALL}")),
+                "{what}: two calls with the two newlines a group's own template writes"
+            );
+            assert!(
+                accepts(&required, &format!("{before}{CALL}\n\n")),
+                "{what}: two newlines before the turn ends"
+            );
+            assert!(
+                !accepts(&required, &format!("{before}{CALL}\n\n\n{CALL}")),
+                "{what}: three newlines between two calls"
+            );
+            assert!(
+                !accepts(&required, &format!("{before}{CALL}\nDone.")),
+                "{what}: words after a call"
+            );
+            assert!(
+                !accepts(&required, &format!("{before}{CALL}\n{BLOCK}")),
+                "{what}: call-shaped text after a call"
+            );
+            assert!(
+                accepts(&one, &format!("{before}{CALL}")),
+                "{what}: the one call"
+            );
+            assert!(
+                !accepts(&one, &format!("{before}{CALL}{CALL}")),
+                "{what}: a second call"
+            );
+            // Where the start is unnamed the grammar may begin inside the open thought, or
+            // behind its close: a close the model writes is followed by the call at once, and
+            // prose with no close before the call is taken as before.
+            if reasoning_open && matches!(start, GrammarStart::Unknown | GrammarStart::Either) {
+                let thought = "\nNo tool fits.\n</think>\n\n";
+                assert!(
+                    accepts(&required, &format!("{thought}{CALL}")),
+                    "{what}: a thought, its close, the call"
+                );
+                assert!(
+                    !accepts(&required, &format!("{thought}Prose.\n\n{CALL}")),
+                    "{what}: prose between the close and the call"
+                );
+                assert!(
+                    accepts(&required, &format!("Prose.\n\n{CALL}")),
+                    "{what}: prose and the call behind a close the engine read"
+                );
+            }
+        }
+    }
+}
+
+/// One call of `get_weather` for each registry table whose layout says what its template writes
+/// between two calls and whose tag is built from its markers (the tags of Kimi K2 and Muse Spark
+/// are written from the layout), the Qwen3 tables and the block tables below aside: the table's
+/// name, that text, and the call as the acceptor above reads its tag. That is the call as the
+/// tag writes it but for `glm` and `iquest`, whose tags write the arguments in the `glm_xml`
+/// style where the acceptor reads a schema's leaf as one JSON value.
+const ONE_CALL_OF: &[(&str, &str, &str)] = &[
+    (
+        "qwen2.5",
+        "\n",
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+    ),
+    (
+        "qwen3_tagged_direct",
+        "",
+        "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>",
+    ),
+    (
+        "seed_oss",
+        "\n",
+        "<seed:tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</seed:tool_call>",
+    ),
+    (
+        "ling",
+        "\n",
+        "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>",
+    ),
+    (
+        "iquest",
+        "",
+        "<iquest_tool_call>get_weather{\"city\": \"Paris\"}</iquest_tool_call>",
+    ),
+    ("mistral_v13", "", "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}"),
+    (
+        "minicpm5",
+        "\n",
+        "<function name=\"get_weather\"><param name=\"city\">Paris</param></function>",
+    ),
+    (
+        "dots3",
+        "\n",
+        "<dots_function_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">\nParis\n</parameter>\n</invoke>\n</dots_function_call>",
+    ),
+    (
+        "gemma4",
+        "",
+        "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+    ),
+    (
+        "function_gemma",
+        "",
+        "<start_function_call>call:get_weather{city:<escape>Paris<escape>}<end_function_call>",
+    ),
+    ("glm", "", "<tool_call>get_weather{\"city\": \"Paris\"}</tool_call>"),
+    (
+        "glm4",
+        "\n",
+        "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>",
+    ),
+    (
+        "longcat",
+        "\n",
+        "<longcat_tool_call>get_weather\n<longcat_arg_key>city</longcat_arg_key>\n<longcat_arg_value>Paris</longcat_arg_value>\n</longcat_tool_call>",
+    ),
+];
+
+/// The same for each such table whose template writes the calls of a turn in one block: the
+/// table's name, the text between two calls, and the block's opening, one call and the block's
+/// close. The text between two calls is written inside the block, and two blocks stand back to
+/// back.
+const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
+    (
+        "deepseek_v3.1",
+        "",
+        [
+            "<｜tool▁calls▁begin｜>",
+            "<｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Paris\"}<｜tool▁call▁end｜>",
+            "<｜tool▁calls▁end｜>",
+        ],
+    ),
+    (
+        "deepseek_v3",
+        "\n",
+        [
+            "<｜tool▁calls▁begin｜>",
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Paris\"}```<｜tool▁call▁end｜>",
+            "<｜tool▁calls▁end｜>",
+        ],
+    ),
+    (
+        "hy_v3",
+        "\n",
+        [
+            "<tool_calls>\n",
+            "<tool_call>get_weather<tool_sep>\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>",
+            "\n</tool_calls>",
+        ],
+    ),
+    (
+        "hy4",
+        "",
+        [
+            "<tool_calls:opensource>",
+            "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource>",
+            "</tool_calls:opensource>",
+        ],
+    ),
+    (
+        "k2_horizon",
+        "\n",
+        [
+            "<ifm|tool_calls>\n",
+            "<ifm|tool_call>get_weather\n<ifm|arg_key>city</ifm|arg_key>\n<ifm|arg_value>Paris</ifm|arg_value>\n</ifm|tool_call>",
+            "\n</ifm|tool_calls>",
+        ],
+    ),
+];
+
+/// Each of those tables, by the acceptor above: its layout says the text of the list between two
+/// calls, and the tag of a required turn that may hold several calls takes one call, two with
+/// that text between them, and no words after a call. A block table's tag takes the two calls
+/// in one block, two blocks back to back, and no words after a block. Where the tag of one call
+/// takes the thought's close (`</think>`) before its block, this tag takes it before the first
+/// block; no tag takes it behind a call.
+#[test]
+fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_after_a_call() {
+    let tools: [Tool; 1] = [serde_json::from_value(json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }))
+    .expect("a tool")];
+    let mut wrong = Vec::new();
+    // A table with no block is a row whose call nothing opens or closes.
+    let rows = ONE_CALL_OF
+        .iter()
+        .map(|&(name, between, call)| (name, between, ["", call, ""]))
+        .chain(ONE_BLOCK_OF.iter().copied());
+    for (name, between, [open, call, close]) in rows {
+        let format = symphony::formats::Table::ALL
+            .iter()
+            .find(|table| table.name() == name)
+            .unwrap_or_else(|| panic!("{name}: not a table of the registry"))
+            .format();
+        let says = format
+            .layout()
+            .and_then(|layout| layout.between_calls.as_deref());
+        if says != Some(between) {
+            wrong.push(format!(
+                "{name}: its layout says {says:?} between two calls, the list {between:?}"
+            ));
+        }
+        let required = format
+            .grammar_for(
+                &tools,
+                Options {
+                    at_least_one: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap_or_else(|| panic!("{name}: no tag"));
+        // What stands between two tags: the layout's text, which a block holds inside itself.
+        let apart = if open.is_empty() { between } else { "" };
+        let one = format!("{open}{call}{close}");
+        // Whether the thought's close may stand before a block of this table: read from the tag
+        // of one call, which holds one tag a way into the block.
+        let closed_first = !open.is_empty()
+            && format
+                .grammar_for(
+                    &tools,
+                    Options {
+                        at_least_one: true,
+                        one_call: true,
+                        ..Options::default()
+                    },
+                )
+                .is_some_and(|one_call| accepts(&one_call, &format!("</think>{one}")));
+        for (text, taken, what) in [
+            (one.clone(), true, "one call"),
+            (
+                format!("{open}{call}{between}{call}{close}"),
+                true,
+                "two calls",
+            ),
+            (format!("{one}{apart}{one}"), true, "two tags"),
+            (format!("{one}{apart}Done."), false, "words after a call"),
+            (
+                format!("</think>{one}{one}"),
+                closed_first,
+                "the thought's close, then two blocks",
+            ),
+            (
+                format!("{one}</think>{one}"),
+                false,
+                "the thought's close behind a call",
+            ),
+        ] {
+            if accepts(&required, &text) != taken {
+                let read = if taken { "refused" } else { "taken" };
+                wrong.push(format!("{name}: {what}: {read}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Each block table, by the acceptor above, on a prompt that left the thought open and for an
+/// engine that runs the grammar from the first token: the lead of the tag takes the thought and
+/// its close (`</think>`), and the block a request owes opens behind it at once. The close stands
+/// once: the tag of such a turn takes it no second time before the block, whether the turn may
+/// hold several calls or one.
+#[test]
+fn a_first_token_tag_takes_the_thoughts_close_once_before_its_block() {
+    let tools: [Tool; 1] = [serde_json::from_value(json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }))
+    .expect("a tool")];
+    let mut wrong = Vec::new();
+    let mut led = Vec::new();
+    for &(name, _, [open, call, close]) in ONE_BLOCK_OF {
+        let format = symphony::formats::Table::ALL
+            .iter()
+            .find(|table| table.name() == name)
+            .unwrap_or_else(|| panic!("{name}: not a table of the registry"))
+            .format();
+        let one = format!("{open}{call}{close}");
+        for one_call in [false, true] {
+            let tag = format
+                .grammar_for(
+                    &tools,
+                    Options {
+                        at_least_one: true,
+                        one_call,
+                        reasoning_open: true,
+                        start: GrammarStart::FirstToken,
+                        ..Options::default()
+                    },
+                )
+                .unwrap_or_else(|| panic!("{name}: no tag"));
+            // The texts here spell the close as `</think>`: a table whose lead does not take it
+            // (hy4 closes its thought by its own marker) is left out.
+            if !accepts(&tag, &format!("I think.</think>{one}")) {
+                continue;
+            }
+            led.push(name);
+            for (text, taken, what) in [
+                (format!("</think>{one}"), true, "an empty thought's close"),
+                (
+                    format!("I think.</think></think>{one}"),
+                    false,
+                    "the close twice",
+                ),
+                (
+                    format!("</think></think>{one}"),
+                    false,
+                    "an empty thought's close twice",
+                ),
+            ] {
+                if accepts(&tag, &text) != taken {
+                    let read = if taken { "refused" } else { "taken" };
+                    wrong.push(format!("{name} (one call: {one_call}): {what}: {read}"));
+                }
+            }
+        }
+    }
+    // A table the skip above drops fails here by its name: each table whose lead takes that
+    // close stands twice, for several calls and for one.
+    let twice = ["deepseek_v3.1", "deepseek_v3", "hy_v3"].map(|name| [name, name]);
+    assert_eq!(led, twice.concat(), "the tables whose lead takes </think>");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn every_layout_here_fits_its_table() {
     let Some((word, space)) = classes() else {
@@ -1563,6 +1969,88 @@ fn modes(format: &Format, reasoning_open: bool) -> [Grammar; 4] {
     grammars
 }
 
+/// Inside a value written as text, the tagged tables' tag takes none of the tags the table reads
+/// in a call: a value that goes on over the next parameter's tag is refused where that tag would
+/// stand. The opener ends the value at its word, whatever follows it, while a bare less-than sign
+/// remains part of the value.
+#[test]
+fn a_tagged_value_stops_before_the_next_parameters_opening_word() {
+    const CLOSED: &str = "<tool_call>\n<function=forecast>\n<parameter=location>\nLondon\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+    // The first value is not closed before the next parameter's tag; it is closed late, and the
+    // required member comes once more.
+    const RUN_ON: &str = "<tool_call>\n<function=forecast>\n<parameter=location>\nLondon\n<parameter=days>\n3\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+    const MISSPELLED_SIGN: &str = "<tool_call>\n<function=forecast>\n<parameter=location>\nLondon\n<parameter>days>\n3\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+    const SPLIT_OPENER: &str = "<tool_call>\n<function=forecast>\n<parameter=location>\nLondon <parameters>\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+    const LESS_THAN: &str = "<tool_call>\n<function=forecast>\n<parameter=location>\nLondon < Paris\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+    let tools = [Tool {
+        tool_type: "function".to_string(),
+        function: Function {
+            name: "forecast".to_string(),
+            description: None,
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {"location": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["location", "days"],
+            })),
+            strict: None,
+            extra: Default::default(),
+        },
+    }];
+    let format = symphony::formats::Table::Qwen3Tagged.format();
+    for start in [
+        GrammarStart::Unknown,
+        GrammarStart::Either,
+        GrammarStart::AfterReasoning,
+        GrammarStart::FirstToken,
+    ] {
+        for (reasoning_open, thought_closed) in [(false, false), (true, false), (false, true)] {
+            let before = match (reasoning_open, thought_closed, start) {
+                (true, _, GrammarStart::FirstToken) => "\nNo tool fits.\n</think>\n\n",
+                (true, ..) | (false, false, GrammarStart::AfterReasoning) => "\n\n",
+                _ => "",
+            };
+            for one_call in [true, false] {
+                let tag = format
+                    .grammar_for(
+                        &tools,
+                        Options {
+                            at_least_one: true,
+                            reasoning_open,
+                            thought_closed,
+                            one_call,
+                            start,
+                        },
+                    )
+                    .expect("a tag");
+                let what = format!(
+                    "{start:?}, thought open {reasoning_open}, closed {thought_closed}, one call \
+                     {one_call}"
+                );
+                assert!(
+                    accepts(&tag, &format!("{before}{CLOSED}")),
+                    "{what}: every value closed"
+                );
+                assert!(
+                    !accepts(&tag, &format!("{before}{RUN_ON}")),
+                    "{what}: a value over the next parameter's tag"
+                );
+                assert!(
+                    !accepts(&tag, &format!("{before}{SPLIT_OPENER}")),
+                    "{what}: the opener's word in the plural"
+                );
+                assert!(
+                    !accepts(&tag, &format!("{before}{MISSPELLED_SIGN}")),
+                    "{what}: the opener's word with its sign misspelled"
+                );
+                assert!(
+                    accepts(&tag, &format!("{before}{LESS_THAN}")),
+                    "{what}: a value that holds a tag's first character"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn muse_glimmers_tags_take_what_its_chat_template_writes() {
     let Some((word, _)) = classes() else {
@@ -1581,9 +2069,9 @@ fn muse_glimmers_tags_take_what_its_chat_template_writes() {
         "no call owed: the answer is free text"
     );
     assert!(accepts(&answer, MUSE_ANSWER));
-    // A forced call starts with the lead the template writes for the tool, and the invoke's
-    // marker triggers each call.
-    let payload = required.payload();
+    // One forced call starts with the lead the template writes for the tool, and the invoke's
+    // marker triggers the call.
+    let payload = named.payload();
     assert_eq!(
         payload["format"]["elements"][0],
         json!({"type": "or", "elements": [
@@ -1591,15 +2079,28 @@ fn muse_glimmers_tags_take_what_its_chat_template_writes() {
             {"type": "const_string", "value": " to=fn_beta<|message|><atem:function_calls>\n"},
         ]})
     );
-    let calls = &payload["format"]["elements"][1];
-    assert_eq!(calls["triggers"], json!(["<atem:invoke"]));
+    let call = &payload["format"]["elements"][1];
+    assert_eq!(call["triggers"], json!(["<atem:invoke"]));
+    assert_eq!(call["tags"][1]["begin"], "<atem:invoke name=\"fn_beta\">\n");
+    // A forced call that allows more: each call is a message of its own, after its lead, with
+    // what the template writes between two messages and after the last.
+    let payload = required.payload();
+    let calls = &payload["format"]["elements"][0];
+    assert_eq!(
+        calls["separator"],
+        "\n</atem:function_calls><|eom|><|start|>assistant"
+    );
     assert_eq!(
         calls["tags"][1]["begin"],
-        "<atem:invoke name=\"fn_beta\">\n"
+        " to=fn_beta<|message|><atem:function_calls>\n<atem:invoke name=\"fn_beta\">\n"
     );
     assert_eq!(
         calls["tags"][1]["end"], "</atem:invoke>",
         "the newline after the last parameter is its own"
+    );
+    assert_eq!(
+        payload["format"]["elements"][1],
+        json!({"type": "const_string", "value": "\n</atem:function_calls>"})
     );
     // Near misses: an unknown tool, a missing required key, a call without its lead or without
     // its close.
@@ -1701,11 +2202,12 @@ fn qwen3_5s_tags_take_what_its_chat_template_writes() {
 
 #[test]
 fn qwen3_5s_tag_is_the_tagged_tables_where_their_layouts_agree() {
-    // The registry's Qwen 3.5 table writes the same calls by hand: the same trigger, the same
-    // begin and end for every tool, and each parameter's tag, close and newline. The values
-    // differ only where the hand-written tag allows a spelling the chat template does not write:
-    // a newline on either side of a value that is not text, which the template always writes, and
-    // JSON's `true` beside Python's words. A string's text holds the same markers.
+    // The registry's Qwen 3.5 table writes the same calls by hand: the same begin and end for
+    // every tool, and each parameter's tag, close and newline. The values
+    // differ where the hand-written tag allows a spelling the chat template does not write: a
+    // newline on either side of a value that is not text, which the template always writes, and
+    // JSON's `true` beside Python's words. The hand-written tag also ends string text at the opener
+    // of a call and at a parameter opening word, where the template-generated tag does not.
     let Some((word, space)) = classes() else {
         return;
     };
@@ -1722,22 +2224,25 @@ fn qwen3_5s_tag_is_the_tagged_tables_where_their_layouts_agree() {
     .grammar(&tools, true, false)
     .expect("a tag")
     .payload();
-    let (shaped, tagged) = (&shaped["format"], &tagged["format"]);
-    assert_eq!(shaped["triggers"], tagged["triggers"]);
-    assert_eq!(shaped["at_least_one"], tagged["at_least_one"]);
+    // A call owed and more allowed: neither tag takes free text. The template's lists its calls
+    // with the newline between two; the hand-written one repeats them, and also takes calls back
+    // to back, two newlines between two, and the newline before the turn ends.
+    let newline = json!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
+    let (shaped, tagged) = (&shaped["format"], &tagged["format"]["content"]["elements"]);
+    assert_eq!(shaped["separator"], "\n");
+    assert_eq!(tagged[1], newline);
+    assert_eq!(tagged[2], newline);
+    let (shaped, tagged) = (&shaped["tags"], &tagged[0]["elements"]);
     for at in 0..2 {
         for field in ["begin", "end"] {
-            assert_eq!(
-                shaped["tags"][at][field], tagged["tags"][at][field],
-                "{field} of tag {at}"
-            );
+            assert_eq!(shaped[at][field], tagged[at][field], "{field} of tag {at}");
         }
     }
     let parameter = |tag: &Value, at: usize| tag["content"]["elements"][at].clone();
-    let newline = json!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
-    let alpha = (&shaped["tags"][0], &tagged["tags"][0]);
+    let alpha = (&shaped[0], &tagged[0]);
     // `s`, a string: the tag, the text, the close and the newline, alike but for the text's
-    // markers, which leave out the opener of a call that would be text inside the value.
+    // markers, which leave out the opener of a call and the parameter opening word, both of which
+    // the hand-written tag excludes.
     assert_eq!(
         parameter(alpha.0, 0),
         json!({"type": "sequence", "elements": [
@@ -1765,4 +2270,190 @@ fn qwen3_5s_tag_is_the_tagged_tables_where_their_layouts_agree() {
         parameter(alpha.1, 3)["elements"][4]["elements"][1],
         json!({"type": "const_string", "value": "True"})
     );
+}
+
+/// The bytes the gateway's Harmony pipeline holds a forced call to, before the arguments.
+const HARMONY_FORCED: &str =
+    "<|channel|>commentary to=functions.get_weather<|constrain|>json<|message|>";
+
+/// The opener of the message after a thought.
+const HARMONY_NEXT: &str = "<|start|>assistant";
+
+/// The tag the registry's gpt-oss table gives a request for two tools, `get_weather` and
+/// `lookup`.
+#[expect(
+    clippy::expect_used,
+    reason = "a table with no tag for a request fails the test that asks for it"
+)]
+fn harmony_tag(format: &Format, options: Options) -> Grammar {
+    let tool = |name: &str, parameters: Value| Tool {
+        tool_type: "function".to_string(),
+        function: Function {
+            name: name.to_string(),
+            description: None,
+            parameters: Some(parameters),
+            strict: None,
+            extra: Default::default(),
+        },
+    };
+    let tools = [
+        tool(
+            "get_weather",
+            json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}),
+        ),
+        tool(
+            "lookup",
+            json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+        ),
+    ];
+    format.grammar_for(&tools, options).expect("a tag")
+}
+
+/// The registry's gpt-oss table, by the acceptor above: a forced call is held to the bytes the
+/// gateway's Harmony pipeline holds it to. Behind the prompt the tag takes the commentary header,
+/// the recipient and the constraint, then the arguments, and nothing after them: the turn's stop
+/// closes the call. Behind a thought the next message's opener stands before the same bytes.
+#[test]
+fn a_forced_call_is_held_to_the_bytes_the_harmony_pipeline_holds_it_to() {
+    let format = symphony::formats::gpt_oss();
+    let forced = |format: &Format, reasoning_open: bool, one_call: bool| {
+        harmony_tag(
+            format,
+            Options {
+                at_least_one: true,
+                reasoning_open,
+                thought_closed: false,
+                one_call,
+                start: GrammarStart::Unknown,
+            },
+        )
+    };
+    let call = format!("{HARMONY_FORCED}{{\"city\": \"Paris\"}}");
+    let behind_the_prompt = forced(&format, false, false);
+    assert!(accepts(&behind_the_prompt, &call));
+    for miss in [
+        // The stop is the engine's to write, and a turn holds one call.
+        format!("{call}<|call|>"),
+        format!("{call}{call}"),
+        // The prompt wrote the opener; no text stands before the header.
+        format!("{HARMONY_NEXT}{call}"),
+        format!("Sure.{call}"),
+        // The chat template's spelling, a space before the constraint, is not the pipeline's.
+        call.replace("get_weather<|constrain|>", "get_weather <|constrain|>"),
+        // A tool the request does not declare, and an answer where a call is owed.
+        call.replace("get_weather", "get_time"),
+        "<|channel|>final<|message|>It is sunny.".to_string(),
+    ] {
+        assert!(!accepts(&behind_the_prompt, &miss), "{miss:?}");
+    }
+    // A request that asks for one call (a named function) gets the same tag: the stop closes
+    // the call, so a turn holds one whatever the request allows.
+    assert_eq!(forced(&format, false, true), behind_the_prompt);
+    // Behind a thought the prompt left open: the thought, its close and the next message's
+    // opener, then the same bytes; the close is the engine's where it has read it.
+    let open = forced(&format, true, false);
+    assert!(accepts(
+        &open,
+        &format!("Thinking.<|end|>{HARMONY_NEXT}{call}")
+    ));
+    assert!(accepts(&open, &format!("Thinking.{HARMONY_NEXT}{call}")));
+    assert!(accepts(&open, &format!("{HARMONY_NEXT}{call}")));
+    assert!(!accepts(&open, &call), "no opener");
+    assert!(
+        !accepts(&open, &format!("Thinking.<|end|>{call}")),
+        "no opener behind the close"
+    );
+    // Behind a thought the tags write first: its opener, its text, its close and the next
+    // message's opener, then the same bytes.
+    let first = forced(&format.thinks_first(), false, false);
+    let thought = format!("<|channel|>analysis<|message|>Thinking.<|end|>{HARMONY_NEXT}");
+    assert!(accepts(&first, &format!("{thought}{call}")));
+    assert!(!accepts(&first, &call), "the thought comes first");
+    assert!(
+        !accepts(
+            &first,
+            &format!("<|channel|>analysis<|message|>Thinking.<|end|>{call}")
+        ),
+        "no opener behind the thought"
+    );
+}
+
+/// Every call tag the registry's gpt-oss table gives, by what the request owes and where the
+/// prompt and the engine leave the model: the same header and arguments behind what stands
+/// before them there, for either tool, no tool the request does not declare and nothing after the
+/// arguments. With no call owed the tag waits for the recipient, so any text may stand before
+/// the call and an answer with no call is taken; the pipeline sends no tag for such a request.
+/// Without the layout the table gave no tag for any of these requests.
+#[test]
+fn every_call_tag_is_the_same_header_behind_where_the_model_stands() {
+    let format = symphony::formats::gpt_oss();
+    let call = format!("{HARMONY_FORCED}{{\"city\": \"Paris\"}}");
+    let other =
+        "<|channel|>commentary to=functions.lookup<|constrain|>json<|message|>{\"q\": \"x\"}";
+    let undeclared = call.replace("get_weather", "get_time");
+    let answer = "<|channel|>final<|message|>It is sunny.";
+    // What may stand before a call: nothing; the next message's opener; a thought, its close
+    // and the opener; a thought whose close the engine has read, and the opener.
+    let leads = [
+        String::new(),
+        HARMONY_NEXT.to_string(),
+        format!("Thinking.<|end|>{HARMONY_NEXT}"),
+        format!("Thinking.{HARMONY_NEXT}"),
+    ];
+    for bits in 0..16u8 {
+        for start in [
+            GrammarStart::Unknown,
+            GrammarStart::Either,
+            GrammarStart::AfterReasoning,
+            GrammarStart::FirstToken,
+        ] {
+            let options = Options {
+                at_least_one: bits & 1 != 0,
+                reasoning_open: bits & 2 != 0,
+                thought_closed: bits & 4 != 0,
+                one_call: bits & 8 != 0,
+                start,
+            };
+            let owed = options.at_least_one;
+            let taken = match (options.reasoning_open, start) {
+                // The engine starts inside the open thought: the thought to its close first.
+                (true, GrammarStart::FirstToken) => [false, false, true, false],
+                // The engine starts behind a thought's close: the next message's opener.
+                (true, GrammarStart::AfterReasoning) => [false, true, false, false],
+                (false, GrammarStart::AfterReasoning) if !options.thought_closed => {
+                    [false, true, false, false]
+                }
+                // The engine does not say where it starts inside the open thought: the thought
+                // with its close or without it, then the opener.
+                (true, _) if owed => [false, true, true, true],
+                // Behind the prompt: the header at once.
+                _ if owed => [true, false, false, false],
+                // A tag whose trigger waits for the recipient.
+                _ => [true; 4],
+            };
+            let tag = harmony_tag(&format, options);
+            for (lead, taken) in leads.iter().zip(taken) {
+                let what = format!("{options:?} behind {lead:?}");
+                assert_eq!(accepts(&tag, &format!("{lead}{call}")), taken, "{what}");
+                assert_eq!(
+                    accepts(&tag, &format!("{lead}{other}")),
+                    taken,
+                    "the other tool: {what}"
+                );
+                assert!(
+                    !accepts(&tag, &format!("{lead}{undeclared}")),
+                    "an undeclared tool: {what}"
+                );
+                assert!(
+                    !accepts(&tag, &format!("{lead}{call}<|call|>")),
+                    "text after the arguments: {what}"
+                );
+                assert_eq!(
+                    accepts(&tag, &format!("{lead}{answer}")),
+                    taken && !owed,
+                    "an answer with no call: {what}"
+                );
+            }
+        }
+    }
 }

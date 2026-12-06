@@ -3,11 +3,20 @@
 //! Shared encoder output types live in [`crate::encoder_inputs`] and are re-exported
 //! here for compatibility.
 
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
+
 use image::DynamicImage;
 
 use super::transforms::TransformError;
 pub use crate::encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs};
-use crate::{encoder_inputs::EncoderDtype, types::RgbFrameRef};
+use crate::{
+    encoder_inputs::EncoderDtype,
+    types::{RgbFrameRef, VideoSamplingInfo},
+};
 
 /// Helper to extract a dimension from encoder_input given an ndim-dependent axis index.
 /// Returns `Err` if the ndim is not 4 or 5.
@@ -28,17 +37,6 @@ fn dim_for_ndim(
 }
 
 impl PreprocessedEncoderInputs {
-    /// Get the number of channels.
-    ///
-    /// For 4D tensors `[B, C, H, W]`, returns `shape[1]`.
-    /// For 5D tensors `[B, N, C, H, W]` (Phi3-Vision), returns `shape[2]`.
-    ///
-    /// # Errors
-    /// Returns `TransformError::InvalidShape` if encoder_input is not 4D or 5D.
-    pub fn channels(&self) -> Result<usize, TransformError> {
-        dim_for_ndim(self.encoder_input.ndim(), 1, 2, self.encoder_input.shape())
-    }
-
     /// Get the height of processed images.
     ///
     /// For 4D tensors `[B, C, H, W]`, returns `shape[2]`.
@@ -98,6 +96,74 @@ impl VideoClipOptions {
             max_long_side_pixel: None,
         }
     }
+}
+
+/// A video processor allocation to admit before its memory is used.
+pub enum VideoBuffer {
+    /// Scalar elements in the patch tensor. The caller accounts for wire and assembly copies.
+    OutputElements(usize),
+    /// Bytes of temporary CPU image storage that can coexist with the patches.
+    ScratchBytes(usize),
+}
+
+/// A caller's reservation for additional memory held during video preprocessing.
+pub type VideoMemoryReservation = Arc<dyn Fn(VideoBuffer) -> Result<(), String> + Send + Sync>;
+
+struct VideoMemory {
+    reserve: VideoMemoryReservation,
+    output_elements: Cell<usize>,
+    scratch_bytes: Cell<usize>,
+}
+
+thread_local! {
+    static VIDEO_MEMORY: RefCell<Option<Rc<VideoMemory>>> = const { RefCell::new(None) };
+}
+
+struct RestoreVideoMemory(Option<Rc<VideoMemory>>);
+
+impl Drop for RestoreVideoMemory {
+    fn drop(&mut self) {
+        VIDEO_MEMORY.replace(self.0.take());
+    }
+}
+
+/// Install one clip's admission around its synchronous processing. Callers also
+/// install `None` for ordinary clips, since Rayon can run a nested job on this thread.
+pub fn with_video_memory_reservation<T>(
+    reservation: Option<VideoMemoryReservation>,
+    work: impl FnOnce() -> T,
+) -> T {
+    let memory = reservation.map(|reserve| {
+        Rc::new(VideoMemory {
+            reserve,
+            output_elements: Cell::new(0),
+            scratch_bytes: Cell::new(0),
+        })
+    });
+    let _restore = RestoreVideoMemory(VIDEO_MEMORY.replace(memory));
+    work()
+}
+
+/// Admit the clip's peak for this kind of buffer before parallel pixel work.
+/// A fallback can reuse the reservation after the first attempt drops its buffers.
+pub(super) fn reserve_video_buffer(buffer: VideoBuffer) -> Result<(), TransformError> {
+    let Some(memory) = VIDEO_MEMORY.with(|current| current.borrow().clone()) else {
+        return Ok(());
+    };
+    let (count, charged, new_buffer): (_, _, fn(usize) -> VideoBuffer) = match buffer {
+        VideoBuffer::OutputElements(count) => {
+            (count, &memory.output_elements, VideoBuffer::OutputElements)
+        }
+        VideoBuffer::ScratchBytes(count) => {
+            (count, &memory.scratch_bytes, VideoBuffer::ScratchBytes)
+        }
+    };
+    let additional = count.saturating_sub(charged.get());
+    if additional > 0 {
+        (memory.reserve)(new_buffer(additional)).map_err(TransformError::CpuBudgetExhausted)?;
+        charged.set(charged.get().max(count));
+    }
+    Ok(())
 }
 
 /// Trait for model-specific vision preprocessors.
@@ -211,16 +277,31 @@ pub trait VisionPreProcessor: Send + Sync {
 
     /// Preprocess one decoded video clip represented as borrowed RGB frame
     /// buffers. Implementations can override this to avoid materializing
-    /// `DynamicImage` objects after media decode.
+    /// `DynamicImage` objects after media decode. The default refuses the
+    /// clip in the words of the default
+    /// [`preprocess_video`](Self::preprocess_video).
     fn preprocess_video_rgb(
         &self,
         _frames: &[RgbFrameRef<'_>],
         _clip: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         Err(TransformError::ShapeError(format!(
-            "{} does not support RGB video preprocessing",
+            "{} does not support video preprocessing",
             self.model_name()
         )))
+    }
+
+    /// [`preprocess_video_rgb`](Self::preprocess_video_rgb) for a clip whose
+    /// decoder reported how its frames were sampled from the source, for a
+    /// processor whose outputs carry the frames' source indices or times. The
+    /// default ignores `sampling`.
+    fn preprocess_video_rgb_sampled(
+        &self,
+        frames: &[RgbFrameRef<'_>],
+        clip: &VideoClipOptions,
+        _sampling: Option<&VideoSamplingInfo>,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        self.preprocess_video_rgb(frames, clip)
     }
 
     /// Calculate the number of vision tokens for a given image size.
@@ -237,7 +318,8 @@ pub trait VisionPreProcessor: Send + Sync {
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError>;
 
     /// Estimate the number of image tensor elements from the decoded dimensions.
-    /// A processor without an estimate leaves admission to the actual output.
+    /// Generic preprocessing can use the actual output when no estimate is available.
+    /// Managed SGLang compact encoding requires an estimate before allocating image tensors.
     fn image_input_elements(&self, _width: u32, _height: u32) -> Option<usize> {
         None
     }
@@ -260,6 +342,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn video_reservation_keeps_peak_and_restores_after_unwind() {
+        use std::{
+            panic::{catch_unwind, AssertUnwindSafe},
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        let charged = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&charged);
+        with_video_memory_reservation(
+            Some(Arc::new(move |buffer| {
+                let bytes = match buffer {
+                    VideoBuffer::OutputElements(elements) => elements * 2,
+                    VideoBuffer::ScratchBytes(bytes) => bytes,
+                };
+                observed.fetch_add(bytes, Ordering::Relaxed);
+                Ok(())
+            })),
+            || {
+                reserve_video_buffer(VideoBuffer::OutputElements(10)).unwrap();
+                reserve_video_buffer(VideoBuffer::ScratchBytes(7)).unwrap();
+
+                let panic = catch_unwind(AssertUnwindSafe(|| {
+                    with_video_memory_reservation(None, || {
+                        reserve_video_buffer(VideoBuffer::OutputElements(99)).unwrap();
+                        panic!("simulated clip failure");
+                    });
+                }));
+                assert!(panic.is_err());
+
+                reserve_video_buffer(VideoBuffer::ScratchBytes(7)).unwrap();
+                reserve_video_buffer(VideoBuffer::OutputElements(10)).unwrap();
+                reserve_video_buffer(VideoBuffer::OutputElements(13)).unwrap();
+                assert_eq!(charged.load(Ordering::Relaxed), 33);
+            },
+        );
+        reserve_video_buffer(VideoBuffer::OutputElements(99)).unwrap();
+        assert_eq!(charged.load(Ordering::Relaxed), 33);
+    }
+
+    #[test]
     fn test_preprocessed_encoder_inputs_geometry_accessors() {
         let encoder_input = Array4::<f32>::zeros((2, 3, 336, 336));
         let inputs = PreprocessedEncoderInputs::new(
@@ -268,7 +390,6 @@ mod tests {
             vec![(640, 480), (800, 600)],
         );
 
-        assert_eq!(inputs.channels().unwrap(), 3);
         assert_eq!(inputs.height().unwrap(), 336);
         assert_eq!(inputs.width().unwrap(), 336);
     }

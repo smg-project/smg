@@ -11,10 +11,9 @@ use std::{
 use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::RwLock;
 use rustc_hash::FxBuildHasher;
-use tracing::debug;
 
 use super::{
-    common::{intern_tenant, MatchResult, TenantId, MATCHED_TENANTS_CAP},
+    common::{ensure_tenant_row, intern_tenant, MatchResult, TenantId, MATCHED_TENANTS_CAP},
     RadixTree,
 };
 use crate::snapshot::{SnapshotNode, TreeSnapshot};
@@ -34,6 +33,11 @@ type NodeRef = Arc<Node>;
 /// This reduces memory by ~90% vs default while maintaining good concurrency.
 const ROOT_SHARD_COUNT: usize = 32;
 const NODE_SHARD_COUNT: usize = 2;
+
+/// What a node counts in the size budget beside the characters of its text,
+/// for each tenant that stands on it: a node holds its maps and its header
+/// whatever the length of its text.
+pub(crate) const NODE_WEIGHT: usize = 1024;
 
 /// Create a children DashMap for non-root nodes
 #[inline]
@@ -168,6 +172,14 @@ fn take_chars(s: &str, n: usize) -> String {
         .unwrap_or_else(|| s.to_string())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Characters [`NodeText::split_at_char`] walked on this thread to find a
+    /// byte index. A test reads it to pin that an insert splits an edge
+    /// without that walk.
+    static SPLIT_WALK_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Node text with cached character count to avoid repeated O(n) chars().count() calls.
 #[derive(Debug)]
 struct NodeText {
@@ -219,6 +231,8 @@ impl NodeText {
         }
 
         // Find byte index for the character boundary
+        #[cfg(test)]
+        SPLIT_WALK_CHARS.set(SPLIT_WALK_CHARS.get() + char_idx);
         let byte_idx = self
             .text
             .char_indices()
@@ -226,6 +240,16 @@ impl NodeText {
             .map(|(i, _)| i)
             .unwrap_or(self.text.len());
 
+        self.split_at(char_idx, byte_idx)
+    }
+
+    /// Split the text at a boundary the caller already located: `char_idx`
+    /// characters and `byte_idx` bytes from the start, as
+    /// [`shared_prefix_len`] reports them for this text, with `char_idx` at
+    /// most the text's character count. Both halves are copied by the byte
+    /// index: nothing walks the text to find it again.
+    #[inline]
+    fn split_at(&self, char_idx: usize, byte_idx: usize) -> (NodeText, NodeText) {
         let prefix = NodeText {
             text: self.text[..byte_idx].to_string(),
             char_count: char_idx,
@@ -293,6 +317,31 @@ struct Node {
     path_hash: AtomicU64,
 }
 
+/// Takes the children apart by a stack: the derived drop would recurse one
+/// frame per level, and a path is as deep as the texts inserted along it
+/// nest. Only the last owner of a child takes its children; a child another
+/// holder keeps leaves them to its own drop.
+impl Drop for Node {
+    fn drop(&mut self) {
+        fn take(children: &DashMap<char, NodeRef, CharHasherBuilder>, stack: &mut Vec<NodeRef>) {
+            children.retain(|_, child| {
+                stack.push(Arc::clone(child));
+                false
+            });
+        }
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = Vec::new();
+        take(&self.children, &mut stack);
+        while let Some(child) = stack.pop() {
+            if let Some(child) = Arc::into_inner(child) {
+                take(&child.children, &mut stack);
+            }
+        }
+    }
+}
+
 impl Node {
     /// Up to [`MATCHED_TENANTS_CAP`] tenants of this node, in map order.
     fn matched_tenants(&self) -> Vec<TenantId> {
@@ -337,9 +386,10 @@ fn node_parent_is(node: &NodeRef, parent: &NodeRef) -> bool {
 #[derive(Debug)]
 pub struct Tree {
     root: NodeRef,
-    /// Per-tenant character count for size tracking. Using TenantId for consistency.
+    /// Per-tenant size: the characters of the nodes a tenant stands on plus
+    /// `NODE_WEIGHT` for each of them. Using TenantId for consistency.
     tenant_char_count: TenantMap<usize>,
-    /// Tree-wide char total (sum of `tenant_char_count`); the budget
+    /// Tree-wide total (sum of `tenant_char_count`); the budget
     /// checked by `evict_tenant_by_size`
     total_char_count: AtomicUsize,
     /// The node each hashed insert ended at, by path hash, so a path named
@@ -675,39 +725,47 @@ impl Tree {
         let tenant_id = intern_tenant(tenant);
 
         // Ensure tenant exists at root (don't update timestamp - root is never evicted)
-        self.root
-            .tenant_last_access_time
-            .entry(Arc::clone(&tenant_id))
-            .or_insert(0);
-
-        self.tenant_char_count
-            .entry(Arc::clone(&tenant_id))
-            .or_insert(0);
+        ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
+        ensure_tenant_row(&self.tenant_char_count, &tenant_id);
 
         // Descend from the root inserting the whole text.
-        self.insert_from(Arc::clone(&self.root), text, tenant_id, naming);
+        self.insert_from(text, None, tenant_id, naming);
     }
 
-    /// Insert `remaining` for `tenant_id` starting the descent at `start` (treated
-    /// as the parent of the first edge), reusing [`Self::insert_text`]'s node-split
-    /// / tenant-attach / leaf-timestamp logic. The caller owns the root bookkeeping
+    /// Insert `text` for `tenant_id`, reusing [`Self::insert_text`]'s node-split
+    /// / tenant-attach / leaf-timestamp logic. The descent starts at the root,
+    /// or at `resume`: a node the caller matched, given as the edge that
+    /// reaches it (its parent and that edge's char), the node, and the bytes
+    /// of `text` its path covers. The caller owns the root bookkeeping
     /// (`tenant_last_access_time` / `tenant_char_count` entries) and, when resuming
     /// below the root, attaching `tenant_id` to the ancestor nodes on the matched
     /// path (which this method does not touch).
     ///
-    /// [`Self::match_and_insert_with`] resumes below the root only while its
-    /// replay found every recorded edge in place; after a lost edge (an eviction
-    /// detached a path node while the caller chose the tenant) it descends again
-    /// from the root over the whole text, and this method credits only the edges
-    /// it newly attaches, so nothing is counted twice.
+    /// Below the root each step is made under the edge that reaches the node
+    /// it stands on: the edge is confirmed to still name the node and its
+    /// shard read guard is held through the step, as the replay of
+    /// [`Self::match_and_insert_with`] holds it for an attach. An eviction
+    /// detaches a node only while it is empty, under that shard's write lock
+    /// (see `detach_if_empty`), so a node a suffix is spliced under is in the
+    /// tree and stays there. After a lost edge (the node was detached or
+    /// split since the descent reached it) the descent starts again at the
+    /// root over the whole text; this method credits only the edges it newly
+    /// attaches, so nothing is counted twice. The access-time stamp behind the
+    /// loop is written with no edge held.
     fn insert_from(
         &self,
-        start: NodeRef,
-        mut remaining: &str,
+        text: &str,
+        resume: Option<(NodeRef, char, NodeRef, usize)>,
         tenant_id: TenantId,
         naming: Naming,
     ) {
-        let mut prev = start;
+        // The edge that reaches `prev` (none at the root, which never leaves
+        // the tree), the node the next step is made under, and the text
+        // still to insert below it.
+        let (mut above, mut prev, mut remaining) = match resume {
+            Some((parent, key, node, covered)) => (Some((parent, key)), node, &text[covered..]),
+            None => (None, Arc::clone(&self.root), text),
+        };
 
         // Result type to carry state out of the match block
         // This allows the entry guard to be dropped before we update prev
@@ -720,6 +778,19 @@ impl Tree {
         }
 
         while let Some(first_char) = remaining.chars().next() {
+            let edge = above
+                .as_ref()
+                .and_then(|(parent, key)| parent.children.get(key));
+            if above.is_some()
+                && !edge
+                    .as_ref()
+                    .is_some_and(|edge| Arc::ptr_eq(edge.value(), &prev))
+            {
+                drop(edge);
+                (above, prev, remaining) = (None, Arc::clone(&self.root), text);
+                continue;
+            }
+
             // Use entry API for atomic check-and-insert semantics (required for thread safety)
             let step = match prev.children.entry(first_char) {
                 Entry::Vacant(entry) => {
@@ -738,7 +809,7 @@ impl Tree {
                     });
 
                     // Attach tenant to the new leaf node with timestamp
-                    self.add_tenant_chars(&tenant_id, remaining_char_count);
+                    self.add_tenant_chars(&tenant_id, remaining_char_count + NODE_WEIGHT);
                     new_node
                         .tenant_last_access_time
                         .insert(Arc::clone(&tenant_id), epoch);
@@ -763,7 +834,7 @@ impl Tree {
                     if shared_count < matched_node_text_count {
                         // Split the matched node
                         let (matched_text, contracted_text) =
-                            matched_node_text.split_at_char(shared_count);
+                            matched_node_text.split_at(shared_count, shared_bytes);
                         let matched_text_count = shared_count;
 
                         // Drop read lock before creating new node
@@ -796,6 +867,13 @@ impl Tree {
                             last_tenant: RwLock::new(last_tenant),
                             path_hash: AtomicU64::new(0),
                         });
+                        // The prefix node is one node more for each tenant
+                        // of the cloned map: its characters stand in their
+                        // counts already, its weight does not. Counted here,
+                        // before any walker can reach the node.
+                        for entry in &new_node.tenant_last_access_time {
+                            self.add_tenant_chars(entry.key(), NODE_WEIGHT);
+                        }
                         *matched_node.parent.write() = Some(Arc::downgrade(&new_node));
                         *matched_node_text_write = contracted_text;
                         drop(matched_node_text_write);
@@ -810,7 +888,7 @@ impl Tree {
                         // even against a concurrent same-tenant replay that
                         // raced the clone above.
                         if new_node.attach_tenant_if_absent(&tenant_id, 0) {
-                            self.add_tenant_chars(&tenant_id, matched_text_count);
+                            self.add_tenant_chars(&tenant_id, matched_text_count + NODE_WEIGHT);
                         }
 
                         entry.insert(Arc::clone(&new_node));
@@ -826,9 +904,11 @@ impl Tree {
                         // Ensure tenant exists at this intermediate node,
                         // counting only on first attach (atomic) so a
                         // concurrent same-tenant attach can't double-credit.
-                        if matched_node.attach_tenant_if_absent(&tenant_id, 0) {
-                            self.add_tenant_chars(&tenant_id, matched_node_text_count);
-                        }
+                        self.attach_counted(
+                            &matched_node,
+                            &tenant_id,
+                            matched_node_text_count + NODE_WEIGHT,
+                        );
 
                         InsertStep::Continue {
                             next_prev: matched_node,
@@ -839,12 +919,14 @@ impl Tree {
             };
 
             // Entry guard is now dropped - safe to update prev
+            drop(edge);
             match step {
                 InsertStep::Done => return, // New leaf created with timestamp, we're done
                 InsertStep::Continue {
                     next_prev,
                     advance_bytes,
                 } => {
+                    above = Some((prev, first_char));
                     prev = next_prev;
                     remaining = &remaining[advance_bytes..];
                 }
@@ -1114,23 +1196,9 @@ impl Tree {
         let tenant_id = intern_tenant(tenant);
 
         // ---- Phase 2: INSERT for `tenant_id` without re-walking the prefix ----
-        // Root bookkeeping (mirrors insert_text): ensure-present, so read first
-        // and take the write-locked entry only when it is missing.
-        if !self
-            .root
-            .tenant_last_access_time
-            .contains_key(tenant_id.as_ref())
-        {
-            self.root
-                .tenant_last_access_time
-                .entry(Arc::clone(&tenant_id))
-                .or_insert(0);
-        }
-        if !self.tenant_char_count.contains_key(tenant_id.as_ref()) {
-            self.tenant_char_count
-                .entry(Arc::clone(&tenant_id))
-                .or_insert(0);
-        }
+        // The root bookkeeping of insert_text: ensure-present, read first.
+        ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
+        ensure_tenant_row(&self.tenant_char_count, &tenant_id);
 
         // Re-attach the inserting tenant to every full-match ancestor node, the
         // epoch-0 intermediate attach `insert_text` performs while descending.
@@ -1170,9 +1238,7 @@ impl Tree {
             // match-time count would over-credit a node truncated since.
             // Count only on first attach (atomic).
             let text_guard = node.text.read();
-            if node.attach_tenant_if_absent(&tenant_id, 0) {
-                self.add_tenant_chars(&tenant_id, text_guard.char_count());
-            }
+            self.attach_counted(node, &tenant_id, text_guard.char_count() + NODE_WEIGHT);
             drop(text_guard);
             drop(edge);
         }
@@ -1185,8 +1251,8 @@ impl Tree {
             // splices the suffix under live nodes, so the prompt is cached.
             // One extra descent, in the rare case.
             self.insert_from(
-                Arc::clone(&self.root),
                 text,
+                None,
                 tenant_id,
                 path_hash.map_or(Naming::None, Naming::Newest),
             );
@@ -1206,13 +1272,22 @@ impl Tree {
             // Fall-off: splice only the unmatched suffix below `current`,
             // reusing insert_text's exact loop (handles split-continue + the
             // final-leaf real timestamp). The matched prefix is not re-walked.
-            let fall_off = match current {
-                Some(i) => Arc::clone(&path[i]),
-                None => Arc::clone(&self.root),
-            };
+            // The replay passed `current` unchecked where the tenant stood on
+            // it already, and an eviction may have emptied and detached it
+            // since: the splice confirms the edge that reaches it and holds
+            // it (see `insert_from`).
+            let resume = current.map(|i| {
+                let parent = if i == 0 { &self.root } else { &path[i - 1] };
+                (
+                    Arc::clone(parent),
+                    keys[i],
+                    Arc::clone(&path[i]),
+                    text.len() - remaining.len(),
+                )
+            });
             self.insert_from(
-                fall_off,
-                remaining,
+                text,
+                resume,
                 tenant_id,
                 path_hash.map_or(Naming::None, Naming::Newest),
             );
@@ -1369,8 +1444,8 @@ impl Tree {
             .collect()
     }
 
-    /// Evict cache entries until the tree-wide char total is at or under
-    /// `max_size`.
+    /// Evict cache entries until the tree-wide size
+    /// ([`Self::total_char_size`]) is at or under `max_size`.
     ///
     /// The budget is shared across all tenants of this tree: eviction triggers
     /// on the tree-wide total (no single tenant has to exceed anything) and
@@ -1406,11 +1481,6 @@ impl Tree {
             }
         }
 
-        debug!("Before eviction - Used size per tenant:");
-        for entry in &self.tenant_char_count {
-            debug!("Tenant: {}, Size: {}", entry.key(), entry.value());
-        }
-
         // Process eviction until the tree-wide total obeys the budget
         while self.total_char_size() > max_size {
             let Some(Reverse(entry)) = pq.pop() else {
@@ -1436,12 +1506,9 @@ impl Tree {
                 continue;
             }
 
-            // Decrement when removing tenant from node
-            let node_len = node.text.read().char_count();
+            // Remove tenant from node, and decrement by what it held there
+            let node_len = self.remove_tenant_from_node(&node, &tenant);
             self.sub_tenant_chars(&tenant, node_len);
-
-            // Remove tenant from node
-            node.tenant_last_access_time.remove(tenant.as_ref());
 
             // Get parent reference outside of the borrow scope
             // Use Weak::upgrade() to get a strong reference if the parent still exists
@@ -1485,11 +1552,6 @@ impl Tree {
         // that crossed the node's detach) leaves here, so the map never
         // outgrows the tree's hashed nodes by more than one eviction pass.
         self.hashed.retain(|_, node| node.strong_count() > 0);
-
-        debug!("After eviction - Used size per tenant:");
-        for entry in &self.tenant_char_count {
-            debug!("Tenant: {}, Size: {}", entry.key(), entry.value());
-        }
     }
 
     pub fn get_tenant_char_count(&self) -> HashMap<String, usize> {
@@ -1507,13 +1569,13 @@ impl Tree {
 
         while let Some(curr) = stack.pop() {
             // Use cached char count instead of chars().count()
-            let text_count = curr.text.read().char_count();
+            let node_size = curr.text.read().char_count() + self.weight_of(&curr);
 
             for tenant in &curr.tenant_last_access_time {
                 let size = used_size_per_tenant
                     .entry(tenant.key().to_string())
                     .or_insert(0);
-                *size += text_count;
+                *size += node_size;
             }
 
             for child in &curr.children {
@@ -1538,9 +1600,26 @@ impl Tree {
     }
 
     /// Remove a tenant from all nodes in the tree (including root), detach
-    /// nodes the removal emptied, and drop the tenant's char-count entry.
-    /// Used for mesh eviction propagation and worker removal — size-based
-    /// eviction never fires for a tenant whose count no longer grows.
+    /// nodes the removal emptied, and drop the tenant's char-count entry
+    /// once it reads zero. Used for mesh eviction propagation and worker
+    /// removal — size-based eviction never fires for a tenant whose count no
+    /// longer grows.
+    ///
+    /// Inserts for the tenant may run beside the purge, so its count is
+    /// debited by what each removal took out, as eviction debits, and is
+    /// never dropped whole: a count dropped whole left a node attached or
+    /// split off meanwhile standing uncounted. While the count reads
+    /// above zero behind a pass, the purge walks the whole tree again,
+    /// `PURGE_PASSES` passes at most, until a walk finds no node: a split
+    /// by another tenant may have handed the tenant's prefix to a node
+    /// the walk never saw. A node a split makes in the last pass between
+    /// the walk and its child's removal stays the tenant's, counted, until
+    /// its next purge. An insert counts a node ahead of attaching the tenant
+    /// to it (see `attach_counted`), so that count is written when the purge
+    /// takes the ownership. What can still drift is a count with no node
+    /// behind it where a merge or a restore attached the node ahead of the
+    /// walk and counts behind the debit. Such a count stays with the
+    /// tenant's entry.
     pub fn remove_tenant_all(&self, tenant_id: &TenantId) {
         let expected_chars = self.tenant_char_size(tenant_id);
 
@@ -1548,12 +1627,12 @@ impl Tree {
         // but global removal must include it.
         self.remove_tenant_from_node(&self.root, tenant_id);
         if expected_chars == 0 {
-            self.tenant_char_count.remove(tenant_id);
+            self.drop_count_at_zero(tenant_id);
             return;
         }
 
         let mut nodes: Vec<(NodeRef, u64)> = Vec::new();
-        self.collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
+        Self::collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
 
         // Normal inserts attach a tenant to every ancestor, allowing the
         // pruned walk above to skip unrelated subtrees. Older snapshots and
@@ -1562,38 +1641,70 @@ impl Tree {
         // complete walk for correctness.
         let collected_chars: usize = nodes
             .iter()
-            .map(|(node, _)| node.text.read().char_count())
+            .map(|(node, _)| node.text.read().char_count() + NODE_WEIGHT)
             .sum();
         if collected_chars != expected_chars {
             nodes.clear();
             self.collect_tenant_nodes(&self.root, tenant_id, &mut nodes);
         }
-        for (node, _) in &nodes {
-            self.remove_tenant_from_node(node, tenant_id);
-            self.detach_empty_ancestors(node);
+        let mut passes = 1;
+        loop {
+            let mut removed = 0;
+            for (node, _) in &nodes {
+                removed += self.remove_tenant_from_node(node, tenant_id);
+                self.detach_empty_ancestors(node);
+            }
+            self.sub_tenant_chars(tenant_id, removed);
+            // Another tenant's insert that split a node between the walk and
+            // that node's removal left the tenant's prefix on a node the walk
+            // never saw, under ancestors this pass cleared: the count still
+            // holds it, and only the complete walk reaches it.
+            if passes == Self::PURGE_PASSES || self.tenant_char_size(tenant_id) == 0 {
+                break;
+            }
+            passes += 1;
+            nodes.clear();
+            self.collect_tenant_nodes(&self.root, tenant_id, &mut nodes);
+            if nodes.is_empty() {
+                break;
+            }
         }
-        if let Some((_, count)) = self.tenant_char_count.remove(tenant_id) {
-            self.total_char_count.fetch_sub(count, Ordering::Relaxed);
-        }
+        self.drop_count_at_zero(tenant_id);
+    }
+
+    /// The passes one purge makes at most: its first, and one more for each
+    /// pass that ends with the tenant's count above zero. The first pass
+    /// walks the tree twice where its pruned walk and the count disagree.
+    const PURGE_PASSES: usize = 3;
+
+    /// Drops a tenant's count entry where it reads zero, and only there: an
+    /// insert may have counted since the entry was last read.
+    fn drop_count_at_zero(&self, tenant_id: &TenantId) {
+        self.tenant_char_count
+            .remove_if(tenant_id, |_, count| *count == 0);
     }
 
     /// Fast tenant walk for the common prefix-closed ownership shape. If a
     /// child does not contain the tenant, none of its descendants can contain
     /// it either, so the entire unrelated subtree can be skipped.
     fn collect_tenant_nodes_pruned(
-        &self,
         node: &NodeRef,
         tenant_id: &TenantId,
         result: &mut Vec<(NodeRef, u64)>,
     ) {
-        for child in &node.children {
-            let child = child.value();
-            let Some(ts) = child.tenant_last_access_time.get(tenant_id) else {
-                continue;
-            };
-            result.push((Arc::clone(child), *ts));
-            drop(ts);
-            self.collect_tenant_nodes_pruned(child, tenant_id, result);
+        // A stack, not recursion: a path is as deep as the texts inserted
+        // along it nest, and a frame per level would overflow the thread.
+        let mut stack = vec![Arc::clone(node)];
+        while let Some(node) = stack.pop() {
+            for child in &node.children {
+                let child = child.value();
+                let Some(ts) = child.tenant_last_access_time.get(tenant_id) else {
+                    continue;
+                };
+                result.push((Arc::clone(child), *ts));
+                drop(ts);
+                stack.push(Arc::clone(child));
+            }
         }
     }
 
@@ -1618,7 +1729,8 @@ impl Tree {
     /// under the same char after the caller's emptiness check, and the fused
     /// walk's insert replay attaches a tenant to this very node under this
     /// entry's shard read guard once it has confirmed the edge (see
-    /// `match_and_insert_dyn`). Removing the key unconditionally would drop that
+    /// `match_and_insert_dyn`), as an insert splices a suffix below this node
+    /// (see `insert_from`). Removing the key unconditionally would drop that
     /// live replacement, or a node whose tenant was just credited for it, with
     /// every descendant it owns: the index silently shrinks or the credit leaks.
     /// `remove_if` evaluates the predicate under the shard lock, so the checks
@@ -1661,10 +1773,7 @@ impl Tree {
                 break;
             }
 
-            let node_chars = node.text.read().char_count();
-            if self.remove_tenant_from_node(&node, tenant_id) {
-                evicted += node_chars;
-            }
+            evicted += self.remove_tenant_from_node(&node, tenant_id);
         }
 
         // Update tenant char count and tree-wide total
@@ -1677,34 +1786,66 @@ impl Tree {
         tenant_id: &TenantId,
         result: &mut Vec<(NodeRef, u64)>,
     ) {
-        // Skip root node as it should never be evicted
-        if !Arc::ptr_eq(node, &self.root) {
-            if let Some(ts) = node.tenant_last_access_time.get(tenant_id) {
-                result.push((Arc::clone(node), *ts));
+        // A stack, not recursion, as in `collect_tenant_nodes_pruned`.
+        let mut stack = vec![Arc::clone(node)];
+        while let Some(node) = stack.pop() {
+            // Skip root node as it should never be evicted
+            if !Arc::ptr_eq(&node, &self.root) {
+                if let Some(ts) = node.tenant_last_access_time.get(tenant_id) {
+                    result.push((Arc::clone(&node), *ts));
+                }
             }
-        }
-
-        for child in &node.children {
-            self.collect_tenant_nodes(child.value(), tenant_id, result);
+            let start = stack.len();
+            for child in &node.children {
+                stack.push(Arc::clone(child.value()));
+            }
+            // Popped in map order, as the recursion took them: the eviction
+            // by tenant sorts by time with a stable sort, so equal times keep
+            // this order.
+            stack[start..].reverse();
         }
     }
 
-    #[expect(
-        clippy::unused_self,
-        reason = "method logically belongs to the tree instance; keeps API consistent with collect_tenant_nodes"
-    )]
-    fn remove_tenant_from_node(&self, node: &NodeRef, tenant_id: &TenantId) -> bool {
-        node.tenant_last_access_time.remove(tenant_id).is_some()
+    /// Removes a tenant's ownership of a node and returns the size it held
+    /// there, the node's chars and its weight, zero where it held none.
+    ///
+    /// The ownership leaves and the length is read under one `text` read
+    /// guard, as a replay credits it: an insert's split truncates the node
+    /// and clones its tenant map in one `text` write section, so it hands the
+    /// tenant's prefix to the new node with its count, or it runs behind both
+    /// steps. Read apart, a split between the two left the count off by the
+    /// prefix: high where the length was read behind the removal, short
+    /// where it was read ahead. A merge's split ([`Self::merge_tree`]) clones
+    /// the map ahead of its write section: a removal between the two is
+    /// debited whole, and the new node keeps the tenant with its chars
+    /// uncounted.
+    fn remove_tenant_from_node(&self, node: &NodeRef, tenant_id: &TenantId) -> usize {
+        let text = node.text.read();
+        if node.tenant_last_access_time.remove(tenant_id).is_none() {
+            return 0;
+        }
+        text.char_count() + self.weight_of(node)
     }
 
-    /// Get the char count for a specific tenant.
+    /// A tenant's share of [`Self::total_char_size`].
     pub fn tenant_char_size(&self, tenant: &TenantId) -> usize {
         self.tenant_char_count.get(tenant).map(|v| *v).unwrap_or(0)
     }
 
-    /// Tree-wide char total (sum of per-tenant counts).
+    /// Tree-wide size (sum of per-tenant counts): for each tenant the
+    /// characters of the nodes it stands on plus 1,024 for each of them.
     pub fn total_char_size(&self) -> usize {
         self.total_char_count.load(Ordering::Relaxed)
+    }
+
+    /// What `node` counts beside its characters for each tenant on it. The
+    /// root is one node whatever the tree holds: it counts nothing.
+    fn weight_of(&self, node: &NodeRef) -> usize {
+        if Arc::ptr_eq(node, &self.root) {
+            0
+        } else {
+            NODE_WEIGHT
+        }
     }
 
     /// Fold `chars` into a tenant's count and the tree-wide total.
@@ -1717,6 +1858,35 @@ impl Tree {
             .and_modify(|count| *count += chars)
             .or_insert(chars);
         self.total_char_count.fetch_add(chars, Ordering::Relaxed);
+    }
+
+    /// Attach `tenant_id` to `node` where it does not stand there yet, and
+    /// count `size` for it. The count is written ahead of the ownership and
+    /// taken back where another insert attached the tenant first: a removal
+    /// that takes the ownership finds its count written, so the debit is
+    /// whole and no count is left with no node behind it.
+    fn attach_counted(&self, node: &NodeRef, tenant_id: &TenantId, size: usize) {
+        if node
+            .tenant_last_access_time
+            .contains_key(tenant_id.as_ref())
+        {
+            return;
+        }
+        self.add_tenant_chars(tenant_id, size);
+        if !node.attach_tenant_if_absent(tenant_id, 0) {
+            self.sub_tenant_chars(tenant_id, size);
+            // A removal of the tenant that ran since the count was written
+            // took it off the root and found the row above zero, so the row
+            // leaves at zero, as it does behind a removal. An eviction never
+            // takes the root and keeps a zero row: the tenant stays registered.
+            if !self
+                .root
+                .tenant_last_access_time
+                .contains_key(tenant_id.as_ref())
+            {
+                self.drop_count_at_zero(tenant_id);
+            }
+        }
     }
 
     /// Subtract evicted `chars` from a tenant's count and the tree-wide
@@ -2010,12 +2180,16 @@ impl Tree {
         let edge_chars = snap_node.edge.chars().count();
         for (tenant_str, epoch) in &snap_node.tenants {
             let tenant_id = intern_tenant(tenant_str);
-            target
+            let listed_before = target
                 .tenant_last_access_time
-                .insert(Arc::clone(&tenant_id), *epoch);
+                .insert(Arc::clone(&tenant_id), *epoch)
+                .is_some();
 
-            // Track char counts
-            self.add_tenant_chars(&tenant_id, edge_chars);
+            // Track char counts: once a membership, also where the snapshot
+            // lists a tenant twice on one node (the entry listed last stands).
+            if !listed_before {
+                self.add_tenant_chars(&tenant_id, edge_chars + self.weight_of(target));
+            }
         }
 
         // Restore children
@@ -2051,7 +2225,11 @@ impl Tree {
             });
 
             self.restore_node(&child_node, nodes, idx);
-            target.children.insert(first_char, child_node);
+            // A later child under the same first character replaces the
+            // earlier one: the replaced subtree gives its credit back.
+            if let Some(replaced) = target.children.insert(first_char, child_node) {
+                self.release_tenant_counts(&replaced);
+            }
         }
     }
 
@@ -2172,6 +2350,11 @@ impl Tree {
                         last_tenant: RwLock::new(local_child.last_tenant.read().clone()),
                         path_hash: AtomicU64::new(0),
                     });
+                    // One node more for each tenant cloned from the local
+                    // child: its characters are counted, its weight is not.
+                    for entry in &split_node.tenant_last_access_time {
+                        self.add_tenant_chars(entry.key(), NODE_WEIGHT);
+                    }
                     // Union remote tenants into the split node, updating
                     // tenant_char_count for newly added tenants.
                     let split_chars = shared;
@@ -2259,7 +2442,7 @@ impl Tree {
                     .insert(Arc::clone(&tenant_id), remote_epoch);
 
                 if is_new {
-                    self.add_tenant_chars(&tenant_id, edge_chars());
+                    self.add_tenant_chars(&tenant_id, edge_chars() + self.weight_of(node));
                 }
             }
         }
@@ -2272,10 +2455,32 @@ impl Tree {
     fn accumulate_tenant_counts(&self, node: &NodeRef) {
         let edge_chars = node.text.read().char_count();
         for entry in &node.tenant_last_access_time {
-            self.add_tenant_chars(entry.key(), edge_chars);
+            self.add_tenant_chars(entry.key(), edge_chars + NODE_WEIGHT);
         }
         for child_entry in &node.children {
             self.accumulate_tenant_counts(child_entry.value());
+        }
+    }
+
+    /// Walk a subtree that a restore replaced and take its tenant char
+    /// counts back out of the tree-level `tenant_char_count` map: the
+    /// reverse of `accumulate_tenant_counts`. A count left at zero leaves
+    /// where the root does not list the tenant, as it does behind a removal.
+    fn release_tenant_counts(&self, node: &NodeRef) {
+        let edge_chars = node.text.read().char_count();
+        for entry in &node.tenant_last_access_time {
+            let tenant_id = entry.key();
+            self.sub_tenant_chars(tenant_id, edge_chars + NODE_WEIGHT);
+            if !self
+                .root
+                .tenant_last_access_time
+                .contains_key(tenant_id.as_ref())
+            {
+                self.drop_count_at_zero(tenant_id);
+            }
+        }
+        for child_entry in &node.children {
+            self.release_tenant_counts(child_entry.value());
         }
     }
 
@@ -2344,4 +2549,5 @@ impl RadixTree for Tree {
 //  Unit tests
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "test diagnostics")]
+#[path = "../tests/unit/string_tree/tests.rs"]
 mod tests;

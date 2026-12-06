@@ -63,15 +63,17 @@ pub(super) const CHUNK_FLUSH_BYTES: usize = 16 * 1024;
 /// not by doubling).
 pub(super) const FRAME_ROOM: usize = 2 * CHUNK_FLUSH_BYTES;
 
-/// The unsent bytes at which a chat burst's frame takes [`CHAT_BURST_ROOM`]
-/// (`ChatStream::read_engine`): an eighth of a frame, half the stream's first
-/// room, so a paced engine's frames, one event each, stay under it and keep
-/// the room they have.
+/// The unsent bytes at which a burst's frame takes [`CHAT_BURST_ROOM`] on the
+/// chat stream and on the Messages stream
+/// (`StreamingProcessor::take_burst_room`): an eighth of a frame, half the
+/// stream's first room, so a paced engine's frames, one event each, stay
+/// under it and keep the room they have.
 pub(super) const CHAT_BURST_MARK: usize = CHUNK_FLUSH_BYTES / 8;
 
-/// The room the chat loop's frame buffer takes once a burst's unsent bytes
-/// reach [`CHAT_BURST_MARK`] (`ChatStream::read_engine`): one frame and two
-/// such marks. The frame leaves at the flush bound plus the event that
+/// The room the frame buffer of the chat loop and of the Messages loop takes
+/// once a burst's unsent bytes reach [`CHAT_BURST_MARK`]
+/// (`StreamingProcessor::take_burst_room`): one frame and two such marks.
+/// The frame leaves at the flush bound plus the event that
 /// crossed it, and what it leaves behind still holds the next burst up to
 /// its own mark, so each frame of a burst costs one reservation: taken back
 /// in place when the connection has dropped the sent frame, a fresh
@@ -88,13 +90,17 @@ pub(super) const CHAT_BURST_ROOM: usize = CHUNK_FLUSH_BYTES + 2 * CHAT_BURST_MAR
 /// head up to and including `"choices":[` is serialized once per stream and
 /// copied in front of each chunk, so a chunk costs the serialization of its
 /// choice and usage only. The bytes are exactly those of a serialized
-/// [`super::ChatChunkWithUsage`] (the chunk-level `usage: null` placeholder included).
-pub(super) struct ChatChunkFrame {
+/// `ChatCompletionStreamResponse`, plus the chunk-level `usage: null`
+/// placeholder where the wire asks for one.
+pub(crate) struct ChatChunkFrame {
     head: Vec<u8>,
 }
 
 impl ChatChunkFrame {
-    pub(super) fn new(
+    /// The head's end: the key every chunk's choices follow.
+    const CHOICES: &'static [u8] = b",\"choices\":[";
+
+    pub(crate) fn new(
         request_id: &str,
         model: &str,
         created: u64,
@@ -111,13 +117,13 @@ impl ChatChunkFrame {
             head.extend_from_slice(b",\"system_fingerprint\":");
             push_json(&mut head, system_fingerprint);
         }
-        head.extend_from_slice(b",\"choices\":[");
+        head.extend_from_slice(Self::CHOICES);
         Self { head }
     }
 
     /// Append `data: {...}\n\n` for `choice` (and `usage`, or the `null`
     /// placeholder when `emit_usage_null`) to `buffer`.
-    pub(super) fn write_chunk<C: Serialize>(
+    pub(crate) fn write_chunk<C: Serialize>(
         &self,
         buffer: &mut BytesMut,
         choice: &C,
@@ -126,6 +132,27 @@ impl ChatChunkFrame {
     ) {
         let start = buffer.len();
         buffer.extend_from_slice(&self.head);
+        let serialized = serde_json::to_writer(FrameSink(buffer), choice);
+        Self::close_chunk(buffer, start, serialized, usage, emit_usage_null);
+    }
+
+    /// [`Self::write_chunk`] for the chunk that carries the rendered prompt:
+    /// `prompt_text` is the key ahead of `choices`, where the struct has it,
+    /// so the head goes in up to that key, then the prompt, then the chunk
+    /// as every other is written.
+    pub(super) fn write_chunk_with_prompt<C: Serialize>(
+        &self,
+        buffer: &mut BytesMut,
+        prompt_text: &str,
+        choice: &C,
+        usage: Option<&Usage>,
+        emit_usage_null: bool,
+    ) {
+        let start = buffer.len();
+        buffer.extend_from_slice(&self.head[..self.head.len() - Self::CHOICES.len()]);
+        buffer.extend_from_slice(b",\"prompt_text\":");
+        push_json(FrameSink(buffer), prompt_text);
+        buffer.extend_from_slice(Self::CHOICES);
         let serialized = serde_json::to_writer(FrameSink(buffer), choice);
         Self::close_chunk(buffer, start, serialized, usage, emit_usage_null);
     }
@@ -197,6 +224,13 @@ impl ChatChunkFrame {
         push_logprobs_view(buffer, view, requested, &decode);
         buffer.extend_from_slice(b",\"finish_reason\":null}");
         Self::close_chunk(buffer, start, Ok(()), usage, emit_usage_null);
+    }
+
+    /// Append the chunk that closes a stream with its usage and no choice.
+    pub(crate) fn write_usage_chunk(&self, buffer: &mut BytesMut, usage: &Usage) {
+        let start = buffer.len();
+        buffer.extend_from_slice(&self.head);
+        Self::close_chunk(buffer, start, Ok(()), Some(usage), false);
     }
 
     /// The chunk's end after its choice: `]`, the usage or its `null`
@@ -317,8 +351,12 @@ fn push_logprobs_view(
                 if at > 0 {
                     buffer.extend_from_slice(b",");
                 }
-                let text = decode(token_id);
-                push_logprob_token(buffer, &text, logprob, Some(text.as_bytes()));
+                let text: &str = if token_id == position.token_id {
+                    &token
+                } else {
+                    &decode(token_id)
+                };
+                push_logprob_token(buffer, text, logprob, Some(text.as_bytes()));
                 buffer.extend_from_slice(b"}");
             }
             buffer.extend_from_slice(b"]}");
@@ -379,8 +417,8 @@ pub(super) fn push_json<W: io::Write, T: Serialize + ?Sized>(writer: W, value: &
 /// A generate choice's text so far as the contents of its JSON string: the
 /// bytes serde writes between the quotes, escaped once as each chunk arrives.
 /// Every event of a generate stream carries the choice's whole text, and the
-/// stream only appends to it (each chunk is decoded on its own and pushed),
-/// so the escaped form is extended in step and never rewritten, and an event
+/// stream only appends to it (each decoded delta is pushed), so the escaped
+/// form is extended in step and never rewritten, and an event
 /// copies the text into its frame instead of escaping it again (serde's
 /// escape walked every byte of the answer on every event, a cost growing
 /// with the square of the answer's length). The bytes are serde's own:
@@ -581,7 +619,7 @@ pub(super) fn forces_tool_call(spec: &ChatResponseSpec) -> bool {
 /// A streamed choice carrying whichever of `content`, `reasoning_content` and
 /// `tool_calls` the caller sets; the role is not repeated, the first chunk
 /// ([`opening_choice`]) carried it.
-pub(super) fn assistant_choice(
+pub(crate) fn assistant_choice(
     index: u32,
     content: Option<String>,
     reasoning_content: Option<String>,

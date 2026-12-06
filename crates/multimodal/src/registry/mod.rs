@@ -1,17 +1,22 @@
 mod deepseek_v41;
+mod dots_ocr;
 mod gemma4;
 mod glm53_flash;
+mod hunyuan_vl;
 mod inkling;
 mod inkling2;
 mod kimi_k25;
 mod kimi_k3;
 mod layouts;
+mod lfm2_vl;
 mod llama4;
 mod llava;
 mod minimax_m3;
 mod muse_spark;
 mod nemotron_omni;
+mod nemotron_transcribe;
 mod phi3_v;
+mod qwen2_5_omni;
 pub mod qwen3_asr;
 mod qwen3_omni;
 mod qwen3_vl;
@@ -22,19 +27,24 @@ pub mod transcription;
 
 use deepseek_v41::DeepseekV41VisionSpec;
 pub use deepseek_v41::DEEPSEEK_V41_IMAGE_PLACEHOLDER;
+use dots_ocr::DotsOcrSpec;
 use gemma4::Gemma4Spec;
 use glm53_flash::Glm53FlashSpec;
+use hunyuan_vl::HunyuanVlSpec;
 use inkling::InklingSpec;
 use inkling2::Inkling2Spec;
 use kimi_k25::KimiK25VisionSpec;
 use kimi_k3::KimiK3VisionSpec;
+use lfm2_vl::Lfm2VlSpec;
 use llama4::Llama4Spec;
 use llava::{LlavaNextSpec, LlavaSpec};
 use minimax_m3::MiniMaxM3VisionSpec;
 use muse_spark::MuseSparkSpec;
 use nemotron_omni::NemotronOmniSpec;
+use nemotron_transcribe::NemotronTranscribeSpec;
 use once_cell::sync::Lazy;
 use phi3_v::Phi3VisionSpec;
+use qwen2_5_omni::Qwen25OmniSpec;
 use qwen3_asr::Qwen3AsrSpec;
 use qwen3_omni::Qwen3OmniSpec;
 use qwen3_vl::Qwen3VLVisionSpec;
@@ -57,9 +67,13 @@ impl ModelRegistry {
             specs: vec![
                 // DeepSeek-V4.1 matches only its own model_type / id, so it can lead.
                 LazySpec::new(|| Box::new(DeepseekV41VisionSpec)),
+                // dots_ocr matches its own model_type only.
+                LazySpec::new(|| Box::new(DotsOcrSpec)),
                 // Gemma 4 matches its own model_type / id only.
                 LazySpec::new(|| Box::new(Gemma4Spec)),
                 LazySpec::new(|| Box::new(Glm53FlashSpec)),
+                // hunyuan_vl matches its own model_type only.
+                LazySpec::new(|| Box::new(HunyuanVlSpec)),
                 LazySpec::new(|| Box::new(Inkling2Spec)),
                 LazySpec::new(|| Box::new(InklingSpec)),
                 // Kimi-K3 must be registered before Kimi-K2.5: the two families
@@ -71,10 +85,13 @@ impl ModelRegistry {
                 // Muse Spark matches its own model_type / architecture / id only.
                 LazySpec::new(|| Box::new(MuseSparkSpec)),
                 // Nemotron-H Omni matches its own model_type only.
-                LazySpec::new(|| Box::new(NemotronOmniSpec)),
+                LazySpec::new(|| Box::new(NemotronOmniSpec::Packed)),
+                LazySpec::new(|| Box::new(NemotronTranscribeSpec)),
                 // LlavaNext must be registered before Llava so "llava_next" model_type matches first.
                 LazySpec::new(|| Box::new(LlavaNextSpec)),
                 LazySpec::new(|| Box::new(LlavaSpec)),
+                // Qwen2.5-Omni matches its own model_type only.
+                LazySpec::new(|| Box::new(Qwen25OmniSpec)),
                 LazySpec::new(|| Box::new(Qwen3AsrSpec)),
                 LazySpec::new(|| Box::new(Qwen3OmniSpec)),
                 // Qwen3-VL must be registered before QwenVL so "qwen3" matches first.
@@ -83,8 +100,33 @@ impl ModelRegistry {
                 LazySpec::new(|| Box::new(Phi3VisionSpec)),
                 // Step3-VL matches its own model types only.
                 LazySpec::new(|| Box::new(Step3VLVisionSpec)),
+                // lfm2_vl matches its own model_type only.
+                LazySpec::new(|| Box::new(Lfm2VlSpec)),
             ],
         }
+    }
+
+    /// A registry for an engine that reads only `format`: the specs of
+    /// [`new`](Self::new) that emit it. For `Reference` it also holds the
+    /// Nemotron VL / Omni specs, which `new` leaves out because it serves
+    /// that family through the Packed Nemotron-H Omni spec.
+    pub fn for_format(format: EncoderInputFormat) -> Self {
+        let mut registry = Self::new();
+        registry
+            .specs
+            .retain(|spec| spec.get().encoder_input_format() == format);
+        if format == EncoderInputFormat::Reference {
+            // One spec per image layout. Both match the family's
+            // architectures only, so they can lead.
+            registry.specs.splice(
+                0..0,
+                [
+                    LazySpec::new(|| Box::new(NemotronOmniSpec::ReferenceTiled)),
+                    LazySpec::new(|| Box::new(NemotronOmniSpec::Reference)),
+                ],
+            );
+        }
+        registry
     }
 
     pub fn lookup<'a>(&'a self, metadata: &ModelMetadata) -> Option<&'a dyn ModelProcessorSpec> {
@@ -241,6 +283,22 @@ mod tests {
         EncoderFieldLayouts, Modality, ModelSpecificValue, PreProcessorConfig, VideoClipOptions,
     };
 
+    /// MiniMax M3 and dots_ocr are the families whose language model reads
+    /// none of the grid tensors its processor emits; every other spec keeps
+    /// the default.
+    #[test]
+    fn only_the_plain_rope_families_say_their_language_model_reads_no_grids() {
+        let registry = ModelRegistry::new();
+        let plain_rope: Vec<&str> = registry
+            .specs
+            .iter()
+            .map(LazySpec::get)
+            .filter(|spec| !spec.language_model_reads_grids())
+            .map(|spec| spec.name())
+            .collect();
+        assert_eq!(plain_rope, ["dots_ocr", "minimax_m3"]);
+    }
+
     /// A checkpoint of this family resolves to a spec by its `model_type`
     /// alone (the served id is often an opaque path).
     #[test]
@@ -321,6 +379,20 @@ mod tests {
         let preprocessor_config = PreProcessorConfig::default();
         for (model_id, model_type, spec_name, image, video) in [
             ("/models/checkpoint", "llava", "llava", "llava", None),
+            (
+                "/models/checkpoint",
+                "dots_ocr",
+                "dots_ocr",
+                "qwen2-vl",
+                None,
+            ),
+            (
+                "/models/checkpoint",
+                "hunyuan_vl",
+                "hunyuan_vl",
+                "hunyuan_vl",
+                None,
+            ),
             // A LLaVA config under an id that names a LLaVA-NeXT release.
             ("org/llava-v1.6-vicuna-7b", "llava", "llava", "llava", None),
             (
@@ -339,11 +411,19 @@ mod tests {
             ),
             (
                 "/models/checkpoint",
+                "qwen2_5_omni",
+                "qwen2_5_omni",
+                "qwen2-vl",
+                Some("qwen2-vl"),
+            ),
+            (
+                "/models/checkpoint",
                 "qwen3_vl",
                 "qwen3_vl",
                 "qwen3-vl",
                 Some("qwen3-vl"),
             ),
+            ("/models/checkpoint", "lfm2_vl", "lfm2_vl", "lfm2_vl", None),
         ] {
             let config = json!({ "model_type": model_type });
             let metadata = ModelMetadata {
@@ -605,5 +685,169 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A size of zero that a processor divides by is refused when the
+    /// processor is built: served, it panics on every request with an image.
+    #[test]
+    fn a_size_of_zero_a_processor_divides_by_is_refused_at_construction() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let registry = ModelRegistry::new();
+        let served: Vec<String> = [
+            // The model type, its vision config, the preprocessor config and
+            // the text the refusal must contain.
+            ("qwen2_vl", "{}", r#"{"patch_size":0}"#, "patch_size"),
+            ("qwen3_vl", "{}", r#"{"merge_size":0}"#, "merge_size"),
+            (
+                "qwen3_omni_moe",
+                "{}",
+                r#"{"temporal_patch_size":0}"#,
+                "temporal_patch_size",
+            ),
+            ("minimax_m3_vl", "{}", r#"{"merge_size":0}"#, "merge_size"),
+            ("llava", r#"{"patch_size":0}"#, "{}", "patch_size"),
+            (
+                "llava",
+                r#"{"model_type":"pixtral"}"#,
+                r#"{"patch_size":0}"#,
+                "patch_size",
+            ),
+            ("llava_next", r#"{"patch_size":0}"#, "{}", "patch_size"),
+            ("llava_next", r#"{"image_size":0}"#, "{}", "image_size"),
+            (
+                "llava_next",
+                "{}",
+                r#"{"crop_size":{"height":0,"width":336}}"#,
+                "crop_size",
+            ),
+            (
+                "llava_next",
+                "{}",
+                r#"{"size":{"shortest_edge":0}}"#,
+                "or size",
+            ),
+            (
+                "llama4",
+                "{}",
+                r#"{"max_image_tiles":0}"#,
+                "max_image_tiles",
+            ),
+            (
+                "llama4",
+                "{}",
+                r#"{"size":{"height":0,"width":336}}"#,
+                "size.height",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(model_type, vision_config, config, size)| {
+            let vision_config: serde_json::Value = serde_json::from_str(vision_config).unwrap();
+            let model_config = json!({"model_type": model_type, "vision_config": vision_config});
+            let spec = registry
+                .lookup(&metadata(&tokenizer, &model_config))
+                .expect("a vision spec");
+            let config = PreProcessorConfig::from_json(config).unwrap();
+            match spec.vision_processor(&model_config, &config, Modality::Image) {
+                Err(ModelRegistryError::InvalidPreprocessorConfig { reason, .. })
+                    if reason.contains(size) =>
+                {
+                    None
+                }
+                other => Some(format!("{} {size}: {:?}", spec.name(), other.err())),
+            }
+        })
+        .collect();
+        assert_eq!(served, Vec::<String>::new());
+    }
+
+    /// A bare `size` is the shortest edge, as its one-element list is, so it
+    /// moves each grid exactly as `{"shortest_edge": 448}` does. Of these four
+    /// families Inkling ignores a lone shortest edge; the Pixtral tower reads
+    /// it as the square box its reference image processor makes of a bare
+    /// `size`, so a picture over that box is fit into it; Qwen2-VL and
+    /// Qwen3-VL read it as their pixel floor, so a picture above the default
+    /// floor keeps its grid and a picture under it is no longer scaled up to
+    /// that floor. (The reference image processors of the other three read a
+    /// bare `size` otherwise, or refuse it at the call.)
+    #[test]
+    fn a_bare_size_moves_each_grid_as_the_shortest_edge_map_does() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let registry = ModelRegistry::new();
+        let picture = |width, height| {
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                width,
+                height,
+                image::Rgb([90, 120, 150]),
+            ))
+        };
+        // One picture above every pixel floor and one under both Qwen floors.
+        let (large, small) = (picture(1000, 700), picture(40, 40));
+        for (
+            model_config,
+            large_grid,
+            large_grid_with_the_edge,
+            small_grid,
+            small_grid_with_the_edge,
+        ) in [
+            // The model config, then four grids with their token counts: the
+            // large picture under the processor's own defaults and with a lone
+            // shortest edge of 448 (the same but under the Pixtral tower, which
+            // fits it into the box of 448), then the small picture under the
+            // defaults and with the edge.
+            (
+                json!({"model_type": "llava", "vision_config": {"model_type": "pixtral"}}),
+                (vec![1, 3, 704, 1008], vec![2772]),
+                (vec![1, 3, 320, 448], vec![560]),
+                (vec![1, 3, 48, 48], vec![9]),
+                (vec![1, 3, 48, 48], vec![9]),
+            ),
+            (
+                json!({"model_type": "qwen2_vl"}),
+                (vec![3600, 1176], vec![900]),
+                (vec![3600, 1176], vec![900]),
+                (vec![16, 1176], vec![4]),
+                (vec![4, 1176], vec![1]),
+            ),
+            (
+                json!({"model_type": "qwen3_vl"}),
+                (vec![2728, 1536], vec![682]),
+                (vec![2728, 1536], vec![682]),
+                (vec![256, 1536], vec![64]),
+                (vec![4, 1536], vec![1]),
+            ),
+            (
+                json!({"model_type": "inkling_mm_model"}),
+                (vec![468, 2, 40, 40, 3], vec![468]),
+                (vec![468, 2, 40, 40, 3], vec![468]),
+                (vec![2, 2, 40, 40, 3], vec![2]),
+                (vec![2, 2, 40, 40, 3], vec![2]),
+            ),
+        ] {
+            let spec = registry
+                .lookup(&metadata(&tokenizer, &model_config))
+                .expect("a vision spec");
+            let name = spec.name();
+            let grid = |image: &image::DynamicImage, config: &str| {
+                let config = PreProcessorConfig::from_json(config).expect(config);
+                let processor = spec
+                    .vision_processor(&model_config, &config, Modality::Image)
+                    .unwrap();
+                let output = processor.preprocess(&[image]).unwrap();
+                (
+                    output.encoder_input.shape().to_vec(),
+                    output.feature_token_counts,
+                )
+            };
+            for (image, unset, with_the_edge) in [
+                (&large, &large_grid, &large_grid_with_the_edge),
+                (&small, &small_grid, &small_grid_with_the_edge),
+            ] {
+                let map = grid(image, r#"{"size": {"shortest_edge": 448}}"#);
+                assert_eq!(grid(image, r#"{"size": 448}"#), map, "{name}: bare");
+                assert_eq!(grid(image, r#"{"size": [448]}"#), map, "{name}: a list");
+                assert_eq!(&map, with_the_edge, "{name}: with the edge");
+                assert_eq!(&grid(image, "{}"), unset, "{name}: the defaults");
+            }
+        }
     }
 }

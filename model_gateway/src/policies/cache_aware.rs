@@ -7,9 +7,9 @@
     affinity is abandoned fleet-wide only under backend KV pressure.
 
     Three types of cache-aware routing (mutually exclusive, selected by
-    worker connection mode and KV event availability):
+    what a request carries and KV event availability):
 
-    1. Event-Driven (gRPC + KV events)
+    1. Event-Driven (requests routed by token ids, with KV events)
     -------------------------------------------
     Uses the KV index's overlap scoring from KvEventMonitor. Routes based
     on actual backend KV cache state. Selects the worker with the highest
@@ -20,13 +20,13 @@
     than 32 workers the decision reads the holders of the request's blocks
     and a sample of 16 others, not the pool (see `FLEET_SAMPLE`).
 
-    2. Approximate Token Tree (gRPC, no KV events)
+    2. Approximate Token Tree (requests routed by token ids, no KV events)
     -------------------------------------------
     Maintains a TokenTree per model tracking which token prefixes were routed
     where. If match_rate > cache_threshold, routes to the best-matching worker.
     Otherwise routes with LeastLoad's expected-wait algorithm.
 
-    3. Approximate String Tree (HTTP)
+    3. Approximate String Tree (requests routed by text)
     -------------------------------------------
     Same algorithm as (2) but operates on raw text characters instead of
     token IDs, avoiding tokenization overhead.
@@ -82,8 +82,10 @@
                              prompt (default off; decode picks keep the whole prompt)
     balance_rel_threshold:   Relative margin of the spill gate (multiple of the fleet mean)
     eviction_interval_secs:  Interval between LRU eviction / TTL sweep cycles
-    max_tree_size:           Max total size (chars/tokens) of each model's approximate tree,
-                             shared across all workers; enforced by eviction
+    max_tree_size:           Max total size of each model's approximate tree, summed over
+                             all workers (for each worker the chars of the nodes it stands
+                             on plus 1024 for each such node, or its tokens); enforced by
+                             eviction
     block_size:              Backend KV cache block size for event-driven routing
     cache_index:             Under-layer: tree (radix trees) or hash (placement map)
     cache_ttl_secs:          Seconds a hash-index placement stays routable
@@ -101,37 +103,39 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
+#[cfg(test)]
+use kv_index::PLACEMENT_HOLDER_CAP;
 use kv_index::{
     compute_request_content_hashes, request_prefix_hashes, salt::request_content_hashes_with_seed,
-    ContentHash, OverlapScores, TenantId, TokenTree, Tree,
+    ContentHash, ModelPlacements, ModelTrees, OverlapScores, TenantId, TokenTree, Tree,
 };
 use parking_lot::RwLock;
 use rand::RngExt;
-use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
+use smg_grand_central::engine::{CacheIndex, TEXT_BYTES_PER_TOKEN};
+use smg_worker::{
+    health::liveness,
+    identity::{basic::Worker, endpoint::Endpoint},
+    load::state::{LoadReceiver, LoadSnapshot},
+};
 use tracing::{debug, error, warn};
 
+#[cfg(test)]
+use super::TEXT_MARKER_LEN;
 use super::{
     cost::{
         self, CandidateInputs, OptimisticAccounting, Pick, RequestInputs, WorkerSelectionPolicy,
     },
     normalize_model_key,
-    prefix_hash::CHARS_PER_TOKEN,
     utils::PeriodicTask,
     CacheAwareConfig, CacheNamespace, LeastLoadPolicy, LoadBalancingPolicy, NamedList,
-    SelectWorkerInfo, WorkerRole, TEXT_MARKER_LEN,
+    SelectWorkerInfo, WorkerRole,
 };
 use crate::{
     config::CacheIndexKind,
     mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
     observability::{cache_trace, metrics::Metrics},
-    worker::{
-        health::liveness,
-        identity::endpoint::Endpoint,
-        load::state::{LoadReceiver, LoadSnapshot},
-        KvEventMonitor, KvIndex, Worker,
-    },
+    policies::kv_index::{event_monitor::KvEventMonitor, index_backend::KvIndex},
 };
 
 /// An overlap of at most this many blocks counts as a miss for the warm-up
@@ -160,7 +164,8 @@ const FLEET_SAMPLE: usize = 16;
 
 /// How long a pool table serves before a decision rebuilds it: a worker the
 /// index interned after the build gains affinity within this, and a worker
-/// that entered the warm-up window is sliced to within this.
+/// that entered the warm-up window is sliced to within this. An index id
+/// that changed hands has the table rebuilt sooner ([`Rows::numbered`]).
 const POOL_TABLE_REFRESH_MS: u64 = 1_000;
 
 /// Pool tables kept at once for the lists no caller named: one per list of
@@ -182,21 +187,22 @@ const POOL_TABLES_KEPT: usize = 8;
 const MIN_ABSOLUTE_MARGIN: f64 = 4.0;
 
 /// What a decision's prefix lengths count: the token tree and the event
-/// index count tokens, the string tree characters. The spill gate prices a
-/// held prefix in tokens.
+/// index count tokens, while the string tree sizes matches in UTF-8 bytes so
+/// multi-byte scripts (such as CJK) align with [`TEXT_BYTES_PER_TOKEN`]. The
+/// spill gate prices a held prefix in tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrefixUnit {
     Tokens,
-    Chars,
+    Bytes,
 }
 
 impl PrefixUnit {
-    /// `units` of this kind in tokens: characters at [`CHARS_PER_TOKEN`] a
-    /// token, as the prefix-hash policy hashes untokenized text.
+    /// `units` of this kind in tokens: UTF-8 bytes at [`TEXT_BYTES_PER_TOKEN`]
+    /// a token, matching `smg_grand_central`'s untokenized text sizing.
     fn tokens(self, units: f64) -> f64 {
         match self {
             Self::Tokens => units,
-            Self::Chars => units / CHARS_PER_TOKEN as f64,
+            Self::Bytes => units / f64::from(TEXT_BYTES_PER_TOKEN),
         }
     }
 }
@@ -211,9 +217,9 @@ impl PrefixUnit {
 /// Supports mesh synchronization of tree operations across cluster nodes.
 /// When mesh is not enabled, the policy works independently without synchronization.
 ///
-/// Supports both HTTP (string-based) and gRPC (token-based) connections:
-/// - HTTP requests use StringTree (character-based prefix matching)
-/// - gRPC requests use TokenTree (token-based prefix matching, page-aligned)
+/// Supports requests routed by text and requests routed by token ids:
+/// - requests routed by text use StringTree (character-based prefix matching)
+/// - requests routed by token ids use TokenTree (token-based prefix matching, page-aligned)
 #[derive(Debug)]
 pub struct CacheAwarePolicy {
     config: CacheAwareConfig,
@@ -229,10 +235,10 @@ pub struct CacheAwarePolicy {
     /// Optimistic self-accounting of dispatches the engines have not yet
     /// reported; `None` unless `selection_accounting_ttl_ms > 0`.
     accounting: Option<OptimisticAccounting>,
-    /// String-based trees for HTTP connections (text input)
-    string_trees: Arc<DashMap<String, Arc<Tree>, FxBuildHasher>>,
-    /// Token-based trees for gRPC connections (pre-tokenized input)
-    token_trees: Arc<DashMap<String, Arc<TokenTree>, FxBuildHasher>>,
+    /// The trees by model: string-based for requests routed by text,
+    /// token-based for requests routed by token ids. Shared with
+    /// the eviction task.
+    trees: Arc<ModelTrees>,
     _eviction_task: Option<PeriodicTask>,
     /// Event-driven KV cache monitor for overlap scoring (gRPC workers only).
     kv_monitor: RwLock<Option<Arc<KvEventMonitor>>>,
@@ -253,7 +259,8 @@ pub struct CacheAwarePolicy {
     pool_tables: ArcSwap<Vec<Arc<WorkersTable>>>,
     /// The tables of the lists their callers named, ascending by
     /// [`NamedTable::key`]: one a live list and index, built once a refresh
-    /// period whatever part of the list each request may use.
+    /// period, and again once an index id changed hands, whatever part of
+    /// the list each request may use.
     named_tables: ArcSwap<Vec<Arc<NamedTable>>>,
     /// Holders dropped since a named table was last published because a
     /// named list's candidate was not the list's worker at the position its
@@ -278,47 +285,29 @@ pub struct CacheAwarePolicy {
     /// `sync_local_insert` is a no-op.
     mesh_tree_sync: RwLock<Option<Arc<TreeSyncAdapter>>>,
     /// Hash-mode placement index (`cache_index = hash`): model →
-    /// (boundary, head hash) → live holders. Empty in tree mode.
-    /// Inner maps are Arc'd and model entries are never removed, so a
-    /// cloned inner handle stays canonical and walking it never holds
-    /// an outer-shard guard.
-    placement_index: Arc<DashMap<String, Arc<PlacementMap>, FxBuildHasher>>,
+    /// (boundary, head hash) → live holders, in the index crate's store
+    /// ([`ModelPlacements`]). Empty in tree mode. A holder is live while
+    /// its last touch is within `cache_ttl_secs`.
+    placement_index: Arc<ModelPlacements>,
 }
 
-/// Hash-mode per-model placement map: (boundary position, xxh3 of the token
-/// head up to that boundary) → workers recently routed that exact head.
-type PlacementMap = DashMap<(usize, u64), Vec<PlacementHolder>>;
-
-/// One worker's most recent dispatch of a head; live while `last_touch`
-/// is within `cache_ttl_secs`.
-#[derive(Debug, Clone)]
-struct PlacementHolder {
-    worker_url: String,
-    last_touch: Instant,
-}
-
-/// Max workers remembered per (boundary, head) key; recording a fourth
-/// evicts the stalest.
-const PLACEMENT_HOLDER_CAP: usize = 3;
-
-fn hash_token_head(namespace: Option<CacheNamespace>, head: &[u32]) -> u64 {
-    match namespace {
-        // An unpartitioned head hashes exactly as before.
-        None => xxhash_rust::xxh3::xxh3_64(bytemuck::cast_slice(head)),
-        // A partitioned head hashes as marker ‖ head (the placement index has
-        // no pages, so the bare marker suffices): a differing namespace is a
-        // different key, and a same-namespace head keys as before.
-        Some(namespace) => {
-            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-            hasher.update(bytemuck::cast_slice(&namespace.token_marker()));
-            hasher.update(bytemuck::cast_slice(head));
-            hasher.digest()
-        }
+/// What the placement index reads of a partition: its two marker ids.
+impl From<CacheNamespace> for [u32; 2] {
+    fn from(namespace: CacheNamespace) -> Self {
+        namespace.token_marker()
     }
 }
 
-/// Total cached characters across tenants and the tenant count for one
-/// model's string tree. O(tenants): sums the tree's maintained counters.
+/// The hash of a token head for the placement index: the index crate's
+/// ([`kv_index::hash_token_head`]), which reads the namespace's token
+/// marker for a partitioned head.
+fn hash_token_head(namespace: Option<CacheNamespace>, head: &[u32]) -> u64 {
+    kv_index::hash_token_head(namespace, head)
+}
+
+/// Total size across tenants (cached characters plus 1024 for each node)
+/// and the tenant count for one model's string tree. O(tenants): sums the
+/// tree's maintained counters.
 fn string_tree_totals(tree: &Tree) -> (usize, usize) {
     let counts = tree.get_tenant_char_count();
     (counts.values().sum(), counts.len())
@@ -331,26 +320,54 @@ fn token_tree_totals(tree: &TokenTree) -> (usize, usize) {
     (counts.values().sum(), counts.len())
 }
 
-/// The per-model tree, created on first sight.
-///
-/// Reads first: `DashMap::entry` takes the shard's *exclusive* lock (and a
-/// `String` key allocation) on every call, and every request for a model lands
-/// on the same shard, so the selection hot path would serialize on it. A shared
-/// read plus an `Arc` clone is uncontended; only a model's first request pays
-/// for the insert.
-fn tree_for_model<V>(
-    trees: &DashMap<String, Arc<V>, FxBuildHasher>,
-    model_id: &str,
-    new_tree: impl FnOnce() -> V,
-) -> Arc<V> {
-    if let Some(tree) = trees.get(model_id) {
-        return Arc::clone(tree.value());
-    }
-    trees
-        .entry(model_id.to_string())
-        .or_insert_with(|| Arc::new(new_tree()))
-        .value()
-        .clone()
+/// One eviction pass over every tree of `trees` at `max_tree_size`, with the
+/// per-model gauges and the log line of the tree sizes: what the eviction
+/// task runs on its interval.
+pub(super) fn evict_trees(trees: &ModelTrees, max_tree_size: usize) {
+    // Evict string trees (requests routed by text)
+    let mut total_size: usize = 0;
+    let mut string_hashed: usize = 0;
+    trees.evict_string_trees(max_tree_size, |model_id, tree| {
+        let (size, tenants) = string_tree_totals(tree);
+        total_size += size;
+        string_hashed += tree.hashed_paths();
+        Metrics::set_cache_tree_chars(model_id, size);
+        Metrics::set_cache_tree_tenants(model_id, "string", tenants);
+
+        debug!(
+            "String tree eviction completed for model {}, max_size: {}",
+            model_id, max_tree_size
+        );
+    });
+    // Evict token trees (requests routed by token ids)
+    let mut total_tokens: usize = 0;
+    let mut token_hashed: usize = 0;
+    trees.evict_token_trees(max_tree_size, |model_id, tree| {
+        let (tokens, tenants) = token_tree_totals(tree);
+        total_tokens += tokens;
+        token_hashed += tree.hashed_paths();
+        Metrics::set_cache_tree_tokens(model_id, tokens);
+        Metrics::set_cache_tree_tenants(model_id, "token", tenants);
+
+        debug!(
+            "Token tree eviction completed for model {}, max_size: {}",
+            model_id, max_tree_size
+        );
+    });
+    // Log tree sizes — model counts, aggregate sizes and the
+    // paths a mesh hash names, from the per-tenant counters.
+    // DO NOT call tree.snapshot() here — it clones all
+    // edge text (~170 MB) every cycle.
+    tracing::info!(
+        "Tree memory: string_trees={} models / {} chars with 1024 a node / {} hashed paths, \
+         token_trees={} models / {} tokens / {} hashed paths",
+        trees.string_tree_count(),
+        total_size,
+        string_hashed,
+        trees.token_tree_count(),
+        total_tokens,
+        token_hashed,
+    );
 }
 
 impl CacheAwarePolicy {
@@ -364,16 +381,10 @@ impl CacheAwarePolicy {
         config.cache_boundaries.sort_unstable();
         config.cache_boundaries.dedup();
 
-        // Keyed by the operator's model ids and read on every request: the Fx
-        // hasher, as the model registry's maps.
-        let string_trees = Arc::new(DashMap::<String, Arc<Tree>, FxBuildHasher>::with_hasher(
-            FxBuildHasher,
-        ));
-        let token_trees =
-            Arc::new(DashMap::<String, Arc<TokenTree>, FxBuildHasher>::with_hasher(FxBuildHasher));
-        let placement_index = Arc::new(
-            DashMap::<String, Arc<PlacementMap>, FxBuildHasher>::with_hasher(FxBuildHasher),
-        );
+        // Token trees sized to the backend's KV page (`block_size`): affinity
+        // below one backend page is unusable by the engine.
+        let trees = Arc::new(ModelTrees::new(config.block_size));
+        let placement_index = Arc::new(ModelPlacements::new());
 
         // Start background eviction thread if configured
         let eviction_task = if config.cache_index == CacheIndexKind::Hash {
@@ -385,67 +396,13 @@ impl CacheAwarePolicy {
                 })
             })
         } else if config.eviction_interval_secs > 0 {
-            let string_trees_clone = Arc::clone(&string_trees);
-            let token_trees_clone = Arc::clone(&token_trees);
+            let trees_clone = Arc::clone(&trees);
             let max_tree_size = config.max_tree_size;
 
             Some(PeriodicTask::spawn(
                 config.eviction_interval_secs,
                 "Eviction",
-                move || {
-                    // Evict string trees (HTTP)
-                    let mut total_chars: usize = 0;
-                    let mut string_hashed: usize = 0;
-                    for tree_ref in string_trees_clone.iter() {
-                        let model_id = tree_ref.key();
-                        let tree = tree_ref.value();
-                        tree.evict_tenant_by_size(max_tree_size);
-
-                        let (chars, tenants) = string_tree_totals(tree);
-                        total_chars += chars;
-                        string_hashed += tree.hashed_paths();
-                        Metrics::set_cache_tree_chars(model_id, chars);
-                        Metrics::set_cache_tree_tenants(model_id, "string", tenants);
-
-                        debug!(
-                            "String tree eviction completed for model {}, max_size: {}",
-                            model_id, max_tree_size
-                        );
-                    }
-                    // Evict token trees (gRPC)
-                    let mut total_tokens: usize = 0;
-                    let mut token_hashed: usize = 0;
-                    for tree_ref in token_trees_clone.iter() {
-                        let model_id = tree_ref.key();
-                        let tree = tree_ref.value();
-                        tree.evict_tenant_by_size(max_tree_size);
-
-                        let (tokens, tenants) = token_tree_totals(tree);
-                        total_tokens += tokens;
-                        token_hashed += tree.hashed_paths();
-                        Metrics::set_cache_tree_tokens(model_id, tokens);
-                        Metrics::set_cache_tree_tenants(model_id, "token", tenants);
-
-                        debug!(
-                            "Token tree eviction completed for model {}, max_size: {}",
-                            model_id, max_tree_size
-                        );
-                    }
-                    // Log tree sizes — model counts, aggregate sizes and the
-                    // paths a mesh hash names, from the per-tenant counters.
-                    // DO NOT call tree.snapshot() here — it clones all
-                    // edge text (~170 MB) every cycle.
-                    tracing::info!(
-                        "Tree memory: string_trees={} models / {} chars / {} hashed paths, \
-                         token_trees={} models / {} tokens / {} hashed paths",
-                        string_trees_clone.len(),
-                        total_chars,
-                        string_hashed,
-                        token_trees_clone.len(),
-                        total_tokens,
-                        token_hashed,
-                    );
-                },
+                move || evict_trees(&trees_clone, max_tree_size),
             ))
         } else {
             None
@@ -472,8 +429,7 @@ impl CacheAwarePolicy {
             load_scorer: LeastLoadPolicy::new(),
             selection,
             accounting,
-            string_trees,
-            token_trees,
+            trees,
             _eviction_task: eviction_task,
             kv_monitor: RwLock::new(None),
             load_rx: RwLock::new(None),
@@ -499,12 +455,6 @@ impl CacheAwarePolicy {
         self.mesh_attached.store(attached, Ordering::Relaxed);
     }
 
-    /// Token tree sized to the backend's KV page (`block_size`): affinity
-    /// below one backend page is unusable by the engine.
-    fn new_token_tree(&self) -> TokenTree {
-        TokenTree::with_config(self.config.block_size.max(1), Default::default())
-    }
-
     fn mesh_attached(&self) -> bool {
         self.mesh_attached.load(Ordering::Relaxed)
     }
@@ -519,13 +469,8 @@ impl CacheAwarePolicy {
     // the event-driven index through `event_content_hashes`.
 
     /// The token tree's key for `tokens` and the length of the marker at its
-    /// head. A partitioned request keys under its namespace marker: another
-    /// namespace diverges at position 0 and can never match, and the marker
-    /// never counts toward the match ratio, so a match count read from the
-    /// tree has the marker length subtracted. The marker fills whole pages,
-    /// so the prompt's page grid is the unpartitioned one. An unpartitioned
-    /// request keys under its tokens stripped of marker material, marker
-    /// length 0.
+    /// head: the one rule ([`CacheNamespace::keyed_tokens`]) at this
+    /// policy's page.
     #[inline]
     fn keyed_tokens<'a>(
         &self,
@@ -533,26 +478,34 @@ impl CacheAwarePolicy {
         tokens: &'a [u32],
     ) -> (Cow<'a, [u32]>, usize) {
         let page_size = self.config.block_size.max(1);
-        match info.cache_namespace {
-            Some(namespace) => (
-                Cow::Owned(namespace.prefixed_tokens(tokens, page_size)),
-                CacheNamespace::token_marker_len(page_size),
-            ),
-            None => (
-                Cow::Borrowed(CacheNamespace::unpartitioned_tokens(tokens)),
-                0,
-            ),
+        if info.role == WorkerRole::Prefill {
+            if let Ok(Some(marked)) = PREFILL_IMAGE_PREFIX.try_with(|prefix| {
+                let mut marked = tokens.to_vec();
+                for (offset, marker) in prefix.iter() {
+                    marked
+                        .get_mut(*offset..*offset + marker.len())?
+                        .copy_from_slice(marker);
+                }
+                Some(marked)
+            }) {
+                return match info.cache_namespace {
+                    Some(namespace) => (
+                        Cow::Owned(namespace.prefixed_tokens(&marked, page_size)),
+                        CacheNamespace::token_marker_len(page_size),
+                    ),
+                    None => (Cow::Owned(marked), 0),
+                };
+            }
         }
+        CacheNamespace::keyed_tokens(info.cache_namespace, tokens, page_size)
     }
 
     /// The string tree's key for `text` and the length of the marker at its
-    /// head: the rule of [`Self::keyed_tokens`], in chars.
+    /// head: the one rule ([`CacheNamespace::keyed_text`]), which the
+    /// placement inputs name a request's entry in a lent string tree by.
     #[inline]
-    fn keyed_text<'a>(info: &SelectWorkerInfo, text: &'a str) -> (Cow<'a, str>, usize) {
-        match info.cache_namespace {
-            Some(namespace) => (Cow::Owned(namespace.prefixed_text(text)), TEXT_MARKER_LEN),
-            None => (Cow::Borrowed(CacheNamespace::unpartitioned_text(text)), 0),
-        }
+    pub(crate) fn keyed_text<'a>(info: &SelectWorkerInfo, text: &'a str) -> (Cow<'a, str>, usize) {
+        CacheNamespace::keyed_text(info.cache_namespace, text)
     }
 
     /// Hash mode's key material: a namespaced request's tokens as sent (its
@@ -656,8 +609,8 @@ impl CacheAwarePolicy {
     #[cfg(test)]
     pub(crate) fn tree_tenants_for_test(&self, model_id: &str) -> Vec<String> {
         let mut tenants: Vec<String> = self
-            .string_trees
-            .get(normalize_model_key(model_id))
+            .trees
+            .string_tree(normalize_model_key(model_id))
             .map(|tree| tree.get_tenant_char_count().into_keys().collect())
             .unwrap_or_default();
         tenants.sort();
@@ -757,9 +710,7 @@ impl CacheAwarePolicy {
             return;
         }
         let tree_key = normalize_model_key(worker.model_id());
-        tree_for_model(&self.string_trees, tree_key, Tree::new).insert_text("", worker.url());
-        tree_for_model(&self.token_trees, tree_key, || self.new_token_tree())
-            .insert_tokens(&[], worker.url());
+        self.trees.add_tenant(tree_key, worker.url());
     }
 
     /// Remove a worker from the trees
@@ -773,31 +724,14 @@ impl CacheAwarePolicy {
     pub fn remove_worker_by_url(&self, url: &str) {
         self.load_scorer.remove_worker(url);
         let tenant: TenantId = Arc::from(url);
-        for tree_ref in self.string_trees.iter() {
-            tree_ref.value().remove_tenant_all(&tenant);
-        }
-        for tree_ref in self.token_trees.iter() {
-            tree_ref.value().remove_tenant_all(&tenant);
-        }
-        let placement_maps: Vec<Arc<PlacementMap>> = self
-            .placement_index
-            .iter()
-            .map(|model| Arc::clone(model.value()))
-            .collect();
-        for placements in placement_maps {
-            placements.retain(|_, holders| {
-                holders.retain(|h| h.worker_url != url);
-                !holders.is_empty()
-            });
-        }
+        self.trees.remove_tenant(&tenant);
+        self.placement_index.remove_worker(url);
     }
 
     /// `model_id`'s string tree, for tests that seed and read its tenants.
     #[cfg(test)]
     pub(crate) fn string_tree(&self, model_id: &str) -> Option<Arc<Tree>> {
-        self.string_trees
-            .get(normalize_model_key(model_id))
-            .map(|tree| Arc::clone(tree.value()))
+        self.trees.string_tree(normalize_model_key(model_id))
     }
 
     /// Remove several workers from one model. Tree cleanup remains precise per
@@ -808,65 +742,34 @@ impl CacheAwarePolicy {
             .iter()
             .map(|worker_url| TenantId::from(worker_url.as_str()))
             .collect();
-        let string_tree = self
-            .string_trees
-            .get(model_id)
-            .map(|entry| Arc::clone(entry.value()));
-        if let Some(tree) = string_tree {
-            for tenant in &tenants {
-                tree.remove_tenant_all(tenant);
-            }
-        }
-        let token_tree = self
-            .token_trees
-            .get(model_id)
-            .map(|entry| Arc::clone(entry.value()));
-        if let Some(tree) = token_tree {
-            for tenant in &tenants {
-                tree.remove_tenant_all(tenant);
-            }
-        }
-        let placements = self
-            .placement_index
-            .get(model_id)
-            .map(|entry| Arc::clone(entry.value()));
-        if let Some(placements) = placements {
-            placements.retain(|_, holders| {
-                holders.retain(|holder| !worker_urls.contains(&holder.worker_url));
-                !holders.is_empty()
-            });
-        }
+        self.trees.remove_tenants_from_model(model_id, &tenants);
+        self.placement_index
+            .remove_workers_from_model(model_id, worker_urls);
     }
 
     /// Test-only: one eviction pass over every tree at `max_size`, what the
     /// eviction task does on its interval (without the gauges it publishes).
     #[cfg(test)]
     pub(crate) fn evict_cache(&self, max_size: usize) {
-        // Evict string trees (HTTP)
-        for tree_ref in self.string_trees.iter() {
-            let model_id = tree_ref.key();
-            let tree = tree_ref.value();
-            tree.evict_tenant_by_size(max_size);
+        // Evict string trees (requests routed by text)
+        self.trees.evict_string_trees(max_size, |model_id, _| {
             debug!(
                 "String tree eviction for model {}, max_size: {}",
                 model_id, max_size
             );
-        }
-        // Evict token trees (gRPC)
-        for tree_ref in self.token_trees.iter() {
-            let model_id = tree_ref.key();
-            let tree = tree_ref.value();
-            tree.evict_tenant_by_size(max_size);
+        });
+        // Evict token trees (requests routed by token ids)
+        self.trees.evict_token_trees(max_size, |model_id, _| {
             debug!(
                 "Token tree eviction for model {}, max_size: {}",
                 model_id, max_size
             );
-        }
+        });
     }
 
     /// Select the expected-wait worker (used when KV pressure abandons
     /// affinity), then record only that final dispatch in the local tree.
-    /// Handles both HTTP (text-based) and gRPC (token-based) requests.
+    /// Handles requests routed by token ids and requests routed by text.
     fn select_worker_fallback(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -880,15 +783,12 @@ impl CacheAwarePolicy {
         // Even in imbalanced mode, update the appropriate tree to maintain cache
         // state, under the request's cache namespace so a partitioned request
         // never seeds affinity for other partitions. Prefer the token tree for
-        // gRPC requests, fall back to the string tree for HTTP.
+        // a request that carries token ids, fall back to the string tree for text.
         if let Some(tokens) = info.tokens {
             let (keyed, _marker_len) = self.keyed_tokens(info, tokens);
             let tokens: &[u32] = &keyed;
-            // gRPC request: update token tree
-            let tree = self
-                .token_trees
-                .get(model_id)
-                .map(|entry| entry.value().clone());
+            // Routed by token ids: update token tree
+            let tree = self.trees.token_tree(model_id);
             if let Some(tree) = tree {
                 // With the mesh attached the path's hash rides on the insert, so
                 // a peer's delta that names this path resolves to its node here.
@@ -909,11 +809,8 @@ impl CacheAwarePolicy {
         } else if let Some(text) = info.request_text {
             let (keyed, _marker_len) = Self::keyed_text(info, text);
             let text: &str = &keyed;
-            // HTTP request: update string tree
-            let tree = self
-                .string_trees
-                .get(model_id)
-                .map(|entry| entry.value().clone());
+            // Routed by text: update string tree
+            let tree = self.trees.string_tree(model_id);
 
             if let Some(tree) = tree {
                 // The empty text ends at the root, which no hash names.
@@ -1009,17 +906,11 @@ impl TreeHandle for CacheAwarePolicy {
         let model_id = normalize_model_key(model_id);
         match tree_kind {
             TreeKind::String => {
-                let tree = self
-                    .string_trees
-                    .get(model_id)
-                    .map(|entry| Arc::clone(entry.value()));
+                let tree = self.trees.string_tree(model_id);
                 tree.is_some_and(|tree| tree.insert_tenant_by_hash(node_hash, worker_url))
             }
             TreeKind::Token => {
-                let tree = self
-                    .token_trees
-                    .get(model_id)
-                    .map(|entry| Arc::clone(entry.value()));
+                let tree = self.trees.token_tree(model_id);
                 tree.is_some_and(|tree| tree.insert_tenant_by_hash(node_hash, worker_url))
             }
         }
@@ -1033,13 +924,13 @@ impl TreeHandle for CacheAwarePolicy {
         let model_id = normalize_model_key(model_id);
         match tree_kind {
             TreeKind::String => {
-                let tree = self.string_trees.get(model_id)?.value().clone();
+                let tree = self.trees.string_tree(model_id)?;
                 Some(Box::new(tree.iter_entries().map(|(path, tenants)| {
                     RepairEntry::String { path, tenants }
                 })))
             }
             TreeKind::Token => {
-                let tree = self.token_trees.get(model_id)?.value().clone();
+                let tree = self.trees.token_tree(model_id)?;
                 Some(Box::new(tree.iter_entries().map(|(tokens, tenants)| {
                     RepairEntry::Token { tokens, tenants }
                 })))
@@ -1055,11 +946,7 @@ impl TreeHandle for CacheAwarePolicy {
                 // Create the tree on first repair page if it
                 // doesn't exist yet locally — repair is the
                 // primary cold-start path for a fresh peer.
-                let tree = self
-                    .string_trees
-                    .entry(model_id.to_string())
-                    .or_insert_with(|| Arc::new(Tree::new()))
-                    .clone();
+                let tree = self.trees.string_tree_or_new(model_id);
                 for entry in &page.entries {
                     match entry {
                         RepairEntry::String { path, tenants } => {
@@ -1085,11 +972,7 @@ impl TreeHandle for CacheAwarePolicy {
                 }
             }
             TreeKind::Token => {
-                let tree = self
-                    .token_trees
-                    .entry(model_id.to_string())
-                    .or_insert_with(|| Arc::new(self.new_token_tree()))
-                    .clone();
+                let tree = self.trees.token_tree_or_new(model_id);
                 for entry in &page.entries {
                     match entry {
                         RepairEntry::Token { tokens, tenants } => {
@@ -1139,7 +1022,9 @@ struct OverlapCandidate {
 /// own space. An overlap lookup's `index id -> blocks` result maps to
 /// candidates through them instead of a string lookup per healthy worker
 /// per request, and the warm-up slice reads the workers inside its window
-/// from them instead of scanning the pool on every thin miss.
+/// from them instead of scanning the pool on every thin miss. They are read
+/// again inside the period once the index hands a removed worker's id to
+/// another: a kept id may then be the new worker's.
 #[derive(Debug)]
 struct Rows {
     /// Gateway clock at the build, for the refresh.
@@ -1148,6 +1033,10 @@ struct Rows {
     /// alive, and it keeps the index's allocation, so the address is never
     /// another index's while the rows live.
     index: Weak<KvIndex>,
+    /// The index's count of ids handed out a second time, read ahead of the
+    /// ids below: they are the index's while it reads the same
+    /// ([`Self::numbered`]).
+    reused: u64,
     /// The index id of the worker at each row; `None` while it is not
     /// interned.
     id_at: Vec<Option<u32>>,
@@ -1172,6 +1061,9 @@ impl Rows {
     /// once per list and refresh, not per request.
     fn read(workers: &[Arc<dyn Worker>], indexer: &Arc<KvIndex>, now_ms: u64) -> Self {
         let warmup = liveness::warmup();
+        // Ahead of the ids: one that changes hands under this pass leaves
+        // the rows a count the index has moved past.
+        let reused = indexer.numbers_reused();
         let mut id_at = Vec::with_capacity(workers.len());
         let mut row_of = HashMap::with_capacity(workers.len());
         let mut sized: Vec<Option<(usize, usize)>> = Vec::with_capacity(workers.len());
@@ -1228,6 +1120,7 @@ impl Rows {
         Self {
             built_ms: now_ms,
             index: Arc::downgrade(indexer),
+            reused,
             id_at,
             row_of,
             fleet_level,
@@ -1244,6 +1137,20 @@ impl Rows {
     /// Whether the rows are within their refresh period.
     fn fresh(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.built_ms) < POOL_TABLE_REFRESH_MS
+    }
+
+    /// Whether the ids the rows read are still `indexer`'s: it handed none
+    /// out a second time since. The count does not say which id it handed
+    /// on: once it moved, any id of the rows may be another worker's, and
+    /// every list's rows over that index are read again. The holder lookup
+    /// tests it ([`CacheAwarePolicy::overlap_holders`]), and so does each
+    /// warm-up read of a row's block count
+    /// ([`CacheAwarePolicy::warmup_slice`],
+    /// [`CacheAwarePolicy::warmup_divert`]), behind the read: rows that
+    /// stand while another decision reads them again decide nothing by an
+    /// id that changed hands.
+    fn numbered(&self, indexer: &KvIndex) -> bool {
+        indexer.numbers_reused() == self.reused
     }
 }
 
@@ -1456,6 +1363,14 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         self.selection.on_request_complete(worker_url);
     }
 
+    /// Yes only while the policy books dispatches: its optimistic accounting
+    /// stands (`selection_accounting_ttl_ms > 0`) or the picker of its
+    /// selection policy acts on a request's end. Else `on_request_complete`
+    /// does nothing, and a registry need not walk to it.
+    fn hears_request_complete(&self) -> bool {
+        self.accounting.is_some() || self.selection.hears_request_complete()
+    }
+
     fn name(&self) -> &'static str {
         "cache_aware"
     }
@@ -1534,6 +1449,23 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
     }
 }
 
+/// Sparse key substitutions for gateway-processed images, in prompt order.
+pub(crate) type PrefillImagePrefix = Arc<[(usize, [u32; 4])]>;
+
+tokio::task_local! {
+    static PREFILL_IMAGE_PREFIX: PrefillImagePrefix;
+}
+
+pub(crate) fn with_prefill_image_prefix<T>(
+    prefix: Option<&PrefillImagePrefix>,
+    select: impl FnOnce() -> T,
+) -> T {
+    match prefix {
+        Some(prefix) => PREFILL_IMAGE_PREFIX.sync_scope(Arc::clone(prefix), select),
+        None => select(),
+    }
+}
+
 /// The event-driven index resolved once per request for the selection.
 struct EventIndex<'a> {
     indexer: Arc<KvIndex>,
@@ -1604,9 +1536,9 @@ impl CacheAwarePolicy {
         }
 
         // Cache-aware routing when balanced — three types (mutually exclusive):
-        //   1. Event-driven: KV index overlap scoring (gRPC + KV events)
-        //   2. Approximate token tree: TokenTree prefix matching (gRPC, no events)
-        //   3. Approximate string tree: Tree prefix matching (HTTP)
+        //   1. Event-driven: KV index overlap scoring (token ids, with KV events)
+        //   2. Approximate token tree: TokenTree prefix matching (token ids, no events)
+        //   3. Approximate string tree: Tree prefix matching (text)
         if let Some(tokens) = request_tokens {
             // Event-driven mode re-hashes engine-reported blocks from their
             // token ids on both sides, so it keys a namespace through the
@@ -1643,6 +1575,12 @@ impl CacheAwarePolicy {
     /// fleet mean) and for the holders the index names, never for the whole
     /// pool. A sample without one eligible worker defers to the scan, which
     /// finds any that remain.
+    ///
+    /// A pool is one model's workers (the router pre-filters by model), and
+    /// the scan names the model from its first healthy one. The first worker
+    /// names it here, before a worker is drawn: a model without an event
+    /// index is the scan's to decide, and no sample is drawn and read for a
+    /// decision that has no use for it.
     fn select_worker_sampled(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -1657,6 +1595,10 @@ impl CacheAwarePolicy {
         {
             return Sampled::Scan;
         }
+        let pool_model = normalize_model_key(workers[0].model_id());
+        let Some(pool_index) = self.event_index_for(pool_model) else {
+            return Sampled::Scan;
+        };
         let mut sample = [0usize; FLEET_SAMPLE];
         let mut sampled = 0usize;
         let mut load_sum = 0usize;
@@ -1684,9 +1626,16 @@ impl CacheAwarePolicy {
         let sample = &mut sample[..sampled];
         sample.sort_unstable();
         let avg_load = load_sum as f64 / sampled as f64;
+        // The sample's first worker names the index the decision reads; on a
+        // pool of one model that is the pool's own.
         let model_id = normalize_model_key(workers[sample[0]].model_id());
-        let Some(index) = self.event_index_for(model_id) else {
-            return Sampled::Scan;
+        let index = if model_id == pool_model {
+            pool_index
+        } else {
+            let Some(index) = self.event_index_for(model_id) else {
+                return Sampled::Scan;
+            };
+            index
         };
         Sampled::Decided(
             self.select_worker_event_driven(workers, tokens, sample, avg_load, &index, info),
@@ -1734,7 +1683,8 @@ impl CacheAwarePolicy {
             let tables = self.named_tables.load();
             if let Ok(at) = tables.binary_search_by_key(&key, |table| table.key()) {
                 let table = &tables[at];
-                if table.rows.fresh(now_ms) || self.pool_table_building.swap(true, Ordering::AcqRel)
+                if (table.rows.fresh(now_ms) && table.rows.numbered(indexer))
+                    || self.pool_table_building.swap(true, Ordering::AcqRel)
                 {
                     return Arc::clone(table);
                 }
@@ -1770,7 +1720,8 @@ impl CacheAwarePolicy {
     }
 
     /// The table of a list nobody named under `indexer`: the one kept when
-    /// it is fresh, a stale one while another decision rebuilds it, else
+    /// it is fresh and its ids are still the index's ([`Rows::numbered`]),
+    /// a stale one while another decision rebuilds it, else
     /// built here and published, the oldest leaving past
     /// [`POOL_TABLES_KEPT`].
     fn workers_table(
@@ -1786,7 +1737,8 @@ impl CacheAwarePolicy {
                 .iter()
                 .find(|table| table.describes(workers, indexer))
             {
-                if table.rows.fresh(now_ms) || self.pool_table_building.swap(true, Ordering::AcqRel)
+                if (table.rows.fresh(now_ms) && table.rows.numbered(indexer))
+                    || self.pool_table_building.swap(true, Ordering::AcqRel)
                 {
                     return Arc::clone(table);
                 }
@@ -2102,7 +2054,8 @@ impl CacheAwarePolicy {
     /// soaks a worker whose index a publisher-restart resync had emptied never
     /// saw a request again, every prompt holding an overlap elsewhere). The
     /// candidates are the pool table's, chosen at its build (refreshed every
-    /// second): workers thinner than the fleet (see
+    /// second, sooner once an index id changed hands): workers thinner than
+    /// the fleet (see
     /// [`liveness::Warmup::is_thin`]) whatever the fleet's age, else the
     /// workers inside the warm-up window unless every worker is (a young
     /// fleet slices nothing, a miss getting a load-balanced pick anyway); a
@@ -2143,6 +2096,12 @@ impl CacheAwarePolicy {
                 continue;
             }
             let indexed = table.rows().id_at[row].map(|id| indexer.worker_block_count(id));
+            // The count is this worker's while the index handed no id out
+            // again since the rows were read; behind that it may be another
+            // worker's, so nothing is sliced by it and no baseline booked.
+            if !table.rows().numbered(indexer) {
+                return None;
+            }
             let grown = indexed.map(|indexed| worker.warmup_growth(indexed));
             if !warmup.applies(
                 worker.admitted_age(),
@@ -2228,10 +2187,13 @@ impl CacheAwarePolicy {
         if shallow {
             self.divert_shallow_seen.store(true, Ordering::Relaxed);
         }
-        let hits = self.divert_hits.fetch_add(1, Ordering::Relaxed) + 1;
+        let hits = self
+            .divert_hits
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         let shallow_seen = self.divert_shallow_seen.load(Ordering::Relaxed);
         let due = (hits >= warmup.divert_every && (shallow || !shallow_seen))
-            || hits >= 2 * warmup.divert_every;
+            || hits >= warmup.divert_every.saturating_mul(2);
         if !due {
             return None;
         }
@@ -2267,6 +2229,11 @@ impl CacheAwarePolicy {
                 continue;
             }
             let indexed = table.rows().id_at[row].map_or(0, |id| indexer.worker_block_count(id));
+            // As in the slice: a count read by an id that changed hands
+            // since the rows were read diverts no hit.
+            if !table.rows().numbered(indexer) {
+                return None;
+            }
             if !warmup.is_thin(indexed, table.rows().fleet_level) {
                 continue;
             }
@@ -2848,7 +2815,8 @@ impl CacheAwarePolicy {
     /// at temperature zero; a softmax-sampled group otherwise), and
     /// `select_final_from_affinity` uses LeastLoad to choose and credit one
     /// final worker from that group. An empty result means no full-block
-    /// overlap. The tests name the eligible set themselves.
+    /// overlap, or rows read before an index id changed hands. The tests
+    /// name the eligible set themselves.
     #[cfg(test)]
     fn overlap_candidates(
         workers: &[Arc<dyn Worker>],
@@ -2952,7 +2920,10 @@ impl CacheAwarePolicy {
             return Vec::new();
         }
         let caps = indexer.cap_by_groups(content_hashes, block_size, &mut overlap);
-        if overlap.scores.is_empty() {
+        // An id handed on since the rows were read holds its new worker's
+        // blocks and group view: such a lookup names nobody. The count is
+        // read behind both reads of the index by id.
+        if overlap.scores.is_empty() || !table.rows().numbered(indexer) {
             return Vec::new();
         }
 
@@ -3415,23 +3386,16 @@ impl CacheAwarePolicy {
         now: Instant,
     ) -> Vec<usize> {
         let ttl = Duration::from_secs(self.config.cache_ttl_secs);
-        let Some(model) = self
-            .placement_index
-            .get(model_id)
-            .map(|entry| Arc::clone(entry.value()))
-        else {
-            return Vec::new();
-        };
-        let Some(mut holders) = model.get_mut(&key) else {
-            return Vec::new();
-        };
-        holders.retain(|h| now.duration_since(h.last_touch) <= ttl);
-        holders
-            .iter()
-            .filter_map(|h| url_to_idx.get(h.worker_url.as_str()))
-            .flatten()
-            .copied()
-            .collect()
+        self.placement_index
+            .live_holders(model_id, key, now, ttl, |holders| {
+                holders
+                    .iter()
+                    .filter_map(|h| url_to_idx.get(h.worker_url.as_str()))
+                    .flatten()
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Record/touch `worker_url` at every applicable boundary of this
@@ -3446,66 +3410,23 @@ impl CacheAwarePolicy {
         now: Instant,
     ) {
         let ttl = Duration::from_secs(self.config.cache_ttl_secs);
-        let model = if let Some(entry) = self.placement_index.get(model_id) {
-            Arc::clone(entry.value())
-        } else {
-            Arc::clone(
-                self.placement_index
-                    .entry(model_id.to_string())
-                    .or_default()
-                    .value(),
-            )
-        };
-        for &boundary in boundaries {
-            let key = (boundary, hash_token_head(namespace, &tokens[..boundary]));
-            let mut holders = model.entry(key).or_default();
-            holders.retain(|h| now.duration_since(h.last_touch) <= ttl);
-            if let Some(holder) = holders.iter_mut().find(|h| h.worker_url == worker_url) {
-                holder.last_touch = now;
-                continue;
-            }
-            if holders.len() >= PLACEMENT_HOLDER_CAP {
-                if let Some(stalest) = holders
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, h)| h.last_touch)
-                    .map(|(i, _)| i)
-                {
-                    holders.swap_remove(stalest);
-                }
-            }
-            holders.push(PlacementHolder {
-                worker_url: worker_url.to_string(),
-                last_touch: now,
-            });
-        }
+        self.placement_index.record(
+            model_id, namespace, tokens, boundaries, worker_url, now, ttl,
+        );
     }
 
     /// Drop expired holders and empty keys; refresh the per-model entry
-    /// gauge. Returns total live entries across models.
-    fn sweep_placement_index(
-        index: &DashMap<String, Arc<PlacementMap>, FxBuildHasher>,
+    /// gauge. Returns total live entries across models. The owner of the
+    /// maps Grand Central is lent sweeps them by this call too.
+    pub(super) fn sweep_placement_index(
+        index: &ModelPlacements,
         ttl: Duration,
         now: Instant,
     ) -> usize {
-        let models: Vec<(String, Arc<PlacementMap>)> = index
-            .iter()
-            .map(|model| (model.key().clone(), Arc::clone(model.value())))
-            .collect();
-        let mut total = 0usize;
-        for (model_id, placements) in models {
-            placements.retain(|_, holders| {
-                holders.retain(|h| now.duration_since(h.last_touch) <= ttl);
-                !holders.is_empty()
-            });
-            let entries = placements.len();
-            total += entries;
-            Metrics::set_cache_placement_entries(&model_id, entries);
-        }
-        total
+        index.sweep(ttl, now, Metrics::set_cache_placement_entries)
     }
 
-    /// Select worker using token-based tree (gRPC path)
+    /// Select worker using token-based tree (requests routed by token ids)
     fn select_worker_with_tokens(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -3515,7 +3436,7 @@ impl CacheAwarePolicy {
         model_id: &str,
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
-        let tree = tree_for_model(&self.token_trees, model_id, || self.new_token_tree());
+        let tree = self.trees.token_tree_or_new(model_id);
 
         // The namespaced key (see `keyed_tokens`); a match count read from
         // the tree has `marker_len` subtracted.
@@ -3594,7 +3515,7 @@ impl CacheAwarePolicy {
         Some(idx)
     }
 
-    /// Select worker using string-based tree (HTTP path)
+    /// Select worker using string-based tree (requests routed by text)
     fn select_worker_with_text(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -3604,7 +3525,7 @@ impl CacheAwarePolicy {
         model_id: &str,
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
-        let tree = tree_for_model(&self.string_trees, model_id, Tree::new);
+        let tree = self.trees.string_tree_or_new(model_id);
 
         // Same partition rule as the token tree, in chars.
         let (keyed, marker_len) = Self::keyed_text(info, text);
@@ -3616,10 +3537,26 @@ impl CacheAwarePolicy {
         let path_hash =
             (self.mesh_attached() && !keyed.is_empty()).then(|| kv_index::hash_node_path(keyed));
 
+        // Unpartitioned keys strip leading marker delimiters; size the exact
+        // text slice the tree matched against.
+        let body = if marker_len == 0 { keyed } else { text };
+        let input_bytes = body.len();
+        let mut matched_bytes_out = 0usize;
         let mut selected_idx: Option<usize> = None;
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
-            let matched = result.matched_char_count.saturating_sub(marker_len);
-            let input = result.input_char_count.saturating_sub(marker_len);
+            let matched_chars = result.matched_char_count.saturating_sub(marker_len);
+            // Fast paths avoid scanning `body` on misses, full hits, and pure-ASCII inputs.
+            let matched = if matched_chars == 0 {
+                0
+            } else if result.matched_char_count == result.input_char_count {
+                input_bytes
+            } else if result.input_char_count.saturating_sub(marker_len) == input_bytes {
+                matched_chars
+            } else {
+                body.chars().take(matched_chars).map(char::len_utf8).sum()
+            };
+            matched_bytes_out = matched;
+            let input = input_bytes;
             let match_rate = if input == 0 {
                 0.0
             } else {
@@ -3633,7 +3570,7 @@ impl CacheAwarePolicy {
                     &result.matched_tenants,
                     matched,
                     &request,
-                    PrefixUnit::Chars,
+                    PrefixUnit::Bytes,
                     info,
                 )
             } else {
@@ -3642,7 +3579,7 @@ impl CacheAwarePolicy {
                     healthy_indices,
                     &[],
                     &request,
-                    PrefixUnit::Chars,
+                    PrefixUnit::Bytes,
                     avg_load,
                     info,
                 )
@@ -3653,8 +3590,8 @@ impl CacheAwarePolicy {
         self.log_tree_decision(
             selected_idx.map(|idx| workers[idx].url()),
             healthy_indices.first().map(|&idx| workers[idx].url()),
-            result.matched_char_count.saturating_sub(marker_len),
-            result.input_char_count.saturating_sub(marker_len),
+            matched_bytes_out,
+            input_bytes,
             &result.matched_tenants,
             model_id,
         );

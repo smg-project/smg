@@ -21,7 +21,7 @@ mod openai;
 mod zai;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, OnceLock, RwLock},
 };
 
@@ -366,31 +366,65 @@ impl ProviderProfile {
     /// read in one walk: the first segment naming a vendor decides; with
     /// none, the id is OpenAI's own when a segment is OpenAI's and no
     /// segment is `gpt-oss` (the rule of [`is_openai_vendor_model`]).
+    ///
+    /// Every name a segment is tested against starts with one of nine
+    /// letters, so a segment's first byte selects the few tests that can
+    /// hold for it, and a segment that starts with none of them (most
+    /// segments of a self-hosted id) is passed without a comparison. A chat
+    /// request is read through here several times: once to normalize it,
+    /// once to validate it, once more for the stages. A name added under a
+    /// new first letter needs its arm here: the lists of names kept outside
+    /// this function check their first letters when the crate is built, and
+    /// the tests hold the plain reading, every test on every segment, and
+    /// compare the two.
     fn from_model_segments(model: &str) -> Self {
         let mut openai = false;
         let mut gpt_oss = false;
         for segment in model.split('/') {
-            if deepseek::matches_model(segment) {
-                return ProviderProfile::DeepSeek;
+            match segment.as_bytes().first().map(u8::to_ascii_lowercase) {
+                Some(b'd') => {
+                    if deepseek::matches_model(segment) {
+                        return ProviderProfile::DeepSeek;
+                    }
+                }
+                Some(b'k') => {
+                    if starts_with_ignore_ascii_case(segment, "kimi") {
+                        return ProviderProfile::Kimi;
+                    }
+                }
+                Some(b'm') => {
+                    if starts_with_ignore_ascii_case(segment, "moonshot") {
+                        return ProviderProfile::Kimi;
+                    }
+                    if starts_with_ignore_ascii_case(segment, "minimax") {
+                        return ProviderProfile::Minimax;
+                    }
+                }
+                Some(b'a') => {
+                    if starts_with_ignore_ascii_case(segment, "abab") {
+                        return ProviderProfile::Minimax;
+                    }
+                }
+                Some(b'z') => {
+                    if starts_with_ignore_ascii_case(segment, "zai")
+                        || starts_with_ignore_ascii_case(segment, "z-ai")
+                    {
+                        return ProviderProfile::Zai;
+                    }
+                }
+                Some(b'g') => {
+                    if starts_with_ignore_ascii_case(segment, "glm") {
+                        return ProviderProfile::Zai;
+                    }
+                    gpt_oss = gpt_oss || starts_with_ignore_ascii_case(segment, "gpt-oss");
+                    openai = openai || is_openai_segment(segment);
+                }
+                // The other letters OpenAI's own names start with: `openai`,
+                // `omni-moderation` and the reasoning series; `chatgpt-`,
+                // `codex-` and `computer-use-preview`; `text-embedding-`.
+                Some(b'o' | b'c' | b't') => openai = openai || is_openai_segment(segment),
+                _ => {}
             }
-            if starts_with_ignore_ascii_case(segment, "kimi")
-                || starts_with_ignore_ascii_case(segment, "moonshot")
-            {
-                return ProviderProfile::Kimi;
-            }
-            if starts_with_ignore_ascii_case(segment, "minimax")
-                || starts_with_ignore_ascii_case(segment, "abab")
-            {
-                return ProviderProfile::Minimax;
-            }
-            if starts_with_ignore_ascii_case(segment, "glm")
-                || starts_with_ignore_ascii_case(segment, "zai")
-                || starts_with_ignore_ascii_case(segment, "z-ai")
-            {
-                return ProviderProfile::Zai;
-            }
-            gpt_oss = gpt_oss || starts_with_ignore_ascii_case(segment, "gpt-oss");
-            openai = openai || is_openai_segment(segment);
         }
         if openai && !gpt_oss {
             return ProviderProfile::OpenAi;
@@ -497,6 +531,10 @@ impl ProviderProfile {
         // The call ids of the assistant turn right before the current
         // message: empty when it issued none or another role spoke since.
         let mut issued: Vec<&str> = Vec::new();
+        // The same ids as a set, for a turn of more than `SCANNED_CALL_IDS`
+        // calls: each of its results costs one probe, not a search of the
+        // list, so a turn of many calls is read in proportion to its size.
+        let mut index: Option<HashSet<&str>> = None;
         for message in messages {
             match message {
                 ChatMessage::Assistant { tool_calls, .. } => {
@@ -505,13 +543,34 @@ impl ProviderProfile {
                         .flatten()
                         .map(|call| call.id.as_str())
                         .collect();
+                    index = (issued.len() > SCANNED_CALL_IDS).then(|| {
+                        #[cfg(test)]
+                        count_call_ids_read(issued.len());
+                        issued.iter().copied().collect()
+                    });
                 }
                 ChatMessage::Tool { tool_call_id, .. } => {
-                    if !issued.contains(&tool_call_id.as_str()) {
-                        return Some(tool_call_id.as_str());
+                    let id = tool_call_id.as_str();
+                    let issued_it = match &index {
+                        Some(index) => {
+                            #[cfg(test)]
+                            count_call_ids_read(1);
+                            index.contains(id)
+                        }
+                        None => issued.iter().any(|known| {
+                            #[cfg(test)]
+                            count_call_ids_read(1);
+                            *known == id
+                        }),
+                    };
+                    if !issued_it {
+                        return Some(id);
                     }
                 }
-                _ => issued.clear(),
+                _ => {
+                    issued.clear();
+                    index = None;
+                }
             }
         }
         None
@@ -544,6 +603,30 @@ impl ProviderProfile {
             ProviderProfile::Generic => reject_root(req),
         }
     }
+}
+
+/// The count of call ids of one assistant turn up to which a tool result
+/// searches their list; a turn of more calls answers its results from a set.
+const SCANNED_CALL_IDS: usize = 128;
+
+#[cfg(test)]
+thread_local! {
+    /// The call ids this thread read to find the calls of tool results: the
+    /// work a unit test counts, with the harness running each test on a
+    /// thread of its own.
+    static CALL_IDS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `ids` call ids read on this thread.
+#[cfg(test)]
+fn count_call_ids_read(ids: usize) {
+    CALL_IDS_READ.with(|count| count.set(count.get() + ids as u64));
+}
+
+/// The call ids this thread read to find the calls of tool results so far.
+#[cfg(test)]
+fn call_ids_read() -> u64 {
+    CALL_IDS_READ.with(std::cell::Cell::get)
 }
 
 /// Case-insensitive ASCII prefix test that does not allocate.
@@ -603,11 +686,35 @@ fn is_openai_segment(segment: &str) -> bool {
         "text-embedding-",
         "omni-moderation",
     ];
+    // A segment reaches this test under one of four first letters in
+    // `ProviderProfile::from_model_segments`: a prefix under another letter
+    // does not build before it has its arm there. `openai` and the reasoning
+    // series start with an `o`.
+    const _: () = assert!(every_name_starts_with(&PREFIXES, b"gcto"));
     segment.eq_ignore_ascii_case("openai")
         || PREFIXES
             .iter()
             .any(|prefix| starts_with_ignore_ascii_case(segment, prefix))
         || is_openai_reasoning_series(segment)
+}
+
+/// Whether every name starts with one of `letters`, whatever its case: the
+/// compile-time check that ties a list of names kept outside
+/// [`ProviderProfile::from_model_segments`] to its arm there.
+const fn every_name_starts_with(names: &[&str], letters: &[u8]) -> bool {
+    let mut name = 0;
+    while name < names.len() {
+        let first = names[name].as_bytes()[0].to_ascii_lowercase();
+        let mut letter = 0;
+        while letter < letters.len() && letters[letter] != first {
+            letter += 1;
+        }
+        if letter == letters.len() {
+            return false;
+        }
+        name += 1;
+    }
+    true
 }
 
 /// `o1`, `o3`, `o4-mini`, `o3-pro-2025-06-10`: an `o`, the series digit, then
@@ -835,6 +942,124 @@ mod tests {
         ] {
             assert!(!is_openai_vendor_model(model), "{model}");
         }
+    }
+
+    /// The plain reading of a model id: every test on every segment, in the
+    /// order the rule states them. [`ProviderProfile::from_model_segments`]
+    /// reaches the same answer through each segment's first byte.
+    fn every_test_on_every_segment(model: &str) -> ProviderProfile {
+        let mut openai = false;
+        let mut gpt_oss = false;
+        for segment in model.split('/') {
+            if deepseek::matches_model(segment) {
+                return ProviderProfile::DeepSeek;
+            }
+            if starts_with_ignore_ascii_case(segment, "kimi")
+                || starts_with_ignore_ascii_case(segment, "moonshot")
+            {
+                return ProviderProfile::Kimi;
+            }
+            if starts_with_ignore_ascii_case(segment, "minimax")
+                || starts_with_ignore_ascii_case(segment, "abab")
+            {
+                return ProviderProfile::Minimax;
+            }
+            if starts_with_ignore_ascii_case(segment, "glm")
+                || starts_with_ignore_ascii_case(segment, "zai")
+                || starts_with_ignore_ascii_case(segment, "z-ai")
+            {
+                return ProviderProfile::Zai;
+            }
+            gpt_oss = gpt_oss || starts_with_ignore_ascii_case(segment, "gpt-oss");
+            openai = openai || is_openai_segment(segment);
+        }
+        if openai && !gpt_oss {
+            return ProviderProfile::OpenAi;
+        }
+        ProviderProfile::Generic
+    }
+
+    #[test]
+    fn the_first_byte_reading_agrees_with_every_test_on_every_segment() {
+        // Every name the rule knows, a few versions of each, and the same
+        // names under another first letter, which must select nothing.
+        const NAMES: [&str; 24] = [
+            "deepseek-flash",
+            "deepseek-v4-flash",
+            "deepseek-v4-pro",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1017",
+            "kimi",
+            "moonshot",
+            "minimax",
+            "abab",
+            "glm",
+            "zai",
+            "z-ai",
+            "gpt-oss",
+            "openai",
+            "gpt-",
+            "chatgpt-",
+            "codex-",
+            "computer-use-preview",
+            "text-embedding-",
+            "omni-moderation",
+            "o1",
+            "o3",
+            "o4-mini",
+            "o3-pro-2025-06-10",
+        ];
+        let mut segments: Vec<String> = ["", "models", "served-model", "Llama-3.3-70B", "é-model"]
+            .map(String::from)
+            .to_vec();
+        for name in NAMES {
+            for form in [name.to_string(), name.to_uppercase()] {
+                segments.push(form.clone());
+                segments.push(format!("{form}-x1"));
+                // The same name behind another first letter.
+                for letter in ["d", "k", "m", "a", "z", "g", "o", "c", "t", "x", "É"] {
+                    segments.push(format!("{letter}{form}"));
+                }
+                // The name with its own first letter replaced.
+                segments.push(format!("x{}", &form[1..]));
+            }
+        }
+        // A segment either names a vendor, which ends the reading, or sets
+        // the two OpenAI flags. Alone and beside each partner, in both
+        // orders, a segment shows which it does under either reading.
+        let mut read = 0usize;
+        for segment in &segments {
+            let mut ids = vec![segment.clone()];
+            for partner in ["openai", "gpt-oss-120b", "kimi-k2", "models"] {
+                ids.push(format!("{partner}/{segment}"));
+                ids.push(format!("{segment}/{partner}"));
+            }
+            for model in &ids {
+                assert_eq!(
+                    ProviderProfile::from_model_segments(model),
+                    every_test_on_every_segment(model),
+                    "{model}"
+                );
+                read += 1;
+            }
+        }
+        // Three segments: an OpenAI name, the open-weight exception and a
+        // vendor name in every order.
+        for model in [
+            "openai/gpt-oss-120b/kimi-k2",
+            "kimi-k2/openai/gpt-oss-120b",
+            "gpt-oss-120b/kimi-k2/openai",
+            "openai/models/gpt-4o",
+            "gpt-oss/models/gpt-4o",
+            "models/o3-mini/served",
+        ] {
+            assert_eq!(
+                ProviderProfile::from_model_segments(model),
+                every_test_on_every_segment(model),
+                "{model}"
+            );
+        }
+        assert!(read > 6_000, "the corpus is {read} ids");
     }
 
     #[test]
@@ -1106,6 +1331,100 @@ mod tests {
         assert_eq!(
             ProviderProfile::Generic.unanswerable_tool_result(&orphan.messages),
             None
+        );
+    }
+
+    /// A history whose assistant turn issued more calls than a search of
+    /// their list is worth answers its tool results from a set: each id is
+    /// read once to index it and each result probes once, two reads a call
+    /// at any size, where the search read the list once a result. A turn of
+    /// up to 128 calls keeps the search (128 results in order read 8,256
+    /// ids). Both name a result the turn did not issue and pass the others.
+    #[test]
+    fn a_turn_of_many_tool_calls_finds_each_result_in_two_reads_a_call() {
+        let history = |calls: usize, stray: Option<&str>| -> ChatCompletionRequest {
+            let ids: Vec<String> = (0..calls).map(|index| format!("call_{index:05}")).collect();
+            let issued: Vec<serde_json::Value> = ids
+                .iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id, "type": "function",
+                        "function": {"name": "add_integers", "arguments": "{}"}
+                    })
+                })
+                .collect();
+            let mut messages = vec![
+                serde_json::json!({"role": "user", "content": "Add them."}),
+                serde_json::json!({"role": "assistant", "content": null, "tool_calls": issued}),
+            ];
+            messages.extend(ids.iter().map(String::as_str).chain(stray).map(
+                |id| serde_json::json!({"role": "tool", "tool_call_id": id, "content": "42"}),
+            ));
+            serde_json::from_value(
+                serde_json::json!({"model": "local-model", "messages": messages}),
+            )
+            .expect("a chat request")
+        };
+        let profile = ProviderProfile::OpenAi;
+        let reads = [128usize, 129, 1_000, 8_000].map(|calls| {
+            let stray = history(calls, Some("call_stray"));
+            assert_eq!(
+                profile.unanswerable_tool_result(&stray.messages),
+                Some("call_stray"),
+                "{calls} calls and a result none of them issued"
+            );
+            let answered = history(calls, None);
+            let before = call_ids_read();
+            assert_eq!(
+                profile.unanswerable_tool_result(&answered.messages),
+                None,
+                "{calls} calls, each answered"
+            );
+            call_ids_read() - before
+        });
+        assert_eq!(reads, [8_256, 258, 2_000, 16_000]);
+    }
+
+    /// The set of a long turn ends with its turn, as the list does: a result
+    /// behind another role, or behind a later assistant turn that issued
+    /// other calls, is not answered from the set of the turn before.
+    #[test]
+    fn the_calls_of_a_long_turn_end_with_the_turn() {
+        let history = |between: serde_json::Value| -> ChatCompletionRequest {
+            let issued: Vec<serde_json::Value> = (0..129)
+                .map(|index| {
+                    serde_json::json!({
+                        "id": format!("call_{index:05}"), "type": "function",
+                        "function": {"name": "add_integers", "arguments": "{}"}
+                    })
+                })
+                .collect();
+            serde_json::from_value(serde_json::json!({"model": "local-model", "messages": [
+                {"role": "user", "content": "Add them."},
+                {"role": "assistant", "content": null, "tool_calls": issued},
+                between,
+                {"role": "tool", "tool_call_id": "call_00000", "content": "42"}
+            ]}))
+            .expect("a chat request")
+        };
+        let profile = ProviderProfile::OpenAi;
+        let user_between = history(serde_json::json!({"role": "user", "content": "Never mind."}));
+        assert_eq!(
+            profile.unanswerable_tool_result(&user_between.messages),
+            Some("call_00000"),
+            "another role spoke since the turn of 129 calls"
+        );
+        let short_turn_between = history(serde_json::json!({
+            "role": "assistant", "content": null,
+            "tool_calls": [{
+                "id": "call_other", "type": "function",
+                "function": {"name": "add_integers", "arguments": "{}"}
+            }]
+        }));
+        assert_eq!(
+            profile.unanswerable_tool_result(&short_turn_between.messages),
+            Some("call_00000"),
+            "a later turn of one call issued another id"
         );
     }
 }

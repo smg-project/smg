@@ -1,7 +1,6 @@
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    messages::CreateMessageRequest, responses::ResponsesRequest,
-    sampling_params::SamplingParams as GenerateSamplingParams,
+    messages::CreateMessageRequest, sampling_params::SamplingParams as GenerateSamplingParams,
 };
 
 use crate::{
@@ -234,32 +233,6 @@ impl MlxEngineClient {
         ))
     }
 
-    /// Build a GenerateRequest from ResponsesRequest (OpenAI Responses API)
-    #[expect(
-        clippy::unused_self,
-        reason = "method receiver kept for consistent public API across gRPC backends"
-    )]
-    pub fn build_generate_request_from_responses(
-        &self,
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::GenerateRequest, String> {
-        Self::reject_constraint(constraint.as_ref())?;
-        Self::reject_stop_strings(body.stop.as_ref().is_some_and(|s| !s.is_empty()))?;
-
-        let sampling_params = Self::build_sampling_params_from_responses(body);
-        Ok(Self::make_generate_request(
-            request_id,
-            processed_text,
-            token_ids,
-            sampling_params,
-            body.stream.unwrap_or(false),
-        ))
-    }
-
     /// Shared helper to construct the proto GenerateRequest.
     fn make_generate_request(
         request_id: String,
@@ -305,7 +278,10 @@ impl MlxEngineClient {
             logprobs,
             logit_bias: logit_bias_by_token_id(request.logit_bias.as_ref()),
             // The engine behind this wire seeds an unsigned word: never a negative value.
-            seed: request.seed.map(non_negative_seed_i32),
+            seed: request
+                .sampling_seed
+                .map(non_negative_folded_i32)
+                .or_else(|| request.seed.map(non_negative_seed_i32)),
         }
     }
 
@@ -325,7 +301,10 @@ impl MlxEngineClient {
             ignore_eos: request.ignore_eos,
             logprobs,
             logit_bias: logit_bias_by_token_id(request.logit_bias.as_ref()),
-            seed: request.seed.map(non_negative_seed_i32),
+            seed: request
+                .sampling_seed
+                .map(non_negative_folded_i32)
+                .or_else(|| request.seed.map(non_negative_seed_i32)),
         }
     }
 
@@ -392,24 +371,6 @@ impl MlxEngineClient {
 
         sampling
     }
-
-    fn build_sampling_params_from_responses(request: &ResponsesRequest) -> proto::SamplingParams {
-        proto::SamplingParams {
-            temperature: request.temperature,
-            top_p: request.top_p.unwrap_or(1.0),
-            top_k: request.top_k.max(0) as u32,
-            min_p: request.min_p,
-            repetition_penalty: request.repetition_penalty,
-            frequency_penalty: request.frequency_penalty.unwrap_or(0.0),
-            presence_penalty: request.presence_penalty.unwrap_or(0.0),
-            logit_bias: Default::default(),
-            max_tokens: request.max_output_tokens,
-            stop_token_ids: vec![],
-            ignore_eos: false,
-            logprobs: request.top_logprobs.map(|v| v as i32),
-            seed: None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -448,6 +409,34 @@ mod tests {
         assert_eq!(chat(Some(i64::MAX)), Some(0));
         assert_eq!(chat(Some(1 << 31)), Some(0));
         assert_eq!(chat(None), None);
+    }
+
+    /// A chat or completion request's `sampling_seed` reaches the wire non-negative, as on the
+    /// plain route, and wins over `seed` when a request sets both; `seed` alone still arrives.
+    #[test]
+    fn chat_and_completion_sampling_seed_reaches_the_engine_request() {
+        let chat = |sampling_seed: Option<u64>, seed: Option<i64>| {
+            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "sampling_seed": sampling_seed, "seed": seed
+            }))
+            .expect("a chat request");
+            MlxEngineClient::build_sampling_params_from_chat(&request).seed
+        };
+        let completion = |sampling_seed: Option<u64>, seed: Option<i64>| {
+            let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "prompt": "hi", "sampling_seed": sampling_seed, "seed": seed
+            }))
+            .expect("a completion request");
+            MlxEngineClient::build_sampling_params_from_completion(&request).seed
+        };
+        let both =
+            |sampling_seed, seed| (chat(sampling_seed, seed), completion(sampling_seed, seed));
+        assert_eq!(both(Some(7), None), (Some(7), Some(7)));
+        assert_eq!(both(Some(7), Some(42)), (Some(7), Some(7)));
+        assert_eq!(both(Some(u64::MAX), None), (Some(0), Some(0)));
+        assert_eq!(both(None, Some(42)), (Some(42), Some(42)));
+        assert_eq!(both(None, None), (None, None));
     }
 
     #[tokio::test]

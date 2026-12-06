@@ -8,8 +8,11 @@ use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::Arc,
-    task::Poll,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -31,17 +34,19 @@ use smg_grpc_client::{
     vllm_proto::{self as vllm, generate_complete::MatchedStop as VllmMatchedStop},
     RequestDeadline,
 };
+use smg_worker::{health::liveness, identity::basic::Worker, runtime::WorkerRuntime};
 use tokio::time::error::Elapsed;
 
-use crate::{
-    routers::{
-        common::sse::SseSender,
-        grpc::{
-            multimodal::{log_mm_timing_enabled, mm_rdma_exporter},
-            zmq_client::ZmqGenerateStream,
-        },
+use crate::routers::{
+    common::{
+        placement::{RequestEnd, SharedEnd},
+        sse::SseSender,
     },
-    worker::{health::liveness, runtime::WorkerRuntime, Worker},
+    grpc::{
+        multimodal::{log_mm_timing_enabled, mm_rdma_exporter},
+        utils::tonic_ext::TonicStatusExt,
+        zmq_client::ZmqGenerateStream,
+    },
 };
 
 mod embed;
@@ -65,7 +70,8 @@ pub use self::{
     shm::{
         cleanup_mm_shm_handles, collect_tokenspeed_generate_request_shm_handles,
         collect_tokenspeed_multimodal_inputs_shm_handles,
-        collect_vllm_generate_request_shm_handles, mm_shm_dev_writable, write_tokenspeed_shm_with,
+        collect_vllm_generate_request_shm_handles, mm_shm_dev_writable, write_epd_shm_with,
+        write_tokenspeed_shm_with, EpdShmGuard,
     },
 };
 pub(crate) use self::{
@@ -306,6 +312,74 @@ impl ProtoGenerateResponse {
         }
     }
 
+    /// The token counts a `Complete` reports: the prompt's, the output's,
+    /// and the part of the prompt its engine served from its prefix cache
+    /// ([`Self::cached_tokens`]). `None` for a chunk and for an empty
+    /// response.
+    pub(crate) fn complete_counts(&self) -> Option<(u32, u32, u32)> {
+        macro_rules! of_complete {
+            ($wire:ident, $response:expr) => {
+                match &$response.response {
+                    Some($wire::generate_response::Response::Complete(complete)) => Some((
+                        complete.prompt_tokens,
+                        complete.completion_tokens,
+                        complete.cached_tokens,
+                    )),
+                    Some($wire::generate_response::Response::Chunk(_)) | None => None,
+                }
+            };
+        }
+        match self {
+            Self::Sglang(response) => of_complete!(sglang, response),
+            Self::Vllm(response) => of_complete!(vllm, response),
+            Self::Trtllm(response) => of_complete!(trtllm, response),
+            Self::Mlx(response) => of_complete!(mlx, response),
+            Self::TokenSpeed(response) => of_complete!(tokenspeed, response),
+        }
+    }
+
+    /// The output tokens a chunk of a `Delta` stream carries
+    /// ([`ChunkSemantics`]): such a stream's chunks are its output's count,
+    /// and its `Complete` states the last chunk's tokens again. `None` for a
+    /// `Complete`, for an empty response, and for a chunk of a `Cumulative`
+    /// stream, whose `Complete` reports the output whole. Which shape
+    /// carries deltas is `chunk_semantics`' to say, and a case holds this
+    /// to it.
+    pub(crate) fn delta_tokens(&self) -> Option<u32> {
+        match self {
+            Self::Vllm(response) => match &response.response {
+                Some(vllm::generate_response::Response::Chunk(chunk)) => {
+                    Some(chunk.token_ids.len() as u32)
+                }
+                Some(vllm::generate_response::Response::Complete(_)) | None => None,
+            },
+            Self::Sglang(_) | Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => None,
+        }
+    }
+
+    /// The prepared layout a prefill side exports ahead of its output (SGLang
+    /// only): the bytes of a control item, one with neither a chunk nor a
+    /// complete, that carries any. `None` for an item with output, for a
+    /// control item without a layout and for every item of another wire.
+    // Always in line: these lines stood in the prefill relay's timed wait,
+    // their one caller; on the hint alone the optimizer keeps a by-value
+    // method of this size as a call of its own there.
+    #[inline(always)]
+    pub(crate) fn into_prepared_layout(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Sglang(response)
+                if response.response.is_none() && !response.prepared_input.is_empty() =>
+            {
+                Some(response.prepared_input)
+            }
+            Self::Sglang(_)
+            | Self::Vllm(_)
+            | Self::Trtllm(_)
+            | Self::Mlx(_)
+            | Self::TokenSpeed(_) => None,
+        }
+    }
+
     /// Get the response variant (chunk, complete, or error)
     ///
     /// Consumes self to avoid cloning large proto messages in hot streaming path
@@ -443,10 +517,15 @@ macro_rules! engine_response_basics {
             wire_field!(self, c => c.cached_tokens)
         }
 
-        /// Get reasoning tokens.
+        /// Get reasoning tokens: the engine's own count where its wire carries
+        /// one, no higher than the completion count of the same frame. A
+        /// speculative step that lands past the token limit is counted whole
+        /// as reasoning while the completion count stops at the limit; read
+        /// here, every sum, settlement and answer takes a count that was
+        /// possible for its choice. Zero on a wire that carries none.
         pub fn reasoning_tokens(&self) -> u32 {
             match self {
-                Self::Sglang(c) => c.reasoning_tokens,
+                Self::Sglang(c) => c.reasoning_tokens.min(c.completion_tokens),
                 Self::Vllm(_) | Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => 0,
             }
         }
@@ -672,11 +751,11 @@ impl ProtoGenerateComplete {
         }
     }
 
-    /// The media identity a prefill side returned for its processed
+    /// Take the media identity a prefill side returned for its processed
     /// references (vLLM only; absent from older servicers).
-    pub fn media_identity(&self) -> Option<&vllm::MediaIdentity> {
+    pub fn take_media_identity(&mut self) -> Option<vllm::MediaIdentity> {
         match self {
-            Self::Vllm(c) => c.media_identity.as_ref(),
+            Self::Vllm(c) => c.media_identity.take(),
             Self::Sglang(_) | Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => None,
         }
     }
@@ -711,7 +790,7 @@ pub enum ProtoStream {
     /// each response stamped with its sample's index (see [`FanoutStream`]).
     Fanout(FanoutStream),
     /// Any of the above, with the worker it came from: every response is a
-    /// sign of life for that worker (see [`crate::worker::health::liveness`]).
+    /// sign of life for that worker (see [`smg_worker::health::liveness`]).
     Tracked(Box<TrackedStream>),
     /// The decode side of a disaggregated request: every response restamped
     /// with the prefill side's prefix-cache hit (see [`PrefillCachedTokens`]).
@@ -725,6 +804,239 @@ pub enum ProtoStream {
     /// abort-on-drop reaches the engine, its tickets go back to the worker)
     /// and the reader meets the end (see [`WatchedStream`]).
     Watched(Box<WatchedStream>),
+    /// A stream that tells Grand Central how it ended (see
+    /// [`ReportedStream`]). No stream of a request the classic policies
+    /// placed is one.
+    Reported(Box<ReportedStream>),
+}
+
+/// A worker's stream that tells Grand Central its end, through the
+/// handle the execution plan asked for it once its call had answered
+/// ([`ProtoStream::report_through`]). It lies
+/// under the stream's tracked layer, and it is the one reader that tells a
+/// worker's end from a client's leaving: the watch above drops it unread.
+///
+/// A clean end is the worker's 200. A failure is told by the status the
+/// circuit breaker samples for it, and one the breaker takes no sample of
+/// is not told ([`TonicStatusExt::end_status`]). The end is told once, and
+/// the handle goes with it. A reader whose own stop ended the generation
+/// tells the same good end where it lets the engine go
+/// ([`ProtoStream::abort_past_stop`]). A stream dropped before its end
+/// tells nothing: a client that left, a reading the gateway gave up. The
+/// engine then hears that end as it did before. A stream that is one of a
+/// batch's tells through the end the batch shares ([`SharedEnd`]).
+///
+/// A clean end states the request's tokens ahead of its report
+/// ([`RequestEnd::add_tokens`]): the prompt's count and the output's, as
+/// the frames the stream passed stated them. A failure states none. A
+/// stream its reader's own stop ended states the two counts its reader
+/// hands ([`ProtoStream::abort_past_stop`]): the frames that passed hold
+/// the engine's tail past the stop too. One of a batch's streams adds its
+/// part through the end the batch shares, and one that states none leaves
+/// the batch's count a lower bound.
+///
+/// A clean end states the cached part of the prompt too, where it is over
+/// zero ([`RequestEnd::add_cached_tokens`]): the count its `Complete`
+/// frames state, counted as the prompt is. A pair's decode side never
+/// states its own frames' count: its engine counts the prefix it was handed
+/// as cached. A pair's cached part is its prefill's. The prefill side's
+/// stream notes it as its `Complete` frames pass and tells nothing, and
+/// the decode side's clean end states what was noted
+/// ([`ProtoStream::report_pair_through`]). A decode side that came stamped
+/// states its stamp's ([`ProtoStream::decode_side`]). The part an end
+/// states is held to the prompt that end states: none beside no prompt,
+/// and never more than it. A failure states none. A stop states the count
+/// its reader hands, and a pair's stop what its clean end states.
+pub struct ReportedStream {
+    inner: ProtoStream,
+    end: CountedEnd,
+    /// The end a batch's streams share, where this is one of them: its own
+    /// handle is empty then.
+    among: Option<Arc<SharedEnd>>,
+    /// The pair's cached part as its prefill side notes it, where the
+    /// pair's two streams both stand when their layers are put: the
+    /// prefill's layer writes it, and the decode's takes it up at its end.
+    /// `None` on a single stream and on a decode side that came stamped.
+    noted: Option<Arc<AtomicU32>>,
+}
+
+/// The handle a layer tells its stream's end through, beside the tokens
+/// the frames that passed stated. They are counted by the rules a
+/// request's usage is made by: the prompt's once, the greatest a choice
+/// reports, and the choices' outputs summed. An answer read whole and a
+/// `Cumulative` stream state each choice's output on its `Complete`
+/// (`TokenCounts::of`). A `Delta` stream's output is the tokens its chunks
+/// carried: its `Complete` states the last chunk's again and adds nothing
+/// (`ChatStreamUsage`). The counts are the engine's own: a choice it
+/// streamed on past its reader's stop, to that choice's end, counts its
+/// tail too.
+#[derive(Default)]
+struct CountedEnd {
+    handle: RequestEnd,
+    tokens_in: u32,
+    tokens_out: u32,
+    /// The cached part of the prompt, counted as the prompt is: once, the
+    /// greatest a choice reports. A pair's decode side that came stamped
+    /// holds its stamp's count here, and a pair's prefill side the greatest
+    /// it has noted.
+    tokens_cached: u32,
+    /// Whether a chunk of a `Delta` stream passed: the output is then the
+    /// chunks' count, and no `Complete` adds to it.
+    by_chunks: bool,
+    /// Whose stream this is. The layer tests it once at a `Complete` and
+    /// once at an end, and a pair's side goes on out of line. A reader's
+    /// stop tests it once more, ahead of the end it tells.
+    side: Side,
+}
+
+/// Whose stream a layer lies on.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Side {
+    /// One worker's stream: its frames' cached count is the request's.
+    #[default]
+    Single,
+    /// A pair's decode side. Its own frames' cached count is the prefix its
+    /// engine was handed, whatever the cache held: none of them is read,
+    /// and a reader's stop hands none either.
+    Decode,
+    /// A pair's prefill side: the layer notes the pair's cached part and
+    /// nothing else, and it tells no end.
+    Prefill,
+}
+
+impl CountedEnd {
+    /// A `Complete`'s two counts: the prompt's once, the greatest a choice
+    /// states, and the choice's output. Behind a `Delta` stream's chunks a
+    /// `Complete` states the last chunk's tokens again and adds nothing:
+    /// the chunks were the count.
+    #[inline(always)]
+    fn count(&mut self, prompt: u32, output: u32) {
+        self.tokens_in = self.tokens_in.max(prompt);
+        if !self.by_chunks {
+            self.tokens_out = self.tokens_out.saturating_add(output);
+        }
+    }
+
+    /// The tokens a chunk of a `Delta` stream carried.
+    #[inline(always)]
+    fn count_chunk(&mut self, delta: u32) {
+        self.by_chunks = true;
+        self.tokens_out = self.tokens_out.saturating_add(delta);
+    }
+}
+
+impl ReportedStream {
+    /// The stream met `item`. A `Complete` is read for its counts and a
+    /// chunk of a `Delta` stream for the tokens it carries: no other
+    /// response is looked at. An end is told, a clean one behind the counts
+    /// it states ([`Self::tell`]).
+    ///
+    /// A pair's side is tested for once at a `Complete` and once at an end,
+    /// and goes on out of line from there: a single stream pays one test
+    /// for it, and a chunk none.
+    #[inline]
+    fn met(&mut self, item: Option<&Result<ProtoGenerateResponse, tonic::Status>>) {
+        match item {
+            Some(Ok(response)) => {
+                if let Some((prompt, output, cached)) = response.complete_counts() {
+                    if self.end.side != Side::Single {
+                        return self.pair_side_counts(prompt, output, cached);
+                    }
+                    self.end.tokens_cached = self.end.tokens_cached.max(cached);
+                    self.end.count(prompt, output);
+                } else if let Some(delta) = response.delta_tokens() {
+                    self.end.count_chunk(delta);
+                }
+            }
+            Some(Err(status)) => self.ended(Some(status)),
+            None => self.ended(None),
+        }
+    }
+
+    /// The stream ended, by `failure` or clean. In line at each of the two
+    /// ends [`Self::met`] reads, so each end runs its own rows alone.
+    #[inline(always)]
+    fn ended(&mut self, failure: Option<&tonic::Status>) {
+        if self.end.side != Side::Single {
+            return self.pair_side_ended(failure);
+        }
+        self.tell(failure);
+    }
+
+    /// The stream's end, told through its handle: a failure by its status,
+    /// and a clean end behind the counts it states.
+    #[inline(always)]
+    fn tell(&mut self, failure: Option<&tonic::Status>) {
+        let counted = std::mem::take(&mut self.end);
+        let mut end = counted.handle;
+        let shared = self.among.take();
+        if failure.is_none() {
+            // The cached part is a part of the prompt this end states: it
+            // is held to that prompt, so an end that states no prompt
+            // states none of it. A part of zero is stated by no call:
+            // nobody stated one.
+            let cached = counted.tokens_cached.min(counted.tokens_in);
+            match &shared {
+                Some(shared) => {
+                    shared.add_tokens(counted.tokens_in, counted.tokens_out);
+                    if cached != 0 {
+                        shared.add_cached_tokens(cached);
+                    }
+                }
+                None => {
+                    end.add_tokens(counted.tokens_in, counted.tokens_out);
+                    if cached != 0 {
+                        end.add_cached_tokens(cached);
+                    }
+                }
+            }
+        }
+        if let Some(shared) = shared {
+            end = shared.take(failure.is_some());
+        }
+        match failure {
+            Some(status) => end.report_with(|| status.end_status()),
+            None => end.report(200, || true),
+        }
+    }
+
+    /// A pair's side met a `Complete` that states these counts. Out of
+    /// line: one call a `Complete` of a pair.
+    ///
+    /// The prefill side notes the greatest cached count so far, at once,
+    /// for the decode side's end: the prefill's reader may stop at this
+    /// frame and drop the stream unread. It counts nothing else. The decode
+    /// side counts the frame's two counts and none of its cached count.
+    #[inline(never)]
+    fn pair_side_counts(&mut self, prompt: u32, output: u32, cached: u32) {
+        if self.end.side != Side::Prefill {
+            self.end.count(prompt, output);
+        } else if cached > self.end.tokens_cached {
+            self.end.tokens_cached = cached;
+            if let Some(noted) = &self.noted {
+                noted.store(cached, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// A pair's side ended. Out of line: one call an end of a pair's side.
+    ///
+    /// The prefill side noted its part as its frames passed, and it tells
+    /// no end: the end is its decode's. The decode side takes up what the
+    /// prefill side noted, where the two share a cell: a pair's prefill is
+    /// read ahead of its decode's end. A decode side that came stamped
+    /// holds its stamp's count already. Its end is then told as a single
+    /// stream's.
+    #[inline(never)]
+    fn pair_side_ended(&mut self, failure: Option<&tonic::Status>) {
+        if self.end.side == Side::Prefill {
+            return;
+        }
+        if let Some(noted) = &self.noted {
+            self.end.tokens_cached = noted.load(Ordering::Relaxed);
+        }
+        self.tell(failure);
+    }
 }
 
 /// A stream with its first item (`None`: its end) pulled ahead of its reader
@@ -736,7 +1048,7 @@ pub struct AheadStream {
 }
 
 /// A [`ProtoStream`] read on behalf of one client, whose response body is
-/// the receiving end of `client`. A reader parked on the engine (a
+/// the receiving end of the watched channel. A reader parked on the engine (a
 /// generation that stalled mid-stream, a first token still owed) would
 /// otherwise learn that the client left only when the engine next speaks,
 /// or when the request timeout ends the attempt: its send fails then, and
@@ -749,13 +1061,62 @@ pub struct AheadStream {
 pub struct WatchedStream {
     /// `None` once the client left: the inner stream was dropped there.
     inner: Option<ProtoStream>,
-    client: SseSender,
     /// The wait for the client's leaving, one for the stream's whole life:
     /// built with the watch and polled only while the reader is parked on
-    /// the engine (see [`ProtoStream::next`]), so it registers with the
+    /// the engine (see [`ClientGone::poll_read`]), so it registers with the
     /// channel once, at the first park, instead of once per response.
-    client_gone: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
+    client_gone: ClientGone,
     request_id: String,
+}
+
+/// The wait for a client's leaving that one reader keeps for its whole life
+/// (a watched stream, the relay of a Responses stream): the client's channel,
+/// its `closed()` boxed once, and the waker that wait is registered for.
+pub(crate) struct ClientGone {
+    client: SseSender,
+    wait: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
+    waker: Option<Waker>,
+}
+
+impl ClientGone {
+    /// The wait for the client at the receiving end of `client`'s channel.
+    pub(crate) fn of(client: &SseSender) -> Self {
+        let sender = client.clone();
+        Self {
+            client: client.clone(),
+            wait: Box::pin(async move { sender.closed().await }),
+            waker: None,
+        }
+    }
+
+    /// `None` is the client's leaving, `Some` what `source` gave. The closed
+    /// flag is read first, so a busy `source` cannot outrun it; the wait is
+    /// polled only while `source` is pending, and not again under the waker
+    /// it holds: the channel raises the flag before it wakes that waker.
+    pub(crate) fn poll_read<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        source: impl FnOnce(&mut Context<'_>) -> Poll<T>,
+    ) -> Poll<Option<T>> {
+        if self.client.is_closed() {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(item) = source(cx) {
+            return Poll::Ready(Some(item));
+        }
+        if self
+            .waker
+            .as_ref()
+            .is_some_and(|waker| waker.will_wake(cx.waker()))
+        {
+            return Poll::Pending;
+        }
+        if self.wait.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        self.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
 }
 
 impl WatchedStream {
@@ -826,6 +1187,13 @@ impl PrefillCachedTokens {
             *cached = value;
         }
     }
+
+    /// The greatest cache hit a prefill completion recorded: a pair's
+    /// cached part, counted as a request's prompt is. Zero where none was
+    /// recorded.
+    fn greatest(&self) -> u32 {
+        self.by_index.values().copied().max().unwrap_or(0)
+    }
 }
 
 /// A [`ProtoStream`] paired with the worker serving it, so each response it
@@ -848,8 +1216,8 @@ pub struct TrackedStream {
     /// the worker is producing for (see [`Worker::output_silence`]).
     output: Option<OutputTicket>,
     /// Whether the worker's circuit-breaker success for this dispatch is
-    /// still to be sampled, at the stream's first response (a disaggregated
-    /// decode side: see [`ProtoStream::tracked_decode_side`]).
+    /// still to be sampled, at the stream's first response (a single dispatch
+    /// and a disaggregated decode side: see [`ProtoStream::tracked_decode_side`]).
     samples_success: bool,
     /// A response (or the stream's end) pulled ahead of the stream's reader
     /// by [`ProtoStream::first_response_within`], handed to the next `next`
@@ -960,35 +1328,21 @@ impl PrefillTicket {
     /// stream by [`ProtoStream::tracked_prefill_side_booked`]; dropped before
     /// that (the call failed or was retired), it releases the prompt untimed.
     pub(crate) fn book(worker: &Arc<dyn Worker>, prompt_tokens: u64) -> Option<Self> {
-        Self::book_as(worker, prompt_tokens, true)
+        Self::book_at(worker, prompt_tokens, liveness::now_ms())
     }
 
-    /// [`Self::book`] with the prompt's prefill `timed` or not: a regular
-    /// dispatch times it when the engine streams the generation (the first
-    /// response is the first token) and books it untimed otherwise (the one
-    /// response of a non-streaming generation is its whole answer).
-    pub(crate) fn book_as(
-        worker: &Arc<dyn Worker>,
-        prompt_tokens: u64,
-        timed: bool,
-    ) -> Option<Self> {
-        Self::book_as_at(worker, prompt_tokens, timed, liveness::now_ms())
-    }
-
-    /// [`Self::book_as`] at `now_ms` on the gateway clock (`liveness::now_ms`):
+    /// [`Self::book`] at `now_ms` on the gateway clock (`liveness::now_ms`):
     /// the dispatch's one stamp, shared with its deadline.
-    pub(crate) fn book_as_at(
+    pub(crate) fn book_at(
         worker: &Arc<dyn Worker>,
         prompt_tokens: u64,
-        timed: bool,
         now_ms: u64,
     ) -> Option<Self> {
-        (prompt_tokens > 0)
-            .then(|| Self::open(worker.runtime_state(), prompt_tokens, timed, now_ms))
+        (prompt_tokens > 0).then(|| Self::open(worker.runtime_state(), prompt_tokens, true, now_ms))
     }
 
-    /// [`Self::book_as_at`] for a prompt that is not empty, on the state its
-    /// dispatch took.
+    /// A booking, `timed` or not, for a prompt that is not empty, on the state
+    /// its dispatch took.
     fn open(
         runtime: Option<Arc<WorkerRuntime>>,
         prompt_tokens: u64,
@@ -1090,609 +1444,8 @@ pub fn dispatch_ticket_life(worker: &Arc<dyn Worker>, prompt_tokens: u64) {
 }
 
 #[cfg(test)]
-mod tracked_tests {
-    use std::sync::Arc;
-
-    use super::{
-        sglang, tokenspeed, vllm, DispatchBooking, FanoutStream, FirstItem, PrefillTicket,
-        ProtoGenerateResponse, ProtoStream,
-    };
-    use crate::worker::{runtime::StallReason, BasicWorkerBuilder, Worker};
-
-    #[test]
-    fn the_cache_hit_a_first_response_reports_is_read_from_a_chunk_or_a_complete() {
-        // The prefill ticket hands the worker the hit with the first
-        // response, whichever shape it has; a response that carries no
-        // count reads as no hit, and the prompt teaches its full length.
-        let chunk = ProtoGenerateResponse::Vllm(Box::new(vllm::GenerateResponse {
-            response: Some(vllm::generate_response::Response::Chunk(
-                vllm::GenerateStreamChunk {
-                    cached_tokens: 1_900,
-                    ..Default::default()
-                },
-            )),
-        }));
-        assert_eq!(chunk.cached_tokens(), 1_900);
-        let complete = ProtoGenerateResponse::Sglang(Box::new(sglang::GenerateResponse {
-            response: Some(sglang::generate_response::Response::Complete(
-                sglang::GenerateComplete {
-                    cached_tokens: 64,
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        }));
-        assert_eq!(complete.cached_tokens(), 64);
-        let empty = ProtoGenerateResponse::Vllm(Box::default());
-        assert_eq!(empty.cached_tokens(), 0);
-    }
-
-    #[test]
-    fn a_tracked_stream_is_one_of_its_workers_pile_for_its_life() {
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w1:8000").build());
-        let stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new())).tracked(
-            Arc::clone(&worker),
-            0,
-            true,
-        );
-        assert_eq!(
-            worker.runtime_state().unwrap().tracked_load(),
-            1,
-            "counted at dispatch"
-        );
-        let stream = stream.defer_abort_until_first_item();
-        assert_eq!(
-            worker.runtime_state().unwrap().tracked_load(),
-            1,
-            "and across the stream's rewraps"
-        );
-        drop(stream);
-        assert_eq!(
-            worker.runtime_state().unwrap().tracked_load(),
-            0,
-            "released with the stream"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_tracked_stream_inside_a_tracked_stream_ends_and_releases_both_piles() {
-        // The in-place poll of `next` covers one tracked layer over a
-        // transport stream; a second layer takes the recursive path. Both
-        // layers' bookkeeping holds either way.
-        let outer: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w1:8000").build());
-        let inner: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w2:8000").build());
-        let mut stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
-            .tracked(Arc::clone(&inner), 0, true)
-            .tracked(Arc::clone(&outer), 0, true);
-        assert_eq!(
-            (
-                inner.runtime_state().unwrap().tracked_load(),
-                outer.runtime_state().unwrap().tracked_load()
-            ),
-            (1, 1)
-        );
-        assert!(
-            stream.next().await.is_none(),
-            "an empty fanout ends at once"
-        );
-        drop(stream);
-        assert_eq!(
-            (
-                inner.runtime_state().unwrap().tracked_load(),
-                outer.runtime_state().unwrap().tracked_load()
-            ),
-            (0, 0)
-        );
-    }
-
-    /// A stream over one chunk, read through a fan-out so the chunk reaches
-    /// this stream's tracked layer as a response and not as a replay.
-    fn one_chunk_tracked(worker: &Arc<dyn Worker>) -> ProtoStream {
-        let chunk = ProtoGenerateResponse::Vllm(Box::new(vllm::GenerateResponse {
-            response: Some(vllm::generate_response::Response::Chunk(
-                vllm::GenerateStreamChunk::default(),
-            )),
-        }));
-        let engine: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e:30000").build());
-        let mut child = ProtoStream::Fanout(FanoutStream::new(Vec::new())).tracked(
-            Arc::clone(&engine),
-            0,
-            false,
-        );
-        if let ProtoStream::Tracked(tracked) = &mut child {
-            tracked.replay = Some(Some(Ok(chunk)));
-        }
-        ProtoStream::Fanout(FanoutStream::new(vec![child])).tracked(Arc::clone(worker), 0, true)
-    }
-
-    /// Review finding on the second head: the veto clear on the captured
-    /// runtime path had no case of its own (the veto pins drive the worker
-    /// path), so a stream's response clears a veto here.
-    #[tokio::test]
-    async fn a_tracked_streams_response_clears_the_workers_veto() {
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://w1:30000").build());
-        let mut stream = one_chunk_tracked(&worker);
-        assert!(worker.set_stall(Some(StallReason::Wedged)));
-        assert!(stream.next().await.is_some_and(|item| item.is_ok()));
-        assert!(
-            worker.stall_reason().is_none(),
-            "the response clears the veto"
-        );
-    }
-
-    /// The output ticket lands on the state its stream captured at its start,
-    /// as the stream's other notes do, and not on what the door answers at
-    /// the first response; its end gives the output back there and leaves
-    /// none open on either state. The case swaps the worker's state under a
-    /// live stream, which the door's doc forbids, to pin where the output
-    /// goes.
-    #[tokio::test]
-    async fn a_streams_output_is_noted_on_the_state_the_stream_captured() {
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://w1:30000").build());
-        let other: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://w1:30000").build());
-        let captured = worker.runtime_state().unwrap();
-        let mut stream = one_chunk_tracked(&worker);
-
-        assert!(worker.inherit_shared_state_from(other.as_ref()));
-        let swapped_in = worker.runtime_state().unwrap();
-        assert!(
-            !Arc::ptr_eq(&captured, &swapped_in),
-            "the state was swapped"
-        );
-
-        assert!(stream.next().await.is_some_and(|item| item.is_ok()));
-        assert!(
-            captured.output_silence().is_some(),
-            "the output is open on the state the stream captured"
-        );
-        assert!(
-            swapped_in.output_silence().is_none(),
-            "and not on the state swapped in"
-        );
-
-        drop(stream);
-        assert!(
-            captured.output_silence().is_none() && swapped_in.output_silence().is_none(),
-            "given back where it was opened: none is left open on either state"
-        );
-    }
-
-    /// Review finding on the first head of this change: a millisecond stamp
-    /// kept per worker handle in front of the runtime load left a failure
-    /// noted through another handle of the same runtime (a clone, or the
-    /// handle a monitor holds) pending until the next millisecond. The
-    /// stream notes the shared runtime itself, so the runtime's own rule
-    /// decides, whichever handle noted the failure.
-    #[tokio::test]
-    async fn a_tracked_streams_response_clears_a_failure_noted_through_another_handle() {
-        let basic = BasicWorkerBuilder::new("grpc://w1:30000").build();
-        let other: Arc<dyn Worker> = Arc::new(basic.clone());
-        let worker: Arc<dyn Worker> = Arc::new(basic);
-        let mut stream = one_chunk_tracked(&worker);
-        // A token through this handle, then a failure through the other,
-        // within one millisecond as far as the clock allows.
-        worker.runtime_state().unwrap().note_token_progress();
-        other.runtime_state().unwrap().note_transport_failure();
-        assert!(
-            worker.runtime_state().unwrap().transport_failure_pending(),
-            "the handles share the runtime"
-        );
-        assert!(stream.next().await.is_some_and(|item| item.is_ok()));
-        assert!(
-            !worker.runtime_state().unwrap().transport_failure_pending(),
-            "the response clears it"
-        );
-        assert!(!other.runtime_state().unwrap().transport_failure_pending());
-    }
-
-    #[test]
-    fn a_non_streaming_generation_joins_no_pile_but_keeps_its_prefill_and_its_progress() {
-        // Review finding on the pushed head: left untracked altogether, a
-        // non-streaming generation's one answer no longer counted as progress
-        // and its prompt left the prefill backlog, so a saturated engine
-        // finishing such requests while streaming ones waited was wedged. It
-        // is tracked like any other, minus the pile slot.
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w1:8000").build());
-        let stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new())).tracked(
-            Arc::clone(&worker),
-            64,
-            false,
-        );
-        assert_eq!(
-            worker.runtime_state().unwrap().tracked_load(),
-            0,
-            "nothing to see progress on until it answers"
-        );
-        match &stream {
-            ProtoStream::Tracked(tracked) => {
-                assert!(tracked.progress.is_none(), "no pile slot");
-                assert!(
-                    tracked.prefill.as_ref().is_some_and(|ticket| !ticket.timed),
-                    "pending prefill like any other, untimed: its first response is its whole answer"
-                );
-                // Its one answer goes through the same `Tracked` arm of
-                // `next` as a token, which is where progress is recorded.
-            }
-            _ => panic!("a tracked stream"),
-        }
-        let stream = stream.defer_abort_until_first_item();
-        assert_eq!(worker.runtime_state().unwrap().tracked_load(), 0);
-        drop(stream);
-        assert_eq!(worker.runtime_state().unwrap().tracked_load(), 0);
-    }
-
-    /// A disaggregated decode side earns its worker's breaker success at its
-    /// first response, never at its dispatch: a side whose stream ends with
-    /// nothing on it leaves a failure before it standing, so the next one
-    /// opens a breaker set to two.
-    #[tokio::test]
-    async fn a_decode_side_that_ends_with_nothing_on_it_earns_no_breaker_success() {
-        use crate::worker::health::circuit_breaker::{CircuitBreakerConfig, CircuitState};
-        let worker: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://decode:30000")
-                .circuit_breaker_config(CircuitBreakerConfig {
-                    failure_threshold: 2,
-                    ..Default::default()
-                })
-                .build(),
-        );
-        worker.record_outcome(504);
-        let mut stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
-            .tracked_decode_side(Arc::clone(&worker));
-        match &stream {
-            ProtoStream::Tracked(tracked) => {
-                assert!(tracked.samples_success, "the success waits for a response");
-                assert!(tracked.progress.is_none(), "no pile slot");
-                assert!(tracked.prefill.is_none(), "no prompt booked");
-            }
-            _ => panic!("a tracked stream"),
-        }
-        assert!(
-            stream.next().await.is_none(),
-            "an empty fanout ends at once"
-        );
-        drop(stream);
-        assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
-        worker.record_outcome(504);
-        assert_eq!(
-            worker.circuit_breaker_state(),
-            CircuitState::Open,
-            "two failures with no success earned between them"
-        );
-    }
-
-    #[test]
-    fn a_prefill_side_booked_at_dispatch_is_pending_before_its_stream_exists() {
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());
-        assert!(
-            PrefillTicket::book(&worker, 0).is_none(),
-            "an empty prompt books nothing"
-        );
-        let ticket = PrefillTicket::book(&worker, 4_096);
-        assert_eq!(
-            worker.runtime_state().unwrap().prefill_backlog(),
-            std::time::Duration::from_millis(409),
-            "pending from the dispatch, before the call has answered"
-        );
-        let stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
-            .tracked_prefill_side_booked(Arc::clone(&worker), ticket);
-        assert_eq!(
-            worker.runtime_state().unwrap().prefill_backlog(),
-            std::time::Duration::from_millis(409),
-            "handed to the stream: booked once, not again"
-        );
-        assert_eq!(
-            worker.runtime_state().unwrap().tracked_load(),
-            0,
-            "a side is never part of a pile"
-        );
-        match &stream {
-            ProtoStream::Tracked(tracked) => {
-                assert!(tracked.prefill.as_ref().is_some_and(|ticket| ticket.timed));
-            }
-            _ => panic!("a tracked stream"),
-        }
-        drop(stream);
-        assert_eq!(
-            worker.runtime_state().unwrap().prefill_backlog(),
-            std::time::Duration::ZERO,
-            "released with the stream"
-        );
-    }
-
-    #[test]
-    fn a_side_booked_at_dispatch_whose_call_fails_releases_its_prompt() {
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());
-        let ticket = PrefillTicket::book(&worker, 1_000);
-        assert_eq!(
-            worker.runtime_state().unwrap().prefill_backlog(),
-            std::time::Duration::from_millis(100)
-        );
-        drop(ticket);
-        assert_eq!(
-            worker.runtime_state().unwrap().prefill_backlog(),
-            std::time::Duration::ZERO,
-            "a call that fails or is retired gives the prompt back untimed"
-        );
-    }
-
-    #[test]
-    fn a_prefill_side_books_its_prompt_timed_and_joins_no_pile() {
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());
-        let stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
-            .tracked_prefill_side_booked(Arc::clone(&worker), PrefillTicket::book(&worker, 4_096));
-        assert_eq!(
-            worker.runtime_state().unwrap().tracked_load(),
-            0,
-            "a side is never part of a pile"
-        );
-        assert_eq!(
-            worker.runtime_state().unwrap().prefill_backlog(),
-            std::time::Duration::from_millis(409),
-            "its prompt is pending prefill on the prefill worker (cold prior)"
-        );
-        match &stream {
-            ProtoStream::Tracked(tracked) => {
-                assert!(tracked.progress.is_none());
-                assert!(tracked.prefill.as_ref().is_some_and(|ticket| ticket.timed));
-            }
-            _ => panic!("a tracked stream"),
-        }
-        drop(stream);
-        assert_eq!(
-            worker.runtime_state().unwrap().prefill_backlog(),
-            std::time::Duration::ZERO,
-            "released with the stream"
-        );
-    }
-
-    /// 0 is the state's unset stamp, so a ticket notes its start and its
-    /// first response no lower than one (the worker's own notes held that
-    /// floor before the tickets wrote the state): a prompt booked and
-    /// answered at stamp 0 reads as answered, and as having taken no time.
-    #[test]
-    fn a_prefill_ticket_notes_its_start_and_its_answer_no_lower_than_stamp_one() {
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());
-        let state = worker.runtime_state().unwrap();
-        let mut ticket = PrefillTicket::book_as_at(&worker, 2_001, true, 0).unwrap();
-        ticket.first_response_at(0, 0);
-        assert_eq!(
-            state.prefill_answered_ago_at(1),
-            Some(std::time::Duration::ZERO),
-            "answered at one: an answer at 0 reads as none"
-        );
-        // Booked at one too, so the prompt put no time in the rate's window:
-        // the next one's 2,000 ms are the whole span its sample is taken over.
-        let mut next = PrefillTicket::book_as_at(&worker, 2_001, true, 1).unwrap();
-        next.first_response_at(0, 2_001);
-        assert_eq!(
-            state.prefill_rate_tps(),
-            2_001,
-            "4,002 tokens over 2,000 ms: a start at 0 makes the span 2,001 ms"
-        );
-    }
-
-    #[tokio::test]
-    async fn the_first_response_pulled_ahead_is_replayed_to_the_reader_once() {
-        // An empty fan-out ends at once: the end is what is pulled ahead, and
-        // the reader sees it once more, then the stream as it is.
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());
-        let mut stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
-            .tracked_prefill_side_booked(Arc::clone(&worker), PrefillTicket::book(&worker, 16));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        assert_eq!(
-            stream.first_response_within(deadline).await.ok(),
-            Some(FirstItem::End),
-            "what was pulled ahead is named: the end, not a response"
-        );
-        assert_eq!(
-            stream.first_response_within(deadline).await.ok(),
-            Some(FirstItem::End),
-            "a second wait does not pull past the held item"
-        );
-        assert!(stream.next().await.is_none(), "the held end is replayed");
-        assert!(stream.next().await.is_none(), "and the stream stays ended");
-    }
-
-    /// The parallel decode side's first item, pulled ahead while its prefill
-    /// side is awaited, is held unbooked and replayed once to its reader,
-    /// then the stream as it was; whatever tracks the stream then books it
-    /// at the replay: the decode worker's output, and its success.
-    #[tokio::test]
-    async fn a_first_item_pulled_ahead_is_replayed_once_and_booked_by_its_reader() {
-        use crate::worker::health::circuit_breaker::{CircuitBreakerConfig, CircuitState};
-        type Item = Result<ProtoGenerateResponse, tonic::Status>;
-        // Chunks told apart by the count each carries.
-        let chunk = |cached_tokens| -> Item {
-            let chunk = vllm::GenerateStreamChunk {
-                cached_tokens,
-                ..Default::default()
-            };
-            let response = Some(vllm::generate_response::Response::Chunk(chunk));
-            Ok(ProtoGenerateResponse::Vllm(Box::new(
-                vllm::GenerateResponse { response },
-            )))
-        };
-        let which = |item: Option<&Item>| Some(item?.as_ref().ok()?.cached_tokens());
-        // A child that yields chunks 1 and 2 (each replayed by a tracked
-        // layer of its own, on an engine of its own) and ends, read through
-        // a fan-out: its first item is pulled from it.
-        let engine: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e:30000").build());
-        let empty = ProtoStream::Fanout(FanoutStream::new(Vec::new()));
-        let child = [2, 1].into_iter().fold(empty, |inner, id| {
-            let mut layer = inner.tracked(Arc::clone(&engine), 0, false);
-            if let ProtoStream::Tracked(tracked) = &mut layer {
-                tracked.replay = Some(Some(chunk(id)));
-            }
-            layer
-        });
-        let mut stream = ProtoStream::Fanout(FanoutStream::new(vec![child]));
-        assert_eq!(which(stream.first_item_ahead().await), Some(1), "pulled");
-        assert_eq!(
-            which(stream.first_item_ahead().await),
-            Some(1),
-            "held, not read again"
-        );
-        assert!(stream.worker().is_none());
-        let stream = stream.defer_abort_until_first_item();
-        assert!(stream.holds_item_ahead(), "rewrapped with what it holds");
-        let worker: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://decode:30000")
-                .circuit_breaker_config(CircuitBreakerConfig {
-                    failure_threshold: 2,
-                    ..Default::default()
-                })
-                .build(),
-        );
-        worker.record_outcome(504);
-        let mut stream = stream.tracked_decode_side(Arc::clone(&worker));
-        assert!(worker.output_silence().is_none(), "nothing booked unread");
-        assert_eq!(which(stream.next().await.as_ref()), Some(1), "replayed");
-        assert!(worker.output_silence().is_some(), "booked at the replay");
-        assert_eq!(which(stream.next().await.as_ref()), Some(2), "then on");
-        assert!(stream.next().await.is_none(), "to the stream's end");
-        worker.record_outcome(504);
-        assert_eq!(
-            worker.circuit_breaker_state(),
-            CircuitState::Closed,
-            "a success, booked at the replay, between the two failures"
-        );
-    }
-
-    /// A decode side restamps every response the stream it wraps hands on,
-    /// a held first item as the ones read after it, and once: a wrapper
-    /// inside a wrapper answers with the outer side's figure.
-    #[tokio::test]
-    async fn a_decode_side_restamps_every_response_of_the_stream_it_wraps() {
-        type Item = Result<ProtoGenerateResponse, tonic::Status>;
-        let chunk = |cached_tokens| -> Item {
-            let chunk = vllm::GenerateStreamChunk {
-                cached_tokens,
-                ..Default::default()
-            };
-            let response = Some(vllm::generate_response::Response::Chunk(chunk));
-            Ok(ProtoGenerateResponse::Vllm(Box::new(
-                vllm::GenerateResponse { response },
-            )))
-        };
-        let which = |item: Option<&Item>| Some(item?.as_ref().ok()?.cached_tokens());
-        let prefill = |cached_tokens| {
-            let mut prefill = super::PrefillCachedTokens::default();
-            prefill.note(&super::ProtoGenerateComplete::Vllm(Box::new(
-                vllm::GenerateComplete {
-                    cached_tokens,
-                    ..Default::default()
-                },
-            )));
-            prefill
-        };
-        // Two tracked layers, each holding one chunk for its reader: the
-        // stream yields the chunks 1 and 2 and ends.
-        let engine: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e:30000").build());
-        let two_chunks = || {
-            let empty = ProtoStream::Fanout(FanoutStream::new(Vec::new()));
-            [2, 1].into_iter().fold(empty, |inner, id| {
-                let mut layer = inner.tracked(Arc::clone(&engine), 0, false);
-                if let ProtoStream::Tracked(tracked) = &mut layer {
-                    tracked.replay = Some(Some(chunk(id)));
-                }
-                layer
-            })
-        };
-        let mut stream = two_chunks().decode_side(prefill(7));
-        assert!(matches!(stream, ProtoStream::DecodeSide(_)), "wrapped");
-        assert_eq!(which(stream.next().await.as_ref()), Some(7), "the held");
-        assert_eq!(which(stream.next().await.as_ref()), Some(7), "the next");
-        assert!(stream.next().await.is_none(), "to the stream's end");
-        let mut stream = two_chunks().decode_side(prefill(7)).decode_side(prefill(9));
-        assert_eq!(which(stream.next().await.as_ref()), Some(9), "the outer");
-        assert_eq!(which(stream.next().await.as_ref()), Some(9), "the outer");
-        assert!(stream.next().await.is_none(), "to the stream's end");
-    }
-
-    /// A decode side's first item is its prefill worker's handoff only when
-    /// it is output: a chunk, or a complete that ended neither in an abort
-    /// (an aborted choice, as the Rust servicers end one) nor in an error.
-    #[test]
-    fn output_is_a_chunk_or_a_complete_the_engine_neither_aborted_nor_failed() {
-        use sglang::generate_response::Response as Sg;
-        use tokenspeed::generate_response::Response as Ts;
-        let ts = |response: Ts| {
-            let response = Some(response);
-            let response = tokenspeed::GenerateResponse {
-                response,
-                ..Default::default()
-            };
-            ProtoGenerateResponse::TokenSpeed(Box::new(response)).is_output()
-        };
-        let sg = |response: Sg| {
-            let response = Some(response);
-            let response = sglang::GenerateResponse {
-                response,
-                ..Default::default()
-            };
-            ProtoGenerateResponse::Sglang(Box::new(response)).is_output()
-        };
-        assert!(ts(Ts::Chunk(Default::default())) && sg(Sg::Chunk(Default::default())));
-        for (reasons, output) in [(["stop", "length"], true), (["abort", "error"], false)] {
-            for reason in reasons {
-                let finish_reason = reason.to_string();
-                let complete = sglang::GenerateComplete {
-                    finish_reason,
-                    ..Default::default()
-                };
-                assert_eq!(sg(Sg::Complete(complete)), output, "{reason}");
-                let finish_reason = reason.to_string();
-                let complete = tokenspeed::GenerateComplete {
-                    finish_reason,
-                    ..Default::default()
-                };
-                assert_eq!(ts(Ts::Complete(complete)), output, "{reason}");
-            }
-        }
-        let empty = ProtoGenerateResponse::TokenSpeed(Box::default());
-        assert!(!empty.is_output(), "an empty response");
-    }
-
-    #[test]
-    fn a_dispatch_booking_holds_the_prompt_and_the_pile_until_its_stream_takes_over() {
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w1:8000").build());
-        let books = |worker: &Arc<dyn Worker>| {
-            (
-                worker.runtime_state().unwrap().prefill_backlog(),
-                worker.runtime_state().unwrap().tracked_load(),
-            )
-        };
-        // 4,096 prompt tokens at the cold prior read as 409 ms of backlog.
-        let pending = std::time::Duration::from_millis(409);
-        let none = (std::time::Duration::ZERO, 0);
-        // A streaming generation: its prompt timed, its place in the pile.
-        let booking = DispatchBooking::book(&worker, 4_096, true);
-        assert_eq!(
-            books(&worker),
-            (pending, 1),
-            "booked at the dispatch, before the call has answered"
-        );
-        assert!(booking.prefill.as_ref().is_some_and(|ticket| ticket.timed));
-        let stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
-            .tracked_booked(Arc::clone(&worker), booking);
-        assert_eq!(
-            books(&worker),
-            (pending, 1),
-            "handed to the stream: booked once, not again"
-        );
-        drop(stream);
-        assert_eq!(books(&worker), none, "released with the stream");
-        // A non-streaming generation: its prompt pending untimed, no pile slot.
-        let booking = DispatchBooking::book(&worker, 4_096, false);
-        assert_eq!(books(&worker), (pending, 0));
-        assert!(booking.prefill.as_ref().is_some_and(|ticket| !ticket.timed));
-        assert!(booking.progress.is_none());
-        // Dropped before a stream took it over (the call failed): given back.
-        drop(booking);
-        assert_eq!(books(&worker), none);
-    }
-}
+#[path = "../../../tests/unit/routers/grpc/proto_wrapper/tracked_tests.rs"]
+mod tracked_tests;
 
 /// The message of the `Internal` status a stream ends with when the engine
 /// itself finished the request with an error. The ZMQ lane's adapters end
@@ -1753,6 +1506,22 @@ impl ProtoStream {
         }))
     }
 
+    /// [`Self::tracked_booked`] for a single dispatch: the worker's breaker
+    /// success is sampled at the first response, not when the call returned
+    /// its stream, as a decode side's is (see [`Self::tracked_decode_side`]).
+    #[must_use]
+    pub(crate) fn tracked_single_booked(
+        self,
+        worker: Arc<dyn Worker>,
+        booking: DispatchBooking,
+    ) -> Self {
+        let mut stream = self.tracked_booked(worker, booking);
+        if let Self::Tracked(tracked) = &mut stream {
+            tracked.samples_success = true;
+        }
+        stream
+    }
+
     /// Track this stream as the prefill side of a disaggregated dispatch to
     /// `worker`, its prompt booked at the dispatch (see [`PrefillTicket::book`]):
     /// the stream takes over the ticket, so the first response ends the span
@@ -1760,7 +1529,7 @@ impl ProtoStream {
     /// for the worker's rate (the side's first response is the end of its
     /// prefill, on either dispatch shape), and every response is progress for
     /// the worker. The side joins no pile: the gateway bounds its silence per
-    /// request (see [`crate::worker::health::liveness::prefill_side_bound`]) instead
+    /// request (see [`smg_worker::health::liveness::prefill_side_bound`]) instead
     /// of judging the worker by sides it cannot see progress on.
     #[must_use]
     pub(crate) fn tracked_prefill_side_booked(
@@ -1841,9 +1610,9 @@ impl ProtoStream {
     /// The stream's first item (`None`: its end), pulled ahead of its reader
     /// and held for the next [`Self::next`] as it was, unbooked: a stream
     /// tracked later books it when its reader meets it. Only for a stream
-    /// nothing tracks yet (the parallel decode side while its prefill side
-    /// is awaited). Cancel-safe: dropped before the item comes, it leaves
-    /// the stream as it was.
+    /// nothing tracks yet (a parallel side's, decode or prefill, while the
+    /// pair is still dispatching). Cancel-safe: dropped before the item
+    /// comes, it leaves the stream as it was.
     pub(crate) async fn first_item_ahead(
         &mut self,
     ) -> Option<&Result<ProtoGenerateResponse, tonic::Status>> {
@@ -1882,25 +1651,14 @@ impl ProtoStream {
     /// line.
     #[must_use]
     pub fn until_client_gone(self, client: &SseSender, request_id: &str) -> Self {
-        let sender = client.clone();
-        self.watched(
-            client,
-            request_id,
-            Box::pin(async move { sender.closed().await }),
-        )
+        self.watched(request_id, ClientGone::of(client))
     }
 
     /// [`Self::until_client_gone`] with `client_gone` as the wait for the
     /// client's leaving: the sender's own `closed()`, or a test's view of it.
-    fn watched(
-        self,
-        client: &SseSender,
-        request_id: &str,
-        client_gone: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
-    ) -> Self {
+    fn watched(self, request_id: &str, client_gone: ClientGone) -> Self {
         Self::Watched(Box::new(WatchedStream {
             inner: Some(self),
-            client: client.clone(),
             client_gone,
             request_id: request_id.to_string(),
         }))
@@ -1919,6 +1677,245 @@ impl ProtoStream {
             inner: self,
             prefill,
         }))
+    }
+
+    /// From here on this stream tells Grand Central its end through
+    /// `end` (see [`ReportedStream`]). An empty handle leaves the stream as
+    /// it is: a request the classic policies placed, or one under a policy
+    /// document no stage of which takes an end. Such a request pays the
+    /// handle's test, and its stream is not moved.
+    #[inline]
+    pub(crate) fn report_through(&mut self, end: RequestEnd) {
+        if !end.is_empty() {
+            self.put_report_layer(end, None);
+        }
+    }
+
+    /// [`Self::report_through`] for a pair's two streams: `end` is the
+    /// handle on its decode's end. An empty handle leaves both streams as
+    /// they are, behind the one test a single stream pays. The decode side
+    /// tells the end, as a single stream does. The prefill side notes the
+    /// pair's cached part and nothing else: it is the side that read the
+    /// prompt against its cache, and the decode's engine counts the prefix
+    /// it was handed as cached ([`PrefillCachedTokens`]).
+    #[inline]
+    pub(crate) fn report_pair_through(prefill: &mut Self, decode: &mut Self, end: RequestEnd) {
+        if !end.is_empty() {
+            Self::put_pair_layers(prefill, decode, end, None);
+        }
+    }
+
+    /// [`Self::report_pair_through`] behind its test of the handle, and for
+    /// a pair of a batch, whose decode side takes `among` as any stream of
+    /// a batch does ([`Self::put_report_layer`]). The prefill's layer notes
+    /// the greatest cached count its `Complete` frames state, and tells
+    /// nothing. The decode's layer states what was noted at its clean end:
+    /// a pair's prefill is read ahead of its decode's end. A failed end
+    /// states none of it.
+    ///
+    /// A decode side that comes stamped had its prefill drained: the stamp
+    /// holds the pair's cached part, the decode's layer states it, and the
+    /// prefill's stream takes no layer.
+    #[inline(never)]
+    pub(crate) fn put_pair_layers(
+        prefill: &mut Self,
+        decode: &mut Self,
+        end: RequestEnd,
+        among: Option<Arc<SharedEnd>>,
+    ) {
+        let of_decode = CountedEnd {
+            handle: end,
+            side: Side::Decode,
+            ..CountedEnd::default()
+        };
+        let mut noted = None;
+        if !matches!(decode, Self::DecodeSide(_)) {
+            let cell = Arc::new(AtomicU32::new(0));
+            noted = Some(Arc::clone(&cell));
+            let of_prefill = CountedEnd {
+                side: Side::Prefill,
+                ..CountedEnd::default()
+            };
+            // The prefill's first: an item it held is noted ahead of an end
+            // the decode's layer meets where it is put.
+            prefill.put_layer(of_prefill, None, Some(cell));
+        }
+        decode.put_layer(of_decode, among, noted);
+    }
+
+    /// [`Self::report_through`] behind its test of the handle: the layer is
+    /// made whatever `end` holds. It goes under the stream's tracked layer,
+    /// where it has one. A pair's decode side may come stamped
+    /// ([`Self::decode_side`]): the layer goes under the stamp too, so it
+    /// lies in one place whichever shape sent the pair, and it states the
+    /// stamp's count as the pair's cached part. The decision bench
+    /// counts the layer through this, on an empty handle. One of a batch's
+    /// streams takes `among`, the end the batch shares, and tells through
+    /// it.
+    ///
+    /// The stage puts the layer before a reader watches the stream for its
+    /// client: over a watch the layer would read a client's leaving as the
+    /// worker's end. A debug build stops at a stream watched already.
+    ///
+    /// The tracked layer may hold the stream's first item already, read
+    /// ahead of the layer: a decode sent behind its prefill is waited for
+    /// within its bound. No read hands that item down, so the layer meets
+    /// it here.
+    #[inline(never)]
+    pub(crate) fn put_report_layer(&mut self, end: RequestEnd, among: Option<Arc<SharedEnd>>) {
+        let end = CountedEnd {
+            handle: end,
+            ..CountedEnd::default()
+        };
+        self.put_layer(end, among, None);
+    }
+
+    /// The layer of [`Self::put_report_layer`], with the handle and the
+    /// part it counts by: a single stream's, or one side's of a pair with
+    /// the cell its two sides share ([`Self::put_pair_layers`]).
+    #[inline]
+    fn put_layer(
+        &mut self,
+        mut end: CountedEnd,
+        among: Option<Arc<SharedEnd>>,
+        noted: Option<Arc<AtomicU32>>,
+    ) {
+        debug_assert!(
+            !matches!(self, Self::Watched(_)),
+            "the layer is put before the stream is watched"
+        );
+        let over = match self {
+            Self::DecodeSide(side) => {
+                // A stream that comes stamped is a pair's decode side, and
+                // its stamp holds what the prefill's frames stated.
+                end.side = Side::Decode;
+                end.tokens_cached = side.prefill.greatest();
+                &mut side.inner
+            }
+            stream => stream,
+        };
+        let (over, held) = match over {
+            Self::Tracked(tracked) => {
+                let TrackedStream { inner, replay, .. } = &mut **tracked;
+                (inner, replay.as_ref())
+            }
+            stream => (stream, None),
+        };
+        // Nothing unwinds between the take and the write that follows it.
+        // The layer is made in its box at once: it is not copied again
+        // behind the held item's read.
+        let empty = Self::Fanout(FanoutStream::new(Vec::new()));
+        let inner = std::mem::replace(over, empty);
+        let mut layer = Box::new(ReportedStream {
+            inner,
+            end,
+            among,
+            noted,
+        });
+        if let Some(held) = held {
+            layer.met(held.as_ref());
+        }
+        *over = Self::Reported(layer);
+    }
+
+    /// The reader's own stop ended the generation while the engine streamed
+    /// on. The answer is whole, so the stream tells Grand Central the
+    /// worker's 200 as at a clean end ([`ReportedStream`]), behind the two
+    /// counts `counted` hands: the output its client is told, and the
+    /// prompt whole as the reader read it. A chat's usage drops the prompt
+    /// tokens its provider does not bill, and a message's usage states the
+    /// cache hit apart: the end states the prompt whole, as a clean end
+    /// does. The two take the place of the layer's own, whole: the frames
+    /// that passed hold the engine's tail past the stop. The stream is then
+    /// dropped un-marked, which aborts that tail.
+    ///
+    /// `counted` hands a third count behind the two: the cached part of the
+    /// prompt, as the reader read it. It takes the place of the layer's own
+    /// too. A pair's decode side takes none of it: a pair's cached part is
+    /// its prefill's, noted by that side or held off the stamp.
+    ///
+    /// A streaming reader's stream over a classic request is the watch for
+    /// its client over the tracked layer over its worker's own stream, and
+    /// a decode side lays its stamp over that. Such a stream holds no layer
+    /// to tell through: it is tested for that shape in line and dropped as
+    /// before. A stream of any other shape walks its layers out of line.
+    /// `counted` is asked where a layer tells, and by no other stream.
+    #[inline]
+    pub(crate) fn abort_past_stop(mut self, counted: impl Fn() -> (u32, u32, u32)) {
+        let plain = self.has_only_watch_and_tracking()
+            || matches!(
+                &self,
+                Self::DecodeSide(side) if side.inner.has_only_watch_and_tracking()
+            );
+        if !plain {
+            self.tell_stop(&counted);
+        }
+    }
+
+    /// Whether this is the watch for a client over the tracked layer over
+    /// a stream with no layer ([`Self::has_no_layer`]), and nothing else.
+    #[inline]
+    fn has_only_watch_and_tracking(&self) -> bool {
+        let Self::Watched(watched) = self else {
+            return false;
+        };
+        matches!(&watched.inner, Some(Self::Tracked(tracked)) if tracked.inner.has_no_layer())
+    }
+
+    /// [`Self::abort_past_stop`] for a stream that may hold the layer, out
+    /// of line: the layers are walked, and the layer tells the good end
+    /// behind the reader's counts.
+    #[inline(never)]
+    fn tell_stop(&mut self, counted: &dyn Fn() -> (u32, u32, u32)) {
+        if let Some(reported) = self.reported() {
+            let (tokens_in, tokens_out, tokens_cached) = counted();
+            (reported.end.tokens_in, reported.end.tokens_out) = (tokens_in, tokens_out);
+            // A pair's decode side keeps what it holds: the pair's cached
+            // part is its prefill's, noted by that side or held here off
+            // the stamp.
+            if reported.end.side == Side::Single {
+                reported.end.tokens_cached = tokens_cached;
+            }
+            reported.met(None);
+        }
+    }
+
+    /// Whether this stream holds no layer the walk to the layer enters
+    /// ([`Self::reported`]): a worker's own stream, or a fan-out. A fan-out's
+    /// children are streams of their own, and the walk does not enter one
+    /// either, so naming it here changes no answer. A form added to the
+    /// stream counts as layered until it is named here: it walks its layers
+    /// at a reader's stop.
+    #[inline]
+    fn has_no_layer(&self) -> bool {
+        matches!(
+            self,
+            Self::Sglang(_)
+                | Self::Vllm(_)
+                | Self::Trtllm(_)
+                | Self::Mlx(_)
+                | Self::TokenSpeed(_)
+                | Self::Zmq(_)
+                | Self::Fanout(_)
+        )
+    }
+
+    /// The layer that tells this stream's end, under whatever lies over it.
+    fn reported(&mut self) -> Option<&mut ReportedStream> {
+        match self {
+            Self::Reported(reported) => Some(reported),
+            Self::Tracked(tracked) => tracked.inner.reported(),
+            Self::DecodeSide(side) => side.inner.reported(),
+            Self::Ahead(ahead) => ahead.inner.reported(),
+            Self::Watched(watched) => watched.inner.as_mut()?.reported(),
+            Self::Sglang(_)
+            | Self::Vllm(_)
+            | Self::Trtllm(_)
+            | Self::Mlx(_)
+            | Self::TokenSpeed(_)
+            | Self::Zmq(_)
+            | Self::Fanout(_) => None,
+        }
     }
 
     /// Whether the end this stream's reader met was the client's leaving
@@ -1965,34 +1962,15 @@ impl ProtoStream {
             return item;
         };
         let WatchedStream {
-            inner,
-            client,
-            client_gone,
-            ..
+            inner, client_gone, ..
         } = &mut **watched;
         // Nothing after the client left: the inner stream went with it.
         let stream = inner.as_mut()?;
-        // The client's leaving is looked at first (the channel's flag), so a
-        // stream the engine keeps busy cannot outrun it; the inner stream is
-        // polled in place, without a boxed future per message; and the one
-        // wait for the client's leaving is polled only while the inner
-        // stream has nothing: a ready response costs no registration with
-        // the channel, and a parked reader finds the wait registered since
-        // its first park, so the moment the body is dropped it is woken.
-        // `None` here is the client's leaving, `Some(item)` the stream's own
-        // item or end.
+        // The inner stream is polled in place, without a boxed future per
+        // message.
         let item = {
             let mut next = std::pin::pin!(stream.next_unwatched());
-            std::future::poll_fn(|cx| {
-                if client.is_closed() {
-                    return Poll::Ready(None);
-                }
-                if let Poll::Ready(item) = next.as_mut().poll(cx) {
-                    return Poll::Ready(Some(item));
-                }
-                client_gone.as_mut().poll(cx).map(|()| None)
-            })
-            .await
+            std::future::poll_fn(|cx| client_gone.poll_read(cx, |cx| next.as_mut().poll(cx))).await
         };
         match item {
             Some(mut item) => {
@@ -2124,6 +2102,13 @@ impl ProtoStream {
                 *self = std::mem::replace(&mut ahead.inner, empty);
                 return first;
             }
+            // Read behind a boxed future, as any layer under the tracked
+            // one is: the stream under it mapped the item.
+            Self::Reported(reported) => {
+                let item = Box::pin(reported.inner.next_untracked()).await;
+                reported.met(item.as_ref());
+                return item;
+            }
         };
         item.map(reject_engine_error)
     }
@@ -2146,6 +2131,7 @@ impl ProtoStream {
                     inner.mark_completed();
                 }
             }
+            Self::Reported(reported) => reported.inner.mark_completed(),
         }
     }
 
@@ -2181,6 +2167,7 @@ impl ProtoStream {
                     inner.apply_deadline(deadline);
                 }
             }
+            Self::Reported(reported) => reported.inner.apply_deadline(deadline),
         }
     }
 
@@ -2253,15 +2240,28 @@ impl ProtoStream {
             Self::Watched(watched) => {
                 let WatchedStream {
                     inner,
-                    client,
                     client_gone,
                     request_id,
                 } = *watched;
                 Self::Watched(Box::new(WatchedStream {
                     inner: inner.map(|inner| inner.defer_abort_within(bound)),
-                    client,
                     client_gone,
                     request_id,
+                }))
+            }
+            Self::Reported(reported) => {
+                let ReportedStream {
+                    inner,
+                    end,
+                    among,
+                    noted,
+                } = *reported;
+                let inner = inner.defer_abort_within(bound);
+                Self::Reported(Box::new(ReportedStream {
+                    inner,
+                    end,
+                    among,
+                    noted,
                 }))
             }
         }
@@ -2441,1359 +2441,33 @@ impl<C: FanoutChild> FanoutStream<C> {
 }
 
 #[cfg(test)]
-mod fanout_tests {
-    use std::{
-        collections::VecDeque,
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        },
-    };
-
-    use super::*;
-    use crate::{
-        routers::{
-            common::prefill_admission::{PrefillAdmission, PrefillLoadGuard},
-            grpc::common::response_collection::drain_prefill,
-        },
-        worker::{
-            test_support::select_worker, BasicWorkerBuilder, Worker, WorkerLoadGuard, WorkerType,
-        },
-    };
-
-    /// A child that yields a script, then ends.
-    struct Scripted {
-        items: VecDeque<Result<ProtoGenerateResponse, tonic::Status>>,
-        completed: Arc<AtomicBool>,
-    }
-
-    impl FanoutChild for Scripted {
-        fn next_item(
-            &mut self,
-        ) -> impl Future<Output = Option<Result<ProtoGenerateResponse, tonic::Status>>> + Send
-        {
-            let item = self.items.pop_front();
-            async move { item }
-        }
-
-        fn mark_completed(&mut self) {
-            self.completed.store(true, Ordering::SeqCst);
-        }
-
-        fn defer_abort_within(self, _bound: Duration) -> Self {
-            self
-        }
-    }
-
-    fn chunk(text: &str) -> ProtoGenerateResponse {
-        ProtoGenerateResponse::Sglang(Box::new(sglang::GenerateResponse {
-            response: Some(sglang::generate_response::Response::Chunk(
-                sglang::GenerateStreamChunk {
-                    token_ids: vec![text.len() as u32],
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        }))
-    }
-
-    fn complete() -> ProtoGenerateResponse {
-        ProtoGenerateResponse::Sglang(Box::new(sglang::GenerateResponse {
-            response: Some(sglang::generate_response::Response::Complete(
-                sglang::GenerateComplete::default(),
-            )),
-            ..Default::default()
-        }))
-    }
-
-    fn child(items: Vec<ProtoGenerateResponse>) -> (Scripted, Arc<AtomicBool>) {
-        let completed = Arc::new(AtomicBool::new(false));
-        let child = Scripted {
-            items: items.into_iter().map(Ok).collect(),
-            completed: Arc::clone(&completed),
-        };
-        (child, completed)
-    }
-
-    fn index_of(response: ProtoGenerateResponse) -> u32 {
-        match response.into_response() {
-            ProtoResponseVariant::Chunk(chunk) => chunk.index(),
-            ProtoResponseVariant::Complete(complete) => complete.index(),
-            ProtoResponseVariant::None => u32::MAX,
-        }
-    }
-
-    #[tokio::test]
-    async fn fanout_stamps_each_childs_position_and_ends_with_the_last_child() {
-        let (first, first_done) = child(vec![chunk("a"), chunk("aa"), complete()]);
-        let (second, second_done) = child(vec![chunk("b"), complete()]);
-        let mut fanout = FanoutStream::new(vec![first, second]);
-
-        let mut indices = Vec::new();
-        while let Some(item) = fanout.next().await {
-            indices.push(index_of(item.unwrap()));
-        }
-        assert_eq!(indices.len(), 5);
-        assert_eq!(indices.iter().filter(|&&i| i == 0).count(), 3);
-        assert_eq!(indices.iter().filter(|&&i| i == 1).count(), 2);
-        // The rotating cursor lets the second child in before the first drains.
-        assert_ne!(indices[0], indices[1]);
-        assert_eq!(fanout.open_children(), 0);
-        assert!(fanout.next().await.is_none());
-
-        assert!(!first_done.load(Ordering::SeqCst));
-        fanout.mark_completed();
-        // Ended children were retired; only open children get marked.
-        assert!(!first_done.load(Ordering::SeqCst));
-        assert!(!second_done.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn fanout_mark_completed_reaches_every_open_child() {
-        let (first, first_done) = child(vec![chunk("a")]);
-        let (second, second_done) = child(vec![chunk("b")]);
-        let mut fanout = FanoutStream::new(vec![first, second]);
-        assert_eq!(fanout.open_children(), 2);
-        fanout.mark_completed();
-        assert!(first_done.load(Ordering::SeqCst));
-        assert!(second_done.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn fanout_passes_a_child_error_through() {
-        let (first, _) = child(vec![chunk("a")]);
-        let second = Scripted {
-            items: VecDeque::from([Err(tonic::Status::internal("side died"))]),
-            completed: Arc::new(AtomicBool::new(false)),
-        };
-        let mut fanout = FanoutStream::new(vec![second, first]);
-        let first_item = fanout.next().await.unwrap();
-        assert!(matches!(first_item, Err(status) if status.message() == "side died"));
-    }
-
-    #[tokio::test]
-    async fn prefill_fanout_retains_unfinished_sample_guards() {
-        for finish_at_complete in [false, true] {
-            for bounded in [false, true] {
-                let worker: Arc<dyn Worker> = Arc::new(
-                    BasicWorkerBuilder::new("http://prefill-fanout")
-                        .worker_type(WorkerType::Prefill)
-                        .build(),
-                );
-                let admission = PrefillAdmission::new(1, 0, Duration::from_secs(1));
-                let guard = if bounded {
-                    let admitted = admission.admit(None, select_worker(&worker)).await.unwrap();
-                    PrefillLoadGuard::Admission {
-                        _reservation: Arc::new(admitted.reservation),
-                    }
-                } else {
-                    PrefillLoadGuard::Unbounded {
-                        _guard: WorkerLoadGuard::with_key(Arc::clone(&worker), None),
-                    }
-                };
-                let guards = guard.replicate_to(2).into_iter().map(Some).collect();
-                assert_eq!(worker.load(), if bounded { 1 } else { 2 });
-                // Each n=1 Prefill dispatch returns one terminal response.
-                // The second dispatch is unfinished when the first completes.
-                let (first, _) = child(vec![complete()]);
-                let (second, _) = child(vec![complete()]);
-                let mut stream = FanoutStream::new(vec![first, second]);
-                let mut indices = Vec::new();
-                drain_prefill(&mut stream, guards, finish_at_complete, |complete| {
-                    indices.push(complete.index());
-                    assert_eq!(worker.load(), if complete.index() == 0 { 1 } else { 0 });
-                })
-                .await
-                .unwrap();
-                assert_eq!(indices, vec![0, 1]);
-                assert_eq!(worker.load(), 0);
-            }
-        }
-    }
-
-    #[test]
-    fn set_index_restamps_chunks_and_completes() {
-        let mut response = chunk("x");
-        response.set_index(3);
-        assert_eq!(index_of(response), 3);
-        let mut response = complete();
-        response.set_index(2);
-        assert_eq!(index_of(response), 2);
-    }
-
-    #[test]
-    fn sampling_n_reads_and_writes_the_room_based_engines() {
-        let mut sglang_req = ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
-            sampling_params: Some(sglang::SamplingParams {
-                n: 4,
-                ..Default::default()
-            }),
-            ..Default::default()
-        }));
-        assert_eq!(sglang_req.sampling_n(), 4);
-        sglang_req.set_sampling_n(1);
-        assert_eq!(sglang_req.sampling_n(), 1);
-        assert!(!sglang_req.has_mm_inputs());
-
-        let mut tokenspeed_req =
-            ProtoGenerateRequest::TokenSpeed(Box::new(tokenspeed::GenerateRequest {
-                sampling_params: Some(tokenspeed::SamplingParams {
-                    n: 0,
-                    sampling_seed: Some(5),
-                    ..Default::default()
-                }),
-                mm_inputs: Some(tokenspeed::MultimodalInputs::default()),
-                ..Default::default()
-            }));
-        assert_eq!(tokenspeed_req.sampling_n(), 1, "0 means unset");
-        assert!(tokenspeed_req.has_mm_inputs());
-        tokenspeed_req.offset_sampling_seed(2);
-        let ProtoGenerateRequest::TokenSpeed(req) = &tokenspeed_req else {
-            panic!("runtime changed");
-        };
-        assert_eq!(req.sampling_params.as_ref().unwrap().sampling_seed, Some(7));
-    }
-}
+#[path = "../../../tests/unit/routers/grpc/proto_wrapper/fanout_tests.rs"]
+mod fanout_tests;
 
 #[cfg(test)]
-mod engine_error_tests {
-    use super::*;
-
-    /// One `Complete` per backend finishing with `reason`.
-    fn completes(reason: &str) -> Vec<ProtoGenerateResponse> {
-        let reason = reason.to_string();
-        vec![
-            ProtoGenerateResponse::Sglang(Box::new(sglang::GenerateResponse {
-                response: Some(sglang::generate_response::Response::Complete(
-                    sglang::GenerateComplete {
-                        finish_reason: reason.clone(),
-                        ..Default::default()
-                    },
-                )),
-                ..Default::default()
-            })),
-            ProtoGenerateResponse::Vllm(Box::new(vllm::GenerateResponse {
-                response: Some(vllm::generate_response::Response::Complete(
-                    vllm::GenerateComplete {
-                        finish_reason: reason.clone(),
-                        ..Default::default()
-                    },
-                )),
-            })),
-            ProtoGenerateResponse::Trtllm(Box::new(trtllm::GenerateResponse {
-                response: Some(trtllm::generate_response::Response::Complete(
-                    trtllm::GenerateComplete {
-                        finish_reason: reason.clone(),
-                        ..Default::default()
-                    },
-                )),
-                ..Default::default()
-            })),
-            ProtoGenerateResponse::Mlx(Box::new(mlx::GenerateResponse {
-                response: Some(mlx::generate_response::Response::Complete(
-                    mlx::GenerateComplete {
-                        finish_reason: reason.clone(),
-                        ..Default::default()
-                    },
-                )),
-            })),
-            ProtoGenerateResponse::TokenSpeed(Box::new(tokenspeed::GenerateResponse {
-                response: Some(tokenspeed::generate_response::Response::Complete(
-                    tokenspeed::GenerateComplete {
-                        finish_reason: reason,
-                        ..Default::default()
-                    },
-                )),
-                ..Default::default()
-            })),
-        ]
-    }
-
-    #[test]
-    fn engine_error_is_true_only_for_complete_with_error_finish_reason() {
-        assert!(completes("error")
-            .iter()
-            .all(ProtoGenerateResponse::engine_error));
-        for reason in ["stop", "length", "abort", ""] {
-            assert!(!completes(reason)
-                .iter()
-                .any(ProtoGenerateResponse::engine_error));
-        }
-        let chunk = ProtoGenerateResponse::Vllm(Box::new(vllm::GenerateResponse {
-            response: Some(vllm::generate_response::Response::Chunk(
-                vllm::GenerateStreamChunk::default(),
-            )),
-        }));
-        assert!(!chunk.engine_error());
-        let empty = ProtoGenerateResponse::Vllm(Box::default());
-        assert!(!empty.engine_error());
-    }
-
-    #[test]
-    fn reject_engine_error_turns_error_complete_into_internal_status() {
-        for response in completes("error") {
-            let Err(status) = reject_engine_error(Ok(response)) else {
-                panic!("engine error must not pass through as a completion");
-            };
-            assert_eq!(status.code(), tonic::Code::Internal);
-            assert_eq!(
-                status.message(),
-                "engine finished the request with an error (see engine logs)"
-            );
-        }
-        for response in completes("stop") {
-            assert!(reject_engine_error(Ok(response)).is_ok());
-        }
-        let passed = reject_engine_error(Err(tonic::Status::unavailable("side died")));
-        assert!(matches!(passed, Err(status) if status.code() == tonic::Code::Unavailable));
-    }
-}
+#[path = "../../../tests/unit/routers/grpc/proto_wrapper/engine_error_tests.rs"]
+mod engine_error_tests;
 
 #[cfg(test)]
-mod tests {
-    use prost::Message;
-    use smg_grpc_client::common_proto as common;
-
-    #[test]
-    /// Keep PD references intact and reject metadata the SGLang wire cannot express.
-    fn sglang_media_refs_preserve_video_and_refuse_lossy_conversion() {
-        let mut request = ProtoGenerateRequest::Sglang(Box::default());
-        let refs = vllm::MediaRefs {
-            items: vec![vllm::MediaRef {
-                modality: common::Modality::Video as i32,
-                url: "data:video/mp4;base64,AA==".into(),
-            }],
-        };
-        request.set_media_refs(refs.clone()).unwrap();
-        let decode = request.clone_without_mm_pixels();
-        let ProtoGenerateRequest::Sglang(decode) = decode else {
-            panic!("expected SGLang decode request")
-        };
-        assert_eq!(
-            decode.mm_inputs.as_ref().unwrap().video_urls,
-            ["data:video/mp4;base64,AA=="],
-            "PD decode needs references to expand the same prompt as Prefill"
-        );
-        let ProtoGenerateRequest::Sglang(inner) = &request else {
-            panic!("expected SGLang request")
-        };
-        let mm = inner.mm_inputs.as_ref().unwrap();
-        assert_eq!(mm.video_urls, ["data:video/mp4;base64,AA=="]);
-        assert!(mm.image_urls.is_empty());
-        assert!(mm.pixel_values.is_none());
-        let mut mixed = refs;
-        mixed.items.push(vllm::MediaRef {
-            modality: common::Modality::Image as i32,
-            url: "https://example.test/image.png".into(),
-        });
-        request.set_media_refs(mixed).unwrap();
-        let mm = request.as_sglang().mm_inputs.as_ref().unwrap();
-        assert_eq!(mm.image_urls, ["https://example.test/image.png"]);
-        assert_eq!(mm.video_urls, ["data:video/mp4;base64,AA=="]);
-    }
-
-    /// The raw-file request's wire bytes are the files, length-delimited in
-    /// order, whether the generated field holds them as shared or as owned
-    /// bytes: what the TRT-LLM servicer reads does not change with the type.
-    #[test]
-    fn trtllm_raw_images_encode_as_the_files_length_delimited_in_order() {
-        let files: [&[u8]; 2] = [b"abc", b"de"];
-        let data = TrtllmMultimodalData {
-            image_data: files
-                .iter()
-                .map(|file| bytes::Bytes::from_static(file))
-                .collect(),
-        };
-        let mut expected = Vec::new();
-        for file in files {
-            // field 1, wire type 2 (length-delimited): the tag, the length, the bytes
-            expected.push(0x0a);
-            expected.push(u8::try_from(file.len()).unwrap());
-            expected.extend_from_slice(file);
-        }
-        assert_eq!(data.into_proto().encode_to_vec(), expected);
-    }
-
-    #[test]
-    /// Account for all inline pixels and raw media across supported engine payloads.
-    fn inline_bytes_counts_every_inline_tensor_and_raw_image() {
-        let trtllm = MultimodalData::Trtllm(TrtllmMultimodalData {
-            image_data: vec![
-                bytes::Bytes::from(vec![0; 3]),
-                bytes::Bytes::from(vec![0; 5]),
-            ],
-        });
-        assert_eq!(trtllm.inline_bytes(), 8);
-
-        let sglang = MultimodalData::Sglang(SglangMultimodalData {
-            extra_batches: vec![SglangMultimodalData {
-                extra_batches: Vec::new(),
-                modality: "video".to_string(),
-                image_data: Vec::new(),
-                pixel_values: vec![0; 8].into(),
-                pixel_values_shape: vec![2],
-                pixel_values_dtype: "float32".to_string(),
-                model_specific_tensors: HashMap::from([(
-                    "video_grid_thw".to_string(),
-                    TensorBytes {
-                        data: vec![0; 24],
-                        shape: vec![1, 3],
-                        dtype: "int64".to_string(),
-                    },
-                )]),
-                im_token_id: Some(8),
-                mm_placeholders: vec![(4, 2)],
-            }],
-            modality: "image".to_string(),
-            image_data: vec![vec![0; 2]],
-            pixel_values: vec![0; 16].into(),
-            pixel_values_shape: vec![4, 4],
-            pixel_values_dtype: "float32".to_string(),
-            model_specific_tensors: HashMap::from([(
-                "grid".to_string(),
-                TensorBytes {
-                    data: vec![0; 24],
-                    shape: vec![1, 3],
-                    dtype: "int64".to_string(),
-                },
-            )]),
-            im_token_id: None,
-            mm_placeholders: vec![(0, 4)],
-        });
-        assert_eq!(sglang.inline_bytes(), 42 + 8 + 24);
-    }
-
-    #[test]
-    fn inline_bytes_counts_every_batch_of_a_mixed_request() {
-        let alone = MultimodalData::Vllm(vllm_mm_data(common::Modality::Image));
-        assert_eq!(alone.inline_bytes(), 16);
-
-        let mut video = vllm_mm_data(common::Modality::Video);
-        video.model_specific_tensors.insert(
-            "video_grid_thw".to_string(),
-            TensorBytes {
-                data: vec![0; 24],
-                shape: vec![1, 3],
-                dtype: "int64".to_string(),
-            },
-        );
-        let mut image = vllm_mm_data(common::Modality::Image);
-        image.extra_batches = vec![video];
-        assert_eq!(MultimodalData::Vllm(image).inline_bytes(), 56);
-    }
-
-    use super::{multimodal::tensor_bytes_to_tokenspeed, *};
-
-    #[test]
-    fn tokenspeed_image_into_proto_uses_itemized_payload() {
-        let mut model_specific_tensors = HashMap::new();
-        model_specific_tensors.insert(
-            "image_grid_thw".to_string(),
-            TensorBytes {
-                data: vec![1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0],
-                shape: vec![1, 3],
-                dtype: "uint32".to_string(),
-            },
-        );
-
-        let proto = TokenSpeedMultimodalData {
-            items: vec![TokenSpeedMultimodalItem {
-                modality: TokenSpeedModality::Image,
-                encoder_input: TokenSpeedTensor::inline(
-                    vec![42; 8],
-                    vec![1, 2],
-                    "float32".to_string(),
-                ),
-                model_specific_tensors,
-                placeholder_token_id: Some(151655),
-                mm_placeholders: vec![(4, 2)],
-                content_hash: vec![7; 32],
-            }],
-            shm_enabled: false,
-            shm_min_bytes: 0,
-        }
-        .into_proto(false);
-
-        assert_eq!(proto.items.len(), 1);
-        let item = &proto.items[0];
-        assert_eq!(item.modality, common::Modality::Image as i32);
-        assert_eq!(item.placeholder_token_id, Some(151655));
-        assert_eq!(item.placeholders[0].offset, 4);
-        assert_eq!(item.placeholders[0].length, 2);
-        assert_eq!(
-            inline_tensor_data(item.encoder_input.as_ref().unwrap()),
-            &[42; 8]
-        );
-        assert!(item.model_specific_tensors.contains_key("image_grid_thw"));
-    }
-
-    #[test]
-    fn tokenspeed_video_into_proto_uses_itemized_payload() {
-        let mut model_specific_tensors = HashMap::new();
-        model_specific_tensors.insert(
-            "video_grid_thw".to_string(),
-            TensorBytes {
-                data: vec![1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0],
-                shape: vec![1, 3],
-                dtype: "uint32".to_string(),
-            },
-        );
-
-        let proto = TokenSpeedMultimodalData {
-            items: vec![TokenSpeedMultimodalItem {
-                modality: TokenSpeedModality::Video,
-                encoder_input: TokenSpeedTensor::inline(
-                    vec![42; 8],
-                    vec![1, 2],
-                    "float32".to_string(),
-                ),
-                model_specific_tensors,
-                placeholder_token_id: Some(151656),
-                mm_placeholders: vec![(4, 2)],
-                content_hash: vec![7; 32],
-            }],
-            shm_enabled: false,
-            shm_min_bytes: 0,
-        }
-        .into_proto(false);
-
-        assert_eq!(proto.items.len(), 1);
-        let item = &proto.items[0];
-        assert_eq!(item.modality, common::Modality::Video as i32);
-        assert_eq!(item.placeholder_token_id, Some(151656));
-        assert_eq!(item.placeholders[0].offset, 4);
-        assert_eq!(item.placeholders[0].length, 2);
-        assert_eq!(
-            inline_tensor_data(item.encoder_input.as_ref().unwrap()),
-            &[42; 8]
-        );
-        assert!(item.model_specific_tensors.contains_key("video_grid_thw"));
-    }
-
-    #[test]
-    fn tokenspeed_tensor_data_uses_clean_payload_tags() {
-        let tensor = tensor_bytes_to_tokenspeed(
-            TensorBytes {
-                data: vec![0xaa, 0xbb],
-                shape: vec![2, 3],
-                dtype: "uint32".to_string(),
-            },
-            false,
-            0,
-        );
-
-        assert_eq!(
-            tensor.encode_to_vec(),
-            vec![
-                0x0a, 0x02, 0x02, 0x03, // shape = 1, packed uint32 [2, 3]
-                0x12, 0x06, b'u', b'i', b'n', b't', b'3', b'2', // dtype = 2
-                0x1a, 0x02, 0xaa, 0xbb, // inline = 3
-            ]
-        );
-    }
-
-    #[test]
-    fn tokenspeed_shm_encoder_input_into_proto_uses_shm_payload() {
-        let proto = TokenSpeedMultimodalData {
-            items: vec![TokenSpeedMultimodalItem {
-                modality: TokenSpeedModality::Image,
-                encoder_input: TokenSpeedTensor::shm(
-                    common::ShmHandle {
-                        name: "smg-test-shm".to_string(),
-                        offset: 0,
-                        nbytes: 8,
-                        owner_id: "smg:test".to_string(),
-                    },
-                    vec![1, 2],
-                    "bfloat16".to_string(),
-                ),
-                model_specific_tensors: HashMap::new(),
-                placeholder_token_id: Some(151655),
-                mm_placeholders: vec![(4, 2)],
-                content_hash: vec![7; 32],
-            }],
-            shm_enabled: true,
-            shm_min_bytes: 0,
-        }
-        .into_proto(false);
-
-        let tensor = proto.items[0].encoder_input.as_ref().unwrap();
-        assert_eq!(tensor.shape, vec![1, 2]);
-        assert_eq!(tensor.dtype, "bfloat16");
-        match tensor.payload.as_ref() {
-            Some(tokenspeed::tensor_data::Payload::Shm(handle)) => {
-                assert_eq!(handle.name, "smg-test-shm");
-                assert_eq!(handle.nbytes, 8);
-            }
-            _ => panic!("expected shm TensorData payload"),
-        }
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn tokenspeed_shm_writer_exposes_complete_mapped_payload() {
-        use super::shm::tokenspeed_shm_path;
-
-        let expected = [0x12, 0x34, 0x56, 0x78];
-        let handle = write_tokenspeed_shm_with(expected.len(), |output| {
-            output.copy_from_slice(&expected);
-            Ok(())
-        })
-        .unwrap();
-        let payload = std::fs::read(tokenspeed_shm_path(&handle.name));
-        cleanup_mm_shm_handles(std::slice::from_ref(&handle));
-
-        assert_eq!(payload.unwrap(), expected);
-        assert!(!tokenspeed_shm_path(&handle.name).exists());
-    }
-
-    #[test]
-    fn tokenspeed_remote_encoder_input_into_proto_uses_remote_payload() {
-        let proto = TokenSpeedMultimodalData {
-            items: vec![TokenSpeedMultimodalItem {
-                modality: TokenSpeedModality::Image,
-                encoder_input: TokenSpeedTensor::remote(
-                    common::RemoteTensorHandle {
-                        transport: "nixl".to_string(),
-                        descriptor: vec![1, 2, 3],
-                        nbytes: 8,
-                    },
-                    vec![1, 2],
-                    "bfloat16".to_string(),
-                ),
-                model_specific_tensors: HashMap::new(),
-                placeholder_token_id: Some(151655),
-                mm_placeholders: vec![(4, 2)],
-                content_hash: vec![7; 32],
-            }],
-            shm_enabled: true,
-            shm_min_bytes: 0,
-        }
-        .into_proto(false);
-
-        let tensor = proto.items[0].encoder_input.as_ref().unwrap();
-        assert_eq!(tensor.shape, vec![1, 2]);
-        assert_eq!(tensor.dtype, "bfloat16");
-        match tensor.payload.as_ref() {
-            Some(tokenspeed::tensor_data::Payload::Remote(handle)) => {
-                assert_eq!(handle.transport, "nixl");
-                assert_eq!(handle.descriptor, vec![1, 2, 3]);
-                assert_eq!(handle.nbytes, 8);
-            }
-            _ => panic!("expected remote TensorData payload"),
-        }
-    }
-
-    fn inline_tensor_data(tensor: &tokenspeed::TensorData) -> &[u8] {
-        match tensor.payload.as_ref() {
-            Some(tokenspeed::tensor_data::Payload::Inline(data)) => data.as_ref(),
-            _ => panic!("expected inline TensorData payload"),
-        }
-    }
-
-    #[test]
-    fn set_data_parallel_rank_per_engine() {
-        let mut vllm_req = ProtoGenerateRequest::Vllm(Box::default());
-        vllm_req.set_data_parallel_rank(2);
-        assert!(matches!(
-            &vllm_req,
-            ProtoGenerateRequest::Vllm(req) if req.data_parallel_rank == Some(2)
-        ));
-
-        let mut sglang_req = ProtoGenerateRequest::Sglang(Box::default());
-        sglang_req.set_data_parallel_rank(3);
-        assert!(matches!(
-            &sglang_req,
-            ProtoGenerateRequest::Sglang(req) if req.data_parallel_rank == Some(3)
-        ));
-
-        let mut ts_req = ProtoGenerateRequest::TokenSpeed(Box::default());
-        ts_req.set_data_parallel_rank(5);
-        assert!(matches!(
-            &ts_req,
-            ProtoGenerateRequest::TokenSpeed(req) if req.data_parallel_rank == Some(5)
-        ));
-
-        // Engines without the proto field ignore the pin
-        let mut mlx_req = ProtoGenerateRequest::Mlx(Box::default());
-        mlx_req.set_data_parallel_rank(1);
-    }
-
-    /// A PD room moves into a rank's residue class and keeps its other bits,
-    /// within `[0, i64::MAX)` from every room; a request without a room, or a
-    /// rank outside the ranks, is left as it was.
-    #[test]
-    fn a_kv_bootstrap_room_moves_into_its_ranks_residue_class() {
-        let room_of = |request: &ProtoGenerateRequest| match request {
-            ProtoGenerateRequest::TokenSpeed(req) => req
-                .kv_bootstrap_info
-                .as_ref()
-                .map(|info| info.bootstrap_room),
-            _ => None,
-        };
-        for room in [0, 41, 1 << 40, i64::MAX - 3, i64::MAX - 1, -5] {
-            for (rank, ranks) in [(0, 1), (3, 4), (1, 2), (6, 8)] {
-                let mut request = ProtoGenerateRequest::TokenSpeed(Box::default());
-                request.set_kv_bootstrap_info("prefill".to_string(), 8998, room);
-                assert!(request.set_kv_bootstrap_room_residue(rank, ranks));
-                let moved = room_of(&request).unwrap();
-                assert!(
-                    (0..i64::MAX).contains(&moved),
-                    "{room} as {rank} of {ranks}"
-                );
-                assert_eq!(
-                    moved % ranks as i64,
-                    rank as i64,
-                    "{room} as {rank} of {ranks}"
-                );
-                if (0..i64::MAX - ranks as i64).contains(&room) {
-                    assert_eq!(moved / ranks as i64, room / ranks as i64, "other bits kept");
-                }
-            }
-        }
-
-        let mut request = ProtoGenerateRequest::TokenSpeed(Box::default());
-        request.set_kv_bootstrap_info("prefill".to_string(), 8998, 41);
-        for (rank, ranks) in [(4, 4), (0, 0), (0, i64::MAX as usize), (1, usize::MAX)] {
-            assert!(!request.set_kv_bootstrap_room_residue(rank, ranks));
-            assert_eq!(room_of(&request), Some(41));
-        }
-        let mut roomless = ProtoGenerateRequest::TokenSpeed(Box::default());
-        assert!(!roomless.set_kv_bootstrap_room_residue(1, 4));
-        assert_eq!(room_of(&roomless), None);
-        let mut sglang = ProtoGenerateRequest::Sglang(Box::default());
-        assert!(!sglang.set_kv_bootstrap_room_residue(1, 4));
-    }
-
-    fn vllm_mm_data(modality: common::Modality) -> VllmMultimodalData {
-        let is_video = modality == common::Modality::Video;
-        VllmMultimodalData {
-            pixel_values: vec![0u8; 16].into(),
-            pixel_values_shape: vec![1, 4],
-            pixel_values_dtype: "float32".to_string(),
-            model_specific_tensors: HashMap::new(),
-            im_token_id: Some(if is_video { 151656 } else { 151655 }),
-            mm_placeholders: vec![(3, 4)],
-            mm_hashes: vec!["h0".to_string()],
-            batched_keys: vec![],
-            flat_keys: HashMap::new(),
-            keep_on_cpu_keys: vec![],
-            encoder_input_key: None,
-            modality,
-            shm_enabled: false,
-            shm_min_bytes: 0,
-            rdma_enabled: false,
-            extra_batches: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn vllm_modality_round_trips_into_proto() {
-        // The video path must set the proto `modality` so the servicer routes to
-        // vLLM's video modality; the image path must set image.
-        let video = vllm_mm_data(common::Modality::Video).into_proto();
-        assert_eq!(video.modality, common::Modality::Video as i32);
-        assert_eq!(video.im_token_id, Some(151656));
-
-        let image = vllm_mm_data(common::Modality::Image).into_proto();
-        assert_eq!(image.modality, common::Modality::Image as i32);
-    }
-    #[test]
-    fn extend_stop_token_ids_reaches_every_variant() {
-        let ids = [7u32, 8];
-        let mut req = ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
-            sampling_params: Some(vllm::SamplingParams::default()),
-            ..Default::default()
-        }));
-        req.extend_stop_token_ids(&ids);
-        match &req {
-            ProtoGenerateRequest::Vllm(r) => {
-                assert_eq!(r.sampling_params.as_ref().unwrap().stop_token_ids, ids);
-            }
-            _ => panic!("variant changed"),
-        }
-
-        // TRT-LLM keeps ids on the request itself.
-        let mut req = ProtoGenerateRequest::Trtllm(Box::default());
-        req.extend_stop_token_ids(&ids);
-        match &req {
-            ProtoGenerateRequest::Trtllm(r) => assert_eq!(r.stop_token_ids, ids),
-            _ => panic!("variant changed"),
-        }
-
-        // Missing sampling params: untouched, no panic.
-        let mut req = ProtoGenerateRequest::TokenSpeed(Box::default());
-        req.extend_stop_token_ids(&ids);
-    }
-
-    #[test]
-    fn chunk_semantics_follow_the_response_shape() {
-        // The vLLM shape is the delta contract — the ZMQ lane emits it for
-        // every engine it fronts, TokenSpeed included.
-        assert!(
-            ProtoGenerateStreamChunk::Vllm(vllm::GenerateStreamChunk::default())
-                .chunk_semantics()
-                .is_delta()
-        );
-        assert!(ProtoGenerateComplete::Vllm(Box::default())
-            .chunk_semantics()
-            .is_delta());
-
-        // Every other shape reports running totals.
-        for chunk in [
-            ProtoGenerateStreamChunk::Sglang(sglang::GenerateStreamChunk::default()),
-            ProtoGenerateStreamChunk::Trtllm(trtllm::GenerateStreamChunk::default()),
-            ProtoGenerateStreamChunk::Mlx(mlx::GenerateStreamChunk::default()),
-            ProtoGenerateStreamChunk::TokenSpeed(tokenspeed::GenerateStreamChunk::default()),
-        ] {
-            assert_eq!(chunk.chunk_semantics(), ChunkSemantics::Cumulative);
-        }
-        for complete in [
-            ProtoGenerateComplete::Sglang(sglang::GenerateComplete::default()),
-            ProtoGenerateComplete::Trtllm(trtllm::GenerateComplete::default()),
-            ProtoGenerateComplete::Mlx(mlx::GenerateComplete::default()),
-            ProtoGenerateComplete::TokenSpeed(tokenspeed::GenerateComplete::default()),
-        ] {
-            assert_eq!(complete.chunk_semantics(), ChunkSemantics::Cumulative);
-        }
-    }
-
-    #[test]
-    fn tokenspeed_generate_messages_expose_the_engine_weight_version() {
-        let complete = ProtoGenerateComplete::TokenSpeed(tokenspeed::GenerateComplete {
-            weight_version: Some("v7".to_string()),
-            ..Default::default()
-        });
-        assert_eq!(complete.weight_version(), Some("v7"));
-        let empty = ProtoGenerateComplete::TokenSpeed(tokenspeed::GenerateComplete {
-            weight_version: Some(String::new()),
-            ..Default::default()
-        });
-        assert_eq!(empty.weight_version(), None, "empty is the same as unset");
-        let placeholder = ProtoGenerateComplete::TokenSpeed(tokenspeed::GenerateComplete {
-            weight_version: Some("default".to_string()),
-            ..Default::default()
-        });
-        assert_eq!(
-            placeholder.weight_version(),
-            None,
-            "the engine's own placeholder is not a version and must not shadow a label"
-        );
-        let unset = ProtoGenerateComplete::TokenSpeed(tokenspeed::GenerateComplete::default());
-        assert_eq!(unset.weight_version(), None);
-
-        let chunk = ProtoGenerateStreamChunk::TokenSpeed(tokenspeed::GenerateStreamChunk {
-            weight_version: Some("v7".to_string()),
-            ..Default::default()
-        });
-        assert_eq!(chunk.weight_version(), Some("v7"));
-        let sglang = ProtoGenerateComplete::Sglang(sglang::GenerateComplete::default());
-        assert_eq!(
-            sglang.weight_version(),
-            None,
-            "no other proto carries the field"
-        );
-    }
-}
+#[path = "../../../tests/unit/routers/grpc/proto_wrapper/tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod watched_tests {
-    use std::{
-        future::Future,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        },
-        time::Duration,
-    };
-
-    use smg_grpc_client::vllm_proto as vllm;
-    use tokio::sync::oneshot;
-
-    use super::{PrefillCachedTokens, ProtoGenerateComplete, ProtoStream};
-    use crate::{
-        routers::{
-            common::sse::{sse_channel, SseReceiver},
-            grpc::regular::streaming::tests::eof::{chunk, complete, gated_stream, staged_stream},
-        },
-        worker::{BasicWorkerBuilder, Worker},
-    };
-
-    /// A stream whose `first` frames come at once and whose `rest` wait for
-    /// the returned gate, read for the client at the receiving end of the
-    /// returned receiver.
-    async fn watched(
-        first: Vec<vllm::GenerateResponse>,
-        rest: Vec<vllm::GenerateResponse>,
-    ) -> (ProtoStream, oneshot::Sender<()>, SseReceiver) {
-        let (gate_tx, gate_rx) = oneshot::channel();
-        let (stream, _server) = gated_stream(first, gate_rx, rest, "0").await;
-        let (client, rx) = sse_channel();
-        (
-            stream.until_client_gone(&client, "req-watched"),
-            gate_tx,
-            rx,
-        )
-    }
-
-    /// A client that leaves while the stream waits on the engine ends the
-    /// wait at once: the reader meets the end, not the engine's next frame,
-    /// and nothing after it.
-    #[tokio::test]
-    async fn a_client_that_leaves_while_the_stream_is_parked_ends_it_at_once() {
-        // A tracked layer under the watch: its worker and its load pile show
-        // the inner stream going with the client.
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w1:8000").build());
-        let (_gate_tx, gate_rx) = oneshot::channel();
-        let (stream, _server) =
-            gated_stream(vec![chunk(0, "a")], gate_rx, vec![complete(0, "stop")], "0").await;
-        let (client, rx) = sse_channel();
-        let mut stream = stream
-            .tracked(Arc::clone(&worker), 0, true)
-            .until_client_gone(&client, "req-watched");
-        assert!(stream.worker().is_some(), "tracked under the watch");
-        assert_eq!(worker.runtime_state().unwrap().tracked_load(), 1);
-        assert!(
-            matches!(stream.next().await, Some(Ok(_))),
-            "the first response is read"
-        );
-        assert!(!stream.client_left());
-        let (item, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(stream.next(), async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                drop(rx);
-            })
-        })
-        .await
-        .expect("the gate never opens; the client's leaving ends the wait");
-        assert!(item.is_none(), "the client's leaving is the end");
-        assert!(stream.client_left(), "the end was the client's leaving");
-        assert!(
-            stream.next().await.is_none(),
-            "nothing after the client left"
-        );
-        assert!(
-            stream.worker().is_none(),
-            "the inner stream went with the client"
-        );
-        assert_eq!(
-            worker.runtime_state().unwrap().tracked_load(),
-            0,
-            "its load released with it"
-        );
-    }
-
-    /// The client's leaving is seen through a decode-side wrapper too: dual
-    /// dispatch wraps the watched stream in one once the prefill side has
-    /// drained, and the reader asks the outer layer.
-    #[tokio::test]
-    async fn a_client_that_leaves_is_seen_through_the_decode_side_wrapper() {
-        let (stream, _gate, rx) = watched(vec![chunk(0, "a")], vec![complete(0, "stop")]).await;
-        let mut prefill = PrefillCachedTokens::default();
-        prefill.note(&ProtoGenerateComplete::Vllm(Box::new(
-            vllm::GenerateComplete {
-                prompt_tokens: 4,
-                cached_tokens: 2,
-                ..Default::default()
-            },
-        )));
-        let mut stream = stream.decode_side(prefill);
-        assert!(matches!(stream, ProtoStream::DecodeSide(_)), "wrapped");
-        assert!(
-            matches!(stream.next().await, Some(Ok(_))),
-            "the first response is read through the wrapper"
-        );
-        assert!(!stream.client_left());
-        let (item, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(stream.next(), async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                drop(rx);
-            })
-        })
-        .await
-        .expect("the gate never opens; the client's leaving ends the wait");
-        assert!(item.is_none(), "the client's leaving is the end");
-        assert!(
-            stream.client_left(),
-            "the end was the client's leaving, seen through the wrapper"
-        );
-    }
-
-    /// A decode side restamps a watched stream's responses whichever layer
-    /// is outside: the wrapper over the watch, as dual dispatch builds it,
-    /// and the watch over the wrapper.
-    #[tokio::test]
-    async fn a_decode_side_restamps_over_a_watch_and_under_one() {
-        let prefill = || {
-            let mut prefill = PrefillCachedTokens::default();
-            prefill.note(&ProtoGenerateComplete::Vllm(Box::new(
-                vllm::GenerateComplete {
-                    prompt_tokens: 4,
-                    cached_tokens: 2,
-                    ..Default::default()
-                },
-            )));
-            prefill
-        };
-        let (stream, gate, _rx) = watched(vec![chunk(0, "a")], vec![complete(0, "stop")]).await;
-        let mut over = stream.decode_side(prefill());
-        let (under_gate, gate_rx) = oneshot::channel();
-        let (stream, _server) =
-            gated_stream(vec![chunk(0, "a")], gate_rx, vec![complete(0, "stop")], "0").await;
-        let (client, _under_rx) = sse_channel();
-        let mut under = stream
-            .decode_side(prefill())
-            .until_client_gone(&client, "req-watched");
-        gate.send(()).expect("the stream holds its gate");
-        under_gate.send(()).expect("the stream holds its gate");
-        for stream in [&mut over, &mut under] {
-            for _ in 0..2 {
-                let response = stream.next().await.expect("a response");
-                let response = response.expect("no error");
-                assert_eq!(response.cached_tokens(), 2, "the prefill's hit");
-            }
-            assert!(stream.next().await.is_none(), "the engine's end");
-        }
-    }
-
-    /// The wait for the client's leaving is one for the stream's whole life,
-    /// polled only while the reader is parked on the engine: a response that
-    /// is ready costs no poll of it, before a park as after one, and a client
-    /// that leaves during a later park still ends the wait at once.
-    #[tokio::test]
-    async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_parks() {
-        let (first_gate, first_gate_rx) = oneshot::channel();
-        let (_second_gate, second_gate_rx) = oneshot::channel();
-        let (stream, _server) = staged_stream(
-            vec![
-                (None, vec![chunk(0, "a"), chunk(0, "b"), chunk(0, "c")]),
-                (Some(first_gate_rx), vec![chunk(0, "d"), chunk(0, "e")]),
-                (Some(second_gate_rx), vec![complete(0, "stop")]),
-            ],
-            "0",
-        )
-        .await;
-        let (client, rx) = sse_channel();
-        // The sender's `closed()`, as `until_client_gone` keeps it, with its
-        // polls counted.
-        let polls = Arc::new(AtomicUsize::new(0));
-        let client_gone = {
-            let polls = Arc::clone(&polls);
-            let sender = client.clone();
-            let mut closed = Box::pin(async move { sender.closed().await });
-            Box::pin(std::future::poll_fn(move |cx| {
-                polls.fetch_add(1, Ordering::SeqCst);
-                closed.as_mut().poll(cx)
-            }))
-        };
-        let mut stream = stream.watched(&client, "req-watched", client_gone);
-        for _ in 0..3 {
-            assert!(matches!(stream.next().await, Some(Ok(_))));
-        }
-        assert_eq!(
-            polls.load(Ordering::SeqCst),
-            0,
-            "a ready response costs no poll of the wait"
-        );
-        let (item, ()) = tokio::join!(stream.next(), async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let _ = first_gate.send(());
-        });
-        assert!(matches!(item, Some(Ok(_))), "the gap is waited out");
-        let parked = polls.load(Ordering::SeqCst);
-        assert!(parked >= 1, "the parked reader polled the wait");
-        assert!(
-            matches!(stream.next().await, Some(Ok(_))),
-            "the response behind the gate is ready"
-        );
-        assert_eq!(
-            polls.load(Ordering::SeqCst),
-            parked,
-            "a ready response costs no poll of the wait after a park either"
-        );
-        let (item, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(stream.next(), async {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                drop(rx);
-            })
-        })
-        .await
-        .expect("the second gate never opens; the client's leaving ends the wait");
-        assert!(item.is_none(), "the client's leaving is the end");
-        assert!(stream.client_left(), "the end was the client's leaving");
-        assert!(
-            stream.next().await.is_none(),
-            "nothing after the client left"
-        );
-    }
-
-    /// A client that left before the stream was first polled reads nothing:
-    /// the response the engine has ready is not read for it.
-    #[tokio::test]
-    async fn a_client_that_left_before_the_first_poll_reads_nothing() {
-        let (mut stream, _gate, rx) = watched(vec![chunk(0, "a")], vec![]).await;
-        drop(rx);
-        assert!(stream.next().await.is_none());
-        assert!(stream.next().await.is_none());
-    }
-
-    /// A client that stays reads the stream as it is: every response, a gap
-    /// inside it waited out, and the end where the engine ends it.
-    #[tokio::test]
-    async fn a_client_that_stays_reads_the_stream_as_it_is() {
-        let (mut stream, gate, _rx) = watched(
-            vec![chunk(0, "a")],
-            vec![chunk(0, "b"), complete(0, "stop")],
-        )
-        .await;
-        assert!(matches!(stream.next().await, Some(Ok(_))));
-        let (second, ()) = tokio::join!(stream.next(), async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let _ = gate.send(());
-        });
-        assert!(
-            matches!(second, Some(Ok(_))),
-            "the gap inside the stream is waited out"
-        );
-        assert!(matches!(stream.next().await, Some(Ok(_))));
-        assert!(stream.next().await.is_none(), "the end is the end");
-    }
-}
+#[path = "../../../tests/unit/routers/grpc/proto_wrapper/watched_tests.rs"]
+mod watched_tests;
 
 #[cfg(test)]
-mod output_logprob_tests {
-    use super::{trtllm, ProtoGenerateComplete, ProtoGenerateStreamChunk};
-
-    fn one_record() -> Vec<trtllm::TokenLogprob> {
-        vec![trtllm::TokenLogprob {
-            token_id: 7,
-            logprob: -0.5,
-            top_logprobs: Vec::new(),
-        }]
-    }
-
-    #[test]
-    fn a_trtllm_chunk_reads_an_empty_logprob_list_as_none() {
-        // The TRT-LLM wire says "no logprobs" with an empty list where the
-        // other wires leave the field absent; one record is one position.
-        let none = ProtoGenerateStreamChunk::Trtllm(trtllm::GenerateStreamChunk::default());
-        assert!(none.output_logprobs().is_none());
-        let one = ProtoGenerateStreamChunk::Trtllm(trtllm::GenerateStreamChunk {
-            logprobs: one_record(),
-            ..Default::default()
-        });
-        assert_eq!(one.output_logprobs().map(|lp| lp.len()), Some(1));
-    }
-
-    #[test]
-    fn a_trtllm_complete_reads_an_empty_logprob_list_as_none() {
-        let none = ProtoGenerateComplete::Trtllm(trtllm::GenerateComplete::default());
-        assert!(none.output_logprobs().is_none());
-        let one = ProtoGenerateComplete::Trtllm(trtllm::GenerateComplete {
-            logprobs: one_record(),
-            ..Default::default()
-        });
-        assert_eq!(one.output_logprobs().map(|lp| lp.len()), Some(1));
-    }
-}
+#[path = "../../../tests/unit/routers/grpc/proto_wrapper/token_tests.rs"]
+mod token_tests;
 
 #[cfg(test)]
-mod wire_field_tests {
-    use super::*;
-
-    /// Every wire's counters come from its own fields: the five-wire form on the
-    /// chunk and complete wrappers, and the complete wrapper's speculative pair,
-    /// zero on the wire that has none.
-    #[test]
-    fn counters_read_each_wires_own_fields() {
-        let chunks = [
-            ProtoGenerateStreamChunk::Sglang(sglang::GenerateStreamChunk {
-                prompt_tokens: 11,
-                completion_tokens: 12,
-                cached_tokens: 13,
-                ..Default::default()
-            }),
-            ProtoGenerateStreamChunk::Vllm(vllm::GenerateStreamChunk {
-                prompt_tokens: 21,
-                completion_tokens: 22,
-                cached_tokens: 23,
-                ..Default::default()
-            }),
-            ProtoGenerateStreamChunk::Trtllm(trtllm::GenerateStreamChunk {
-                prompt_tokens: 31,
-                completion_tokens: 32,
-                cached_tokens: 33,
-                ..Default::default()
-            }),
-            ProtoGenerateStreamChunk::Mlx(mlx::GenerateStreamChunk {
-                prompt_tokens: 41,
-                completion_tokens: 42,
-                cached_tokens: 43,
-                ..Default::default()
-            }),
-            ProtoGenerateStreamChunk::TokenSpeed(tokenspeed::GenerateStreamChunk {
-                prompt_tokens: 51,
-                completion_tokens: 52,
-                cached_tokens: 53,
-                ..Default::default()
-            }),
-        ];
-        for (n, chunk) in (1u32..).zip(chunks.iter()) {
-            let base = 10 * n;
-            assert_eq!(
-                (
-                    chunk.prompt_tokens(),
-                    chunk.completion_tokens(),
-                    chunk.cached_tokens()
-                ),
-                (base + 1, base + 2, base + 3)
-            );
-        }
-        let completes = [
-            ProtoGenerateComplete::Sglang(sglang::GenerateComplete {
-                prompt_tokens: 11,
-                completion_tokens: 12,
-                cached_tokens: 13,
-                spec_accepted_tokens: 14,
-                spec_draft_tokens: 15,
-                ..Default::default()
-            }),
-            ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
-                prompt_tokens: 21,
-                completion_tokens: 22,
-                cached_tokens: 23,
-                spec_accepted_tokens: 24,
-                spec_draft_tokens: 25,
-                ..Default::default()
-            })),
-            ProtoGenerateComplete::Trtllm(trtllm::GenerateComplete {
-                prompt_tokens: 31,
-                completion_tokens: 32,
-                cached_tokens: 33,
-                spec_accepted_tokens: 34,
-                spec_draft_tokens: 35,
-                ..Default::default()
-            }),
-            ProtoGenerateComplete::Mlx(mlx::GenerateComplete {
-                prompt_tokens: 41,
-                completion_tokens: 42,
-                cached_tokens: 43,
-                ..Default::default()
-            }),
-            ProtoGenerateComplete::TokenSpeed(tokenspeed::GenerateComplete {
-                prompt_tokens: 51,
-                completion_tokens: 52,
-                cached_tokens: 53,
-                spec_accepted_tokens: 54,
-                spec_draft_tokens: 55,
-                ..Default::default()
-            }),
-        ];
-        for (n, complete) in (1u32..).zip(completes.iter()) {
-            let base = 10 * n;
-            assert_eq!(
-                (
-                    complete.prompt_tokens(),
-                    complete.completion_tokens(),
-                    complete.cached_tokens()
-                ),
-                (base + 1, base + 2, base + 3)
-            );
-            let speculative = if matches!(complete, ProtoGenerateComplete::Mlx(_)) {
-                (0, 0)
-            } else {
-                (base + 4, base + 5)
-            };
-            assert_eq!(
-                (
-                    complete.spec_accepted_tokens(),
-                    complete.spec_draft_tokens()
-                ),
-                speculative
-            );
-        }
-    }
-}
+#[path = "../../../tests/unit/routers/grpc/proto_wrapper/output_logprob_tests.rs"]
+mod output_logprob_tests;
 
 #[cfg(test)]
-mod first_response_tests {
-    use std::{sync::Arc, time::Duration};
+#[path = "../../../tests/unit/routers/grpc/proto_wrapper/wire_field_tests.rs"]
+mod wire_field_tests;
 
-    use super::{vllm, FanoutStream, PrefillTicket, ProtoGenerateResponse, ProtoStream};
-    use crate::worker::{BasicWorkerBuilder, Worker};
-
-    /// A timed stream's first response ends its prompt's prefill with the
-    /// cache hit the response reports, so the worker's rate learns the
-    /// tokens the engine computed and not the prompt's length. A prompt of
-    /// 100,000 tokens answered after a second with 90,000 of them cached
-    /// teaches 10,000 tokens a second at most; read at full length it would
-    /// teach some 95,000.
-    #[tokio::test]
-    async fn a_streams_first_response_teaches_the_rate_its_prompt_less_the_cache_hit() {
-        const PROMPT: u64 = 100_000;
-        const HIT: u32 = 90_000;
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://w1:30000").build());
-        let state = worker.runtime_state().unwrap();
-        let chunk = ProtoGenerateResponse::Vllm(Box::new(vllm::GenerateResponse {
-            response: Some(vllm::generate_response::Response::Chunk(
-                vllm::GenerateStreamChunk {
-                    cached_tokens: HIT,
-                    ..Default::default()
-                },
-            )),
-        }));
-        // The chunk reaches the stream's tracked layer as a response and not
-        // as a replay: a child stream hands it over through a fan-out.
-        let engine: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e:30000").build());
-        let mut child =
-            ProtoStream::Fanout(FanoutStream::new(Vec::new())).tracked(engine, 0, false);
-        if let ProtoStream::Tracked(tracked) = &mut child {
-            tracked.replay = Some(Some(Ok(chunk)));
-        }
-        let mut stream = ProtoStream::Fanout(FanoutStream::new(vec![child])).tracked(
-            Arc::clone(&worker),
-            PROMPT,
-            true,
-        );
-        assert_eq!(state.prefill_rate_tps(), 0, "no rate before an answer");
-
-        // The rate takes its first sample from a second of prefill.
-        tokio::time::sleep(Duration::from_millis(1_050)).await;
-        assert!(stream.next().await.is_some_and(|item| item.is_ok()));
-
-        let computed = PROMPT - u64::from(HIT);
-        let rate = state.prefill_rate_tps();
-        assert!(
-            (computed / 10..=computed).contains(&rate),
-            "{computed} tokens computed in a second or more teach at most {computed} a second: {rate}"
-        );
-    }
-
-    /// A prompt is ended once: answered at its first response, a ticket
-    /// notes nothing more at its drop. Two prompts are booked on one
-    /// worker; with the first answered and dropped, the second is still
-    /// pending at its whole length.
-    #[test]
-    fn a_prefill_ticket_answered_and_dropped_ends_its_prompt_once() {
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());
-        let state = worker.runtime_state().unwrap();
-        let mut first = PrefillTicket::book_as_at(&worker, 8_192, true, 1).unwrap();
-        let second = PrefillTicket::book_as_at(&worker, 4_096, true, 1).unwrap();
-        assert_eq!(
-            state.prefill_backlog(),
-            Duration::from_millis(1_228),
-            "both prompts are pending"
-        );
-
-        first.first_response_at(0, 2);
-        drop(first);
-        assert_eq!(
-            state.prefill_backlog(),
-            Duration::from_millis(409),
-            "the second prompt's 4,096 tokens are all still pending"
-        );
-
-        drop(second);
-        assert_eq!(state.prefill_backlog(), Duration::ZERO);
-    }
-}
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/grpc/proto_wrapper/first_response_tests.rs"]
+mod first_response_tests;

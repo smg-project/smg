@@ -14,6 +14,7 @@ use std::{
     collections::HashMap,
     fmt,
     mem::{size_of, size_of_val},
+    ops::Range,
     str::FromStr,
 };
 
@@ -199,8 +200,9 @@ pub enum EncoderInput {
         norm: PixelNorm,
     },
     /// The encoder input already in a wire dtype: `shape`'s elements as
-    /// little-endian `dtype` values, written from pixel bytes with `norm` in
-    /// one pass (the patch layout and the normalization together, for a
+    /// little-endian `dtype` values, written from pixel bytes with `norm`,
+    /// or by a processor's own arithmetic that `norm` approximates, in one
+    /// pass (the patch layout and the normalization together, for a
     /// destination whose dtype was known before preprocessing). A
     /// destination of that dtype reads it as it is; a narrower float dtype
     /// is derived exactly from a `float32` wire; nothing else is.
@@ -247,7 +249,7 @@ impl EncoderInput {
     }
 
     /// Elements in all.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.shape().iter().product()
     }
 
@@ -279,7 +281,7 @@ impl EncoderInput {
     }
 
     /// Bytes per element as stored.
-    pub fn element_size(&self) -> usize {
+    pub(crate) fn element_size(&self) -> usize {
         match self {
             Self::F32(_) => size_of::<f32>(),
             Self::U8 { .. } => size_of::<u8>(),
@@ -349,7 +351,7 @@ impl EncoderInput {
     }
 
     /// The input as normalized `f32`, owned: a move for floats.
-    pub fn into_f32(self) -> ArrayD<f32> {
+    pub(crate) fn into_f32(self) -> ArrayD<f32> {
         match self {
             Self::F32(array) => array,
             other => other.as_f32().into_owned(),
@@ -402,8 +404,21 @@ impl EncoderInput {
     }
 
     /// Consume this input as wire bytes, preserving immutable cache storage.
+    /// A float tensor in row-major order asked as `float32` leaves as the
+    /// wire itself on a little-endian target: its storage is the payload,
+    /// where [`into_bytes_as`](Self::into_bytes_as) writes a copy of it into
+    /// a pooled buffer.
     pub fn into_wire_bytes_as(self, dtype: EncoderDtype) -> Result<WireBytes, String> {
         match self {
+            Self::F32(array)
+                if dtype == EncoderDtype::Float32
+                    && cfg!(target_endian = "little")
+                    && array.is_standard_layout() =>
+            {
+                let len = array.len();
+                let (values, start) = array.into_raw_vec_and_offset();
+                Ok(WireBytes::floats(values, start.unwrap_or(0), len))
+            }
             Self::SharedWire {
                 bytes,
                 dtype: own,
@@ -507,13 +522,9 @@ impl EncoderInput {
         self.view().write_as(dtype)
     }
 
-    /// [`EncoderInputView::write_into`] for the whole input.
-    pub fn write_into(&self, dtype: EncoderDtype, out: &mut [u8]) -> Result<(), String> {
-        self.view().write_into(dtype, out)
-    }
-
     /// Rows `[start, start + len)` along the first axis, as an owned input.
-    pub fn slice_axis0(&self, start: usize, len: usize) -> AnyhowResult<Self> {
+    #[cfg(test)]
+    pub(crate) fn slice_axis0(&self, start: usize, len: usize) -> AnyhowResult<Self> {
         Ok(self.view().slice_axis0(start, len)?.to_owned())
     }
 
@@ -587,7 +598,7 @@ impl EncoderInput {
 
     /// Stack inputs along the first axis. Bytes stack with bytes of the same
     /// normalization, floats with floats; the two forms do not mix.
-    pub fn concat(parts: &[&Self]) -> AnyhowResult<Self> {
+    pub(crate) fn concat(parts: &[&Self]) -> AnyhowResult<Self> {
         let first = parts.first().context("cannot join zero encoder inputs")?;
         match first {
             Self::Wire { .. } | Self::SharedWire { .. } => {
@@ -639,7 +650,7 @@ impl EncoderInput {
                         norm,
                     })
                 } else {
-                    Self::wire(concat_byte_slices(&slices, byte_len), dtype, joined, norm)
+                    Self::wire(concat_byte_slices(&slices, byte_len)?, dtype, joined, norm)
                         .map_err(anyhow::Error::msg)
                 }
             }
@@ -707,17 +718,19 @@ impl EncoderInput {
 }
 
 /// Copy large byte batches into disjoint output bands on the shared pool.
-fn concat_byte_slices(slices: &[&[u8]], len: usize) -> Vec<u8> {
+fn concat_byte_slices(slices: &[&[u8]], len: usize) -> AnyhowResult<Vec<u8>> {
     let tasks = execution::task_count(len, slices.len(), 1);
     if tasks == 1 {
-        let mut bytes = Vec::with_capacity(len);
+        // Pooled like the banded join below: a buffer of the exact length is
+        // no class of the pool, so every request would allocate it anew.
+        let mut bytes = buffer_pool::take_empty(len).context("cannot reserve the joined wire")?;
         for slice in slices {
             bytes.extend_from_slice(slice);
         }
-        return bytes;
+        return Ok(bytes);
     }
 
-    let mut bytes = buffer_pool::take(len);
+    let mut bytes = buffer_pool::try_take(len).context("cannot reserve the joined wire")?;
     let mut remaining = bytes.as_mut_slice();
     execution::scope(|spawner| {
         for group in slices.chunks(slices.len().div_ceil(tasks)) {
@@ -733,7 +746,7 @@ fn concat_byte_slices(slices: &[&[u8]], len: usize) -> Vec<u8> {
             });
         }
     });
-    bytes
+    Ok(bytes)
 }
 
 /// A borrowed [`EncoderInput`]: the whole, or rows of it. Per-destination
@@ -764,10 +777,6 @@ impl<'a> EncoderInputView<'a> {
         }
     }
 
-    pub fn ndim(&self) -> usize {
-        self.shape().len()
-    }
-
     /// Elements in all.
     pub fn len(&self) -> usize {
         self.shape().iter().product()
@@ -775,14 +784,6 @@ impl<'a> EncoderInputView<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// The normalization bytes carry; `None` for floats, already normalized.
-    pub fn pixel_norm(&self) -> Option<PixelNorm> {
-        match self {
-            Self::F32(_) => None,
-            Self::U8 { norm, .. } | Self::Wire { norm, .. } => Some(*norm),
-        }
     }
 
     /// An owned copy, in the same form.
@@ -828,7 +829,21 @@ impl<'a> EncoderInputView<'a> {
                 shape,
                 norm,
             } => {
-                let row_bytes = row_len(shape) * dtype.element_size();
+                // The bytes of a row are those of the axes after the first:
+                // one element for a wire of one axis, which `row_len` reads
+                // as one row. The wire must hold exactly its rows.
+                let row_bytes = shape
+                    .iter()
+                    .skip(1)
+                    .try_fold(dtype.element_size(), |row, &dim| row.checked_mul(dim))
+                    .filter(|&row| rows.checked_mul(row) == Some(bytes.len()))
+                    .context("wire bytes do not match their shape")?;
+                // A byte wire reads an element's channel from its place in the
+                // buffer; a part of one axis could start or end inside a cycle.
+                anyhow::ensure!(
+                    *dtype != EncoderDtype::Uint8 || shape.len() != 1 || len == rows || len == 0,
+                    "a byte wire of one axis is not sliced apart"
+                );
                 let mut sliced = shape.clone();
                 if let Some(first_dim) = sliced.first_mut() {
                     *first_dim = len;
@@ -1205,23 +1220,6 @@ pub enum ModelSpecificValue {
 }
 
 impl ModelSpecificValue {
-    /// Create a 1D uint tensor from a vector.
-    pub fn uint_1d(data: Vec<u32>) -> Self {
-        let len = data.len();
-        Self::UintTensor {
-            data,
-            shape: vec![len],
-        }
-    }
-
-    /// Create a 2D uint tensor.
-    pub fn uint_2d(data: Vec<u32>, rows: usize, cols: usize) -> Self {
-        Self::UintTensor {
-            data,
-            shape: vec![rows, cols],
-        }
-    }
-
     /// Create a 1D int tensor from a vector.
     pub fn int_1d(data: Vec<i64>) -> Self {
         let len = data.len();
@@ -1279,9 +1277,31 @@ impl ModelSpecificValue {
         }
     }
 
+    /// Where the rows `start..start + len` along the first dimension stand in
+    /// the data, with the shape they make: what [`Self::slice_first_dim`]
+    /// copies, read in place, under the same checks. `None` for a value with
+    /// no first dimension, which a slice keeps whole.
+    pub fn first_dim_span(&self, start: usize, len: usize) -> AnyhowResult<Option<FirstDimSpan>> {
+        let span = match self {
+            Self::Tensor { data, shape } => tensor_first_dim_span(data.len(), shape, start, len)?,
+            Self::IntTensor { data, shape } => {
+                tensor_first_dim_span(data.len(), shape, start, len)?
+            }
+            Self::UintTensor { data, shape } => {
+                tensor_first_dim_span(data.len(), shape, start, len)?
+            }
+            Self::IntVec(values) => span_1d(values.len(), start, len)?,
+            Self::UintVec(values) => span_1d(values.len(), start, len)?,
+            Self::FloatVec(values) => span_1d(values.len(), start, len)?,
+            Self::TupleVec(values) => span_1d(values.len(), start, len)?,
+            _ => return Ok(None),
+        };
+        Ok(Some(span))
+    }
+
     /// Stack per-item values along their first dimension. A scalar has no
     /// item dimension: it must be the same in every part and is kept once.
-    pub fn concat_first_dim(parts: &[&Self]) -> AnyhowResult<Self> {
+    pub(crate) fn concat_first_dim(parts: &[&Self]) -> AnyhowResult<Self> {
         let first = parts.first().context("cannot join zero values")?;
         match first {
             Self::Tensor { .. } => {
@@ -1431,12 +1451,33 @@ fn concat_vecs<'a, T: Clone + 'a>(
     Ok(joined)
 }
 
+/// The rows of a value along its first dimension: the range of its data they
+/// hold and the shape they make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstDimSpan {
+    /// The positions of the rows in the value's flat data.
+    pub elements: Range<usize>,
+    /// The shape of the rows: the value's own, with the first dimension cut
+    /// to the rows asked.
+    pub shape: Vec<usize>,
+}
+
 fn slice_tensor_first_dim<T: Clone>(
     data: &[T],
     shape: &[usize],
     start: usize,
     len: usize,
 ) -> AnyhowResult<(Vec<T>, Vec<usize>)> {
+    let span = tensor_first_dim_span(data.len(), shape, start, len)?;
+    Ok((data[span.elements].to_vec(), span.shape))
+}
+
+fn tensor_first_dim_span(
+    total: usize,
+    shape: &[usize],
+    start: usize,
+    len: usize,
+) -> AnyhowResult<FirstDimSpan> {
     let first_dim = *shape
         .first()
         .ok_or_else(|| anyhow::anyhow!("cannot slice scalar tensor"))?;
@@ -1461,22 +1502,37 @@ fn slice_tensor_first_dim<T: Clone>(
         .checked_add(data_len)
         .ok_or_else(|| anyhow::anyhow!("tensor data end overflow"))?;
     anyhow::ensure!(
-        data_end <= data.len(),
-        "tensor slice data range {data_start}..{data_end} exceeds {}",
-        data.len()
+        data_end <= total,
+        "tensor slice data range {data_start}..{data_end} exceeds {total}"
     );
     let mut new_shape = shape.to_vec();
     new_shape[0] = len;
-    Ok((data[data_start..data_end].to_vec(), new_shape))
+    Ok(FirstDimSpan {
+        elements: data_start..data_end,
+        shape: new_shape,
+    })
 }
 
 fn slice_1d<T>(values: &[T], start: usize, len: usize) -> AnyhowResult<&[T]> {
+    Ok(&values[range_1d(values.len(), start, len)?])
+}
+
+fn span_1d(values_len: usize, start: usize, len: usize) -> AnyhowResult<FirstDimSpan> {
+    Ok(FirstDimSpan {
+        elements: range_1d(values_len, start, len)?,
+        shape: vec![len],
+    })
+}
+
+fn range_1d(values_len: usize, start: usize, len: usize) -> AnyhowResult<Range<usize>> {
     let end = start
         .checked_add(len)
         .ok_or_else(|| anyhow::anyhow!("slice range overflow"))?;
-    values
-        .get(start..end)
-        .ok_or_else(|| anyhow::anyhow!("slice range {start}..{end} exceeds {}", values.len()))
+    anyhow::ensure!(
+        end <= values_len,
+        "slice range {start}..{end} exceeds {values_len}"
+    );
+    Ok(start..end)
 }
 
 /// Preprocessed encoder inputs ready for model consumption.
@@ -1524,11 +1580,6 @@ impl PreprocessedEncoderInputs {
     /// Get the number of media items represented by this preprocessed batch.
     pub fn batch_size(&self) -> usize {
         self.item_sizes.len()
-    }
-
-    /// Get the number of dimensions of encoder_input.
-    pub fn ndim(&self) -> usize {
-        self.encoder_input.ndim()
     }
 
     /// Get total number of encoder feature tokens across all media items.
@@ -1671,6 +1722,84 @@ mod tests {
 
     use super::*;
 
+    /// A span names the rows a slice copies, with the shape and the error a
+    /// slice has, and none for a value with no first dimension.
+    #[test]
+    fn a_span_names_the_rows_a_slice_copies() {
+        let values = [
+            ModelSpecificValue::Tensor {
+                data: (0..12).map(|v| v as f32).collect(),
+                shape: vec![3, 2, 2],
+            },
+            ModelSpecificValue::IntTensor {
+                data: (0..6).collect(),
+                shape: vec![3, 2],
+            },
+            ModelSpecificValue::UintTensor {
+                data: (0..3).collect(),
+                shape: vec![3],
+            },
+            ModelSpecificValue::IntVec(vec![4, 5, 6]),
+            ModelSpecificValue::UintVec(vec![4, 5, 6]),
+            ModelSpecificValue::FloatVec(vec![4.0, 5.0, 6.0]),
+            ModelSpecificValue::TupleVec(vec![(1, 2), (3, 4), (5, 6)]),
+        ];
+        for value in &values {
+            for (start, len) in [(0, 1), (1, 2), (2, 1), (3, 0)] {
+                let span = value.first_dim_span(start, len).unwrap().unwrap();
+                let sliced = value.slice_first_dim(start, len).unwrap();
+                let rows = match (value, &sliced) {
+                    (
+                        ModelSpecificValue::Tensor { data, .. },
+                        ModelSpecificValue::Tensor { data: cut, shape },
+                    ) => (data[span.elements.clone()] == cut[..], shape),
+                    (
+                        ModelSpecificValue::IntTensor { data, .. },
+                        ModelSpecificValue::IntTensor { data: cut, shape },
+                    ) => (data[span.elements.clone()] == cut[..], shape),
+                    (
+                        ModelSpecificValue::UintTensor { data, .. },
+                        ModelSpecificValue::UintTensor { data: cut, shape },
+                    ) => (data[span.elements.clone()] == cut[..], shape),
+                    (ModelSpecificValue::IntVec(data), ModelSpecificValue::IntVec(cut)) => {
+                        (data[span.elements.clone()] == cut[..], &span.shape)
+                    }
+                    (ModelSpecificValue::UintVec(data), ModelSpecificValue::UintVec(cut)) => {
+                        (data[span.elements.clone()] == cut[..], &span.shape)
+                    }
+                    (ModelSpecificValue::FloatVec(data), ModelSpecificValue::FloatVec(cut)) => {
+                        (data[span.elements.clone()] == cut[..], &span.shape)
+                    }
+                    (ModelSpecificValue::TupleVec(data), ModelSpecificValue::TupleVec(cut)) => {
+                        (data[span.elements.clone()] == cut[..], &span.shape)
+                    }
+                    other => panic!("a slice changed the kind: {other:?}"),
+                };
+                assert!(rows.0, "{value:?} rows {start}+{len}");
+                assert_eq!(rows.1, &span.shape, "{value:?} rows {start}+{len}");
+            }
+            for (start, len) in [(2, 2), (4, 0), (usize::MAX, 1)] {
+                assert_eq!(
+                    value.first_dim_span(start, len).unwrap_err().to_string(),
+                    value.slice_first_dim(start, len).unwrap_err().to_string(),
+                    "{value:?} rows {start}+{len}"
+                );
+            }
+        }
+        let scalar = ModelSpecificValue::IntTensor {
+            data: vec![1],
+            shape: vec![],
+        };
+        assert_eq!(
+            scalar.first_dim_span(0, 1).unwrap_err().to_string(),
+            "cannot slice scalar tensor"
+        );
+        assert_eq!(
+            ModelSpecificValue::Int(3).first_dim_span(0, 1).unwrap(),
+            None
+        );
+    }
+
     /// The parser's table: each wire name and its common spellings parse in
     /// their canonical, upper and mixed case and with surrounding whitespace;
     /// a name outside the table is refused with its trimmed spelling.
@@ -1749,7 +1878,6 @@ mod tests {
         );
 
         assert_eq!(inputs.batch_size(), 2);
-        assert_eq!(inputs.ndim(), 4);
         assert_eq!(inputs.total_feature_tokens(), 13);
         assert_eq!(inputs.encoder_input_shape(), vec![2, 3, 4, 5]);
     }
@@ -1763,7 +1891,10 @@ mod tests {
         )
         .with_extra(
             "image_grid_thw",
-            ModelSpecificValue::uint_1d(vec![1, 16, 16]),
+            ModelSpecificValue::UintTensor {
+                data: vec![1, 16, 16],
+                shape: vec![3],
+            },
         )
         .with_extra("aspect_ratio_id", ModelSpecificValue::Int(0));
 
@@ -1773,16 +1904,6 @@ mod tests {
 
     #[test]
     fn model_specific_value_tensor_constructors_set_shapes() {
-        assert!(matches!(
-            ModelSpecificValue::uint_1d(vec![1, 2, 3]),
-            ModelSpecificValue::UintTensor { data, shape }
-                if data == vec![1, 2, 3] && shape == vec![3]
-        ));
-        assert!(matches!(
-            ModelSpecificValue::uint_2d(vec![1, 2, 3, 4], 2, 2),
-            ModelSpecificValue::UintTensor { data, shape }
-                if data == vec![1, 2, 3, 4] && shape == vec![2, 2]
-        ));
         assert!(matches!(
             ModelSpecificValue::int_1d(vec![1, 2, 3]),
             ModelSpecificValue::IntTensor { data, shape }
@@ -1917,6 +2038,75 @@ mod tests {
         }
         assert!(first.encoder_input_flat().iter().all(|&v| v == 16.0));
         assert!(PreprocessedEncoderInputs::concat_refs(&[], &HashMap::new()).is_err());
+    }
+
+    /// A tensor's values in row-major order as little-endian bytes, by no
+    /// writer of the crate.
+    fn row_major_le(tensor: &ArrayD<f32>) -> Vec<u8> {
+        tensor
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    fn float_tensor(shape: (usize, usize, usize, usize)) -> Array4<f32> {
+        Array4::from_shape_fn(shape, |(n, c, y, x)| {
+            (n * 1000 + c * 100 + y * 10 + x) as f32 * 0.25 - 7.0
+        })
+    }
+
+    /// A float tensor in row-major order asked as `float32` leaves as the
+    /// wire on a little-endian target: the wire and its payload begin at the
+    /// tensor's first value, a tensor that begins inside its storage
+    /// included. On every target they hold the bytes a write copies out.
+    #[test]
+    fn a_row_major_float_tensor_leaves_as_its_float32_wire() {
+        // The tensor's storage is the wire only where its bytes are the wire's.
+        let own_wire = cfg!(target_endian = "little");
+        let whole = float_tensor((3, 2, 4, 5));
+        let tail = whole.clone().slice_move(ndarray::s![1.., .., .., ..]);
+        for tensor in [whole, tail] {
+            let first = tensor.as_ptr().cast::<u8>();
+            let input = EncoderInput::from(tensor);
+            let expected = row_major_le(&input.as_f32());
+            assert_eq!(input.write_as(EncoderDtype::Float32), expected);
+            let wire = input.into_wire_bytes_as(EncoderDtype::Float32).unwrap();
+            if own_wire {
+                assert_eq!(wire.as_ptr(), first);
+            }
+            assert_eq!(wire.as_slice(), expected);
+            let payload = wire.into_payload();
+            if own_wire {
+                assert_eq!(payload.as_ptr(), first);
+            }
+            assert_eq!(payload.as_ref(), expected);
+        }
+    }
+
+    /// What is not its own `float32` wire is written into one, as before: a
+    /// tensor whose storage is out of row-major order, and a tensor asked in
+    /// a narrower dtype.
+    #[test]
+    fn a_float_tensor_that_is_not_its_wire_is_written_into_one() {
+        let permuted = float_tensor((2, 3, 4, 5)).permuted_axes([0, 2, 3, 1]);
+        assert!(!permuted.is_standard_layout());
+        let first = permuted.as_ptr().cast::<u8>();
+        let input = EncoderInput::from(permuted);
+        let expected = row_major_le(&input.as_f32());
+        let wire = input.into_wire_bytes_as(EncoderDtype::Float32).unwrap();
+        assert_ne!(wire.as_ptr(), first);
+        assert_eq!(wire.as_slice(), expected);
+        wire.recycle();
+
+        let tensor = float_tensor((2, 3, 4, 5));
+        let first = tensor.as_ptr().cast::<u8>();
+        let input = EncoderInput::from(tensor);
+        let expected = input.write_as(EncoderDtype::BFloat16);
+        let wire = input.into_wire_bytes_as(EncoderDtype::BFloat16).unwrap();
+        assert_ne!(wire.as_ptr(), first);
+        assert_eq!(wire.len(), 2 * 3 * 4 * 5 * 2);
+        assert_eq!(wire.as_slice(), expected);
+        wire.recycle();
     }
 
     /// Adjacent wire slices can rejoin their original allocation, including transport.
@@ -2259,11 +2449,41 @@ mod tests {
             } else {
                 // a narrower wire cannot be widened into the reference's float32: nothing is written
                 assert!(wire
+                    .view()
                     .write_into(EncoderDtype::Float32, &mut vec![0u8; 72 * 4])
                     .is_err());
                 assert!(wire.write_as(EncoderDtype::Float32).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_wire_of_one_axis_slices_by_elements() {
+        let wire = |bytes: Vec<u8>, dtype, shape: &[usize]| EncoderInput::Wire {
+            bytes,
+            dtype,
+            shape: shape.to_vec(),
+            norm: PixelNorm {
+                scale: 1.0,
+                offset: [0.0, 1.0, 2.0],
+                divisor: [1.0; 3],
+                channel_block: 1,
+            },
+        };
+        let two = wire(vec![0x80, 0x3f, 0x00, 0x40], EncoderDtype::BFloat16, &[2]);
+        let second = two.slice_axis0(1, 1).unwrap();
+        assert_eq!(second.shape(), &[1]);
+        assert_eq!(second.write_as(EncoderDtype::BFloat16), [0x00, 0x40]);
+        // A trailing axis of zero: a row holds no byte.
+        let empty = wire(Vec::new(), EncoderDtype::BFloat16, &[2, 0]);
+        assert_eq!(empty.slice_axis0(1, 1).unwrap().shape(), &[1, 0]);
+        // Refused: bytes that do not match the shape, and one element of a
+        // byte wire of one axis, whose channel is its place in the buffer.
+        let long = wire(vec![0; 9], EncoderDtype::BFloat16, &[2, 2]);
+        assert!(long.slice_axis0(0, 1).is_err());
+        let pixels = wire(vec![10; 3], EncoderDtype::Uint8, &[3]);
+        assert!(pixels.slice_axis0(1, 1).is_err());
+        assert_eq!(pixels.slice_axis0(0, 3).unwrap().shape(), &[3]);
     }
 }
 
@@ -2328,6 +2548,36 @@ mod buffer_pool_tests {
             assert_eq!(MINE.held(), 2 << 20, "the float32 wire came back");
             let again = buffer_pool::take(values * 4);
             assert_eq!(again.as_ptr(), address);
+        });
+    }
+
+    /// A join that runs as one task takes its buffer from the pool, as the
+    /// banded join does.
+    #[test]
+    fn a_join_of_one_task_takes_its_buffer_from_the_pool() {
+        static MINE: BufferPool = BufferPool::new();
+        buffer_pool::with_pool(&MINE, || {
+            // Two parts of 153,600 bytes, under the size a join is split at:
+            // their 307,200 bytes are the 512 KiB class, which holds a buffer.
+            let idle = buffer_pool::take(307_200);
+            let address = idle.as_ptr();
+            buffer_pool::recycle(idle);
+            let part = |fill: u8| {
+                EncoderInput::wire(
+                    vec![fill; 153_600],
+                    EncoderDtype::BFloat16,
+                    vec![100, 768],
+                    norm(),
+                )
+                .expect("a wire")
+            };
+            let joined = EncoderInput::concat(&[&part(1), &part(2)])
+                .expect("joined")
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .expect("written");
+            assert_eq!((joined.as_ptr(), joined.len()), (address, 307_200));
+            assert!(joined[..153_600].iter().all(|&byte| byte == 1));
+            assert!(joined[153_600..].iter().all(|&byte| byte == 2));
         });
     }
 }

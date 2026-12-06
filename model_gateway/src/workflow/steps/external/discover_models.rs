@@ -8,14 +8,15 @@ use openai_protocol::{model_card::ModelCard, model_type::ModelType, worker::Prov
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
+use smg_worker::{identity::endpoint::Endpoint, workflow::WorkerKind};
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
+    admin::worker_service::{control_character_refusal, logged_strings},
     routers::provider_support,
-    server::http_client_builder,
-    worker::identity::endpoint::Endpoint,
-    workflow::data::{WorkerKind, WorkerWorkflowData},
+    server::worker_client_builder,
+    workflow::data::WorkerWorkflowData,
 };
 
 // HTTP client for API calls
@@ -24,7 +25,7 @@ use crate::{
     reason = "Lazy static initialization — reqwest::Client::build() only fails on TLS backend misconfiguration which is unrecoverable"
 )]
 static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
-    http_client_builder()
+    worker_client_builder()
         .timeout(Duration::from_secs(30))
         .build()
         .expect("Failed to create HTTP client")
@@ -263,6 +264,10 @@ async fn fetch_models(
     );
 
     let model_cards = group_models_into_cards(models_response.data);
+    // The ids are the provider's own report, which no door checked.
+    if let Some(refusal) = control_character_refusal(model_cards.iter().flat_map(logged_strings)) {
+        return Err(refusal);
+    }
 
     debug!(
         "Grouped into {} model cards with aliases",
@@ -373,57 +378,5 @@ impl StepExecutor<WorkerWorkflowData> for DiscoverModelsStep {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::fetch_models;
-    use crate::worker::test_support::RefusedAddress;
-
-    /// An address registered with a query, at a port nobody listens on: the
-    /// failure does not repeat the query. The HTTP client's own error text
-    /// ends with the request URL, the query kept.
-    #[tokio::test]
-    async fn a_refused_connection_goes_without_the_clients_url() {
-        let refused = RefusedAddress::reserve();
-        let url = format!("{}?token=s3cret", refused.http_url());
-
-        let err = fetch_models(&url, None, None)
-            .await
-            .expect_err("nothing listens at the address");
-
-        assert!(!err.contains("s3cret"), "{err}");
-    }
-
-    /// An address registered with a query that answers a body that is no
-    /// JSON: the failure names the address masked and does not repeat the
-    /// query. The HTTP client's text of a failed body read ends with the
-    /// request URL too.
-    #[tokio::test]
-    async fn an_unparsed_answer_goes_without_the_clients_url() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test-only server answering no JSON; handle is aborted at test end"
-        )]
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                axum::Router::new().fallback(|| async { "not json" }),
-            )
-            .await
-            .unwrap();
-        });
-
-        let err = fetch_models(&format!("http://127.0.0.1:{port}?token=s3cret"), None, None)
-            .await
-            .expect_err("a body that is no JSON is a failure");
-        server.abort();
-
-        assert!(
-            err.contains(&format!(
-                "Failed to parse models response from http://127.0.0.1:{port}: "
-            )),
-            "{err}"
-        );
-        assert!(!err.contains("s3cret"), "{err}");
-    }
-}
+#[path = "../../../../tests/unit/workflow/steps/external/discover_models/tests.rs"]
+mod tests;

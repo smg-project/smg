@@ -23,30 +23,30 @@
 
 use std::borrow::Cow;
 
-use image::{DynamicImage, GenericImageView, Rgb, RgbImage};
+use image::{DynamicImage, GenericImageView, RgbImage};
 use ndarray::{Array3, IxDyn};
 
-use crate::vision::{
-    preprocessor_config::PreProcessorConfig,
-    processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
-    scratch,
-    transforms::{self, TransformError},
+use crate::{
+    buffer_pool,
+    vision::{
+        preprocessor_config::PreProcessorConfig,
+        processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
+        scratch,
+        transforms::{self, TransformError},
+    },
 };
 
 /// CLIP normalization mean values.
-pub const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
+pub(crate) const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
 
 /// CLIP normalization std values.
-pub const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
+pub(crate) const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 
 /// Default number of crops for HD transform.
-pub const DEFAULT_NUM_CROPS: usize = 16;
-
-/// Default number of image tokens per crop (144 per tile + base).
-pub const DEFAULT_NUM_IMG_TOKENS: usize = 144;
+pub(crate) const DEFAULT_NUM_CROPS: usize = 16;
 
 /// Tile size used in Phi3-Vision (336x336).
-pub const TILE_SIZE: u32 = 336;
+pub(crate) const TILE_SIZE: u32 = 336;
 
 /// Phi3-Vision image processor.
 ///
@@ -69,7 +69,7 @@ impl Default for Phi3VisionProcessor {
 
 impl Phi3VisionProcessor {
     /// Create a new Phi3-Vision processor with default settings.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             num_crops: DEFAULT_NUM_CROPS,
             mean: CLIP_MEAN,
@@ -78,24 +78,13 @@ impl Phi3VisionProcessor {
     }
 
     /// Create a processor with custom settings.
-    pub fn with_config(num_crops: usize) -> Self {
+    #[cfg(test)]
+    fn with_config(num_crops: usize) -> Self {
         Self {
             num_crops,
             mean: CLIP_MEAN,
             std: CLIP_STD,
         }
-    }
-
-    /// This processor normalized with `config`'s mean and std where the config
-    /// sets them; the crop budget stays this processor's own.
-    pub fn with_normalization_of(mut self, config: &PreProcessorConfig) -> Self {
-        if let Some(mean) = &config.image_mean {
-            self.mean = [mean[0], mean[1], mean[2]];
-        }
-        if let Some(std) = &config.image_std {
-            self.std = [std[0], std[1], std[2]];
-        }
-        self
     }
 
     /// Create a processor from preprocessor config.
@@ -113,11 +102,6 @@ impl Phi3VisionProcessor {
                 .map(|v| [v[0], v[1], v[2]])
                 .unwrap_or(CLIP_STD),
         }
-    }
-
-    /// Get the number of crops.
-    pub fn num_crops(&self) -> usize {
-        self.num_crops
     }
 
     /// The HD transform's target size for an image of `width` x `height`
@@ -201,7 +185,7 @@ impl Phi3VisionProcessor {
     /// 3. Resize to new_w = scale * 336, new_h = new_w / ratio
     /// 4. Pad height to multiple of 336 (centered, white padding)
     /// 5. If transposed, transpose back
-    pub fn hd_transform(&self, image: &DynamicImage) -> DynamicImage {
+    pub(crate) fn hd_transform(&self, image: &DynamicImage) -> DynamicImage {
         let (width, height) = image.dimensions();
 
         let transposed = width < height;
@@ -226,20 +210,29 @@ impl Phi3VisionProcessor {
         // at its default interpolation, which is `PIL.Image.resize(BILINEAR)`:
         // Pillow's triangle filter widened by the downscale factor, in its
         // fixed point, two passes.
-        let resized = transforms::resize_bilinear_pil(&img, new_w, new_h);
+        let resized = transforms::resize_bilinear_pil_pooled(&img, new_w, new_h);
 
         // Pad height to multiple of 336
         let padded = self.padding_336(resized.into_rgb8());
 
-        // Transpose back if needed (transpose is self-inverse)
+        // Transpose back if needed (transpose is self-inverse). The image has
+        // then been read for the last time and its buffer is offered back to
+        // the pool it came from: a padded canvas, or the resize's own buffer
+        // for an image that needed no padding.
         DynamicImage::ImageRgb8(if transposed {
-            transforms::transpose_rgb(&padded)
+            let turned = transforms::transpose_rgb(&padded);
+            buffer_pool::recycle(padded.into_raw());
+            turned
         } else {
             padded
         })
     }
 
-    /// Pad image height to multiple of 336 (centered, white padding).
+    /// Pad image height to multiple of 336 (centered, white padding). An image
+    /// already whole tiles high comes back as given. A padded one has its
+    /// pixels in a buffer from the pool's `take` (a plain allocation outside
+    /// the pooled range), which its last reader offers back to the pool:
+    /// `process_single_image`, or the transpose back.
     #[expect(
         clippy::unused_self,
         reason = "method logically belongs to the processor; keeps API consistent"
@@ -254,14 +247,25 @@ impl Phi3VisionProcessor {
 
         let top_padding = (target_h - height) / 2;
 
-        // Create white-padded image
-        let mut padded = RgbImage::from_pixel(width, target_h, Rgb([255, 255, 255]));
-
-        // Copy original image to center: the two have one width, so its
-        // rows are one block of the canvas.
+        // The canvas is a buffer of the pool, so its bytes are a previous
+        // request's and every one of them is written here: the image's rows
+        // are one block in its middle (the two have one width), and the band
+        // above them and the band below are white.
+        let rows = image.as_raw();
         let top = top_padding as usize * width as usize * 3;
-        let canvas: &mut [u8] = &mut padded;
-        canvas[top..top + image.as_raw().len()].copy_from_slice(image.as_raw());
+        let mut canvas = buffer_pool::take(width as usize * target_h as usize * 3);
+        let (above, rest) = canvas.split_at_mut(top);
+        let (middle, below) = rest.split_at_mut(rows.len());
+        above.fill(255);
+        middle.copy_from_slice(rows);
+        below.fill(255);
+        #[expect(
+            clippy::expect_used,
+            reason = "the canvas holds exactly width * target_h * 3 bytes by construction"
+        )]
+        let padded = RgbImage::from_raw(width, target_h, canvas).expect("padded canvas size");
+        // The resized bytes came from the pool and are read for the last time here.
+        buffer_pool::recycle(image.into_raw());
         padded
     }
 
@@ -316,6 +320,10 @@ impl Phi3VisionProcessor {
         // 3. To tensor [0, 1] and normalize, in torchvision's steps (the
         //    reference composes `ToTensor` and `Normalize`: three roundings)
         let tensor = transforms::to_tensor_then_normalize(&hd_image, &self.mean, &self.std);
+        // The HD image has been read for the last time: its buffer is offered
+        // to the pool, which keeps a padding's canvas for the next request
+        // (`padding_336` says what the buffer of an unpadded image is).
+        buffer_pool::recycle_image(hd_image);
 
         // 4. The global image (336x336) comes first
         let tile = TILE_SIZE as usize;
@@ -364,9 +372,7 @@ impl VisionPreProcessor for Phi3VisionProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if images.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
+        TransformError::if_empty(images)?;
 
         for image in images {
             let (width, height) = image.dimensions();
@@ -380,7 +386,15 @@ impl VisionPreProcessor for Phi3VisionProcessor {
         let batch_size = images.len();
         let tile = TILE_SIZE as usize;
         let shape = vec![batch_size, max_crops, 3, tile, tile];
-        let mut flat_data = scratch::take_f32_cap(shape.iter().product());
+        let refused = |reason: String| format!("cannot reserve Phi-3 patch output: {reason}");
+        let len = shape
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d))
+            .ok_or_else(|| {
+                TransformError::ReserveRefused(refused(format!("{shape:?} overflows usize")))
+            })?;
+        let mut flat_data = scratch::try_take_f32_cap(len)
+            .map_err(|error| TransformError::ReserveRefused(refused(error.to_string())))?;
         let mut all_image_sizes = Vec::with_capacity(images.len());
         let mut all_num_tokens = Vec::with_capacity(images.len());
 
@@ -445,13 +459,43 @@ impl VisionPreProcessor for Phi3VisionProcessor {
 
 #[cfg(test)]
 mod tests {
+    use image::Rgb;
+
     use super::*;
-    use crate::test_support::create_test_image;
+    use crate::test_support::{create_test_image, lcg_bytes};
+
+    /// The HD resize takes its buffers from the pool, which hands back the
+    /// bytes of a previous request (and fills a fresh one with the sentinel in
+    /// a debug build): every byte is written, so an image resized on buffers
+    /// primed with the sentinel equals the one the unpooled resize writes on
+    /// zeroed buffers.
+    #[test]
+    fn the_hd_resize_writes_every_byte_of_a_pooled_buffer() {
+        use crate::{
+            buffer_pool::{with_pool, BufferPool, SENTINEL, SMALLEST},
+            vision::execution::on_caller,
+        };
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(500, 300, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let expected = transforms::resize_bilinear_pil(&image, 1344, 806);
+        let primed: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
+        for class in 0..8 {
+            primed.recycle(vec![SENTINEL; SMALLEST << class]);
+        }
+        let resized = with_pool(primed, || {
+            on_caller(|| transforms::resize_bilinear_pil_pooled(&image, 1344, 806))
+        });
+        assert!(
+            resized.to_rgb8().as_raw() == expected.to_rgb8().as_raw(),
+            "a byte of a pooled buffer was left unwritten"
+        );
+    }
 
     #[test]
     fn test_phi3_vision_processor_default() {
         let processor = Phi3VisionProcessor::new();
-        assert_eq!(processor.num_crops(), 16);
+        assert_eq!(processor.num_crops, 16);
         assert_eq!(processor.default_mean(), CLIP_MEAN);
         assert_eq!(processor.default_std(), CLIP_STD);
     }
@@ -470,7 +514,7 @@ mod tests {
 
         // Should respect num_crops limit
         let num_tiles = (h / 336) * (w / 336);
-        assert!(num_tiles <= processor.num_crops() as u32);
+        assert!(num_tiles <= processor.num_crops as u32);
     }
 
     #[test]
@@ -610,7 +654,9 @@ mod tests {
         };
 
         let processor = Phi3VisionProcessor::from_preprocessor_config(&config);
-        assert_eq!(processor.num_crops(), 8);
+        assert_eq!(processor.num_crops, 8);
+        assert_eq!(processor.mean, [0.5, 0.5, 0.5]);
+        assert_eq!(processor.std, [0.5, 0.5, 0.5]);
     }
 
     #[test]
@@ -825,5 +871,89 @@ mod tests {
         let processor = Phi3VisionProcessor::new();
         let result = processor.preprocess(&[]);
         assert!(matches!(result, Err(TransformError::EmptyBatch)));
+    }
+
+    /// A batch of 2^40 crops is more bytes than any allocation holds: the
+    /// request reads an error.
+    #[test]
+    fn a_batch_that_cannot_be_reserved_is_an_error() {
+        let processor = Phi3VisionProcessor::with_config(1 << 40);
+        let image = create_test_image(1, 1, Rgb([0, 0, 0]));
+
+        let error = processor.preprocess(&[&image]).expect_err("not reserved");
+
+        assert!(
+            matches!(&error, TransformError::ReserveRefused(message)
+                if message.contains("cannot reserve Phi-3 patch output")),
+            "{error}"
+        );
+    }
+
+    /// A batch of 2^46 crops is more elements than `usize` counts: the size
+    /// overflows before any room is asked, and the request reads an error.
+    #[test]
+    fn a_batch_whose_size_overflows_is_an_error() {
+        let processor = Phi3VisionProcessor::with_config(1 << 46);
+        let image = create_test_image(1, 1, Rgb([0, 0, 0]));
+
+        let error = processor.preprocess(&[&image]).expect_err("overflows");
+
+        assert!(
+            matches!(&error, TransformError::ReserveRefused(message)
+                if message.contains("overflows usize")),
+            "{error}"
+        );
+    }
+
+    /// The padded canvas is a buffer of the pool. Its bytes are a previous
+    /// request's (the sentinel in a debug build), so the image's rows and
+    /// the two white bands must cover every one of them; and a request
+    /// returns the buffer, for a wide image (the canvas is the HD image) and
+    /// for a tall one (the canvas is transposed back, then returned), with
+    /// the resized image, which also comes from the pool.
+    #[test]
+    fn the_padded_canvas_is_taken_from_the_pool_and_returned_to_it() {
+        use crate::vision::execution::on_caller;
+        static POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&POOL, || {
+            let processor = Phi3VisionProcessor::with_config(4);
+            // 672x378 pads to 672x672: 147 white rows above and 147 below.
+            let rows = RgbImage::from_raw(672, 378, lcg_bytes(672 * 378 * 3, 7)).expect("672x378");
+            let mut expected = RgbImage::from_pixel(672, 672, Rgb([255, 255, 255]));
+            image::imageops::replace(&mut expected, &rows, 0, 147);
+            let class = buffer_pool::allocation_capacity(expected.as_raw().len());
+            for round in 0..2 {
+                let canvas = processor.padding_336(rows.clone());
+                assert!(canvas == expected, "round {round}: pixels differ");
+                assert_eq!(
+                    POOL.held(),
+                    0,
+                    "round {round}: the canvas is out of the pool"
+                );
+                buffer_pool::recycle(canvas.into_raw());
+                assert_eq!(
+                    POOL.held(),
+                    class,
+                    "round {round}: the canvas is idle in the pool"
+                );
+            }
+            // On the caller's thread every band of the resize takes and returns its buffer here,
+            // so what the pool holds does not depend on how the resize is split across threads.
+            for (width, height) in [(1920, 1080), (1080, 1920)] {
+                let image = create_test_image(width, height, Rgb([90, 120, 150]));
+                on_caller(|| processor.preprocess(&[&image])).expect("a photo");
+                let held = POOL.held();
+                assert!(
+                    held > class,
+                    "{width}x{height}: the request returned the canvas and the resized image"
+                );
+                on_caller(|| processor.preprocess(&[&image])).expect("a photo again");
+                assert_eq!(
+                    POOL.held(),
+                    held,
+                    "{width}x{height}: a second request takes and returns the same buffers"
+                );
+            }
+        });
     }
 }

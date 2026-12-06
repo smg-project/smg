@@ -4,26 +4,25 @@
 //! the vLLM engine, TensorRT-LLM engine, MLX engine, TokenSpeed scheduler,
 //! and SGLang scheduler backends.
 
-pub mod common_proto {
-    #![allow(
-        clippy::all,
-        clippy::absolute_paths,
-        clippy::trivially_copy_pass_by_ref,
-        unused_qualifications
-    )]
-    tonic::include_proto!("smg.grpc.common");
-}
+/// The messages every engine's service shares (`common.proto`). The worker
+/// crate generates them; this is its module, at the path it had here.
+pub use smg_worker::common_proto;
 pub mod abort_on_drop;
 pub mod channel;
 pub mod codec;
 pub mod constraint_failure;
+pub mod engine_labels;
 pub mod engine_load;
+#[cfg(feature = "engine-port")]
+pub mod engine_port;
 mod framed;
 pub mod media_fault;
+pub mod media_hints;
 pub mod media_identity;
 pub mod mlx_engine;
 pub mod request_deadline;
 mod request_fields;
+pub mod sglang_managed;
 pub mod sglang_scheduler;
 pub mod tokenizer_bundle;
 pub mod tokenspeed_encoder;
@@ -36,16 +35,19 @@ use std::sync::Arc;
 
 pub use abort_on_drop::{AbortOnDropClient, AbortOnDropStream};
 pub use channel::{
-    connect_channel, connect_channel_with_timeout, is_transport_failure, normalize_grpc_endpoint,
-    Channel, DEFAULT_CONNECT_TIMEOUT,
+    connect_channel, connect_channel_with_timeout, dial_failure_without_peer,
+    is_keep_alive_timeout, is_transport_failure, keep_alive_timeout_status,
+    normalize_grpc_endpoint, Channel, DEFAULT_CONNECT_TIMEOUT,
 };
 pub use constraint_failure::{
-    constraint_failed_status, is_constraint_failure, CONSTRAINT_FAILED_METADATA_KEY,
+    constraint_failed_status, constraint_refused_status, is_constraint_failure,
+    is_constraint_refusal, CONSTRAINT_FAILED_METADATA_KEY, CONSTRAINT_REFUSED_METADATA_KEY,
 };
 /// The HTTP/2 layer under the channels, re-exported for callers that build
 /// or classify the transport faults [`is_transport_failure`] recognises.
 pub use h2;
 pub use media_fault::{media_code, stamp_media_code, WorkerMediaFault, MEDIA_CODE_METADATA_KEY};
+pub use media_hints::MediaItemHints;
 pub use mlx_engine::{proto as mlx_proto, MlxEngineClient};
 pub use request_deadline::{is_request_timeout, RequestDeadline};
 pub use request_fields::{FormatSetAside, OutputConstraint};
@@ -317,12 +319,12 @@ pub type BoxedTraceInjector = Arc<dyn TraceInjector>;
 /// decoder builds each message once on the heap and every layer above it
 /// moves a pointer. The generated client's call yields the message by value,
 /// which the first reader copied into a box and each reader after it moved
-/// whole; the path, the method extension and the codec are the generated
-/// call's own.
+/// whole; the path and the codec are the generated call's own. The method
+/// extension that call sets on a request is left out: no layer of this
+/// client reads it, and setting it allocates on every request.
 pub(crate) async fn boxed_generate<Req, Resp>(
     grpc: &mut tonic::client::Grpc<Channel>,
-    mut request: tonic::Request<Req>,
-    service: &'static str,
+    request: tonic::Request<Req>,
     path: &'static str,
 ) -> Result<tonic::Streaming<Box<Resp>>, tonic::Status>
 where
@@ -332,9 +334,6 @@ where
     grpc.ready()
         .await
         .map_err(|e| tonic::Status::unknown(format!("Service was not ready: {e}")))?;
-    request
-        .extensions_mut()
-        .insert(tonic::GrpcMethod::new(service, "Generate"));
     let codec = codec::SizedProstCodec::<Req, Box<Resp>>::default();
     let response = grpc
         .server_streaming(request, PathAndQuery::from_static(path), codec)
@@ -385,6 +384,16 @@ pub(crate) const fn service_name_eq(a: &str, b: &str) -> bool {
 /// specific RPCs (`abort_request`, `embed`, etc.) below.
 macro_rules! impl_engine_client_basics {
     ($proto:ident, $proto_client:path, $display_name:literal, $service:literal, $generated_service:expr) => {
+        $crate::impl_engine_client_basics!(
+            $proto,
+            $proto_client,
+            $display_name,
+            $service,
+            $generated_service,
+            None::<usize>
+        );
+    };
+    ($proto:ident, $proto_client:path, $display_name:literal, $service:literal, $generated_service:expr, $receive_limit:expr) => {
         /// Create a new client and connect to the backend.
         pub async fn connect(
             endpoint: &str,
@@ -452,6 +461,9 @@ macro_rules! impl_engine_client_basics {
         ) -> impl std::future::Future<Output = Result<AbortOnDropStream, tonic::Status>> + '_ {
             let request_id = req.request_id.clone();
             let mut grpc = tonic::client::Grpc::new(self.channel.clone());
+            if let Some(limit) = $receive_limit {
+                grpc = grpc.max_decoding_message_size(limit);
+            }
             let mut request = tonic::Request::new(req);
             async move {
                 // W3C trace context into the gRPC metadata for distributed tracing,
@@ -464,14 +476,11 @@ macro_rules! impl_engine_client_basics {
                     $crate::service_name_eq($service, $generated_service),
                     "the generate path's service name is not the generated service's name"
                 );
-                let stream =
-                    $crate::boxed_generate::<$proto::GenerateRequest, $proto::GenerateResponse>(
-                        &mut grpc,
-                        request,
-                        $service,
-                        concat!("/", $service, "/Generate"),
-                    )
-                    .await?;
+                let stream = $crate::boxed_generate::<
+                    $proto::GenerateRequest,
+                    $proto::GenerateResponse,
+                >(&mut grpc, request, concat!("/", $service, "/Generate"))
+                .await?;
                 Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
             }
         }
@@ -578,11 +587,23 @@ macro_rules! impl_embed {
 }
 pub(crate) use impl_embed;
 
+/// A polled answer's named values as its wire states them: the whole list,
+/// each entry by the worker crate's one read of an entry. The load monitor
+/// holds the list to the report's bounds and counts what leaves it, as it
+/// does the list of a poll over HTTP, so nothing is dropped here unseen.
+pub(crate) fn stated_values(
+    values: &[common_proto::NamedValue],
+) -> Vec<openai_protocol::worker::NamedValue> {
+    values.iter().map(Into::into).collect()
+}
+
 /// The load conversions of a wire whose `SchedulerLoad` carries a rank's poll
 /// figures alone: field for field, the measured input capacity where the
-/// servicer reports one, every other canonical field absent.
+/// servicer reports one, every other canonical field absent. A wire whose
+/// message has the named values passes the list's field, and the snapshot
+/// takes the list as the answer states it ([`stated_values`]).
 macro_rules! impl_rank_load_conversions {
-    ($proto:ident) => {
+    ($proto:ident $(, $values:ident)?) => {
         impl From<$proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapshot {
             fn from(load: $proto::SchedulerLoad) -> Self {
                 Self {
@@ -599,6 +620,7 @@ macro_rules! impl_rank_load_conversions {
                     cache_hit_rate: load.cache_hit_rate,
                     utilization: load.utilization,
                     max_running_requests: load.max_running_requests,
+                    $(values: $crate::stated_values(&load.$values),)?
                     ..Default::default()
                 }
             }
@@ -619,3 +641,13 @@ macro_rules! impl_rank_load_conversions {
     };
 }
 pub(crate) use impl_rank_load_conversions;
+
+/// Native SGLang encoder control protocol, without tensor payload adaptation.
+#[expect(
+    clippy::allow_attributes,
+    reason = "the generator decides which lints fire, so these allows cannot be expects"
+)]
+pub mod sglang_encoder_proto {
+    #![allow(clippy::all, clippy::absolute_paths, unused_qualifications)]
+    tonic::include_proto!("sglang.grpc.encoder");
+}

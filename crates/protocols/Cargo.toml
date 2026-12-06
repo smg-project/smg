@@ -15,12 +15,14 @@ categories = ["api-bindings", "data-structures"]
 
 [features]
 default = []
-axum = ["dep:axum", "axum/multipart", "smg-worker/axum"]
+axum = ["dep:axum", "dep:flate2", "dep:http-body", "axum/multipart", "smg-worker/axum", "tokio/rt", "tokio/sync"]
 
 [dependencies]
 axum = { workspace = true, optional = true }
 bytes.workspace = true
 chrono.workspace = true
+flate2 = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
 indexmap = { version = "2", features = ["serde"] }
 rand.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }

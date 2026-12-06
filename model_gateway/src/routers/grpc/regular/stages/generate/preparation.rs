@@ -5,18 +5,18 @@ use std::sync::Arc;
 use axum::response::Response;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{common::InputIds, generate::GenerateRequest};
-use tracing::error;
+use tracing::{error, warn};
 
-use crate::{
-    routers::{
-        error,
-        grpc::{
-            context::{PreparationOutput, RequestContext},
-            regular::stages::token_ids::{reject_unknown_token_id, reported_embedding_rows},
-            utils,
+use crate::routers::{
+    common::snapshot::WorkerRegistry,
+    error,
+    grpc::{
+        context::{PreparationOutput, RequestContext},
+        regular::stages::token_ids::{
+            reject_unknown_token_id, reported_embedding_rows, validate_stop_token_ids,
         },
+        utils::{self, PromptError},
     },
-    worker::WorkerRegistry,
 };
 
 /// Generate preparation stage
@@ -64,6 +64,15 @@ impl GeneratePreparationStage {
 
         // Resolve tokenizer from registry (cached for reuse in response processing)
         let tokenizer = utils::resolve_tokenizer(ctx, FUNCTION).map_err(|e| *e)?;
+        validate_stop_token_ids(
+            request
+                .sampling_params
+                .as_ref()
+                .and_then(|params| params.stop_token_ids.as_deref()),
+            tokenizer.as_ref(),
+            || reported_embedding_rows(&ctx.components.worker_registry, &ctx.input.model_id),
+        )
+        .map_err(|e| error::bad_request("stop_token_ids_invalid_id", e))?;
 
         let (original_text, token_ids) = match self
             .resolve_generate_input(
@@ -75,9 +84,22 @@ impl GeneratePreparationStage {
             .await
         {
             Ok(res) => res,
-            Err(msg) => {
-                error!(function = FUNCTION, error = %msg, "Failed to resolve generate input");
-                return Err(error::bad_request("resolve_input_failed", msg));
+            Err(e) => {
+                // As in the chat preparation: one WARN and the mark only for
+                // a refusal typed as the request's own; a text the tokenizer
+                // could not encode keeps ERROR and stays unmarked.
+                let refused = e.is_refusal();
+                if refused {
+                    warn!(function = FUNCTION, error = %e, "Failed to resolve generate input");
+                } else {
+                    error!(function = FUNCTION, error = %e, "Failed to resolve generate input");
+                }
+                let answer = error::bad_request("resolve_input_failed", String::from(e));
+                return Err(if refused {
+                    utils::reported(answer)
+                } else {
+                    answer
+                });
             }
         };
 
@@ -109,7 +131,7 @@ impl GeneratePreparationStage {
         tokenizer: &Arc<dyn Tokenizer>,
         worker_registry: &WorkerRegistry,
         model_id: &str,
-    ) -> Result<(Option<String>, Vec<u32>), String> {
+    ) -> Result<(Option<String>, Vec<u32>), PromptError> {
         // The engine's order: the ids before the text, so a body that carries
         // both is served from the ids as the engine serves it (the text rode
         // along for the client's own reading); a text-first read dropped the
@@ -121,15 +143,18 @@ impl GeneratePreparationStage {
                         .iter()
                         .map(|&id| u32::try_from(id))
                         .collect::<Result<Vec<u32>, _>>()
-                        .map_err(|_| "input_ids must be non-negative".to_string())?;
+                        .map_err(|_| {
+                            PromptError::Refused("input_ids must be non-negative".to_string())
+                        })?;
                     reject_unknown_token_id(tokenizer.as_ref(), &converted, "input_ids", || {
                         reported_embedding_rows(worker_registry, model_id)
-                    })?;
+                    })
+                    .map_err(PromptError::Refused)?;
                     Ok((None, converted))
                 }
-                InputIds::Batch(_) => {
-                    Err("Batch input_ids are not supported over gRPC generate yet".to_string())
-                }
+                InputIds::Batch(_) => Err(PromptError::Refused(
+                    "Batch input_ids are not supported over gRPC generate yet".to_string(),
+                )),
             };
         }
 
@@ -137,10 +162,13 @@ impl GeneratePreparationStage {
             return self
                 .tokenize_single_text(tokenizer, text)
                 .await
-                .map(|(original, ids)| (Some(original), ids));
+                .map(|(original, ids)| (Some(original), ids))
+                .map_err(PromptError::Failed);
         }
 
-        Err("Either `text` or `input_ids` must be provided".to_string())
+        Err(PromptError::Refused(
+            "Either `text` or `input_ids` must be provided".to_string(),
+        ))
     }
 
     async fn tokenize_single_text(
@@ -148,10 +176,13 @@ impl GeneratePreparationStage {
         tokenizer: &Arc<dyn Tokenizer>,
         text: &str,
     ) -> Result<(String, Vec<u32>), String> {
+        // The original this returns is the one copy made of the text: an
+        // encode that goes to the blocking pool is lent it.
+        let mut original = text.to_string();
         // Don't add special tokens - raw text generation uses text as-is
-        let encoding = utils::encode_blocking(tokenizer.clone(), text, false)
+        let encoding = utils::encode_blocking(tokenizer.clone(), &mut original, false)
             .await
             .map_err(|e| format!("Tokenization failed: {e}"))?;
-        Ok((text.to_string(), encoding.into_token_ids()))
+        Ok((original, encoding.into_token_ids()))
     }
 }

@@ -1,3 +1,4 @@
+mod built;
 mod segment;
 mod structural;
 
@@ -988,6 +989,41 @@ fn the_loader_reads_a_named_template_list_and_a_template_file_stands_alone() {
     );
 }
 
+/// The order of a request's media follows the template the request renders
+/// through, and a declared tools list picks the `tool_use` template of a
+/// named pair also where it holds no tool. The `default` template here has
+/// a branch for the `developer` role and the `tool_use` one has none, so
+/// only a request that declares a list has its developer message merged to
+/// the front.
+#[test]
+fn a_declared_empty_tools_list_orders_the_media_by_the_tool_use_template() {
+    let temp = TempDir::new().unwrap();
+    let tokenizer_path = temp.path().join("tokenizer.json");
+    fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+    let tool_use = "{% for message in messages %}{{ message['content'] }}{% endfor %}";
+    let default = "{% for message in messages %}{% if message['role'] == 'developer' %}<dev>\
+                   {% endif %}{{ message['content'] }}{% endfor %}";
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"chat_template": [
+            {"name": "default", "template": default},
+            {"name": "tool_use", "template": tool_use}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+
+    let roles = ["user", "developer"];
+    assert_eq!(tokenizer.rendered_message_order(&roles, None), None);
+    for declared in [0, 1] {
+        assert_eq!(
+            tokenizer.rendered_message_order(&roles, Some(declared)),
+            Some(vec![1, 0])
+        );
+    }
+}
+
 /// A multimodal checkpoint may ship the processor's legacy
 /// `chat_template.json` beside the tokenizer's template, and the two can
 /// differ: the engine's server renders a request without tools through
@@ -1273,4 +1309,123 @@ fn an_owned_render_of_a_string_format_template_leaves_the_strings_alone() {
         .unwrap();
     assert_eq!(owned.text, borrowed.text, "the same prompt either way");
     assert_eq!(borrowed.text, "system:Be brief.\nuser:Hi\n");
+}
+
+#[test]
+fn an_id_asks_the_model_itself_and_the_set_remembers_a_token() {
+    // The model's own lookup answers for an id, and the set remembers the
+    // ids it answered for with a token: a second pass asks only for the ids
+    // the set does not hold. So the gap of a word vocabulary reads as no
+    // token, and both ids of a text a list holds twice read as tokens,
+    // though a map of that list keeps one of them alone. Built in memory,
+    // the load read no largest id and the set ends with the word of 64 ids
+    // that holds the count of tokens: `far` (200) of the word vocabulary
+    // lies past it and asks every time.
+    use super::model_lookups;
+    let word = serde_json::json!({
+        "type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0, "x": 1, "far": 200}
+    });
+    let list = serde_json::json!({
+        "type": "Unigram", "unk_id": 0,
+        "vocab": [["[UNK]", 0.0], ["x", -1.0], ["x", -2.0], ["far", -3.0]]
+    });
+    let models = [
+        ("a word vocabulary with a gap", word),
+        ("a list with one text twice", list),
+    ];
+    for (name, model) in models {
+        let definition = serde_json::json!({
+            "version": "1.0", "added_tokens": [], "model": model, "decoder": {"type": "Fuse"}
+        });
+        let native =
+            tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+        let wrapped = HuggingFaceTokenizer::from_tokenizer(native.clone());
+        let model = native.get_model();
+        // The tokens of either model under 64: the one word of its set.
+        let remembered = (0..64u32)
+            .filter(|&id| tokenizers::Model::id_to_token(model, id).is_some())
+            .count() as u64;
+        assert!(wrapped.dense_end().is_none(), "{name}: no largest id read");
+        for (pass, asks) in [(1, 256), (2, 256 - remembered)] {
+            let before = model_lookups();
+            for id in 0..256u32 {
+                let answered = tokenizers::Model::id_to_token(model, id).is_some();
+                assert_eq!(
+                    !wrapped.model_has_no_token(id),
+                    answered,
+                    "{name} id={id} pass={pass}"
+                );
+            }
+            assert_eq!(
+                model_lookups() - before,
+                asks,
+                "{name} pass={pass}: the lookups of the model"
+            );
+        }
+    }
+}
+
+#[test]
+fn ids_read_at_the_load_ask_the_model_only_across_a_gap() {
+    // A byte-pair model behind a bare `ByteFallback` decoder, loaded from a
+    // file: no table reads it, and the load read its largest id. Where the
+    // ids have no gap a compare answers and the model is asked nothing; two
+    // texts on one id hide a gap from it, and the hidden id (2) reads as a
+    // token. Across a gap a set up to the largest id remembers the tokens:
+    // each id asks the model once, an id without a token every time. Where
+    // the largest id lies more than 64 ids a token up there is no set, and
+    // every id asks every time. Those answers are the model's own.
+    use super::model_lookups;
+    // Each vocabulary, the end of its ids where a compare answers, and the
+    // lookups of a first and a second pass over 64 ids and one far past.
+    let vocabularies = [
+        ("no gap", json!({"a": 0, "b": 1, "c": 2}), Some(3), [0, 0]),
+        (
+            "a hidden gap",
+            json!({"a": 0, "b": 1, "twin": 1, "c": 3}),
+            Some(4),
+            [0, 0],
+        ),
+        ("a gap", json!({"a": 0, "b": 1, "far": 20}), None, [65, 62]),
+        (
+            "a gap too wide for a set",
+            json!({"a": 0, "b": 1, "far": 5_000}),
+            None,
+            [65, 65],
+        ),
+    ];
+    for (name, vocab, end, asks) in vocabularies {
+        let definition = json!({
+            "version": "1.0", "added_tokens": [],
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "decoder": {"type": "ByteFallback"}
+        });
+        let definition = serde_json::to_vec(&definition).unwrap();
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("tokenizer.json");
+        fs::write(&path, &definition).unwrap();
+        let wrapped = HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+        let native = tokenizers::Tokenizer::from_bytes(definition).unwrap();
+        let model = native.get_model();
+        assert_eq!(wrapped.dense_end(), end, "{name}: the end of the ids");
+        for (pass, asks) in (1..).zip(asks) {
+            let before = model_lookups();
+            for id in (0..64u32).chain([5_000]) {
+                let token = match end {
+                    Some(end) => id < end,
+                    None => tokenizers::Model::id_to_token(model, id).is_some(),
+                };
+                assert_eq!(
+                    !wrapped.model_has_no_token(id),
+                    token,
+                    "{name} id={id} pass={pass}"
+                );
+            }
+            assert_eq!(
+                model_lookups() - before,
+                asks,
+                "{name} pass={pass}: the lookups of the model"
+            );
+        }
+    }
 }

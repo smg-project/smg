@@ -21,18 +21,20 @@ use crate::{
     word_cache::{token_of, Listing},
 };
 
-/// What an id contributes to a decode.
+/// What an id contributes to a decode. The two kinds a decode always reads
+/// stand ahead of the two it can skip: the skip test a window step asks of
+/// every id is then one compare of the kind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Piece {
-    /// Not in the vocabulary: the decode skips it.
-    Absent,
     /// A piece of text (its bytes in the table).
     Text,
+    /// A `<0xHH>` token: one byte of a byte run.
+    Byte(u8),
     /// A special added token: text when kept, nothing when
     /// `skip_special_tokens` strips it.
     Special,
-    /// A `<0xHH>` token: one byte of a byte run.
-    Byte(u8),
+    /// Not in the vocabulary: the decode skips it.
+    Absent,
 }
 
 /// Per-id text and kind for a vocabulary whose decoder chain is the one this
@@ -40,7 +42,7 @@ enum Piece {
 pub(crate) struct PieceTable {
     /// `offsets[id]..offsets[id + 1]` indexes `text` for token `id`.
     offsets: Vec<usize>,
-    text: Vec<u8>,
+    text: String,
     piece: Vec<Piece>,
     /// The chain ends in `Strip(" ", 1, 0)`: one leading space of the whole
     /// text goes.
@@ -92,7 +94,7 @@ impl PieceTable {
         let ids = max_id as usize + 1;
         let mut offsets = Vec::with_capacity(ids + 1);
         offsets.push(0);
-        let mut text = Vec::with_capacity(ids * 4);
+        let mut text = String::with_capacity(ids * 4);
         let mut piece = Vec::with_capacity(ids);
         for id in 0..=max_id {
             let kind = match token_of(tokenizer, listing, id) {
@@ -101,13 +103,11 @@ impl PieceTable {
                     Some(byte) => Piece::Byte(byte),
                     None => {
                         for ch in token.chars() {
-                            let ch = if replaces_marker && ch == WORD_MARKER {
+                            text.push(if replaces_marker && ch == WORD_MARKER {
                                 ' '
                             } else {
                                 ch
-                            };
-                            let mut buf = [0u8; 4];
-                            text.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            });
                         }
                         if added.is_special_token(&token) {
                             Piece::Special
@@ -138,31 +138,48 @@ impl PieceTable {
 
     fn text_of(&self, id: TokenIdType) -> &str {
         let index = id as usize;
-        // The table holds what `encode_utf8` wrote: valid UTF-8 per piece.
-        std::str::from_utf8(&self.text[self.offsets[index]..self.offsets[index + 1]])
+        // The offsets are the ends of whole pieces: a slice of the text
+        // checks its two boundaries, where a conversion reads every byte.
+        self.text
+            .get(self.offsets[index]..self.offsets[index + 1])
             .unwrap_or_default()
     }
 
     /// The text of `ids` as the vocabulary's decoder chain renders it.
     pub(crate) fn render(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> String {
         let mut out = String::with_capacity(ids.len() * 4);
-        let mut run: Vec<u8> = Vec::new();
+        self.render_into(ids, skip_special_tokens, &mut out, &mut Vec::new());
+        out
+    }
+
+    /// [`Self::render`] appended to `out`, with `run` (left empty) holding
+    /// the bytes of a byte run until it closes: a decode step renders into
+    /// buffers its thread keeps.
+    pub(crate) fn render_into(
+        &self,
+        ids: &[TokenIdType],
+        skip_special_tokens: bool,
+        out: &mut String,
+        run: &mut Vec<u8>,
+    ) {
+        let start = out.len();
         for &id in ids {
             match self.piece(id) {
                 Piece::Absent => {}
                 Piece::Special if skip_special_tokens => {}
                 Piece::Byte(byte) => run.push(byte),
                 Piece::Text | Piece::Special => {
-                    close_run(&mut out, &mut run);
+                    if !run.is_empty() {
+                        close_run(out, run);
+                    }
                     out.push_str(self.text_of(id));
                 }
             }
         }
-        close_run(&mut out, &mut run);
-        if self.strips_leading_space && out.starts_with(' ') {
-            out.remove(0);
+        close_run(out, run);
+        if self.strips_leading_space && out[start..].starts_with(' ') {
+            out.remove(start);
         }
-        out
     }
 
     /// `text`, a piece's, as the window's first piece renders it: without its
@@ -188,6 +205,30 @@ impl PieceTable {
         }
         let text = self.text_of(id);
         (!text.is_empty() && !text.ends_with('\u{FFFD}')).then_some(text)
+    }
+
+    /// Whether [`Self::render`] reads nothing for `id`, wherever it stands
+    /// among the ids: a special token the decode strips under
+    /// `skip_special_tokens`, or an id the vocabulary has no token for.
+    pub(crate) fn skips(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        match self.piece(id) {
+            Piece::Absent => true,
+            Piece::Special => skip_special_tokens,
+            Piece::Text | Piece::Byte(_) => false,
+        }
+    }
+
+    /// Whether the text [`Self::render`] gives ends in a replacement
+    /// character whenever `id` is the last of the ids: a piece of text (or a
+    /// kept special token) whose own text ends in one. A byte token answers
+    /// no: what its run renders depends on the run.
+    pub(crate) fn ends_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        match self.piece(id) {
+            Piece::Text => {}
+            Piece::Special if !skip_special_tokens => {}
+            Piece::Absent | Piece::Special | Piece::Byte(_) => return false,
+        }
+        self.text_of(id).ends_with('\u{FFFD}')
     }
 }
 

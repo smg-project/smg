@@ -18,11 +18,11 @@ use openai_protocol::{
     generate::{GenerateRequest, GenerateResponse},
     messages::{CreateMessageRequest, Message},
     profile::ProviderProfile,
-    responses::ResponsesRequest,
     transcription::{AudioFile, TranscriptionRequest},
 };
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use smg_grpc_client::RequestDeadline;
+use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, error};
 
@@ -31,7 +31,8 @@ use super::{
     common::{
         response_formatting::TokenCounts,
         stages::{
-            encode::EncodeDispatchPlan,
+            cache_partition::CachePartitionDemand,
+            encode::{EncodeDispatchPlan, PreparedInputPlan},
             helpers::{IdStamp, SamplingBaseline, SamplingDefaultsMask, ToolConstraintStamp},
             pd_protocol::{EncodeHandoff, PdProtocol},
             request_execution::EncodeWatch,
@@ -55,18 +56,21 @@ use super::{
 };
 use crate::{
     config::ParserChoice,
-    middleware::TenantRequestMeta,
+    middleware::{RequestStarted, TenantRequestMeta},
     observability::{cache_trace, metrics::Metrics},
     policies::CacheNamespace,
     routers::{
         common::{
-            attempt_ledger::AttemptLedger, pd_admission::PdAdmissionGuard,
-            prefill_admission::PrefillLoadGuard, sse::SseSender,
+            attempt_ledger::AttemptLedger,
+            pd_admission::PdAdmissionGuard,
+            placement::{Placed, RequestEnd, SharedEnd},
+            prefill_admission::{PrefillAhead, PrefillLoadGuard},
+            snapshot::WorkerRegistry,
+            sse::SseSender,
         },
         error::internal_error,
         grpc::regular::symphony::{template::Templates, PreparedConstraint},
     },
-    worker::{RuntimeType, Worker, WorkerLoadGuard, WorkerRegistry},
     workflow::TokenizerLoadFailures,
 };
 
@@ -103,7 +107,6 @@ pub(crate) enum RequestType {
     Chat(Arc<ChatCompletionRequest>),
     Generate(Arc<GenerateRequest>),
     Completion(Arc<CompletionRequest>),
-    Responses(Arc<ResponsesRequest>),
     Embedding(Arc<EmbeddingRequest>),
     Classify(Arc<ClassifyRequest>),
     Decisions(Arc<DecisionsRequest>),
@@ -122,6 +125,15 @@ fn openai_response_model(model: &str, adapter: Option<&str>) -> String {
 }
 
 impl RequestType {
+    /// Whether the request can run on SGLang alone over gRPC: selected-token
+    /// scoring (`Decisions`), and a LoRA adapter, which only SGLang selects.
+    /// Worker selection pins such a request to that runtime, and preparation
+    /// keeps its media hints with the router, as SGLang's wire has no field
+    /// for them.
+    pub(crate) fn pins_sglang(&self) -> bool {
+        matches!(self, Self::Decisions(_)) || self.lora_adapter().is_some()
+    }
+
     /// Adapter selection forwarded by the SGLang gRPC request builders.
     pub fn lora_adapter(&self) -> Option<&str> {
         match self {
@@ -148,7 +160,6 @@ impl RequestType {
             Self::Chat(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Generate(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Completion(request) => replace(&mut Arc::make_mut(request).model, model_id),
-            Self::Responses(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Embedding(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Classify(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Decisions(request) => replace(&mut Arc::make_mut(request).model, model_id),
@@ -182,7 +193,7 @@ impl RequestType {
             Self::Embedding(r) => r.rid.as_deref(),
             Self::Classify(r) => r.rid.as_deref(),
             Self::Messages(r) => r.rid.as_deref(),
-            Self::Responses(_) | Self::Decisions(_) | Self::Transcription { .. } => None,
+            Self::Decisions(_) | Self::Transcription { .. } => None,
         }
     }
 }
@@ -193,7 +204,6 @@ impl std::fmt::Display for RequestType {
             Self::Chat(_) => write!(f, "Chat"),
             Self::Generate(_) => write!(f, "Generate"),
             Self::Completion(_) => write!(f, "Completion"),
-            Self::Responses(_) => write!(f, "Responses"),
             Self::Embedding(_) => write!(f, "Embedding"),
             Self::Classify(_) => write!(f, "Classify"),
             Self::Decisions(_) => write!(f, "Decisions"),
@@ -278,9 +288,8 @@ pub(crate) struct ProcessingState {
     pub provider: Option<ProviderProfile>,
     /// The table's replay of the rendered prompt, as preparation read it for the forced call's
     /// tag (`reading::prepare`): request building's reasoning decision takes it in place of a
-    /// second replay of the same prompt (`reading::reasoning_decision`). `None` when preparation
-    /// did not replay (the request's thinking switch armed the reasoning, or the endpoint's
-    /// preparation reads no prompt); a decision then replays itself.
+    /// second replay of the same prompt (`reading::reasoning_decision`). `None` where the
+    /// endpoint's preparation reads no prompt; a decision then replays itself.
     pub prompt_thought: Option<PromptReplay>,
     /// The table decision for the request's model under its parser (`regular::symphony::reading`:
     /// the table that reads the response, or why the legacy parsers do), as the chat and Messages
@@ -331,6 +340,11 @@ pub(crate) struct ProcessingState {
     /// selection and the retry pin read it.
     pub media_refs_pipeline: PipelinePin,
 
+    /// With forwarded references: they carry per-item hints, so only a
+    /// worker that applies them may take the plan. Set in preparation with
+    /// `multimodal_refs`; worker selection and the retry pin read it.
+    pub media_refs_hints: bool,
+
     /// `Some` iff the request is multimodal EPD and worker selection produced
     /// encode assignments: the encode stage's plan, by handoff. Request building
     /// injects a rendezvous plan's bootstrap info and drops the prefill pixels;
@@ -361,26 +375,35 @@ pub(crate) struct ProcessingState {
     pub clients: Option<ClientSelection>,
 
     /// Prefill admission slot, taken during PD/EPD worker selection and
-    /// handed to the dispatch that runs the Prefill side.
-    pub pd_prefill_guard: Option<PrefillLoadGuard>,
+    /// handed to the dispatch that runs the Prefill side, which says the
+    /// prefill's send.
+    pub pd_prefill_guard: Option<PrefillAhead>,
 
     // Response processing state seeded during ingress (stop decoder, router
     // stop obligations, derived skip_special_tokens).
     pub response: ResponseState,
 }
 
-/// Worker-selection inputs that outlive the parsed request. The prompt's
-/// token ids are not kept: a retry reads them off the retained plan
+/// Worker-selection inputs that outlive the parsed request, and the media's
+/// answer a pair's dispatch reads for its decode side
+/// (`language_model_reads_grids`). The prompt's token ids are not kept: a
+/// retry reads them off the retained plan
 /// ([`ExecutionPlan::routing_token_ids`]).
-#[derive(Default)]
 pub(crate) struct RoutingSnapshot {
     /// Exact context checks retained for initial selection and retries.
     pub context_requirements: super::common::stages::ContextRequirements,
     /// Captured when the prompt has no token ids, or when a configured policy
     /// reads request text next to them.
     pub routing_text: Option<String>,
-    /// rid-derived sticky key, derived once at first selection.
-    pub rid_key: Option<String>,
+    /// Image markers for the classic Prefill token tree, retained on retry.
+    pub prefill_image_prefix: Option<crate::policies::PrefillImagePrefix>,
+    /// The body's `rid`, kept at first selection where a retry reads it: the
+    /// sticky key derives from it again. It stands in the derived key's
+    /// place, so the dispatch context keeps its size class. A pair's stage
+    /// of a gateway that runs an engine keeps it too where no key derives
+    /// from it, for the call of a decode asked again behind its prefill: a
+    /// pair's retry drops that one, and neither of its calls states it.
+    pub rid: Option<String>,
     /// The request's cache namespace, derived once at first selection.
     pub cache_namespace: Option<CacheNamespace>,
     /// The request carries pixel media (an image or a video), noted at first
@@ -394,18 +417,40 @@ pub(crate) struct RoutingSnapshot {
     /// mode only), noted at first selection so a retry re-selects under the
     /// same demand.
     pub decode_needs_vision: bool,
+    /// The model's language model computes token positions from the grid
+    /// tensors, noted at first selection so a retry, a second ask for the
+    /// decode and the dispatch read the decode side's form under the same
+    /// answer: a language-model-only decode worker takes a request's decode
+    /// side stripped only when it is `false`. It is the spec's answer the
+    /// preprocessed media carries
+    /// (`MultimodalIntermediate::language_model_reads_grids`), or a
+    /// references plan's (`MediaPlan::language_model_reads_grids`) for a
+    /// single-sample request in prefill/decode mode; `true`, the answer that
+    /// keeps the refusal, for every other request. The snapshot has no
+    /// default: worker selection writes every field.
+    pub language_model_reads_grids: bool,
+    /// The cache partition fields the request carries. The first selection
+    /// writes it. A retry and `decode_again` use it to keep the workers that
+    /// apply the fields.
+    pub cache_partition: CachePartitionDemand,
 }
 
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
 
 impl WireConstraint {
-    fn of(workers: &WorkerSelection, requires_media_refs: bool, pipeline: PipelinePin) -> Self {
+    fn of(
+        workers: &WorkerSelection,
+        requires_media_refs: bool,
+        pipeline: PipelinePin,
+        hints: bool,
+    ) -> Self {
         match workers {
             WorkerSelection::Single { worker } => Self {
                 runtime: worker.metadata().spec.runtime_type,
                 connection: *worker.connection_mode(),
                 requires_media_refs,
                 pipeline,
+                hints,
             },
             // The prefill side builds the request, so its transport is the
             // plan's (a gRPC servicer, or a TokenSpeed engine's ZMQ wire).
@@ -418,6 +463,7 @@ impl WireConstraint {
                 connection: *prefill.connection_mode(),
                 requires_media_refs,
                 pipeline,
+                hints,
             },
         }
     }
@@ -458,6 +504,10 @@ pub(crate) struct DispatchContext {
     /// at the edge (see `helpers::request_wall_clock`).
     pub created: u64,
     pub headers: Option<HeaderMap>,
+    /// The request's caller, as its route's meta names it, moved here at
+    /// the build: a retry's selection states it to Grand Central again,
+    /// under the spec in force at that attempt.
+    pub caller: Option<TenantRequestMeta>,
     pub rate_limit_cell: Option<Arc<RateLimitCell>>,
     pub routing: RoutingSnapshot,
     pub wire: WireConstraint,
@@ -480,11 +530,13 @@ pub(crate) struct DispatchContext {
     /// text-only request, or a plan with nothing to encode.
     pub encode_watch: Option<EncodeWatch>,
     pub multimodal_inflight: Option<InflightPermit>,
+    /// Set for each attempt before it dispatches. Response processing is
+    /// its last reader and takes it.
     pub dispatch: Option<DispatchMetadata>,
     pub load_guards: Option<LoadGuards>,
-    /// Prefill admission slot for the next PD/EPD dispatch; a retry's
-    /// reselection refills it.
-    pub pd_prefill_guard: Option<PrefillLoadGuard>,
+    /// Prefill admission slot for the next PD/EPD dispatch, held ahead of
+    /// the prefill's send; a retry's reselection refills it.
+    pub pd_prefill_guard: Option<PrefillAhead>,
     pub response: ResponseState,
 }
 
@@ -608,6 +660,8 @@ pub(crate) struct AttemptStamp {
 /// Not `#[derive(Debug)]`: `EncodeDispatchPlan` transitively holds
 /// non-`Debug` raw proto payloads (`TokenSpeedMultimodalItem`).
 pub(crate) enum EncodeOutputs {
+    /// SGLang references and binding budget; E/P/D start together at execution.
+    PreparedInput(Box<PreparedInputPlan>),
     /// Per-item bootstrap rendezvous info for the prefill request, plus the
     /// dispatch plan that fans out to the encode workers beside the
     /// prefill/decode pair. Owns the encode jobs' SHM/RDMA Drop guards:
@@ -756,19 +810,24 @@ impl ExecutionPlan {
         }
     }
 
-    /// Serialized wire size of the built request(s), for the release metric.
-    pub(crate) fn wire_len(&self) -> usize {
+    /// Serialized wire size of the built request(s), for the release metric:
+    /// each request's encoded length to the byte, at a count of its prompt
+    /// ids in place of prost's walk of them, which takes the ids out of the
+    /// request and puts them back.
+    pub(crate) fn wire_len(&mut self) -> usize {
         match self {
-            Self::Single(request) => request.wire_len(),
+            Self::Single(request) => request.counted_wire_len(),
             Self::PrefillDecode(request) | Self::EncodePrefillDecode { request } => {
-                request.wire_len()
+                request.counted_wire_len()
             }
-            Self::Batch { requests, .. } => {
-                requests.iter().map(ProtoGenerateRequest::wire_len).sum()
-            }
-            Self::EmbedBatch { requests, .. } => {
-                requests.iter().map(ProtoEmbedRequest::wire_len).sum()
-            }
+            Self::Batch { requests, .. } => requests
+                .iter_mut()
+                .map(ProtoGenerateRequest::counted_wire_len)
+                .sum(),
+            Self::EmbedBatch { requests, .. } => requests
+                .iter_mut()
+                .map(ProtoEmbedRequest::counted_wire_len)
+                .sum(),
         }
     }
 
@@ -882,14 +941,6 @@ pub(crate) enum PreparationOutput {
     /// The inputs of an embedding or classification request, one per input
     /// of the batch, in the request's order.
     Embedding { inputs: Vec<EmbeddingInput> },
-    Harmony {
-        token_ids: Vec<u32>,
-        selection_text: String,
-        tool_constraints: Option<(String, String)>,
-        /// Request with response_format cleared (when converted to structural tag)
-        modified_request: Option<Box<ChatCompletionRequest>>,
-        harmony_stop_ids: Vec<u32>,
-    },
 }
 
 /// One tokenized completion prompt.
@@ -917,8 +968,7 @@ impl PreparationOutput {
             Self::Chat { token_ids, .. }
             | Self::Messages { token_ids, .. }
             | Self::Transcription { token_ids, .. }
-            | Self::Generate { token_ids, .. }
-            | Self::Harmony { token_ids, .. } => token_ids,
+            | Self::Generate { token_ids, .. } => token_ids,
             Self::Completion { items, .. } => {
                 items.first().map_or(&[], |item| item.token_ids.as_slice())
             }
@@ -966,7 +1016,7 @@ impl PreparationOutput {
         }
     }
 
-    /// Text for worker routing: original_text for regular pipelines, selection_text for Harmony.
+    /// Text for worker routing: the request's original text.
     /// Chat/Messages borrow from processed_messages.text to avoid a redundant clone.
     pub fn routing_text(&self) -> Option<&str> {
         match self {
@@ -988,7 +1038,6 @@ impl PreparationOutput {
                 .or_else(|| items.first().map(|item| item.text.as_str())),
             Self::Embedding { inputs } => inputs.first().and_then(|input| input.text.as_deref()),
             Self::Generate { original_text, .. } => original_text.as_deref(),
-            Self::Harmony { selection_text, .. } => Some(selection_text),
         }
     }
 }
@@ -1001,15 +1050,22 @@ pub(crate) struct EncodeWorkerAssignment {
 
 /// Worker selection (Step 2)
 pub(crate) enum WorkerSelection {
-    Single {
-        worker: Arc<dyn Worker>,
-    },
+    /// The one worker of a single request, as its placement answered it: the
+    /// request's load guard is made from the answer ([`LoadGuards::new`]).
+    Single { worker: Placed },
     /// Disaggregated prefill/decode selection. EPD layers per-item encode
     /// assignments on top; plain PD leaves `encode_assignments` unset.
+    ///
+    /// The decode is kept as its placement answered it: its load guard is
+    /// made from the answer ([`LoadGuards::new`],
+    /// [`LoadGuards::behind_prefill`]). The prefill's load is a plain guard
+    /// of its worker, held where the Prefill admission took its slot. What
+    /// its answer owes its send goes with that load ([`PrefillAhead`]), and
+    /// the dispatch says the send where the prefill goes out.
     Disaggregated {
         encode_assignments: Option<Vec<EncodeWorkerAssignment>>,
         prefill: Arc<dyn Worker>,
-        decode: Arc<dyn Worker>,
+        decode: Placed,
         runtime_type: RuntimeType,
     },
 }
@@ -1082,20 +1138,121 @@ impl Drop for StreamSpan {
 }
 
 impl LoadGuards {
+    /// The guards of an attempt whose every side goes out with the dispatch
+    /// that follows: each is made from its placement's answer, which says
+    /// the dispatch where Grand Central placed the request.
+    // Always in line: on every request's path, and the call cost more than the body.
+    #[inline(always)]
     pub fn new(selection: &WorkerSelection, routing_key: Option<&str>) -> Self {
         match selection {
             WorkerSelection::Single { worker } => LoadGuards::Single {
-                _guard: WorkerLoadGuard::with_key(worker.clone(), routing_key),
+                _guard: worker.guard(routing_key),
             },
             WorkerSelection::Disaggregated { decode, .. } => LoadGuards::Disaggregated {
-                _decode: WorkerLoadGuard::with_key(decode.clone(), routing_key),
+                _decode: decode.guard(routing_key),
             },
         }
+    }
+
+    /// [`Self::scaled`] for a pair whose dispatch says the decode's send
+    /// apart from its guards' making: a pair Grand Central placed
+    /// ([`Placed::owed_behind_prefill`]) whose dispatch may refuse the
+    /// request, or wait for the prefill, ahead of that send. A classic
+    /// pair's takes [`Self::scaled`]. Each decode guard is made ahead of
+    /// its send ([`Placed::ahead`]): the decode is counted from here, once
+    /// for each of the `count` sub-requests, and the dispatch says the send
+    /// where the decode goes out ([`Self::map_decode`]: in
+    /// `execute_sequential_pd` for one request, in `execute_batch_dispatch`
+    /// for a batch).
+    pub fn behind_prefill(
+        selection: &WorkerSelection,
+        routing_key: Option<&str>,
+        count: usize,
+    ) -> Self {
+        let ahead = || match selection {
+            WorkerSelection::Disaggregated { decode, .. } => LoadGuards::Disaggregated {
+                _decode: decode.ahead(routing_key),
+            },
+            single @ WorkerSelection::Single { .. } => Self::new(single, routing_key),
+        };
+        if count <= 1 {
+            ahead()
+        } else {
+            Self::Batch {
+                _guards: (0..count).map(|_| ahead()).collect(),
+            }
+        }
+    }
+
+    /// Hands the decode's guard of a pair to `with` and keeps the guard it
+    /// answers in its place: for the decode asked again, which may move the
+    /// guard to another worker, and for the decode's send. The first decode
+    /// guard of a batch takes the call. Guards that hold no decode's are
+    /// left as they are.
+    pub(crate) fn map_decode(&mut self, with: impl FnOnce(WorkerLoadGuard) -> WorkerLoadGuard) {
+        let Some(held) = self.decode_guards() else {
+            return;
+        };
+        // The decode's guard is moved out for the call and back, where it
+        // stands: the placeholder counts nothing and allocates nothing.
+        let empty = Self::Batch {
+            _guards: Vec::new(),
+        };
+        *held = match std::mem::replace(held, empty) {
+            Self::Disaggregated { _decode } => Self::Disaggregated {
+                _decode: with(_decode),
+            },
+            other => other,
+        };
+    }
+
+    /// The guards that hold a pair's decode guard, under whatever rides
+    /// with them: the first of a batch.
+    fn decode_guards(&mut self) -> Option<&mut Self> {
+        match self {
+            Self::Disaggregated { .. } => Some(self),
+            Self::Batch { _guards } => _guards.iter_mut().find_map(Self::decode_guards),
+            Self::Admitted { _guards, .. } | Self::Traced { _guards, .. } => {
+                _guards.decode_guards()
+            }
+            Self::Single { .. } => None,
+        }
+    }
+
+    /// Whether an admission claim rides with these guards
+    /// ([`Self::admitted`]): the dispatch then holds its rooms at its
+    /// decode's gate.
+    pub(crate) fn claimed(&self) -> bool {
+        match self {
+            Self::Admitted { .. } => true,
+            Self::Traced { _guards, .. } => _guards.claimed(),
+            Self::Single { .. } | Self::Disaggregated { .. } | Self::Batch { .. } => false,
+        }
+    }
+
+    /// The decode moved to another worker behind its prefill: `claim` is
+    /// what that worker's gate seated for the dispatch, `None` where its
+    /// engine reports no window. It takes the place of the claim at the
+    /// first decode's gate, which is let go here.
+    pub(crate) fn claim_moved(&mut self, claim: Option<PdAdmissionGuard>) {
+        let guards = std::mem::replace(
+            self,
+            Self::Batch {
+                _guards: Vec::new(),
+            },
+        );
+        let guards = match guards {
+            Self::Admitted { _guards, .. } => *_guards,
+            guards => guards,
+        };
+        *self = Self::admitted(claim, guards);
     }
 
     /// Bind an admission claim to the dispatch's guards, so the rooms it
     /// reserved outlive nothing else. `None` (the engine reports no window)
     /// returns the guards untouched.
+    // Always in line: on every request's path, and the call cost more than the body.
+    #[inline(always)]
     pub fn admitted(admission: Option<PdAdmissionGuard>, guards: Self) -> Self {
         match admission {
             Some(admission) => Self::Admitted {
@@ -1124,6 +1281,35 @@ impl LoadGuards {
                     .map(|_| Self::new(selection, routing_key))
                     .collect(),
             }
+        }
+    }
+
+    /// The handle on the end of the single request these guards count
+    /// ([`RequestEnd::of`]), asked of its guard under whatever rides with
+    /// it. A batch's sub-requests are one placement: the first guard made
+    /// from its answer keeps Grand Central's side of it, and that guard
+    /// is asked. A pair's guards hand the empty handle here: its decode's
+    /// is asked apart ([`Self::decode_end`]).
+    pub(crate) fn end(&self) -> RequestEnd {
+        match self {
+            Self::Single { _guard } => RequestEnd::of(_guard),
+            Self::Batch { _guards } => _guards.first().map_or_else(RequestEnd::default, Self::end),
+            Self::Admitted { _guards, .. } | Self::Traced { _guards, .. } => _guards.end(),
+            Self::Disaggregated { .. } => RequestEnd::default(),
+        }
+    }
+
+    /// [`Self::end`] for a pair: the handle on the end of the decode these
+    /// guards count. The pair's prefill tells its own end through its load.
+    /// A single request's guards hand the empty handle here.
+    pub(crate) fn decode_end(&self) -> RequestEnd {
+        match self {
+            Self::Disaggregated { _decode } => RequestEnd::of(_decode),
+            Self::Batch { _guards } => _guards
+                .first()
+                .map_or_else(RequestEnd::default, Self::decode_end),
+            Self::Admitted { _guards, .. } | Self::Traced { _guards, .. } => _guards.decode_end(),
+            Self::Single { .. } => RequestEnd::default(),
         }
     }
 }
@@ -1161,13 +1347,13 @@ pub(crate) struct ResponseState {
     /// unchanged (completion, generate, decisions, embeddings, classify).
     pub engine_counts: Option<TokenCounts>,
 
-    /// Responses API iteration result (Harmony only, for tool loop
-    /// orchestration). Behind a pointer: the field is empty on every other
-    /// path, and the dispatch context is boxed once per request; inline, its
-    /// 208 bytes (a usage object among them) had pushed that box over the
-    /// allocator's 2,560-byte class edge on every chat, completion and
-    /// Messages request.
-    pub responses_iteration_result: Option<Box<super::harmony::ResponsesIterationResult>>,
+    /// The rendered prompt of a chat request that asked for it
+    /// (`return_prompt_text`), kept by request building where the wire lets
+    /// the text go, which is where no media travels with the prompt
+    /// (`backed_plan::build`), and taken by the answer. Here and
+    /// not on the response spec: every attempt but the last dispatches a
+    /// clone of the spec, and the text is moved to the answer, never copied.
+    pub prompt_text: Option<String>,
 }
 
 impl RequestContext {
@@ -1198,7 +1384,6 @@ impl RequestContext {
             RequestType::Chat(req) => req.stream,
             RequestType::Generate(req) => req.stream,
             RequestType::Completion(req) => req.stream,
-            RequestType::Responses(req) => req.stream.unwrap_or(false),
             RequestType::Messages(req) => req.stream.unwrap_or(false),
             // Transcription is whole-file only; streaming is rejected in
             // preparation by capability check, never handed off here.
@@ -1229,12 +1414,15 @@ impl RequestContext {
     /// Fails loudly when worker selection's outputs (routing snapshot, wire)
     /// are absent: a retry context with defaulted routing inputs could
     /// re-select a worker the retained plan cannot be dispatched to.
-    pub fn into_dispatch(self) -> Result<DispatchContext, axum::response::Response> {
-        let RequestContext {
-            input,
-            components,
-            state,
-        } = self;
+    ///
+    /// Both contexts are a few KiB wide, so both travel boxed: this one
+    /// comes in its box, and the dispatch context leaves in the box the run
+    /// keeps it in.
+    pub fn into_dispatch(
+        self: Box<Self>,
+    ) -> Result<Box<DispatchContext>, axum::response::Response> {
+        // Fields leave the box one at a time: a local that bound `state`
+        // whole would copy all of it to the stack first.
         let RequestInput {
             request_type,
             headers,
@@ -1242,7 +1430,7 @@ impl RequestContext {
             streaming,
             tenant_request_meta,
             rate_limit_cell,
-        } = input;
+        } = self.input;
         // The model the response reports. `RequestContext::new` already
         // canonicalized both the request's `model` field and `model_id`, so a
         // request that arrived under an alias is answered under the canonical
@@ -1254,7 +1442,6 @@ impl RequestContext {
                 openai_response_model(&req.model, req.lora_path.as_deref())
             }
             RequestType::Generate(_) => model_id.clone(),
-            RequestType::Responses(req) => req.model.clone(),
             RequestType::Embedding(req) => req.model.clone(),
             RequestType::Classify(req) => req.model.clone(),
             RequestType::Decisions(req) => req.model.clone(),
@@ -1262,9 +1449,9 @@ impl RequestContext {
             RequestType::Transcription { request, .. } => request.model.clone(),
         };
         drop(request_type);
-        let parser = state.parser;
-        drop(components);
-        let routing = state.routing_snapshot.ok_or_else(|| {
+        let parser = self.state.parser;
+        drop(self.components);
+        let routing = self.state.routing_snapshot.ok_or_else(|| {
             error!(
                 function = "RequestContext::into_dispatch",
                 "Routing snapshot not captured by worker selection"
@@ -1275,20 +1462,21 @@ impl RequestContext {
             )
         })?;
         let wire = WireConstraint::of(
-            stage_output(state.workers.as_ref(), "RequestContext::into_dispatch")?,
-            state.media_refs_forwarded,
-            if state.media_refs_forwarded {
-                state.media_refs_pipeline
+            stage_output(self.state.workers.as_ref(), "RequestContext::into_dispatch")?,
+            self.state.media_refs_forwarded,
+            if self.state.media_refs_forwarded {
+                self.state.media_refs_pipeline
             } else {
                 PipelinePin::Any
             },
+            self.state.media_refs_forwarded && self.state.media_refs_hints,
         );
         let request_id =
             super::common::stages::helpers::middleware_request_id(tenant_request_meta.as_ref())
                 .map(str::to_owned);
         let (created, _) =
             super::common::stages::helpers::request_wall_clock(tenant_request_meta.as_ref());
-        Ok(DispatchContext {
+        Ok(Box::new(DispatchContext {
             root_request_id: if cache_trace::enabled() {
                 request_id.clone()
             } else {
@@ -1305,22 +1493,23 @@ impl RequestContext {
             streaming,
             created,
             headers,
+            caller: tenant_request_meta,
             rate_limit_cell,
             routing,
             wire,
-            constraint_decided_on: state.constraint_decided_on,
-            tokenizer: state.tokenizer,
-            workers: state.workers,
-            sticky_key: state.sticky_key,
-            clients: state.clients,
-            encode_outputs: state.encode_outputs,
+            constraint_decided_on: self.state.constraint_decided_on,
+            tokenizer: self.state.tokenizer,
+            workers: self.state.workers,
+            sticky_key: self.state.sticky_key,
+            clients: self.state.clients,
+            encode_outputs: self.state.encode_outputs,
             encode_watch: None,
-            multimodal_inflight: state.multimodal_inflight,
+            multimodal_inflight: self.state.multimodal_inflight,
             dispatch: None,
             load_guards: None,
-            pd_prefill_guard: state.pd_prefill_guard,
-            response: state.response,
-        })
+            pd_prefill_guard: self.state.pd_prefill_guard,
+            response: self.state.response,
+        }))
     }
 
     /// Create context for chat completion request
@@ -1373,21 +1562,6 @@ impl RequestContext {
     ) -> Self {
         Self::new(
             RequestType::Completion(request),
-            headers,
-            model_id,
-            components,
-        )
-    }
-
-    /// Create context for Responses API request
-    pub fn for_responses(
-        request: Arc<ResponsesRequest>,
-        headers: Option<HeaderMap>,
-        model_id: String,
-        components: Arc<SharedComponents>,
-    ) -> Self {
-        Self::new(
-            RequestType::Responses(request),
             headers,
             model_id,
             components,
@@ -1474,78 +1648,44 @@ impl RequestContext {
     }
 
     /// Get Arc clone of chat request (panics if not chat)
-    #[expect(
-        clippy::panic,
-        reason = "typed accessor: caller guarantees variant via RequestType construction"
-    )]
     pub fn chat_request_arc(&self) -> Arc<ChatCompletionRequest> {
-        match &self.input.request_type {
-            RequestType::Chat(req) => Arc::clone(req),
-            _ => panic!("Expected chat request"),
-        }
+        let RequestType::Chat(req) = &self.input.request_type else {
+            expected_shape("chat")
+        };
+        Arc::clone(req)
     }
 
     /// Get Arc clones of the transcription request and its audio (panics if
     /// not a transcription request).
-    #[expect(
-        clippy::panic,
-        reason = "typed accessor: caller guarantees variant via RequestType construction"
-    )]
     pub fn transcription_input_arc(&self) -> (Arc<TranscriptionRequest>, Arc<AudioFile>) {
-        match &self.input.request_type {
-            RequestType::Transcription { request, audio } => {
-                (Arc::clone(request), Arc::clone(audio))
-            }
-            _ => panic!("Expected transcription request"),
-        }
+        let RequestType::Transcription { request, audio } = &self.input.request_type else {
+            expected_shape("transcription")
+        };
+        (Arc::clone(request), Arc::clone(audio))
     }
 
     /// Get Arc clone of generate request (panics if not generate)
-    #[expect(
-        clippy::panic,
-        reason = "typed accessor: caller guarantees variant via RequestType construction"
-    )]
     pub fn generate_request_arc(&self) -> Arc<GenerateRequest> {
-        match &self.input.request_type {
-            RequestType::Generate(req) => Arc::clone(req),
-            _ => panic!("Expected generate request"),
-        }
+        let RequestType::Generate(req) = &self.input.request_type else {
+            expected_shape("generate")
+        };
+        Arc::clone(req)
     }
 
     /// Get Arc clone of completion request (panics if not completion)
-    #[expect(
-        clippy::panic,
-        reason = "typed accessor: caller guarantees variant via RequestType construction"
-    )]
     pub fn completion_request_arc(&self) -> Arc<CompletionRequest> {
-        match &self.input.request_type {
-            RequestType::Completion(req) => Arc::clone(req),
-            _ => panic!("Expected completion request"),
-        }
-    }
-
-    /// Get Arc clone of responses request (panics if not responses)
-    #[expect(
-        clippy::panic,
-        reason = "typed accessor: caller guarantees variant via RequestType construction"
-    )]
-    pub fn responses_request_arc(&self) -> Arc<ResponsesRequest> {
-        match &self.input.request_type {
-            RequestType::Responses(req) => Arc::clone(req),
-            _ => panic!("Expected responses request"),
-        }
+        let RequestType::Completion(req) = &self.input.request_type else {
+            expected_shape("completion")
+        };
+        Arc::clone(req)
     }
 
     /// Get Arc clone of messages request (panics if not messages)
-    #[expect(
-        clippy::panic,
-        reason = "typed accessor: caller guarantees variant via RequestType construction"
-    )]
     pub fn messages_request_arc(&self) -> Arc<CreateMessageRequest> {
-        match &self.input.request_type {
-            RequestType::Messages(req) => Arc::clone(req),
-            _ => panic!("Expected messages request"),
-        }
+        let RequestType::Messages(req) = &self.input.request_type else {
+            expected_shape("messages")
+        };
+        Arc::clone(req)
     }
 
     /// Check if request is streaming (captured at construction).
@@ -1562,10 +1702,22 @@ impl RequestContext {
     }
 }
 
+/// The typed accessors' refusal: the caller read a request shape the context
+/// does not hold. The shape is fixed at construction, so a wrong read is a
+/// programming error, never a request's. The panic names the accessor's line.
+#[expect(
+    clippy::panic,
+    reason = "typed accessor: caller guarantees variant via RequestType construction"
+)]
+#[track_caller]
+fn expected_shape(shape: &str) -> ! {
+    panic!("Expected {shape} request")
+}
+
 impl WorkerSelection {
     pub fn single(&self) -> Option<&Arc<dyn Worker>> {
         match self {
-            Self::Single { worker } => Some(worker),
+            Self::Single { worker } => Some(worker.worker()),
             Self::Disaggregated { .. } => None,
         }
     }
@@ -1574,12 +1726,71 @@ impl WorkerSelection {
     /// prefill and decode sides.
     pub fn workers(&self) -> impl Iterator<Item = &Arc<dyn Worker>> {
         let (first, second) = match self {
-            Self::Single { worker } => (worker, None),
+            Self::Single { worker } => (worker.worker(), None),
             Self::Disaggregated {
                 prefill, decode, ..
-            } => (prefill, Some(decode)),
+            } => (prefill, Some(decode.worker())),
         };
         std::iter::once(first).chain(second)
+    }
+
+    /// The handle a single request tells Grand Central its end through
+    /// ([`RequestEnd`]), asked of `guards`, the attempt's
+    /// ([`LoadGuards::end`]). The answer's one word is tested first
+    /// ([`Placed::end_of`]): a request the classic policies placed walks no
+    /// guards and takes the empty handle. Every sub-request of a batch
+    /// takes the handle of the batch's one placement. A pair takes the
+    /// empty handle here: its decode's is asked apart
+    /// ([`Self::decode_end`]).
+    #[inline]
+    pub(crate) fn end(&self, guards: Option<&LoadGuards>) -> RequestEnd {
+        match self {
+            Self::Single { worker } => {
+                worker.end_of(|| guards.map_or_else(RequestEnd::default, LoadGuards::end))
+            }
+            Self::Disaggregated { .. } => RequestEnd::default(),
+        }
+    }
+
+    /// Whether this selection's single request tells Grand Central its
+    /// end. It is the test [`Self::end`] makes ahead of its guards, for a
+    /// place that holds no guards or would make something for the report
+    /// alone. True for a single request whose answer says so
+    /// ([`Placed::tells_end`]). A request the classic policies placed tells
+    /// none. A pair answers no here: its decode is asked apart
+    /// ([`Self::decode_tells_end`]), so a single request's test reads one
+    /// worker's word and no more.
+    #[inline]
+    pub(crate) fn tells_end(&self) -> bool {
+        match self {
+            Self::Single { worker } => worker.tells_end(),
+            Self::Disaggregated { .. } => false,
+        }
+    }
+
+    /// [`Self::tells_end`] for a pair: whether its decode tells Grand
+    /// Central its end, by the one word of the decode's answer. The pair's
+    /// prefill tells its own end through its load. A single request answers
+    /// no here.
+    #[inline]
+    pub(crate) fn decode_tells_end(&self) -> bool {
+        match self {
+            Self::Single { .. } => false,
+            Self::Disaggregated { decode, .. } => decode.tells_end(),
+        }
+    }
+
+    /// [`Self::end`] for a pair: the handle its decode tells its end
+    /// through, asked of `guards` ([`LoadGuards::decode_end`]). The plan's
+    /// teller for a pair asks it, behind the plan's test of the decode's
+    /// word: a pair the classic policies placed never comes here.
+    pub(crate) fn decode_end(&self, guards: Option<&LoadGuards>) -> RequestEnd {
+        match self {
+            Self::Single { .. } => RequestEnd::default(),
+            Self::Disaggregated { decode, .. } => {
+                decode.end_of(|| guards.map_or_else(RequestEnd::default, LoadGuards::decode_end))
+            }
+        }
     }
 
     /// The engines (base URLs) this selection dispatches to: the one worker,
@@ -1592,14 +1803,14 @@ impl WorkerSelection {
     /// the request's ledger (one failure charge per request per worker).
     pub fn record_outcome(&self, ledger: &AttemptLedger, status_code: u16) {
         match self {
-            Self::Single { worker } => ledger.record_outcome(worker.as_ref(), status_code),
+            Self::Single { worker } => ledger.record_outcome(&**worker, status_code),
             Self::Disaggregated {
                 prefill, decode, ..
             } => {
                 // EPD encode dispatch is asynchronous and supervised by
                 // RequestExecution; this records only the prefill/decode side.
                 ledger.record_outcome(prefill.as_ref(), status_code);
-                ledger.record_outcome(decode.as_ref(), status_code);
+                ledger.record_outcome(&**decode, status_code);
             }
         }
     }
@@ -1619,7 +1830,7 @@ impl WorkerSelection {
                 ledger.record_outcome(prefill.as_ref(), status);
             }
             if let Some(status) = decode_status {
-                ledger.record_outcome(decode.as_ref(), status);
+                ledger.record_outcome(&**decode, status);
             }
         }
     }
@@ -1640,7 +1851,7 @@ impl WorkerSelection {
     pub fn record_outcome_decode(&self, ledger: &AttemptLedger, status_code: u16) {
         match self {
             Self::Disaggregated { decode, .. } => {
-                ledger.record_outcome(decode.as_ref(), status_code);
+                ledger.record_outcome(&**decode, status_code);
             }
             Self::Single { .. } => {
                 debug!("record_outcome_decode called on Single worker selection, ignoring");
@@ -1656,7 +1867,7 @@ impl WorkerSelection {
         match self {
             Self::Disaggregated {
                 prefill, decode, ..
-            } => Some((prefill, decode)),
+            } => Some((prefill, decode.worker())),
             Self::Single { .. } => None,
         }
     }
@@ -1669,8 +1880,34 @@ impl WorkerSelection {
     }
 
     pub fn decode_worker(&self) -> Option<&Arc<dyn Worker>> {
+        self.decode().map(Placed::worker)
+    }
+
+    /// A pair's decode as its placement answered it, which its load guard
+    /// is made from.
+    pub(crate) fn decode(&self) -> Option<&Placed> {
         match self {
             Self::Disaggregated { decode, .. } => Some(decode),
+            Self::Single { .. } => None,
+        }
+    }
+
+    /// This pair with `decode` in its decode's place: the selection of a
+    /// dispatch whose decode moved behind its prefill
+    /// (`placement::decode_again`). `None` for a single worker's.
+    pub(crate) fn with_decode(&self, decode: Placed) -> Option<Self> {
+        match self {
+            Self::Disaggregated {
+                encode_assignments,
+                prefill,
+                runtime_type,
+                ..
+            } => Some(Self::Disaggregated {
+                encode_assignments: encode_assignments.clone(),
+                prefill: Arc::clone(prefill),
+                decode,
+                runtime_type: *runtime_type,
+            }),
             Self::Single { .. } => None,
         }
     }
@@ -1858,6 +2095,128 @@ impl ExecutionResult {
             }
         }
     }
+
+    /// From here on the result tells Grand Central its request's end through
+    /// `end`, the handle the execution plan asked of the attempt's guards
+    /// ([`WorkerSelection::end`]). The one worker's stream tells its own end
+    /// ([`ProtoStream::report_through`]). A pair's decode stream tells the
+    /// decode's end the same way: the handle is the decode's
+    /// ([`WorkerSelection::decode_end`]). The pair's prefill tells its own end
+    /// through its load, and its stream notes the pair's cached part for
+    /// the decode's end ([`ProtoStream::report_pair_through`]). The
+    /// streams of a batch share
+    /// its one placement's end ([`SharedEnd`]): the first failure one of them
+    /// meets stands, and the worker's 200 is told once every stream ended well.
+    /// A batch of pairs shares it among its decode streams. An embedding is its
+    /// answers, in hand and all good. The worker's 200 is told here, the status
+    /// the circuit breaker sampled for them, behind their prompt counts summed:
+    /// an embedding has no output, and a classification's answers are the same
+    /// message. An embedding of no answer tells nothing: the breaker took no
+    /// sample of it.
+    pub(crate) fn report_through(&mut self, end: RequestEnd) {
+        match self {
+            Self::Single { stream, .. } => stream.report_through(end),
+            Self::PrefillDecode {
+                prefill, decode, ..
+            } => ProtoStream::report_pair_through(prefill, decode, end),
+            Self::Embedding { responses } => {
+                if !responses.is_empty() {
+                    let prompts = responses.iter().map(ProtoEmbedComplete::prompt_tokens);
+                    end.add_tokens(prompts.fold(0, u32::saturating_add), 0);
+                    end.report(200, || true);
+                }
+            }
+            Self::Batch { results } if !end.is_empty() => {
+                let shared = SharedEnd::among(end);
+                // Every reader takes its share before a layer is put. A
+                // layer may meet its stream's end where it is put, and a
+                // good end is the batch's only behind every reader's.
+                let streams = results.iter().filter(|result| {
+                    matches!(result, Self::Single { .. } | Self::PrefillDecode { .. })
+                });
+                let mut shares: Vec<_> = streams.map(|_| shared.reader()).collect();
+                for result in results {
+                    match result {
+                        Self::Single { stream, .. } => {
+                            stream.put_report_layer(RequestEnd::default(), shares.pop());
+                        }
+                        Self::PrefillDecode {
+                            prefill, decode, ..
+                        } => {
+                            let (end, share) = (RequestEnd::default(), shares.pop());
+                            ProtoStream::put_pair_layers(prefill, decode, end, share);
+                        }
+                        // A batch holds the streams of its sub-requests
+                        // alone. A result of another kind takes no share
+                        // of the end: the batch's good end does not wait
+                        // on it.
+                        Self::Embedding { .. } | Self::Batch { .. } => {}
+                    }
+                }
+            }
+            Self::Batch { .. } => {}
+        }
+    }
+}
+
+/// A request's two waits ahead of the dispatch its answer's clocks start at,
+/// as [`dispatch_wait`] reads them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Waited {
+    /// Since the request's entry at the edge: the dispatch wait.
+    pub(crate) since_entry: std::time::Duration,
+    /// The dispatch wait less what the read of the request's body waited for
+    /// the client (see [`RequestStarted::less_upload_wait`]). The same as
+    /// `since_entry` for a generation whose stamp holds no upload wait (a
+    /// body that came whole, no body, a later turn of a tool loop).
+    pub(crate) since_body: std::time::Duration,
+}
+
+/// A request's waits ahead of the dispatch its answer's clocks start at, as
+/// [`dispatch_wait`] reads them; `None` when no entry stamp is in scope.
+pub(crate) type DispatchWait = Option<Waited>;
+
+/// The wait of the request whose answering attempt was dispatched at
+/// `dispatched` (the single RPC's dispatch, the prefill dispatch of a pair):
+/// the time since its entry at the edge ([`RequestStarted`]). The body read,
+/// auth, admission, tokenizing, templating and worker selection are in it,
+/// and so are a refused attempt with its backoff and an encode call that
+/// runs ahead of the pair. That is [`Waited::since_entry`];
+/// [`Waited::since_body`] is the same wait less what the read of the request
+/// body waited for the client: the upload is not in it, while auth, the
+/// wait for an admission permit and the WASM modules' run are, on either
+/// side of that read.
+///
+/// The stamp is scoped to the request's future. The streaming entry points
+/// run inside it, so they read the wait there, against the dispatch instant
+/// their stream's clocks start at, and hand it to the reading they build:
+/// the response body drives that reading once the request's future has
+/// returned, outside the scope. A collected answer is built inside the
+/// request's future, so its processor reads the wait where it makes the
+/// answer's records, against the dispatch its generation clock starts at.
+///
+/// A Responses tool loop puts each of its generations under a stamp: the
+/// first turn's under the request's own, a later turn's under one taken
+/// where that turn starts (the streamed loop dispatches from a task of its
+/// own and carries the request's stamp there; the collected loop runs in the
+/// request's future). A later turn's wait is therefore the gateway's time
+/// from the turn's start to its dispatch, with none of the generations and
+/// tool calls before it.
+///
+/// `None` when no stamp is in scope. Behind the edge every streaming entry
+/// point that reads the wait runs under one, and so does every collected
+/// answer but a background Responses request's: its generations run in a
+/// task of its own, outside the request's scope, and record no wait. A
+/// pipeline a test runs bare has none, on any turn of a tool loop either,
+/// and its answer records its other families alone.
+#[inline]
+pub(crate) fn dispatch_wait(dispatched: Instant) -> DispatchWait {
+    let stamp = RequestStarted::carried()?;
+    let since_entry = dispatched.saturating_duration_since(stamp.instant());
+    Some(Waited {
+        since_entry,
+        since_body: stamp.less_upload_wait(since_entry),
+    })
 }
 
 /// Timing context threaded from PD execution into the streaming layer so the
@@ -1921,679 +2280,5 @@ pub(crate) enum FinalResponse {
 }
 
 #[cfg(test)]
-mod tests {
-    use smg_grpc_client::VllmEngineClient;
-
-    use super::*;
-    use crate::{
-        routers::grpc::{client::GrpcClient, test_engine::mock_engine},
-        worker::test_support::select_worker,
-    };
-
-    /// Only multimodal vLLM EPD owns EC state absent from its retained plan.
-    /// The plan's kind, its media and the handoff kind each decide it
-    /// alone: a text-only plan encoded nothing, a rendezvous handoff keeps
-    /// its rooms across a re-selected pair, and no handoff has nothing to
-    /// replay.
-    #[test]
-    fn only_an_epd_plan_with_media_under_a_push_handoff_replays_a_replica_bound_handoff() {
-        use smg_grpc_client::{tokenspeed_proto, vllm_proto};
-        let push = Some(EncodeHandoff::Push);
-        let media = ProtoGenerateRequest::Vllm(Box::new(vllm_proto::GenerateRequest {
-            media_refs: Some(vllm_proto::MediaRefs::default()),
-            ..Default::default()
-        }));
-        for kind in [
-            ExecutionPlanKind::Single,
-            ExecutionPlanKind::PrefillDecode,
-            ExecutionPlanKind::EncodePrefillDecode,
-        ] {
-            assert_eq!(
-                ExecutionPlan::generate(kind, media.clone()).replays_replica_bound_handoff(push),
-                kind == ExecutionPlanKind::EncodePrefillDecode
-            );
-        }
-        assert!(ExecutionPlan::Batch {
-            kind: ExecutionPlanKind::EncodePrefillDecode,
-            shared_request_id: "batch".to_string(),
-            requests: vec![media],
-        }
-        .replays_replica_bound_handoff(push));
-        assert!(!ExecutionPlan::EncodePrefillDecode {
-            request: ProtoGenerateRequest::Vllm(Box::default()),
-        }
-        .replays_replica_bound_handoff(push));
-        let items = ProtoGenerateRequest::TokenSpeed(Box::new(tokenspeed_proto::GenerateRequest {
-            mm_inputs: Some(tokenspeed_proto::MultimodalInputs::default()),
-            ..Default::default()
-        }));
-        for handoff in [Some(EncodeHandoff::Rendezvous), None] {
-            assert!(!ExecutionPlan::EncodePrefillDecode {
-                request: items.clone(),
-            }
-            .replays_replica_bound_handoff(handoff));
-        }
-    }
-
-    /// The status of a failure a stage reports and the code of its JSON
-    /// error object.
-    async fn failure_shape(failure: axum::response::Response) -> (http::StatusCode, String) {
-        let status = failure.status();
-        let body = axum::body::to_bytes(failure.into_body(), usize::MAX)
-            .await
-            .expect("drain body");
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("json error body");
-        let code = body["error"]["code"]
-            .as_str()
-            .unwrap_or_else(|| panic!("an error code: {body}"))
-            .to_owned();
-        (status, code)
-    }
-
-    /// The failure a read of a missing output reports (the outputs have no
-    /// `Debug` to `expect_err` against).
-    fn failure_of<T>(read: Result<T, axum::response::Response>) -> axum::response::Response {
-        match read {
-            Ok(_) => panic!("the output was there"),
-            Err(failure) => failure,
-        }
-    }
-
-    /// A disaggregated selection's wire is the prefill side's, which builds
-    /// the request: a direct-ZMQ prefill worker pins the plan to the ZMQ wire
-    /// of the pair's runtime whatever the decode side's transport, and a gRPC
-    /// prefill worker to gRPC.
-    #[test]
-    fn a_disaggregated_selections_wire_is_the_prefill_sides() {
-        use crate::worker::{BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker, WorkerType};
-
-        let worker = |url: &str, mode: ConnectionMode, role: WorkerType| -> Arc<dyn Worker> {
-            Arc::new(
-                BasicWorkerBuilder::new(url)
-                    .connection_mode(mode)
-                    .runtime_type(RuntimeType::TokenSpeed)
-                    .worker_type(role)
-                    .build(),
-            )
-        };
-        let pair =
-            |prefill: Arc<dyn Worker>, decode: Arc<dyn Worker>| WorkerSelection::Disaggregated {
-                encode_assignments: None,
-                prefill,
-                decode,
-                runtime_type: RuntimeType::TokenSpeed,
-            };
-
-        let zmq_prefill = pair(
-            worker(
-                "ipc:///tmp/prefill.ipc",
-                ConnectionMode::Zmq,
-                WorkerType::Prefill,
-            ),
-            worker("grpc://decode:1", ConnectionMode::Grpc, WorkerType::Decode),
-        );
-        let wire = WireConstraint::of(&zmq_prefill, false, PipelinePin::Any);
-        assert_eq!(wire.connection, ConnectionMode::Zmq);
-        assert_eq!(wire.runtime, RuntimeType::TokenSpeed);
-        assert!(!wire.requires_media_refs);
-
-        let grpc_prefill = pair(
-            worker(
-                "grpc://prefill:1",
-                ConnectionMode::Grpc,
-                WorkerType::Prefill,
-            ),
-            worker(
-                "ipc:///tmp/decode.ipc",
-                ConnectionMode::Zmq,
-                WorkerType::Decode,
-            ),
-        );
-        let wire = WireConstraint::of(&grpc_prefill, true, PipelinePin::Any);
-        assert_eq!(wire.connection, ConnectionMode::Grpc);
-        assert!(wire.requires_media_refs);
-    }
-
-    #[tokio::test]
-    async fn a_missing_preparation_output_is_one_failure_whichever_stage_reads_it() {
-        let mut slot: Option<PreparationOutput> = None;
-        for failure in [
-            failure_of(stage_output(slot.as_ref(), "a_stage")),
-            failure_of(stage_output(slot.take(), "another_stage")),
-        ] {
-            assert_eq!(
-                failure_shape(failure).await,
-                (
-                    http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "preparation_not_completed".to_owned()
-                )
-            );
-        }
-
-        slot = Some(completion_prep(&["a prompt"], None));
-        assert!(matches!(
-            stage_output(slot.as_ref(), "a_stage"),
-            Ok(PreparationOutput::Completion { .. })
-        ));
-        assert!(matches!(
-            stage_output(slot.take(), "the_last_reader"),
-            Ok(PreparationOutput::Completion { .. })
-        ));
-        assert!(slot.is_none(), "the taking reader consumes the output");
-    }
-
-    #[tokio::test]
-    async fn a_missing_worker_selection_is_one_failure_whichever_stage_reads_it() {
-        use crate::worker::{BasicWorkerBuilder, WorkerType};
-
-        let mut slot: Option<WorkerSelection> = None;
-        let failure = failure_of(stage_output(slot.as_ref(), "a_stage"));
-        assert_eq!(
-            failure_shape(failure).await,
-            (
-                http::StatusCode::INTERNAL_SERVER_ERROR,
-                "worker_selection_not_completed".to_owned()
-            )
-        );
-
-        let prefill: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://prefill-selected")
-                .worker_type(WorkerType::Prefill)
-                .build(),
-        );
-        let decode: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://decode-selected")
-                .worker_type(WorkerType::Decode)
-                .build(),
-        );
-        slot = Some(pd_selection(&prefill, &decode));
-        assert!(matches!(
-            stage_output(slot.as_ref(), "a_stage"),
-            Ok(WorkerSelection::Disaggregated { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_missing_client_selection_is_one_failure_whichever_stage_reads_it() {
-        let mut slot: Option<ClientSelection> = None;
-        for failure in [
-            failure_of(stage_output(slot.as_ref(), "a_stage")),
-            failure_of(stage_output(slot.as_mut(), "the_dispatch")),
-        ] {
-            assert_eq!(
-                failure_shape(failure).await,
-                (
-                    http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "client_acquisition_not_completed".to_owned()
-                )
-            );
-        }
-    }
-
-    #[test]
-    fn the_dispatch_phase_outputs_keep_their_codes() {
-        assert_eq!(
-            <ExecutionResult as StageOutput>::NOT_COMPLETED.0,
-            "no_execution_result"
-        );
-        assert_eq!(
-            <DispatchMetadata as StageOutput>::NOT_COMPLETED.0,
-            "dispatch_metadata_not_set"
-        );
-        assert_eq!(
-            <Arc<dyn Tokenizer> as StageOutput>::NOT_COMPLETED.0,
-            "tokenizer_not_cached"
-        );
-        assert_eq!(
-            <StopSequenceDecoder as StageOutput>::NOT_COMPLETED.0,
-            "stop_decoder_not_initialized"
-        );
-    }
-
-    fn completion_prep(texts: &[&str], joined: Option<&str>) -> PreparationOutput {
-        PreparationOutput::Completion {
-            items: texts
-                .iter()
-                .enumerate()
-                .map(|(i, text)| CompletionItem {
-                    text: (*text).to_string(),
-                    token_ids: vec![i as u32],
-                })
-                .collect(),
-            joined_routing_text: joined.map(str::to_string),
-        }
-    }
-
-    fn pd_selection(prefill: &Arc<dyn Worker>, decode: &Arc<dyn Worker>) -> WorkerSelection {
-        WorkerSelection::Disaggregated {
-            encode_assignments: None,
-            prefill: Arc::clone(prefill),
-            decode: Arc::clone(decode),
-            runtime_type: RuntimeType::Sglang,
-        }
-    }
-
-    #[test]
-    fn disaggregated_load_guards_hold_decode_only() {
-        use crate::worker::{BasicWorkerBuilder, WorkerType};
-
-        let prefill: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://prefill-load")
-                .worker_type(WorkerType::Prefill)
-                .build(),
-        );
-        let decode: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://decode-load")
-                .worker_type(WorkerType::Decode)
-                .build(),
-        );
-
-        let prefill_guard = PrefillLoadGuard::Unbounded {
-            _guard: WorkerLoadGuard::with_key(Arc::clone(&prefill), None),
-        };
-        assert_eq!(prefill.load(), 1);
-        drop(prefill_guard);
-
-        let guards = LoadGuards::new(&pd_selection(&prefill, &decode), None);
-        assert_eq!(prefill.load(), 0);
-        assert_eq!(decode.load(), 1);
-        drop(guards);
-        assert_eq!(decode.load(), 0);
-    }
-
-    #[tokio::test]
-    async fn batch_prompts_preserve_phase_load_semantics() {
-        use crate::{
-            routers::common::prefill_admission::PrefillAdmission,
-            worker::{BasicWorkerBuilder, WorkerType},
-        };
-
-        let prefill: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://prefill:30000")
-                .worker_type(WorkerType::Prefill)
-                .build(),
-        );
-        let decode: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://decode:30000")
-                .worker_type(WorkerType::Decode)
-                .build(),
-        );
-        let routing_key = "batch-key";
-
-        let admission = PrefillAdmission::new(1, 0, std::time::Duration::from_secs(1));
-        let admitted = match admission
-            .admit(Some(routing_key), select_worker(&prefill))
-            .await
-        {
-            Ok(admitted) => admitted,
-            Err(_) => panic!("initial admission should succeed"),
-        };
-        let prefill_guard = PrefillLoadGuard::Admission {
-            _reservation: Arc::new(admitted.reservation),
-        };
-        let mut prefill_children = vec![prefill_guard.replicate(), prefill_guard.replicate()];
-        prefill_children.push(prefill_guard);
-        let mut decode_children =
-            match LoadGuards::scaled(&pd_selection(&prefill, &decode), Some(routing_key), 3) {
-                LoadGuards::Batch { _guards: guards } => guards,
-                _ => panic!("count > 1 should create batch guards"),
-            };
-
-        assert_eq!(prefill.load(), 1);
-        assert_eq!(decode.load(), 3);
-        assert_eq!(prefill.routing_key_load(), 1);
-        assert_eq!(decode.routing_key_load(), 1);
-
-        drop(prefill_children.pop());
-        drop(decode_children.pop());
-        assert_eq!(prefill.load(), 1);
-        assert_eq!(decode.load(), 2);
-        assert_eq!(prefill.routing_key_load(), 1);
-        assert_eq!(decode.routing_key_load(), 1);
-
-        drop(prefill_children);
-        drop(decode_children);
-        assert_eq!(prefill.load(), 0);
-        assert_eq!(decode.load(), 0);
-        assert_eq!(prefill.routing_key_load(), 0);
-        assert_eq!(decode.routing_key_load(), 0);
-
-        let prefill_guard = PrefillLoadGuard::Unbounded {
-            _guard: WorkerLoadGuard::with_key(Arc::clone(&prefill), Some(routing_key)),
-        };
-        let mut prefill_children = vec![prefill_guard.replicate(), prefill_guard.replicate()];
-        prefill_children.push(prefill_guard);
-        let mut decode_children =
-            match LoadGuards::scaled(&pd_selection(&prefill, &decode), Some(routing_key), 3) {
-                LoadGuards::Batch { _guards: guards } => guards,
-                _ => panic!("count > 1 should create batch guards"),
-            };
-
-        assert_eq!(prefill.load(), 3);
-        assert_eq!(decode.load(), 3);
-        assert_eq!(prefill.routing_key_load(), 1);
-        assert_eq!(decode.routing_key_load(), 1);
-
-        drop(prefill_children.pop());
-        drop(decode_children.pop());
-        assert_eq!(prefill.load(), 2);
-        assert_eq!(decode.load(), 2);
-        assert_eq!(prefill.routing_key_load(), 1);
-        assert_eq!(decode.routing_key_load(), 1);
-
-        drop(prefill_children);
-        drop(decode_children);
-        assert_eq!(prefill.load(), 0);
-        assert_eq!(decode.load(), 0);
-        assert_eq!(prefill.routing_key_load(), 0);
-        assert_eq!(decode.routing_key_load(), 0);
-    }
-
-    #[test]
-    fn completion_preparation_routes_by_first_item_or_joined_text() {
-        let scalar = completion_prep(&["hello"], None);
-        assert_eq!(scalar.routing_text(), Some("hello"));
-        assert_eq!(scalar.token_ids(), &[0]);
-
-        let batch = completion_prep(&["a", "b"], Some("a b"));
-        assert_eq!(batch.routing_text(), Some("a b"));
-        assert_eq!(batch.token_ids(), &[0]);
-    }
-
-    /// `token_ids()` is deliberately a single-item routing-affinity proxy
-    /// (see the test above), but a batched Completion's real input cost is
-    /// every prompt in the batch -- `total_input_token_count()` must sum
-    /// them all, not just echo the first item like `token_ids()` does.
-    #[test]
-    fn total_input_token_count_sums_every_batched_completion_item() {
-        let batch = PreparationOutput::Completion {
-            items: vec![
-                CompletionItem {
-                    text: "short".to_string(),
-                    token_ids: vec![1],
-                },
-                CompletionItem {
-                    text: "much longer prompt".to_string(),
-                    token_ids: vec![2, 3, 4, 5, 6],
-                },
-            ],
-            joined_routing_text: Some("short much longer prompt".to_string()),
-        };
-
-        // The routing proxy only ever sees the first item...
-        assert_eq!(batch.token_ids().len(), 1);
-        // ...but reservation accounting must see the whole batch's cost.
-        assert_eq!(batch.total_input_token_count(), 6);
-
-        let scalar = completion_prep(&["hello"], None);
-        assert_eq!(scalar.total_input_token_count(), scalar.token_ids().len());
-    }
-
-    /// The context window bounds each engine request, and a batched
-    /// Completion dispatches one per prompt: the length check must see the
-    /// longest item, not the batch total (which would reject a batch of
-    /// short prompts) nor the first item (which would miss a long later one).
-    #[test]
-    fn max_input_token_count_is_the_longest_batched_completion_item() {
-        let batch = PreparationOutput::Completion {
-            items: vec![
-                CompletionItem {
-                    text: "short".to_string(),
-                    token_ids: vec![1],
-                },
-                CompletionItem {
-                    text: "much longer prompt".to_string(),
-                    token_ids: vec![2, 3, 4, 5, 6],
-                },
-            ],
-            joined_routing_text: Some("short much longer prompt".to_string()),
-        };
-
-        assert_eq!(batch.max_input_token_count(), 5);
-        assert_ne!(batch.max_input_token_count(), batch.token_ids().len());
-        assert_ne!(
-            batch.max_input_token_count(),
-            batch.total_input_token_count()
-        );
-
-        let scalar = completion_prep(&["hello"], None);
-        assert_eq!(scalar.max_input_token_count(), scalar.token_ids().len());
-
-        let empty = PreparationOutput::Completion {
-            items: vec![],
-            joined_routing_text: None,
-        };
-        assert_eq!(empty.max_input_token_count(), 0);
-    }
-
-    /// An embedding batch goes to the engine one input per call, so the
-    /// window applies to its longest input: neither the first alone (which
-    /// would let a long later input through) nor their sum.
-    #[test]
-    fn max_input_token_count_is_the_longest_embedding_input() {
-        let batch = PreparationOutput::Embedding {
-            inputs: vec![
-                EmbeddingInput {
-                    text: Some("short".to_string()),
-                    token_ids: vec![1],
-                },
-                EmbeddingInput {
-                    text: None,
-                    token_ids: vec![2, 3, 4, 5, 6],
-                },
-            ],
-        };
-
-        assert_eq!(batch.max_input_token_count(), 5);
-        assert_eq!(batch.token_ids().len(), 1);
-        assert_eq!(batch.total_input_token_count(), 6);
-    }
-
-    #[test]
-    fn batch_execution_plan_reports_shared_id_and_kind_label() {
-        let plan = ExecutionPlan::Batch {
-            kind: ExecutionPlanKind::PrefillDecode,
-            shared_request_id: "cmpl_shared".to_string(),
-            requests: vec![],
-        };
-        assert_eq!(plan.request_id(), "cmpl_shared");
-        assert_eq!(plan.request_type(), "generate");
-        assert_eq!(plan.mode_label(), "prefill_decode");
-    }
-
-    /// The ids a retry routes by, per plan shape: what the first selection
-    /// used (a batch's first prompt), and none for a prompt that went as text.
-    #[test]
-    fn a_retry_routes_by_the_plans_prompt_ids_whatever_the_plans_shape() {
-        use smg_grpc_client::vllm_proto as vllm;
-        let tokenized = |ids: &[u32]| {
-            ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
-                request_id: "r".to_string(),
-                input: Some(vllm::generate_request::Input::Tokenized(
-                    vllm::TokenizedInput {
-                        original_text: String::new(),
-                        input_ids: ids.to_vec(),
-                    },
-                )),
-                ..Default::default()
-            }))
-        };
-        let as_text = ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
-            request_id: "r".to_string(),
-            input: Some(vllm::generate_request::Input::Text("as text".to_string())),
-            ..Default::default()
-        }));
-        let embed = ProtoEmbedRequest::Vllm(Box::new(vllm::EmbedRequest {
-            tokenized: Some(vllm::TokenizedInput {
-                original_text: String::new(),
-                input_ids: vec![4, 5],
-            }),
-            ..Default::default()
-        }));
-        let batch = |requests: Vec<ProtoGenerateRequest>| ExecutionPlan::Batch {
-            kind: ExecutionPlanKind::Single,
-            shared_request_id: "b".to_string(),
-            requests,
-        };
-        let cases: [(&str, ExecutionPlan, &[u32]); 7] = [
-            (
-                "a single request",
-                ExecutionPlan::generate(ExecutionPlanKind::Single, tokenized(&[1, 2, 3])),
-                &[1, 2, 3],
-            ),
-            (
-                "a single request that went as text",
-                ExecutionPlan::generate(ExecutionPlanKind::Single, as_text),
-                &[],
-            ),
-            (
-                "prefill-decode",
-                ExecutionPlan::generate(ExecutionPlanKind::PrefillDecode, tokenized(&[6])),
-                &[6],
-            ),
-            (
-                "encode-prefill-decode",
-                ExecutionPlan::generate(ExecutionPlanKind::EncodePrefillDecode, tokenized(&[7])),
-                &[7],
-            ),
-            ("an embed request", ExecutionPlan::embed(embed), &[4, 5]),
-            (
-                "a batch: its first prompt",
-                batch(vec![tokenized(&[8, 9]), tokenized(&[10])]),
-                &[8, 9],
-            ),
-            ("an empty batch", batch(Vec::new()), &[]),
-        ];
-        for (shape, plan, expected) in cases {
-            assert_eq!(plan.routing_token_ids(), expected, "{shape}");
-        }
-    }
-
-    #[test]
-    fn load_guards_report_completion_for_each_side_they_hold() {
-        use crate::worker::{BasicWorkerBuilder, RequestCompletionSink, WorkerType};
-        #[derive(Debug, Default)]
-        struct CompletionSpy(std::sync::Mutex<Vec<String>>);
-        impl RequestCompletionSink for CompletionSpy {
-            fn request_completed(&self, worker: &dyn Worker) {
-                self.0.lock().unwrap().push(worker.url().to_string());
-            }
-        }
-
-        let spy = Arc::new(CompletionSpy::default());
-        let sink: Arc<dyn RequestCompletionSink> = spy.clone();
-        let single: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://single")
-                .worker_type(WorkerType::Regular)
-                .build(),
-        );
-        let prefill: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://prefill")
-                .worker_type(WorkerType::Prefill)
-                .build(),
-        );
-        let decode: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://decode")
-                .worker_type(WorkerType::Decode)
-                .build(),
-        );
-        for worker in [&single, &prefill, &decode] {
-            worker.set_completion_sink(Some(Arc::clone(&sink)));
-        }
-
-        // The regular gRPC path: one guard, one completion when the stream ends.
-        drop(LoadGuards::new(
-            &WorkerSelection::Single {
-                worker: Arc::clone(&single),
-            },
-            None,
-        ));
-        assert_eq!(spy.0.lock().unwrap().as_slice(), ["grpc://single"]);
-
-        // The disaggregated path: the decode side completes with the guards,
-        // the prefill side with its own guard when the prefill phase ends.
-        let guards = LoadGuards::new(&pd_selection(&prefill, &decode), None);
-        let prefill_guard = PrefillLoadGuard::Unbounded {
-            _guard: WorkerLoadGuard::with_key(Arc::clone(&prefill), None),
-        };
-        drop(prefill_guard);
-        assert_eq!(
-            spy.0.lock().unwrap().last().map(String::as_str),
-            Some("grpc://prefill")
-        );
-        drop(guards);
-        assert_eq!(
-            spy.0.lock().unwrap().last().map(String::as_str),
-            Some("grpc://decode")
-        );
-
-        // A batched fan-out reports once per sub-request.
-        let before = spy.0.lock().unwrap().len();
-        drop(LoadGuards::scaled(
-            &WorkerSelection::Single {
-                worker: Arc::clone(&single),
-            },
-            None,
-            3,
-        ));
-        assert_eq!(spy.0.lock().unwrap().len(), before + 3);
-    }
-
-    /// The client-shape mismatch answers an executor takes from the
-    /// selection: one status and code per shape, whichever executor asks;
-    /// a selection of the asked shape hands its clients out.
-    #[tokio::test]
-    async fn a_selection_of_the_other_shape_answers_the_mismatch() {
-        let (url, server) = mock_engine("test-model").await;
-        let client = VllmEngineClient::connect(&url)
-            .await
-            .expect("connect mock engine");
-        let client = BackendClient::Grpc(GrpcClient::Vllm(client));
-        let mut single = ClientSelection::Single {
-            client: client.clone(),
-        };
-        assert!(single.single_or_mismatch("an_executor").is_ok());
-        assert_eq!(
-            failure_shape(failure_of(single.disaggregated_or_mismatch("an_executor"))).await,
-            (
-                http::StatusCode::INTERNAL_SERVER_ERROR,
-                "expected_disaggregated_clients_got_single".to_owned()
-            )
-        );
-        let mut disaggregated = ClientSelection::Disaggregated {
-            prefill: client.clone(),
-            decode: client,
-        };
-        assert!(disaggregated
-            .disaggregated_or_mismatch("an_executor")
-            .is_ok());
-        assert_eq!(
-            failure_shape(failure_of(disaggregated.single_or_mismatch("an_executor"))).await,
-            (
-                http::StatusCode::INTERNAL_SERVER_ERROR,
-                "expected_single_client_got_disaggregated".to_owned()
-            )
-        );
-        server.abort();
-    }
-
-    /// The Harmony iteration result rides behind a pointer, and the dispatch
-    /// context, boxed once per request, fits the allocator's 2,560-byte class
-    /// on 64-bit targets: inline, the result's 208 bytes had taken the box
-    /// from 2,520 to 2,584 bytes, one class up, when the usage object it and
-    /// the final response carry grew by 32 bytes each. A field that grows
-    /// the context past the class needs its own read.
-    #[test]
-    fn the_iteration_result_rides_behind_a_pointer_and_the_dispatch_context_fits_its_class() {
-        let state = ResponseState::default();
-        assert_eq!(
-            size_of_val(&state.responses_iteration_result),
-            size_of::<usize>()
-        );
-        assert!(
-            size_of::<DispatchContext>() <= 2560,
-            "the dispatch context is {} bytes",
-            size_of::<DispatchContext>()
-        );
-    }
-}
+#[path = "../../../tests/unit/routers/grpc/context/tests.rs"]
+mod tests;

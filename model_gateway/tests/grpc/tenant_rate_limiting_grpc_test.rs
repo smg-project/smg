@@ -3,12 +3,11 @@
 //! a real (mock) gRPC backend rather than by driving `RateLimitReserveStage`
 //! in isolation.
 //!
-//! Calls `RouterTrait` methods directly, mirroring
-//! `routers/grpc/router.rs`'s own `tests` module (`router/tests.rs`), rather than going
-//! through the full HTTP app: `test_harness/src/test_app.rs`'s lightweight test
-//! app doesn't wire the tenant-resolution middleware that would otherwise
-//! populate `tenant_request_meta`, so a real per-request tenant identity is
-//! constructed here directly, same as the real middleware would produce.
+//! Calls `RouterTrait` methods directly, mirroring `routers/grpc/router.rs`'s own `tests`
+//! module (`tests/unit/routers/grpc/router/tests.rs`), rather than going
+//! through the full HTTP app. No middleware runs on a direct call, so every
+//! call passes a `TenantRequestMeta` built here (`fresh_tenant`) in place of
+//! the one the tenant-resolution middleware attaches to a request.
 //!
 //! Determinism relies on `mock-worker`'s canned (non-`realistic`) gRPC mode:
 //! it always reports `prompt_tokens: 1` in its final response regardless of
@@ -60,9 +59,9 @@ use smg::{
     },
     routers::RouterTrait,
     tenant::TenantKey,
-    worker::{RuntimeType, Worker, WorkerType},
 };
 use smg_grpc_client::vllm_proto as proto;
+use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
 use tokio::time::timeout;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -398,14 +397,12 @@ async fn feature_disabled_is_a_no_op() {
 /// (`crates/tokenizer/src/mock.rs`) renders a minimal `role: content`
 /// template, so a `route_chat` mirror of this case would reach the reserve
 /// stage; the mechanics it would exercise are the ones Completion already
-/// proves. Harmony and PD dispatch are also not covered:
-/// Harmony needs a harmony-flavored model registered so `HarmonyDetector`
-/// routes into it, and PD needs a distinct prefill+decode worker pair --
-/// both larger harness investments than this suite carries for its other
-/// cases, and the underlying reserve/settle mechanics they'd exercise are
-/// identical to what's already proven above and in the pipeline's own
-/// `tests/rate_limit_reserve.rs` (which drives `RateLimitReserveStage` directly
-/// rather than through a real backend).
+/// proves. PD dispatch is also not covered: it needs a distinct
+/// prefill+decode worker pair -- a larger harness investment than this
+/// suite carries for its other cases, and the underlying reserve/settle
+/// mechanics it'd exercise are identical to what's already proven above
+/// and in the pipeline's own `tests/rate_limit_reserve.rs` (which drives
+/// `RateLimitReserveStage` directly rather than through a real backend).
 #[tokio::test]
 async fn completion_denial_reaches_the_client() {
     let grpc_port = start_mock_grpc_worker(4).await;
@@ -889,7 +886,7 @@ async fn responses_take_the_tenant_request_budget_as_chat_does() {
 
         for _ in 0..2 {
             let response = router
-                .route_chat(None, &fresh_tenant(), chat_request(), MODEL)
+                .route_chat(None, &fresh_tenant(), Arc::new(chat_request()), MODEL)
                 .await;
             assert_eq!(response.status(), http::StatusCode::OK);
         }

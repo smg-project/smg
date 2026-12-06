@@ -16,14 +16,17 @@ use llm_multimodal::{
     ModelSpecificValue, PlaceholderRange, PreprocessedEncoderInputs,
 };
 use smg_grpc_client::common_proto as common;
+use smg_worker::identity::basic::RuntimeType;
 use tracing::{info, warn};
 
 use super::{
     capability::ensure_backend_supports_modalities,
     log_mm_timing_enabled,
+    process::on_pool_unrecorded,
     serialize::{
-        model_specific_to_tensor_bytes, serialize_encoder_input_owned, serialize_model_specific,
-        serialize_tokenspeed_encoder_input, serialize_tokenspeed_encoder_input_owned, wire_dtype,
+        model_specific_rows_to_tensor_bytes, recycle_encoder_input, serialize_encoder_input_owned,
+        serialize_model_specific, serialize_tokenspeed_encoder_input,
+        serialize_tokenspeed_encoder_input_owned, wire_dtype,
     },
     transport::{
         mm_encoder_input_dtype, mm_sglang_encoder_input_dtype, mm_vllm_device_normalizes,
@@ -31,19 +34,16 @@ use super::{
     },
     MediaBatch, MultimodalIntermediate, PrecomputedMultimodalIntermediate, PromptBinding,
 };
-use crate::{
-    routers::grpc::{
-        backend_client::BackendClient,
-        client::GrpcClient,
-        context::WorkerSelection,
-        proto_wrapper::{
-            cleanup_tokenspeed_items_encoder_shm, SglangMultimodalData, TensorBytes,
-            TokenSpeedModality, TokenSpeedMultimodalData, TokenSpeedMultimodalItem,
-            TokenSpeedTensor, TrtllmMultimodalData, VllmMultimodalData,
-        },
-        MultimodalData,
+use crate::routers::grpc::{
+    backend_client::BackendClient,
+    client::GrpcClient,
+    context::WorkerSelection,
+    proto_wrapper::{
+        cleanup_tokenspeed_items_encoder_shm, mm_shm_dev_writable, write_epd_shm_with, EpdShmGuard,
+        SglangMultimodalData, TensorBytes, TokenSpeedModality, TokenSpeedMultimodalData,
+        TokenSpeedMultimodalItem, TokenSpeedTensor, TrtllmMultimodalData, VllmMultimodalData,
     },
-    worker::RuntimeType,
+    MultimodalData,
 };
 
 /// Assemble backend-specific multimodal data from the intermediate.
@@ -78,7 +78,7 @@ async fn assemble_multimodal_data_impl(
     // Defense in depth: worker selection already rejected unsupported (backend,
     // modality) combinations. Re-assert here against the same capability matrix
     // so assembly can never silently mishandle a modality the backend lacks.
-    ensure_client_supports_intermediate(client, &intermediate)?;
+    ensure_backend_supports_modalities(client.runtime_type(), &intermediate)?;
     match client {
         BackendClient::Grpc(GrpcClient::Sglang(_)) => assemble_sglang_data(intermediate, workers),
         BackendClient::Grpc(GrpcClient::Vllm(_)) => Ok(MultimodalData::Vllm(
@@ -167,6 +167,298 @@ fn assemble_sglang_data(
     )?))
 }
 
+/// Minimum pixel payload size (in bytes) to transport via `/dev/shm` on the managed encoder path.
+const EPD_SHM_MIN_BYTES: usize = 64 * 1024;
+const EPD_PIXEL_ALIGN: usize = 64;
+
+/// Per-item preprocessing options folded into the Rust encoder item hash.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CompactItemOptions {
+    pub modality: Option<Modality>,
+    pub detail: Option<llm_multimodal::ImageDetail>,
+}
+
+/// Compact batch metadata for the managed SGLang encoder bridge (no protobuf pixel wrapping).
+#[derive(Debug, Clone)]
+pub struct SglangCompactBatch {
+    pub modality: String,
+    pub pixel_dtype: String,
+    pub pixel_shape: Vec<u32>,
+    pub pixel_offset: usize,
+    pub pixel_nbytes: usize,
+    pub grid_thw: Vec<[i64; 3]>,
+    pub placeholder_lengths: Vec<u32>,
+    pub second_per_grid_ts: Option<(Vec<f32>, Vec<u32>)>,
+    pub item_hashes: Vec<String>,
+}
+
+/// Compact output produced for Managed E: lightweight metadata plus zero-copy SHM or inline pixels.
+#[derive(Debug)]
+pub struct SglangCompactOutput {
+    pub batches: Vec<SglangCompactBatch>,
+    pub embedding_tokens: u64,
+    pub shm_guard: Option<EpdShmGuard>,
+    pub inline_pixels: Option<bytes::Bytes>,
+}
+
+/// Round `offset` up to the next multiple of `align`.
+fn align_up(offset: usize, align: usize) -> Result<usize> {
+    let rem = offset % align;
+    if rem == 0 {
+        Ok(offset)
+    } else {
+        offset
+            .checked_add(align - rem)
+            .context("compact pixel offset overflow")
+    }
+}
+
+/// Derive a deterministic BLAKE3 item key folding modality, raw media hash, dtype, spec, and detail.
+fn compute_encoder_item_hash(
+    modality: &str,
+    media_hash: &str,
+    opt: Option<&CompactItemOptions>,
+    pixel_dtype: &str,
+    spec_name: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"smg-epd-item-v2\0");
+    hasher.update(&(modality.len() as u32).to_le_bytes());
+    hasher.update(modality.as_bytes());
+    hasher.update(&(media_hash.len() as u32).to_le_bytes());
+    hasher.update(media_hash.as_bytes());
+    hasher.update(&(pixel_dtype.len() as u32).to_le_bytes());
+    hasher.update(pixel_dtype.as_bytes());
+    hasher.update(&(spec_name.len() as u32).to_le_bytes());
+    hasher.update(spec_name.as_bytes());
+    let detail_tag = match opt.and_then(|o| o.detail) {
+        None => 0u8,
+        Some(llm_multimodal::ImageDetail::Auto) => 1u8,
+        Some(llm_multimodal::ImageDetail::Low) => 2u8,
+        Some(llm_multimodal::ImageDetail::High) => 3u8,
+    };
+    hasher.update(&[detail_tag]);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Extract an `[N, 3]` `i64` grid tensor from `model_specific` under `key`.
+fn extract_grid_thw(
+    model_specific: &HashMap<String, ModelSpecificValue>,
+    key: &str,
+) -> Result<Vec<[i64; 3]>> {
+    let Some(ModelSpecificValue::IntTensor { data, shape }) = model_specific.get(key) else {
+        anyhow::bail!("missing or invalid {key} tensor in managed encoder batch");
+    };
+    anyhow::ensure!(
+        shape.len() == 2 && shape[1] == 3 && data.len() == shape[0] * 3,
+        "invalid {key} shape {shape:?} for {} elements",
+        data.len()
+    );
+    Ok(data.as_chunks::<3>().0.to_vec())
+}
+
+/// Extract optional `video_second_per_grid` timing metadata as `(values, shape)`.
+fn extract_second_per_grid(
+    model_specific: &HashMap<String, ModelSpecificValue>,
+) -> Option<(Vec<f32>, Vec<u32>)> {
+    match model_specific.get("video_second_per_grid") {
+        Some(ModelSpecificValue::Tensor { data, shape }) => {
+            Some((data.clone(), shape.iter().map(|&d| d as u32).collect()))
+        }
+        Some(ModelSpecificValue::FloatVec(values)) => {
+            Some((values.clone(), vec![values.len() as u32]))
+        }
+        _ => None,
+    }
+}
+
+/// Assemble SGLang managed-encoder batches directly into compact metadata + `/dev/shm` (or inline)
+/// raw pixels, avoiding protobuf `GenerateRequest` serialization and copying.
+pub(super) fn assemble_sglang_compact_batches(
+    intermediate: MultimodalIntermediate,
+    dtype: &str,
+    spec_name: &str,
+    item_options: &[CompactItemOptions],
+    max_artifact_bytes: usize,
+    admit_artifact: impl FnOnce(usize) -> Result<()>,
+) -> Result<SglangCompactOutput> {
+    anyhow::ensure!(
+        matches!(dtype, "float32" | "bfloat16" | "float16"),
+        "SGLang media dtype must be float32, bfloat16 or float16"
+    );
+    let target_dtype = wire_dtype(dtype, true);
+    let raw_batches = intermediate.into_batches();
+    anyhow::ensure!(
+        !raw_batches.is_empty(),
+        "SGLang multimodal input has no batches"
+    );
+
+    let mut prepared = Vec::with_capacity(raw_batches.len());
+    let mut running_offset = 0usize;
+    let mut embedding_tokens = 0u64;
+
+    for batch in raw_batches {
+        let (modality, modality_enum, media_hashes): (&str, Modality, Vec<&str>) =
+            match &batch.media {
+                MediaBatch::Images(images) => (
+                    "image",
+                    Modality::Image,
+                    images.iter().map(|f| f.hash.as_str()).collect(),
+                ),
+                MediaBatch::Videos(videos) => (
+                    "video",
+                    Modality::Video,
+                    videos.iter().map(|v| v.hash.as_str()).collect(),
+                ),
+                MediaBatch::Audios(_) => anyhow::bail!("SGLang assembly requires images or videos"),
+            };
+        let is_video = modality_enum == Modality::Video;
+        let grid_key = if is_video {
+            "video_grid_thw"
+        } else {
+            "image_grid_thw"
+        };
+        let grid_thw = extract_grid_thw(&batch.preprocessed.model_specific, grid_key)?;
+        let second_per_grid_ts = if is_video {
+            extract_second_per_grid(&batch.preprocessed.model_specific)
+        } else {
+            None
+        };
+        let placeholder_lengths: Vec<u32> = placeholders_for_bindings(&batch.bindings, true)?
+            .into_iter()
+            .map(|(_, length)| length)
+            .collect();
+        for &length in &placeholder_lengths {
+            embedding_tokens = embedding_tokens.saturating_add(u64::from(length));
+        }
+
+        let matching_opts: Vec<&CompactItemOptions> = item_options
+            .iter()
+            .filter(|opt| opt.modality.is_none() || opt.modality == Some(modality_enum))
+            .collect();
+        let dtype_str = target_dtype.to_string();
+        let item_hashes: Vec<String> = media_hashes
+            .iter()
+            .enumerate()
+            .map(|(idx, hash)| {
+                compute_encoder_item_hash(
+                    modality,
+                    hash,
+                    matching_opts.get(idx).copied(),
+                    &dtype_str,
+                    spec_name,
+                )
+            })
+            .collect();
+
+        let view = batch.preprocessed.encoder_input.view();
+        view.writable_as(target_dtype)
+            .map_err(|message| anyhow::Error::new(super::serialize::WireMismatch(message)))?;
+        let pixel_shape: Vec<u32> = view.shape().iter().map(|&d| d as u32).collect();
+        let pixel_nbytes = view
+            .len()
+            .checked_mul(target_dtype.element_size())
+            .context("compact pixel byte length overflow")?;
+        let pixel_offset = if prepared.is_empty() {
+            0
+        } else {
+            align_up(running_offset, EPD_PIXEL_ALIGN)?
+        };
+        running_offset = pixel_offset
+            .checked_add(pixel_nbytes)
+            .context("compact pixel buffer size overflow")?;
+
+        prepared.push((
+            batch.preprocessed.encoder_input,
+            SglangCompactBatch {
+                modality: modality.to_string(),
+                pixel_dtype: dtype_str,
+                pixel_shape,
+                pixel_offset,
+                pixel_nbytes,
+                grid_thw,
+                placeholder_lengths,
+                second_per_grid_ts,
+                item_hashes,
+            },
+        ));
+    }
+
+    let total_nbytes = running_offset;
+    anyhow::ensure!(
+        total_nbytes <= max_artifact_bytes,
+        "managed CPU artifact exceeds byte budget ({total_nbytes} > {max_artifact_bytes} bytes)"
+    );
+
+    admit_artifact(total_nbytes)?;
+    if total_nbytes >= EPD_SHM_MIN_BYTES && mm_shm_dev_writable() {
+        match write_epd_shm_with(total_nbytes, |buf| {
+            for (input, meta) in &prepared {
+                let slice = &mut buf[meta.pixel_offset..meta.pixel_offset + meta.pixel_nbytes];
+                input
+                    .view()
+                    .write_into(target_dtype, slice)
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+            }
+            Ok(())
+        }) {
+            Ok(guard) => {
+                let mut batches = Vec::with_capacity(prepared.len());
+                for (input, meta) in prepared {
+                    recycle_encoder_input(input);
+                    batches.push(meta);
+                }
+                return Ok(SglangCompactOutput {
+                    batches,
+                    embedding_tokens,
+                    shm_guard: Some(guard),
+                    inline_pixels: None,
+                });
+            }
+            Err(error) => {
+                warn!(
+                    ?error,
+                    total_nbytes,
+                    "Failed to write managed encoder pixels to /dev/shm; falling back to inline IPC"
+                );
+            }
+        }
+    }
+
+    // Inline fallback (small payloads or non-writable /dev/shm): zero-copy move for single batch.
+    if prepared.len() == 1 {
+        let (input, meta) = prepared.pop().context("missing single compact batch")?;
+        let wire = input
+            .into_wire_bytes_as(target_dtype)
+            .map_err(|message| anyhow::Error::new(super::serialize::WireMismatch(message)))?;
+        let inline_pixels: bytes::Bytes = wire.into_payload();
+        return Ok(SglangCompactOutput {
+            batches: vec![meta],
+            embedding_tokens,
+            shm_guard: None,
+            inline_pixels: Some(inline_pixels),
+        });
+    }
+
+    let mut buffer = vec![0u8; total_nbytes];
+    let mut batches = Vec::with_capacity(prepared.len());
+    for (input, meta) in prepared {
+        let slice = &mut buffer[meta.pixel_offset..meta.pixel_offset + meta.pixel_nbytes];
+        input
+            .view()
+            .write_into(target_dtype, slice)
+            .map_err(|message| anyhow::Error::new(super::serialize::WireMismatch(message)))?;
+        recycle_encoder_input(input);
+        batches.push(meta);
+    }
+    Ok(SglangCompactOutput {
+        batches,
+        embedding_tokens,
+        shm_guard: None,
+        inline_pixels: Some(bytes::Bytes::from(buffer)),
+    })
+}
+
 /// Assemble each modality independently, retaining its tensors and prompt bindings.
 pub(super) fn assemble_sglang_batches(
     intermediate: MultimodalIntermediate,
@@ -194,7 +486,7 @@ async fn spawn_tokenspeed_assembly(
     options: Vec<TokenSpeedAssemblyOptions>,
 ) -> Result<TokenSpeedMultimodalData> {
     let batches = intermediate.into_batches();
-    let pending = tokio::task::spawn_blocking(move || {
+    let pending = on_pool_unrecorded(move || {
         assemble_tokenspeed_batches_owned(batches, options).map(PendingTokenSpeedAssembly::new)
     })
     .await
@@ -204,8 +496,8 @@ async fn spawn_tokenspeed_assembly(
 
 /// Owns SHM-backed assembly output until the awaiting task accepts it.
 ///
-/// Dropping a `spawn_blocking` join handle does not cancel its task. If the
-/// request future is cancelled, Tokio drops the completed task output instead;
+/// Assembly a pool thread already took runs to its end when the request
+/// future is cancelled, and Tokio drops the completed task output instead;
 /// this guard unlinks any SHM files before that output is discarded.
 struct PendingTokenSpeedAssembly {
     data: Option<TokenSpeedMultimodalData>,
@@ -296,7 +588,7 @@ pub(super) fn assemble_vllm_batches_with(
 
 /// TRT-LLM takes a single preprocessed batch (one modality). The
 /// per-modality capability is enforced by
-/// [`ensure_client_supports_intermediate`]; this only enforces the structural
+/// [`ensure_backend_supports_modalities`]; this only enforces the structural
 /// single-batch constraint.
 pub(super) fn into_single_batch(
     intermediate: MultimodalIntermediate,
@@ -311,16 +603,6 @@ pub(super) fn into_single_batch(
         .into_batches()
         .pop()
         .context("multimodal intermediate is missing its sole batch")
-}
-
-/// Defense-in-depth capability assertion mirroring the early worker-selection
-/// check, keyed on the concrete backend client. See
-/// [`crate::routers::grpc::multimodal::capability::ensure_backend_supports_modalities`].
-fn ensure_client_supports_intermediate(
-    client: &BackendClient,
-    intermediate: &MultimodalIntermediate,
-) -> Result<()> {
-    ensure_backend_supports_modalities(client.runtime_type(), intermediate)
 }
 
 /// Serialize worker pixels in the configured vision dtype, preserving integer metadata.
@@ -409,7 +691,13 @@ fn assemble_vllm(
     intermediate: PrecomputedMultimodalIntermediate,
     assembly: &VllmAssembly,
 ) -> Result<VllmMultimodalData> {
-    let dtype = vllm_pixel_dtype(&intermediate.preprocessed, assembly)?;
+    // Audio follows vLLM's floating-point model dtype, independently of
+    // the worker's image-only device-normalization setting.
+    let dtype = if intermediate.media.modality() == Modality::Audio {
+        assembly.encoder_dtype.as_ref()
+    } else {
+        vllm_pixel_dtype(&intermediate.preprocessed, assembly)?
+    };
     let (pixel_values, pixel_values_shape, pixel_values_dtype) =
         serialize_encoder_input_owned(intermediate.preprocessed.encoder_input, dtype)?;
     let model_specific_tensors = serialize_model_specific(intermediate.preprocessed.model_specific);
@@ -422,9 +710,10 @@ fn assemble_vllm(
             common::Modality::Video,
             videos.iter().map(|video| video.hash.clone()).collect(),
         ),
-        MediaBatch::Audios(_) => {
-            anyhow::bail!("vLLM assembly requires an image or video batch")
-        }
+        MediaBatch::Audios(audios) => (
+            common::Modality::Audio,
+            audios.iter().map(|audio| audio.hash.clone()).collect(),
+        ),
     };
     let mm_placeholders = placeholders_for_bindings(&intermediate.bindings, false)?;
     // The primary tensor travels in the proto's `pixel_values` field but is
@@ -494,7 +783,7 @@ fn assemble_tokenspeed(
     validate_precomputed_batch(intermediate)?;
     let options =
         tokenspeed_assembly_options(intermediate.media.modality(), workers, skip_pixel_values);
-    assemble_tokenspeed_with_options(intermediate, options, None)
+    assemble_tokenspeed_with_options(intermediate, options, Vec::new())
 }
 
 /// Assemble the items an EPD request's encode workers run the tower on, with
@@ -540,13 +829,13 @@ fn tokenspeed_assembly_options(
     }
 }
 
-/// `owned_input` is the batch's encoder input when the caller handed it over
-/// whole (see [`take_whole_encoder_input`]); its one item then moves those
-/// bytes into its payload instead of writing a copy of its view.
+/// `owned_items` holds, by item index, what the caller handed over (see
+/// [`take_item_inputs`]); an item found there moves those bytes into its
+/// payload instead of writing a copy of its view.
 fn assemble_tokenspeed_with_options(
     intermediate: &PrecomputedMultimodalIntermediate,
     options: TokenSpeedAssemblyOptions,
-    mut owned_input: Option<EncoderInput>,
+    mut owned_items: Vec<Option<EncoderInput>>,
 ) -> Result<TokenSpeedMultimodalData> {
     let log_timing = log_mm_timing_enabled();
     let total_started = Instant::now();
@@ -566,7 +855,7 @@ fn assemble_tokenspeed_with_options(
     let item_count = intermediate.media.len();
     // Build items imperatively so that if any step fails partway we can unlink
     // the /dev/shm segments already created for prior items' encoder inputs
-    // (and this item's, once created). `?`/`collect` would drop those
+    // (and this item's, once created). A plain `?` or `collect` would drop those
     // `TokenSpeedTensor::Shm` handles without ever reaching the send-path
     // cleanup, leaking files until the next sweep.
     let mut ordered_bindings = intermediate.bindings.iter().collect::<Vec<_>>();
@@ -577,81 +866,55 @@ fn assemble_tokenspeed_with_options(
         ensure_structural_fallback_covers_features(intermediate, binding)?;
     }
     let mut items: Vec<TokenSpeedMultimodalItem> = Vec::with_capacity(item_count);
+    // The size list of a flat layout is read once for the whole batch.
+    let mut flat_spans = FlatItemSpans::default();
     for binding in ordered_bindings {
         let item_index = binding.item_index;
-        let mm_placeholders = match placeholders_for_binding(binding, true) {
-            Ok(value) => value,
-            Err(error) => {
-                cleanup_tokenspeed_items_encoder_shm(&items, None);
-                return Err(error);
-            }
-        };
-        let content_hash = match content_hash_for_item(intermediate, item_index) {
-            Ok(value) => value,
-            Err(error) => {
-                cleanup_tokenspeed_items_encoder_shm(&items, None);
-                return Err(error);
-            }
-        };
+        let mm_placeholders = placeholders_for_binding(binding, true)
+            .inspect_err(|_| cleanup_tokenspeed_items_encoder_shm(&items, None))?;
+        let content_hash = content_hash_for_item(intermediate, item_index)
+            .inspect_err(|_| cleanup_tokenspeed_items_encoder_shm(&items, None))?;
         let encoder_input_started = Instant::now();
         // EPD prefill: the embedding arrives over Mooncake and this item's
         // encoder_input is stripped downstream (clear_mm_pixel_values), so skip
         // the per-item slice + serialize entirely when skip_pixel_values is set.
         let encoder_input = if skip_pixel_values {
             TokenSpeedTensor::inline(Vec::new(), Vec::new(), encoder_input_dtype.to_string())
-        } else if let Some(input) = owned_input.take() {
-            match serialize_tokenspeed_encoder_input_owned(
+        } else if let Some(input) = owned_items.get_mut(item_index).and_then(Option::take) {
+            serialize_tokenspeed_encoder_input_owned(
                 input,
                 &encoder_input_dtype,
                 shm_enabled,
                 shm_min_bytes,
-            ) {
-                Ok(value) => value,
-                Err(error) => {
-                    cleanup_tokenspeed_items_encoder_shm(&items, None);
-                    return Err(error);
-                }
-            }
+            )
+            .inspect_err(|_| cleanup_tokenspeed_items_encoder_shm(&items, None))?
         } else {
-            let item_encoder_input = match encoder_input_for_item(
+            let item_encoder_input = encoder_input_for_item(
                 &intermediate.preprocessed,
                 &intermediate.field_layouts.encoder_input,
                 item_index,
-            ) {
-                Ok(value) => value,
-                Err(error) => {
-                    cleanup_tokenspeed_items_encoder_shm(&items, None);
-                    return Err(error);
-                }
-            };
-            match serialize_tokenspeed_encoder_input(
+                &mut flat_spans,
+            )
+            .inspect_err(|_| cleanup_tokenspeed_items_encoder_shm(&items, None))?;
+            serialize_tokenspeed_encoder_input(
                 &item_encoder_input,
                 &encoder_input_dtype,
                 shm_enabled,
                 shm_min_bytes,
-            ) {
-                Ok(value) => value,
-                Err(error) => {
-                    cleanup_tokenspeed_items_encoder_shm(&items, None);
-                    return Err(error);
-                }
-            }
+            )
+            .inspect_err(|_| cleanup_tokenspeed_items_encoder_shm(&items, None))?
         };
         let encoder_input_serialize_ms = encoder_input_started.elapsed().as_secs_f64() * 1000.0;
         let model_specific_started = Instant::now();
-        let model_specific_tensors = match serialize_model_specific_for_item(
+        // On an error here `encoder_input` (possibly SHM) was created for this item
+        // but the item isn't built; clean it plus all prior items.
+        let model_specific_tensors = serialize_model_specific_for_item(
             &intermediate.preprocessed.model_specific,
             &intermediate.field_layouts.model_specific,
             item_index,
-        ) {
-            Ok(value) => value,
-            Err(error) => {
-                // `encoder_input` (possibly SHM) was created for this item but the
-                // item isn't built; clean it plus all prior items.
-                cleanup_tokenspeed_items_encoder_shm(&items, Some(&encoder_input));
-                return Err(error);
-            }
-        };
+            &mut flat_spans,
+        )
+        .inspect_err(|_| cleanup_tokenspeed_items_encoder_shm(&items, Some(&encoder_input)))?;
         let model_specific_serialize_ms = model_specific_started.elapsed().as_secs_f64() * 1000.0;
         if log_timing {
             info!(
@@ -699,18 +962,83 @@ fn assemble_tokenspeed_batches(
     batches: &[PrecomputedMultimodalIntermediate],
     options: Vec<TokenSpeedAssemblyOptions>,
 ) -> Result<TokenSpeedMultimodalData> {
-    let none = batches.iter().map(|_| None).collect();
+    let none = batches.iter().map(|_| Vec::new()).collect();
     assemble_tokenspeed_batches_with(batches, options, none)
 }
 
 /// Batches the caller hands over: a batch whose one item is the whole encoder
-/// input moves that input into the item's payload instead of writing a copy.
+/// input moves that input into the item's payload, and a batch of several
+/// items that [`take_item_inputs`] shares lends each item its rows, instead of
+/// writing a copy.
 fn assemble_tokenspeed_batches_owned(
     mut batches: Vec<PrecomputedMultimodalIntermediate>,
     options: Vec<TokenSpeedAssemblyOptions>,
 ) -> Result<TokenSpeedMultimodalData> {
-    let owned = batches.iter_mut().map(take_whole_encoder_input).collect();
-    assemble_tokenspeed_batches_with(&batches, options, owned)
+    let owned = batches
+        .iter_mut()
+        .zip(&options)
+        .map(|(batch, options)| take_item_inputs(batch, options))
+        .collect();
+    let data = assemble_tokenspeed_batches_with(&batches, options, owned);
+    // Items written from views, or left out, leave their batch's buffer behind.
+    for batch in batches {
+        recycle_encoder_input(batch.preprocessed.encoder_input);
+    }
+    data
+}
+
+/// What each item of a batch takes instead of a written copy, by item
+/// index. A batch of one item hands its whole input over. A batch of
+/// several items is shared when it is wire bytes in the dtype the worker
+/// reads and shared memory is off; one that is shared already (cached
+/// images), only when its allocation is exactly the size of its items.
+/// Each item then takes its own rows of the one allocation, which returns
+/// to the buffer pool with the last payload. Empty for every other batch,
+/// whose items are written from views, and for one whose pixels are left
+/// out.
+fn take_item_inputs(
+    batch: &mut PrecomputedMultimodalIntermediate,
+    options: &TokenSpeedAssemblyOptions,
+) -> Vec<Option<EncoderInput>> {
+    if options.skip_pixel_values {
+        return Vec::new();
+    }
+    if let Some(whole) = take_whole_encoder_input(batch) {
+        return vec![Some(whole)];
+    }
+    // A range keeps its whole batch alive: with shared memory on, an item
+    // may leave for a segment while an inline sibling holds all of it.
+    if options.shm_enabled {
+        return Vec::new();
+    }
+    let wire = wire_dtype(&options.encoder_input_dtype, false);
+    // A range keeps its whole allocation alive: an input that is shared
+    // already lends its rows only when the capacity of that allocation is
+    // exactly their byte length.
+    let limit = match &batch.preprocessed.encoder_input {
+        EncoderInput::Wire { dtype, .. } if *dtype == wire => usize::MAX,
+        EncoderInput::SharedWire { bytes, dtype, .. } if *dtype == wire => bytes.len(),
+        // Any other form or dtype is written out item by item anyway.
+        _ => return Vec::new(),
+    };
+    let lengths = match &batch.field_layouts.encoder_input {
+        FieldLayout::Batched => vec![1; batch.media.len()],
+        FieldLayout::Flat { sizes_key } => {
+            match tensor_sizes_from_model_specific(&batch.preprocessed.model_specific, sizes_key) {
+                Ok(sizes) => sizes,
+                Err(_) => return Vec::new(),
+            }
+        }
+    };
+    if !batch.preprocessed.encoder_input.share_wire(limit) {
+        return Vec::new();
+    }
+    batch
+        .preprocessed
+        .encoder_input
+        .split_axis0(&lengths)
+        .map(|parts| parts.into_iter().map(Some).collect())
+        .unwrap_or_default()
 }
 
 /// The encoder input of a batch whose single item spans all of it, taken out
@@ -729,6 +1057,7 @@ fn take_whole_encoder_input(batch: &mut PrecomputedMultimodalIntermediate) -> Op
         &batch.preprocessed,
         &batch.field_layouts.encoder_input,
         item_index,
+        &mut FlatItemSpans::default(),
     )
     .ok()?;
     if whole.is_empty() || item.len() != whole.len() {
@@ -743,7 +1072,7 @@ fn take_whole_encoder_input(batch: &mut PrecomputedMultimodalIntermediate) -> Op
 fn assemble_tokenspeed_batches_with(
     batches: &[PrecomputedMultimodalIntermediate],
     options: Vec<TokenSpeedAssemblyOptions>,
-    owned_inputs: Vec<Option<EncoderInput>>,
+    owned_inputs: Vec<Vec<Option<EncoderInput>>>,
 ) -> Result<TokenSpeedMultimodalData> {
     anyhow::ensure!(
         batches.len() == options.len() && batches.len() == owned_inputs.len(),
@@ -959,43 +1288,46 @@ pub(crate) fn encode_routing_hashes(intermediate: &MultimodalIntermediate) -> Re
     Ok(into_prompt_order(hashes))
 }
 
-fn encoder_input_for_item<'a>(
+fn encoder_input_for_item<'a, 'k>(
     preprocessed: &'a PreprocessedEncoderInputs,
-    layout: &FieldLayout,
+    layout: &'k FieldLayout,
     item_index: usize,
+    flat_spans: &mut FlatItemSpans<'k>,
 ) -> Result<EncoderInputView<'a>> {
     let input = preprocessed.encoder_input.view();
     match layout {
         FieldLayout::Batched => input.slice_axis0(item_index, 1),
         FieldLayout::Flat { sizes_key } => {
-            let sizes = tensor_sizes_from_model_specific(&preprocessed.model_specific, sizes_key)?;
-            let (start, len) = item_span(&sizes, item_index)?;
+            let (start, len) =
+                flat_spans.span(&preprocessed.model_specific, sizes_key, item_index)?;
             input.slice_axis0(start, len)
         }
     }
 }
 
-fn serialize_model_specific_for_item(
+fn serialize_model_specific_for_item<'k>(
     model_specific: &HashMap<String, ModelSpecificValue>,
-    field_layouts: &HashMap<String, FieldLayout>,
+    field_layouts: &'k HashMap<String, FieldLayout>,
     item_index: usize,
+    flat_spans: &mut FlatItemSpans<'k>,
 ) -> Result<HashMap<String, TensorBytes>> {
     let mut serialized = HashMap::with_capacity(model_specific.len());
     for (key, value) in model_specific {
-        let item_value = match field_layouts.get(key) {
+        // The rows of this item are encoded in place; a value with no layout is
+        // shared by every item and encoded whole.
+        let rows = match field_layouts.get(key) {
             Some(FieldLayout::Batched) => value
-                .slice_first_dim(item_index, 1)
+                .first_dim_span(item_index, 1)
                 .with_context(|| format!("failed to slice model_specific tensor {key}"))?,
             Some(FieldLayout::Flat { sizes_key }) => {
-                let sizes = tensor_sizes_from_model_specific(model_specific, sizes_key)?;
-                let (start, len) = item_span(&sizes, item_index)?;
+                let (start, len) = flat_spans.span(model_specific, sizes_key, item_index)?;
                 value
-                    .slice_first_dim(start, len)
+                    .first_dim_span(start, len)
                     .with_context(|| format!("failed to slice flat model_specific tensor {key}"))?
             }
-            None => value.clone(),
+            None => None,
         };
-        if let Some(tensor) = model_specific_to_tensor_bytes(&item_value) {
+        if let Some(tensor) = model_specific_rows_to_tensor_bytes(value, rows.as_ref()) {
             serialized.insert(key.clone(), tensor);
         } else {
             warn!(tensor_key = %key, "Dropping unsupported model_specific value during multimodal serialization");
@@ -1119,15 +1451,101 @@ fn tensor_sizes_from_model_specific(
         .with_context(|| format!("invalid flat sizes tensor {key}"))
 }
 
-fn item_span(sizes: &[usize], item_index: usize) -> Result<(usize, usize)> {
-    let len = *sizes
-        .get(item_index)
-        .ok_or_else(|| anyhow::anyhow!("missing flat size for item {item_index}"))?;
-    let start = sizes[..item_index]
-        .iter()
-        .try_fold(0usize, |acc, &size| acc.checked_add(size))
-        .ok_or_else(|| anyhow::anyhow!("flat size offset overflow"))?;
-    Ok((start, len))
+/// The item spans of the flat layouts of one batch.
+///
+/// A flat layout packs the rows of every item along the first axis, and the
+/// value under its sizes key lists how many rows each item holds. Each list is
+/// read when the first item asks for it and kept for the rest of the batch, so
+/// what one item pays to find its span does not grow with the item count. One
+/// of these serves one batch: every call names the same map.
+#[derive(Default)]
+struct FlatItemSpans<'k> {
+    /// The first two sizes keys the batch asked for, each with the row totals
+    /// of its list. No registered layout names more than two, so a batch
+    /// allocates nothing beside its lists.
+    kept: [Option<(&'k str, FlatRowTotals)>; 2],
+    /// Every further sizes key the batch asked for, with the row totals of
+    /// its list.
+    more: Vec<(&'k str, FlatRowTotals)>,
+}
+
+impl<'k> FlatItemSpans<'k> {
+    /// The first row and the row count of item `item_index` under `sizes_key`.
+    /// A list that cannot be read is not kept: the next ask reads it again.
+    fn span(
+        &mut self,
+        model_specific: &HashMap<String, ModelSpecificValue>,
+        sizes_key: &'k str,
+        item_index: usize,
+    ) -> Result<(usize, usize)> {
+        let kept = self
+            .kept
+            .iter()
+            .flatten()
+            .chain(&self.more)
+            .find(|(key, _)| *key == sizes_key);
+        if let Some((_, totals)) = kept {
+            return totals.span(item_index);
+        }
+        let totals =
+            FlatRowTotals::new(tensor_sizes_from_model_specific(model_specific, sizes_key)?);
+        let span = totals.span(item_index);
+        match self.kept.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => *slot = Some((sizes_key, totals)),
+            None => self.more.push((sizes_key, totals)),
+        }
+        span
+    }
+}
+
+/// A flat size list turned into running totals in place: entry `i` holds the
+/// rows of items `0..=i` for every `i < summed`. From `summed` on the entries
+/// keep the sizes as read, because the total up to there overflows `usize`.
+struct FlatRowTotals {
+    totals: Vec<usize>,
+    summed: usize,
+}
+
+impl FlatRowTotals {
+    fn new(mut sizes: Vec<usize>) -> Self {
+        let mut total = 0usize;
+        let mut summed = 0;
+        for size in &mut sizes {
+            let Some(next) = total.checked_add(*size) else {
+                break;
+            };
+            total = next;
+            *size = total;
+            summed += 1;
+        }
+        Self {
+            totals: sizes,
+            summed,
+        }
+    }
+
+    /// The first row and the row count of item `item_index`. An item is
+    /// refused only where the rows ahead of it overflow, so the item at
+    /// `summed` still gets its span.
+    fn span(&self, item_index: usize) -> Result<(usize, usize)> {
+        let entry = *self
+            .totals
+            .get(item_index)
+            .ok_or_else(|| anyhow::anyhow!("missing flat size for item {item_index}"))?;
+        let Some(previous) = item_index.checked_sub(1) else {
+            return Ok((0, entry));
+        };
+        let start = match self.totals.get(previous) {
+            Some(&total) if previous < self.summed => total,
+            _ => anyhow::bail!("flat size offset overflow"),
+        };
+        let len = if item_index < self.summed {
+            entry - start
+        } else {
+            entry
+        };
+        Ok((start, len))
+    }
 }
 
 fn hash_hex_strings<'a>(hashes: impl Iterator<Item = &'a str>) -> Vec<u8> {
@@ -1139,4 +1557,5 @@ fn hash_hex_strings<'a>(hashes: impl Iterator<Item = &'a str>) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/routers/grpc/multimodal/assemble/tests.rs"]
 pub(crate) mod tests;

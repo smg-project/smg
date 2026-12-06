@@ -11,9 +11,11 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import IO, Any
 
+import requests
 import yaml
 
 from .constants import (
@@ -21,6 +23,7 @@ from .constants import (
     DEFAULT_STARTUP_TIMEOUT,
     ENV_MOCK_WIRE,
     ENV_SHOW_WORKER_LOGS,
+    ENV_STARTUP_PROFILE,
     ENV_VLLM_SERVICER_IMPL,
     ENV_WORKER_RUST_LOG,
     HEALTH_CHECK_INTERVAL,
@@ -31,16 +34,21 @@ from .constants import (
     WorkerType,
     effective_startup_timeout,
     get_gpu_offset,
+    get_gpu_vendor,
     get_mm_processing,
     get_mock_wire,
     get_runtime,
     get_servicer_impl,
     get_servicer_impl_setting,
+    get_startup_profile,
     get_vllm_mm_processor,
     get_zmq_engine_count,
     host_port,
     moriio_host,
+    pd_rdma_required,
+    profile_startup_timeout,
     sglang_transfer_backend,
+    startup_profile_definition,
     trtllm_runs_engines_own_servicer,
     vllm_kv_backend,
     vllm_moriio_backend,
@@ -50,6 +58,7 @@ from .model_specs import get_model_spec
 from .process_utils import (
     ProcessExitedError,
     detect_ib_device,
+    detect_rdma_fabric_device_names,
     detect_rdma_fabric_devices,
     get_engine_port,
     get_open_port,
@@ -62,8 +71,65 @@ from .process_utils import (
     wait_for_health,
     wait_for_process_group_exit,
 )
+from .sglang_gptoss import apply_environment as apply_gptoss_environment
+from .sglang_gptoss import prepare_launch as prepare_gptoss_launch
 
 logger = logging.getLogger(__name__)
+
+# Single-node NVIDIA NIXL UCX transport list (CUDA IPC/copy + shm + self + tcp,
+# excluding IB verbs which fail on 64 KiB RLIMIT_MEMLOCK or faulty RoCE ports).
+DEFAULT_NVIDIA_UCX_TLS = "cuda_ipc,cuda_copy,sm,self,tcp"
+
+_UCX_IB_VERBS = frozenset({"rc_verbs", "rc_mlx5", "ud_verbs", "ud_mlx5", "dc_mlx5"})
+_UCX_IB_ALIASES: dict[str, frozenset[str]] = {
+    "all": _UCX_IB_VERBS,
+    "ib": _UCX_IB_VERBS,
+    "rc": frozenset({"rc_verbs", "rc_mlx5"}),
+    "rc_v": frozenset({"rc_verbs"}),
+    "rc_x": frozenset({"rc_mlx5"}),
+    "ud": frozenset({"ud_verbs", "ud_mlx5"}),
+    "ud_v": frozenset({"ud_verbs"}),
+    "ud_x": frozenset({"ud_mlx5"}),
+    "dc": frozenset({"dc_mlx5"}),
+    "dc_x": frozenset({"dc_mlx5"}),
+}
+
+
+def _ucx_tls_allows_ib(tls: str | None) -> bool:
+    """Return True unless ``UCX_TLS`` explicitly excludes InfiniBand/verbs."""
+    if tls is None or not tls.strip():
+        return True
+    raw = tls.strip()
+    if raw.startswith("^"):
+        denied_tokens = {
+            tok.strip().split(":", 1)[0].lower() for tok in raw[1:].split(",") if tok.strip()
+        }
+        expanded: set[str] = set()
+        for tok in denied_tokens:
+            expanded.update(_UCX_IB_ALIASES.get(tok, frozenset({tok})))
+        return not _UCX_IB_VERBS.issubset(expanded)
+    allowed = {tok.strip().split(":", 1)[0].lower() for tok in raw.split(",") if tok.strip()}
+    if "all" in allowed or "ib" in allowed or "srd" in allowed or "efa" in allowed:
+        return True
+    return any(tok.startswith(("rc", "ud", "dc", "ib", "gga")) for tok in allowed)
+
+
+def _use_mooncake_tcp(env: Mapping[str, str] | None = None) -> bool:
+    """Use Mooncake TCP transport for single-node NVIDIA PD unless RDMA is forced.
+
+    PyPI ``mooncake-transfer-engine-cuda13`` wheels build with ``USE_TCP=ON`` and
+    without ``USE_INTRA_NVLINK``, so ``MC_FORCE_TCP=1`` is required to decouple
+    SGLang/vLLM Mooncake workers from RDMA memlock and NIC constraints.
+    """
+    source = os.environ if env is None else env
+    if get_gpu_vendor() != "nvidia":
+        return False
+    if pd_rdma_required(source):
+        return False
+    if source.get("MC_FORCE_HCA", "").strip():
+        return False
+    return True
+
 
 # How much of a log line the failure text of a dead worker quotes.
 LOG_EXCERPT_CHARS = 300
@@ -142,6 +208,20 @@ class Worker:
     # Mock engine only: the port of the mock worker's admin API, where a test
     # states the answers the worker's next requests get.
     admin_port: int | None = None
+    # Host where this worker listens (defaults to DEFAULT_HOST for local workers;
+    # parsed from the endpoint URL for externally managed workers).
+    host: str = DEFAULT_HOST
+    # Externally managed worker (attached via E2E_EXTERNAL_WORKERS): never
+    # launched, signalled, stopped, or port-released by the harness.
+    external: bool = False
+    # Explicit endpoint URL for externally managed workers (preserves scheme
+    # such as http://, https://, or grpc://).
+    external_url: str | None = None
+    # Whether setup_backend should best-effort flush KV cache via the gateway
+    # after attaching this external worker.
+    flush_cache: bool = False
+    # Per-probe timeout (seconds) used for live health checks of external workers.
+    health_timeout: float = 5.0
     # Whether the harness picked ``admin_port`` (and releases it at stop).
     _admin_port_auto: bool = field(default=False, repr=False)
     process: subprocess.Popen | None = field(default=None, repr=False)
@@ -164,6 +244,8 @@ class Worker:
     @property
     def base_url(self) -> str:
         """Base URL for this worker."""
+        if self.external_url is not None:
+            return self.external_url.rstrip("/")
         if self.mode == ConnectionMode.ZMQ:
             # ipc:// worker URL the router binds; the engine dials the tcp
             # handshake port SMG derives from it. Reuse serve's helper so the
@@ -172,8 +254,8 @@ class Worker:
 
             return _zmq_ipc_url(self.port)
         if self.mode == ConnectionMode.GRPC:
-            return f"grpc://{host_port(DEFAULT_HOST, self.port)}"
-        return f"http://{host_port(DEFAULT_HOST, self.port)}"
+            return f"grpc://{host_port(self.host, self.port)}"
+        return f"http://{host_port(self.host, self.port)}"
 
     @property
     def worker_url(self) -> str:
@@ -183,7 +265,11 @@ class Worker:
     @property
     def http_url(self) -> str:
         """HTTP URL (used for health checks even on gRPC workers)."""
-        return f"http://{host_port(DEFAULT_HOST, self.port)}"
+        if self.external_url is not None and self.external_url.lower().startswith(
+            ("http://", "https://")
+        ):
+            return self.external_url.rstrip("/")
+        return f"http://{host_port(self.host, self.port)}"
 
     @property
     def admin_url(self) -> str | None:
@@ -204,6 +290,8 @@ class Worker:
             wait_ready: If True, block until the worker passes health checks.
                 If False, spawn the process and return immediately.
         """
+        if self.external:
+            raise RuntimeError(f"Cannot start externally managed worker {self.base_url}")
         # Every start arms its teardown, before anything is built or spawned for it.
         self._torn_down = False
         cmd = self._build_cmd()
@@ -243,6 +331,12 @@ class Worker:
         ``start(wait_ready=False)`` followed by this call lets a caller spawn
         several workers and wait for all of them afterwards.
         """
+        if self.external:
+            if self.is_healthy(timeout=min(float(timeout), self.health_timeout)):
+                return
+            raise TimeoutError(
+                f"External {self.mode.value} worker {self.model_id} at {self.base_url} is unhealthy"
+            )
         if self.process is None:
             raise RuntimeError(f"Worker {self.model_id} has not been started")
         if self.mode == ConnectionMode.ZMQ:
@@ -293,8 +387,16 @@ class Worker:
         spawned (its launch failed before the spawn) has nothing to wait for;
         its log handle and its ports are released all the same, so a restart
         opens one log file and the port pool keeps its size. A second call
-        finds nothing to do.
+        finds nothing to do. Externally managed workers are never stopped or
+        port-released by the harness.
         """
+        if self.external:
+            logger.debug(
+                "Skipping stop for externally managed worker %s at %s",
+                self.model_id,
+                self.base_url,
+            )
+            return
         if self._torn_down:
             return
         self._torn_down = True
@@ -405,6 +507,13 @@ class Worker:
         launcher, it has exited, or the engine runs inside it (the mock
         worker). :meth:`stop` then :meth:`start` bring the worker back.
         """
+        if self.external:
+            logger.warning(
+                "Refusing to signal externally managed worker %s at %s",
+                self.model_id,
+                self.base_url,
+            )
+            return []
         if self.process is None or self.process.poll() is not None:
             return []
         signalled: list[int] = []
@@ -423,14 +532,41 @@ class Worker:
         )
         return signalled
 
+    def http_serving(self, timeout: float = 5.0) -> bool:
+        """Probe an HTTP worker's ``/health`` endpoint once within ``timeout`` seconds."""
+        try:
+            resp = requests.get(f"{self.http_url}/health", timeout=timeout)
+            return resp.status_code == 200
+        except requests.RequestException:
+            return False
+
+    def is_healthy(self, timeout: float | None = None) -> bool:
+        """Verify live worker health over the worker's configured protocol."""
+        probe_timeout = self.health_timeout if timeout is None else timeout
+        if self.mode == ConnectionMode.GRPC:
+            return self.grpc_serving(timeout=probe_timeout)
+        if self.mode == ConnectionMode.HTTP:
+            return self.http_serving(timeout=probe_timeout)
+        if self.external:
+            return False
+        return self.is_alive()
+
     def is_alive(self) -> bool:
-        """Check if the worker process is still running."""
+        """Check if the worker process is still running (or reachable, if external)."""
+        if self.external:
+            return self.is_healthy()
         return self.process is not None and self.process.poll() is None
 
     def raise_if_exited(self) -> None:
         """End a start-up wait on this worker's exit: the death report (the
         exit status, what the log says, the log's path), raised at once
-        instead of the wait running to its bound."""
+        instead of the wait running to its bound.
+
+        No-op for externally managed workers, which have no local launcher
+        process to exit.
+        """
+        if self.external:
+            return
         if not self.is_alive():
             raise RuntimeError(self._death_report())
 
@@ -462,6 +598,14 @@ class Worker:
         features = spec.get("features", [])
 
         if self.engine == "sglang":
+            model_path, spec = prepare_gptoss_launch(
+                self.engine,
+                self.model_id,
+                model_path,
+                spec,
+                self.extra_engine_args,
+                self.extra_env,
+            )
             if self.mode == ConnectionMode.ZMQ:
                 # The launcher validates the complete engine argument list
                 # (it refuses a DP launch this wire does not carry yet), so
@@ -604,6 +748,13 @@ class Worker:
             config: dict[str, Any]
             if backend == "mooncake":
                 config = {"kv_connector": "MooncakeConnector", "kv_role": kv_role}
+                merged_env = {**os.environ, **(self.extra_env or {})}
+                if not _use_mooncake_tcp(merged_env) and get_gpu_vendor() == "nvidia":
+                    fabric_names = detect_rdma_fabric_device_names()
+                    if fabric_names:
+                        config["kv_connector_extra_config"] = {
+                            "device_name": ",".join(fabric_names)
+                        }
             elif backend == "moriio":
                 config = {
                     "kv_connector": "MoRIIOConnector",
@@ -1020,21 +1171,38 @@ class Worker:
             env.setdefault("NO_PROXY", "*")
             env.setdefault("no_proxy", "*")
 
+        effective_env = {**env, **(self.extra_env or {})}
         if (
             self.worker_type in (WorkerType.PREFILL, WorkerType.DECODE)
             and self.effective_kv_backend() == "nixl"
         ):
-            # NIXL moves KV over UCX, which binds to the mlx5 device closest to
-            # the GPU. A host also exposes mlx5 devices for ordinary VM
-            # networking, and picking one of those breaks the worker: it either
-            # fails to open the device, when that NIC carries no RoCE GIDs, or
-            # opens it and dies on the first transfer, when it has GIDs but
-            # cannot route RDMA. Only the workers whose GPUs sit nearest such a
-            # NIC are affected, so a lane fails or passes by topology. Pin UCX
-            # to the fabric devices to take that choice away.
-            fabric_devices = detect_rdma_fabric_devices()
-            if fabric_devices:
-                env.setdefault("UCX_NET_DEVICES", ",".join(fabric_devices))
+            # Single-node NVIDIA NIXL transfers KV over CUDA IPC/NVLink and
+            # metadata/handshake over shm/self/tcp. Exclude InfiniBand verbs
+            # unless UCX_TLS or E2E_PD_REQUIRE_RDMA explicitly enables RDMA,
+            # since IB CQ creation fails under 64 KiB RLIMIT_MEMLOCK and hangs
+            # on faulty RoCE ports.
+            if (
+                get_gpu_vendor() == "nvidia"
+                and not pd_rdma_required(effective_env)
+                and "UCX_TLS" not in effective_env
+            ):
+                env["UCX_TLS"] = DEFAULT_NVIDIA_UCX_TLS
+                effective_env["UCX_TLS"] = DEFAULT_NVIDIA_UCX_TLS
+            # UCX_NET_DEVICES filters UCT_DEVICE_TYPE_NET for both ib and tcp;
+            # setting IB device specs ("mlx5_*:1") while IB is disabled starves
+            # tcp of OS interfaces. Restrict to fabric NICs only when IB is on.
+            if _ucx_tls_allows_ib(effective_env.get("UCX_TLS")):
+                fabric_devices = detect_rdma_fabric_devices()
+                if fabric_devices:
+                    env.setdefault("UCX_NET_DEVICES", ",".join(fabric_devices))
+
+        if (
+            self.engine in ("sglang", "vllm")
+            and self.worker_type in (WorkerType.PREFILL, WorkerType.DECODE)
+            and self.effective_kv_backend() == "mooncake"
+            and _use_mooncake_tcp(effective_env)
+        ):
+            env.setdefault("MC_FORCE_TCP", "1")
 
         if (
             self.engine == "sglang"
@@ -1094,6 +1262,7 @@ class Worker:
 
         if self.extra_env:
             env.update(self.extra_env)
+        apply_gptoss_environment(self.engine, self.model_id, env, self.extra_env)
         return env
 
     def read_log(self) -> str:
@@ -1205,7 +1374,7 @@ class Worker:
                 "gRPC health check requires grpcio and grpcio-health-checking packages"
             )
 
-        channel = grpc.insecure_channel(host_port(DEFAULT_HOST, self.port))
+        channel = grpc.insecure_channel(host_port(self.host, self.port))
         try:
             if native_trt:
                 try:
@@ -1254,7 +1423,7 @@ class Worker:
 
     def _wait_grpc_healthy(self, timeout: float) -> None:
         """Wait for a gRPC worker to become healthy."""
-        if self.engine == "trtllm":
+        if self.engine == "trtllm" or get_startup_profile() is not None:
             self._last_trt_model_identity = None
             deadline = time.monotonic() + timeout
             while (remaining := deadline - time.monotonic()) > 0:
@@ -1309,11 +1478,85 @@ def _require_rust_servicer_hook() -> None:
 def worker_startup_timeout(model_id: str, timeout: int = DEFAULT_STARTUP_TIMEOUT) -> int:
     """The bound the harness gives a worker of ``model_id`` to start: its spec's
     ``startup_timeout`` (else ``timeout``), raised to the ``E2E_STARTUP_TIMEOUT``
-    floor. ``start_workers`` waits this long for the worker's health; a gateway
+    floor, unless a declared startup profile selects its frozen value.
+    ``start_workers`` waits this long for the worker's health; a gateway
     that registers the same worker needs the same bound for its own wait, so
     both read it here and a term added to one reaches the other.
     """
-    return effective_startup_timeout(get_model_spec(model_id).get("startup_timeout", timeout))
+    # Prove an opt-in selection before even resolving its model spec.
+    if os.environ.get(ENV_STARTUP_PROFILE, "").strip():
+        get_startup_profile()
+    spec = get_model_spec(model_id)
+    profile_bound = profile_startup_timeout(model_id, spec.get("tp", 1))
+    if profile_bound is not None:
+        return profile_bound
+    return effective_startup_timeout(spec.get("startup_timeout", timeout))
+
+
+def validate_startup_profile_worker(
+    model_id: str,
+    engine: str | None = None,
+    mode: ConnectionMode = ConnectionMode.HTTP,
+    worker_type: WorkerType = WorkerType.REGULAR,
+    count: int = 1,
+    gpus: int | None = None,
+    tp: int | None = None,
+    extra_engine_args: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
+    wait_ready: bool = True,
+    **_kwargs,
+) -> None:
+    """Validate the opt-in profile before start_workers prepares any worker."""
+    profile = get_startup_profile()
+    if profile is None:
+        return
+    if type(count) is not int or count != 1:
+        raise ValueError(f"{profile} requires exactly one worker group")
+    definition = startup_profile_definition()
+    if definition is None:
+        raise ValueError(f"{profile} has no startup profile definition")
+    if (
+        (engine or get_runtime()) != "vllm"
+        or mode not in definition.modes
+        or worker_type not in (WorkerType.REGULAR, WorkerType.PREFILL, WorkerType.DECODE)
+    ):
+        raise ValueError(f"{profile} requires its original gRPC worker roles")
+    spec = get_model_spec(model_id)
+    actual_tp = spec.get("tp", 1) if tp is None else tp
+    profile_startup_timeout(model_id, actual_tp)
+    profile_startup_timeout(model_id, spec.get("tp", 1))
+    # The rank-pinning case uses TP1 and DP2 on two devices, not two prefills.
+    original_dp2 = (
+        model_id == "meta-llama/Llama-3.2-1B-Instruct"
+        and worker_type == WorkerType.REGULAR
+        and type(gpus) is int
+        and gpus == 2
+        and extra_engine_args == ["--data-parallel-size", "2"]
+    )
+    expected_gpus = 2 if original_dp2 else actual_tp
+    if gpus is not None and (type(gpus) is not int or gpus != expected_gpus):
+        raise ValueError(f"{profile} requires its original per-worker GPU count")
+    if _kwargs.get("kv_backend") not in (None, "mooncake"):
+        raise ValueError(f"{profile} forbids a per-worker KV backend override")
+    for arg in () if original_dp2 else extra_engine_args or ():
+        option = arg.split("=", 1)[0].replace("_", "-")
+        if option in (
+            "--tensor-parallel-size",
+            "--data-parallel-size",
+            "--data-parallel-size-local",
+            "--model",
+            "--tokenizer",
+            "--config",
+            "--kv-transfer-config",
+        ) or option.startswith(("-tp", "-dp")):
+            raise ValueError(f"{profile} forbids an appended model/TP/DP/KV override")
+    if extra_env and any(
+        key.startswith("E2E_")
+        or key in ("SMG_VLLM_SERVICER_WARMUP", "SMG_VLLM_MM_PROCESSOR", "SMG_VLLM_SERVICER_IMPL")
+        for key in extra_env
+    ):
+        raise ValueError(f"{profile} forbids a worker environment override")
+    return
 
 
 def start_workers(
@@ -1356,6 +1599,19 @@ def start_workers(
     Returns:
         List of started Worker instances.
     """
+    validate_startup_profile_worker(
+        model_id=model_id,
+        engine=engine,
+        mode=mode,
+        worker_type=worker_type,
+        count=count,
+        gpus=gpus,
+        tp=tp,
+        extra_engine_args=extra_engine_args,
+        extra_env=extra_env,
+        wait_ready=wait_ready,
+        kv_backend=kv_backend,
+    )
     # The lane's GPU slice: every worker shifts by E2E_GPU_OFFSET.
     gpu_offset += get_gpu_offset()
     if log_dir is None:
@@ -1381,9 +1637,16 @@ def start_workers(
         gpus_per_worker *= zmq_engine_count
     timeout = worker_startup_timeout(model_id, timeout)
 
-    # Detect IB device for PD workers
+    # Detect IB device only when SGLang Mooncake uses RDMA
     has_pd = worker_type in (WorkerType.PREFILL, WorkerType.DECODE)
-    ib_device = detect_ib_device() if has_pd else None
+    merged_env = {**os.environ, **(extra_env or {})}
+    needs_ib_device = (
+        has_pd
+        and engine == "sglang"
+        and (kv_backend or sglang_transfer_backend()) == "mooncake"
+        and not _use_mooncake_tcp(merged_env)
+    )
+    ib_device = detect_ib_device() if needs_ib_device else None
 
     workers: list[Worker] = []
 

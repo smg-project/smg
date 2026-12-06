@@ -46,6 +46,12 @@ pub(super) async fn health_check_with(
             message: state.shared.health_message(PASSED).to_string(),
         };
     }
+    if state.prepared.get().is_some_and(|runtime| !runtime.ready()) {
+        return sg::HealthCheckResponse {
+            healthy: false,
+            message: "prepared runtime unhealthy or quarantined".to_string(),
+        };
+    }
     if health_probe::disaggregated_role(&state.model.server_args_json) {
         return sg::HealthCheckResponse {
             healthy: true,
@@ -61,7 +67,10 @@ pub(super) async fn health_check_with(
             }
         }
     };
-    let verdict = health_probe::run(timeout, || client.last_output_at(), probe(state)).await;
+    // The probe is a whole generate request: boxed, it leaves the future of
+    // the health check small.
+    let probe = Box::pin(probe(state));
+    let verdict = health_probe::run(timeout, || client.last_output_at(), probe).await;
     sg::HealthCheckResponse {
         healthy: verdict.healthy(),
         message: match verdict {
@@ -155,6 +164,32 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
     let ready = state.shared.ready();
     let max_total_num_tokens = state.shared.kv_capacity_tokens();
     let mut server_args = struct_from_json(&model.server_args_json);
+    if let Some(config) = &state.managed_config {
+        let managed_ready = state.prepared.get().is_some_and(|runtime| runtime.ready());
+        let capability = config.capabilities(managed_ready);
+        for (key, value) in [
+            (
+                "sglang_prepared",
+                serde_json::to_string(&capability).unwrap_or_default(),
+            ),
+            (
+                "sglang_prepared_key",
+                smg_grpc_client::sglang_managed::prepared_pairing_key(&capability),
+            ),
+        ] {
+            server_args.fields.insert(
+                key.into(),
+                prost_types::Value {
+                    kind: Some(prost_types::value::Kind::StringValue(value)),
+                },
+            );
+        }
+    }
+    // The servicer writes the key itself because the launcher's package has
+    // its own version.
+    server_args
+        .fields
+        .extend([engine_zmq_adapter::cache_partition_fields_arg()]);
     if state.media.is_some() {
         for (key, value) in [
             ("mm_processor", "smg"),

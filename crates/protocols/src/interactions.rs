@@ -10,8 +10,8 @@ use validator::{Validate, ValidationError};
 
 use super::{
     common::{
-        default_true, deserialize_null_as_false, empty_tool_name, invalid, Function,
-        GenerationRequest,
+        default_true, deserialize_null_as_false, empty_tool_name, invalid,
+        validate_stop_sequence_len, Function, GenerationRequest,
     },
     sampling_params::validate_top_p_value,
     validated::Normalizable,
@@ -340,6 +340,9 @@ pub enum Delta {
         data: Option<String>,
         uri: Option<String>,
         mime_type: Option<AudioMimeType>,
+        /// The audio's channel count and sample rate, as the public API takes them
+        channels: Option<u32>,
+        sample_rate: Option<u32>,
     },
     /// Document delta
     Document {
@@ -486,7 +489,10 @@ pub enum InteractionsTool {
     /// Function tool with function declaration
     Function(Function),
     /// Google Search built-in tool
-    GoogleSearch {},
+    GoogleSearch {
+        /// The kinds of search to run (`web_search`, `image_search`, ...)
+        search_types: Option<Vec<String>>,
+    },
     /// Code Execution built-in tool
     CodeExecution {},
     /// URL Context built-in tool
@@ -496,7 +502,8 @@ pub enum InteractionsTool {
         name: Option<String>,
         url: Option<String>,
         headers: Option<HashMap<String, String>>,
-        allowed_tools: Option<AllowedTools>,
+        /// The server's tools the model may call, a list of configurations
+        allowed_tools: Option<Vec<AllowedTools>>,
     },
     /// File Search built-in tool
     FileSearch {
@@ -506,6 +513,29 @@ pub enum InteractionsTool {
         top_k: Option<u32>,
         /// Metadata filter for search
         metadata_filter: Option<String>,
+    },
+    /// Computer Use built-in tool. The open sets of values (the
+    /// environment, the safety policies) are kept as strings.
+    ComputerUse {
+        environment: Option<String>,
+        excluded_predefined_functions: Option<Vec<String>>,
+        disabled_safety_policies: Option<Vec<String>>,
+        enable_prompt_injection_detection: Option<bool>,
+    },
+    /// Google Maps built-in tool
+    GoogleMaps {
+        enable_widget: Option<bool>,
+        latitude: Option<f64>,
+        longitude: Option<f64>,
+    },
+    /// Retrieval built-in tool. Each source's configuration is kept as
+    /// written, as the gateway reads none of them.
+    Retrieval {
+        retrieval_types: Option<Vec<String>>,
+        vertex_ai_search_config: Option<Value>,
+        rag_store_config: Option<Value>,
+        exa_ai_search_config: Option<Value>,
+        parallel_ai_search_config: Option<Value>,
     },
 }
 
@@ -519,13 +549,19 @@ pub struct AllowedTools {
     pub tools: Option<Vec<String>>,
 }
 
+/// A tool choice mode. The SDK keeps the set open, so a mode this build does
+/// not name is kept as written (`Other`), as the tools' other open sets are.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ToolChoiceType {
     Auto,
     Any,
     None,
     Validated,
+    /// A mode this build does not name, kept as the client wrote it
+    #[serde(untagged)]
+    Other(String),
 }
 
 // ============================================================================
@@ -732,6 +768,9 @@ pub enum Content {
         data: Option<String>,
         uri: Option<String>,
         mime_type: Option<AudioMimeType>,
+        /// The audio's channel count and sample rate, as the public API takes them
+        channels: Option<u32>,
+        sample_rate: Option<u32>,
     },
 
     /// Document content (PDF)
@@ -747,6 +786,9 @@ pub enum Content {
         uri: Option<String>,
         mime_type: Option<VideoMimeType>,
         resolution: Option<MediaResolution>,
+        /// How the video is sampled, kept as written
+        processing: Option<Value>,
+        name: Option<String>,
     },
 
     /// Thought content
@@ -866,6 +908,11 @@ pub struct Annotation {
     pub end_index: Option<u32>,
     /// Source attributed for a portion of the text (URL, title, or other identifier)
     pub source: Option<String>,
+    /// The annotation's other keys, kept as written: its `type`
+    /// (`url_citation`, `file_citation`, `place_citation`, `speech_metadata`,
+    /// `word_info`) and that kind's fields.
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
 }
 
 /// Arguments for URL context call
@@ -1277,12 +1324,122 @@ fn validate_stop_sequences(seqs: &[String]) -> Result<(), ValidationError> {
             "Stop sequences cannot contain empty strings".to_string(),
         ));
     }
-    Ok(())
+    seqs.iter()
+        .try_for_each(|s| validate_stop_sequence_len("stop_sequences", s))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audio content keeps its channel count and sample rate, video its
+    /// processing and name, and a text annotation its kind and that kind's
+    /// fields, as the public API writes them. An audio delta keeps its rate.
+    #[test]
+    fn content_keeps_the_audio_video_and_annotation_fields_the_public_api_added() {
+        let contents = serde_json::json!([
+            {"type": "audio", "data": "AAAA", "mime_type": "audio/wav", "channels": 1, "sample_rate": 24000},
+            {
+                "type": "video",
+                "uri": "https://example.com/clip.mp4",
+                "mime_type": "video/mp4",
+                "processing": {"type": "static", "fps": 2.0, "start_offset": "10s"},
+                "name": "clip"
+            },
+            {"type": "text", "text": "Paris is the capital of France.", "annotations": [
+                {
+                    "type": "url_citation",
+                    "start_index": 0,
+                    "end_index": 31,
+                    "url": "https://en.wikipedia.org/wiki/Paris",
+                    "title": "Paris"
+                },
+                {
+                    "type": "file_citation",
+                    "start_index": 0,
+                    "end_index": 5,
+                    "file_name": "atlas.pdf",
+                    "page_number": 12,
+                    "source": "fileSearchStores/atlas/documents/d1"
+                }
+            ]}
+        ]);
+        let request: InteractionsRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "input": contents, "store": false
+        }))
+        .unwrap();
+        let written = crate::common::to_value_exact(&request).unwrap();
+        assert_eq!(written["input"], contents);
+
+        let delta: Delta = serde_json::from_value(serde_json::json!({
+            "type": "audio", "data": "AAAA", "mime_type": "audio/wav", "channels": 2, "sample_rate": 48000
+        }))
+        .unwrap();
+        let written = serde_json::to_value(&delta).unwrap();
+        assert_eq!(
+            (written["channels"].clone(), written["sample_rate"].clone()),
+            (serde_json::json!(2), serde_json::json!(48000))
+        );
+    }
+
+    /// The tools the public API declares beside the ones the gateway knew
+    /// read, validate and are written back as sent: computer use, Google
+    /// Maps, retrieval, an MCP server's list of allowed tools, and Google
+    /// Search's search types.
+    #[test]
+    fn a_request_declaring_each_public_tool_writes_it_back_as_sent() {
+        let tools = serde_json::json!([
+            {
+                "type": "computer_use",
+                "environment": "browser",
+                "excluded_predefined_functions": ["drag_and_drop"],
+                "disabled_safety_policies": ["financial_transactions"],
+                "enable_prompt_injection_detection": true
+            },
+            {"type": "google_maps", "enable_widget": true, "latitude": 37.7749, "longitude": -122.4194},
+            {
+                "type": "retrieval",
+                "retrieval_types": ["vertex_ai_search"],
+                "vertex_ai_search_config": {"datastores": ["projects/p/locations/global/dataStores/d"]}
+            },
+            {
+                "type": "mcp_server",
+                "name": "weather",
+                "url": "https://mcp.example.com/mcp",
+                "allowed_tools": [{"mode": "validated", "tools": ["get_forecast"]}]
+            },
+            {"type": "google_search", "search_types": ["web_search", "image_search"]}
+        ]);
+        let request: InteractionsRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "input": "Find a cafe near the office.", "store": false, "tools": tools
+        }))
+        .unwrap();
+        assert!(request.validate().is_ok(), "{:?}", request.validate());
+        let written = crate::common::to_value_exact(&request).unwrap();
+        assert_eq!(written["tools"], tools);
+
+        let open_mode: InteractionsRequest = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "input": "Find a cafe near the office.",
+            "store": false,
+            "tools": [{
+                "type": "mcp_server",
+                "name": "maps",
+                "allowed_tools": [{"mode": "a_mode_of_no_api", "tools": ["find_place"]}]
+            }],
+            "generation_config": {"tool_choice": "a_mode_of_no_api"}
+        }))
+        .unwrap();
+        let written = crate::common::to_value_exact(&open_mode).unwrap();
+        assert_eq!(
+            written["tools"][0]["allowed_tools"][0]["mode"],
+            "a_mode_of_no_api"
+        );
+        assert_eq!(
+            written["generation_config"]["tool_choice"],
+            "a_mode_of_no_api"
+        );
+    }
 
     /// A modeled field's camelCase spelling fills the typed field, where the
     /// gateway's checks read it, and leaves `other` empty; it is written back
@@ -1427,7 +1584,7 @@ mod tests {
     #[test]
     fn a_function_tool_has_a_name() {
         let tools = |names: &[&str]| -> Vec<InteractionsTool> {
-            let mut tools = vec![InteractionsTool::GoogleSearch {}];
+            let mut tools = vec![InteractionsTool::GoogleSearch { search_types: None }];
             tools.extend(names.iter().map(|name| {
                 serde_json::from_value::<InteractionsTool>(
                     serde_json::json!({"type": "function", "name": name}),
@@ -1531,6 +1688,14 @@ mod tests {
                 "Stop sequences cannot contain empty strings".to_string()
             )
         );
+    }
+
+    #[test]
+    fn a_stop_sequence_longer_than_the_bound_is_refused() {
+        assert!(validate_stop_sequences(&["s".repeat(1024)]).is_ok());
+        let (code, message) = refusal(validate_stop_sequences(&["s".repeat(1025)]));
+        assert_eq!(code, "stop_sequence_too_long");
+        assert!(message.contains("at most 1024 bytes"), "{message}");
     }
 
     /// The routing text joins every text piece with one space, empty pieces

@@ -468,11 +468,34 @@ fn is_path(path: &str) -> bool {
         .all(|key| !key.is_empty() && key.chars().all(pyre::is_word))
 }
 
-/// `_PLACEHOLDER.search(s)`.
+#[cfg(test)]
+thread_local! {
+    /// The steps the checks of a transform took, one a byte `has_placeholder`
+    /// read and one a comparison of two paths in `shares_values`: for a test
+    /// to count.
+    pub(crate) static TRANSFORM_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One step of a check of a transform, counted in tests alone.
+fn transform_step() {
+    #[cfg(test)]
+    TRANSFORM_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
+/// `_PLACEHOLDER.search(s)`. A path holds no brace, so only the opening brace
+/// nearest ahead of a closing brace can start one: one pass over the bytes.
 fn has_placeholder(s: &str) -> bool {
-    s.match_indices('{').any(|(at, _)| {
-        let rest = &s[at + 1..];
-        rest.find('}').is_some_and(|end| is_path(&rest[..end]))
+    let mut open = None;
+    s.bytes().enumerate().any(|(at, byte)| {
+        transform_step();
+        match byte {
+            b'{' => {
+                open = Some(at);
+                false
+            }
+            b'}' => open.take().is_some_and(|start| is_path(&s[start + 1..at])),
+            _ => false,
+        }
     })
 }
 
@@ -516,10 +539,15 @@ pub(crate) fn shares_values(transform: &Value, each: bool, parser: ContentParser
     let mut all = Vec::new();
     paths(transform, &mut all);
     all.retain(|p| each || p[0] == "content");
-    all.iter().enumerate().any(|(i, a)| {
-        all[i + 1..]
-            .iter()
-            .any(|b| a.starts_with(b) || b.starts_with(a))
+    // Once sorted, a path that begins another (or equals it) begins its
+    // right-hand neighbour too: neighbours alone are compared.
+    all.sort_unstable_by(|a, b| {
+        transform_step();
+        a.cmp(b)
+    });
+    all.windows(2).any(|pair| {
+        transform_step();
+        pair[1].starts_with(&pair[0])
     })
 }
 

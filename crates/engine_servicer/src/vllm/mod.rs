@@ -41,11 +41,16 @@ mod info;
 mod media;
 mod service;
 #[cfg(test)]
+#[path = "../../tests/unit/vllm/tests.rs"]
 mod tests;
 
 use std::{sync::Arc, time::Duration};
 
 use engine::connect_engine;
+use engine_zmq_adapter::{
+    structured_outputs_backend_from_config, ConstraintKinds, StructuredOutputBackend,
+    StructuredOutputsBackendConfig, StructuredOutputsSupport,
+};
 use llm_tokenizer::traits::Tokenizer;
 use media::MediaGate;
 pub use media::{
@@ -101,6 +106,13 @@ pub struct VllmModelInfo {
     pub kv_connector: String,
     pub kv_role: String,
     pub kv_engine_id: String,
+    /// How many trailing prompt tokens a PD decode side still computes
+    /// itself after its KV pull, as the launcher reads it off the engine's
+    /// config: the last token, recomputed to sample the next, or the
+    /// speculative drafter's prefill lookahead where it is longer (vLLM's
+    /// `num_prefill_lookahead_tokens`, which NIXL pulls short of). 0 when
+    /// unknown, and then a request's handoff claim loosens no prompt bound.
+    pub pd_local_tail: u32,
     /// Whether a Mooncake connector runs in the engine at all, as the
     /// launcher reads it off the raw `kv_transfer_config` (the top-level
     /// connector or any child a wrapper lists, whatever `kv_connector`
@@ -191,6 +203,38 @@ pub struct VllmModelInfo {
     /// the launcher did not say (an older one): the wire is then classified
     /// by what it shows.
     pub log_stats: Option<bool>,
+}
+
+/// What the engine enforces of a structured request, read off the
+/// launcher's facts: the backend `structured_outputs_backend` names.
+/// `outlines` and `lm-format-enforcer` compile JSON schemas, regular
+/// expressions and choices, `lm-format-enforcer` a bare JSON object too.
+/// Each fails an EBNF grammar and a structural tag at compile, and
+/// `outlines` a bare JSON object. `guidance` compiles every kind, a
+/// structural tag by its `structures` and `triggers` alone: the adapter
+/// refuses it a tag without them. Every other name compiles every kind or
+/// is not judged here. The adapter refuses a constraint outside this before
+/// the engine, as on every wire.
+pub(super) fn structured_outputs_support(model: &VllmModelInfo) -> StructuredOutputsSupport {
+    use StructuredOutputBackend::{LmFormatEnforcer, Outlines};
+
+    let backend = structured_outputs_backend_from_config(&model.structured_outputs_backend);
+    match backend {
+        StructuredOutputsBackendConfig::Pinned(pinned @ (Outlines | LmFormatEnforcer)) => {
+            StructuredOutputsSupport::new(
+                backend,
+                ConstraintKinds {
+                    json_schema: true,
+                    json_object: pinned == LmFormatEnforcer,
+                    regex: true,
+                    ebnf: false,
+                    choice: true,
+                    structural_tag: false,
+                },
+            )
+        }
+        _ => backend.into(),
+    }
 }
 
 /// How to bind, where the engine dials in, and what to advertise.

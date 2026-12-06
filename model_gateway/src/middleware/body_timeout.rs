@@ -12,7 +12,8 @@
 //! admission or a slow handler never trips them. A read the payload limit
 //! ended is answered here too, as 413: the limit layers sit outside this
 //! wrapper, which boxes their error once more, past where the JSON
-//! extractor's own 413 branch looks for it.
+//! extractor's own 413 branch looks for it. Under `stall_only` the
+//! handler's own answer to such a read stands.
 
 use std::{
     future::Future,
@@ -78,6 +79,9 @@ pub struct RequestBodyTimeouts {
     stall: Option<Duration>,
     /// Longest read overall (`request_timeout_secs`).
     total: Duration,
+    /// Whether a body that crosses the payload limit is answered 413 here;
+    /// where not, the handler's own answer to the cut body stands.
+    answers_too_large: bool,
 }
 
 impl RequestBodyTimeouts {
@@ -88,6 +92,20 @@ impl RequestBodyTimeouts {
                 secs => Some(Duration::from_secs(secs)),
             },
             total: Duration::from_secs(config.request_timeout_secs),
+            answers_too_large: true,
+        }
+    }
+
+    /// The stall clock alone, with no bound on the read overall: for a body
+    /// that may be long and still live (an upload), where only a client that
+    /// stops sending is ended. A total no instant can hold is a deadline that
+    /// never comes ([`deadline_from_now`]). A body over the payload limit
+    /// keeps the handler's own answer to it.
+    pub(crate) fn stall_only(self) -> Self {
+        Self {
+            total: Duration::MAX,
+            answers_too_large: false,
+            ..self
         }
     }
 }
@@ -129,7 +147,7 @@ fn settled(timeouts: RequestBodyTimeouts, outcome: &AtomicU8, response: Response
                 format!("Request body was not complete after {timeout_secs} seconds"),
             )
         }
-        TOO_LARGE => request_body_too_large_response(),
+        TOO_LARGE if timeouts.answers_too_large => request_body_too_large_response(),
         _ => response,
     }
 }
@@ -236,8 +254,12 @@ pub(super) fn crossed_payload_limit(err: &axum::Error) -> bool {
 struct TimedBody {
     inner: Body,
     stall: Option<Duration>,
-    /// Armed on the first pending poll of a wait, cleared on progress.
+    /// Boxed on the first pending poll of the first wait and held for the
+    /// body: progress disarms it, and the next wait sets it again in place of
+    /// a new box, so a body read in many waits boxes one stall timer.
     stall_timer: Option<Pin<Box<Sleep>>>,
+    /// Whether `stall_timer` times the wait in progress.
+    stall_armed: bool,
     /// When the request timeout ends, read once at the wrap; the timer that
     /// waits for it is built on the first poll that has to wait, as the stall
     /// timer is: a body that arrives whole never waits, and a timer boxed at
@@ -246,6 +268,7 @@ struct TimedBody {
     deadline: Option<Pin<Box<Sleep>>>,
     outcome: Arc<AtomicU8>,
     ended: bool,
+    upload_wait: UploadWait,
 }
 
 /// `now + total`, saturated to a far future when the sum does not fit an
@@ -253,9 +276,83 @@ struct TimedBody {
 /// `request_timeout_secs`, a shutdown grace written as the largest number)
 /// are a deadline that never comes, as `tokio::time::sleep` treats them.
 pub(crate) fn deadline_from_now(total: Duration) -> tokio::time::Instant {
-    let now = tokio::time::Instant::now();
+    deadline_after(tokio::time::Instant::now(), total)
+}
+
+/// [`deadline_from_now`] from a `now` the caller has read.
+fn deadline_after(now: tokio::time::Instant, total: Duration) -> tokio::time::Instant {
     now.checked_add(total)
         .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 30))
+}
+
+/// How long one read of a request body waited for the client: from its first
+/// poll that found the body pending to where the reader drops the body. The
+/// drop adds it to the request's stamp (`RequestStarted::upload_waited`), for
+/// the dispatch wait counted without the upload. A body that never waited
+/// reads no clock and writes nothing.
+#[derive(Default)]
+struct UploadWait(Option<tokio::time::Instant>);
+
+impl UploadWait {
+    /// A poll found the body pending. `Some(now)` on the first such poll,
+    /// which starts the wait: its one clock read, handed back for a timer
+    /// armed at the same poll.
+    fn pending(&mut self) -> Option<tokio::time::Instant> {
+        if self.0.is_some() {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        self.0 = Some(now);
+        Some(now)
+    }
+}
+
+impl Drop for UploadWait {
+    fn drop(&mut self) {
+        if let Some(since) = self.0 {
+            super::request_start::RequestStarted::upload_waited(since.elapsed());
+        }
+    }
+}
+
+/// `body` under the upload wait this layer's body measures, for a reader
+/// outside the layer: the WASM request hook, which reads the body ahead of
+/// it.
+pub(crate) fn upload_measured(body: Body) -> Body {
+    Body::new(UploadMeasured {
+        inner: body,
+        wait: UploadWait::default(),
+    })
+}
+
+struct UploadMeasured {
+    inner: Body,
+    wait: UploadWait,
+}
+
+impl http_body::Body for UploadMeasured {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_frame(cx);
+        if polled.is_pending() {
+            this.wait.pending();
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 impl TimedBody {
@@ -264,10 +361,12 @@ impl TimedBody {
             inner,
             stall: timeouts.stall,
             stall_timer: None,
+            stall_armed: false,
             deadline_at: deadline_from_now(timeouts.total),
             deadline: None,
             outcome,
             ended: false,
+            upload_wait: UploadWait::default(),
         }
     }
 
@@ -299,7 +398,7 @@ impl http_body::Body for TimedBody {
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Pending => {}
             Poll::Ready(frame) => {
-                this.stall_timer = None;
+                this.stall_armed = false;
                 if matches!(&frame, Some(Err(err)) if crossed_payload_limit(err)) {
                     this.outcome.store(TOO_LARGE, Ordering::Release);
                 }
@@ -316,10 +415,25 @@ impl http_body::Body for TimedBody {
                 "request body still incomplete at the request timeout",
             );
         }
+        // The body waits for the client. Its first wait starts the upload
+        // wait, on the clock read the stall timer of that wait is built on.
+        let first_wait = this.upload_wait.pending();
         if let Some(stall) = this.stall {
-            let timer = this
-                .stall_timer
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep(stall)));
+            let rearm = !this.stall_armed;
+            this.stall_armed = true;
+            let stall_at = || match first_wait {
+                Some(now) => deadline_after(now, stall),
+                None => deadline_from_now(stall),
+            };
+            let timer = match &mut this.stall_timer {
+                Some(timer) => {
+                    if rearm {
+                        timer.as_mut().reset(stall_at());
+                    }
+                    timer
+                }
+                empty => empty.insert(Box::pin(tokio::time::sleep_until(stall_at()))),
+            };
             if timer.as_mut().poll(cx).is_ready() {
                 return this.end(
                     STALLED,
@@ -340,217 +454,5 @@ impl http_body::Body for TimedBody {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::convert::Infallible;
-
-    use axum::{body::to_bytes, Router};
-    use futures::{stream, StreamExt};
-    use tokio::time::Instant;
-    use tower::ServiceExt;
-
-    use super::{super::request_start::RequestStarted, *};
-    use crate::middleware::{
-        test_support::{echo_request, echo_route, json_of, ECHO_PATH},
-        RequestBodyLimitLayer,
-    };
-
-    fn app(timeouts: RequestBodyTimeouts) -> Router {
-        Router::new()
-            .route(ECHO_PATH, echo_route())
-            .layer(timeouts.layer())
-    }
-
-    fn timeouts(stall_secs: u64, total_secs: u64) -> RequestBodyTimeouts {
-        RequestBodyTimeouts {
-            stall: (stall_secs > 0).then(|| Duration::from_secs(stall_secs)),
-            total: Duration::from_secs(total_secs),
-        }
-    }
-
-    /// One byte per `interval`, `frames` times, then the end of the body.
-    fn trickle(frames: usize, interval: Duration) -> Body {
-        Body::from_stream(stream::unfold(0usize, move |sent| async move {
-            if sent == frames {
-                return None;
-            }
-            tokio::time::sleep(interval).await;
-            Some((Ok::<_, Infallible>(Bytes::from_static(b"x")), sent + 1))
-        }))
-    }
-
-    async fn error_code(response: Response) -> String {
-        let json = json_of(response).await;
-        json["error"]["code"].as_str().unwrap().to_string()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_complete_body_passes_through_untouched() {
-        let response = app(timeouts(5, 60))
-            .oneshot(echo_request(Body::from("payload")))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(&body[..], b"payload");
-    }
-
-    /// A body that stops after its first bytes ends with 408 once a single
-    /// client wait reaches the stall timeout, long before the request
-    /// timeout.
-    #[tokio::test(start_paused = true)]
-    async fn a_stalled_body_is_408_request_body_stalled() {
-        let body = Body::from_stream(
-            stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"{\"partial\":"))])
-                .chain(stream::pending()),
-        );
-        let started = Instant::now();
-        let response = app(timeouts(5, 120))
-            .oneshot(echo_request(body))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-        assert_eq!(error_code(response).await, REQUEST_BODY_STALLED);
-        let waited = started.elapsed();
-        assert!(
-            waited >= Duration::from_secs(5) && waited < Duration::from_secs(6),
-            "ended after {waited:?}, expected the 5 s stall timeout"
-        );
-    }
-
-    /// A trickle whose waits each stay under the stall timeout is still cut
-    /// at the request timeout.
-    #[tokio::test(start_paused = true)]
-    async fn a_trickling_body_is_cut_at_the_request_timeout() {
-        let started = Instant::now();
-        let response = app(timeouts(5, 20))
-            .oneshot(echo_request(trickle(usize::MAX, Duration::from_secs(1))))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-        assert_eq!(error_code(response).await, REQUEST_BODY_TIMEOUT);
-        let waited = started.elapsed();
-        assert!(
-            waited >= Duration::from_secs(20) && waited < Duration::from_secs(22),
-            "ended after {waited:?}, expected the 20 s request timeout"
-        );
-    }
-
-    /// The deadline is armed where this layer is reached, inside the
-    /// admission layers: time the request spent before it (a wait for a
-    /// permit; here an entry stamp 15 s in the past) is not the client's
-    /// budget, which stays the whole request timeout.
-    #[tokio::test(start_paused = true)]
-    async fn time_before_this_layer_leaves_the_request_timeout_whole() {
-        let started = Instant::now();
-        let earlier = started
-            .into_std()
-            .checked_sub(Duration::from_secs(15))
-            .expect("the clock has been running for fifteen seconds");
-        let request = echo_request(trickle(usize::MAX, Duration::from_secs(1)));
-        let response = RequestStarted::at(earlier)
-            .scope(app(timeouts(5, 20)).oneshot(request))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-        assert_eq!(error_code(response).await, REQUEST_BODY_TIMEOUT);
-        let waited = started.elapsed();
-        assert!(
-            waited >= Duration::from_secs(20) && waited < Duration::from_secs(22),
-            "ended after {waited:?}, expected the whole 20 s request timeout from this layer"
-        );
-    }
-
-    /// The request timeout counts from the wrap, where this layer is
-    /// reached, not from the first read of the body: a handler that reads
-    /// late is cut at the timeout the wrap started.
-    #[tokio::test(start_paused = true)]
-    async fn the_request_timeout_counts_from_the_wrap_not_from_the_first_read() {
-        let wrapped_at = Instant::now();
-        let (request, outcome) = timed(
-            echo_request(trickle(usize::MAX, Duration::from_secs(1))),
-            timeouts(0, 5),
-        );
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let read = to_bytes(request.into_body(), usize::MAX).await;
-        assert!(read.is_err(), "the body ends with the timeout's error");
-        assert_eq!(outcome.load(Ordering::Acquire), TIMED_OUT);
-        let waited = wrapped_at.elapsed();
-        assert!(
-            waited >= Duration::from_secs(5) && waited < Duration::from_secs(6),
-            "cut {waited:?} after the wrap: the 5 s timeout counted from the wrap, not from the first read at 3 s"
-        );
-    }
-
-    /// A `request_timeout_secs` no instant can hold (the "no timeout" idiom;
-    /// validation rejects only zero) is a deadline that never comes, as the
-    /// replaced `sleep` saturated to, not an overflow at the wrap.
-    #[tokio::test(start_paused = true)]
-    async fn a_total_no_instant_can_hold_is_a_deadline_that_never_comes() {
-        let (request, outcome) = timed(
-            echo_request(trickle(3, Duration::from_secs(86_400 * 365))),
-            timeouts(0, u64::MAX),
-        );
-        let read = to_bytes(request.into_body(), usize::MAX).await;
-        assert_eq!(
-            read.expect("three frames a year apart arrive whole"),
-            Bytes::from_static(b"xxx")
-        );
-        assert_ne!(outcome.load(Ordering::Acquire), TIMED_OUT);
-    }
-
-    /// Progress inside the stall window resets the watchdog: a slow but
-    /// moving upload that completes before the request timeout is served.
-    #[tokio::test(start_paused = true)]
-    async fn a_slow_but_moving_body_is_served() {
-        let response = app(timeouts(5, 60))
-            .oneshot(echo_request(trickle(4, Duration::from_secs(3))))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(&body[..], b"xxxx");
-    }
-
-    /// With the stall watchdog off (0), only the request timeout bounds the
-    /// read.
-    #[tokio::test(start_paused = true)]
-    async fn stall_watchdog_off_leaves_the_request_timeout() {
-        let body = Body::from_stream(stream::pending::<Result<Bytes, Infallible>>());
-        let started = Instant::now();
-        let response = app(timeouts(0, 10))
-            .oneshot(echo_request(body))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-        assert_eq!(error_code(response).await, REQUEST_BODY_TIMEOUT);
-        assert!(started.elapsed() >= Duration::from_secs(10));
-    }
-
-    /// A read the payload limit cut short is 413 request_body_too_large,
-    /// whatever the handler made of the failed read: the limit layer sits
-    /// outside the watchdog, so its error reaches the handler boxed once
-    /// more, past where the extractors look for it.
-    #[tokio::test(start_paused = true)]
-    async fn a_body_over_the_payload_limit_is_413_request_body_too_large() {
-        let app = app(timeouts(5, 60)).layer(RequestBodyLimitLayer::new(8));
-        let response = app
-            .oneshot(echo_request(Body::from("more than eight bytes")))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(error_code(response).await, "request_body_too_large");
-    }
-
-    /// Any other failed read keeps the handler's own answer.
-    #[tokio::test(start_paused = true)]
-    async fn another_failed_read_keeps_the_handlers_answer() {
-        let body = Body::from_stream(stream::iter([Err::<Bytes, _>(std::io::Error::other(
-            "connection reset",
-        ))]));
-        let response = app(timeouts(5, 60))
-            .oneshot(echo_request(body))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-}
+#[path = "../../tests/unit/middleware/body_timeout/tests.rs"]
+mod tests;

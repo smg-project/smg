@@ -4,37 +4,78 @@
 use std::sync::Arc;
 
 use llm_tokenizer::{
-    stop::{StopSequenceConfig, StopSequenceDecoder},
+    stop::{StopRules, StopSequenceConfig, StopSequenceDecoder},
     traits::Tokenizer,
 };
 use tonic::Status;
 
-/// The string-stop matcher for a request, or `None` when it carries no
-/// string stops. Visible (included-in-output) stops only change the text
-/// the Router trims; the servicer only needs the match itself.
-pub(crate) fn stop_decoder(
-    tokenizer: Option<&Arc<dyn Tokenizer>>,
-    stops: &[String],
+/// A request's string stops, built once: every choice gets a matcher of its
+/// own over them ([`Self::decoder`]). Visible (included-in-output) stops only
+/// change the text the Router trims; the servicer only needs the match itself.
+pub(crate) struct RequestStops {
+    tokenizer: Arc<dyn Tokenizer>,
+    rules: StopRules,
     skip_special_tokens: bool,
-) -> Result<Option<StopSequenceDecoder>, Status> {
-    if stops.is_empty() {
-        return Ok(None);
+}
+
+impl RequestStops {
+    /// The rules of `stops`, or `None` when the request carries no string
+    /// stops.
+    pub(crate) fn new(
+        tokenizer: Option<&Arc<dyn Tokenizer>>,
+        stops: &[String],
+        skip_special_tokens: bool,
+    ) -> Result<Option<Self>, Status> {
+        if stops.is_empty() {
+            return Ok(None);
+        }
+        let Some(tokenizer) = tokenizer else {
+            return Err(Status::failed_precondition(
+                "string `stop` sequences need the model tokenizer, which this servicer could not \
+                 load; start it with a local tokenizer directory",
+            ));
+        };
+        let mut config = StopSequenceConfig::default();
+        for stop in stops {
+            config = config.with_stop_sequence(stop.clone());
+        }
+        #[cfg(test)]
+        RULE_BUILDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(stops.to_vec());
+        Ok(Some(Self {
+            tokenizer: Arc::clone(tokenizer),
+            rules: StopRules::new(config),
+            skip_special_tokens,
+        }))
     }
-    let Some(tokenizer) = tokenizer else {
-        return Err(Status::failed_precondition(
-            "string `stop` sequences need the model tokenizer, which this servicer could not \
-             load; start it with a local tokenizer directory",
-        ));
-    };
-    let mut config = StopSequenceConfig::default();
-    for stop in stops {
-        config = config.with_stop_sequence(stop.clone());
+
+    /// One choice's matcher: a decode state of its own over the request's
+    /// rules, which it copies, not rebuilds.
+    pub(crate) fn decoder(&self) -> StopSequenceDecoder {
+        StopSequenceDecoder::for_stop_matching_with_rules(
+            Arc::clone(&self.tokenizer),
+            self.rules.clone(),
+            self.skip_special_tokens,
+        )
     }
-    Ok(Some(StopSequenceDecoder::for_stop_matching(
-        Arc::clone(tokenizer),
-        config,
-        skip_special_tokens,
-    )))
+}
+
+/// Every stop list this test binary built rules for, one entry a build: a
+/// case counts its own request's builds by a stop list no other case sends.
+#[cfg(test)]
+static RULE_BUILDS: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::new(Vec::new());
+
+/// How many times this test binary built the rules of `stops`.
+#[cfg(test)]
+pub(crate) fn rule_builds(stops: &[String]) -> usize {
+    RULE_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|built| built.as_slice() == stops)
+        .count()
 }
 
 /// One choice's stop matcher: feeds generated tokens to the decoder and
@@ -93,91 +134,5 @@ impl StopMatcher {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn byte_fallback_tokenizer() -> Arc<dyn Tokenizer> {
-        let definition = serde_json::json!({
-            "version":"1.0", "added_tokens":[],
-            "model":{"type":"WordLevel", "unk_token":"[UNK]", "vocab":{
-                "[UNK]":0, "<0x74>":1, "<0xC3>":2, "<0xA9>":3,
-                "<0xF2>":4, " suffix":5
-            }},
-            "decoder":{"type":"Sequence", "decoders":[
-                {"type":"ByteFallback"}, {"type":"Fuse"}
-            ]}
-        });
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), serde_json::to_vec(&definition).unwrap()).unwrap();
-        Arc::new(
-            llm_tokenizer::HuggingFaceTokenizer::from_file(file.path().to_str().unwrap()).unwrap(),
-        )
-    }
-
-    #[test]
-    fn byte_fallback_stop_observation_honors_min_tokens() {
-        for cached in [false, true] {
-            let native = byte_fallback_tokenizer();
-            let tokenizer: Arc<dyn Tokenizer> = if cached {
-                Arc::new(llm_tokenizer::CachedTokenizer::new(
-                    native,
-                    llm_tokenizer::CacheConfig::default(),
-                ))
-            } else {
-                native
-            };
-            // "t" ends inside min_tokens. Closing the byte run later must
-            // not make that old stop eligible.
-            let decoder = stop_decoder(Some(&tokenizer), &["t".into()], true).unwrap();
-            let mut matcher = StopMatcher::new(decoder, 1);
-            assert_eq!(
-                matcher.feed(&[1, 2, 3, 5]).unwrap(),
-                None,
-                "cached={cached}"
-            );
-
-            // A stop beginning inside the window but ending past it still
-            // matches; the incomplete UTF-8 character crosses the boundary.
-            let decoder = stop_decoder(Some(&tokenizer), &["té".into()], true).unwrap();
-            let mut matcher = StopMatcher::new(decoder, 1);
-            assert_eq!(matcher.feed(&[1, 2]).unwrap(), None);
-            assert_eq!(matcher.feed(&[3]).unwrap(), Some("té".into()));
-        }
-    }
-
-    #[test]
-    fn byte_fallback_invalid_byte_after_a_character_does_not_fail_stop_observation() {
-        // <0xC3> <0xA9> <0xF2> " suffix": "é" is observed before the invalid
-        // byte makes batch decoding rewrite the run; observation goes on with
-        // the rest of the run instead of failing, for matching and
-        // non-matching stops alike.
-        for cached in [false, true] {
-            let native = byte_fallback_tokenizer();
-            let tokenizer: Arc<dyn Tokenizer> = if cached {
-                Arc::new(llm_tokenizer::CachedTokenizer::new(
-                    native,
-                    llm_tokenizer::CacheConfig::default(),
-                ))
-            } else {
-                native
-            };
-            for (stop, expected) in [
-                ("t", None),
-                ("é", Some("é".to_string())),
-                ("suffix", Some("suffix".to_string())),
-                ("\u{FFFD} suf", Some("\u{FFFD} suf".to_string())),
-            ] {
-                let decoder = stop_decoder(Some(&tokenizer), &[stop.into()], true).unwrap();
-                let mut matcher = StopMatcher::new(decoder, 0);
-                let mut matched = None;
-                for &id in &[2, 3, 4, 5] {
-                    matched = matcher.feed(&[id]).unwrap();
-                    if matched.is_some() {
-                        break;
-                    }
-                }
-                assert_eq!(matched, expected, "stop {stop:?} cached={cached}");
-            }
-        }
-    }
-}
+#[path = "../tests/unit/stop_match/tests.rs"]
+mod tests;

@@ -9,8 +9,7 @@
 
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    messages::CreateMessageRequest, responses::ResponsesRequest,
-    sampling_params::SamplingParams as GenerateSamplingParams,
+    messages::CreateMessageRequest, sampling_params::SamplingParams as GenerateSamplingParams,
 };
 use tonic::Request;
 use tracing::{debug, warn};
@@ -163,26 +162,6 @@ impl TokenSpeedSchedulerClient {
         })
     }
 
-    pub fn build_generate_request_from_responses(
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<tokenspeed_proto::GenerateRequest, String> {
-        let sampling_params = Self::build_sampling_params_from_responses(body, constraint)?;
-        Ok(tokenspeed_proto::GenerateRequest {
-            request_id,
-            tokenized: Some(tokenspeed_proto::TokenizedInput {
-                original_text: processed_text,
-                input_ids: token_ids,
-            }),
-            sampling_params: Some(sampling_params),
-            stream: body.stream.unwrap_or(false),
-            ..Default::default()
-        })
-    }
-
     pub fn build_generate_request_from_messages(
         request_id: String,
         body: &CreateMessageRequest,
@@ -261,34 +240,6 @@ impl TokenSpeedSchedulerClient {
             n: request.n.unwrap_or(1),
             logit_bias: logit_bias_by_token_text(request.logit_bias.as_ref()),
             constraint: Self::build_constraint_for_chat(request, constraint)?,
-            ..Default::default()
-        })
-    }
-
-    /// Used by Harmony models only. Regular models use the Chat API path.
-    /// Constraints come from the Harmony preparation stage (`structural_tag`)
-    /// or tool handling.
-    fn build_sampling_params_from_responses(
-        request: &ResponsesRequest,
-        constraint: Option<(String, String)>,
-    ) -> Result<tokenspeed_proto::SamplingParams, String> {
-        Ok(tokenspeed_proto::SamplingParams {
-            temperature: Some(request.temperature.unwrap_or(1.0)),
-            top_p: Some(request.top_p.unwrap_or(1.0)),
-            top_k: Some(request.top_k),
-            min_p: Some(request.min_p),
-            frequency_penalty: Some(request.frequency_penalty.unwrap_or(0.0)),
-            presence_penalty: Some(request.presence_penalty.unwrap_or(0.0)),
-            repetition_penalty: Some(request.repetition_penalty),
-            max_new_tokens: request.max_output_tokens,
-            stop: stop_strings(request.stop.as_ref()),
-            stop_token_ids: vec![],     // Handled by Harmony stop tokens
-            skip_special_tokens: false, // Keep special tokens for Harmony
-            spaces_between_special_tokens: true,
-            ignore_eos: false,
-            no_stop_trim: false,
-            n: 1, // Responses API doesn't support n>1
-            constraint: Self::build_constraint_from_pair(constraint)?,
             ..Default::default()
         })
     }
@@ -541,6 +492,7 @@ impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::Schedule
             max_running_requests: load.max_running_requests,
             memory,
             queues,
+            values: crate::stated_values(&load.values),
             // TokenSpeed has no disagg section; canonical PD fields stay None.
             ..Default::default()
         }
@@ -596,6 +548,7 @@ impl TokenSpeedSchedulerClient {
                 "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/Generate",
                 metadata.into_headers(),
                 frames,
+                None,
             )
             .await?;
             Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
@@ -618,28 +571,6 @@ mod connect_tests {
         let refused = refused_endpoint();
         let result = TokenSpeedSchedulerClient::connect(&refused.url).await;
         assert!(result.is_err(), "a refused dial fails the connect");
-    }
-
-    #[test]
-    fn a_responses_request_s_stop_sequences_reach_the_sampling_params() {
-        // The list form, as the chat builder forwards it.
-        let request = ResponsesRequest {
-            stop: Some(openai_protocol::common::StringOrArray::Array(vec![
-                "STOP".to_string(),
-                "\n\n".to_string(),
-            ])),
-            ..Default::default()
-        };
-        let params =
-            TokenSpeedSchedulerClient::build_sampling_params_from_responses(&request, None)
-                .expect("build sampling params");
-        assert_eq!(params.stop, vec!["STOP", "\n\n"]);
-
-        // A request without `stop` leaves the list empty.
-        let unset = ResponsesRequest::default();
-        let params = TokenSpeedSchedulerClient::build_sampling_params_from_responses(&unset, None)
-            .expect("build sampling params");
-        assert!(params.stop.is_empty());
     }
 }
 
@@ -761,6 +692,7 @@ mod load_conversion_tests {
                     retracted: 0,
                 }),
                 num_resident_tokens: None,
+                values: Vec::new(),
             }],
             aggregate: Some(tokenspeed_proto::AggregateMetrics {
                 total_running_reqs: 3,

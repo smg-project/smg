@@ -1,7 +1,6 @@
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    messages::CreateMessageRequest, responses::ResponsesRequest,
-    sampling_params::SamplingParams as GenerateSamplingParams,
+    messages::CreateMessageRequest, sampling_params::SamplingParams as GenerateSamplingParams,
 };
 use tonic::Request;
 use tracing::{debug, warn};
@@ -13,6 +12,7 @@ use crate::{
         body_format, completion_constraint, logit_bias_by_token_text, plain_constraint,
         stop_strings, ConstraintKind, FormatSetAside, OutputConstraint, PlainSampling,
     },
+    sglang_encoder_proto::sglang_encoder_client::SglangEncoderClient,
     BoxedTraceInjector,
 };
 
@@ -30,6 +30,10 @@ pub mod proto {
 /// alias for the generic `crate::AbortOnDropStream`.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<proto::GenerateResponse>, SglangSchedulerClient>;
+
+/// Managed EPD manifests (up to 32 MiB per `sglang_managed::Limits`) ride on
+/// `GenerateResponse.prepared_input` and can exceed tonic's 4 MiB default limit.
+const GENERATE_MAX_DECODING_MESSAGE_SIZE: usize = 36 * 1024 * 1024;
 
 /// gRPC client for SGLang scheduler
 #[derive(Clone)]
@@ -73,10 +77,27 @@ impl SglangSchedulerClient {
         proto::sglang_scheduler_client::SglangSchedulerClient<Channel>,
         "SGLang scheduler",
         "sglang.grpc.scheduler.SglangScheduler",
-        proto::sglang_scheduler_server::SERVICE_NAME
+        proto::sglang_scheduler_server::SERVICE_NAME,
+        Some(GENERATE_MAX_DECODING_MESSAGE_SIZE)
     );
 
     crate::impl_embed!(proto);
+
+    /// Reuse the registered encoder's connection for native SGLang control.
+    pub async fn encode_native(
+        &self,
+        request: crate::sglang_encoder_proto::EncodeRequest,
+        timeout: std::time::Duration,
+    ) -> Result<(), tonic::Status> {
+        let mut request = Request::new(request);
+        request.set_timeout(timeout);
+        let mut client =
+            SglangEncoderClient::new(self.channel.clone()).max_encoding_message_size(usize::MAX);
+        tokio::time::timeout(timeout, client.encode(request))
+            .await
+            .map_err(|_| tonic::Status::deadline_exceeded("encoder deadline expired"))??;
+        Ok(())
+    }
 
     /// Abort a request
     pub async fn abort_request(
@@ -289,64 +310,6 @@ impl SglangSchedulerClient {
         Ok(grpc_request)
     }
 
-    /// Build a GenerateRequest from ResponsesRequest (OpenAI Responses API)
-    ///
-    /// NOTE: This is used by the Harmony router only. The Regular router uses
-    /// responses_to_chat() conversion and goes through the chat pipeline.
-    #[expect(
-        clippy::unused_self,
-        reason = "method receiver kept for consistent public API"
-    )]
-    pub fn build_generate_request_from_responses(
-        &self,
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::GenerateRequest, String> {
-        Self::build_generate_request_from_responses_parts(
-            request_id,
-            body,
-            processed_text,
-            token_ids,
-            constraint,
-        )
-    }
-
-    /// [`Self::build_generate_request_from_responses`] without a receiver,
-    /// for callers that hold no client (the ZMQ lane builds the same proto).
-    pub fn build_generate_request_from_responses_parts(
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::GenerateRequest, String> {
-        // Build sampling params from ResponsesRequest
-        let sampling_params = Self::build_grpc_sampling_params_from_responses(body, constraint)?;
-
-        let grpc_request = proto::GenerateRequest {
-            request_id,
-            tokenized: Some(proto::TokenizedInput {
-                original_text: processed_text,
-                input_ids: token_ids,
-            }),
-            mm_inputs: None, // Responses API doesn't support multimodal yet
-            sampling_params: Some(sampling_params),
-            // TODO: Logprobs for Responses API is not fully supported yet
-            return_logprob: false,
-            logprob_start_len: -1,
-            top_logprobs_num: 0,
-            return_hidden_states: false,
-            stream: body.stream.unwrap_or(false),
-            require_reasoning: false,
-            ..Default::default()
-        };
-
-        Ok(grpc_request)
-    }
-
     /// Build gRPC SamplingParams from ChatCompletionRequest
     fn build_grpc_sampling_params_from_chat(
         request: &ChatCompletionRequest,
@@ -434,41 +397,10 @@ impl SglangSchedulerClient {
         }
     }
 
-    /// Build gRPC SamplingParams from ResponsesRequest
-    fn build_grpc_sampling_params_from_responses(
-        request: &ResponsesRequest,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::SamplingParams, String> {
-        // Used by Harmony models only. Regular models use Chat API path.
-        // Constraints come from Harmony preparation stage (structural_tag) or tool handling.
-
-        let max_new_tokens = request.max_output_tokens;
-
-        Ok(proto::SamplingParams {
-            temperature: request.temperature.unwrap_or(1.0),
-            top_p: request.top_p.unwrap_or(1.0),
-            top_k: request.top_k,
-            min_p: request.min_p,
-            frequency_penalty: request.frequency_penalty.unwrap_or(0.0),
-            presence_penalty: request.presence_penalty.unwrap_or(0.0),
-            repetition_penalty: request.repetition_penalty,
-            max_new_tokens,
-            stop: stop_strings(request.stop.as_ref()),
-            stop_token_ids: vec![],     // Handled by Harmony stop tokens
-            skip_special_tokens: false, // Keep special tokens for Harmony
-            spaces_between_special_tokens: true,
-            ignore_eos: false,
-            no_stop_trim: false,
-            n: 1, // Responses API doesn't support n>1
-            constraint: Self::build_constraint_for_responses(constraint)?,
-            ..Default::default()
-        })
-    }
-
-    /// Build constraint for Responses API
+    /// Build the constraint of a Messages request
     ///
-    /// Handles constraints from Harmony preparation stage (structural_tag for Harmony models,
-    /// structured output via text field, or tool call constraints).
+    /// Handles the constraint its preparation hands over as a kind and a value (a structural
+    /// tag, a JSON schema, a grammar or a regex).
     ///
     /// Note: Regular gRPC models use Chat API path with response_format, not this function.
     fn build_constraint_for_responses(
@@ -477,7 +409,7 @@ impl SglangSchedulerClient {
         if let Some((constraint_type, constraint_value)) = constraint {
             let parsed_constraint = match constraint_type.as_str() {
                 "structural_tag" => {
-                    // Harmony models: structural tag from preparation stage
+                    // A structural tag from the preparation stage
                     proto::sampling_params::Constraint::StructuralTag(constraint_value)
                 }
                 "json_schema" => proto::sampling_params::Constraint::JsonSchema(constraint_value),
@@ -761,6 +693,13 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
                     .saturating_add(d.decode_retracted_queue_reqs)
             }),
             disagg_mode: disagg.map(|d| d.mode),
+            values: crate::stated_values(&load.values),
+            // A polled answer states its own figures: none is kept from an
+            // older record.
+            kept: Default::default(),
+            kept_used_tokens_age_ms: None,
+            kept_total_tokens_age_ms: None,
+            sampled_at: None,
         }
     }
 }
@@ -814,6 +753,7 @@ impl SglangSchedulerClient {
                 "/sglang.grpc.scheduler.SglangScheduler/Generate",
                 metadata.into_headers(),
                 frames,
+                Some(GENERATE_MAX_DECODING_MESSAGE_SIZE),
             )
             .await?;
             Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
@@ -827,6 +767,15 @@ mod tests {
 
     use super::*;
     use crate::channel::testing::refused_endpoint;
+
+    /// The future of each generate call holds a request, inside jemalloc's
+    /// 640-byte size class. A field that needs more room goes in a box (see
+    /// `build.rs`).
+    #[test]
+    fn the_request_stays_in_the_640_byte_allocator_class() {
+        let bytes = size_of::<proto::GenerateRequest>();
+        assert!(bytes <= 640, "an SGLang request is {bytes} bytes");
+    }
 
     #[test]
     fn score_request_uses_unscaled_prefill_only_logprobs() {
@@ -1144,66 +1093,6 @@ mod tests {
     // TODO: SessionParams not in current proto - skip test
 
     #[test]
-    fn test_responses_sampling_params_are_passed_through() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        let request = ResponsesRequest {
-            top_k: 40,
-            min_p: 0.05,
-            repetition_penalty: 1.2,
-            frequency_penalty: Some(0.3),
-            presence_penalty: Some(-0.4),
-            temperature: Some(0.7),
-            top_p: Some(0.9),
-            max_output_tokens: Some(128),
-            ..Default::default()
-        };
-
-        let params =
-            SglangSchedulerClient::build_grpc_sampling_params_from_responses(&request, None)
-                .expect("build sampling params");
-
-        assert_eq!(params.top_k, 40);
-        assert!((params.min_p - 0.05).abs() < 1e-6);
-        assert!((params.repetition_penalty - 1.2).abs() < 1e-6);
-        assert!((params.frequency_penalty - 0.3).abs() < 1e-6);
-        assert!((params.presence_penalty - (-0.4)).abs() < 1e-6);
-
-        // Default top_k (-1) passes through as SGLang's disabled sentinel.
-        let disabled = ResponsesRequest {
-            top_k: -1,
-            ..Default::default()
-        };
-        let disabled_params =
-            SglangSchedulerClient::build_grpc_sampling_params_from_responses(&disabled, None)
-                .expect("build sampling params");
-        assert_eq!(disabled_params.top_k, -1);
-    }
-
-    #[test]
-    fn a_responses_request_s_stop_sequences_reach_the_sampling_params() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        // The string form, as the chat builder forwards it.
-        let request = ResponsesRequest {
-            stop: Some(openai_protocol::common::StringOrArray::String(
-                "STOP".to_string(),
-            )),
-            ..Default::default()
-        };
-        let params =
-            SglangSchedulerClient::build_grpc_sampling_params_from_responses(&request, None)
-                .expect("build sampling params");
-        assert_eq!(params.stop, vec!["STOP"]);
-
-        // A request without `stop` leaves the list empty.
-        let unset = ResponsesRequest::default();
-        let params = SglangSchedulerClient::build_grpc_sampling_params_from_responses(&unset, None)
-            .expect("build sampling params");
-        assert!(params.stop.is_empty());
-    }
-
-    #[test]
     fn test_plain_generate_request_forwards_require_reasoning_bool_only() {
         let enabled: GenerateRequest = serde_json::from_value(json!({
             "text": "hello",
@@ -1438,5 +1327,12 @@ mod tests {
             );
         }
         assert_eq!(SglangSchedulerClient::constraint_of(None), None);
+    }
+
+    #[test]
+    fn decode_limit_covers_managed_manifest_budget() {
+        use crate::sglang_managed::Limits;
+
+        assert!(GENERATE_MAX_DECODING_MESSAGE_SIZE > Limits::default().manifest_bytes);
     }
 }

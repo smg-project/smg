@@ -32,35 +32,35 @@ use crate::{
 };
 
 /// Qwen3-VL normalization mean values (simple [0.5, 0.5, 0.5]).
-pub const QWEN3_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
+pub(crate) const QWEN3_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
 
 /// Qwen3-VL normalization std values (simple [0.5, 0.5, 0.5]).
-pub const QWEN3_STD: [f64; 3] = [0.5, 0.5, 0.5];
+pub(crate) const QWEN3_STD: [f64; 3] = [0.5, 0.5, 0.5];
 
 /// Default minimum pixels for Qwen3-VL
 /// This corresponds to shortest_edge = 65536 from HF config
-pub const DEFAULT_MIN_PIXELS: usize = 65536;
+pub(crate) const DEFAULT_MIN_PIXELS: usize = 65536;
 
 /// Default maximum pixels for Qwen3-VL
 /// This corresponds to longest_edge = 16777216 from HF config
-pub const DEFAULT_MAX_PIXELS: usize = 16777216;
+pub(crate) const DEFAULT_MAX_PIXELS: usize = 16777216;
 
 /// Default minimum pixels for a complete Qwen3-VL video volume.
 /// This corresponds to shortest_edge = 4096 from the HF video config.
-pub const DEFAULT_VIDEO_MIN_PIXELS: usize = 4096;
+pub(crate) const DEFAULT_VIDEO_MIN_PIXELS: usize = 4096;
 
 /// Default maximum pixels for a complete Qwen3-VL video volume.
 /// This corresponds to longest_edge = 25165824 from the HF video config.
-pub const DEFAULT_VIDEO_MAX_PIXELS: usize = 25165824;
+pub(crate) const DEFAULT_VIDEO_MAX_PIXELS: usize = 25165824;
 
 /// Default patch size for Qwen3-VL (16, vs 14 in Qwen2-VL)
-pub const DEFAULT_PATCH_SIZE: usize = 16;
+pub(crate) const DEFAULT_PATCH_SIZE: usize = 16;
 
 /// Default merge size for token reduction
-pub const DEFAULT_MERGE_SIZE: usize = 2;
+pub(crate) const DEFAULT_MERGE_SIZE: usize = 2;
 
 /// Default temporal patch size (for video frames)
-pub const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
+pub(crate) const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
 
 /// Qwen3-VL image processor.
 ///
@@ -129,7 +129,8 @@ impl Qwen3VLProcessor {
     }
 
     /// Create a processor with custom settings.
-    pub fn with_config(
+    #[cfg(test)]
+    pub(crate) fn with_config(
         patch_size: usize,
         merge_size: usize,
         min_pixels: usize,
@@ -218,37 +219,6 @@ impl Qwen3VLProcessor {
         .with_transform_config(config)
     }
 
-    /// Get the patch size.
-    pub fn patch_size(&self) -> usize {
-        self.inner.patch_size()
-    }
-
-    /// Get the merge size.
-    pub fn merge_size(&self) -> usize {
-        self.inner.merge_size()
-    }
-
-    /// Get the minimum pixels.
-    pub fn min_pixels(&self) -> usize {
-        self.inner.min_pixels()
-    }
-
-    /// Get the maximum pixels.
-    pub fn max_pixels(&self) -> usize {
-        self.inner.max_pixels()
-    }
-
-    /// Get the temporal patch size.
-    pub fn temporal_patch_size(&self) -> usize {
-        self.inner.temporal_patch_size()
-    }
-
-    /// Get the factor for dimension alignment.
-    #[inline]
-    pub fn get_factor(&self) -> usize {
-        self.inner.get_factor()
-    }
-
     /// Smart resize algorithm for Qwen3-VL.
     pub fn smart_resize(
         &self,
@@ -256,22 +226,6 @@ impl Qwen3VLProcessor {
         width: usize,
     ) -> Result<(usize, usize), TransformError> {
         self.inner.smart_resize(height, width)
-    }
-
-    /// Calculate the grid dimensions (T, H, W) for an image.
-    pub fn calculate_grid_thw(
-        &self,
-        height: usize,
-        width: usize,
-        num_frames: usize,
-    ) -> (usize, usize, usize) {
-        self.inner.calculate_grid_thw(height, width, num_frames)
-    }
-
-    /// Calculate the number of image tokens after merge.
-    pub fn calculate_tokens_from_grid(&self, grid_t: usize, grid_h: usize, grid_w: usize) -> usize {
-        self.inner
-            .calculate_tokens_from_grid(grid_t, grid_h, grid_w)
     }
 }
 
@@ -579,6 +533,101 @@ mod tests {
         assert_eq!(grid(&batched), expected_grid);
     }
 
+    /// The reference tests a clip's volume with the frame count rounded half
+    /// to even to the temporal patch, so five, nine, thirteen, seventeen and
+    /// twenty-five frames count as four, eight, twelve, sixteen and
+    /// twenty-four and these clips keep the size the reference keeps. Seven
+    /// frames round up on both sides. Seventeen frames of 1920 x 1080 are
+    /// over the budget by sixteen and by eighteen, so that size was already
+    /// equal. The sizes are the reference's own `smart_resize`.
+    #[test]
+    fn a_frame_count_one_above_a_multiple_of_four_takes_the_references_volume() {
+        let processor = Qwen3VLProcessor::new();
+        for (frames, height, width, expected) in [
+            (13, 1080, 1920, (1088, 1920)),
+            (9, 1440, 2048, (1440, 2048)),
+            (25, 800, 1280, (800, 1280)),
+            (17, 1080, 1440, (1088, 1440)),
+            (7, 1080, 1920, (1088, 1920)),
+            (17, 1080, 1920, (896, 1600)),
+        ] {
+            assert_eq!(
+                processor
+                    .inner
+                    .smart_resize_video(frames, height, width)
+                    .unwrap(),
+                expected,
+                "{frames} frames of {width} x {height}"
+            );
+        }
+
+        let config = PreProcessorConfig::from_value(serde_json::json!({
+            "size": {"shortest_edge": 4096, "longest_edge": 400_000}
+        }))
+        .unwrap();
+        let named = Qwen3VLProcessor::from_config_for(&config, Modality::Video);
+        assert_eq!(
+            named.inner.smart_resize_video(5, 240, 320).unwrap(),
+            (256, 320)
+        );
+    }
+
+    /// A clip with a side under the factor is scaled up as the reference
+    /// scales it, both sides by the larger of `factor / height` and
+    /// `factor / width`, truncated, and sized from there, where it was
+    /// refused before: two frames of 1 x 1 reach the least volume from the
+    /// scaled size, and a side ratio past the bound stays refused (401 x 2
+    /// and 6201 x 31, beside 6200 x 31, which is at the bound). The sizes
+    /// are the reference's own `smart_resize`.
+    #[test]
+    fn a_clip_with_a_side_under_the_factor_takes_the_references_size() {
+        let processor = Qwen3VLProcessor::new();
+        for (frames, height, width, expected) in [
+            (4, 12, 20, (32, 64)),
+            (4, 31, 31, (32, 32)),
+            (4, 640, 16, (1280, 32)),
+            (4, 20, 100, (32, 160)),
+            (4, 7, 1300, (32, 5952)),
+            (2, 1, 1, (64, 64)),
+            (4, 31, 6200, (32, 6400)),
+        ] {
+            assert_eq!(
+                processor
+                    .inner
+                    .smart_resize_video(frames, height, width)
+                    .unwrap(),
+                expected,
+                "{frames} frames of {width} x {height}"
+            );
+        }
+        for (height, width) in [(2, 401), (31, 6201)] {
+            assert!(
+                matches!(
+                    processor.inner.smart_resize_video(4, height, width),
+                    Err(TransformError::InvalidShape { expected, actual })
+                        if expected.contains("aspect ratio") && actual == [height, width]
+                ),
+                "{width} x {height}"
+            );
+        }
+
+        // The whole road answers: four frames of 20 x 12 become 64 x 32, a
+        // grid of 2 x 2 x 4.
+        let config = PreProcessorConfig::default();
+        let video = Qwen3VLProcessor::from_config_for(&config, Modality::Video);
+        let frames: Vec<_> = (0..4)
+            .map(|level| create_test_image(20, 12, Rgb([60 * level + 30; 3])))
+            .collect();
+        let result = video
+            .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
+            .unwrap();
+        assert!(matches!(
+            result.model_specific.get("video_grid_thw"),
+            Some(ModelSpecificValue::IntTensor { data, shape })
+                if data == &vec![2, 2, 4] && shape == &vec![1, 3]
+        ));
+    }
+
     #[test]
     fn test_qwen3_vl_preprocess_video() {
         let config = PreProcessorConfig {
@@ -780,5 +829,21 @@ mod tests {
         // Expected from HuggingFace: 288x384 -> grid [1, 18, 24]
         assert_eq!(h, 288, "Height should be 288");
         assert_eq!(w, 384, "Width should be 384");
+    }
+
+    #[test]
+    fn a_pixel_budget_past_the_image_decoders_allocation_limit_is_refused_on_the_plan() {
+        // A pixel floor this large plans an ordinary image far past the limit
+        // the image decoder admits for one decoded image; the plan alone is
+        // read, no buffer is built.
+        let config =
+            PreProcessorConfig::from_json(r#"{"min_pixels":268435456,"max_pixels":268435456}"#)
+                .unwrap();
+        let processor = Qwen3VLProcessor::from_config_for(&config, Modality::Image);
+        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        // A config that plans within the limit reads as before.
+        let within =
+            Qwen3VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Image);
+        assert!(within.calculate_num_tokens(640, 480).is_ok());
     }
 }

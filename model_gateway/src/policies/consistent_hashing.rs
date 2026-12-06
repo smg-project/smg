@@ -11,12 +11,15 @@
 //!
 //! ## Consistent Hashing
 //!
-//! Uses a pre-computed hash ring from WorkerRegistry where:
+//! Uses the hash ring of the membership generation, which placement hands
+//! with the request, where:
 //! 1. Each worker is placed at a fixed position based on hash(worker_url)
 //! 2. Keys are hashed to the ring, then walk clockwise to find first healthy worker
 //! 3. When workers scale up/down, only keys in the affected range redistribute (~1/N keys move)
 //!
-//! The ring is built once when workers are added/removed, not per-request.
+//! The ring is filled once for a generation, off the request path: until
+//! the gateway's warm task has filled it, a request walks the ring kept
+//! from another generation, and a model's first requests walk none.
 //! This ensures O(log n) lookup performance.
 //!
 //! Complexity per request: O(log n) binary search + O(k) walk where k =
@@ -27,13 +30,13 @@
 use std::{cell::Cell, sync::Arc};
 
 use rand::RngExt as _;
+use smg_worker::identity::basic::Worker;
 
 use super::{LoadBalancingPolicy, SelectWorkerInfo};
 use crate::{
     observability::metrics::Metrics,
     policies::hash_ring::HashRing,
     routers::common::header_utils::{extract_routing_key_hint, extract_target_worker},
-    worker::Worker,
 };
 
 /// Execution branch for metrics
@@ -67,6 +70,25 @@ pub struct ConsistentHashingPolicy;
 impl ConsistentHashingPolicy {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Check whether `worker` is eligible under the current overload-lift setting.
+    #[inline]
+    fn is_worker_eligible(worker: &Arc<dyn Worker>, overload_lifted: bool) -> bool {
+        if overload_lifted {
+            worker.routing_state().eligible_ignoring_overload()
+        } else {
+            worker.is_healthy_and_eligible()
+        }
+    }
+
+    /// Effective bounded-load cap for one worker: never exceed its advertised
+    /// in-flight capacity (`max_running_requests` / `max_num_seqs`) when present.
+    #[inline]
+    fn worker_bounded_cap(worker: &Arc<dyn Worker>, global_cap: usize) -> usize {
+        worker
+            .max_running_requests()
+            .map_or(global_cap, |limit| global_cap.min(usize::from(limit)))
     }
 
     /// Use consistent hashing to find a worker for the given key.
@@ -103,15 +125,24 @@ impl ConsistentHashingPolicy {
             // found: one scan and one eligibility read per probed node, and
             // the answer cannot disagree with the probe that admitted it.
             let found = Cell::new(None);
-            ring.find_healthy_url(key, |url| {
+            let on_ring = ring.find_healthy_url(key, |url| {
                 found.set(eligible_at(url));
                 found.get().is_some()
-            })?;
-            return found.get();
+            });
+            if on_ring.is_some() {
+                return found.get();
+            }
+            // No eligible worker is on the ring. The ring can be of another
+            // membership than `workers`, kept while the next ring is
+            // filled: the key is then placed below over the workers that
+            // joined since, as with no ring. On the ring of these very
+            // workers none is eligible, and the answer below is the same
+            // `None`.
         }
 
-        // Fallback: no ring provided, use simple modulo (less optimal but functional)
-        // This shouldn't happen in normal operation as WorkerSelectionStage provides the ring
+        // No ring, as for a model's first requests, or none of its workers
+        // here: the key's position over the eligible workers (less optimal
+        // but functional).
         let healthy_indices: Vec<usize> = workers
             .iter()
             .enumerate()
@@ -126,6 +157,113 @@ impl ConsistentHashingPolicy {
         // as the ring does.
         let idx = (HashRing::hash_position(key) as usize) % healthy_indices.len();
         Some(healthy_indices[idx])
+    }
+
+    /// Find a worker for the given key under a load bound: the ring lookup of
+    /// [`Self::find_by_consistent_hash`] over the workers below both `cap` and
+    /// their own advertised `max_running_requests`, spilling clockwise on the
+    /// ring (or over the rotated eligible workers) where the owner of the key
+    /// is hot or full.
+    fn find_by_bounded_hash(
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+        key: &str,
+        cap: usize,
+    ) -> Option<usize> {
+        let admits = |worker: &Arc<dyn Worker>| {
+            Self::is_worker_eligible(worker, info.overload_lifted)
+                && worker.load() < Self::worker_bounded_cap(worker, cap)
+        };
+
+        // Use pre-computed ring if available
+        if let Some(ref ring) = info.hash_ring {
+            let found = Cell::new(None);
+            let on_ring = ring.find_healthy_url(key, |url| {
+                found.set(
+                    workers
+                        .iter()
+                        .rposition(|worker| worker.url() == url && admits(worker)),
+                );
+                found.get().is_some()
+            });
+            if on_ring.is_some() {
+                return found.get();
+            }
+        }
+
+        // No ring, as for a model's first requests, or none of its workers
+        // here: the key's position over the eligible workers (less optimal
+        // but functional).
+        let healthy_indices: Vec<usize> = workers
+            .iter()
+            .enumerate()
+            .filter(|(_, worker)| Self::is_worker_eligible(worker, info.overload_lifted))
+            .map(|(idx, _)| idx)
+            .collect();
+        if healthy_indices.is_empty() {
+            return None;
+        }
+
+        // The ring's position hash, so the fallback spells a key's position
+        // as the ring does.
+        let start = (HashRing::hash_position(key) as usize) % healthy_indices.len();
+        let rotated = (0..healthy_indices.len())
+            .map(|off| healthy_indices[(start + off) % healthy_indices.len()]);
+        rotated
+            .clone()
+            .find(|&idx| workers[idx].load() < Self::worker_bounded_cap(&workers[idx], cap))
+            .or_else(|| {
+                rotated.min_by_key(|&idx| {
+                    let worker = &workers[idx];
+                    let at_capacity = worker
+                        .max_running_requests()
+                        .is_some_and(|limit| worker.load() >= usize::from(limit));
+                    (at_capacity, worker.load())
+                })
+            })
+    }
+
+    /// Compute the bounded-load ceiling across eligible workers (`1` while idle workers exist,
+    /// `ceil(1.25 * (total_load + 1) / n)` once saturated), or `None` if no worker is eligible.
+    fn bounded_load_cap(workers: &[Arc<dyn Worker>], overload_lifted: bool) -> Option<usize> {
+        let (n, total_load) = workers
+            .iter()
+            .filter(|worker| Self::is_worker_eligible(worker, overload_lifted))
+            .fold((0usize, 0usize), |(count, load), worker| {
+                (count + 1, load.saturating_add(worker.load()))
+            });
+        if n == 0 {
+            return None;
+        }
+        Some(if total_load < n {
+            1
+        } else {
+            (total_load + 1)
+                .saturating_mul(5)
+                .div_ceil(n.saturating_mul(4))
+        })
+    }
+
+    /// The place among `workers` that the explicit target of `headers`
+    /// names. `None` where the request names no worker. `Some(None)` is a
+    /// miss: the number is no place of a worker that is healthy and
+    /// eligible, and the request moves to no other worker.
+    ///
+    /// O(1) parse + O(1) bounds check + O(1) health check. The one reading
+    /// of the header, for this policy's pick.
+    #[inline(always)]
+    pub(crate) fn target_among(
+        workers: &[Arc<dyn Worker>],
+        headers: Option<&http::HeaderMap>,
+    ) -> Option<Option<usize>> {
+        let named = extract_target_worker(headers)?;
+        let place = named.parse::<usize>().ok();
+        let holds = |&idx: &usize| {
+            workers
+                .get(idx)
+                .is_some_and(|worker| worker.is_healthy_and_eligible())
+        };
+        Some(place.filter(holds))
     }
 
     /// The explicit session key the request hashes on. Explicit routing-key
@@ -151,19 +289,14 @@ impl ConsistentHashingPolicy {
             return (None, Branch::NoHealthyWorkers);
         }
 
-        let target_worker = extract_target_worker(info.headers);
-        let routing_key = Self::session_key(info);
-
         // Priority 1: X-SMG-Target-Worker - direct routing by worker index
-        // O(1) parse + O(1) bounds check + O(1) health check
-        if let Some(idx_str) = target_worker {
-            if let Ok(idx) = idx_str.parse::<usize>() {
-                if idx < workers.len() && workers[idx].is_healthy_and_eligible() {
-                    return (Some(idx), Branch::TargetWorkerHit);
-                }
-            }
-            return (None, Branch::TargetWorkerMiss);
+        if let Some(target) = Self::target_among(workers, info.headers) {
+            return match target {
+                Some(idx) => (Some(idx), Branch::TargetWorkerHit),
+                None => (None, Branch::TargetWorkerMiss),
+            };
         }
+        let routing_key = Self::session_key(info);
 
         // Priority 2: X-SMG-Routing-Key - consistent hash routing (O(log n))
         if let Some(key) = routing_key {
@@ -210,6 +343,85 @@ impl ConsistentHashingPolicy {
 
         (idx, Branch::RandomFallback)
     }
+
+    /// Select a worker by the priorities of [`Self::select_worker_impl`], with a
+    /// key placed under the load bound: a key whose owner is full spills to the
+    /// next worker with room. With no key at all its random draw reads a lifted
+    /// overload veto (it then draws among overloaded workers too), which the
+    /// draw of the plain pick does not.
+    #[expect(
+        clippy::unused_self,
+        reason = "consistent with LoadBalancingPolicy trait pattern; may use self in future"
+    )]
+    fn select_bounded_impl(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+    ) -> (Option<usize>, Branch) {
+        if workers.is_empty() {
+            return (None, Branch::NoHealthyWorkers);
+        }
+
+        // Priority 1: X-SMG-Target-Worker - direct routing by worker index
+        if let Some(target) = Self::target_among(workers, info.headers) {
+            return match target {
+                Some(idx) => (Some(idx), Branch::TargetWorkerHit),
+                None => (None, Branch::TargetWorkerMiss),
+            };
+        }
+        let routing_key = Self::session_key(info);
+
+        // Priority 2: X-SMG-Routing-Key - consistent hash routing (O(log n))
+        if let Some(key) = routing_key {
+            let Some(cap) = Self::bounded_load_cap(workers, info.overload_lifted) else {
+                return (None, Branch::NoHealthyWorkers);
+            };
+            return match Self::find_by_bounded_hash(workers, info, key, cap) {
+                Some(idx) => (Some(idx), Branch::RoutingKeyHit),
+                None => (None, Branch::NoHealthyWorkers),
+            };
+        }
+
+        // Priority 3: Implicit routing key from stable headers (session affinity).
+        // Only headers that identify a client or a session qualify. A credential
+        // (`authorization`) identifies a tenant or a service account, not a
+        // session: every client sharing an API key would hash to one worker.
+        let implicit_key = info.headers.and_then(|h| {
+            h.get("x-forwarded-for")
+                .or_else(|| h.get("cookie"))
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
+        });
+
+        if let Some(key) = implicit_key {
+            let Some(cap) = Self::bounded_load_cap(workers, info.overload_lifted) else {
+                return (None, Branch::NoHealthyWorkers);
+            };
+            return match Self::find_by_bounded_hash(workers, info, key, cap) {
+                Some(idx) => (Some(idx), Branch::ImplicitKeyHit),
+                None => (None, Branch::NoHealthyWorkers),
+            };
+        }
+
+        // Fallback: random selection (truly anonymous client)
+        let healthy_count = workers
+            .iter()
+            .filter(|w| Self::is_worker_eligible(w, info.overload_lifted))
+            .count();
+        if healthy_count == 0 {
+            return (None, Branch::NoHealthyWorkers);
+        }
+
+        let random_healthy_idx = rand::rng().random_range(0..healthy_count);
+        let idx = workers
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| Self::is_worker_eligible(w, info.overload_lifted))
+            .nth(random_healthy_idx)
+            .map(|(i, _)| i);
+
+        (idx, Branch::RandomFallback)
+    }
 }
 
 impl LoadBalancingPolicy for ConsistentHashingPolicy {
@@ -219,8 +431,26 @@ impl LoadBalancingPolicy for ConsistentHashingPolicy {
         result
     }
 
+    fn select_worker_bounded(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+    ) -> Option<usize> {
+        let (result, branch) = self.select_bounded_impl(workers, info);
+        Metrics::record_worker_consistent_hashing_policy_branch(branch.as_str());
+        result
+    }
+
+    fn hears_request_complete(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &'static str {
         "consistent_hashing"
+    }
+
+    fn honors_routing_key(&self) -> bool {
+        true
     }
 
     /// A session key places the request on its ring owner. An explicit
@@ -779,6 +1009,36 @@ mod tests {
         assert_eq!(branch, Branch::RandomFallback);
     }
 
+    /// The ring can be of another membership than the workers a request
+    /// is placed over. Where no worker of the ring is eligible among them,
+    /// as after a fleet was replaced whole, the key is placed as with no
+    /// ring: the request is not refused while a worker is eligible.
+    #[test]
+    fn a_key_no_worker_of_the_ring_takes_is_placed_as_with_no_ring() {
+        let policy = ConsistentHashingPolicy::new();
+        let workers = make_workers(&["http://new1:8000", "http://new2:8000", "http://new3:8000"]);
+        let earlier = Arc::new(HashRing::new(["http://left1:8000", "http://left2:8000"]));
+
+        for key in ["session-a", "session-b", "session-c", "session-d"] {
+            let headers = headers_with_routing_key(key);
+            let (with_ring, branch) =
+                policy.select_worker_impl(&workers, &with_headers_and_ring(&headers, &earlier));
+            let (without, _) = policy.select_worker_impl(&workers, &with_headers(&headers));
+            assert_eq!(branch, Branch::RoutingKeyHit, "{key}");
+            assert!(with_ring.is_some(), "{key}: a worker is eligible");
+            assert_eq!(with_ring, without, "{key}");
+        }
+
+        // With no eligible worker at all the answer stays none.
+        for worker in &workers {
+            worker.set_status(WorkerStatus::NotReady);
+        }
+        let headers = headers_with_routing_key("session-a");
+        let (picked, branch) =
+            policy.select_worker_impl(&workers, &with_headers_and_ring(&headers, &earlier));
+        assert_eq!((picked, branch), (None, Branch::NoHealthyWorkers));
+    }
+
     #[test]
     fn test_policy_name() {
         let policy = ConsistentHashingPolicy::new();
@@ -837,5 +1097,206 @@ mod tests {
             moved, RECORDED_THREE_NOT_READY,
             "with three workers not ready the keys placed {moved:?}"
         );
+    }
+
+    fn make_capped_workers(specs: &[(&str, usize)]) -> Vec<Arc<dyn Worker>> {
+        use smg_worker::{
+            identity::basic::{ConnectionMode, WorkerType},
+            test_support::no_health_check,
+        };
+
+        use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+        specs
+            .iter()
+            .map(|(url, cap)| {
+                Arc::new(
+                    BasicWorkerBuilder::new((*url).to_string())
+                        .worker_type(WorkerType::Encode)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .health_config(no_health_check())
+                        .label("max_running_requests", cap.to_string())
+                        .build(),
+                ) as Arc<dyn Worker>
+            })
+            .collect()
+    }
+
+    #[test]
+    fn select_worker_bounded_spills_at_advertised_worker_capacity_below_1_25x_cap() {
+        let policy = ConsistentHashingPolicy::new();
+        let workers = make_capped_workers(&[("grpc://e0:30010", 64), ("grpc://e1:30010", 64)]);
+        let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
+        let info = SelectWorkerInfo {
+            routing_key: Some("hot-image-digest"),
+            hash_ring: Some(Arc::clone(&ring)),
+            ..Default::default()
+        };
+
+        let primary = policy.select_worker_bounded(&workers, &info).unwrap();
+        let other = 1 - primary;
+
+        // Legacy unbounded select_worker stays pinned on primary even when loaded.
+        for _ in 0..64 {
+            workers[primary].increment_load();
+        }
+        for _ in 0..50 {
+            workers[other].increment_load();
+        }
+        assert_eq!(policy.select_worker(&workers, &info), Some(primary));
+        assert_eq!(
+            policy.select_worker_bounded(&workers, &info),
+            Some(other),
+            "must spill off encoder at advertised max_running_requests=64 even when global cap=72"
+        );
+    }
+
+    #[test]
+    fn select_worker_bounded_heterogeneous_capacity_prefers_worker_with_headroom() {
+        let policy = ConsistentHashingPolicy::new();
+        let workers = make_capped_workers(&[("grpc://e0:30010", 64), ("grpc://e1:30010", 256)]);
+        let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
+        let info = SelectWorkerInfo {
+            routing_key: Some("hot-image-digest"),
+            hash_ring: Some(Arc::clone(&ring)),
+            ..Default::default()
+        };
+
+        for _ in 0..64 {
+            workers[0].increment_load();
+        }
+        for _ in 0..200 {
+            workers[1].increment_load();
+        }
+        assert_eq!(
+            policy.select_worker_bounded(&workers, &info),
+            Some(1),
+            "must route to worker with remaining advertised capacity instead of full worker"
+        );
+    }
+
+    #[test]
+    fn select_worker_bounded_c128_burst_never_exceeds_advertised_cap_and_keeps_idle_affinity() {
+        let policy = ConsistentHashingPolicy::new();
+        let workers = make_capped_workers(&[("grpc://e0:30010", 64), ("grpc://e1:30010", 64)]);
+        let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
+        let info = SelectWorkerInfo {
+            routing_key: Some("warm-image-key"),
+            hash_ring: Some(Arc::clone(&ring)),
+            ..Default::default()
+        };
+
+        let primary = policy.select_worker_bounded(&workers, &info).unwrap();
+        for _ in 0..8 {
+            assert_eq!(policy.select_worker_bounded(&workers, &info), Some(primary));
+        }
+
+        for i in 0..128 {
+            let key = format!("img-{}", i % 8);
+            let req_info = SelectWorkerInfo {
+                routing_key: Some(&key),
+                hash_ring: Some(Arc::clone(&ring)),
+                ..Default::default()
+            };
+            let idx = policy.select_worker_bounded(&workers, &req_info).unwrap();
+            workers[idx].increment_load();
+        }
+        assert_eq!(workers[0].load(), 64);
+        assert_eq!(workers[1].load(), 64);
+    }
+
+    /// The plain pick reads no load and no advertised capacity: over a ring it
+    /// answers the owner of the key for every key of a table, idle or full,
+    /// where the bounded pick leaves a full owner for a worker with room.
+    #[test]
+    fn the_plain_pick_keeps_the_owner_where_the_bounded_pick_spills() {
+        let policy = ConsistentHashingPolicy::new();
+        for at in 0..64 {
+            let workers = make_capped_workers(&[
+                ("grpc://e1:9000", 1),
+                ("grpc://e2:9000", 1),
+                ("grpc://e3:9000", 1),
+                ("grpc://e4:9000", 1),
+            ]);
+            let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
+            let key = format!("item-{at}");
+            let headers = headers_with_routing_key(&key);
+            let info = with_headers_and_ring(&headers, &ring);
+            let owner_url = ring.find_healthy_url(&key, |_| true).expect("an owner");
+            let owner = workers
+                .iter()
+                .position(|worker| worker.url() == owner_url)
+                .expect("the place of the owner");
+
+            assert_eq!(
+                policy.select_worker(&workers, &info),
+                Some(owner),
+                "idle: {key}"
+            );
+            assert_eq!(
+                policy.select_worker_bounded(&workers, &info),
+                Some(owner),
+                "idle, bounded: {key}"
+            );
+
+            // The owner at its advertised capacity.
+            workers[owner].increment_load();
+            assert_eq!(
+                policy.select_worker(&workers, &info),
+                Some(owner),
+                "full: {key}"
+            );
+            let bounded = policy
+                .select_worker_bounded(&workers, &info)
+                .expect("a worker with room");
+            assert_ne!(
+                bounded, owner,
+                "the bounded pick leaves a full owner: {key}"
+            );
+        }
+    }
+
+    /// A request with no key at all has no owner to keep: under a lifted
+    /// overload veto the plain pick still draws among the workers that are
+    /// healthy and eligible, and answers none where every worker is vetoed.
+    #[test]
+    fn the_plain_pick_with_no_key_draws_among_eligible_workers_under_a_lifted_veto() {
+        let policy = ConsistentHashingPolicy::new();
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
+        workers[0].set_overloaded(true);
+        let info = SelectWorkerInfo {
+            overload_lifted: true,
+            ..Default::default()
+        };
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let pick = policy.select_worker(&workers, &info);
+            assert!(
+                matches!(pick, Some(1) | Some(2)),
+                "the draw left the eligible workers: {pick:?}"
+            );
+            seen.insert(pick);
+        }
+        assert_eq!(seen.len(), 2, "the draws reach both eligible workers");
+        workers[1].set_overloaded(true);
+        workers[2].set_overloaded(true);
+        assert_eq!(policy.select_worker(&workers, &info), None);
+    }
+
+    /// The bounded pick keeps its own draw for a request with no key: under a
+    /// lifted overload veto it draws among overloaded workers too, where the
+    /// plain pick answers none.
+    #[test]
+    fn the_bounded_pick_with_no_key_draws_among_overloaded_workers_under_a_lifted_veto() {
+        let policy = ConsistentHashingPolicy::new();
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        workers[0].set_overloaded(true);
+        workers[1].set_overloaded(true);
+        let info = SelectWorkerInfo {
+            overload_lifted: true,
+            ..Default::default()
+        };
+        assert!(policy.select_worker_bounded(&workers, &info).is_some());
+        assert_eq!(policy.select_worker(&workers, &info), None);
     }
 }

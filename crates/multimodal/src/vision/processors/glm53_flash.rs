@@ -7,15 +7,19 @@ use ndarray::Array2;
 
 use super::qwen_vl_base::pixel_norm;
 use crate::{
+    buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
     types::{Modality, RgbFrameRef},
     vision::{
         preprocessor_config::PreProcessorConfig,
-        processor::{PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor},
+        processor::{
+            reserve_video_buffer, PreprocessedEncoderInputs, VideoBuffer, VideoClipOptions,
+            VisionPreProcessor,
+        },
         rgb_runs::RgbSplitter,
         transforms::{
-            pil_to_filter, resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes,
-            round_half_to_even, TransformError,
+            buffer_over_decoder_limit, pil_to_filter, resize_bicubic_torch_aa_rgb,
+            resize_rgb_bytes, rgb_bytes, round_half_to_even, TransformError, TENSOR_PIXEL_BYTES,
         },
     },
 };
@@ -38,6 +42,9 @@ struct Params {
     max_pixels: usize,
     mean: [f64; 3],
     std: [f64; 3],
+    /// Whether the config resamples by the bicubic filter (as [`Pixels`]
+    /// reads it): only then is a picture past 200:1 served.
+    bicubic: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -158,6 +165,7 @@ impl Params {
             max_pixels,
             mean: triple(&config.image_mean, PreProcessorConfig::CLIP_MEAN),
             std: triple(&config.image_std, PreProcessorConfig::CLIP_STD),
+            bicubic: pil_to_filter(config.resampling.or(Some(3))) == FilterType::CatmullRom,
         })
     }
 
@@ -170,6 +178,7 @@ impl Params {
         self,
         do_resize: bool,
         frames: usize,
+        is_video: bool,
         height: usize,
         width: usize,
     ) -> Result<Geometry, TransformError> {
@@ -188,6 +197,21 @@ impl Params {
         if !target_h.is_multiple_of(self.factor) || !target_w.is_multiple_of(self.factor) {
             return Err(shape("GLM canvas is not aligned to the configured factor"));
         }
+        // The canvas is held to the allocation limit of the image decoder by
+        // the largest buffer it becomes, the float patch tensor: an image is
+        // laid over the whole temporal patch, a video frame once. A pixel
+        // budget that plans past it is refused here, before any buffer is
+        // built.
+        let layers = if is_video { 1 } else { self.temporal as u64 };
+        if let Some((bytes, limit)) = buffer_over_decoder_limit(
+            target_w as u64,
+            target_h as u64,
+            TENSOR_PIXEL_BYTES.saturating_mul(layers),
+        ) {
+            return Err(shape(format!(
+                "GLM canvas {target_h}x{target_w} lays a float tensor of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
+            )));
+        }
         Ok(geometry)
     }
 
@@ -199,15 +223,6 @@ impl Params {
     ) -> Result<Geometry, TransformError> {
         if frames == 0 || height == 0 || width == 0 {
             return Err(shape("GLM dimensions must be positive"));
-        }
-        // Matches the reference family's guard (see qwen smart_resize):
-        // beyond 200:1 the budget search degenerates to a 1-pixel strip on a
-        // (factor, factor) canvas, silently destroying the image.
-        let (long, short) = (height.max(width) as f64, height.min(width) as f64);
-        if long / short > 200.0 {
-            return Err(shape(format!(
-                "GLM aspect ratio must be below 200:1, got {height}x{width}"
-            )));
         }
         let align =
             |value: usize| product(&[value.div_ceil(self.factor), self.factor], "GLM alignment");
@@ -256,14 +271,66 @@ impl Params {
         if volume(frames, height, width) >= self.min_pixels as u128 {
             scale = scale.min(1.0);
         }
-        Ok(Geometry {
+        let geometry = Geometry {
             target,
             content: (
                 ((height as f64 * scale).floor() as usize).clamp(1, target.0),
                 ((width as f64 * scale).floor() as usize).clamp(1, target.1),
             ),
-        })
+        };
+        // The reference resize holds no aspect check and serves a picture past
+        // 200:1 at the grid above. Past 200:1 it is served under the bicubic
+        // filter alone, with its resize held to the allocation limit the
+        // loader reserves every decoded image against
+        // (`image::Limits::default()`, the decoder's).
+        let (long, short) = (height.max(width) as f64, height.min(width) as f64);
+        if long / short > 200.0
+            && (!self.bicubic
+                || image::Limits::default()
+                    .max_alloc
+                    .is_some_and(|limit| resize_bytes((height, width), geometry.content) > limit))
+        {
+            return Err(shape(format!(
+                "GLM aspect ratio must be below 200:1, got {height}x{width}"
+            )));
+        }
+        Ok(geometry)
     }
+}
+
+/// The support of the bicubic filter, in source samples on each side of an
+/// output sample before a downscale widens it.
+const BICUBIC_SUPPORT: f64 = 2.0;
+
+/// An upper bound of the bytes the bicubic resize of [`prepare`] holds for
+/// one frame resized from `source` to `content` (each height x width), from
+/// the sizes alone: the taps of both axes (a float weight and its fixed point
+/// forms, 16 bytes each), eight rows of the width pass at four floats a pixel,
+/// the width-pass rows the height pass reads, one pass's bytes and the output.
+fn resize_bytes(source: (usize, usize), content: (usize, usize)) -> u64 {
+    let window = |input: usize, output: usize| {
+        let scale = (input as f64 / output as f64).max(1.0);
+        ((2.0 * BICUBIC_SUPPORT * scale).ceil() as u64)
+            .saturating_add(1)
+            .min(input as u64)
+    };
+    let (window_h, window_w) = (window(source.0, content.0), window(source.1, content.1));
+    let [in_h, in_w, out_h, out_w] =
+        [source.0, source.1, content.0, content.1].map(|side| side as u64);
+    let taps = out_w
+        .saturating_mul(window_w.saturating_add(4))
+        .saturating_add(out_h.saturating_mul(window_h.saturating_add(4)));
+    let rows = out_w
+        .saturating_mul(window_h.saturating_add(16))
+        .saturating_mul(12);
+    let pass = out_w.saturating_mul(in_h).max(in_w.saturating_mul(out_h));
+    taps.saturating_mul(16)
+        .saturating_add(in_w.saturating_add(out_w).saturating_mul(128))
+        .saturating_add(rows)
+        .saturating_add(
+            pass.saturating_add(out_w.saturating_mul(out_h))
+                .saturating_mul(3),
+        )
 }
 
 /// A video processor config's `max_image_tokens`, or the checkpoint video
@@ -377,13 +444,15 @@ fn prepare<'a, F: RgbSource>(
 }
 
 /// Append resized RGB frames to `values` as merged patch rows with temporal
-/// padding. After an error `values` holds a partial append.
+/// padding; a `values` with no allocation yet takes a pooled buffer first.
+/// After an error `values` holds a partial append.
 fn encode<F: RgbSource>(
     frames: &[F],
     budget_frames: usize,
     params: Params,
     pixels: &Pixels,
     values: &mut Vec<u8>,
+    is_video: bool,
 ) -> Result<Patches, TransformError> {
     let first = frames.first().ok_or(TransformError::EmptyBatch)?;
     let source_size = first.dimensions();
@@ -394,6 +463,7 @@ fn encode<F: RgbSource>(
     let geometry = params.input_geometry(
         do_resize,
         budget_frames,
+        is_video,
         source_size.1 as usize,
         source_size.0 as usize,
     )?;
@@ -407,9 +477,22 @@ fn encode<F: RgbSource>(
         "GLM features",
     )?;
     let expected = product(&[count, features], "GLM patch output size")?;
-    values
-        .try_reserve_exact(expected)
-        .map_err(|error| shape(format!("cannot reserve GLM patch output: {error}")))?;
+    if is_video {
+        reserve_video_buffer(VideoBuffer::OutputElements(expected))?;
+        if do_resize && (content_w, content_h) != (source_size.0 as usize, source_size.1 as usize) {
+            let resized_bytes = product(
+                &[frames.len().min(params.temporal), content_h, content_w, 3],
+                "GLM resized temporal group bytes",
+            )?;
+            reserve_video_buffer(VideoBuffer::ScratchBytes(resized_bytes))?;
+        }
+    }
+    let refused =
+        |error| TransformError::ReserveRefused(format!("cannot reserve GLM patch output: {error}"));
+    if values.capacity() == 0 {
+        *values = buffer_pool::take_empty(expected).map_err(refused)?;
+    }
+    values.try_reserve_exact(expected).map_err(refused)?;
     // Write bounded row slices rather than growing the Vec for each pixel.
     let written = values.len();
     values.resize(written + expected, 0);
@@ -429,9 +512,7 @@ fn encode<F: RgbSource>(
             .iter()
             .map(|frame| prepare(frame, geometry, filter, do_resize))
             .collect::<Result<Vec<_>, _>>()?;
-        if prepared.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
+        TransformError::if_empty(&prepared)?;
         for patch_row in 0..grid_h / params.merge {
             for patch_col in 0..grid_w / params.merge {
                 let (y0, x0) = (patch_row * merged_patch, patch_col * merged_patch);
@@ -493,7 +574,7 @@ fn preprocess_video_frames<F: RgbSource>(
         .ok_or(TransformError::EmptyBatch)?
         .dimensions();
     let mut values = Vec::new();
-    let patches = encode(frames, frames.len(), params, pixels, &mut values)?;
+    let patches = encode(frames, frames.len(), params, pixels, &mut values, true)?;
     let fps = clip.sample_fps;
     if !fps.is_finite() || fps <= 0.0 {
         return Err(shape(format!("GLM video fps must be positive, got {fps}")));
@@ -574,7 +655,7 @@ impl Glm53FlashProcessor {
         clippy::expect_used,
         reason = "the default config sets the checkpoint geometry and CLIP normalization"
     )]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::from_config_for(&PreProcessorConfig::default(), Modality::Image)
             .expect("the default preprocessor config is valid")
     }
@@ -598,10 +679,16 @@ impl Glm53FlashProcessor {
             }
         };
         let params = Params::from_config(config, video)?;
+        let pixels = Pixels::from_config(config, params)?;
+        // With resizing on, the smallest canvas is one aligned patch: a
+        // budget under it takes no input, whatever its size.
+        if pixels.do_resize && params.max_pixels < params.factor * params.factor * params.temporal {
+            return Err(shape("GLM max_pixels is smaller than one aligned patch"));
+        }
         Ok(Self {
             modality,
             params,
-            pixels: Pixels::from_config(config, params)?,
+            pixels,
         })
     }
 
@@ -611,6 +698,7 @@ impl Glm53FlashProcessor {
         let geometry = params.input_geometry(
             self.pixels.do_resize,
             params.temporal,
+            false,
             height as usize,
             width as usize,
         )?;
@@ -670,9 +758,7 @@ impl VisionPreProcessor for Glm53FlashProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if images.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
+        TransformError::if_empty(images)?;
         let params = self.params_for(Modality::Image)?;
         let norm = self.pixels.norm;
         // Plan the complete batch once instead of reallocating and copying
@@ -682,10 +768,9 @@ impl VisionPreProcessor for Glm53FlashProcessor {
                 .checked_add(self.image_elements(image.width(), image.height())?)
                 .ok_or_else(|| shape("GLM image batch size overflow"))
         })?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(expected)
-            .map_err(|error| shape(format!("cannot reserve GLM image batch: {error}")))?;
+        let mut values = buffer_pool::take_empty(expected).map_err(|error| {
+            TransformError::ReserveRefused(format!("cannot reserve GLM image batch: {error}"))
+        })?;
         let mut grids = Vec::with_capacity(images.len() * 3);
         let mut counts = Vec::with_capacity(images.len());
         let mut tokens = Vec::with_capacity(images.len());
@@ -696,6 +781,7 @@ impl VisionPreProcessor for Glm53FlashProcessor {
                 params,
                 &self.pixels,
                 &mut values,
+                false,
             )?;
             grids.extend([
                 patches.grid.0 as i64,
@@ -778,6 +864,7 @@ impl VisionPreProcessor for Glm53FlashProcessor {
         let geometry = params.input_geometry(
             self.pixels.do_resize,
             params.temporal,
+            false,
             height as usize,
             width as usize,
         )?;
@@ -919,6 +1006,24 @@ mod tests {
         }
     }
 
+    /// The resize filter follows the resampling filter of the config (the
+    /// `resample` key): 3, and a config without one, keep bicubic; another
+    /// value takes its own filter.
+    #[test]
+    fn the_resize_filter_follows_the_resample_key() {
+        let filter = |resample: Option<usize>| {
+            let mut config = config(MAX_IMAGE_TOKENS);
+            config.resampling = resample;
+            let params = Params::from_config(&config, false).unwrap();
+            Pixels::from_config(&config, params).unwrap().filter
+        };
+
+        assert_eq!(filter(Some(3)), FilterType::CatmullRom);
+        assert_eq!(filter(None), FilterType::CatmullRom);
+        assert_eq!(filter(Some(2)), FilterType::Triangle);
+        assert_eq!(filter(Some(0)), FilterType::Nearest);
+    }
+
     /// A processor is built for images or video; any other modality is
     /// refused when it is built rather than on every call.
     #[test]
@@ -1000,6 +1105,24 @@ mod tests {
         assert_eq!(explicit.max_pixels, 50_000 * ppt);
     }
 
+    /// A clip's floor follows the checkpoint's video token key and leaves
+    /// the ceiling alone; a floor above the ceiling is refused.
+    #[test]
+    fn video_floor_follows_the_checkpoint_video_token_key() {
+        let ppt = 2 * 28 * 28;
+        let mut explicit = video_config();
+        explicit
+            .extra
+            .insert("min_video_tokens".into(), serde_json::json!(64));
+        let params = Params::from_config(&explicit, true).unwrap();
+        assert_eq!(params.min_pixels, 64 * ppt);
+        assert_eq!(params.max_pixels, MAX_VIDEO_TOKENS * ppt);
+
+        let above = serde_json::json!(MAX_VIDEO_TOKENS + 1);
+        explicit.extra.insert("min_video_tokens".into(), above);
+        assert!(Params::from_config(&explicit, true).is_err());
+    }
+
     #[test]
     fn geometry_matches_reference_edge_cases() {
         let params = Params::from_config(&config(MAX_VIDEO_TOKENS), true).unwrap();
@@ -1033,6 +1156,45 @@ mod tests {
             .as_f32()
             .iter()
             .any(|value| (*value - padding).abs() < 1e-5));
+    }
+
+    /// A batch's and a clip's patch buffer is the pool's: written out, it
+    /// goes back to its class, and the next run writes the same bytes into it.
+    #[test]
+    fn a_batch_and_a_clip_write_their_patches_into_a_pooled_buffer() {
+        use crate::buffer_pool::{self, BufferPool};
+
+        static BATCH: BufferPool = BufferPool::new();
+        static CLIP: BufferPool = BufferPool::new();
+        let frame = DynamicImage::ImageRgb8(RgbImage::from_fn(400, 200, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let frames = [frame.clone(), frame.clone()];
+        let image =
+            Glm53FlashProcessor::from_config_for(&config(MAX_IMAGE_TOKENS), Modality::Image)
+                .unwrap();
+        let video = Glm53FlashProcessor::from_config_for(&video_config(), Modality::Video).unwrap();
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let bytes = |output: Result<PreprocessedEncoderInputs, TransformError>| {
+            output
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Uint8)
+                .unwrap()
+        };
+        let reused = |pool: &'static BufferPool, run: &dyn Fn() -> Vec<u8>| {
+            buffer_pool::with_pool(pool, || {
+                let first = run();
+                assert_eq!(
+                    pool.held(),
+                    buffer_pool::allocation_capacity(first.len()),
+                    "the patch buffer went back to its class"
+                );
+                assert!(run() == first, "the bytes differ on the reused buffer");
+            });
+        };
+        reused(&BATCH, &|| bytes(image.preprocess(&[&frame])));
+        reused(&CLIP, &|| bytes(video.preprocess_video(&frames, &clip)));
     }
 
     #[test]
@@ -1116,7 +1278,7 @@ mod tests {
                 let params = Params::from_config(&config, true).unwrap();
                 let pixels = Pixels::from_config(&config, params).unwrap();
                 let geometry = params
-                    .input_geometry(do_resize, count, height, width)
+                    .input_geometry(do_resize, count, true, height, width)
                     .unwrap();
                 assert_eq!(geometry.content, (height, width));
                 let (canvas_h, canvas_w) = geometry.target;
@@ -1129,7 +1291,7 @@ mod tests {
                     })
                     .collect();
                 let mut values = vec![0xAA];
-                encode(&clip, count, params, &pixels, &mut values).unwrap();
+                encode(&clip, count, params, &pixels, &mut values, true).unwrap();
 
                 let (patch, merged) = (params.patch, params.merge * params.patch);
                 let mut expected = vec![0xAA];
@@ -1243,14 +1405,77 @@ mod tests {
     }
 
     #[test]
-    fn extreme_aspect_ratio_is_rejected() {
-        // Without the guard a 1x250000 strip degenerates to a 1-pixel
-        // content on a (factor, factor) canvas instead of erroring.
+    fn a_picture_past_200_to_1_is_served_at_the_reference_grid() {
+        // The reference resize holds no aspect check: a 1 x 250 and a
+        // 250 x 1 picture are served, and its budget search leaves a
+        // 1 x 250000 strip on one aligned patch.
         let params = Params::from_config(&config(MAX_IMAGE_TOKENS), false).unwrap();
-        let err = params.geometry(1, 1, 250_000).unwrap_err();
-        assert!(err.to_string().contains("aspect ratio"), "{err}");
-        // Just inside the limit still resolves.
-        assert!(params.geometry(1, 10, 1990).is_ok());
+        let target = |height, width| {
+            params
+                .geometry(params.temporal, height, width)
+                .unwrap()
+                .target
+        };
+        assert_eq!(target(250, 1), (1792, 28));
+        assert_eq!(target(1, 250), (28, 1792));
+        assert_eq!(target(1, 250_000), (params.factor, params.factor));
+        assert_eq!(target(10, 1990), (28, 2016));
+        let processor =
+            Glm53FlashProcessor::from_config_for(&config(MAX_IMAGE_TOKENS), Modality::Image)
+                .unwrap();
+        assert_eq!(processor.calculate_num_tokens(1, 250).unwrap(), 64);
+        assert_eq!(processor.calculate_num_tokens(250, 1).unwrap(), 64);
+    }
+
+    #[test]
+    fn a_picture_past_200_to_1_is_held_to_the_decoders_allocation_limit() {
+        // The limit every decoded image is reserved against.
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert_eq!(limit, 512 * 1024 * 1024);
+        let params = Params::from_config(&config(MAX_IMAGE_TOKENS), false).unwrap();
+        // The plan alone: no picture is decoded and no buffer is taken.
+        let plan = |height, width| params.geometry(params.temporal, height, width);
+        assert_eq!(
+            plan(1, 1_000_000).unwrap().target,
+            (params.factor, params.factor)
+        );
+        assert!(plan(1_000_000, 1).is_ok());
+        for (height, width) in [(1, 4_000_000), (20_000_000, 1)] {
+            let error = plan(height, width).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "GLM aspect ratio must be below 200:1, got {height}x{width}"
+                )),
+                "{error}"
+            );
+        }
+        // The count refuses what the encode refuses.
+        let processor =
+            Glm53FlashProcessor::from_config_for(&config(MAX_IMAGE_TOKENS), Modality::Image)
+                .unwrap();
+        assert!(processor.calculate_num_tokens(4_000_000, 1).is_err());
+        assert!(processor.calculate_num_tokens(1_000_000, 1).is_ok());
+    }
+
+    #[test]
+    fn a_picture_past_200_to_1_is_refused_as_before_under_another_filter() {
+        // Bilinear (`resample` 2): main's refusal stands, by the plan and by
+        // the count; inside 200:1 the picture is served.
+        let mut bilinear = config(MAX_IMAGE_TOKENS);
+        bilinear.resampling = Some(2);
+        let params = Params::from_config(&bilinear, false).unwrap();
+        let error = params
+            .geometry(params.temporal, 1, 250)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("GLM aspect ratio must be below 200:1, got 1x250"),
+            "{error}"
+        );
+        assert!(params.geometry(params.temporal, 10, 1990).is_ok());
+        let processor = Glm53FlashProcessor::from_config_for(&bilinear, Modality::Image).unwrap();
+        assert!(processor.calculate_num_tokens(250, 1).is_err());
+        assert!(processor.calculate_num_tokens(1990, 10).is_ok());
     }
 
     #[test]
@@ -1319,6 +1544,9 @@ mod tests {
         let params = Params::from_config(&tiny, false).unwrap();
         let err = params.geometry(1, 100, 100).unwrap_err();
         assert!(err.to_string().contains("aligned patch"), "{err}");
+        // With resizing on, such a budget builds no processor.
+        assert!(Glm53FlashProcessor::from_config_for(&tiny, Modality::Image)
+            .is_err_and(|err| err.to_string().contains("aligned patch")));
 
         // do_resize=false hands the canvas alignment burden to the caller.
         let mut no_resize = config(MAX_IMAGE_TOKENS);
@@ -1442,5 +1670,41 @@ mod tests {
                 "{width}x{height} -> 28x28"
             );
         }
+    }
+
+    #[test]
+    fn a_pixel_budget_past_the_image_decoders_allocation_limit_is_refused_on_the_plan() {
+        // A pixel floor this large plans an ordinary image far past the limit
+        // the image decoder admits for one decoded image; the plan alone is
+        // read, no buffer is built.
+        let config = PreProcessorConfig::from_json(
+            r#"{"min_image_tokens":1000000,"max_image_tokens":2000000}"#,
+        )
+        .unwrap();
+        let processor = Glm53FlashProcessor::from_config_for(&config, Modality::Image).unwrap();
+        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        // A config that plans within the limit reads as before.
+        let within = Glm53FlashProcessor::new();
+        assert!(within.calculate_num_tokens(640, 480).is_ok());
+    }
+
+    #[test]
+    fn an_image_canvas_is_counted_over_its_whole_temporal_patch() {
+        // With the resize off the canvas is the source: one layer of float
+        // tensor of this canvas fits the limit the image decoder admits for
+        // one decoded image, so a video frame of it plans; an image is laid
+        // over the whole temporal patch of two and passes the limit. The
+        // geometry alone is read, no buffer is built.
+        let params = Params::from_config(&PreProcessorConfig::default(), false).unwrap();
+        assert_eq!(params.temporal, 2);
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert!(5_600 * 5_600 * TENSOR_PIXEL_BYTES <= limit);
+        assert!(5_600 * 5_600 * TENSOR_PIXEL_BYTES * 2 > limit);
+        assert!(params
+            .input_geometry(false, params.temporal, true, 5_600, 5_600)
+            .is_ok());
+        assert!(params
+            .input_geometry(false, params.temporal, false, 5_600, 5_600)
+            .is_err());
     }
 }

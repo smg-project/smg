@@ -22,6 +22,7 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 )]
 #[export_name = "_rjem_malloc_conf"]
 pub static MALLOC_CONF: &[u8; 100] = observability::metrics::SERVER_MALLOC_CONF;
+use openai_protocol::worker::{ConnectionMode, RuntimeType};
 use smg::*;
 use smg_auth as auth;
 
@@ -98,11 +99,11 @@ impl BackendType {
     /// the wire cannot be probed; a provider or TensorRT-LLM pins none, and
     /// without a backend the detection step decides, as it does for the CLI
     /// without `--backend`.
-    fn startup_worker_runtime(&self) -> Option<worker::RuntimeType> {
+    fn startup_worker_runtime(&self) -> Option<RuntimeType> {
         match self {
-            Self::Vllm => Some(worker::RuntimeType::Vllm),
-            Self::Tokenspeed => Some(worker::RuntimeType::TokenSpeed),
-            Self::Sglang => Some(worker::RuntimeType::Sglang),
+            Self::Vllm => Some(RuntimeType::Vllm),
+            Self::Tokenspeed => Some(RuntimeType::TokenSpeed),
+            Self::Sglang => Some(RuntimeType::Sglang),
             Self::Openai | Self::Anthropic | Self::Trtllm | Self::Gemini => None,
         }
     }
@@ -518,7 +519,7 @@ impl PyPostgresConfig {
 struct Router {
     // The constructor's positional parameters, in their order.
     worker_urls: Vec<String>,
-    policy: PolicyType,
+    policy: Option<PolicyType>,
     host: String,
     port: u16,
     // The keyword-only parameters, in alphabetical order, as the `#[pyo3(signature)]`
@@ -557,15 +558,20 @@ struct Router {
     control_plane_api_keys_file: Option<String>,
     control_plane_auth: Option<PyControlPlaneAuthConfig>,
     cors_allowed_origins: Vec<String>,
+    debug_headers: bool,
+    decode_dp_aware: bool,
+    decode_engine_count: Option<usize>,
     decode_expected_workers: Option<usize>,
     decode_min_ready_percent: Option<u8>,
     decode_min_ready_workers: Option<usize>,
     decode_policy: Option<PolicyType>,
     decode_selector: HashMap<String, String>,
     decode_urls: Option<Vec<String>>,
+    decode_zmq_engine_count: Option<usize>,
     disable_circuit_breaker: bool,
     disable_health_check: bool,
     disable_load_monitoring: bool,
+    disable_pd_admission: bool,
     disable_retries: bool,
     disable_tokenizer_autoload: bool,
     /// The `discovery` mapping, read by the same rules as
@@ -582,12 +588,18 @@ struct Router {
     enable_rl: bool,
     enable_trace: bool,
     enable_wasm: bool,
+    encode_dp_aware: bool,
+    encode_engine_count: Option<usize>,
     encode_policy: Option<PolicyType>,
     encode_selector: HashMap<String, String>,
     encode_urls: Option<Vec<(String, Option<u16>)>>,
+    engine_count: Option<usize>,
     engine_metrics: bool,
     epd_disaggregation: bool,
     eviction_interval_secs: u64,
+    grand_central: String,
+    grand_central_address: Option<String>,
+    grand_central_ca_cert_path: Option<String>,
     grouped_dp_sticky: String,
     grpc_request_timeout_secs: u64,
     header_read_timeout_secs: u64,
@@ -611,6 +623,7 @@ struct Router {
     least_load_kv_pressure_weight: f64,
     least_load_mean_prefill_tokens: u32,
     load_monitor_interval: u64,
+    load_monitor_interval_ms: Option<u64>,
     log_dir: Option<String>,
     log_json: bool,
     log_level: Option<String>,
@@ -635,6 +648,9 @@ struct Router {
     mesh_tls_key: Option<String>,
     mm_allow_private_media_hosts: bool,
     mm_allowed_media_domains: Option<Vec<String>>,
+    mm_fetch_initial_backoff_ms: Option<u64>,
+    mm_fetch_max_backoff_ms: Option<u64>,
+    mm_fetch_max_retries: Option<u32>,
     mm_fetch_timeout_ms: Option<u64>,
     mm_per_request_image_limit: Option<usize>,
     mm_pixel_cache_mb: Option<usize>,
@@ -652,13 +668,17 @@ struct Router {
     otlp_traces_endpoint: String,
     overlap_decay: f32,
     overload_token_usage_threshold: f32,
+    pairing_protocol_label: String,
     /// `symphony` (the default) or `legacy`: which parser reads a chat completion's output.
     parser: String,
     pd_admission_wait_secs: u64,
     pd_disaggregation: bool,
     pd_pairing_mode: String,
+    policy_spec: Option<String>,
     postgres_config: Option<PyPostgresConfig>,
     power_of_two_load_metric: String,
+    prefill_dp_aware: bool,
+    prefill_engine_count: Option<usize>,
     prefill_expected_workers: Option<usize>,
     prefill_max_inflight_requests_per_worker: i32,
     prefill_min_ready_percent: Option<u8>,
@@ -723,6 +743,7 @@ struct Router {
     tenant_header_name: String,
     tenant_rate_limit_config: Option<String>,
     tenant_rate_limit_enabled: bool,
+    tenant_token_metrics_enabled: bool,
     tokenizer_cache_enable_l0: bool,
     tokenizer_cache_enable_l1: bool,
     tokenizer_cache_l0_max_entries: usize,
@@ -730,6 +751,7 @@ struct Router {
     tokenizer_cache_l1_max_memory: usize,
     tokenizer_path: Option<String>,
     tool_call_parser: Option<String>,
+    trust_remote_code: bool,
     trust_tenant_header: bool,
     upstream_http2: bool,
     upstream_pool_idle_timeout_secs: u64,
@@ -751,13 +773,12 @@ struct Router {
     worker_warmup_share: f32,
     worker_warmup_thin_ratio: f32,
     worker_wedge_secs: u64,
-    /// DP engines per startup ZMQ worker (grouped worker; None/1 = ungrouped).
     zmq_engine_count: Option<usize>,
     /// Seconds any one stage of a ZMQ engine's startup handshake may stay
     /// silent; it alone covers the engine's init between HELLO and READY.
     zmq_startup_timeout_secs: u64,
     // Derived from the URL lists; not a parameter.
-    connection_mode: worker::ConnectionMode,
+    connection_mode: ConnectionMode,
 }
 
 /// Read the keyword-only `discovery` mapping by the same rules as
@@ -775,8 +796,7 @@ fn parse_discovery(mapping: &Bound<'_, PyAny>) -> PyResult<Option<config::Discov
 }
 
 impl Router {
-    fn determine_connection_mode(worker_urls: &[String]) -> worker::ConnectionMode {
-        use worker::ConnectionMode;
+    fn determine_connection_mode(worker_urls: &[String]) -> ConnectionMode {
         // First worker URL that declares ipc:// or grpc:// wins; http:// and bare
         // host:port fall through to the HTTP default. See ConnectionMode::from_url.
         worker_urls
@@ -1049,6 +1069,18 @@ impl Router {
             })
     }
 
+    fn parse_grand_central(&self) -> Result<bool, config::ConfigError> {
+        match self.grand_central.as_str() {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            other => Err(config::ConfigError::invalid_value(
+                "grand_central",
+                other,
+                "expected 'on' or 'off'",
+            )),
+        }
+    }
+
     fn parse_assignment_mode(
         &self,
         default: config::ManualAssignmentMode,
@@ -1281,7 +1313,11 @@ impl Router {
             }
         };
 
-        let policy = convert_policy(&self.policy)?;
+        let policy = match self.policy.as_ref() {
+            Some(policy) => convert_policy(policy)?,
+            None if self.policy_spec.is_some() => config::RouterConfig::default().policy,
+            None => convert_policy(&PolicyType::CacheAware)?,
+        };
 
         let discovery = if self.service_discovery {
             Some(DiscoveryConfig::Kubernetes(KubernetesDiscoveryConfig {
@@ -1298,6 +1334,7 @@ impl Router {
                 worker_ports_annotation: self.worker_ports_annotation.clone(),
                 kv_connector_annotation: self.kv_connector_annotation.clone(),
                 kv_engine_id_annotation: self.kv_engine_id_annotation.clone(),
+                pairing_protocol_label: self.pairing_protocol_label.clone(),
                 router_selector: self.router_selector.clone(),
                 router_mesh_port_annotation: "sglang.ai/mesh-port".to_string(),
                 model_id_source: self.model_id_from.clone(),
@@ -1382,20 +1419,23 @@ impl Router {
         };
 
         // `backend` normally only steers the routing mode. Over ZMQ an engine
-        // backend additionally pins the startup workers' runtime. HTTP/gRPC,
-        // and ZMQ without a backend, keep auto-detection (None). Mirrors
+        // backend additionally pins the startup workers' runtime. Explicit SGLang
+        // EPD retains it to select the control protocol. Other HTTP/gRPC workers
+        // and ZMQ without a backend keep auto-detection (None). Mirrors
         // `to_router_config` in model_gateway/src/cli/configure.rs.
-        let startup_worker_runtime_type =
-            if matches!(self.connection_mode, worker::ConnectionMode::Zmq) {
-                self.backend
-                    .as_ref()
-                    .and_then(BackendType::startup_worker_runtime)
-            } else {
-                None
-            };
+        let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq)
+            || (self.epd_disaggregation && matches!(self.backend, Some(BackendType::Sglang)))
+        {
+            self.backend
+                .as_ref()
+                .and_then(BackendType::startup_worker_runtime)
+        } else {
+            None
+        };
 
         let pd_pairing_mode = self.parse_pd_pairing_mode()?;
         let grouped_dp_sticky = self.parse_grouped_dp_sticky()?;
+        let grand_central = self.parse_grand_central()?;
 
         config::RouterConfig::builder()
             .mode(mode)
@@ -1410,6 +1450,11 @@ impl Router {
             .connection_mode(self.connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .zmq_engine_count(self.zmq_engine_count)
+            .decode_zmq_engine_count(self.decode_zmq_engine_count)
+            .engine_count(self.engine_count)
+            .prefill_engine_count(self.prefill_engine_count)
+            .decode_engine_count(self.decode_engine_count)
+            .encode_engine_count(self.encode_engine_count)
             .zmq_startup_timeout_secs(self.zmq_startup_timeout_secs)
             .max_payload_size(self.max_payload_size)
             .request_timeout_secs(self.request_timeout_secs)
@@ -1435,7 +1480,9 @@ impl Router {
             )
             .disable_load_monitoring(self.disable_load_monitoring)
             .load_monitor_interval_secs(self.load_monitor_interval)
+            .load_monitor_interval_ms(self.load_monitor_interval_ms)
             .pd_admission_wait_secs(self.pd_admission_wait_secs)
+            .disable_pd_admission(self.disable_pd_admission)
             .max_concurrent_requests(self.max_concurrent_requests)
             .queue_size(self.queue_size)
             .queue_timeout_secs(self.queue_timeout_secs)
@@ -1445,6 +1492,7 @@ impl Router {
             .priority_scheduler_tenant_metric_top_n(self.priority_scheduler_tenant_metric_top_n)
             .tenant_rate_limit_enabled(self.tenant_rate_limit_enabled)
             .tenant_rate_limit_config(self.tenant_rate_limit_config.clone())
+            .tenant_token_metrics_enabled(self.tenant_token_metrics_enabled)
             .prefill_max_inflight_requests_per_worker(self.prefill_max_inflight_requests_per_worker)
             .prefill_queue_size(self.prefill_queue_size)
             .prefill_queue_timeout_secs(self.prefill_queue_timeout_secs)
@@ -1519,6 +1567,7 @@ impl Router {
             .maybe_model_path(self.model_path.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())
+            .trust_remote_code(self.trust_remote_code)
             .model_aliases(self.model_aliases.clone())
             .maybe_oracle(oracle)
             .maybe_postgres(postgres_config)
@@ -1526,9 +1575,16 @@ impl Router {
             .maybe_reasoning_parser(self.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
+            .grand_central(grand_central)
+            .maybe_grand_central_address(self.grand_central_address.as_ref())
+            .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
+            .maybe_policy_spec_path(self.policy_spec.as_ref())
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
             .enable_wasm(self.enable_wasm)
             .dp_aware(self.dp_aware)
+            .prefill_dp_aware(self.prefill_dp_aware)
+            .decode_dp_aware(self.decode_dp_aware)
+            .encode_dp_aware(self.encode_dp_aware)
             .engine_metrics(self.engine_metrics)
             .pd_pairing_mode(pd_pairing_mode)
             .grouped_dp_sticky(grouped_dp_sticky)
@@ -1553,10 +1609,14 @@ impl Router {
             .mm_turbojpeg(mm_turbojpeg)
             .mm_video_fetch_timeout_ms(self.mm_video_fetch_timeout_ms)
             .mm_fetch_timeout_ms(self.mm_fetch_timeout_ms)
+            .mm_fetch_max_retries(self.mm_fetch_max_retries)
+            .mm_fetch_initial_backoff_ms(self.mm_fetch_initial_backoff_ms)
+            .mm_fetch_max_backoff_ms(self.mm_fetch_max_backoff_ms)
             .rdma_listen_ip(self.rdma_listen_ip.clone())
             .rdma_slot_ttl_s(self.rdma_slot_ttl_s)
             .log_mm_timing(self.log_mm_timing)
             .access_log_fields(access_log_fields)
+            .debug_headers(self.debug_headers)
             .routing_key_override(config::RoutingKeyOverrideConfig {
                 enabled: self.routing_key_override,
                 eviction_interval_secs: self.eviction_interval_secs,
@@ -1592,7 +1652,7 @@ impl Router {
     #[new]
     #[pyo3(signature = (
         worker_urls,
-        policy = PolicyType::CacheAware,
+        policy = None,
         host = String::from("0.0.0.0"),
         port = 30000,
         // Every other parameter is keyword-only, in alphabetical order (the struct's
@@ -1629,15 +1689,20 @@ impl Router {
         control_plane_api_keys_file = None,
         control_plane_auth = None,
         cors_allowed_origins = vec![],
+        debug_headers = false,
+        decode_dp_aware = true,
+        decode_engine_count = None,
         decode_expected_workers = None,
         decode_min_ready_percent = None,
         decode_min_ready_workers = None,
         decode_policy = None,
         decode_selector = HashMap::new(),
         decode_urls = None,
+        decode_zmq_engine_count = None,
         disable_circuit_breaker = false,
         disable_health_check = false,
         disable_load_monitoring = false,
+        disable_pd_admission = false,
         disable_retries = false,
         disable_tokenizer_autoload = false,
         discovery = None,
@@ -1650,12 +1715,18 @@ impl Router {
         enable_rl = false,
         enable_trace = false,
         enable_wasm = false,
+        encode_dp_aware = true,
+        encode_engine_count = None,
         encode_policy = None,
         encode_selector = HashMap::new(),
         encode_urls = None,
+        engine_count = None,
         engine_metrics = false,
         epd_disaggregation = false,
         eviction_interval_secs = 120,
+        grand_central = String::from("off"),
+        grand_central_address = None,
+        grand_central_ca_cert_path = None,
         grouped_dp_sticky = String::from("off"),
         grpc_request_timeout_secs = 0,
         header_read_timeout_secs = 30,
@@ -1679,6 +1750,7 @@ impl Router {
         least_load_kv_pressure_weight = 0.15,
         least_load_mean_prefill_tokens = 1024,
         load_monitor_interval = 10,
+        load_monitor_interval_ms = None,
         log_dir = None,
         log_json = false,
         log_level = None,
@@ -1701,6 +1773,9 @@ impl Router {
         mesh_tls_key = None,
         mm_allow_private_media_hosts = false,
         mm_allowed_media_domains = None,
+        mm_fetch_initial_backoff_ms = None,
+        mm_fetch_max_backoff_ms = None,
+        mm_fetch_max_retries = None,
         mm_fetch_timeout_ms = None,
         mm_per_request_image_limit = None,
         mm_pixel_cache_mb = None,
@@ -1718,12 +1793,16 @@ impl Router {
         otlp_traces_endpoint = String::from("localhost:4317"),
         overlap_decay = 0.0,
         overload_token_usage_threshold = 1.0,
+        pairing_protocol_label = String::from("smg.ai/pairing-protocol"),
         parser = String::from("symphony"),
         pd_admission_wait_secs = 30,
         pd_disaggregation = false,
         pd_pairing_mode = String::from("lenient"),
+        policy_spec = None,
         postgres_config = None,
         power_of_two_load_metric = String::from("expected_wait"),
+        prefill_dp_aware = true,
+        prefill_engine_count = None,
         prefill_expected_workers = None,
         prefill_max_inflight_requests_per_worker = -1,
         prefill_min_ready_percent = None,
@@ -1786,6 +1865,7 @@ impl Router {
         tenant_header_name = String::from("x-smg-tenant-id"),
         tenant_rate_limit_config = None,
         tenant_rate_limit_enabled = false,
+        tenant_token_metrics_enabled = false,
         tokenizer_cache_enable_l0 = false,
         tokenizer_cache_enable_l1 = false,
         tokenizer_cache_l0_max_entries = 10000,
@@ -1793,6 +1873,7 @@ impl Router {
         tokenizer_cache_l1_max_memory = 52428800,
         tokenizer_path = None,
         tool_call_parser = None,
+        trust_remote_code = false,
         trust_tenant_header = false,
         upstream_http2 = false,
         upstream_pool_idle_timeout_secs = 3,
@@ -1821,7 +1902,7 @@ impl Router {
     /// Store launcher settings; configuration validation runs before the server starts.
     fn new(
         worker_urls: Vec<String>,
-        policy: PolicyType,
+        policy: Option<PolicyType>,
         host: String,
         port: u16,
         // Keyword-only, in the signature's order (pyo3 wants the two orders to agree).
@@ -1856,15 +1937,20 @@ impl Router {
         control_plane_api_keys_file: Option<String>,
         control_plane_auth: Option<PyControlPlaneAuthConfig>,
         cors_allowed_origins: Vec<String>,
+        debug_headers: bool,
+        decode_dp_aware: bool,
+        decode_engine_count: Option<usize>,
         decode_expected_workers: Option<usize>,
         decode_min_ready_percent: Option<u8>,
         decode_min_ready_workers: Option<usize>,
         decode_policy: Option<PolicyType>,
         decode_selector: HashMap<String, String>,
         decode_urls: Option<Vec<String>>,
+        decode_zmq_engine_count: Option<usize>,
         disable_circuit_breaker: bool,
         disable_health_check: bool,
         disable_load_monitoring: bool,
+        disable_pd_admission: bool,
         disable_retries: bool,
         disable_tokenizer_autoload: bool,
         discovery: Option<Bound<'_, PyAny>>,
@@ -1877,12 +1963,18 @@ impl Router {
         enable_rl: bool,
         enable_trace: bool,
         enable_wasm: bool,
+        encode_dp_aware: bool,
+        encode_engine_count: Option<usize>,
         encode_policy: Option<PolicyType>,
         encode_selector: HashMap<String, String>,
         encode_urls: Option<Vec<(String, Option<u16>)>>,
+        engine_count: Option<usize>,
         engine_metrics: bool,
         epd_disaggregation: bool,
         eviction_interval_secs: u64,
+        grand_central: String,
+        grand_central_address: Option<String>,
+        grand_central_ca_cert_path: Option<String>,
         grouped_dp_sticky: String,
         grpc_request_timeout_secs: u64,
         header_read_timeout_secs: u64,
@@ -1906,6 +1998,7 @@ impl Router {
         least_load_kv_pressure_weight: f64,
         least_load_mean_prefill_tokens: u32,
         load_monitor_interval: u64,
+        load_monitor_interval_ms: Option<u64>,
         log_dir: Option<String>,
         log_json: bool,
         log_level: Option<String>,
@@ -1928,6 +2021,9 @@ impl Router {
         mesh_tls_key: Option<String>,
         mm_allow_private_media_hosts: bool,
         mm_allowed_media_domains: Option<Vec<String>>,
+        mm_fetch_initial_backoff_ms: Option<u64>,
+        mm_fetch_max_backoff_ms: Option<u64>,
+        mm_fetch_max_retries: Option<u32>,
         mm_fetch_timeout_ms: Option<u64>,
         mm_per_request_image_limit: Option<usize>,
         mm_pixel_cache_mb: Option<usize>,
@@ -1945,12 +2041,16 @@ impl Router {
         otlp_traces_endpoint: String,
         overlap_decay: f32,
         overload_token_usage_threshold: f32,
+        pairing_protocol_label: String,
         parser: String,
         pd_admission_wait_secs: u64,
         pd_disaggregation: bool,
         pd_pairing_mode: String,
+        policy_spec: Option<String>,
         postgres_config: Option<PyPostgresConfig>,
         power_of_two_load_metric: String,
+        prefill_dp_aware: bool,
+        prefill_engine_count: Option<usize>,
         prefill_expected_workers: Option<usize>,
         prefill_max_inflight_requests_per_worker: i32,
         prefill_min_ready_percent: Option<u8>,
@@ -2013,6 +2113,7 @@ impl Router {
         tenant_header_name: String,
         tenant_rate_limit_config: Option<String>,
         tenant_rate_limit_enabled: bool,
+        tenant_token_metrics_enabled: bool,
         tokenizer_cache_enable_l0: bool,
         tokenizer_cache_enable_l1: bool,
         tokenizer_cache_l0_max_entries: usize,
@@ -2020,6 +2121,7 @@ impl Router {
         tokenizer_cache_l1_max_memory: usize,
         tokenizer_path: Option<String>,
         tool_call_parser: Option<String>,
+        trust_remote_code: bool,
         trust_tenant_header: bool,
         upstream_http2: bool,
         upstream_pool_idle_timeout_secs: u64,
@@ -2096,7 +2198,12 @@ impl Router {
             all_urls.extend(decode_urls.clone());
         }
 
-        let connection_mode = Self::determine_connection_mode(&all_urls);
+        let connection_mode = if epd_disaggregation && matches!(backend, Some(BackendType::Sglang))
+        {
+            ConnectionMode::Grpc
+        } else {
+            Self::determine_connection_mode(&all_urls)
+        };
 
         Ok(Router {
             worker_urls,
@@ -2134,15 +2241,20 @@ impl Router {
             control_plane_api_keys_file,
             control_plane_auth,
             cors_allowed_origins,
+            debug_headers,
+            decode_dp_aware,
+            decode_engine_count,
             decode_expected_workers,
             decode_min_ready_percent,
             decode_min_ready_workers,
             decode_policy,
             decode_selector,
             decode_urls,
+            decode_zmq_engine_count,
             disable_circuit_breaker,
             disable_health_check,
             disable_load_monitoring,
+            disable_pd_admission,
             disable_retries,
             disable_tokenizer_autoload,
             discovery,
@@ -2155,12 +2267,18 @@ impl Router {
             enable_rl,
             enable_trace,
             enable_wasm,
+            encode_dp_aware,
+            encode_engine_count,
             encode_policy,
             encode_selector,
             encode_urls,
+            engine_count,
             engine_metrics,
             epd_disaggregation,
             eviction_interval_secs,
+            grand_central,
+            grand_central_address,
+            grand_central_ca_cert_path,
             grouped_dp_sticky,
             grpc_request_timeout_secs,
             header_read_timeout_secs,
@@ -2184,6 +2302,7 @@ impl Router {
             least_load_kv_pressure_weight,
             least_load_mean_prefill_tokens,
             load_monitor_interval,
+            load_monitor_interval_ms,
             log_dir,
             log_json,
             log_level,
@@ -2206,6 +2325,9 @@ impl Router {
             mesh_tls_key,
             mm_allow_private_media_hosts,
             mm_allowed_media_domains,
+            mm_fetch_initial_backoff_ms,
+            mm_fetch_max_backoff_ms,
+            mm_fetch_max_retries,
             mm_fetch_timeout_ms,
             mm_per_request_image_limit,
             mm_pixel_cache_mb,
@@ -2223,12 +2345,16 @@ impl Router {
             otlp_traces_endpoint,
             overlap_decay,
             overload_token_usage_threshold,
+            pairing_protocol_label,
             parser,
             pd_admission_wait_secs,
             pd_disaggregation,
             pd_pairing_mode,
+            policy_spec,
             postgres_config,
             power_of_two_load_metric,
+            prefill_dp_aware,
+            prefill_engine_count,
             prefill_expected_workers,
             prefill_max_inflight_requests_per_worker,
             prefill_min_ready_percent,
@@ -2291,6 +2417,7 @@ impl Router {
             tenant_header_name,
             tenant_rate_limit_config,
             tenant_rate_limit_enabled,
+            tenant_token_metrics_enabled,
             tokenizer_cache_enable_l0,
             tokenizer_cache_enable_l1,
             tokenizer_cache_l0_max_entries,
@@ -2298,6 +2425,7 @@ impl Router {
             tokenizer_cache_l1_max_memory,
             tokenizer_path,
             tool_call_parser,
+            trust_remote_code,
             trust_tenant_header,
             upstream_http2,
             upstream_pool_idle_timeout_secs,
@@ -2336,6 +2464,78 @@ impl Router {
             })?;
         }
 
+        // A policy document replaces the routing settings, and the
+        // configuration would drop most of them in silence. Each one that is
+        // not at the constructor's own default is refused by name, in one
+        // list, as the launcher refuses it. A policy name has no default, so
+        // one that was given is in the list whatever it names.
+        if self.policy_spec.is_some() {
+            let plain: Self = py
+                .get_type::<Self>()
+                .call1((Vec::<String>::new(),))?
+                .extract()?;
+            macro_rules! moved {
+                ($($setting:ident),* $(,)?) => {
+                    [$((stringify!($setting), self.$setting != plain.$setting)),*]
+                };
+            }
+            // The launcher's list of the settings a document replaces, in its
+            // order.
+            let moved: Vec<&str> = moved![
+                policy,
+                cache_threshold,
+                balance_abs_threshold,
+                balance_rel_threshold,
+                balance_prefix_margin_tokens,
+                balance_uncached_credit,
+                bucket_adjust_interval_secs,
+                balance_token_usage_threshold,
+                overload_token_usage_threshold,
+                worker_overload_protection,
+                worker_overload_shed,
+                overlap_decay,
+                selection_temperature,
+                selection_policy,
+                selection_accounting_ttl_ms,
+                eviction_interval_secs,
+                max_tree_size,
+                block_size,
+                cache_boundaries,
+                cache_index,
+                cache_ttl_secs,
+                max_idle_secs,
+                assignment_mode,
+                prefix_token_count,
+                prefix_hash_load_factor,
+                prefix_hash_balance_abs_threshold,
+                least_load_kv_pressure_weight,
+                least_load_default_throughput,
+                least_load_mean_prefill_tokens,
+                power_of_two_load_metric,
+                routing_key_override,
+                pd_pairing_mode,
+                grouped_dp_sticky,
+                dp_minimum_tokens_scheduler,
+                worker_warmup_secs,
+                worker_warmup_share,
+                worker_warmup_blocks,
+                worker_warmup_thin_ratio,
+                worker_warmup_divert_every,
+                prefill_policy,
+                decode_policy,
+                encode_policy,
+            ]
+            .into_iter()
+            .filter_map(|(name, moved)| moved.then_some(name))
+            .collect();
+            if !moved.is_empty() {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "Configuration error: a policy document replaces the routing settings, and these are set beside it: {}",
+                    moved.join(", ")
+                )));
+            }
+        }
+
         // Validated once, by the builder's `build()` inside `to_router_config`;
         // `startup` validates once more for a library caller that never went
         // through the builder.
@@ -2347,9 +2547,9 @@ impl Router {
             .discovery
             .as_ref()
             .map(|discovery| {
-                service_discovery::RuntimeDiscoveryConfig::from_config(
+                smg_service_discovery::RuntimeDiscoveryConfig::from_config(
                     discovery,
-                    &router_config.mode,
+                    router_config.mode.discovery_roles(),
                 )
             })
             .transpose()
@@ -2527,10 +2727,10 @@ fn get_available_tool_call_parsers() -> Vec<String> {
 
 /// The choices of one parser flag: the names `legacy` picks from the two legacy registries (the
 /// flag's own kind), Symphony's tables' (`symphony::formats::Table::name`), which `--parser
-/// symphony` reads with when both flags name one, the names a table answers to that no legacy
-/// parser of either kind has (the gateway's `utils::ALIASES`: an engine's exact parser name for a
-/// family, or a launcher's name for one whose table has no older parser, which the gateway takes
-/// in either flag), and `hf`,
+/// symphony` reads with when both flags name one, the names a table answers to (the gateway's
+/// `utils::ALIASES`: a legacy parser's name of either kind, an engine's exact parser name for a
+/// family, or a launcher's name for one whose table has no older parser, each of which the
+/// gateway takes in either flag), and `hf`,
 /// the table a model's response template compiles into, sorted, each once.
 fn parser_choices(
     legacy: impl FnOnce(&tool_parser::ParserFactory, &reasoning_parser::ParserFactory) -> Vec<String>,
@@ -2546,9 +2746,7 @@ fn parser_choices(
     names.extend(
         routers::grpc::utils::ALIASES
             .iter()
-            .map(|(alias, _)| *alias)
-            .filter(|alias| !tools.has_parser(alias) && !reasoning.registry().has_parser(alias))
-            .map(str::to_string),
+            .map(|(alias, _)| (*alias).to_string()),
     );
     names.push(config::TEMPLATE_PARSER.to_string());
     names.sort();
@@ -2567,7 +2765,6 @@ fn get_available_reasoning_parsers() -> Vec<String> {
 
 #[pymodule]
 fn smg_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    observability::metrics::register_jemalloc_as_global_allocator();
     // The process-level TLS crypto provider, installed once when the module
     // is imported: every HTTP client a binding builds takes it, whether or
     // not a router is started in this process.
@@ -2587,6 +2784,7 @@ fn smg_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVllmGrpcServer>()?;
     m.add_class::<PyTokenSpeedGrpcServer>()?;
     m.add_class::<PySglangGrpcServer>()?;
+    m.add_class::<servicer::PyManagedEncoderServer>()?;
     m.add_class::<PyTrtllmGrpcServer>()?;
     m.add_class::<PyTokenizer>()?;
     m.add_function(wrap_pyfunction!(get_version_string, m)?)?;
@@ -2643,7 +2841,6 @@ mod tests {
     /// step, as the CLI does without `--backend`.
     #[test]
     fn an_engine_backend_pins_its_wire_and_no_backend_pins_none() {
-        use worker::RuntimeType;
         let pin = |backend: Option<BackendType>| {
             backend
                 .as_ref()

@@ -24,8 +24,16 @@ use serial_test::serial;
 use smg::{
     config::{GroupedDpSticky, ParserChoice},
     middleware::{RouteRequestMeta, TenantKey},
-    routers::{grpc::backend_client::BackendClient, RouterTrait},
-    worker::{BasicWorker, BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker, WorkerType},
+    routers::{
+        grpc::backend_client::{
+            get_backend_client, BackendClient, BackendConnector, BasicWorkerBuilder,
+        },
+        RouterTrait,
+    },
+};
+use smg_worker::{
+    connection::engine::{EngineConnector, ZmqLink},
+    identity::basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerType},
 };
 
 use crate::common;
@@ -169,7 +177,7 @@ async fn build_router_with(
     // handshake; wait for it to land so requests hit a connected worker. The
     // budget covers a loaded CI runner, not the local ~100ms case.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while !matches!(worker.get_backend_client().await, Ok(Some(_))) {
+    while !matches!(worker.engine_connection().await, Ok(Some(_))) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "ZMQ handshake never completed against the mock engine(s)"
@@ -195,8 +203,7 @@ async fn build_router_with(
 async fn expect_worker_idle(worker: &Arc<BasicWorker>, what: &str) {
     let settled = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let link = worker
-            .get_backend_client()
+        let link = get_backend_client(worker.as_ref())
             .await
             .ok()
             .flatten()
@@ -649,7 +656,7 @@ async fn grammar_over_zmq(parser: &str, led: bool) {
             )
             .await;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-            while !matches!(worker.get_backend_client().await, Ok(Some(_))) {
+            while !matches!(worker.engine_connection().await, Ok(Some(_))) {
                 assert!(
                     tokio::time::Instant::now() < deadline,
                     "ZMQ handshake never completed against the mock engine"
@@ -723,7 +730,7 @@ async fn grammar_over_zmq(parser: &str, led: bool) {
         (false, Grammar::None),
         (true, Grammar::None),
     ] {
-        let mut request = router.route_chat(None, &meta, chat(stream, grammar), MODEL);
+        let mut request = router.route_chat(None, &meta, Arc::new(chat(stream, grammar)), MODEL);
         // A streamed answer's response goes out once the request is at the
         // engine, before the engine answers; a non-streamed one only after.
         let (inbound, early) = if stream {
@@ -832,7 +839,7 @@ async fn a_budget_beyond_the_window_is_refused_before_the_engine_over_zmq() {
     let router =
         build_grpc_router(config, MODEL, vec![Arc::clone(&worker) as Arc<dyn Worker>]).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while !matches!(worker.get_backend_client().await, Ok(Some(_))) {
+    while !matches!(worker.engine_connection().await, Ok(Some(_))) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "ZMQ handshake never completed against the mock engine"
@@ -849,7 +856,7 @@ async fn a_budget_beyond_the_window_is_refused_before_the_engine_over_zmq() {
     };
 
     let response = router
-        .route_chat(None, &test_meta(), chat(WINDOW + 1), MODEL)
+        .route_chat(None, &test_meta(), Arc::new(chat(WINDOW + 1)), MODEL)
         .await;
     assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
     let body = axum::body::to_bytes(response.into_body(), 1 << 16)
@@ -866,7 +873,7 @@ async fn a_budget_beyond_the_window_is_refused_before_the_engine_over_zmq() {
     );
 
     let response = router
-        .route_chat(None, &test_meta(), chat(WINDOW), MODEL)
+        .route_chat(None, &test_meta(), Arc::new(chat(WINDOW)), MODEL)
         .await;
     assert_eq!(response.status(), http::StatusCode::OK);
 }
@@ -935,7 +942,7 @@ async fn usage_prompt_count_over_zmq_is_the_gateways_until_the_engine_reports_on
             )
             .await;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-            while !matches!(worker.get_backend_client().await, Ok(Some(_))) {
+            while !matches!(worker.engine_connection().await, Ok(Some(_))) {
                 assert!(
                     tokio::time::Instant::now() < deadline,
                     "ZMQ handshake never completed against the mock engine"
@@ -991,7 +998,7 @@ async fn usage_prompt_count_over_zmq_is_the_gateways_until_the_engine_reports_on
                     }
                     let body: ChatCompletionRequest =
                         serde_json::from_value(body).expect("a chat request");
-                    router.route_chat(None, &meta, body, MODEL)
+                    router.route_chat(None, &meta, Arc::new(body), MODEL)
                 }
                 "completions" => {
                     let body: CompletionRequest = serde_json::from_value(serde_json::json!({
@@ -1009,7 +1016,7 @@ async fn usage_prompt_count_over_zmq_is_the_gateways_until_the_engine_reports_on
                         "messages": [{"role": "user", "content": user}],
                     }))
                     .expect("a messages request");
-                    router.route_messages(None, &meta, body, MODEL)
+                    router.route_messages(None, &meta, Arc::new(body), MODEL)
                 }
                 "responses" => {
                     let body: ResponsesRequest = serde_json::from_value(serde_json::json!({
@@ -1101,4 +1108,134 @@ async fn usage_prompt_count_over_zmq_is_the_gateways_until_the_engine_reports_on
             );
         }
     }
+}
+
+/// What the gateway's connector is handed for a worker of `worker_type` on
+/// `fixture`'s sockets, as the worker's handshake driver fills it in.
+fn zmq_link(fixture: &ZmqFixture, worker_type: WorkerType, engines: Option<usize>) -> ZmqLink {
+    ZmqLink {
+        pinned_by_rank: false,
+        base_url: fixture.worker_url.clone(),
+        model_id: MODEL.to_string(),
+        runtime: RuntimeType::Vllm,
+        worker_type,
+        handshake_address: Some(fixture.handshake.clone()),
+        engine_count: engines,
+        startup: Duration::from_secs(60),
+        request_timeout: None,
+    }
+}
+
+/// Each case needs a fresh process because the gateway reads its settings once.
+#[tokio::test]
+async fn tokenspeed_checks_session_settings_before_the_zmq_handshake() {
+    const EXPECTED: &str = "SMG_TEST_CACHE_SESSION_REGISTRATION_ERROR";
+    if let Ok(expected) = std::env::var(EXPECTED) {
+        let mut link = zmq_link(&zmq_fixture(), WorkerType::Regular, None);
+        link.runtime = RuntimeType::TokenSpeed;
+        link.base_url = "invalid-worker-url".to_owned();
+        let error = BackendConnector.connect_zmq(link).await.err().unwrap();
+        assert!(error.contains(&expected), "{error}");
+        return;
+    }
+
+    let thread = std::thread::current();
+    for (mode, header, expected) in [
+        ("on", "thread-id", "SMG_TOKENSPEED_SESSION_CACHE must be"),
+        (
+            "demote",
+            "bad name",
+            "invalid SMG_TOKENSPEED_SESSION_ID_HEADER",
+        ),
+        ("off", "bad name", "ZMQ worker URL must be"),
+    ] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread.name().unwrap(), "--nocapture"])
+            .env("SMG_TOKENSPEED_SESSION_CACHE", mode)
+            .env("SMG_TOKENSPEED_SESSION_ID_HEADER", header)
+            .env_remove("SMG_TOKENSPEED_PARENT_SESSION_ID_HEADER")
+            .env(EXPECTED, expected)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mode={mode}, header={header}");
+    }
+}
+
+/// The gateway's connector checks the role each engine declared against the
+/// worker's once the handshake has landed: an engine that takes whole
+/// requests is refused behind a worker registered as a decode worker.
+#[tokio::test]
+#[serial]
+async fn the_gateways_connector_refuses_an_engine_of_another_role() {
+    let fixture = zmq_fixture();
+    start_mock_zmq_engines(&fixture.handshake, 1);
+
+    let refusal = BackendConnector
+        .connect_zmq(zmq_link(&fixture, WorkerType::Decode, None))
+        .await
+        .err()
+        .expect("a whole-request engine behind a decode worker");
+    assert!(
+        refusal.contains("declared disaggregation role"),
+        "{refusal}"
+    );
+}
+
+/// The gateway's connector hands the worker's engine count to the handshake:
+/// a link told two engines connects both, where two engines that declare no
+/// group would each be taken alone.
+#[tokio::test]
+#[serial]
+async fn the_gateways_connector_hands_the_engine_count_to_the_handshake() {
+    let fixture = zmq_fixture();
+    start_mock_zmq_engines(&fixture.handshake, 2);
+
+    let connection = BackendConnector
+        .connect_zmq(zmq_link(&fixture, WorkerType::Regular, Some(2)))
+        .await
+        .expect("two engines behind a link told two");
+    let client = connection
+        .downcast_arc::<BackendClient>()
+        .expect("the gateway's own client");
+    assert_eq!(client.connected_engines(), Some(2));
+}
+
+/// Rank workers pin each request to their rank, and vLLM matches a pin
+/// against the engine's ZMQ index. A group indexed from 2 has no engine a
+/// pin to rank 0 or 1 reaches, so the connector refuses it for rank workers
+/// and still connects it for a grouped worker.
+#[tokio::test]
+#[serial]
+async fn the_gateways_connector_refuses_rank_workers_a_group_their_pins_do_not_reach() {
+    let fixture = zmq_fixture();
+    start_mock_zmq_engines_from(&fixture.handshake, 2, 2, Duration::ZERO);
+    let refusal = BackendConnector
+        .connect_zmq(ZmqLink {
+            pinned_by_rank: true,
+            ..zmq_link(&fixture, WorkerType::Regular, Some(2))
+        })
+        .await
+        .err()
+        .expect("rank workers behind a group indexed from 2");
+    assert!(
+        refusal.contains("reaches only 0 of the 2 engines"),
+        "{refusal}"
+    );
+
+    let fixture = zmq_fixture();
+    start_mock_zmq_engines_from(&fixture.handshake, 2, 2, Duration::ZERO);
+    BackendConnector
+        .connect_zmq(zmq_link(&fixture, WorkerType::Regular, Some(2)))
+        .await
+        .expect("a grouped worker takes the same group");
+
+    let fixture = zmq_fixture();
+    start_mock_zmq_engines(&fixture.handshake, 2);
+    BackendConnector
+        .connect_zmq(ZmqLink {
+            pinned_by_rank: true,
+            ..zmq_link(&fixture, WorkerType::Regular, Some(2))
+        })
+        .await
+        .expect("rank workers behind a group indexed from 0");
 }

@@ -10,6 +10,7 @@ use crate::{
         ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle,
     },
     decode_activity::note_prefix_mismatch,
+    python_chat::PythonChatRenderer,
 };
 
 /// Type alias for token IDs
@@ -52,6 +53,8 @@ pub enum MediaHandling {
     /// The template renders media as plain text. Preserve authored content order
     /// and skip media processing; the resulting prompt needs only text tokenization.
     TemplateText,
+    /// Accept text conversations only.
+    TextOnly,
 }
 
 /// Renderer behaviours the gateway mirrors when it prepares a request, so
@@ -156,11 +159,9 @@ pub trait Encoder: Send + Sync {
 /// Per-stream state that turns generated token ids into text one at a time.
 ///
 /// Implementations own whatever they need (pending bytes, a decode window)
-/// and must produce, over a whole stream, steps and finish together, the
-/// text [`Decoder::decode`] gives for all of its ids, a character the
-/// stream's end cut short included, as the replacement character (the one
-/// exception, a ByteFallback vocabulary's window, is named at
-/// [`finish_into`](Self::finish_into)).
+/// and must produce the text that became complete during the stream. A
+/// character for which the stream ends before all of its bytes arrive is not
+/// emitted.
 pub trait IncrementalDecoder: Send + Sync {
     /// Feed one token; returns the text that became final with it (empty when
     /// the token only extends a multi-byte character or is skipped).
@@ -177,16 +178,11 @@ pub trait IncrementalDecoder: Send + Sync {
         Ok(!text.is_empty())
     }
 
-    /// The stream's end: appends the text the decoder still holds, rendered
-    /// as [`Decoder::decode`] renders the end of the same ids: a complete
-    /// character as it is, a stray invalid byte and an incomplete trailing
-    /// sequence (the start of a character the model never finished) as the
-    /// replacement character. The one exception is a ByteFallback
-    /// vocabulary's window, which keeps a cut character's byte tokens off
-    /// its end: its decoder renders the whole byte run around them as
-    /// replacement characters, rewriting text already sent. Says whether
-    /// anything was appended. The default is for a decoder that holds
-    /// nothing back between steps.
+    /// The stream's end: appends complete text the decoder still holds and
+    /// drops an incomplete trailing character. Invalid bytes that are not a
+    /// character prefix still render as replacement characters. Says whether
+    /// anything was appended. The default is for a decoder that holds nothing
+    /// back between steps.
     fn finish_into(&mut self, out: &mut String) -> Result<bool> {
         let _ = out;
         Ok(false)
@@ -278,13 +274,10 @@ pub trait Decoder: Send + Sync {
     /// decoder whose final text no longer starts with what it emitted reports
     /// `prefix_mismatch` and returns the remainder instead of failing. The
     /// default releases what [`decode_step`](Self::decode_step) holds: the
-    /// window's decode past the emitted prefix, and leaves the window empty;
-    /// a window that holds the bytes of a character the end cut short (a
-    /// tiktoken vocabulary without its per-id table) releases them as
-    /// `decode` renders them, the replacement character. A Hugging Face
-    /// vocabulary with byte fallback overrides this: its window keeps a cut
-    /// character's byte tokens off its end (see
-    /// [`IncrementalDecoder::finish_into`]).
+    /// window's decode past the emitted prefix, and leaves the window empty.
+    /// A decoder backed by raw bytes overrides this so it can distinguish an
+    /// incomplete suffix from invalid bytes or a literal replacement
+    /// character (see [`IncrementalDecoder::finish_into`]).
     fn finish_decode(
         &self,
         ids: &mut Vec<TokenIdType>,
@@ -454,6 +447,16 @@ pub trait Tokenizer: Encoder + Decoder {
         None
     }
 
+    /// The async renderer loaded from a registered checkpoint without a native or Jinja renderer.
+    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
+        None
+    }
+
+    /// Whether a registration could retry a failed attempt to start Python.
+    fn python_chat_startup_failed(&self) -> bool {
+        false
+    }
+
     /// Apply chat template to messages. Default returns an error for tokenizers without template support.
     fn apply_chat_template(
         &self,
@@ -526,6 +529,39 @@ pub trait Tokenizer: Encoder + Decoder {
     ) -> ChatTemplateContentFormat {
         let _ = has_tools;
         self.chat_template_content_format()
+    }
+
+    /// The places of the request messages whose media the prompt holds, in
+    /// the order the prompt holds them, for messages with these `roles`
+    /// rendered through the template of the request. The answer plays the
+    /// role rewrites of a renderer and the merge they end in, and no other
+    /// move: `None` when those leave the request order.
+    ///
+    /// `tools` is how many tools the request declares. `None`, a request
+    /// that declares none, renders through the template of a request
+    /// without tools. `Some(0)`, a declared list that holds no tool, renders
+    /// through the template of a request with tools (a declared list picks
+    /// it, as `has_tools` of
+    /// [`Self::chat_template_content_format_for_request`]), and a renderer
+    /// that hands its template the tools as one more message hands it none.
+    /// `Some` of a count above zero renders through that template with that
+    /// message, which the answer plays at its place.
+    ///
+    /// A renderer hands a template with no branch for a role that message as
+    /// a `system` message, and then merges the system messages into one at
+    /// the front when one stands behind the first place. The merged message
+    /// keeps the texts of its messages alone: where each message reaches the
+    /// template as one string, its media are written in that text and so
+    /// stand first, in the order of the merged texts; where the content
+    /// stays a parts list, the media of a merged message reach no prompt and
+    /// their places are left out. A renderer that moves messages another way
+    /// (one that writes a run of tool results in the order of their calls,
+    /// say) is not played: the answer keeps those messages in request order.
+    /// A caller that pairs the media of a request with the placeholders of
+    /// its prompt walks the messages by this answer.
+    fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
+        let _ = (roles, tools);
+        None
     }
 
     /// Get the thinking toggle support for this template.
@@ -605,6 +641,19 @@ pub trait Tokenizer: Encoder + Decoder {
         Err(anyhow::anyhow!(
             "set_chat_template is not supported by this tokenizer"
         ))
+    }
+
+    /// The largest id the tokenizer knows, added tokens included, as vLLM's
+    /// `tokenizer.max_token_id` reads it: a multimodal placeholder token can
+    /// lie past the model's vocabulary, so the ids an engine's frontend admits
+    /// are bounded by the larger of the two. The default reads it off
+    /// [`Self::vocab_size`], which suits a vocabulary that counts every id;
+    /// one whose size leaves its added tokens out overrides it. `None` for an
+    /// empty vocabulary.
+    fn max_token_id(&self) -> Option<TokenIdType> {
+        self.vocab_size()
+            .checked_sub(1)
+            .map(|id| TokenIdType::try_from(id).unwrap_or(TokenIdType::MAX))
     }
 
     /// EOS token IDs for stop detection.

@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
-
-use crate::{media::FrameSampling, types::TransparencyPolicy};
+use crate::{
+    media::{FrameSampling, VideoFetchConfig},
+    types::TransparencyPolicy,
+};
 
 /// Domain tag for digests that mix media bytes with request parameters.
 ///
@@ -97,7 +98,31 @@ pub fn hash_video_with_sampling(
     max_long_side_pixel: Option<u32>,
     sampling: FrameSampling,
 ) -> String {
+    hash_video_with_config(
+        raw_bytes,
+        &VideoFetchConfig {
+            sample_fps,
+            max_long_side_pixel,
+            sampling,
+            ..VideoFetchConfig::default()
+        },
+    )
+}
+
+/// [`hash_video_with_sampling`] for the frames a clip decodes to under `cfg`:
+/// a rate stated for the engine's loader ([`VideoFetchConfig::loader_fps`])
+/// moves the picks of [`FrameSampling::UpTo`], so its 8 bytes join the digest
+/// there. With none stated, and under every other placement, the digest is
+/// the one [`hash_video_with_sampling`] gives.
+pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -> String {
     const DEFAULT_SAMPLE_FPS: f64 = 2.0;
+    let VideoFetchConfig {
+        sample_fps,
+        max_long_side_pixel,
+        sampling,
+        loader_fps,
+        ..
+    } = *cfg;
     if max_long_side_pixel.is_none()
         && sample_fps == DEFAULT_SAMPLE_FPS
         && sampling == FrameSampling::default()
@@ -120,6 +145,10 @@ pub fn hash_video_with_sampling(
         FrameSampling::UpTo { max_frames } => {
             hasher.update(&[2]);
             hasher.update(&(max_frames as u64).to_le_bytes());
+            // A rate stated for the loader moves this placement's picks.
+            if let Some(rate) = loader_fps {
+                hasher.update(&rate.to_le_bytes());
+            }
         }
         FrameSampling::EvenRounded => {
             hasher.update(&[3]);
@@ -165,19 +194,6 @@ pub fn hash_audio(raw_bytes: &[u8]) -> String {
     blake3::hash(raw_bytes).to_hex().to_string()
 }
 
-/// Compute per-image hashes keyed by modality.
-///
-/// Returns a `BTreeMap` of per-modality hash lists,
-/// e.g. `{"image": ["abc123...", "def456..."]}`.
-pub fn hash_images(raw_bytes: &[impl AsRef<[u8]>]) -> BTreeMap<String, Vec<String>> {
-    let hashes: Vec<String> = raw_bytes.iter().map(|b| hash_image(b.as_ref())).collect();
-    let mut map = BTreeMap::new();
-    if !hashes.is_empty() {
-        map.insert("image".to_string(), hashes);
-    }
-    map
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,22 +237,6 @@ mod tests {
     }
 
     #[test]
-    fn test_hash_images_empty() {
-        let empty: Vec<Vec<u8>> = vec![];
-        let result = hash_images(&empty);
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_hash_images_keyed_by_modality() {
-        let images = vec![b"img1".to_vec(), b"img2".to_vec()];
-        let result = hash_images(&images);
-        assert_eq!(result.len(), 1);
-        assert!(result.contains_key("image"));
-        assert_eq!(result["image"].len(), 2);
-    }
-
-    #[test]
     fn test_hash_is_hex() {
         let hash = hash_image(b"test");
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
@@ -255,6 +255,34 @@ mod video_sampling_hash_tests {
         assert_eq!(
             hash_video_with_sampling(CLIP, 2.0, None, FrameSampling::Even),
             hash_video(CLIP)
+        );
+    }
+
+    /// A rate stated for the loader moves the picks of the budget sampler, so
+    /// it has a digest of its own there, also at the rate a clip is sampled by
+    /// when none is stated; no other placement reads it.
+    #[test]
+    fn a_loader_rate_is_part_of_the_hash_under_the_budget_sampler() {
+        let under = |sampling, loader_fps| {
+            hash_video_with_config(
+                CLIP,
+                &VideoFetchConfig {
+                    sampling,
+                    loader_fps,
+                    ..VideoFetchConfig::default()
+                },
+            )
+        };
+        let budget = FrameSampling::UpTo { max_frames: 32 };
+        assert_eq!(
+            under(budget, None),
+            hash_video_with_sampling(CLIP, 2.0, None, budget)
+        );
+        assert_ne!(under(budget, Some(2.0)), under(budget, None));
+        assert_ne!(under(budget, Some(2.0)), under(budget, Some(1.0)));
+        assert_eq!(
+            under(FrameSampling::Interval, Some(1.0)),
+            under(FrameSampling::Interval, None)
         );
     }
 

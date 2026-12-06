@@ -99,7 +99,11 @@ The gateway's prefill-decode code uses one word per thing, so a reader never has
 
 ## Where a module's tests live
 
-Unit tests sit in `#[cfg(test)] mod tests` at the bottom of the file they test. When they outgrow the file, the whole module moves out of line under one name: `x.rs` declares `#[cfg(test)] mod tests;` once, and the tests live in `x/tests.rs`. Past about 1,500 lines, and once the tests fall into named topics, `x/tests.rs` becomes a directory: `x/tests/mod.rs` declares one file per topic (`x/tests/eof.rs`, `x/tests/usage.rs`; the directory already says they are tests, so the files carry no `_tests` suffix; a topic keeps a distinct name when the bare word would shadow a crate or a sibling module, so the Symphony cases are `symphony_chat.rs`, not `symphony.rs`), and the recorded fixtures the tests read sit in `x/tests/fixtures/`. A directory `x/` whose only child is production code is a submodule tree with one leaf: fold the leaf back into `x.rs`, or give the tree the children its name promises. A move is `git mv` plus the `mod` and `use` lines, never a test body change, so the diff reads as renames and the test list before and after is the same.
+A package that holds a `tests/unit` folder keeps no unit test under `src`, as `crates/grand_central` does. A module's tests live in `tests/unit/<the source file's path under src, without .rs>/tests.rs`, or in `tests/mod.rs` there with one file per topic. For a `mod.rs` or a `lib.rs`, that path is the folder's: the tests of `src/plugins/wit/mod.rs` live in `tests/unit/plugins/wit/tests.rs`. The source file keeps three lines that name that file: `#[cfg(test)]`, `#[path = "..."]` with the path from the source file's own folder, and `mod tests;`. The pre-commit hook `unit-test-layout` (`scripts/check_unit_test_layout.py`) checks this rule.
+
+A package in mid-move says so by a file `tests/unit/MOVING.md`. In such a package a unit test that has not moved yet may still stand under `src`, and a test that has moved follows the rule above. The last change of the move deletes the file: once nothing under `src` waits to move, the hook reports the file itself as a fault.
+
+In a package without that folder, unit tests sit in `#[cfg(test)] mod tests` at the bottom of the file they test. When they outgrow the file, the whole module moves out of line under one name: `x.rs` declares `#[cfg(test)] mod tests;` once, and the tests live in `x/tests.rs`. Past about 1,500 lines, and once the tests fall into named topics, `x/tests.rs` becomes a directory: `x/tests/mod.rs` declares one file per topic (`x/tests/eof.rs`, `x/tests/usage.rs`; the directory already says they are tests, so the files carry no `_tests` suffix; a topic keeps a distinct name when the bare word would shadow a crate or a sibling module, so the Symphony cases are `symphony_chat.rs`, not `symphony.rs`), and the recorded fixtures the tests read sit in `x/tests/fixtures/`. A directory `x/` whose only child is production code is a submodule tree with one leaf: fold the leaf back into `x.rs`, or give the tree the children its name promises. A move is `git mv` plus the `mod` and `use` lines, never a test body change, so the diff reads as renames and the test list before and after is the same.
 
 ## Pull requests
 
@@ -163,27 +167,34 @@ edits, so upstream syncs stay conflict-free.
 | `SMG_RUNNER_AMD_GPU_1` | `1-gpu-mi300x` | AMD row of the 1-GPU chat e2e job (off unless `SMG_RUN_AMD_LEGS` is `true`) |
 | `SMG_RUNNER_GPU_2` | `2-gpu-h100` | 2-GPU e2e jobs |
 | `SMG_RUNNER_GPU_4` | `4-gpu-h100` | 4-GPU e2e and benchmark jobs |
-| `SMG_RUNNER_AMD_GPU_4` | `4-gpu-mi300x` | AMD weekly and opt-in PR benchmarks (require `SMG_RUN_AMD_LEGS=true`) |
+| `SMG_RUNNER_AMD_GPU_4` | `4-gpu-mi300x` | AMD benchmarks, started by hand alone (require `SMG_RUN_AMD_LEGS=true`) |
 | `SMG_RUNNER_AMD_GPU_8` | `8-gpu-mi300x` | AMD BFCL and nightly PD runner; automatic AMD selection requires `SMG_RUN_AMD_LEGS=true` |
 | `SMG_RUN_AMD_BFCL` | `false` | Required for every AMD BFCL selection, including explicit dispatch; keep off until shared-host admission and owned teardown are qualified |
-| `SMG_RUN_AMD_PR_BENCHMARK` | `false` | Advisory AMD PR performance measurements; also requires `SMG_RUN_AMD_LEGS=true` and `SMG_RUN_AMD_ON_PRS=true`. Keep off until the native environment, performance budget and shared-host admission are qualified |
+| `SMG_RUN_AMD_PR_BENCHMARK` | `false` | Advisory AMD performance measurements of `PR Test (SMG)`; also requires `SMG_RUN_AMD_LEGS=true` and a manual run that asks for the [model benchmarks](#benchmark-workflows). Keep off until the native environment, performance budget and shared-host admission are qualified |
 
 GitHub-hosted labels (`ubuntu-latest`, `macos-latest`) are left as-is — every
 fork already has those.
 
 ### Container-mode GPU runners
 
-The GPU jobs declare their container image through a variable:
+The GPU jobs declare their container image through a variable (passing Docker
+`--ulimit memlock=-1:-1` by default when set, unless `container_options` already
+specifies a `memlock=` ulimit, so RDMA / IB verbs and CUDA memory registration
+are not capped at Docker's 64 KiB default):
 
 ```yaml
-container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE }}
+container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE != '' && fromJSON(format('{{"image":{0},"options":"--ulimit memlock=-1:-1"}}', toJSON(vars.SMG_CI_GPU_CONTAINER_IMAGE))) || '' }}
 ```
 
 Unset, the expression is the empty string and the job runs directly on the runner
-— what upstream does today. Forks whose GPU runners are container-only (an
-Actions Runner Controller scale set with `containerMode: kubernetes` refuses jobs
-without a `container:`) set it to a CUDA-capable image and the same jobs run
-unchanged.
+— what upstream does today. For Docker-based container runners, setting the
+variable runs jobs in that image with unlimited `RLIMIT_MEMLOCK` by default
+(an explicit `--ulimit memlock=...` in `e2e-gpu-job.yml`'s `container_options`
+overrides the default). For container-only ARC Kubernetes runners
+(`containerMode: kubernetes`), standard Kubernetes container hooks do not apply
+Docker `options` / `--ulimit` flags, so operators on RDMA lanes must raise
+`RLIMIT_MEMLOCK` in their runner / container runtime configuration (for example,
+containerd `LimitMEMLOCK=infinity`) and verify it inside the job pod.
 
 Only the GPU jobs carry it: they are the ones that need a CUDA toolchain, and
 keeping the seam narrow keeps the blast radius small. It can be extended to the
@@ -216,6 +227,17 @@ if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
 They stay off in a fork until you set `SMG_RUN_BENCHMARKS` to `true`. Only
 `benchmark-radix-tree` runs on the self-hosted CPU pool, so it also needs
 `SMG_RUNNER_CPU`; the other four are on `ubuntu-latest` and need nothing else.
+
+The model benchmarks never start by themselves: no push, pull request, label or
+schedule runs them. In `PR Test (SMG)` (`.github/workflows/pr-test-rust.yml`)
+the advisory `benchmarks` job and its AMD sibling `benchmarks-amd` run only in
+a manual run of the workflow that sets its `benchmarks` input (the Actions tab,
+or `gh workflow run pr-test-rust.yml --ref <branch> -f benchmarks=true`),
+whatever the commit changed: a manual run takes neither the docs-only nor the
+version-only shortcut. A manual run has a concurrency group of its own: no
+push to the branch cancels it. `Nightly Benchmark (AMD)`
+(`.github/workflows/nightly-benchmark-amd.yml`) has no schedule either: start
+it from the Actions tab or with `gh workflow run nightly-benchmark-amd.yml`.
 
 A pull request's bench binary is gated against the base's by `scripts/bench_gate.py`,
 with the thresholds of `.github/bench-gates/*.toml`. A gated bench binary's sources, the

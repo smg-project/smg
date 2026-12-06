@@ -37,6 +37,8 @@ use crate::{
     chat_template::{
         ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle,
     },
+    native::NativeEncoder,
+    python_chat::PythonChatRenderer,
     traits::{
         AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, Encoder, Encoding,
         IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer,
@@ -55,7 +57,8 @@ pub struct CacheConfig {
     pub l0_max_memory: usize,
     /// Enable L1 (prefix) cache
     pub enable_l1: bool,
-    /// Maximum memory for L1 cache in bytes
+    /// Byte budget of the L1 cache: what its entries keep (the ids of each
+    /// prefix and per-entry overhead)
     pub l1_max_memory: usize,
 }
 
@@ -269,7 +272,7 @@ impl Encoder for CachedTokenizer {
                     Encoding::Plain(tokens)
                 };
                 match l1.lookup_with_seeds(input, &self.special_tokens, add_special_tokens) {
-                    PrefixLookup::Hit(prefix_tokens, hit, deeper) if hit.end < input.len() => {
+                    PrefixLookup::Hit(prefix_tokens, hit, deeper) if hit.end < input.len() => 'arm: {
                         // The suffix is encoded after the boundary's token (never as segment 0)
                         // straight into the result: one allocation, one copy of the prefix.
                         // Two boundaries deeper than the match are cached on the way, as the
@@ -288,6 +291,42 @@ impl Encoder for CachedTokenizer {
                         // entries it sees, so speculations take up little of the budget and
                         // the deepest entries a next turn waits for live the longer for it.
                         let mut tokens = buffer(&prefix_tokens, hit.end);
+                        // A rest the encoder spreads over its pool goes in one call,
+                        // as a whole text does (a call that ends at the next
+                        // boundary holds a system turn alone and cannot), the two
+                        // prefixes cut from its ids where their tokens stand. A
+                        // rest it would not spread gains nothing by one call and
+                        // would still pay the count of the cut. Elsewhere, and
+                        // where a cut cannot be shown, the segment calls below.
+                        let at = tokens.len();
+                        let cut = deeper.deepest.is_some()
+                            && NativeEncoder::worth_the_pool(&input[hit.end..])
+                            && self
+                                .special_tokens
+                                .encode_segment_into(&hit, input, input.len(), inner, &mut tokens)
+                                .is_ok()
+                            && match self.special_tokens.cut_ends(input, &tokens[at..], &deeper) {
+                                Some((next_end, deepest_end)) => {
+                                    if let (Some(next), Some(end)) = (deeper.next, next_end) {
+                                        l1.insert_prefix_speculative(
+                                            next.digest,
+                                            &tokens[head..at + end],
+                                        );
+                                    }
+                                    if let Some(deepest) = deeper.deepest {
+                                        l1.insert_prefix(
+                                            deepest.digest,
+                                            &tokens[head..at + deepest_end],
+                                        );
+                                    }
+                                    true
+                                }
+                                None => false,
+                            };
+                        if cut {
+                            break 'arm finish(tokens);
+                        }
+                        tokens.truncate(at);
                         let mut from = hit;
                         let mut spliced = Ok(());
                         let learn = [(deeper.next, true), (deeper.deepest, false)];
@@ -306,13 +345,9 @@ impl Encoder for CachedTokenizer {
                                 break;
                             }
                             if speculative {
-                                l1.insert_prefix_speculative(
-                                    seed.digest,
-                                    seed.end,
-                                    &tokens[head..],
-                                );
+                                l1.insert_prefix_speculative(seed.digest, &tokens[head..]);
                             } else {
-                                l1.insert_prefix(seed.digest, seed.end, &tokens[head..]);
+                                l1.insert_prefix(seed.digest, &tokens[head..]);
                             }
                             from = seed;
                         }
@@ -505,6 +540,14 @@ impl Tokenizer for CachedTokenizer {
         self.inner.response_template()
     }
 
+    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
+        self.inner.python_chat_renderer()
+    }
+
+    fn python_chat_startup_failed(&self) -> bool {
+        self.inner.python_chat_startup_failed()
+    }
+
     fn apply_chat_template(
         &self,
         messages: &[serde_json::Value],
@@ -552,6 +595,10 @@ impl Tokenizer for CachedTokenizer {
             .chat_template_content_format_for_request(has_tools)
     }
 
+    fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
+        self.inner.rendered_message_order(roles, tools)
+    }
+
     fn thinking_toggle(&self) -> ThinkingToggle {
         self.inner.thinking_toggle()
     }
@@ -596,6 +643,10 @@ impl Tokenizer for CachedTokenizer {
         self.inner.eos_token_ids()
     }
 
+    fn max_token_id(&self) -> Option<TokenIdType> {
+        self.inner.max_token_id()
+    }
+
     fn added_token_strings(&self) -> Vec<String> {
         self.inner.added_token_strings()
     }
@@ -612,17 +663,21 @@ mod tests {
     use super::test_encoders::{SplittingEncoder, Tail};
     use crate::{mock::MockTokenizer, *};
 
-    /// Tokenizer that prepends a sentinel BOS when `add_special_tokens` is set,
-    /// so duplicated specials across a prefix/suffix merge are observable.
-    struct BosTokenizer {
+    /// A tokenizer over a [`SplittingEncoder`]. What it reports to a cache is
+    /// each constructor's own: special tokens, vocabulary size, added tokens.
+    struct SplittingTokenizer {
         special_tokens: SpecialTokens,
         splitting: SplittingEncoder,
+        vocab_size: usize,
+        added_tokens: Vec<String>,
     }
 
     const BOS_ID: TokenIdType = 99;
 
-    impl BosTokenizer {
-        fn new() -> Self {
+    impl SplittingTokenizer {
+        /// Tokenizer that prepends a sentinel BOS when `add_special_tokens` is set,
+        /// so duplicated specials across a prefix/suffix merge are observable.
+        fn bos() -> Self {
             Self {
                 special_tokens: SpecialTokens {
                     bos_token: Some("<bos>".to_string()),
@@ -633,6 +688,8 @@ mod tests {
                     ..Default::default()
                 },
                 splitting: atomic().with_bos(BOS_ID),
+                vocab_size: 256,
+                added_tokens: Vec::new(),
             }
         }
     }
@@ -660,7 +717,7 @@ mod tests {
             .sum()
     }
 
-    impl Encoder for BosTokenizer {
+    impl Encoder for SplittingTokenizer {
         fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
             self.splitting.encode(input, add_special_tokens)
         }
@@ -670,15 +727,15 @@ mod tests {
         }
     }
 
-    impl Decoder for BosTokenizer {
+    impl Decoder for SplittingTokenizer {
         fn decode(&self, _token_ids: &[TokenIdType], _skip_special_tokens: bool) -> Result<String> {
             Ok(String::new())
         }
     }
 
-    impl traits::Tokenizer for BosTokenizer {
+    impl traits::Tokenizer for SplittingTokenizer {
         fn vocab_size(&self) -> usize {
-            256
+            self.vocab_size
         }
         fn get_special_tokens(&self) -> &SpecialTokens {
             &self.special_tokens
@@ -689,16 +746,19 @@ mod tests {
         fn id_to_token(&self, _id: TokenIdType) -> Option<String> {
             None
         }
+        fn added_token_strings(&self) -> Vec<String> {
+            self.added_tokens.clone()
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
     }
 
-    /// Wraps [`BosTokenizer`], counting `encode` invocations and the total bytes
-    /// of text tokenized, so tests can assert how much tokenizer work each cache
-    /// path actually performs.
+    /// Wraps [`SplittingTokenizer::bos`], counting `encode` invocations and the
+    /// total bytes of text tokenized, so tests can assert how much tokenizer
+    /// work each cache path actually performs.
     struct CountingTokenizer {
-        inner: BosTokenizer,
+        inner: SplittingTokenizer,
         encode_calls: AtomicUsize,
         bytes_encoded: AtomicUsize,
     }
@@ -706,7 +766,7 @@ mod tests {
     impl CountingTokenizer {
         fn new() -> Self {
             Self {
-                inner: BosTokenizer::new(),
+                inner: SplittingTokenizer::bos(),
                 encode_calls: AtomicUsize::new(0),
                 bytes_encoded: AtomicUsize::new(0),
             }
@@ -816,7 +876,7 @@ mod tests {
         );
 
         // Both paths return the same stream as a fresh uncached encode.
-        let fresh = BosTokenizer::new().encode(input, true).unwrap();
+        let fresh = SplittingTokenizer::bos().encode(input, true).unwrap();
         assert_eq!(first.token_ids(), fresh.token_ids());
         assert_eq!(second.token_ids(), fresh.token_ids());
     }
@@ -855,7 +915,7 @@ mod tests {
             turn_two.len() - deepest + 2 * "<|im_start|>".len() + "<|im_end|>".len(),
             "the next turn must match its own previous turn, not the shared prefix"
         );
-        let fresh = BosTokenizer::new().encode(&turn_two, true).unwrap();
+        let fresh = SplittingTokenizer::bos().encode(&turn_two, true).unwrap();
         assert_eq!(encoded.token_ids(), fresh.token_ids());
     }
 
@@ -899,7 +959,7 @@ mod tests {
             second.len() - system.len() + "<|im_end|>".len() + 2 * "<|im_start|>".len(),
             "the second conversation must match at the shared system prompt, not at the leading token"
         );
-        let fresh = BosTokenizer::new().encode(&second, true).unwrap();
+        let fresh = SplittingTokenizer::bos().encode(&second, true).unwrap();
         assert_eq!(encoded.token_ids(), fresh.token_ids());
 
         // The second conversation cached the boundary after its match in turn: a
@@ -918,8 +978,82 @@ mod tests {
             third.len() - deeper + 2 * "<|im_start|>".len() + "<|im_end|>".len(),
             "the third conversation must match one boundary deeper than the second"
         );
-        let fresh = BosTokenizer::new().encode(&third, true).unwrap();
+        let fresh = SplittingTokenizer::bos().encode(&third, true).unwrap();
         assert_eq!(encoded.token_ids(), fresh.token_ids());
+    }
+
+    #[test]
+    fn a_hit_stores_what_its_segments_store_where_other_text_brings_a_boundary_id() {
+        // On a pool of two threads, a rest the plain encoder would not spread
+        // is encoded segment by segment, a longer one in one call. The test
+        // encoder gives one id per byte, so U+0280 (bytes 0xCA 0x80) brings the
+        // id of `<|im_end|>` into the text of an answer, ahead of the
+        // `<|im_end|>` that ends the next boundary behind the match: the count
+        // of that id refuses the cut, and the rest is encoded segment by
+        // segment after its one call. The last two roads end the input with
+        // the token of the next boundary and with that of the deepest one, so
+        // that id stands once more as the last id of the rest and the deepest
+        // boundary is the one before it. Each entry holds its prefix as a plain
+        // encode gives it, on every road.
+        let plain = SplittingTokenizer::bos();
+        let turn_one =
+            "<|im_start|>system\nhi<|im_end|><|im_start|>user\nq<|im_end|><|im_start|>assistant\n";
+        let long = "an answer ".repeat(8 << 10);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let assistant = "<|im_end|><|im_start|>assistant\n";
+            for (answer, ending, calls) in [
+                ("an answer".to_owned(), assistant, 3),
+                (long.clone(), assistant, 1),
+                (format!("an \u{280} {long}"), assistant, 4),
+                (long.clone(), "<|im_end|>", 1),
+                (long.clone(), "<|im_start|>", 1),
+            ] {
+                let road = format!("{} bytes, ending {ending:?}, calls {calls}", answer.len());
+                let counting = Arc::new(CountingTokenizer::new());
+                let cached = CachedTokenizer::new(counting.clone(), l1_only_config());
+                cached.encode(turn_one, true).unwrap();
+                let turn_two =
+                    format!("{turn_one}{answer}<|im_end|><|im_start|>user\nmore{ending}");
+                counting.reset();
+                let encoded = cached.encode(&turn_two, true).unwrap();
+                assert_eq!(counting.encode_calls(), calls, "{road}");
+                assert_eq!(
+                    encoded.token_ids(),
+                    plain.encode(&turn_two, true).unwrap().token_ids(),
+                    "{road}"
+                );
+                let next = turn_one.len() + answer.len() + "<|im_end|>".len();
+                // The deepest boundary ends the last special token short of the
+                // end of the input.
+                let deepest = ["<|im_start|>", "<|im_end|>"]
+                    .into_iter()
+                    .flat_map(|token| {
+                        turn_two
+                            .match_indices(token)
+                            .map(move |(at, _)| at + token.len())
+                    })
+                    .filter(|&end| end < turn_two.len())
+                    .max()
+                    .unwrap();
+                let l1 = cached.l1.as_ref().unwrap();
+                for end in [next, deepest] {
+                    let probe = format!("{}x", &turn_two[..end]);
+                    let (tokens, matched) = l1
+                        .longest_prefix_match(&probe, &TEST_SPECIALS, true)
+                        .unwrap();
+                    assert_eq!(matched, end, "{road}");
+                    assert_eq!(
+                        &tokens[..],
+                        plain.encode(&turn_two[..end], false).unwrap().token_ids(),
+                        "{road}"
+                    );
+                }
+            }
+        });
     }
 
     #[test]
@@ -937,8 +1071,9 @@ mod tests {
         }
 
         for add_special_tokens in [false, true] {
-            let cached = CachedTokenizer::new(Arc::new(BosTokenizer::new()), l1_only_config());
-            let plain = BosTokenizer::new();
+            let cached =
+                CachedTokenizer::new(Arc::new(SplittingTokenizer::bos()), l1_only_config());
+            let plain = SplittingTokenizer::bos();
 
             for (i, turn) in turns.iter().enumerate() {
                 let got = cached.encode(turn, add_special_tokens).unwrap();
@@ -958,7 +1093,7 @@ mod tests {
 
     #[test]
     fn test_l1_hit_does_not_duplicate_special_tokens() {
-        let tokenizer = Arc::new(BosTokenizer::new());
+        let tokenizer = Arc::new(SplittingTokenizer::bos());
         let config = CacheConfig {
             enable_l0: false,
             l0_max_entries: 0,
@@ -978,7 +1113,7 @@ mod tests {
         // The merged result must match a fresh, uncached encode: a single BOS at
         // the start, none duplicated mid-sequence and none dropped.
         let fresh = CachedTokenizer::new(
-            Arc::new(BosTokenizer::new()),
+            Arc::new(SplittingTokenizer::bos()),
             CacheConfig {
                 enable_l0: false,
                 l0_max_entries: 0,
@@ -1000,19 +1135,14 @@ mod tests {
         );
     }
 
-    /// Tokenizer whose special tokens are extracted leftmost-longest, as a
-    /// BPE tokenizer's added vocabulary does it: one id per special token, one
-    /// per byte otherwise. Its short special token is a prefix of its long one.
-    struct NestedSpecialsTokenizer {
-        special_tokens: SpecialTokens,
-        splitting: SplittingEncoder,
-    }
-
     const SHORT_SPECIAL: &str = "<|a|>";
     const LONG_SPECIAL: &str = "<|a|>b|>";
 
-    impl NestedSpecialsTokenizer {
-        fn new() -> Self {
+    impl SplittingTokenizer {
+        /// Tokenizer whose special tokens are extracted leftmost-longest, as a
+        /// BPE tokenizer's added vocabulary does it: one id per special token, one
+        /// per byte otherwise. Its short special token is a prefix of its long one.
+        fn nested_specials() -> Self {
             let specials = [SHORT_SPECIAL, LONG_SPECIAL];
             Self {
                 special_tokens: SpecialTokens {
@@ -1020,41 +1150,9 @@ mod tests {
                     ..Default::default()
                 },
                 splitting: SplittingEncoder::new(specials, 1000),
+                vocab_size: 1002,
+                added_tokens: Vec::new(),
             }
-        }
-    }
-
-    impl Encoder for NestedSpecialsTokenizer {
-        fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
-            self.splitting.encode(input, add_special_tokens)
-        }
-
-        fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>> {
-            self.splitting.encode_batch(inputs, add_special_tokens)
-        }
-    }
-
-    impl Decoder for NestedSpecialsTokenizer {
-        fn decode(&self, _token_ids: &[TokenIdType], _skip_special_tokens: bool) -> Result<String> {
-            Ok(String::new())
-        }
-    }
-
-    impl traits::Tokenizer for NestedSpecialsTokenizer {
-        fn vocab_size(&self) -> usize {
-            1002
-        }
-        fn get_special_tokens(&self) -> &SpecialTokens {
-            &self.special_tokens
-        }
-        fn token_to_id(&self, _token: &str) -> Option<TokenIdType> {
-            None
-        }
-        fn id_to_token(&self, _id: TokenIdType) -> Option<String> {
-            None
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
         }
     }
 
@@ -1169,21 +1267,15 @@ mod tests {
         assert_eq!((stats.misses, stats.hits), (1, 1), "{stats:?}");
     }
 
-    /// Tokenizer whose post-processor frames a text when `add_special_tokens`
-    /// is set: a BOS in front, `tail` after it; the chat specials atomic.
-    struct FramesText {
-        special_tokens: SpecialTokens,
-        splitting: SplittingEncoder,
-    }
-
     const FRAME_BOS: TokenIdType = 1;
     const FRAME_EOS: TokenIdType = 2;
 
-    impl FramesText {
-        /// `tail` after the text when `add_special_tokens` is set: the EOS
-        /// (a frame the cache can apply around a result) or the input's
-        /// length as an id (no frame).
-        fn new(tail: Tail) -> Self {
+    impl SplittingTokenizer {
+        /// Tokenizer whose post-processor frames a text when `add_special_tokens`
+        /// is set: a BOS in front, `tail` after it; the chat specials atomic.
+        /// `tail` is the EOS (a frame the cache can apply around a result) or
+        /// the input's length as an id (no frame).
+        fn frames_text(tail: Tail) -> Self {
             let specials = ["<|im_start|>", "<|im_end|>"];
             Self {
                 special_tokens: SpecialTokens {
@@ -1193,41 +1285,9 @@ mod tests {
                 splitting: SplittingEncoder::new(specials, 1000)
                     .with_bos(FRAME_BOS)
                     .with_tail(tail),
+                vocab_size: 1002,
+                added_tokens: Vec::new(),
             }
-        }
-    }
-
-    impl Encoder for FramesText {
-        fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
-            self.splitting.encode(input, add_special_tokens)
-        }
-
-        fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>> {
-            self.splitting.encode_batch(inputs, add_special_tokens)
-        }
-    }
-
-    impl Decoder for FramesText {
-        fn decode(&self, _token_ids: &[TokenIdType], _skip_special_tokens: bool) -> Result<String> {
-            Ok(String::new())
-        }
-    }
-
-    impl traits::Tokenizer for FramesText {
-        fn vocab_size(&self) -> usize {
-            1002
-        }
-        fn get_special_tokens(&self) -> &SpecialTokens {
-            &self.special_tokens
-        }
-        fn token_to_id(&self, _token: &str) -> Option<TokenIdType> {
-            None
-        }
-        fn id_to_token(&self, _id: TokenIdType) -> Option<String> {
-            None
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
         }
     }
 
@@ -1241,8 +1301,11 @@ mod tests {
             enable_l1: true,
             ..Default::default()
         };
-        let plain = FramesText::new(Tail::Id(FRAME_EOS));
-        let cached = CachedTokenizer::new(Arc::new(FramesText::new(Tail::Id(FRAME_EOS))), config);
+        let plain = SplittingTokenizer::frames_text(Tail::Id(FRAME_EOS));
+        let cached = CachedTokenizer::new(
+            Arc::new(SplittingTokenizer::frames_text(Tail::Id(FRAME_EOS))),
+            config,
+        );
         let next_turn = format!("{FRAMED_TEXT}<|im_start|>assistant\nHello");
         // Per flag: a miss, a hit, a hit with a suffix (the deepest boundary
         // cached too), the hit there.
@@ -1278,8 +1341,11 @@ mod tests {
             enable_l1: true,
             ..Default::default()
         };
-        let plain = FramesText::new(Tail::TextLength);
-        let cached = CachedTokenizer::new(Arc::new(FramesText::new(Tail::TextLength)), config);
+        let plain = SplittingTokenizer::frames_text(Tail::TextLength);
+        let cached = CachedTokenizer::new(
+            Arc::new(SplittingTokenizer::frames_text(Tail::TextLength)),
+            config,
+        );
         for _ in 0..2 {
             for add_special_tokens in [true, false] {
                 assert_eq!(
@@ -1300,59 +1366,19 @@ mod tests {
         assert_eq!((stats.misses, stats.hits), (1, 1), "{stats:?}");
     }
 
-    /// Tokenizer with the special tokens `/think` and `<|im_end|>` and the
-    /// longer, non-special added token `</think>`, all extracted whole.
-    struct ThinkTokenizer {
-        special_tokens: SpecialTokens,
-        splitting: SplittingEncoder,
-    }
-
-    impl ThinkTokenizer {
-        fn new() -> Self {
+    impl SplittingTokenizer {
+        /// Tokenizer with the special tokens `/think` and `<|im_end|>` and the
+        /// longer, non-special added token `</think>`, all extracted whole.
+        fn think() -> Self {
             Self {
                 special_tokens: SpecialTokens {
                     additional_special_tokens: vec!["/think".to_owned(), "<|im_end|>".to_owned()],
                     ..Default::default()
                 },
                 splitting: SplittingEncoder::new(["/think", "<|im_end|>", "</think>"], 1000),
+                vocab_size: 1003,
+                added_tokens: vec!["</think>".to_owned()],
             }
-        }
-    }
-
-    impl Encoder for ThinkTokenizer {
-        fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
-            self.splitting.encode(input, add_special_tokens)
-        }
-
-        fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>> {
-            self.splitting.encode_batch(inputs, add_special_tokens)
-        }
-    }
-
-    impl Decoder for ThinkTokenizer {
-        fn decode(&self, _token_ids: &[TokenIdType], _skip_special_tokens: bool) -> Result<String> {
-            Ok(String::new())
-        }
-    }
-
-    impl traits::Tokenizer for ThinkTokenizer {
-        fn vocab_size(&self) -> usize {
-            1003
-        }
-        fn get_special_tokens(&self) -> &SpecialTokens {
-            &self.special_tokens
-        }
-        fn token_to_id(&self, _token: &str) -> Option<TokenIdType> {
-            None
-        }
-        fn id_to_token(&self, _id: TokenIdType) -> Option<String> {
-            None
-        }
-        fn added_token_strings(&self) -> Vec<String> {
-            vec!["</think>".to_owned()]
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
         }
     }
 
@@ -1366,8 +1392,8 @@ mod tests {
             enable_l1: true,
             ..Default::default()
         };
-        let plain = ThinkTokenizer::new();
-        let inner = CachedTokenizer::new(Arc::new(ThinkTokenizer::new()), config.clone());
+        let plain = SplittingTokenizer::think();
+        let inner = CachedTokenizer::new(Arc::new(SplittingTokenizer::think()), config.clone());
         let outer = CachedTokenizer::new(Arc::new(inner), config);
         assert_eq!(outer.added_token_strings(), vec!["</think>"]);
         for text in [
@@ -1387,7 +1413,7 @@ mod tests {
         // A prefix cached after the short special token must not be spliced
         // into an input where the same bytes begin the long one: the tokenizer
         // reads them as a single token there, so the ids differ.
-        let tokenizer = Arc::new(NestedSpecialsTokenizer::new());
+        let tokenizer = Arc::new(SplittingTokenizer::nested_specials());
         let cached = CachedTokenizer::new(tokenizer.clone(), l1_only_config());
         let seen = format!("{SHORT_SPECIAL}first");
         assert_eq!(
@@ -1645,5 +1671,149 @@ mod tests {
         let cached = CachedTokenizer::new(Arc::new(inner), CacheConfig::default());
 
         assert_eq!(cached.response_template(), Some(&expected));
+    }
+
+    /// What a [`MeetingTokenizer`] saw since it was armed.
+    #[derive(Default)]
+    struct Meeting {
+        armed: bool,
+        inside: usize,
+        met: bool,
+    }
+
+    /// Wraps [`SplittingTokenizer::bos`]. Once armed, the first `encode`
+    /// waits, at most `patience`, for a second one to be inside at the same
+    /// moment: segments encoded on two threads of a pool meet there, segments
+    /// encoded one after the other cannot.
+    struct MeetingTokenizer {
+        inner: SplittingTokenizer,
+        meeting: std::sync::Mutex<Meeting>,
+        arrival: std::sync::Condvar,
+        patience: std::time::Duration,
+    }
+
+    impl MeetingTokenizer {
+        fn new(patience: std::time::Duration) -> Self {
+            Self {
+                inner: SplittingTokenizer::bos(),
+                meeting: std::sync::Mutex::default(),
+                arrival: std::sync::Condvar::new(),
+                patience,
+            }
+        }
+
+        fn arm(&self) {
+            *self.meeting.lock().unwrap() = Meeting {
+                armed: true,
+                ..Meeting::default()
+            };
+        }
+
+        /// Whether two calls were inside at once since [`Self::arm`].
+        fn met(&self) -> bool {
+            self.meeting.lock().unwrap().met
+        }
+    }
+
+    impl Encoder for MeetingTokenizer {
+        fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
+            {
+                let mut meeting = self.meeting.lock().unwrap();
+                meeting.inside += 1;
+                if meeting.inside > 1 {
+                    meeting.met = true;
+                    self.arrival.notify_all();
+                } else if meeting.armed {
+                    meeting.armed = false;
+                    drop(
+                        self.arrival
+                            .wait_timeout_while(meeting, self.patience, |meeting| !meeting.met)
+                            .unwrap(),
+                    );
+                }
+            }
+            let encoding = self.inner.encode(input, add_special_tokens);
+            self.meeting.lock().unwrap().inside -= 1;
+            encoding
+        }
+
+        fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>> {
+            inputs
+                .iter()
+                .map(|input| self.encode(input, add_special_tokens))
+                .collect()
+        }
+    }
+
+    impl Decoder for MeetingTokenizer {
+        fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String> {
+            self.inner.decode(token_ids, skip_special_tokens)
+        }
+    }
+
+    impl traits::Tokenizer for MeetingTokenizer {
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+        fn get_special_tokens(&self) -> &SpecialTokens {
+            self.inner.get_special_tokens()
+        }
+        fn token_to_id(&self, _token: &str) -> Option<TokenIdType> {
+            None
+        }
+        fn id_to_token(&self, _id: TokenIdType) -> Option<String> {
+            None
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    const POOL_TURN: &str = "<|im_start|>a turn of the conversation<|im_end|>";
+
+    /// The fewest turns whose text the plain encoder takes the pool for, on
+    /// the pool this is called on.
+    fn fewest_turns_worth_the_pool() -> usize {
+        (1..)
+            .find(|&turns| native::NativeEncoder::worth_the_pool(&POOL_TURN.repeat(turns)))
+            .unwrap()
+    }
+
+    /// A first request (a miss) through the wrapper, on a pool of two threads,
+    /// of `fewer` turns less than the plain encoder takes the pool for:
+    /// whether two of its segments met inside the encoder, with the ids
+    /// checked against the uncached ones.
+    fn segments_of_a_miss_meet(fewer: usize, patience: u64) -> bool {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let text = POOL_TURN.repeat(fewest_turns_worth_the_pool() - fewer) + "next";
+            let meeting = Arc::new(MeetingTokenizer::new(std::time::Duration::from_millis(
+                patience,
+            )));
+            let cached = CachedTokenizer::new(meeting.clone(), l1_only_config());
+            let uncached = meeting.inner.encode(&text, false).unwrap();
+            meeting.arm();
+            let encoding = cached.encode(&text, false).unwrap();
+            assert_eq!(encoding.token_ids(), uncached.token_ids());
+            meeting.met()
+        })
+    }
+
+    #[test]
+    fn a_long_miss_encodes_its_segments_on_the_pool() {
+        // The deepest boundary lies right where the plain encoder starts to
+        // take the pool: two segments of the miss are inside the encoder at
+        // once. One after the other, the first would wait here in vain.
+        assert!(segments_of_a_miss_meet(0, 30_000));
+    }
+
+    #[test]
+    fn a_miss_below_the_size_of_the_pool_encodes_one_segment_after_the_other() {
+        // One turn fewer: the plain encoder would not take the pool for the
+        // text up to the deepest boundary, and no two segments meet.
+        assert!(!segments_of_a_miss_meet(1, 200));
     }
 }

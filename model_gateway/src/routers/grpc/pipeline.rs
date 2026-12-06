@@ -30,17 +30,17 @@ use openai_protocol::{
 };
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use smg_external_router::header_utils::insert_routed_worker_id;
+use smg_grand_central::tracking::Placed;
 use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, error};
 
 use super::{
     common::{
         response_formatting::TokenCounts,
-        responses::{ResponsesContext, StreamStartupSender},
+        responses::{streaming::Relayed, StreamStartupSender},
         stages::{pd_protocol::PdProtocol, *},
     },
     context::*,
-    harmony,
     mode::Mode,
     regular::{
         processor,
@@ -84,14 +84,14 @@ use crate::{
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{
-            json_response,
-            placement::{self, Candidates, WireConstraint},
+            json_response, placement,
+            placement::{Candidates, WireConstraint},
             prefill_admission::PrefillAdmission,
             retry::{is_retryable_response, BackoffCalculator},
+            snapshot::{RoutingPool, WorkerRegistry},
         },
         error,
     },
-    worker::{RoutingPool, WorkerRegistry},
 };
 
 /// Which endpoint a pipeline serves. Selects the endpoint-specific stage set
@@ -102,7 +102,6 @@ pub(crate) enum Endpoint {
     Chat,
     Messages,
     Completion,
-    Harmony,
     Embeddings,
     Classify,
     Decisions,
@@ -111,11 +110,12 @@ pub(crate) enum Endpoint {
 
 /// Construction dependencies shared by every endpoint pipeline.
 ///
-/// The parser factories/overrides are consumed only by the chat/messages/harmony
+/// The parser factories/overrides are consumed only by the chat/messages
 /// processors; completion builds its own default-factory processors and
 /// embeddings/classify build none.
 #[derive(Clone)]
 pub(crate) struct PipelineDeps {
+    prepared_input: bool,
     worker_registry: Arc<WorkerRegistry>,
     policy_registry: Arc<PolicyRegistry>,
     prefill_admission: Option<Arc<PrefillAdmission>>,
@@ -139,7 +139,7 @@ pub(crate) struct PipelineDeps {
 }
 
 impl PipelineDeps {
-    /// Full deps for the chat/messages/harmony endpoints, which consume the
+    /// Full deps for the chat/messages endpoints, which consume the
     /// configured parser factories/overrides.
     #[expect(
         clippy::too_many_arguments,
@@ -157,6 +157,7 @@ impl PipelineDeps {
         queue_timeout: Duration,
     ) -> Self {
         Self {
+            prepared_input: false,
             worker_registry,
             policy_registry,
             prefill_admission,
@@ -181,6 +182,7 @@ impl PipelineDeps {
         queue_timeout: Duration,
     ) -> Self {
         Self {
+            prepared_input: false,
             worker_registry,
             policy_registry,
             prefill_admission,
@@ -193,6 +195,13 @@ impl PipelineDeps {
             request_timeout: None,
             grouped_dp_sticky: GroupedDpSticky::Off,
         }
+    }
+
+    /// Use the prepared-input handoff without replacing shared P/D routing.
+    #[must_use]
+    pub(crate) fn with_prepared_input(mut self, enabled: bool) -> Self {
+        self.prepared_input = enabled;
+        self
     }
 
     /// Bound each attempt's calls to its workers, and the streams they open,
@@ -270,6 +279,7 @@ impl PipelineDeps {
     fn test_default() -> Self {
         use crate::config::types::PolicyConfig;
         Self {
+            prepared_input: false,
             worker_registry: Arc::new(WorkerRegistry::new()),
             policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
             prefill_admission: None,
@@ -303,6 +313,7 @@ struct PipelineStages {
 /// Generic request pipeline for all request types.
 #[derive(Clone)]
 pub(crate) struct RequestPipeline {
+    prepared_input: bool,
     stages: Arc<PipelineStages>,
     /// Backend type for metrics labeling
     backend_type: &'static str,
@@ -329,15 +340,15 @@ enum RunOutcome {
     Final(Box<DispatchContext>, Instant),
 }
 
-/// One full pipeline run: the one box of a run, allocated where the request
-/// context moves in (see [`RequestPipeline::run`]).
+/// One full pipeline run, boxed once in [`RequestPipeline::run`]; the request
+/// context reaches it in a box of its own.
 type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<RunOutcome, Response>> + Send + 'a>>;
 
 impl RequestPipeline {
     /// Build the pipeline for `endpoint` in the given disaggregation `mode`,
     /// mapping `mode` to the per-stage worker-selection, execution-plan, and
     /// PD-injection params. `None` for endpoint/mode combinations that have no
-    /// pipeline: Harmony has no EPD variant, and embeddings/classify are
+    /// pipeline: embeddings/classify are
     /// single-worker only.
     pub(crate) fn build(endpoint: Endpoint, mode: Mode, deps: &PipelineDeps) -> Option<Self> {
         // PD and EPD are both served by the "pd" backend metrics bucket; only
@@ -353,8 +364,12 @@ impl RequestPipeline {
             deps.prefill_admission.clone(),
         )
         .with_queue_timeout(deps.queue_timeout);
-        let plan_settings = mode.plan_settings();
-        let encode = matches!(mode, Mode::EncodePrefillDecode).then(EncodeStage::new);
+        let mut plan_settings = mode.plan_settings();
+        // Text-only requests on a prepared-input pool use ordinary PD dispatch.
+        // Media requests keep their instance-bound bootstrap in the adapter.
+        plan_settings.inject_pd_metadata |= deps.prepared_input;
+        let encode = (matches!(mode, Mode::EncodePrefillDecode) && !deps.prepared_input)
+            .then(EncodeStage::new);
         let rate_limit = RateLimitReserveStage::new(deps.rate_limit_manager.clone());
 
         let stages = match endpoint {
@@ -420,24 +435,6 @@ impl RequestPipeline {
                     )),
                 }
             }
-            Endpoint::Harmony => {
-                // Harmony has no EPD variant.
-                if matches!(mode, Mode::EncodePrefillDecode) {
-                    return None;
-                }
-                PipelineStages {
-                    preparation: Box::new(harmony::stages::HarmonyPreparationStage::new()),
-                    rate_limit,
-                    worker_selection,
-                    encode: None,
-                    request_building: Box::new(harmony::stages::HarmonyRequestBuildingStage::new(
-                        plan_settings,
-                    )),
-                    response_processing: Box::new(
-                        harmony::stages::HarmonyResponseProcessingStage::new(),
-                    ),
-                }
-            }
             Endpoint::Embeddings => {
                 // Embeddings are single-worker only.
                 if !matches!(mode, Mode::Regular) {
@@ -488,6 +485,7 @@ impl RequestPipeline {
         };
 
         Some(Self {
+            prepared_input: deps.prepared_input,
             stages: Arc::new(stages),
             backend_type: backend,
             mode,
@@ -526,9 +524,13 @@ impl RequestPipeline {
                         &ctx.input.model_id,
                         response,
                     );
-                    if response.extensions().get::<ReportedRefusal>().is_some() {
-                        // The one line this refusal gets was written
-                        // (rate-limited, with the pool's state).
+                    if response.extensions().get::<ReportedRefusal>().is_some()
+                        || response.status().is_client_error()
+                    {
+                        // A refusal is the gateway's answer, not a failure of
+                        // its own: a reported one has its line from the stage
+                        // that refused, any other 4xx the access log's WARN
+                        // line.
                         debug!(
                             "Stage {} refused the request with status {}",
                             $stage,
@@ -542,17 +544,27 @@ impl RequestPipeline {
             };
         }
 
+        if self.prepared_input {
+            let prepared = encode::plan_prepared_input(ctx)
+                .map_err(encode::PreparedInputError::into_response)?;
+            // Text-only requests use the existing PD dispatch, admission and cleanup.
+            // The prepared-input protocol is needed only for encoder output.
+            if let Some(prepared) = prepared {
+                ctx.state.encode_outputs = Some(EncodeOutputs::PreparedInput(Box::new(prepared)));
+            }
+        }
         let stages = &self.stages;
+        step!(
+            "CachePartition",
+            cache_partition::refuse_unforwarded(&ctx.input.request_type)
+        )?;
         step!(
             stages.preparation.name(),
             stages.preparation.execute(ctx).await
         )?;
+        step!("RateLimitReserve", stages.rate_limit.execute(ctx).await)?;
         step!(
-            stages.rate_limit.name(),
-            stages.rate_limit.execute(ctx).await
-        )?;
-        step!(
-            stages.worker_selection.name(),
+            "WorkerSelection",
             stages.worker_selection.execute(ctx).await
         )?;
         let workers = stage_output(ctx.state.workers.as_ref(), "run_ingress")?;
@@ -580,10 +592,17 @@ impl RequestPipeline {
         if let Some(encode) = &stages.encode {
             step!(encode.name(), encode.execute(ctx).await)?;
         }
-        step!(
+        let mut build = step!(
             stages.request_building.name(),
             stages.request_building.build(ctx).await
-        )
+        )?;
+        // One stamp covers every attempt: a retry and each disaggregated
+        // side clone the built requests.
+        cache_partition::stamp(
+            &mut build.plan,
+            cache_partition::request_partition(&ctx.input.request_type),
+        );
+        Ok(build)
     }
 
     /// One dispatch attempt: (re-)selection for retries, plan stamping,
@@ -660,6 +679,7 @@ impl RequestPipeline {
             last_attempt,
             self.request_timeout,
             self.grouped_dp_sticky,
+            &self.stages.worker_selection,
         )
         .await?;
         self.stages
@@ -682,14 +702,12 @@ impl RequestPipeline {
     /// iteration, so the pipeline is not where that turn is counted);
     /// `retry_config` enables the dispatch-phase retry loop.
     ///
-    /// The run is boxed once, here, and the context moves straight into that
-    /// box: it holds ingress + per-attempt state across awaits, and an
-    /// `async fn` hop in between would keep its own copy of the 2.6 KiB
-    /// context in every caller's state machine (an argument lives in the
-    /// future as the upvar and as the rebound local).
+    /// The run is boxed once, here. It holds ingress and per-attempt state
+    /// across awaits. The ingress context comes in a box of its own, so every
+    /// hop from the entry point into this future moves a pointer.
     fn run<'a>(
         &'a self,
-        ctx: RequestContext,
+        ctx: Box<RequestContext>,
         metrics_endpoint: Option<&'static str>,
         retry_config: Option<&'a RetryConfig>,
     ) -> RunFuture<'a> {
@@ -709,15 +727,15 @@ impl RequestPipeline {
     }
 
     /// The run itself, as the future [`Self::run`] boxes: an `async move`
-    /// block over the context it was handed, so the context has one place in
-    /// that future (an `async fn` would rebind the argument into a second).
+    /// block over the arguments it was handed, so each has one place in that
+    /// future (an `async fn` would rebind every argument into a second).
     #[expect(
         clippy::manual_async_fn,
-        reason = "an async fn keeps a by-value argument twice in its state machine (the captured argument and the rebound local); the async move block holds the 2.6 KiB context once"
+        reason = "an async fn keeps a by-value argument twice in its state machine (the captured argument and the rebound local); the async move block holds each once"
     )]
     fn run_inner<'a>(
         &'a self,
-        mut ctx: RequestContext,
+        mut ctx: Box<RequestContext>,
         metrics_endpoint: Option<&'static str>,
         retry_config: Option<&'a RetryConfig>,
     ) -> impl Future<Output = Result<RunOutcome, Response>> + Send + 'a {
@@ -734,14 +752,18 @@ impl RequestPipeline {
                     return Err(response);
                 }
             };
-            let BuildOutput { plan, spec, stamp } = build;
+            let BuildOutput {
+                mut plan,
+                spec,
+                stamp,
+            } = build;
 
             // Build boundary: the parsed request drops inside into_dispatch —
             // the dispatch phase has no field that could carry it. The built
             // plan's wire size stands in for the released buffers.
             let model_id = ctx.input.model_id.clone();
             let mut dctx = match ctx.into_dispatch() {
-                Ok(dctx) => Box::new(dctx),
+                Ok(dctx) => dctx,
                 Err(response) => {
                     self.record_error(metrics_endpoint, &model_id, &response);
                     return Err(response);
@@ -753,8 +775,12 @@ impl RequestPipeline {
             // retry that cannot safely replay an encoder's replica-bound
             // handoff (the selected runtime's encode handoff decides).
             let encode_handoff = PdProtocol::encode_handoff(dctx.wire.runtime);
-            let retry_config =
-                retry_config.filter(|_| !plan.replays_replica_bound_handoff(encode_handoff));
+            let retry_config = retry_config.filter(|_| {
+                // Only this request's prepared operation is not replayable;
+                // installing the adapter must not change ordinary text retries.
+                !matches!(dctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_)))
+                    && !plan.replays_replica_bound_handoff(encode_handoff)
+            });
             let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
             let mut plan = Some(plan);
             let mut spec = Some(spec);
@@ -803,6 +829,9 @@ impl RequestPipeline {
                 // queued behind its own predecessor's bootstrap rooms.
                 dctx.load_guards = None;
                 dctx.pd_prefill_guard = None;
+                // A stream that failed after its call was taken is the worker's
+                // failure too: charged here, where the request's ledger is.
+                dctx.ledger.charge_pending(&failure);
                 // A worker's definitive answer closes the retry window on that
                 // worker: the next attempt goes to another available worker, or
                 // the answer stands as the client's response.
@@ -845,16 +874,8 @@ impl RequestPipeline {
 
                 // The retry re-selects away from the engines this attempt used,
                 // while another available worker is left to take the request.
-                let engines: Vec<String> = dctx
-                    .workers
-                    .iter()
-                    .flat_map(WorkerSelection::engines)
-                    .map(str::to_string)
-                    .collect();
-                for engine in engines {
-                    if !dctx.tried.contains(&engine) {
-                        dctx.tried.push(engine);
-                    }
+                for engine in dctx.workers.iter().flat_map(WorkerSelection::engines) {
+                    placement::note_tried(&mut dctx.tried, engine);
                 }
 
                 let next_attempt = attempt + 1;
@@ -898,14 +919,39 @@ impl RequestPipeline {
                 http::HeaderValue::from_static(parser.name()),
             );
         }
-        if let Some(workers) = ctx.workers.as_ref() {
-            let worker = match workers {
-                WorkerSelection::Single { worker } => worker,
-                WorkerSelection::Disaggregated { decode, .. } => decode,
-            };
-            insert_routed_worker_id(response.headers_mut(), worker.redacted_url());
+        if let Some(placed) = Self::placed(ctx) {
+            insert_routed_worker_id(response.headers_mut(), placed.worker().redacted_url());
+            // The session id the request was issued, where the spec issues
+            // one. The response's extensions keep the header too, for the
+            // Responses road: it builds its own answer of this one's parts,
+            // and does not know the name the binding reads.
+            if let Some(issued) = placement::issued_session_header(placed) {
+                response.headers_mut().insert(&issued.0, issued.1.clone());
+                response.extensions_mut().insert(issued);
+            }
         }
         response
+    }
+
+    /// The answer a response of `ctx` is attributed to: the worker of a
+    /// single request, and a pair's decode.
+    fn placed(ctx: &DispatchContext) -> Option<&Placed> {
+        Some(match ctx.workers.as_ref()? {
+            WorkerSelection::Single { worker } => worker,
+            WorkerSelection::Disaggregated { decode, .. } => decode,
+        })
+    }
+
+    /// What a Responses answer carries of the chat answer of `ctx`: the
+    /// parser that read it, as the chat route names it, and the header of
+    /// the session id its request was issued, where the spec issues one
+    /// ([`placement::issued_session_header`]).
+    fn relayed(ctx: &DispatchContext) -> Relayed {
+        let named = |parser: ParserChoice| http::HeaderValue::from_static(parser.name());
+        Relayed {
+            parser: ctx.parser.map(named),
+            issued: Self::placed(ctx).and_then(placement::issued_session_header),
+        }
     }
 
     /// One router request under this pipeline's labels, the count the
@@ -1051,8 +1097,8 @@ impl RequestPipeline {
     }
 
     /// The settlement of a non-streamed legacy completion: its usage object
-    /// is the engine's counters unchanged (no unbilled prompt tokens, no
-    /// parser), summed over the prompts of a batch.
+    /// carries the counters as `TokenCounts::settlement` takes them (no
+    /// unbilled prompt tokens, no parser), summed over the prompts of a batch.
     pub(in crate::routers::grpc) fn completion_settlement(
         usage: Option<&Usage>,
     ) -> UsageSettlement {
@@ -1112,7 +1158,7 @@ impl RequestPipeline {
     /// Responses stream never forwards.
     fn run_signalling<'a>(
         &'a self,
-        ctx: RequestContext,
+        ctx: Box<RequestContext>,
         metrics_endpoint: Option<&'static str>,
         retry_config: Option<&'a RetryConfig>,
         stream_start: Option<StreamStartupSender>,
@@ -1128,17 +1174,14 @@ impl RequestPipeline {
             match outcome {
                 Ok(outcome) => {
                     // The parser that read the answer, as the Responses stream's
-                    // own answer names it: a stream answers early, its header
-                    // set by `routed_response`.
-                    let parser = match &outcome {
-                        RunOutcome::Early(response) => {
-                            response.headers().get(symphony::HEADER).cloned()
-                        }
-                        RunOutcome::Final(dctx, _) => dctx
-                            .parser
-                            .map(|parser| http::HeaderValue::from_static(parser.name())),
+                    // own answer names it, and the session id the request
+                    // was issued: a stream answers early, its headers set
+                    // by `routed_response`.
+                    let relayed = match &outcome {
+                        RunOutcome::Early(response) => Relayed::of(response),
+                        RunOutcome::Final(dctx, _) => Self::relayed(dctx),
                     };
-                    let _ = startup.send(Ok(parser));
+                    let _ = startup.send(Ok(relayed));
                     Ok(outcome)
                 }
                 Err(failure) => {
@@ -1167,7 +1210,9 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
         let run = {
-            let mut ctx = RequestContext::for_chat(request, headers, model_id, components);
+            let mut ctx = Box::new(RequestContext::for_chat(
+                request, headers, model_id, components,
+            ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run_signalling(ctx, Some(ENDPOINT), retry_config, stream_start)
@@ -1229,7 +1274,9 @@ impl RequestPipeline {
             .unwrap_or(1);
         const ENDPOINT: &str = metrics_labels::ENDPOINT_GENERATE;
         let run = {
-            let mut ctx = RequestContext::for_generate(request, headers, model_id, components);
+            let mut ctx = Box::new(RequestContext::for_generate(
+                request, headers, model_id, components,
+            ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)
@@ -1274,7 +1321,9 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_COMPLETIONS;
         let run = {
-            let mut ctx = RequestContext::for_completion(request, headers, model_id, components);
+            let mut ctx = Box::new(RequestContext::for_completion(
+                request, headers, model_id, components,
+            ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)
@@ -1319,8 +1368,9 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_MESSAGES;
         let run = {
-            let mut ctx =
-                RequestContext::for_messages(request, tools, headers, model_id, components);
+            let mut ctx = Box::new(RequestContext::for_messages(
+                request, tools, headers, model_id, components,
+            ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)
@@ -1370,7 +1420,9 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_DECISIONS;
         let run = {
-            let mut ctx = RequestContext::for_decisions(request, headers, model_id, components);
+            let mut ctx = Box::new(RequestContext::for_decisions(
+                request, headers, model_id, components,
+            ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)
@@ -1412,7 +1464,9 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_EMBEDDINGS;
         let run = {
-            let mut ctx = RequestContext::for_embedding(request, headers, model_id, components);
+            let mut ctx = Box::new(RequestContext::for_embedding(
+                request, headers, model_id, components,
+            ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), None)
@@ -1458,16 +1512,18 @@ impl RequestPipeline {
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
         rate_limit_cell: Option<Arc<RateLimitCell>>,
+        retry_config: Option<&RetryConfig>,
     ) -> Response {
         // Same label the HTTP layer records for /v1/audio/transcriptions, so
         // the endpoint's metrics don't split across backends.
         const ENDPOINT: &str = metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS;
         let run = {
-            let mut ctx =
-                RequestContext::for_transcription(request, audio, headers, model_id, components);
+            let mut ctx = Box::new(RequestContext::for_transcription(
+                request, audio, headers, model_id, components,
+            ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
-            self.run(ctx, Some(ENDPOINT), None)
+            self.run(ctx, Some(ENDPOINT), retry_config)
         };
         match run.await {
             Ok(RunOutcome::Early(response)) => response,
@@ -1513,7 +1569,9 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_CLASSIFY;
         let run = {
-            let mut ctx = RequestContext::for_classify(request, headers, model_id, components);
+            let mut ctx = Box::new(RequestContext::for_classify(
+                request, headers, model_id, components,
+            ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), None)
@@ -1553,8 +1611,10 @@ impl RequestPipeline {
     /// each takes the reservation a chat request takes (reserved at ingress
     /// under a charge id of its own, settled with the engine's counts, closed
     /// unsettled when the iteration fails). Two differences:
-    /// 1. Returns the completion with the parser that read it (what the chat
-    ///    route answers in `x-smg-parser`), as a Result for tool_loop composition
+    /// 1. Returns the completion with what the chat route answers in headers
+    ///    beside it ([`Relayed`]: the parser that read it, in `x-smg-parser`,
+    ///    and the session id the request was issued), as a Result for
+    ///    tool_loop composition
     /// 2. Disallows streaming (responses endpoint uses different SSE format)
     pub async fn execute_chat_for_responses(
         &self,
@@ -1563,10 +1623,12 @@ impl RequestPipeline {
         model_id: String,
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
-    ) -> Result<(ChatCompletionResponse, Option<ParserChoice>), Response> {
+    ) -> Result<(ChatCompletionResponse, Relayed), Response> {
         let rate_limit_cell = Arc::new(RateLimitCell::new());
         let run = {
-            let mut ctx = RequestContext::for_chat(request, headers, model_id, components);
+            let mut ctx = Box::new(RequestContext::for_chat(
+                request, headers, model_id, components,
+            ));
             ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
             self.run(ctx, None, None)
@@ -1590,7 +1652,7 @@ impl RequestPipeline {
                     rate_limit_cell
                         .settle(Self::recorded_settlement(&dctx.response))
                         .await;
-                    Ok((response, dctx.parser))
+                    Ok((response, Self::relayed(&dctx)))
                 }
                 Some(_) => {
                     error!(
@@ -1618,151 +1680,6 @@ impl RequestPipeline {
         if result.is_err() {
             // A failed iteration keeps its reserved debit, as a failed typed
             // request does (`GrpcRouter::execute_reserved`).
-            rate_limit_cell.close_unsettled().await;
-        }
-        result
-    }
-
-    /// Execute one Harmony Responses API iteration through the pipeline.
-    ///
-    /// Returns ToolCallsFound (continue serving) or Completed (final
-    /// response); called by harmony::responses::serve_harmony_responses()
-    /// per iteration. Each iteration takes the tenant rate-limit reservation
-    /// a chat request takes: reserved at ingress under a charge id of its own,
-    /// settled with the engine's counts the response stage recorded, closed
-    /// unsettled when the iteration fails. The request is the loop's shared
-    /// one: the iteration's context takes a reference to it, not a copy.
-    pub async fn execute_harmony_responses(
-        &self,
-        request: &Arc<openai_protocol::responses::ResponsesRequest>,
-        harmony_ctx: &ResponsesContext,
-        tenant_request_meta: Option<TenantRequestMeta>,
-    ) -> Result<harmony::ResponsesIterationResult, Response> {
-        let rate_limit_cell = Arc::new(RateLimitCell::new());
-        let run = {
-            let mut ctx = RequestContext::for_responses(
-                Arc::clone(request),
-                None,                  // No headers needed for internal pipeline execution
-                request.model.clone(), // Model ID from request
-                harmony_ctx.components.clone(),
-            );
-            ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
-            ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
-            self.run(ctx, None, None)
-        };
-        let result = match run.await {
-            Ok(RunOutcome::Early(response)) => {
-                error!(
-                    function = "execute_harmony_responses",
-                    "Unexpected early response during Responses iteration"
-                );
-                Err(response)
-            }
-            Ok(RunOutcome::Final(mut dctx, _)) => {
-                match dctx.response.responses_iteration_result.take() {
-                    Some(iteration_result) => {
-                        rate_limit_cell
-                            .settle(Self::recorded_settlement(&dctx.response))
-                            .await;
-                        Ok(*iteration_result)
-                    }
-                    None => {
-                        error!(
-                            function = "execute_harmony_responses",
-                            "No ResponsesIterationResult produced by pipeline"
-                        );
-                        Err(error::internal_error(
-                            "no_responses_iteration_result",
-                            "No ResponsesIterationResult produced by pipeline",
-                        ))
-                    }
-                }
-            }
-            Err(response) => Err(response),
-        };
-        if result.is_err() {
-            rate_limit_cell.close_unsettled().await;
-        }
-        result
-    }
-
-    /// Execute a Harmony Responses pipeline iteration with streaming support.
-    ///
-    /// Runs through dispatch and returns the raw ExecutionResult (with
-    /// stream) and LoadGuards for token-level streaming processing, with the
-    /// iteration's tenant rate-limit reservation (taken under a charge id of
-    /// its own) and the router's stop obligations (the string `stop`s the
-    /// engine cannot match, for the reader to scan for). The caller keeps
-    /// load_guards alive until stream processing completes, then settles the
-    /// reservation with the counts the stream brought
-    /// ([`RateLimitCell::settle`]) or closes it when the stream broke
-    /// ([`RateLimitCell::close_unsettled`]); a cell dropped before either
-    /// (the client left) abandons the reservation, its debit kept. The
-    /// request is the loop's shared one: the iteration's context takes a
-    /// reference to it, not a copy.
-    pub async fn execute_harmony_responses_streaming(
-        &self,
-        request: &Arc<openai_protocol::responses::ResponsesRequest>,
-        harmony_ctx: &ResponsesContext,
-        tenant_request_meta: Option<TenantRequestMeta>,
-        stream_start: Option<StreamStartupSender>,
-    ) -> Result<
-        (
-            ExecutionResult,
-            Option<LoadGuards>,
-            Arc<RateLimitCell>,
-            Vec<String>,
-        ),
-        Response,
-    > {
-        let rate_limit_cell = Arc::new(RateLimitCell::new());
-        let run = {
-            let mut ctx = RequestContext::for_responses(
-                Arc::clone(request),
-                None,
-                request.model.clone(),
-                harmony_ctx.components.clone(),
-            );
-            ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
-            ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
-            self.run_signalling(ctx, None, None, stream_start)
-        };
-        let result = match run.await {
-            Ok(RunOutcome::Early(response)) => {
-                error!(
-                    function = "execute_harmony_responses_streaming",
-                    "Unexpected early response during streaming Responses"
-                );
-                Err(response)
-            }
-            Ok(RunOutcome::Final(mut dctx, _)) => match dctx.response.execution_result.take() {
-                Some(execution_result) => {
-                    let load_guards = dctx.load_guards.take();
-                    // The string stops the engine will never match, for the
-                    // Harmony reader to scan the channel text for, as the
-                    // response stage hands them to a non-streamed iteration.
-                    let router_stops = std::mem::take(&mut dctx.response.router_stop_obligations);
-                    Ok((
-                        execution_result,
-                        load_guards,
-                        rate_limit_cell.clone(),
-                        router_stops,
-                    ))
-                }
-                None => {
-                    error!(
-                        function = "execute_harmony_responses_streaming",
-                        "No ExecutionResult produced by pipeline"
-                    );
-                    Err(error::internal_error(
-                        "no_execution_result_produced",
-                        "No ExecutionResult produced by pipeline",
-                    ))
-                }
-            },
-            Err(response) => Err(response),
-        };
-        if result.is_err() {
             rate_limit_cell.close_unsettled().await;
         }
         result

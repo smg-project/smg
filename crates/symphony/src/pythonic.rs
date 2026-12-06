@@ -29,13 +29,18 @@
 //!
 //! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
 
+pub(crate) mod dicts;
+
 use crate::{
-    event::{DropReason, Event, Events, MalformedReason, Text},
+    event::{CallEnd, DropReason, Event, Events, MalformedReason, Text},
     ids::CallIds,
     tagged::{
         assembler::push_escaped,
         end_cut_call,
-        value::{cut as cut_json, json, python_literal, reads_back_as_an_argument, Kind},
+        value::{
+            cut as cut_json, json, literal_with_json_slashes, python_literal,
+            reads_back_as_an_argument, Kind,
+        },
     },
     Declared,
 };
@@ -61,18 +66,45 @@ pub enum Framing {
 pub enum Values {
     /// `True`, `False`, `None`, `'Paris'` or `"Paris"`.
     Python,
-    /// `true`, `false`, `null`, `"Paris"`.
+    /// `true`, `false`, `null`, `"Paris"`: a double-quoted string is JSON's, so an escaped slash
+    /// in it is the slash (`"a\/b"` is `a/b`, where Python keeps the backslash).
     Json,
     /// `"Paris"`, `"3"`, `"True"`, `"['a', 'b']"`: every value as `"%s"` of it, the quotes
     /// carrying no type and the text between them the value's characters as they are, no escape
     /// among them, so the next `"` ends the value whatever stands before it (a value that ends
     /// in a backslash closes at its quote), save that a `"` right after a backslash is the model's
-    /// own escaped quote (`5\" screen`, which the family's own readers decode) unless the value's
-    /// end follows it. A value between double quotes reads as written, by
+    /// own escaped quote unless the value's end follows it, and reads as the quote alone where
+    /// the value reads as its text (`5\" screen` is `5" screen`, as the family's own readers
+    /// decode it). A value between double quotes otherwise reads as written, by
     /// the kind the request's tool declares for its parameter, by its text where none is
     /// declared; a value the model writes bare, a single-quoted string included and the strings
     /// inside a bare list or object, reads as Python's, escapes and all.
     Quoted,
+    /// `"Paris"`, `True`, `None`, `3`, `['a', 'b']`: Python's values, save that the template
+    /// writes a string between its `quote` as it is, so the text between them reads as under
+    /// [`Values::Quoted`] with that quote and is always a string: the quotes are a string's,
+    /// `"None"` and `"3"` those strings whatever the tool declares.
+    QuotedStrings {
+        /// The quote the template writes a string between: `"` or `'`.
+        quote: char,
+    },
+}
+
+impl Values {
+    /// Whether a string in the spelling's quote at a value's top level is the template's text
+    /// as it stands, so that no backslash in it escapes the quote that ends it.
+    fn verbatim(self) -> bool {
+        self.verbatim_quote().is_some()
+    }
+
+    /// The quote of [`Values::verbatim`], where the spelling has one.
+    fn verbatim_quote(self) -> Option<char> {
+        match self {
+            Self::Quoted => Some('"'),
+            Self::QuotedStrings { quote } => Some(quote),
+            Self::Python | Self::Json => None,
+        }
+    }
 }
 
 /// How a template spells its pythonic calls: how it frames them and how it writes a value.
@@ -97,6 +129,18 @@ impl Dialect {
     pub const LLAMA4: Self = Self {
         framing: Framing::List,
         values: Values::Quoted,
+    };
+    /// LFM2.5-VL: a Python list of calls with Python values, every string between double quotes
+    /// as it is.
+    pub const LFM2_5_QUOTED: Self = Self {
+        framing: Framing::List,
+        values: Values::QuotedStrings { quote: '"' },
+    };
+    /// LFM2.5 base and small: a Python list of calls with Python values, every string between
+    /// single quotes as it is.
+    pub const LFM2_5_SINGLE_QUOTED: Self = Self {
+        framing: Framing::List,
+        values: Values::QuotedStrings { quote: '\'' },
     };
 }
 
@@ -136,6 +180,10 @@ pub struct Assembler {
     /// keeps as written; before it, whitespace is held, the template's wrapping if nothing
     /// follows.
     prose_after: bool,
+    /// Between calls: whether the word before the name now held left as text, a word another
+    /// word followed after whitespace on its line. The name is then a word of the same prose,
+    /// not a lone name.
+    in_prose: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -180,17 +228,21 @@ struct Extent {
     depth: u32,
     quote: Option<char>,
     escaped: bool,
-    /// Under [`Values::Quoted`]: a double-quoted string at the value's top level is the
-    /// template's text as it stands, so no backslash in it escapes the `"` that ends it; a string
-    /// inside a list or an object the model writes bare is Python's, escapes and all.
-    verbatim: bool,
+    /// Where [`Values::verbatim`] holds, the spelling's quote: a string between it at the value's
+    /// top level is the template's text as it stands, so no backslash in it escapes the quote
+    /// that ends it; a string inside a list or an object the model writes bare is Python's,
+    /// escapes and all.
+    verbatim: Option<char>,
     /// Whether a backslash escapes the next character in the open string: Python's rule, off in
     /// the template's own quotes, where `escaped` only remembers that a backslash came last.
     escapes: bool,
-    /// In the template's own quotes: a `"` came right after a backslash, which is the value's end
-    /// if `,` or `)` follows it, whitespace aside, and the model's own escaped quote otherwise,
-    /// after which the string goes on.
+    /// In the template's own quotes: the quote came right after a backslash, which is the value's
+    /// end if `,` or `)` follows it, whitespace aside, and the model's own escaped quote
+    /// otherwise, after which the string goes on.
     tentative: bool,
+    /// A quote in doubt was the model's own: its backslash is the model's escape and none of the
+    /// value's characters ([`without_the_models_escapes`]).
+    own_quote: bool,
 }
 
 impl Extent {
@@ -200,9 +252,10 @@ impl Extent {
             depth: 0,
             quote: None,
             escaped: false,
-            verbatim: values == Values::Quoted,
+            verbatim: values.verbatim_quote(),
             escapes: true,
             tentative: false,
+            own_quote: false,
         }
     }
 
@@ -219,6 +272,7 @@ impl Extent {
                     return true;
                 }
                 // The quote was the model's own escaped one: the string goes on, and `c` is its.
+                self.own_quote = true;
                 self.escaped = c == '\\';
                 if c == quote {
                     self.quote = None;
@@ -242,7 +296,7 @@ impl Extent {
         match c {
             '\'' | '"' => {
                 self.quote = Some(c);
-                self.escapes = !(self.verbatim && c == '"' && self.depth == 0);
+                self.escapes = !(self.verbatim == Some(c) && self.depth == 0);
             }
             '(' | '[' | '{' => self.depth += 1,
             ')' | ']' | '}' if self.depth > 0 => self.depth -= 1,
@@ -260,9 +314,9 @@ struct ListExtent {
     depth: u32,
     quote: Option<char>,
     escaped: bool,
-    /// As [`Extent::verbatim`]: a double-quoted string at a value's top level, inside the list's
-    /// `[` and the call's `(` and nothing else, takes no escape under [`Values::Quoted`].
-    verbatim: bool,
+    /// As [`Extent::verbatim`]: a string in that quote at a value's top level, inside the list's
+    /// `[` and the call's `(` and nothing else, takes no escape where [`Values::verbatim`] holds.
+    verbatim: Option<char>,
     /// As [`Extent::escapes`].
     escapes: bool,
     /// As [`Extent::tentative`].
@@ -276,7 +330,7 @@ impl ListExtent {
             depth: 1,
             quote: None,
             escaped: false,
-            verbatim: values == Values::Quoted,
+            verbatim: values.verbatim_quote(),
             escapes: true,
             tentative: false,
         }
@@ -319,7 +373,7 @@ impl ListExtent {
         match c {
             '\'' | '"' => {
                 self.quote = Some(c);
-                self.escapes = !(self.verbatim && c == '"' && self.depth == 2);
+                self.escapes = !(self.verbatim == Some(c) && self.depth == 2);
             }
             '(' | '[' | '{' => self.depth += 1,
             ')' | ']' | '}' => {
@@ -372,6 +426,7 @@ impl Assembler {
             bare: false,
             begun: false,
             prose_after: false,
+            in_prose: false,
         }
     }
 
@@ -432,7 +487,10 @@ impl Assembler {
             Stage::Prose | Stage::Opening { .. } | Stage::Holding(_) => self.release_content(out),
             Stage::After => self.release_after(out),
             Stage::Between => self.drop_carried(out),
-            Stage::Name { .. } => self.report(MalformedReason::NameWithoutACall, out),
+            Stage::Name { .. } => {
+                let why = self.reason_of_a_name(false);
+                self.report(why, out);
+            }
             Stage::Arguments | Stage::Key { .. } | Stage::Value { .. } => {
                 end_cut_call(self.index, std::mem::take(&mut self.carried), "", out);
             }
@@ -600,6 +658,7 @@ impl Assembler {
                 '(' => {
                     let source = std::mem::take(&mut self.carried);
                     let name = source.trim_end().to_string();
+                    self.in_prose = false;
                     self.index = self.next_index;
                     self.next_index += 1;
                     self.written = 0;
@@ -614,8 +673,13 @@ impl Assembler {
                 }
                 c => {
                     // Not a call after all: the name's bytes are reported, and the character is
-                    // read where a call could begin.
-                    self.report(MalformedReason::NameWithoutACall, out);
+                    // read where a call could begin. A name another word follows after whitespace
+                    // on its line is a word of prose, and so is the last word of such a row. A row
+                    // of one word (`get_weather:`, the `I` of `I'm`) stays a lone name, so that a
+                    // tool named and not called keeps its reason.
+                    let word_follows = *spaced && starts_a_name(c) && !self.carried.contains('\n');
+                    let why = self.reason_of_a_name(word_follows);
+                    self.report(why, out);
                     self.stage = Stage::Between;
                     self.take(c, declared, out);
                 }
@@ -653,10 +717,13 @@ impl Assembler {
                 }
                 '=' => {
                     let key = self.carried[*start..].trim_end().to_string();
-                    // The quotes of [`Values::Quoted`] carry no type: the tool's declaration does.
-                    let kind = (self.values == Values::Quoted)
-                        .then(|| declared.kind(&self.name, &key))
-                        .flatten();
+                    // The quotes of [`Values::Quoted`] carry no type: the tool's declaration does;
+                    // those of [`Values::QuotedStrings`] are a string's.
+                    let kind = match self.values {
+                        Values::Quoted => declared.kind(&self.name, &key),
+                        Values::QuotedStrings { .. } => Some(Kind::String),
+                        Values::Python | Values::Json => None,
+                    };
                     self.carried.push('=');
                     let start = self.carried.len();
                     self.stage = Stage::Value {
@@ -679,8 +746,8 @@ impl Assembler {
                 kind,
             } => {
                 if scan.ends_at(c) {
-                    let (key, start, kind) = (key.clone(), *start, *kind);
-                    self.write_value(&key, start, kind, out);
+                    let (key, start, scan, kind) = (key.clone(), *start, *scan, *kind);
+                    self.write_value(&key, start, scan, kind, out);
                     if c == ')' {
                         self.end_call(Text::uncounted(String::new()), out);
                         self.stage = Stage::Between;
@@ -753,14 +820,25 @@ impl Assembler {
     /// bytes are reported whole under `KeyWithoutAValue` and nothing is written for it, so the
     /// object closes whole without it and no empty string is made up for a value the model did
     /// not write.
-    fn write_value(&mut self, key: &str, start: usize, kind: Option<Kind>, out: &mut Events) {
+    fn write_value(
+        &mut self,
+        key: &str,
+        start: usize,
+        scan: Extent,
+        kind: Option<Kind>,
+        out: &mut Events,
+    ) {
         let text = self.carried[start..].trim().to_string();
         if text.is_empty() {
             return self.skip_member_without_a_value(out);
         }
         let value = match self.values {
-            Values::Quoted => quoted_value(&text, kind),
-            Values::Python | Values::Json => python_literal(&text)
+            Values::Quoted => quoted_value(&text, kind, scan.own_quote),
+            // The string between the template's quotes, or a value written bare as Python's.
+            Values::QuotedStrings { .. } => self
+                .whole_value(&text, kind, scan.own_quote)
+                .unwrap_or_else(|| json(&text, None)),
+            Values::Python | Values::Json => literal(self.values, &text)
                 .filter(|json| reads_back_as_an_argument(json))
                 .unwrap_or_else(|| json(&text, None)),
         };
@@ -786,7 +864,9 @@ impl Assembler {
     /// The member the end of the stream cut inside its value ([`Self::finish`]), written as far
     /// as the JSON the assembler writes for it can be known from the bytes so far, with the key,
     /// the `=`, the value's bytes and the whitespace before them as its source: a string still
-    /// open, in either quote, as an open JSON string holding its text so far ([`open_string`]); a
+    /// open, in either quote, as an open JSON string holding its text so far ([`open_string`]), and
+    /// so a value under [`Values::Quoted`] that went on behind a quote that closed its string,
+    /// or as `"key": ` alone where a quote in it was the model's own and no string is declared; a
     /// value whole before the separator that never came (`"Paris"`, `3`, `None`) as it would
     /// have been written ([`Self::whole_value`]); a number's digits, the start of a word or a
     /// list or a dict still open as the JSON they stand for so far ([`cut_word`], [`cut_json`]:
@@ -803,16 +883,44 @@ impl Assembler {
         out: &mut Events,
     ) {
         let raw = self.carried[start..].trim_start();
+        // A value the template quoted, read below where the scan no longer stands in its string:
+        // it went on behind a quote that closed that string, into text, a bracket or the other
+        // quote, so that quote was one of its characters and the value is still open, and it is
+        // read again as that open string. No quote of the template is open at its end, so no
+        // backslash there is in doubt.
+        let template_quoted = self
+            .values
+            .verbatim_quote()
+            .is_some_and(|quote| raw.starts_with(quote));
+        // The scan of that second reading: in the quote `raw` begins with, at depth 0, so one of
+        // the two `Some` arms below takes it and it is never read a third time.
+        let open = Extent {
+            quote: self.values.verbatim_quote(),
+            escapes: false,
+            own_quote: scan.own_quote,
+            ..Extent::new(self.values)
+        };
         let value = match scan.quote {
             _ if raw.is_empty() => String::new(),
+            // A model's escaped quote under a kind that is no string: the value may still read
+            // as a list, an object or its decoded text, so nothing of it is written yet.
+            Some(_)
+                if scan.own_quote && !matches!(kind, Some(Kind::String | Kind::NullableString)) =>
+            {
+                String::new()
+            }
             Some(quote) if scan.depth == 0 && raw.starts_with(quote) => {
-                open_string(&raw[quote.len_utf8()..], quote, self.values)
+                open_string(&raw[quote.len_utf8()..], quote, scan, self.values)
             }
             None if scan.depth == 0 => {
                 let text = raw.trim_end();
-                self.whole_value(text, kind)
-                    .unwrap_or_else(|| cut_word(text))
+                match self.whole_value(text, kind, scan.own_quote) {
+                    Some(whole) => whole,
+                    None if template_quoted => return self.cut_value(key, start, open, kind, out),
+                    None => cut_word(text),
+                }
             }
+            _ if template_quoted => return self.cut_value(key, start, open, kind, out),
             // A list or a dict still open: as written where its spelling is JSON's so far, else
             // a string holding it, since its JSON is not known until it closes.
             _ => cut_json(raw),
@@ -821,16 +929,16 @@ impl Assembler {
     }
 
     /// The JSON a value whole before its separator stands for, when its text is one the dialect
-    /// reads whole: the text between a quoted value's quotes typed by `kind` under
-    /// [`Values::Quoted`], a Python or JSON literal that reads back under every dialect; nothing
-    /// for text that is no whole value yet.
-    fn whole_value(&self, text: &str, kind: Option<Kind>) -> Option<String> {
-        if self.values == Values::Quoted {
-            if let Some(inner) = between_double_quotes(text) {
-                return Some(json(inner, kind));
+    /// reads whole: the text between a quoted value's quotes typed by `kind` where
+    /// [`Values::verbatim`] holds (a string under [`Values::QuotedStrings`]), a Python or JSON
+    /// literal that reads back under every dialect; nothing for text that is no whole value yet.
+    fn whole_value(&self, text: &str, kind: Option<Kind>, own_quote: bool) -> Option<String> {
+        if let Some(quote) = self.values.verbatim_quote() {
+            if let Some(inner) = between_quotes(text, quote) {
+                return Some(typed(inner, quote, kind, own_quote));
             }
         }
-        python_literal(text).filter(|json| reads_back_as_an_argument(json))
+        literal(self.values, text).filter(|json| reads_back_as_an_argument(json))
     }
 
     /// The call's own `)`: `}` (or `{}`) with `source`, then `ToolCallEnd` with the parenthesis.
@@ -845,6 +953,7 @@ impl Assembler {
         out.push(Event::ToolCallEnd {
             index: self.index,
             source: Text::uncounted(")"),
+            ended: CallEnd::Closed,
         });
     }
 
@@ -855,6 +964,17 @@ impl Assembler {
     #[inline(never)]
     fn skip_member_without_a_value(&mut self, out: &mut Events) {
         self.report(MalformedReason::KeyWithoutAValue, out);
+    }
+
+    /// The reason of a name no `(` followed: text between calls for a word of prose (another
+    /// word follows it after whitespace on its line, or the word before it was one), a lone
+    /// name otherwise.
+    fn reason_of_a_name(&mut self, word_follows: bool) -> MalformedReason {
+        if std::mem::replace(&mut self.in_prose, word_follows) || word_follows {
+            MalformedReason::TextBetweenCalls
+        } else {
+            MalformedReason::NameWithoutACall
+        }
     }
 
     fn report(&mut self, why: MalformedReason, out: &mut Events) {
@@ -906,22 +1026,73 @@ impl Assembler {
 /// A value under [`Values::Quoted`]: between double quotes, the text inside them as it stands,
 /// since the template writes the string's characters as they are and decodes no escape (a
 /// backslash and an `r` in a value are those two characters, not a carriage return, and a
-/// backslash at the value's end is the value's last character, before the quote that ends it), typed by
+/// backslash at the value's end is the value's last character, before the quote that ends it),
+/// save the model's own escaped quotes ([`typed`]), typed by
 /// `kind`, the one the request's tool declares for the parameter, or by its text where none is
 /// declared; a value the model wrote bare, a single-quoted Python string included, reads as a
 /// Python literal, and any other text as the tagged tables read theirs.
-fn quoted_value(text: &str, kind: Option<Kind>) -> String {
-    if let Some(inner) = between_double_quotes(text) {
-        return json(inner, kind);
+fn quoted_value(text: &str, kind: Option<Kind>, own_quote: bool) -> String {
+    if let Some(inner) = between_quotes(text, '"') {
+        return typed(inner, '"', kind, own_quote);
     }
     python_literal(text)
         .filter(|json| reads_back_as_an_argument(json))
         .unwrap_or_else(|| json(text, kind))
 }
 
-/// The text between the double quotes of `text`, when it begins and ends with one.
-fn between_double_quotes(text: &str) -> Option<&str> {
-    text.strip_prefix('"')?.strip_suffix('"')
+/// The JSON of `inner`, the text between a quoted value's `quote`s, typed by `kind`. Where
+/// the extent took a quote for the model's own (`own_quote`), a list or an object the literal
+/// reader takes as written keeps its text, since that reader decodes the escapes of its strings
+/// itself; any other value, a declared string or text that read as nothing but itself, is typed
+/// from its text without the model's escapes (`{\"k\":1}` under a declared object is the object).
+fn typed(inner: &str, quote: char, kind: Option<Kind>, own_quote: bool) -> String {
+    if own_quote && matches!(kind, Some(Kind::String | Kind::NullableString)) {
+        return json(&without_the_models_escapes(inner, quote, true), kind);
+    }
+    let read = json(inner, kind);
+    if own_quote && read == json(inner, Some(Kind::String)) {
+        let plain = without_the_models_escapes(inner, quote, true);
+        let decoded = json(&plain, kind);
+        // The decoded text is the value's characters: a list, an object or a number it spells
+        // reads as such, but a string it spells keeps the quotes the model escaped.
+        return if decoded.starts_with('"') {
+            json(&plain, Some(Kind::String))
+        } else {
+            decoded
+        };
+    }
+    read
+}
+
+/// `inner`, the text after a quoted value's opening `quote`, without the backslash of each
+/// quote its extent took for the model's own escaped one: the extent's walk again, so that no
+/// other backslash goes, not the one before the quote that ends the value, nor one that stands
+/// outside a string the value closed. `closed` when the value's closing quote follows `inner`:
+/// it is read too, since it can be the character that decides the quote before it.
+fn without_the_models_escapes(inner: &str, quote: char, closed: bool) -> String {
+    let mut scan = Extent::new(Values::QuotedStrings { quote });
+    scan.ends_at(quote);
+    let mut plain = String::with_capacity(inner.len());
+    let mut escape = 0;
+    for c in inner.chars().chain(closed.then_some(quote)) {
+        let in_doubt = scan.tentative;
+        scan.ends_at(c);
+        if in_doubt && !scan.tentative {
+            plain.remove(escape);
+        } else if scan.tentative && !in_doubt {
+            escape = plain.len() - 1;
+        }
+        plain.push(c);
+    }
+    if closed {
+        plain.pop();
+    }
+    plain
+}
+
+/// The text between the `quote`s of `text`, when it begins and ends with one.
+fn between_quotes(text: &str, quote: char) -> Option<&str> {
+    text.strip_prefix(quote)?.strip_suffix(quote)
 }
 
 /// A bare word or a number the end of the stream cut at the top of a value, as the JSON it
@@ -941,18 +1112,35 @@ fn cut_word(text: &str) -> String {
 /// A string the end of the stream cut open, as the open JSON string the dialect would have
 /// written for its text so far: `inner`, the bytes after the opening `quote`, decoded as the
 /// dialect reads them and escaped as JSON requires, after the opening `"` and with no closing
-/// one. Under [`Values::Quoted`] nothing is decoded, so the text stands as written; under the
+/// one. Where [`Values::verbatim`] holds nothing is decoded but the model's own escaped quotes in a
+/// value in the spelling's quote ([`without_the_models_escapes`]), a backslash the cut left in
+/// doubt held back with the quote and the whitespace after it, since the next character decides
+/// whether it is the model's escape or the value's last character; under the
 /// other dialects the string is closed as the model would have closed it and read whole, the
 /// closing quote then taken off again, and when the cut left an escape unfinished (`\u00`) the
 /// text from the last backslash that begins an escape is left out, since what it would have
-/// stood for is not known, the escapes before it decoded as before; text the literal reader
-/// cannot read even so stands as written.
-fn open_string(inner: &str, quote: char, values: Values) -> String {
-    if values != Values::Quoted {
-        let decoded = [Some(inner.len()), last_escape_start(inner)]
+/// stood for is not known, the escapes before it decoded as before; when that escape can
+/// still become the second of a surrogate pair the first half is left out with it, since a half
+/// alone is no character; text the literal reader cannot read even so stands as written.
+fn open_string(inner: &str, quote: char, scan: Extent, values: Values) -> String {
+    if !values.verbatim() {
+        let escape = last_escape_start(inner);
+        let before_the_pair = escape.and_then(|at| {
+            let start = at.checked_sub(6)?;
+            let half = |text: &str| u32::from_str_radix(text.strip_prefix("\\u")?, 16).ok();
+            let high = half(inner.get(start..at)?)?;
+            // What the cut left of the second escape, filled up as a low half would go on.
+            let rest = &inner[at..];
+            let low = half(&format!("{rest}{}", "\\udc00".get(rest.len()..)?))?;
+            ((0xd800..=0xdbff).contains(&high)
+                && (0xdc00..=0xdfff).contains(&low)
+                && last_escape_start(&inner[..at]) == Some(start))
+            .then_some(start)
+        });
+        let decoded = [Some(inner.len()), escape, before_the_pair]
             .into_iter()
             .flatten()
-            .find_map(|end| python_literal(&format!("{quote}{}{quote}", &inner[..end])));
+            .find_map(|end| literal(values, &format!("{quote}{}{quote}", &inner[..end])));
         if let Some(mut json) = decoded.filter(|json| json.starts_with('"') && json.len() > 1) {
             json.pop();
             return json;
@@ -960,8 +1148,37 @@ fn open_string(inner: &str, quote: char, values: Values) -> String {
     }
     let mut json = String::with_capacity(inner.len() + 1);
     json.push('"');
-    push_escaped(&mut json, inner);
+    if scan.escapes {
+        push_escaped(&mut json, inner);
+        return json;
+    }
+    let plain;
+    let mut known = inner;
+    if scan.own_quote {
+        plain = without_the_models_escapes(inner, quote, false);
+        known = &plain;
+    }
+    if scan.tentative {
+        known = known
+            .rfind(quote)
+            .and_then(|at| known[..at].strip_suffix('\\'))
+            .unwrap_or(known);
+    } else if scan.escaped {
+        known = &known[..known.len() - 1];
+    }
+    push_escaped(&mut json, known);
     json
+}
+
+/// The JSON of a literal as the dialect's `values` write it: under [`Values::Json`] the template
+/// wrote each value with `tojson`, so in a double-quoted string `\/` is the slash, as JSON has
+/// it; under the other dialects every string is Python's.
+fn literal(values: Values, text: &str) -> Option<String> {
+    if values == Values::Json {
+        literal_with_json_slashes(text)
+    } else {
+        python_literal(text)
+    }
 }
 
 /// Where the last escape of `text` begins: the byte of its last backslash that is not itself the
@@ -1198,12 +1415,52 @@ mod tests {
         );
     }
 
+    /// The single-quoted spelling reads a value between its quotes as the quoted dialect reads
+    /// one between double quotes, the quotes the other way round: a backslash is one of the
+    /// value's characters, a double quote after one included, and a single quote right after a
+    /// backslash is the model's own escaped quote unless the value's end follows it, read as the
+    /// quote alone. Each shape whole and at every cut.
+    #[test]
+    fn a_single_quoted_value_reads_the_models_own_escaped_quote_as_the_quote_alone() {
+        let declared = Declared::of(&[tool(
+            "f",
+            value!({"type": "object", "properties": {"note": {"type": "string"}}}),
+        )]);
+        let shapes: &[(&str, &str)] = &[
+            (
+                r"[f(note='dir C:\', unit='N/A')]",
+                r#"{"note": "dir C:\\", "unit": "N/A"}"#,
+            ),
+            (
+                r"[f(note='it\'s', unit='N/A')]",
+                r#"{"note": "it's", "unit": "N/A"}"#,
+            ),
+            (
+                r#"[f(note='say \'hi\' to \"them\"', unit='N/A')]"#,
+                r#"{"note": "say 'hi' to \\\"them\\\"", "unit": "N/A"}"#,
+            ),
+        ];
+        let read = |pieces: &[&str]| run_with(Dialect::LFM2_5_SINGLE_QUOTED, &declared, pieces);
+        for (output, arguments) in shapes {
+            let expected: Vec<(u32, String, String)> =
+                vec![(0, "f".to_string(), arguments.to_string())];
+            let whole = read(&[output]);
+            assert_eq!(calls(&whole), expected, "{output}");
+            assert_eq!(malformed(&whole), "", "{output}");
+            for at in 1..output.len() {
+                let events = read(&[&output[..at], &output[at..]]);
+                assert_eq!(calls(&events), expected, "{output} cut at {at}");
+            }
+        }
+    }
+
     /// The quoted dialect's rule on every shape of backslash a value may hold, as the recorded
     /// benchmark sets write them: a double-quoted value is the template's bytes as they stand, so
     /// a backslash inside it is one of the value's characters, however many stand before the
     /// closing quote and whatever follows one, and the next `"` ends the value, save that a `"`
     /// right after a backslash is the model's own escaped quote unless the value's end follows
-    /// it. Each shape whole, at every cut, in the turn's list and in a list held after content.
+    /// it, and reads as the quote alone, that backslash its escape. Each shape whole, at every
+    /// cut, in the turn's list and in a list held after content.
     #[test]
     fn a_quoted_values_backslashes_are_its_characters_wherever_they_stand() {
         let declared = Declared::of(&[tool(
@@ -1211,6 +1468,7 @@ mod tests {
             value!({"type": "object", "properties": {
                 "command": {"type": "string"},
                 "unit": {"type": "string"},
+                "tags": {"type": "array"},
             }}),
         )]);
         let shapes: &[(&str, &str)] = &[
@@ -1253,23 +1511,49 @@ mod tests {
                 "{\"command\": \"dir C:\\\\\", \"unit\": \"N/A\"}",
             ),
             // a quote the model escaped Python's way, inside the value: the value's end does not
-            // follow it, so the string goes on and the backslash is kept, as the family's own
-            // readers keep the quote; once, twice, and right before the closing quote
+            // follow it, so the string goes on and the quote stands alone, its backslash the
+            // model's escape, as the family's own readers decode it; once, twice, and right
+            // before the closing quote
             (
                 "[cmd_controller_execute(command=\"5\\\" screen\", unit=\"N/A\")]",
-                "{\"command\": \"5\\\\\\\" screen\", \"unit\": \"N/A\"}",
+                "{\"command\": \"5\\\" screen\", \"unit\": \"N/A\"}",
             ),
             (
                 "[cmd_controller_execute(command=\"say \\\"hi\\\" now\", unit=\"N/A\")]",
-                "{\"command\": \"say \\\\\\\"hi\\\\\\\" now\", \"unit\": \"N/A\"}",
+                "{\"command\": \"say \\\"hi\\\" now\", \"unit\": \"N/A\"}",
             ),
             (
                 "[cmd_controller_execute(command=\"say \\\"hi\\\"\", unit=\"N/A\")]",
-                "{\"command\": \"say \\\\\\\"hi\\\\\\\"\", \"unit\": \"N/A\"}",
+                "{\"command\": \"say \\\"hi\\\"\", \"unit\": \"N/A\"}",
             ),
             (
                 "[cmd_controller_execute(command=\"a\\\"b\", unit=\"N/A\")]",
+                "{\"command\": \"a\\\"b\", \"unit\": \"N/A\"}",
+            ),
+            // of two backslashes before such a quote, the one next to it is the escape
+            (
+                "[cmd_controller_execute(command=\"a\\\\\"b\", unit=\"N/A\")]",
                 "{\"command\": \"a\\\\\\\"b\", \"unit\": \"N/A\"}",
+            ),
+            // after such a quote, a backslash outside the string the value closed is no escape
+            (
+                r#"[cmd_controller_execute(command="x\"y" \"z", unit="N/A")]"#,
+                r#"{"command": "x\"y\" \\\"z", "unit": "N/A"}"#,
+            ),
+            // a list keeps its text as written: the literal reader decodes its strings' escapes
+            (
+                r#"[cmd_controller_execute(tags="['a\\"b', 'c']", unit="N/A")]"#,
+                r#"{"tags": ["a\\\"b", "c"], "unit": "N/A"}"#,
+            ),
+            // a list that reads only without the model's escapes is typed from the decoded text
+            (
+                r#"[cmd_controller_execute(tags="[\"a\"]", unit="N/A")]"#,
+                r#"{"tags": ["a"], "unit": "N/A"}"#,
+            ),
+            // a string the decoded text spells keeps the quotes the model escaped
+            (
+                r#"[cmd_controller_execute(q="\"x\"", unit="N/A")]"#,
+                r#"{"q": "\"x\"", "unit": "N/A"}"#,
             ),
         ];
         for (output, arguments) in shapes {
@@ -1322,15 +1606,13 @@ mod tests {
         // A quote the model escaped right before the value's end is read as the template writes
         // it: the value ends there, with the backslash as its last character, and what follows
         // is no argument, so the turn's list ends open and says so with no arguments made up, and
-        // a list held after content is content.
+        // a list held after content is content. The quote escaped before it stands alone.
         let output = "[cmd_controller_execute(command=\"say \\\"hi\\\", ok\", unit=\"N/A\")]";
         let events = run_bare(&declared, &[output]);
         let read = calls(&events);
         assert_eq!(read.len(), 1);
         assert!(
-            read[0]
-                .2
-                .starts_with("{\"command\": \"say \\\\\\\"hi\\\\\""),
+            read[0].2.starts_with("{\"command\": \"say \\\"hi\\\\\""),
             "{}",
             read[0].2
         );
@@ -1340,6 +1622,42 @@ mod tests {
         let events = run_bare(&declared, &[&held]);
         assert_eq!(content(&events), held);
         assert!(calls(&events).is_empty());
+        // The stream's end right after a backslash, or after the quote that follows one, leaves
+        // both readings open: the fragment holds neither until a character decides. A list
+        // with a model's escape may still read as a list or as text: nothing of it is written.
+        for (cut, arguments) in [
+            (r#"command="5\"#, r#"{"command": "5"#),
+            (r#"command="5\" "#, r#"{"command": "5"#),
+            (r#"command="5\" s"#, r#"{"command": "5\" s"#),
+            (r#"command="a\"\"#, r#"{"command": "a\""#),
+            (r#"tags="['a\\"b', 'c']"#, r#"{"tags": "#),
+            // The stream's end behind a quote that closed the string with more of the value
+            // after it, whatever is open there: that quote was one of the value's characters,
+            // so the value is still open and the fragment holds the text behind its opening
+            // quote, not that quote, and a last backslash too, which no quote of the template
+            // is open to leave in doubt.
+            (r#"command="say "hi"#, r#"{"command": "say \"hi"#),
+            (r#"command="x\"y" \"#, r#"{"command": "x\"y\" \\"#),
+            (r#"command="x\"y" 'q' z"#, r#"{"command": "x\"y\" 'q' z"#),
+            (r#"command="x\"y" [1"#, r#"{"command": "x\"y\" [1"#),
+            (r#"command="x\"y" {a"#, r#"{"command": "x\"y\" {a"#),
+            (r#"command="x\"y" (a"#, r#"{"command": "x\"y\" (a"#),
+            (r#"command="x\"y" 'q"#, r#"{"command": "x\"y\" 'q"#),
+            (r#"command="x\"y" ['q"#, r#"{"command": "x\"y\" ['q"#),
+            (r#"tags="['a\"b']" x"#, r#"{"tags": "#),
+            (r#"tags="['a\"b']" [x"#, r#"{"tags": "#),
+            // A parameter no tool declares holds a model's quote as a list does; a list with no
+            // such quote is an open string; a string open in a bracket and whitespace at the
+            // end are the value's text.
+            (r#"q="x\"y" z"#, r#"{"q": "#),
+            (r#"tags="['a']" x"#, r#"{"tags": "['a']\" x"#),
+            (r#"command="x" ["q"#, r#"{"command": "x\" [\"q"#),
+            (r#"command="say "hi "#, r#"{"command": "say \"hi "#),
+        ] {
+            let output = format!("[cmd_controller_execute({cut}");
+            let read = calls(&run_bare(&declared, &[&output]));
+            assert_eq!(read[0].2, arguments, "{cut}");
+        }
     }
 
     fn run_bare(declared: &Declared, pieces: &[&str]) -> Vec<Event<'static>> {
@@ -1488,7 +1806,7 @@ mod tests {
                 [
                     Event::ToolCallStart { index: 0, .. },
                     Event::Malformed { why: MalformedReason::UnterminatedRegion, .. },
-                    Event::ToolCallEnd { index: 0, source },
+                    Event::ToolCallEnd { index: 0, source, .. },
                 ] if source.text.is_empty()
             ),
             "{events:?}"
@@ -1506,7 +1824,7 @@ mod tests {
                     Event::ToolCallStart { index: 0, .. },
                     Event::ToolCallArguments { json, source, .. },
                     Event::Malformed { text, why: MalformedReason::UnterminatedRegion },
-                    Event::ToolCallEnd { index: 0, source: end },
+                    Event::ToolCallEnd { index: 0, source: end, .. },
                 ] if json == r#"{"city": "Par"#
                     && source.text == "city=\"Par"
                     && text.text.is_empty()
@@ -1528,7 +1846,7 @@ mod tests {
     /// one character at a time.
     #[test]
     fn a_member_the_stream_end_cuts_leaves_as_the_calls_own_fragment_and_nothing_as_content() {
-        let cases: [(Dialect, &str, &str, &[&str]); 30] = [
+        let cases: [(Dialect, &str, &str, &[&str]); 31] = [
             // JSON values: an open string, decoded and escaped as JSON.
             (
                 Dialect::OLMO3,
@@ -1672,6 +1990,14 @@ mod tests {
                 Dialect::LFM2_5,
                 "[get_weather(city='Paris', options={'a': 'b",
                 r#"{"city": "Paris", "options": "{'a': 'b"#,
+                &[],
+            ),
+            // Text behind a closed double quote under a dialect whose quotes are Python's: no
+            // template wrote that quote, so the value stands as written, a string holding it.
+            (
+                Dialect::LFM2_5,
+                "[get_weather(city=\"a\" b",
+                r#"{"city": "\"a\" b"#,
                 &[],
             ),
             // Quoted values: the text between the quotes as written, nothing decoded; a value
@@ -1931,7 +2257,7 @@ mod tests {
         );
         // A value the model writes bare reads as Python's, whatever the tool declares, a
         // single-quoted string with its escape; a double-quoted one is the template's, read as
-        // written, backslashes and all.
+        // written, save the quotes the model escaped itself.
         let events = run_bare(
             &tools(),
             &["[get_weather(days=3, detailed=True, city='it\\'s', zip=\"a \\\"q\\\"\")]"],
@@ -1941,8 +2267,7 @@ mod tests {
             [(
                 0,
                 "get_weather".to_string(),
-                r#"{"days": 3, "detailed": true, "city": "it's", "zip": "a \\\"q\\\""}"#
-                    .to_string()
+                r#"{"days": 3, "detailed": true, "city": "it's", "zip": "a \"q\""}"#.to_string()
             )]
         );
         // A string the template wrote as it stands, with a newline, a backslash and the two
@@ -2220,6 +2545,7 @@ mod tests {
         let end = |index: u32| Event::ToolCallEnd {
             index,
             source: Text::uncounted(""),
+            ended: CallEnd::Closed,
         };
         for ending in [Ending::Close, Ending::Stream] {
             assert_eq!(

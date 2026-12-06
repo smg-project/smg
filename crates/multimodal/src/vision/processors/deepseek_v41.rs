@@ -19,20 +19,27 @@ use image::{DynamicImage, Rgb, RgbImage};
 use ndarray::Array4;
 
 use crate::{
-    encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
+    buffer_pool,
+    encoder_inputs::{
+        EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
+    },
+    pixel_convert::{PatchGrid, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
-        transforms::{pad_to_size_pil_rgb, resize_bicubic_pil_rgb, rgb_bytes, TransformError},
+        transforms::{
+            buffer_over_decoder_limit, pad_to_size_pil_rgb, resize_bicubic_pil_rgb, rgb_bytes,
+            TransformError, TENSOR_PIXEL_BYTES,
+        },
     },
 };
 
 /// Span role tags carried by the per-image `types` tensor (the reference's
 /// out-of-band `token_types`).
-pub const IMAGE_START: i64 = 0;
-pub const IMAGE: i64 = 1;
-pub const IMAGE_NEW_LINE: i64 = 2;
-pub const IMAGE_END: i64 = 3;
+pub(crate) const IMAGE_START: i64 = 0;
+pub(crate) const IMAGE: i64 = 1;
+pub(crate) const IMAGE_NEW_LINE: i64 = 2;
+pub(crate) const IMAGE_END: i64 = 3;
 
 /// Padding color of the reference `ImageOps.pad` call.
 const PAD_COLOR: Rgb<u8> = Rgb([127, 127, 127]);
@@ -59,7 +66,7 @@ pub struct GridPlan {
 
 impl GridPlan {
     /// Total number of LLM tokens the image span occupies.
-    pub fn num_image_tokens(&self) -> usize {
+    pub(crate) fn num_image_tokens(&self) -> usize {
         num_image_tokens(self.n_llm_h, self.n_llm_w)
     }
 }
@@ -133,7 +140,7 @@ fn safe_resize(
 }
 
 /// Reading-order span layout: one IMAGE_NEW_LINE per row.
-pub fn image_token_types(n_llm_h: usize, n_llm_w: usize) -> Vec<i64> {
+pub(crate) fn image_token_types(n_llm_h: usize, n_llm_w: usize) -> Vec<i64> {
     let mut types = Vec::with_capacity(num_image_tokens(n_llm_h, n_llm_w));
     types.push(IMAGE_START);
     for _ in 0..n_llm_h {
@@ -287,6 +294,144 @@ impl DeepseekV41Processor {
             }
         }
     }
+
+    /// [`Self::patchify_into`] in a wire dtype: the same elements in the same
+    /// order, each written once through `writer` into `band`, the bytes of
+    /// exactly this image's patches: by the writer's vector formula for a
+    /// patch layout where it holds one, by [`Self::patchify_through_tables`]
+    /// elsewhere.
+    fn patchify_into_wire(
+        &self,
+        image: &RgbImage,
+        plan: &GridPlan,
+        writer: &WireWriter,
+        band: &mut [u8],
+    ) {
+        let layout = PatchGrid {
+            image: (plan.best_width, plan.best_height),
+            grid: (plan.n_vit_w, plan.n_vit_h),
+            patch: self.patch_size,
+        };
+        if !writer.write_patches(band, image.as_raw(), &layout) {
+            self.patchify_through_tables(image, plan, writer, band);
+        }
+    }
+
+    /// [`Self::patchify_into_wire`] through `writer`'s tables, a patch row at
+    /// a time: the road of every dtype and core the vector formula does not
+    /// serve. Out of line: its loops are compiled alone, so what the caller
+    /// holds beside them does not move their registers.
+    #[inline(never)]
+    fn patchify_through_tables(
+        &self,
+        image: &RgbImage,
+        plan: &GridPlan,
+        writer: &WireWriter,
+        band: &mut [u8],
+    ) {
+        let p = self.patch_size;
+        let raw = image.as_raw();
+        let row_stride = plan.best_width * 3;
+        let run_bytes = p * writer.element_size();
+        let mut written = 0;
+        for i in 0..plan.n_vit_h {
+            for j in 0..plan.n_vit_w {
+                for c in 0..3 {
+                    for dy in 0..p {
+                        let row = &raw[(i * p + dy) * row_stride + j * p * 3..][..p * 3];
+                        writer.write_channel(
+                            &mut band[written..written + run_bytes],
+                            row.as_chunks::<3>().0,
+                            c,
+                        );
+                        written += run_bytes;
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`Self::plan_image_grid`] held to the allocation limit of the image
+    /// decoder: a plan whose float tensor, the largest buffer of the image (its
+    /// tiles cover the resized image), is above it is refused here, before
+    /// any buffer is built, so the token count and the preprocessing agree on
+    /// every image.
+    fn checked_plan(&self, width: u32, height: u32) -> Result<GridPlan, TransformError> {
+        let plan = self.plan_image_grid(width, height);
+        if let Some((bytes, limit)) = buffer_over_decoder_limit(
+            plan.best_width as u64,
+            plan.best_height as u64,
+            TENSOR_PIXEL_BYTES,
+        ) {
+            return Err(TransformError::ShapeError(format!(
+                "a {width}x{height} image plans a {}x{} tensor of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image",
+                plan.best_width, plan.best_height
+            )));
+        }
+        Ok(plan)
+    }
+
+    /// The resize plan of every image of the batch, in order.
+    fn plans(&self, images: &[&DynamicImage]) -> Result<Vec<GridPlan>, TransformError> {
+        images
+            .iter()
+            .map(|image| self.checked_plan(image.width(), image.height()))
+            .collect()
+    }
+
+    /// [`VisionPreProcessor::preprocess_wire`]'s work once the writer exists:
+    /// the batch's patches written once in the wire's dtype into one pooled
+    /// buffer, each image's band behind the one before it.
+    fn preprocess_into_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+        writer: &WireWriter,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        if images.is_empty() {
+            return Err(TransformError::EmptyBatch);
+        }
+        let plans = self.plans(images)?;
+        let total_patches: usize = plans.iter().map(|plan| plan.n_vit_h * plan.n_vit_w).sum();
+        let p = self.patch_size;
+        let patch_bytes = output_len(&[3, p, p, writer.element_size()])?;
+        // A pooled buffer: its bytes are a previous request's until the
+        // bands are written, and the bands cover it.
+        let mut wire =
+            buffer_pool::try_take(output_len(&[total_patches, patch_bytes])?).map_err(refused)?;
+        let mut written = 0;
+        for (image, plan) in images.iter().zip(&plans) {
+            let transformed = self.transform(image, plan)?;
+            let band_bytes = plan.n_vit_h * plan.n_vit_w * patch_bytes;
+            self.patchify_into_wire(
+                &transformed,
+                plan,
+                writer,
+                &mut wire[written..written + band_bytes],
+            );
+            written += band_bytes;
+        }
+        let encoder_input =
+            EncoderInput::wire(wire, dtype, vec![total_patches, 3, p, p], wire_norm(p))
+                .map_err(TransformError::ShapeError)?;
+        Ok(with_spans(images, &plans, encoder_input))
+    }
+}
+
+/// The request's error for a patch output that cannot be reserved.
+fn refused(reason: impl std::fmt::Display) -> TransformError {
+    TransformError::ReserveRefused(format!(
+        "cannot reserve DeepSeek-V4.1 patch output: {reason}"
+    ))
+}
+
+/// The product of `factors`, the size of a patch output, or the request's
+/// error when `usize` cannot count it.
+fn output_len(factors: &[usize]) -> Result<usize, TransformError> {
+    factors
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| refused("its size overflows usize"))
 }
 
 /// The `f32` every pixel byte normalizes to, in the reference's own `f32`
@@ -295,6 +440,75 @@ impl DeepseekV41Processor {
 /// entry is that computation.
 fn value_table() -> [f32; 256] {
     std::array::from_fn(|value| (value as f32 / 255.0 - 0.5) / 0.5)
+}
+
+/// [`value_table`]'s normalization in the form a wire carries: every byte
+/// less 127.5, over 127.5, the same for the three channels. In `f32` it
+/// rounds once where the reference rounds twice, so half of its `float32`
+/// values are not the reference's; narrowed to `bfloat16` or `float16`,
+/// every byte's value is the reference's value narrowed. So the one-pass
+/// wire is written with this normalization in those two dtypes, and with
+/// [`value_table`] itself in `float32`; it names this normalization in all
+/// three.
+fn wire_norm(patch_size: usize) -> PixelNorm {
+    PixelNorm {
+        scale: 1.0,
+        offset: [127.5; 3],
+        divisor: [127.5; 3],
+        channel_block: patch_size * patch_size,
+    }
+}
+
+/// The batch's outputs around its patches, the same for both forms of the
+/// encoder input: every image's token count and size, its grids and the
+/// roles of its span.
+fn with_spans(
+    images: &[&DynamicImage],
+    plans: &[GridPlan],
+    encoder_input: EncoderInput,
+) -> PreprocessedEncoderInputs {
+    let mut feature_token_counts = Vec::with_capacity(images.len());
+    let mut item_sizes = Vec::with_capacity(images.len());
+    let mut vit_grid = Vec::with_capacity(images.len() * 2);
+    let mut llm_grid = Vec::with_capacity(images.len() * 2);
+    let mut types = Vec::new();
+    let mut patches_per_image = Vec::with_capacity(images.len());
+    let mut types_per_image = Vec::with_capacity(images.len());
+    for (image, plan) in images.iter().zip(plans) {
+        feature_token_counts.push(plan.num_image_tokens());
+        item_sizes.push((image.width(), image.height()));
+        vit_grid.extend([plan.n_vit_h as i64, plan.n_vit_w as i64]);
+        llm_grid.extend([plan.n_llm_h as i64, plan.n_llm_w as i64]);
+        types.extend(image_token_types(plan.n_llm_h, plan.n_llm_w));
+        patches_per_image.push((plan.n_vit_h * plan.n_vit_w) as i64);
+        types_per_image.push(plan.num_image_tokens() as i64);
+    }
+
+    let n_images = images.len();
+    PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes)
+        .with_extra(
+            "vit_grid",
+            ModelSpecificValue::IntTensor {
+                data: vit_grid,
+                shape: vec![n_images, 2],
+            },
+        )
+        .with_extra(
+            "llm_grid",
+            ModelSpecificValue::IntTensor {
+                data: llm_grid,
+                shape: vec![n_images, 2],
+            },
+        )
+        .with_extra("types", ModelSpecificValue::int_1d(types))
+        .with_extra(
+            "patches_per_image",
+            ModelSpecificValue::int_1d(patches_per_image),
+        )
+        .with_extra(
+            "types_per_image",
+            ModelSpecificValue::int_1d(types_per_image),
+        )
 }
 
 impl VisionPreProcessor for DeepseekV41Processor {
@@ -314,78 +528,55 @@ impl VisionPreProcessor for DeepseekV41Processor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if images.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
+        TransformError::if_empty(images)?;
 
-        let plans: Vec<GridPlan> = images
-            .iter()
-            .map(|image| self.plan_image_grid(image.width(), image.height()))
-            .collect();
+        let plans = self.plans(images)?;
         let total_patches: usize = plans.iter().map(|plan| plan.n_vit_h * plan.n_vit_w).sum();
         let p = self.patch_size;
-        let patch_len = 3 * p * p;
         // Every image's patches land in the one buffer the engine reads, in
         // order; no per-image copy.
-        let mut encoder_input = Vec::with_capacity(total_patches * patch_len);
+        let mut encoder_input = Vec::new();
+        encoder_input
+            .try_reserve_exact(output_len(&[total_patches, 3, p, p])?)
+            .map_err(refused)?;
         let table = value_table();
-
-        let mut feature_token_counts = Vec::with_capacity(images.len());
-        let mut item_sizes = Vec::with_capacity(images.len());
-        let mut vit_grid = Vec::with_capacity(images.len() * 2);
-        let mut llm_grid = Vec::with_capacity(images.len() * 2);
-        let mut types = Vec::new();
-        let mut patches_per_image = Vec::with_capacity(images.len());
-        let mut types_per_image = Vec::with_capacity(images.len());
-
         for (image, plan) in images.iter().zip(&plans) {
             let transformed = self.transform(image, plan)?;
             self.patchify_into(&transformed, plan, &table, &mut encoder_input);
-            feature_token_counts.push(plan.num_image_tokens());
-            item_sizes.push((image.width(), image.height()));
-            vit_grid.extend([plan.n_vit_h as i64, plan.n_vit_w as i64]);
-            llm_grid.extend([plan.n_llm_h as i64, plan.n_llm_w as i64]);
-            types.extend(image_token_types(plan.n_llm_h, plan.n_llm_w));
-            patches_per_image.push((plan.n_vit_h * plan.n_vit_w) as i64);
-            types_per_image.push(plan.num_image_tokens() as i64);
         }
 
         // The engine consumes patches as `(np, 3, p, p)` (see its
         // `DeepseekV4VLImagePixelInputs`).
         let encoder_input = Array4::from_shape_vec((total_patches, 3, p, p), encoder_input)
             .expect("the patch buffer matches its shape by construction");
+        Ok(with_spans(images, &plans, encoder_input.into()))
+    }
 
-        let n_images = images.len();
-        Ok(
-            PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes)
-                .with_extra(
-                    "vit_grid",
-                    ModelSpecificValue::IntTensor {
-                        data: vit_grid,
-                        shape: vec![n_images, 2],
-                    },
-                )
-                .with_extra(
-                    "llm_grid",
-                    ModelSpecificValue::IntTensor {
-                        data: llm_grid,
-                        shape: vec![n_images, 2],
-                    },
-                )
-                .with_extra("types", ModelSpecificValue::int_1d(types))
-                .with_extra(
-                    "patches_per_image",
-                    ModelSpecificValue::int_1d(patches_per_image),
-                )
-                .with_extra(
-                    "types_per_image",
-                    ModelSpecificValue::int_1d(types_per_image),
-                ),
-        )
+    /// The batch written once in `dtype` through the crate's writer. For
+    /// `bfloat16` and `float16` the writer is that of the normalization the
+    /// wire carries: every byte's value there is the float path's value
+    /// narrowed. In `float32` the values of that normalization are not the
+    /// reference's, so the writer is that of `value_table` itself: every
+    /// element is the four bytes of the float path's value, and neither the
+    /// float tensor nor its copy into bytes is made. `None` for `uint8` (the
+    /// processor emits floats).
+    fn preprocess_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        let writer = match dtype {
+            EncoderDtype::BFloat16 | EncoderDtype::Float16 => {
+                WireWriter::new(&wire_norm(self.patch_size), dtype)?
+            }
+            EncoderDtype::Float32 => WireWriter::of_table(&[value_table(); 3], dtype)?,
+            EncoderDtype::Uint8 => return None,
+        };
+        Some(self.preprocess_into_wire(images, dtype, &writer))
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
-        Ok(self.plan_image_grid(width, height).num_image_tokens())
+        Ok(self.checked_plan(width, height)?.num_image_tokens())
     }
 
     fn model_name(&self) -> &'static str {
@@ -396,6 +587,10 @@ impl VisionPreProcessor for DeepseekV41Processor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits},
+        vision::transforms::RGB_PIXEL_BYTES,
+    };
 
     fn plan(width: u32, height: u32) -> GridPlan {
         DeepseekV41Processor::new().plan_image_grid(width, height)
@@ -509,6 +704,54 @@ mod tests {
         );
     }
 
+    /// `patch_size` and `downsample_ratio`, the `vision_config` names, set
+    /// the grid: each key moves the plan of a 640x480 image away from the
+    /// checkpoint's 14 and 3 by itself, and a zero is floored at one.
+    #[test]
+    fn the_grid_follows_the_patch_size_and_downsample_ratio_keys() {
+        let from = |value: serde_json::Value| {
+            let config: PreProcessorConfig = serde_json::from_value(value).unwrap();
+            DeepseekV41Processor::from_preprocessor_config(&config)
+        };
+        // (LLM grid, pixel box), each as (height, width).
+        let grid = |p: GridPlan| ((p.n_llm_h, p.n_llm_w), (p.best_height, p.best_width));
+
+        assert_eq!(grid(plan(640, 480)), ((12, 16), (490, 644)));
+        // The patch sets the pixel box and the grid.
+        let patch = from(serde_json::json!({"patch_size": 16}));
+        assert_eq!(
+            grid(patch.plan_image_grid(640, 480)),
+            ((10, 14), (480, 640))
+        );
+        // The ratio sets the grid alone.
+        let ratio = from(serde_json::json!({"downsample_ratio": 2}));
+        assert_eq!(
+            grid(ratio.plan_image_grid(640, 480)),
+            ((18, 23), (490, 644))
+        );
+
+        // A zero would divide by zero (patch) or saturate the grid
+        // (downsample): each key is floored at one.
+        let zero = from(serde_json::json!({"patch_size": 0, "downsample_ratio": 0}));
+        assert_eq!((zero.patch_size, zero.downsample_ratio), (1, 1));
+    }
+
+    /// `min_pixels` of the config sets the floor below which a small image
+    /// is scaled up; a config without it keeps the default.
+    #[test]
+    fn the_floor_follows_the_min_pixels_key() {
+        let from = |value: serde_json::Value| {
+            let config: PreProcessorConfig = serde_json::from_value(value).unwrap();
+            DeepseekV41Processor::from_preprocessor_config(&config)
+        };
+
+        assert_eq!(
+            from(serde_json::json!({"min_pixels": 1024})).min_pixels,
+            1024
+        );
+        assert_eq!(from(serde_json::json!({})).min_pixels, DEFAULT_MIN_PIXELS);
+    }
+
     #[test]
     fn respects_max_image_tokens() {
         let config: PreProcessorConfig =
@@ -594,5 +837,221 @@ mod tests {
         let center_patch = (plan.n_vit_h / 2) * plan.n_vit_w + plan.n_vit_w / 2;
         let expected = (10.0f32 / 255.0 - 0.5) / 0.5;
         assert!((out.encoder_input.as_f32()[[center_patch, 0, 0, 0]] - expected).abs() < 0.02);
+    }
+
+    /// An image whose three channels run through the byte values at
+    /// different paces.
+    fn gradient(width: u32, height: u32, step: u32) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            Rgb([
+                (x * step + y) as u8,
+                (x + y * step) as u8,
+                (255 - (x + y) % 256) as u8,
+            ])
+        }))
+    }
+
+    /// The one-pass wire against the two-pass bytes (`preprocess`, then the
+    /// write in the wire's dtype): single images and a batch of different
+    /// sizes, resized and padded (640x480, 1920x1080, 96x48) and at the
+    /// plan's own size (546x546), in the three dtypes the wire is written
+    /// in: the two narrow ones and `float32`, whose wire holds the four
+    /// bytes of every value of the float tensor. The outputs beside the
+    /// patches are the two-pass path's.
+    #[test]
+    fn the_wire_equals_the_two_pass_bytes() {
+        let processor = DeepseekV41Processor::new();
+        let images = [
+            gradient(640, 480, 3),
+            gradient(1920, 1080, 5),
+            gradient(96, 48, 9),
+            gradient(546, 546, 7),
+        ];
+        let own_size = processor.plan_image_grid(546, 546);
+        assert_eq!((own_size.best_width, own_size.best_height), (546, 546));
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            for refs in [
+                vec![&images[0]],
+                vec![&images[3]],
+                vec![&images[1], &images[2], &images[3], &images[0]],
+            ] {
+                let two_pass = processor.preprocess(&refs).unwrap();
+                let wire = processor
+                    .preprocess_wire(&refs, dtype)
+                    .expect("this dtype is written in one pass")
+                    .unwrap();
+                let EncoderInput::Wire { dtype: own, .. } = &wire.encoder_input else {
+                    panic!("{dtype}: the one-pass form is a wire");
+                };
+                assert_eq!(*own, dtype);
+                assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
+                assert!(
+                    wire.encoder_input.write_as(dtype) == two_pass.encoder_input.write_as(dtype),
+                    "{dtype}, {} images: the one-pass wire differs from the two-pass bytes",
+                    refs.len()
+                );
+                assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
+                assert_eq!(wire.item_sizes, two_pass.item_sizes);
+                assert_eq!(wire.model_specific.len(), two_pass.model_specific.len());
+                for (key, value) in &two_pass.model_specific {
+                    assert_eq!(
+                        format!("{:?}", wire.model_specific[key]),
+                        format!("{value:?}"),
+                        "{dtype}: {key}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The two roads of a band write the same bytes: the tables' walk, which
+    /// every core runs for `float16` and a core without the vector unit for
+    /// `bfloat16`, and the road the writer picks on this host, over an image
+    /// the plan resizes and pads.
+    #[test]
+    fn the_tables_walk_writes_the_band_of_the_picked_road() {
+        let processor = DeepseekV41Processor::new();
+        let norm = wire_norm(processor.patch_size);
+        let image = gradient(640, 480, 3);
+        let plan = processor.plan_image_grid(image.width(), image.height());
+        let transformed = processor.transform(&image, &plan).unwrap();
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+            let writer = WireWriter::new(&norm, dtype).unwrap();
+            let p = processor.patch_size;
+            let band_bytes = plan.n_vit_h * plan.n_vit_w * 3 * p * p * writer.element_size();
+            let mut picked = vec![0xAAu8; band_bytes];
+            processor.patchify_into_wire(&transformed, &plan, &writer, &mut picked);
+            let mut by_tables = vec![0x55u8; band_bytes];
+            processor.patchify_through_tables(&transformed, &plan, &writer, &mut by_tables);
+            assert!(picked == by_tables, "{dtype}");
+        }
+    }
+
+    /// Why the `float32` wire is written with the float path's own table.
+    /// Narrowed to `bfloat16` or `float16`, the writer's value of every byte
+    /// is the float path's value narrowed. In `float32` the normalization a
+    /// wire carries rounds once where the reference rounds twice, and half
+    /// of the bytes differ: the writer of that dtype is the one of the float
+    /// path's table, which writes the four bytes of its every value. `uint8`
+    /// is not offered (the processor emits floats). The empty batch answers
+    /// as `preprocess` does.
+    #[test]
+    fn the_wire_is_written_only_where_its_values_are_the_float_paths() {
+        let processor = DeepseekV41Processor::new();
+        let norm = wire_norm(processor.patch_size);
+        let reference = value_table();
+        let pixels: [[u8; 3]; 256] = std::array::from_fn(|value| [value as u8; 3]);
+        for (dtype, narrow) in [
+            (EncoderDtype::BFloat16, f32_to_bf16_bits as fn(f32) -> u16),
+            (EncoderDtype::Float16, f32_to_f16_bits),
+        ] {
+            let writer = WireWriter::new(&norm, dtype).unwrap();
+            let expected: Vec<u8> = reference
+                .iter()
+                .flat_map(|&value| narrow(value).to_le_bytes())
+                .collect();
+            for channel in 0..3 {
+                let mut written = [0u8; 512];
+                writer.write_channel(&mut written, &pixels, channel);
+                assert!(written[..] == expected[..], "{dtype}, channel {channel}");
+            }
+        }
+        let differing = norm.table_f32()[0]
+            .iter()
+            .zip(&reference)
+            .filter(|(wire, float)| wire.to_bits() != float.to_bits())
+            .count();
+        assert_eq!(
+            differing, 128,
+            "float32 values that are not the reference's"
+        );
+
+        let own = WireWriter::of_table(&[reference; 3], EncoderDtype::Float32).unwrap();
+        let expected: Vec<u8> = reference
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        for channel in 0..3 {
+            let mut written = [0u8; 1024];
+            own.write_channel(&mut written, &pixels, channel);
+            assert!(written[..] == expected[..], "float32, channel {channel}");
+        }
+
+        let image = gradient(64, 48, 1);
+        assert!(processor
+            .preprocess_wire(&[&image], EncoderDtype::Uint8)
+            .is_none());
+        assert!(matches!(
+            processor.preprocess_wire(&[], EncoderDtype::BFloat16),
+            Some(Err(TransformError::EmptyBatch))
+        ));
+    }
+
+    /// A patch too large for the image decoder's allocation limit plans even a
+    /// one-pixel image past it: the plan refuses the image in both forms of
+    /// the output, alone and in a batch, before any patch output is reserved.
+    #[test]
+    fn a_patch_that_plans_past_the_image_decoders_allocation_limit_is_refused_by_the_plan() {
+        let processor = DeepseekV41Processor {
+            patch_size: 1 << 30,
+            ..DeepseekV41Processor::new()
+        };
+        let image = gradient(1, 1, 1);
+        let wire = |images: &[&DynamicImage]| {
+            processor
+                .preprocess_wire(images, EncoderDtype::BFloat16)
+                .expect("a narrow wire")
+        };
+
+        for result in [
+            wire(&[&image]),
+            wire(&[&image; 3]),
+            processor.preprocess(&[&image]),
+        ] {
+            assert!(
+                matches!(&result, Err(TransformError::ShapeError(message))
+                    if message.contains("the image decoder admits")),
+                "{result:?}"
+            );
+        }
+    }
+
+    /// A patch output whose size `usize` cannot count is refused with the
+    /// reservation's own error.
+    #[test]
+    fn a_patch_output_that_usize_cannot_count_is_refused() {
+        let result = output_len(&[usize::MAX, 2]);
+        assert!(
+            matches!(&result, Err(TransformError::ReserveRefused(message))
+                if message == "cannot reserve DeepSeek-V4.1 patch output: its size overflows usize"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_plan_past_the_image_decoders_allocation_limit_is_refused_before_any_buffer() {
+        // A pixel floor and a token cap this large plan an ordinary image
+        // whose resized image fits the limit the image decoder admits for one
+        // decoded image while its float tensor passes it: the tensor is the
+        // buffer held. The plan alone is read, no buffer is built.
+        let config = PreProcessorConfig::from_json(
+            r#"{"min_pixels":67108864,"max_image_tokens":1099511627776}"#,
+        )
+        .unwrap();
+        let processor = DeepseekV41Processor::from_preprocessor_config(&config);
+        let plan = processor.plan_image_grid(640, 480);
+        let pixels = (plan.best_width * plan.best_height) as u64;
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert!(pixels * RGB_PIXEL_BYTES <= limit);
+        assert!(pixels * TENSOR_PIXEL_BYTES > limit);
+        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        // A config that plans within the limit reads as before.
+        assert!(DeepseekV41Processor::new()
+            .calculate_num_tokens(640, 480)
+            .is_ok());
     }
 }

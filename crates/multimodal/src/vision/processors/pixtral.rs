@@ -7,7 +7,8 @@
 //! - CLIP normalization: mean [0.48145466, 0.4578275, 0.40821073], std [0.26862954, 0.26130258, 0.27577711]
 //! - Bicubic resampling for resize: the torchvision `uint8` antialiased kernel
 //!   the reference runs ([`resize_bicubic_torch_aa_rgb`])
-//! - Images resized to fit within longest_edge (default 1024)
+//! - Images resized to fit within the box `size` names: `longest_edge` for
+//!   both sides (default 1024), or its `height` and `width`
 //! - Output dimensions are multiples of patch_size (default 16)
 //! - No tiling - single image output per input
 //! - The output is the image's bytes with their normalization
@@ -23,6 +24,7 @@ use image::DynamicImage;
 use ndarray::Array4;
 
 use crate::{
+    buffer_pool,
     encoder_inputs::{EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -53,8 +55,8 @@ const DEFAULT_PATCH_SIZE: u32 = 16;
 /// natural resolution (up to a maximum), preserving aspect ratio.
 #[derive(Debug, Clone)]
 pub struct PixtralProcessor {
-    /// Maximum dimension for the longest edge
-    longest_edge: u32,
+    /// The box an image is fit into: the bounds of its height and its width
+    max_size: (u32, u32),
     /// Patch size for calculating output dimensions
     patch_size: u32,
     /// Normalization mean values
@@ -81,11 +83,26 @@ impl PixtralProcessor {
 
     /// Creates a processor from a HuggingFace preprocessor config.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
-        let longest_edge = config
-            .size
-            .as_ref()
-            .and_then(|s| s.get("longest_edge").copied())
-            .unwrap_or(DEFAULT_LONGEST_EDGE);
+        // The reference's reading of `size`: `longest_edge` bounds both sides,
+        // `height` and `width` each their own, and a bare number, which the
+        // config reader hands on as a lone `shortest_edge`, bounds both.
+        let side = |key: &str| config.size.as_ref().and_then(|s| s.get(key).copied());
+        let square = |edge: u32| (edge, edge);
+        // A zero side in `height`, `width` or `shortest_edge` names no box:
+        // the stock bound stands for it, as before these were read.
+        let stock = (DEFAULT_LONGEST_EDGE, DEFAULT_LONGEST_EDGE);
+        let or_stock = |(height, width): (u32, u32)| {
+            if height == 0 || width == 0 {
+                stock
+            } else {
+                (height, width)
+            }
+        };
+        let max_size = side("longest_edge")
+            .map(square)
+            .or_else(|| side("height").zip(side("width")).map(or_stock))
+            .or_else(|| side("shortest_edge").map(square).map(or_stock))
+            .unwrap_or(stock);
 
         // Patch size uses the new PatchSize type from config
         let patch_size = config.get_patch_size(DEFAULT_PATCH_SIZE as usize) as u32;
@@ -105,7 +122,7 @@ impl PixtralProcessor {
             .unwrap_or(DEFAULT_IMAGE_STD);
 
         Self {
-            longest_edge,
+            max_size,
             patch_size,
             image_mean,
             image_std,
@@ -113,18 +130,28 @@ impl PixtralProcessor {
         }
     }
 
+    /// Refuse a patch size of zero: the output size divides by it.
+    pub(crate) fn validate(&self) -> Result<(), TransformError> {
+        if self.patch_size == 0 {
+            return Err(TransformError::ShapeError(
+                "Pixtral patch_size must be positive".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Calculates the target output size for an image.
     ///
-    /// The image is resized to fit within `longest_edge` while preserving aspect ratio.
+    /// The image is resized to fit within the box of `max_size` while preserving aspect ratio.
     /// The output dimensions are then adjusted to be multiples of `patch_size`.
     fn get_resize_output_size(&self, height: u32, width: u32) -> (u32, u32) {
-        let max_size = self.longest_edge;
+        let (max_height, max_width) = self.max_size;
         let patch_size = self.patch_size;
 
-        // Calculate ratio for scaling down (only if larger than max_size)
+        // Calculate ratio for scaling down (only if a side is over its bound)
         let ratio = f64::max(
-            height as f64 / max_size as f64,
-            width as f64 / max_size as f64,
+            height as f64 / max_height as f64,
+            width as f64 / max_width as f64,
         );
 
         let (new_height, new_width) = if ratio > 1.0 {
@@ -148,9 +175,25 @@ impl PixtralProcessor {
         )
     }
 
+    /// The `(height, width)` an image has behind its resize.
+    fn resized_size(&self, image: &DynamicImage) -> (usize, usize) {
+        let (height, width) = self.get_resize_output_size(image.height(), image.width());
+        (height as usize, width as usize)
+    }
+
     /// One image resized to its target size, as its R, G and B planes back to
     /// back (`3 * height * width` bytes), with that `(height, width)`.
     fn planes_of(&self, image: &DynamicImage) -> Result<(Vec<u8>, (usize, usize)), TransformError> {
+        let (height, width) = self.resized_size(image);
+        let mut planes = plain_buffer(3 * height * width);
+        self.planes_into(image, &mut planes)?;
+        Ok((planes, (height, width)))
+    }
+
+    /// The planes of [`Self::planes_of`] written into `planes`, the
+    /// `3 * height * width` bytes of the image's size behind its resize:
+    /// every one of them is written.
+    fn planes_into(&self, image: &DynamicImage, planes: &mut [u8]) -> Result<(), TransformError> {
         let (width, height, rgb) = rgb_bytes(image);
         let (target_h, target_w) = self.get_resize_output_size(height as u32, width as u32);
         // An image already at its target size passes through, as the
@@ -164,11 +207,11 @@ impl PixtralProcessor {
             )
         };
         let pixels = target_h as usize * target_w as usize;
-        let mut planes = plain_buffer(3 * pixels);
+        debug_assert_eq!(planes.len(), 3 * pixels);
         let (r_plane, rest) = planes.split_at_mut(pixels);
         let (g_plane, b_plane) = rest.split_at_mut(pixels);
         RgbSplitter::detect().split(&resized, r_plane, g_plane, b_plane);
-        Ok((planes, (target_h as usize, target_w as usize)))
+        Ok(())
     }
 }
 
@@ -195,43 +238,47 @@ impl VisionPreProcessor for PixtralProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if images.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
+        TransformError::if_empty(images)?;
 
-        let mut planes = Vec::with_capacity(images.len());
-        let mut original_sizes = Vec::with_capacity(images.len());
-        let mut feature_token_counts = Vec::with_capacity(images.len());
-        for image in images {
-            planes.push(self.planes_of(image)?);
-            original_sizes.push((image.height(), image.width()));
-            feature_token_counts.push(self.calculate_num_tokens(image.width(), image.height())?);
-        }
-
-        let max_height = planes.iter().map(|(_, (h, _))| *h).max().unwrap_or(0);
-        let max_width = planes.iter().map(|(_, (_, w))| *w).max().unwrap_or(0);
+        // Every image's size behind its resize, read ahead of the pixel work:
+        // a batch of one size is written once, into storage taken for all of
+        // it.
+        let sizes: Vec<_> = images
+            .iter()
+            .map(|image| self.resized_size(image))
+            .collect();
+        let max_height = sizes.iter().map(|(h, _)| *h).max().unwrap_or(0);
+        let max_width = sizes.iter().map(|(_, w)| *w).max().unwrap_or(0);
         let plane = max_height * max_width;
-        let batch_size = planes.len();
+        let batch_size = images.len();
+        let original_sizes = images
+            .iter()
+            .map(|image| (image.height(), image.width()))
+            .collect();
+        let mut feature_token_counts = Vec::with_capacity(batch_size);
         let shape = (batch_size, 3, max_height, max_width);
         let norm = PixelNorm {
             channel_block: plane,
             ..self.norm
         };
-        let encoder_input = if planes
-            .iter()
-            .all(|(_, size)| *size == (max_height, max_width))
-        {
-            // Every image at the batch's size: the bytes, a single image's
-            // moved rather than copied.
-            let batch = if let [(single, _)] = planes.as_mut_slice() {
-                std::mem::take(single)
+        let encoder_input = if sizes.iter().all(|size| *size == (max_height, max_width)) {
+            // Every image at the batch's size: the bytes, each image's planes
+            // written into its part of the batch. One image's tensor holds
+            // exactly its length: a cache that charges an entry its length can
+            // keep it. A larger batch's storage comes from the pool a sent
+            // tensor's bytes go back to; one shorter than the pool's smallest
+            // class is served and kept by that class.
+            let len = batch_size * 3 * plane;
+            let mut batch = if batch_size == 1 {
+                plain_buffer(len)
             } else {
-                let mut batch = Vec::with_capacity(batch_size * 3 * plane);
-                for (image_planes, _) in &planes {
-                    batch.extend_from_slice(image_planes);
-                }
-                batch
+                buffer_pool::take_kept_plain(len)
             };
+            for (image, image_planes) in images.iter().zip(batch.chunks_exact_mut(3 * plane)) {
+                self.planes_into(image, image_planes)?;
+                feature_token_counts
+                    .push(self.calculate_num_tokens(image.width(), image.height())?);
+            }
             EncoderInput::bytes(
                 Array4::from_shape_vec(shape, batch)
                     .map_err(|e| TransformError::ShapeError(e.to_string()))?,
@@ -243,6 +290,12 @@ impl VisionPreProcessor for PixtralProcessor {
             // padding is 0.0, a value no byte maps to. The batch is the
             // floats: every byte through the table a float destination would
             // apply, 0.0 beyond each image's own grid.
+            let mut planes = Vec::with_capacity(batch_size);
+            for image in images {
+                planes.push(self.planes_of(image)?);
+                feature_token_counts
+                    .push(self.calculate_num_tokens(image.width(), image.height())?);
+            }
             let table = norm.table_f32();
             let mut batch = scratch::take_f32(batch_size * 3 * plane);
             for ((image_planes, (height, width)), image) in
@@ -268,9 +321,9 @@ impl VisionPreProcessor for PixtralProcessor {
             )
         };
 
-        let image_sizes = planes
+        let image_sizes = sizes
             .iter()
-            .flat_map(|(_, (h, w))| [*h as i64, *w as i64])
+            .flat_map(|(h, w)| [*h as i64, *w as i64])
             .collect();
         Ok(
             PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, original_sizes)
@@ -597,7 +650,7 @@ mod tests {
 
         let processor = PixtralProcessor::from_preprocessor_config(&config);
 
-        assert_eq!(processor.longest_edge, 2048);
+        assert_eq!(processor.max_size, (2048, 2048));
         assert_eq!(processor.patch_size, 14);
         assert_eq!(processor.image_mean, [0.5, 0.5, 0.5]);
         assert_eq!(processor.image_std, [0.5, 0.5, 0.5]);

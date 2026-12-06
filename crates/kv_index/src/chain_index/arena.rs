@@ -113,8 +113,24 @@ impl WordArena {
         &self.words(at, 1)[0]
     }
 
-    /// Fresh words inside one chunk.
-    pub(super) fn bump(&self, count: usize) -> u32 {
+    /// A freed block of `list`, for its next life. A release fence ahead of the first store this
+    /// thread makes in it: a reader that still holds the block from its last life, reads one of
+    /// those stores and then passes its acquire fence reads, in its check of its run's version,
+    /// the step that took the block off that run. That step stands ahead of the block's push:
+    /// in its own thread, or through the count's decrement, which acquires and releases, where
+    /// two runs shared an array. The list hands the block from its push to this pop in order.
+    /// A later holder's stores are not this fence's. The rule for a holder that did not take
+    /// the block: write it by release, by a read-modify-write behind a store of the taker's,
+    /// or behind the start of a step.
+    fn freed(list: &SegQueue<u32>) -> Option<u32> {
+        let block = list.pop()?;
+        fence(Ordering::Release);
+        Some(block)
+    }
+
+    /// Fresh words inside one chunk; `None`, with nothing taken, where they would pass the
+    /// 2^32 words of the arena.
+    pub(super) fn bump(&self, count: usize) -> Option<u32> {
         debug_assert!(0 < count && count <= WORD_CHUNK);
         loop {
             let current = self.next.load(Ordering::Relaxed);
@@ -123,17 +139,16 @@ impl WordArena {
                 start = ((start >> WORD_CHUNK_BITS) + 1) << WORD_CHUNK_BITS;
             }
             let end = start + count;
-            assert!(
-                end <= WORD_DIR * WORD_CHUNK,
-                "chain index arena exhausted: more than 2^32 hash words"
-            );
+            if end > WORD_DIR * WORD_CHUNK {
+                return None;
+            }
             if self
                 .next
                 .compare_exchange_weak(current, end as u64, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
                 self.chunk(start >> WORD_CHUNK_BITS);
-                return start as u32;
+                return Some(start as u32);
             }
         }
     }
@@ -191,32 +206,37 @@ impl WordArena {
 
     // ---- hash arrays: [used | capacity << 32][refs][hash; capacity], data = start + 2 ----
 
-    /// A hash array holding `contents` with room for at least `capacity`; returns the data start.
-    pub(super) fn alloc_array(&self, contents: &[u64], capacity: usize) -> u32 {
-        let wanted = array_class(capacity.max(contents.len()).max(8));
+    /// A hash array holding `contents` with room for at least `capacity`; returns the data start,
+    /// or `None` where the arena is at its end. The words come off an iterator of known length,
+    /// so a caller hands them where they lie and builds no list of its own.
+    pub(super) fn alloc_array(
+        &self,
+        contents: impl ExactSizeIterator<Item = u64>,
+        capacity: usize,
+    ) -> Option<u32> {
+        let len = contents.len();
+        let wanted = array_class(capacity.max(len).max(8));
         // A freed array of the wanted class, else of one up to an octave larger: fresh words
         // are bumped only when nothing in that range is free, so the free lists of neighbouring
         // classes do not fill while others bump (churn moves arrays between classes as runs
         // grow and die).
         let (class, recycled) = (wanted..ARRAY_CLASSES.min(wanted + ARRAY_FIT_SPAN + 1))
-            .find_map(|class| self.free_arrays[class].pop().map(|start| (class, start)))
+            .find_map(|class| Self::freed(&self.free_arrays[class]).map(|start| (class, start)))
             .unwrap_or((wanted, 0));
         let capacity = class_capacity(class);
         let start = if recycled == 0 {
-            self.bump(capacity + 2)
+            self.bump(capacity + 2)?
         } else {
             recycled
         };
         let data = start + 2;
-        for (slot, &hash) in self.words(data, contents.len()).iter().zip(contents) {
+        for (slot, hash) in self.words(data, len).iter().zip(contents) {
             slot.store(hash, Ordering::Relaxed);
         }
         self.word(start + 1).store(1, Ordering::Relaxed);
-        self.word(start).store(
-            pack(contents.len() as u32, capacity as u32),
-            Ordering::Release,
-        );
-        data
+        self.word(start)
+            .store(pack(len as u32, capacity as u32), Ordering::Release);
+        Some(data)
     }
 
     #[inline]
@@ -247,16 +267,19 @@ impl WordArena {
 
     // ---- child tables: [slots | used << 32][live][(head, run | gen << 32); slots] ----
 
-    pub(super) fn alloc_table(&self, slots: usize) -> u32 {
+    /// An empty child table of `slots` slots; `None` where the arena is at its end.
+    pub(super) fn alloc_table(&self, slots: usize) -> Option<u32> {
         let class = table_class(slots);
-        let recycled = self.free_tables[class].pop();
-        let table = recycled.unwrap_or_else(|| self.bump(2 + 2 * slots));
+        let table = match Self::freed(&self.free_tables[class]) {
+            Some(table) => table,
+            None => self.bump(2 + 2 * slots)?,
+        };
         for word in self.words(table + 2, 2 * slots) {
             word.store(0, Ordering::Relaxed);
         }
         self.word(table + 1).store(0, Ordering::Relaxed);
         self.word(table).store(slots as u64, Ordering::Release);
-        table
+        Some(table)
     }
 
     pub(super) fn free_table(&self, table: u32) {
@@ -317,15 +340,24 @@ impl WordArena {
         if table == NONE {
             return Claim::Full;
         }
-        let slots = self.table_slots(table);
+        let header = self.word(table).load(Ordering::Relaxed);
+        let (slots, claimed) = (header as u32 as usize, (header >> 32) as usize);
         if slots == 0 || !slots.is_power_of_two() {
             return Claim::Full;
         }
-        // The largest table cannot grow, so it takes live entries only up to the three-quarters
-        // load every table is rebuilt at: a claim past that is left to the locked path, which
-        // declines it, and a probe for an absent child still ends at an empty slot.
-        let at_cap =
-            slots == self.largest_table_slots() && (self.table_live(table) + 1) * 4 > slots * 3;
+        // From 8 slots up, a table takes live entries up to the three-quarters load every table
+        // is built and rebuilt at, and claimed slots (live and tombstoned: a claim never takes a
+        // tombstone back) up to seven eighths; a table of 2 or 4 slots takes claims until its
+        // probe finds no empty slot, a full probe of it being a few words. A claim past a bound
+        // is left to the locked path, which rebuilds the table from its live entries, or
+        // declines the claim where the largest table holds its cap of live entries.
+        // The counts are read once, before the probe, so each bound holds up to the claims in
+        // flight on the table at once. Within that, from 8 slots up a probe for an absent child
+        // ends at an empty slot and the eighth between the two bounds spaces two rebuilds of one
+        // size by at least one store; a smaller table may fill, and a probe then reads its every
+        // slot.
+        let at_load = slots >= 8
+            && ((self.table_live(table) + 1) * 4 > slots * 3 || (claimed + 1) * 8 > slots * 7);
         let words = self.words(table + 2, 2 * slots);
         let mask = slots - 1;
         let mut index = key as usize & mask;
@@ -337,7 +369,7 @@ impl WordArena {
             };
             let mut head = head_word.load(Ordering::Acquire);
             if head == 0 {
-                if at_cap {
+                if at_load {
                     return Claim::Full;
                 }
                 match head_word.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
@@ -462,13 +494,14 @@ impl WordArena {
     }
 
     /// A new table holding the live entries of `table` plus room for one more; `None` when that
-    /// table would not fit a chunk (the run is at the arena's fan-out cap).
+    /// table would not fit a chunk (the run is at the arena's fan-out cap) or the arena is at
+    /// its end.
     pub(super) fn table_grown(&self, table: u32) -> Option<u32> {
         if !self.table_can_grow(table) {
             return None;
         }
         let slots = slots_for(self.table_live(table) + 1);
-        let grown = self.alloc_table(slots);
+        let grown = self.alloc_table(slots)?;
         for (head, run, generation) in self.table_entries(table) {
             self.table_put(grown, head, run, generation);
         }
@@ -476,27 +509,33 @@ impl WordArena {
     }
 
     /// A table of the same size holding only the live entries of `table`: for the largest
-    /// table, whose tombstones no growth will ever take.
-    pub(super) fn table_compacted(&self, table: u32) -> u32 {
-        let compacted = self.alloc_table(self.table_slots(table));
+    /// table, whose tombstones no growth will ever take. `None` where the arena is at its end.
+    pub(super) fn table_compacted(&self, table: u32) -> Option<u32> {
+        let compacted = self.alloc_table(self.table_slots(table))?;
         for (head, run, generation) in self.table_entries(table) {
             self.table_put(compacted, head, run, generation);
         }
-        compacted
+        Some(compacted)
     }
 
     /// A table holding `entries` (`(key, run, generation)`) with room for one more, the largest
     /// table when they are already at its load (a split moving the children of a run at the
-    /// fan-out cap); `NONE` for none.
-    pub(super) fn table_from(&self, entries: &[(u64, u32, u32)]) -> u32 {
+    /// fan-out cap); `NONE` for none, `None` where the arena is at its end.
+    pub(super) fn table_from(&self, entries: &[(u64, u32, u32)]) -> Option<u32> {
         if entries.is_empty() {
-            return NONE;
+            return Some(NONE);
         }
-        let table = self.alloc_table(slots_for(entries.len() + 1).min(self.largest_table_slots()));
+        let table = self.table_for(entries.len())?;
         for &(key, run, generation) in entries {
             self.table_put(table, key, run, generation);
         }
-        table
+        Some(table)
+    }
+
+    /// An empty table with room for `entries` entries and one more, the largest table when they
+    /// are already at its load; `None` where the arena is at its end.
+    pub(super) fn table_for(&self, entries: usize) -> Option<u32> {
+        self.alloc_table(slots_for(entries + 1).min(self.largest_table_slots()))
     }
 
     /// Tombstoned slots of a table: entries taken out since it was built.
@@ -512,16 +551,19 @@ impl WordArena {
     // Entries are appended in slot order; a removed entry is a tombstone. A worker listed here
     // holds the run's blocks `[0, cutoff)` with `0 < cutoff < len`.
 
-    pub(super) fn alloc_partials(&self, slots: usize) -> u32 {
+    /// An empty partial table of `slots` slots; `None` where the arena is at its end.
+    pub(super) fn alloc_partials(&self, slots: usize) -> Option<u32> {
         let class = table_class(slots);
-        let recycled = self.free_partials[class].pop();
-        let table = recycled.unwrap_or_else(|| self.bump(2 + slots));
+        let table = match Self::freed(&self.free_partials[class]) {
+            Some(table) => table,
+            None => self.bump(2 + slots)?,
+        };
         for word in self.words(table + 2, slots) {
             word.store(0, Ordering::Relaxed);
         }
         self.word(table + 1).store(0, Ordering::Relaxed);
         self.word(table).store(slots as u64, Ordering::Release);
-        table
+        Some(table)
     }
 
     pub(super) fn free_partials(&self, table: u32) {
@@ -601,8 +643,10 @@ impl WordArena {
             return false;
         }
         self.partial_set(table, used, worker, cutoff);
+        // A release store, as the entry's: a later holder puts into a table it did not take,
+        // and a reader of the life before may read this word first.
         self.word(table)
-            .store(slots as u64 | ((used as u64 + 1) << 32), Ordering::Relaxed);
+            .store(slots as u64 | ((used as u64 + 1) << 32), Ordering::Release);
         self.word(table + 1).fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -619,13 +663,16 @@ impl WordArena {
     // after the record, and a reader checks the run's version around the read. Same word count as
     // a child table of the same slot count, so the two share free lists.
 
-    pub(super) fn alloc_forwards(&self, slots: usize) -> u32 {
+    /// An empty forward table of `slots` slots; `None` where the arena is at its end.
+    pub(super) fn alloc_forwards(&self, slots: usize) -> Option<u32> {
         let class = table_class(slots);
-        let recycled = self.free_tables[class].pop();
-        let table = recycled.unwrap_or_else(|| self.bump(2 + 2 * slots));
+        let table = match Self::freed(&self.free_tables[class]) {
+            Some(table) => table,
+            None => self.bump(2 + 2 * slots)?,
+        };
         self.word(table + 1).store(0, Ordering::Relaxed);
         self.word(table).store(slots as u64, Ordering::Release);
-        table
+        Some(table)
     }
 
     #[inline]
@@ -695,49 +742,51 @@ impl WordArena {
         true
     }
 
-    /// A new table with the records of `table` and room for more.
-    pub(super) fn forwards_grown(&self, table: u32) -> u32 {
+    /// A new table with the records of `table` and room for more; `None` where the arena is at
+    /// its end.
+    pub(super) fn forwards_grown(&self, table: u32) -> Option<u32> {
         let records = self.forward_records(table);
         let mut slots = MIN_TABLE_SLOTS;
         while slots < 2 * (records.len() + 1) {
             slots *= 2;
         }
-        let grown = self.alloc_forwards(slots);
+        let grown = self.alloc_forwards(slots)?;
         for (at, suffix, generation) in records {
             self.forwards_push(grown, at, suffix, generation);
         }
-        grown
+        Some(grown)
     }
 
-    /// A partial table holding `entries`; `NONE` for none.
-    pub(super) fn partials_from(&self, entries: &[(u32, u32)]) -> u32 {
+    /// A partial table holding `entries`; `NONE` for none, `None` where the arena is at its end.
+    pub(super) fn partials_from(&self, entries: &[(u32, u32)]) -> Option<u32> {
         if entries.is_empty() {
-            return NONE;
+            return Some(NONE);
         }
         let mut slots = MIN_TABLE_SLOTS;
         while slots < 2 * entries.len() {
             slots *= 2;
         }
-        let table = self.alloc_partials(slots);
+        let table = self.alloc_partials(slots)?;
         for &(worker, cutoff) in entries {
             self.partial_put(table, worker, cutoff);
         }
-        table
+        Some(table)
     }
 
-    /// A new table with the live entries of `table` and room for `extra` more.
-    pub(super) fn partials_grown(&self, table: u32, extra: usize) -> u32 {
+    /// A new table with the live entries of `table` and room for `extra` more; `None` where the
+    /// arena is at its end.
+    pub(super) fn partials_grown(&self, table: u32, extra: usize) -> Option<u32> {
         let entries = self.partial_entries(table);
         let needed = entries.len() + extra;
         let mut slots = MIN_TABLE_SLOTS;
         while slots < 2 * needed {
             slots *= 2;
         }
-        let grown = self.alloc_partials(slots);
+        let grown = self.alloc_partials(slots)?;
         for (worker, cutoff) in entries {
             self.partial_put(grown, worker, cutoff);
         }
-        grown
+        Some(grown)
     }
 }
 

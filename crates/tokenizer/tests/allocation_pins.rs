@@ -3,7 +3,8 @@
 //! inside its noise. An exact-cache hit hands out one copy of the prompt's
 //! ids; a decode step on a byte-level vocabulary allocates nothing; a decode
 //! step on a byte-fallback vocabulary allocates nothing either on its plain-piece
-//! path, the piece going from the table into the stream's buffer. Each
+//! path, the piece going from the table into the stream's buffer, nor across a
+//! byte run, its window rendered into buffers the thread keeps. Each
 //! pin states the count it reads today and what moves it, so the change that
 //! removes a copy flips the pin in the same commit. A separate executable, so
 //! it can declare the counting allocator the pins need.
@@ -16,8 +17,9 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use common::counting_alloc::{calls, Counting};
 use llm_tokenizer::{
+    cache::L1Cache,
     chat_template::ChatTemplateParams,
-    traits::{Encoder, PromptEncoding, Tokenizer},
+    traits::{Encoder, Encoding, PromptEncoding, Tokenizer},
     CacheConfig, CachedTokenizer, HuggingFaceTokenizer, Sequence, StopRules, StopSequenceConfig,
     StopSequenceDecoder, TiktokenTokenizer,
 };
@@ -57,7 +59,7 @@ const LONG_PIECES: std::ops::Range<u32> = 7..12;
 /// A small sentencepiece-style vocabulary with the Llama-class decoder chain
 /// (`Replace(U+2581 -> " ")`, `ByteFallback`, `Fuse`, `Strip(" ", 1, 0)`):
 /// word pieces behind the word marker, short ones first, the byte tokens of
-/// one two-byte character, and two special tokens.
+/// a two-byte and a three-byte character, and two special tokens.
 fn byte_fallback() -> Arc<dyn Tokenizer> {
     let pieces = [
         "<unk>",
@@ -74,6 +76,9 @@ fn byte_fallback() -> Arc<dyn Tokenizer> {
         "\u{2581}lazy",
         "<0xC3>",
         "<0xA9>",
+        "<0xE4>",
+        "<0xB8>",
+        "<0xAD>",
     ];
     let mut vocab = Vocab::default();
     for (id, piece) in pieces.iter().enumerate() {
@@ -260,6 +265,43 @@ fn a_decode_step_on_a_byte_fallback_vocabulary_allocates_nothing_on_a_plain_piec
             distinct(steady)
         );
     }
+}
+
+#[test]
+fn a_decode_step_on_a_byte_fallback_vocabulary_allocates_nothing_across_a_byte_run() {
+    let tokenizer = byte_fallback();
+    // Words with the three byte tokens of `中` and the two of `é` between
+    // them: the leading bytes hold, the last closes the run, and each takes
+    // the full step that renders the window, five times in every line.
+    let line = [3, 14, 15, 16, 4, 12, 13, 6];
+    let ids: Vec<u32> = line.iter().copied().cycle().take(700).collect();
+    let mut sequence = Sequence::new(Arc::clone(&tokenizer));
+    let mut out = String::with_capacity(64);
+    let mut text = String::new();
+    let mut steps = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        out.clear();
+        let (_, calls) =
+            allocations_during(|| sequence.append_token_into(id, &mut out).expect("a step"));
+        steps.push(calls);
+        text.push_str(&out);
+    }
+    assert_eq!(
+        text,
+        tokenizer.decode(&ids, false).expect("a decode"),
+        "the stream is the decode"
+    );
+    let (warm, steady) = steps.split_at(2 * line.len());
+    assert!(
+        steady.iter().all(|&calls| calls == 0),
+        "a 700-token stream through byte runs on a byte-fallback vocabulary allocated {:?} \
+         times per steady step (and {warm:?} in its first two lines): today a window step \
+         renders into buffers its thread keeps and appends its text to the stream's buffer, \
+         the new prefix copied into the one the stream keeps; a step that renders into a new \
+         string, collects a byte run into a new buffer or returns its text as a string of its \
+         own takes the held step to 2 and the closing one to 5",
+        distinct(steady)
+    );
 }
 
 /// A byte-level tiktoken vocabulary (one token per byte) with the four control
@@ -455,6 +497,64 @@ fn a_prefix_cache_entry_costs_its_shared_ids_and_an_eviction_round_nothing() {
     );
 }
 
+/// Every byte its own id, in one block whatever the length of the text and
+/// the pool it is encoded on, so what a miss allocates beyond it is the
+/// prefix cache's own.
+struct OneBlockBytes;
+
+impl Encoder for OneBlockBytes {
+    fn encode(&self, input: &str, _add_special_tokens: bool) -> anyhow::Result<Encoding> {
+        Ok(Encoding::Plain(input.bytes().map(u32::from).collect()))
+    }
+
+    fn encode_batch(
+        &self,
+        inputs: &[&str],
+        add_special_tokens: bool,
+    ) -> anyhow::Result<Vec<Encoding>> {
+        inputs
+            .iter()
+            .map(|input| self.encode(input, add_special_tokens))
+            .collect()
+    }
+}
+
+#[test]
+fn a_long_miss_with_one_boundary_allocates_what_a_short_one_does() {
+    // What a first request with `bytes` bytes in front of its one boundary
+    // allocates, on a prefix cache of its own with room for it.
+    let miss = |bytes: usize| {
+        let text = "a".repeat(bytes) + "|next";
+        let cache = L1Cache::new(1 << 30);
+        let (encoding, allocated) = allocations_during(|| {
+            cache
+                .populate_and_encode(&text, &OneBlockBytes, &["|"], false)
+                .expect("the miss encodes")
+        });
+        assert_eq!(encoding.token_ids().len(), text.len());
+        assert_eq!(cache.len(), 1, "one boundary seeds one prefix entry");
+        allocated
+    };
+    // A megabyte is far above the size the plain encoder takes a pool for and
+    // a kilobyte far below it; the pool has two threads, so the size alone
+    // decides. The first miss reads what is lazy and is not counted.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .expect("a pool of two threads");
+    let (short, long) = pool.install(|| {
+        miss(1 << 10);
+        (miss(1 << 10), miss(1 << 20))
+    });
+    assert_eq!(
+        long, short,
+        "a miss with one boundary allocated {long} times with a megabyte in front of the boundary \
+         and {short} times with a kilobyte: one segment has nothing to share with a pool, so its \
+         ids go straight into the ids the miss returns, as they do below the pool's size; a \
+         vector of its own for the segment and a join of one move the long miss up by two or more"
+    );
+}
+
 /// A request's stop rules: four stop strings and two stop token ids, as an
 /// agent's request carries them.
 fn stop_config() -> StopSequenceConfig {
@@ -553,16 +653,31 @@ const PARTS_TEMPLATE: &str = r"{%- for message in messages -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|assistant|>' -}}{%- endif -%}";
 
-/// The byte-level vocabulary with `PARTS_TEMPLATE` as its chat template, read
-/// from files the way a checkpoint is.
+/// `PARTS_TEMPLATE` without its branch for a list of parts: a template that
+/// reads string content.
+const STRING_TEMPLATE: &str = r"{%- for message in messages -%}
+{{- '<|' + message['role'] + '|>' -}}
+{%- if message['content'] is string -%}
+{{- message['content'] | trim -}}
+{%- endif -%}
+{{- '<|end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|assistant|>' -}}{%- endif -%}";
+
 fn parts_template_tokenizer() -> (tempfile::TempDir, HuggingFaceTokenizer) {
+    tokenizer_of_template(PARTS_TEMPLATE)
+}
+
+/// The byte-level vocabulary with `chat_template` as its chat template, read
+/// from files the way a checkpoint is.
+fn tokenizer_of_template(chat_template: &str) -> (tempfile::TempDir, HuggingFaceTokenizer) {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let json = dir.path().join("tokenizer.json");
     common::byte_level_bpe(&common::FEW_MERGES, &[])
         .save(&json, false)
         .expect("the vocabulary file");
     let template = dir.path().join("chat_template.jinja");
-    std::fs::write(&template, PARTS_TEMPLATE).expect("the template file");
+    std::fs::write(&template, chat_template).expect("the template file");
     let tokenizer = HuggingFaceTokenizer::from_file_with_chat_template(
         json.to_str().expect("a utf-8 path"),
         Some(template.to_str().expect("a utf-8 path")),
@@ -630,7 +745,7 @@ fn renders_of(tokenizer: &dyn Tokenizer) -> (usize, usize) {
 /// The render of an OpenAI-format template wraps every string content as a
 /// one-item part list first. On a borrowed slice that is a copy of every
 /// message; on a vector the caller hands over it happens in place, the
-/// prompt the same. Today: 211 calls against 136 for the seven messages of
+/// prompt the same. Today: 187 calls against 112 for the seven messages of
 /// a two-turn tool conversation, after a warm-up render; a copy added to
 /// either path moves its count.
 #[test]
@@ -644,14 +759,37 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (211, 136),
+        (187, 112),
+        "allocation calls of the borrowed and the owned render of seven messages"
+    );
+}
+
+/// The render of a template that reads string content rewrites no message.
+/// A borrowed slice is converted whole into maps of the template engine,
+/// every field of every message; a vector the caller hands over goes to the
+/// template as it stands, each message an object that owns its JSON and
+/// converts a field when the template reads it. Today: 86 calls against 62 for
+/// the seven messages of a two-turn tool conversation, after a warm-up
+/// render.
+#[test]
+fn an_owned_render_of_a_string_format_template_converts_only_the_fields_read() {
+    let (_dir, tokenizer) = tokenizer_of_template(STRING_TEMPLATE);
+    assert_eq!(
+        tokenizer.chat_template_content_format(),
+        llm_tokenizer::chat_template::ChatTemplateContentFormat::String,
+        "the template is detected as the string format"
+    );
+    let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
+    assert_eq!(
+        (borrowed_calls, owned_calls),
+        (86, 62),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
 
 /// The gateway renders through the cached wrapper, whose owned entry must
 /// reach the renderer's for the in-place wrap to hold on the serving path.
-/// Today: 211 calls against 136 through the wrapper, as through the renderer.
+/// Today: 187 calls against 112 through the wrapper, as through the renderer.
 #[test]
 fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -667,7 +805,173 @@ fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (borrowed_calls, owned_calls) = renders_of(&cached);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (211, 136),
+        (187, 112),
         "allocation calls of the borrowed and the owned render through the cached wrapper"
     );
+}
+
+/// A merge more costs a load nine allocator calls: none of them is a block
+/// for the bytes the new token stands for, which the merge table's analysis
+/// reads into one buffer. The opt-in v1 pipeline, when its feature is
+/// compiled in, loads a BPE tokenizer in front of the direct path, so this
+/// pin of the direct path's load is built without that feature.
+#[cfg(not(feature = "tokenizers-v1"))]
+#[test]
+fn a_merge_more_costs_a_load_no_block_for_its_tokens_bytes() {
+    let pairs: Vec<(String, String)> = ('a'..='j')
+        .flat_map(|x| ('a'..='t').map(move |y| (x.to_string(), y.to_string())))
+        .collect();
+    let more: Vec<(&str, &str)> = common::FEW_MERGES
+        .iter()
+        .copied()
+        .chain(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+        .collect();
+    let load = |merges: &[(&str, &str)]| {
+        let tokenizer = common::byte_level_bpe(merges, &[]);
+        allocations_during(|| HuggingFaceTokenizer::from_tokenizer(tokenizer)).1
+    };
+    assert_eq!(
+        (load(&more) - load(&common::FEW_MERGES)) / pairs.len(),
+        9,
+        "allocator calls a merge adds to a load"
+    );
+}
+
+/// A token and its merge more cost the load of a file whose BPE section says
+/// `byte_fallback` no string, so fewer than one allocator call each: the
+/// section's vocabulary is listed in one buffer, its merges are resolved as
+/// they are read, and the model of the `tokenizers` crate, which holds every
+/// token's text in two maps and every merge as two strings on the way, is
+/// not built (four calls each when it was). The opt-in v1 pipeline keeps the
+/// reader that builds it, so this pin is built without that feature.
+#[cfg(not(feature = "tokenizers-v1"))]
+#[test]
+fn a_token_more_costs_the_load_of_a_byte_fallback_file_no_string() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let pairs: Vec<(String, String)> = ('k'..='t')
+        .flat_map(|x| ('a'..='t').map(move |y| (x.to_string(), y.to_string())))
+        .collect();
+    let more: Vec<(&str, &str)> = common::WORD_MARK_MERGES
+        .iter()
+        .copied()
+        .chain(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+        .collect();
+    let load = |merges: &[(&str, &str)]| {
+        let path = folder.path().join(format!("{}.json", merges.len()));
+        let file = common::word_mark_bpe(merges)
+            .to_string(false)
+            .expect("the file's text");
+        std::fs::write(&path, file).expect("the file");
+        let path = path.to_str().expect("a path of text");
+        allocations_during(|| HuggingFaceTokenizer::from_file(path).expect("the tokenizer"))
+    };
+    let (_, few) = load(&common::WORD_MARK_MERGES);
+    let (ours, many) = load(&more);
+    assert!(
+        many < few + pairs.len(),
+        "{} tokens and their merges added {} allocator calls to a load of {few}",
+        pairs.len(),
+        many.saturating_sub(few)
+    );
+    // The model the accessor builds at its first ask is the file's, as
+    // `tokenizers` reads it alone.
+    let path = folder.path().join(format!("{}.json", more.len()));
+    let file = tokenizers::Tokenizer::from_file(&path).expect("the file by `tokenizers`");
+    assert!(
+        ours.tokenizers_pipeline().get_model() == file.get_model(),
+        "the model built at the first ask is not the file's"
+    );
+}
+
+/// A token more costs the load of a rank file no allocator call: the file's
+/// tokens are read into one buffer, and the load keeps none of them for the
+/// file's own encoder, which reads them back from the decode table.
+#[test]
+fn a_token_more_costs_the_load_of_a_rank_file_no_allocator_call() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let load = |pairs: u8| {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let model: String = (0..=255u8)
+            .map(|byte| vec![byte])
+            .chain((0..pairs).map(|k| vec![b'a' + k / 16, b'a' + k % 16]))
+            .zip(0u32..)
+            .map(|(token, rank)| format!("{} {rank}\n", STANDARD.encode(token)))
+            .collect();
+        std::fs::write(dir.path().join("tiktoken.model"), model).expect("the model");
+        allocations_during(|| TiktokenTokenizer::from_dir(dir.path()).expect("the load")).1
+    };
+    // No subtraction: a load of more tokens may make fewer calls.
+    let (many, few) = (load(240), load(40));
+    assert!(
+        many < few + 200,
+        "a load of 200 tokens more makes {many} allocator calls against {few}"
+    );
+}
+
+/// A tokenizer over `tokens` words that no table reads, with one more word
+/// far past the others where `gap` is set: a word model behind a `Fuse`
+/// decoder built in memory, or, where `from_file` is set, a byte-pair model
+/// behind a bare `ByteFallback` decoder loaded from a file (the folder is
+/// returned to keep the file).
+fn untabled(
+    tokens: u32,
+    gap: bool,
+    from_file: bool,
+) -> (Option<tempfile::TempDir>, Arc<dyn Tokenizer>) {
+    let mut vocab: serde_json::Map<String, serde_json::Value> = (0..tokens)
+        .map(|id| (format!("w{id}"), id.into()))
+        .collect();
+    if gap {
+        vocab.insert("far".to_owned(), (tokens + 1_000).into());
+    }
+    let (model, decoder) = if from_file {
+        (
+            serde_json::json!({"type": "BPE", "vocab": vocab, "merges": []}),
+            serde_json::json!({"type": "ByteFallback"}),
+        )
+    } else {
+        (
+            serde_json::json!({"type": "WordLevel", "unk_token": "w0", "vocab": vocab}),
+            serde_json::json!({"type": "Fuse"}),
+        )
+    };
+    let definition = serde_json::json!({
+        "version": "1.0", "added_tokens": [], "model": model, "decoder": decoder
+    });
+    let definition = serde_json::to_vec(&definition).expect("the definition");
+    if from_file {
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let file = dir.path().join("tokenizer.json");
+        std::fs::write(&file, definition).expect("the file");
+        let file = file.to_str().expect("a path");
+        let tokenizer = HuggingFaceTokenizer::from_file(file).expect("the load");
+        (Some(dir), Arc::new(tokenizer))
+    } else {
+        let native = HfTokenizer::from_bytes(definition).expect("the tokenizer");
+        (None, Arc::new(HuggingFaceTokenizer::from_tokenizer(native)))
+    }
+}
+
+#[test]
+fn the_first_step_over_a_vocabulary_no_table_reads_copies_none_of_it() {
+    // The first step of a tokenizer's first stream asks whether the model
+    // has a token for its id. A copy of the vocabulary, for its largest id
+    // or for a set of its ids, makes an allocator call for every token's
+    // text: 4,096 here. The step asks the model for the one id instead,
+    // with and without a gap among the ids, built in memory and loaded from
+    // a file.
+    const TOKENS: u32 = 4_096;
+    for (gap, from_file) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (_dir, tokenizer) = untabled(TOKENS, gap, from_file);
+        let mut decoder = StopSequenceDecoder::new(tokenizer, StopSequenceConfig::default(), true);
+        let (step, calls) = allocations_during(|| decoder.process_token(1));
+        assert!(
+            step.is_ok(),
+            "gap={gap} from_file={from_file}: the first step"
+        );
+        assert!(
+            calls < TOKENS as usize / 8,
+            "gap={gap} from_file={from_file}: the first step made {calls} allocator calls"
+        );
+    }
 }

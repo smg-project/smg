@@ -33,6 +33,7 @@ pub fn gemma4() -> Format {
         .transition("call", "call_close", "content")
         .calls(CallSyntax::Gemma(Spelling::GEMMA4))
         .opens_turn("<|turn>model")
+        .with_layout(super::calls_layout(""))
 }
 
 #[cfg(test)]
@@ -156,7 +157,7 @@ mod tests {
         assert_eq!(names, ["play", "play"]);
         assert!(events.iter().any(|event| matches!(
             event,
-            Event::ToolCallEnd { index: 1, source } if source.text == "<tool_call|>"
+            Event::ToolCallEnd { index: 1, source, .. } if source.text == "<tool_call|>"
         )));
         assert!(malformed(&events).is_empty());
     }

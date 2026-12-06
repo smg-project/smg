@@ -12,6 +12,8 @@ from .constants import (  # Enums; Convenience sets; Fixture parameters; Default
     DEFAULT_STARTUP_TIMEOUT,
     ENV_BACKENDS,
     ENV_CONNECTION_MODE,
+    ENV_EXTERNAL_WORKERS,
+    ENV_EXTERNAL_WORKERS_FLUSH_CACHE,
     ENV_HOST,
     ENV_MODEL,
     ENV_MODELS,
@@ -52,6 +54,12 @@ from .constants import (  # Enums; Convenience sets; Fixture parameters; Default
     is_trtllm,
     is_vllm,
 )
+from .external_workers import (
+    ExternalWorkerAttachError,
+    ExternalWorkerEntry,
+    ExternalWorkerRegistry,
+    load_external_workers,
+)
 from .gateway import Gateway, WorkerInfo, launch_cloud_gateway
 from .gpu_monitor import GPUMonitor
 from .gpu_monitor import should_monitor as should_monitor_gpu
@@ -74,6 +82,8 @@ from .model_specs import (  # Default model paths; Model groups
 )
 from .process_utils import (
     detect_ib_device,
+    detect_rdma_fabric_device_names,
+    detect_rdma_fabric_devices,
     get_open_port,
     kill_process_tree,
     release_port,
@@ -120,6 +130,8 @@ __all__ = [
     "ENV_MODEL",
     "ENV_RUNTIME",
     "ENV_CONNECTION_MODE",
+    "ENV_EXTERNAL_WORKERS",
+    "ENV_EXTERNAL_WORKERS_FLUSH_CACHE",
     "ENV_HOST",
     "ENV_STARTUP_TIMEOUT",
     "ENV_SKIP_MODEL_POOL",
@@ -152,6 +164,8 @@ __all__ = [
     "wait_for_health",
     "wait_for_workers_ready",
     "detect_ib_device",
+    "detect_rdma_fabric_devices",
+    "detect_rdma_fabric_device_names",
     # GPU monitoring
     "GPUMonitor",
     "should_monitor_gpu",
@@ -164,6 +178,10 @@ __all__ = [
     "WorkerPool",
     "get_pool",
     "cleanup_pool",
+    "ExternalWorkerAttachError",
+    "ExternalWorkerEntry",
+    "ExternalWorkerRegistry",
+    "load_external_workers",
     "MODEL_SPECS",
     # Gateway
     "Gateway",

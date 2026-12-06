@@ -13,10 +13,10 @@ use serde_json::{json, Value};
 use smg::{
     config::{RouterConfig, RoutingMode},
     middleware::TenantRequestMeta,
-    routers::RouterFactory,
+    routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory},
     tenant::TenantKey,
-    worker::{BasicWorkerBuilder, ConnectionMode, RuntimeType, WorkerType},
 };
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 use tokio::{net::TcpListener, time::timeout};
 
 use crate::{common, scripted_tokenizer, scripted_worker};
@@ -29,6 +29,51 @@ const CHUNKS: &[&str] = &[
     "<think>", "check", " the", " map", "</think>", "Hello", " my", " friend", ".",
 ];
 
+/// A model of the channel format, which the gateway reads by its name: the
+/// thought on the analysis channel, the answer on the final one.
+const CHANNEL_MODEL: &str = "gpt-oss-logprobs-model";
+
+/// Its output, one chunk per token, the markers included; the worker sends
+/// one more token that decodes to nothing, like an EOS token.
+const CHANNEL_CHUNKS: &[&str] = &[
+    "<|channel|>",
+    "analysis",
+    "<|message|>",
+    "check",
+    " the",
+    " map",
+    "<|end|>",
+    "<|start|>",
+    "assistant",
+    "<|channel|>",
+    "final",
+    "<|message|>",
+    "Hello",
+    " my",
+    " friend",
+    ".",
+];
+
+/// A model the worker serves: its name, its output and the reasoning parser
+/// the gateway is started with (the one its name marks where `None`).
+struct Served {
+    model: &'static str,
+    chunks: &'static [&'static str],
+    reasoning_parser: Option<&'static str>,
+}
+
+const THINK_TAGS: Served = Served {
+    model: MODEL,
+    chunks: CHUNKS,
+    reasoning_parser: Some("qwen3"),
+};
+
+const CHANNELS: Served = Served {
+    model: CHANNEL_MODEL,
+    chunks: CHANNEL_CHUNKS,
+    reasoning_parser: None,
+};
+
 /// The `(token, logprob)` pairs of a chat response: a unary response's
 /// `logprobs.content`, or the logprobs of a stream's chunks, in order.
 #[expect(
@@ -37,12 +82,12 @@ const CHUNKS: &[&str] = &[
     clippy::disallowed_methods,
     reason = "test helper: failures should panic; the in-process worker is aborted after the request"
 )]
-async fn chat_logprobs(stream: bool) -> Vec<(String, f64)> {
+async fn chat_logprobs(served: &Served, stream: bool) -> Vec<(String, f64)> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(
         scripted_worker::ScriptedWorker {
-            output_tokens: u32::try_from(CHUNKS.len() + 1).unwrap(),
+            output_tokens: u32::try_from(served.chunks.len() + 1).unwrap(),
             finish_reasons: vec!["stop"],
             generation: Default::default(),
             requests: Default::default(),
@@ -54,7 +99,7 @@ async fn chat_logprobs(stream: bool) -> Vec<(String, f64)> {
             .worker_type(WorkerType::Regular)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(RuntimeType::TokenSpeed)
-            .model(ModelCard::new(MODEL))
+            .model(ModelCard::new(served.model))
             .health_config(HealthCheckConfig {
                 disable_health_check: true,
                 ..Default::default()
@@ -72,19 +117,20 @@ async fn chat_logprobs(stream: bool) -> Vec<(String, f64)> {
         .max_payload_size(1024 * 1024)
         .build_unchecked();
     config.health_check.disable_health_check = true;
-    config.reasoning_parser = Some("qwen3".into());
+    config.reasoning_parser = served.reasoning_parser.map(Into::into);
     let tokenizers = Arc::new(TokenizerRegistry::new());
     let tokenizer: Arc<dyn Tokenizer> =
         Arc::new(scripted_tokenizer::ScriptedTokenizer::from_chunks(
-            CHUNKS.iter().map(|chunk| chunk.to_string()).collect(),
+            served
+                .chunks
+                .iter()
+                .map(|chunk| chunk.to_string())
+                .collect(),
         ));
     tokenizers
-        .load(
-            "tokenizer-id",
-            MODEL,
-            "test",
-            || async move { Ok(tokenizer) },
-        )
+        .load("tokenizer-id", served.model, "test", || async move {
+            Ok(tokenizer)
+        })
         .await
         .unwrap();
     let context = common::create_test_context_with_tokenizer_registry(config, tokenizers).await;
@@ -92,12 +138,14 @@ async fn chat_logprobs(stream: bool) -> Vec<(String, f64)> {
     let router = RouterFactory::create_router(&context).await.unwrap();
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let request = serde_json::from_value(json!({
-        "model": MODEL, "max_tokens": 16, "stream": stream, "logprobs": true,
+        "model": served.model, "max_tokens": 16, "stream": stream, "logprobs": true,
         "messages": [{"role": "user", "content": "Hello"}],
     }))
     .unwrap();
     let bytes = timeout(Duration::from_secs(30), async {
-        let response = router.route_chat(None, &tenant, request, MODEL).await;
+        let response = router
+            .route_chat(None, &tenant, Arc::new(request), served.model)
+            .await;
         to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
     })
     .await
@@ -131,6 +179,18 @@ async fn chat_logprobs(stream: bool) -> Vec<(String, f64)> {
         .collect()
 }
 
+/// The `(token, logprob)` pairs the worker generates for `chunks`: token
+/// `100 + i` (chunk `i`) reports logprob `-(i + 1)`; the last token decodes
+/// to nothing, like an EOS token.
+fn every_token(chunks: &[&str]) -> Vec<(String, f64)> {
+    chunks
+        .iter()
+        .chain(std::iter::once(&""))
+        .enumerate()
+        .map(|(i, token)| (token.to_string(), -((i + 1) as f64)))
+        .collect()
+}
+
 /// A unary response's logprobs have one entry per generated token, as the
 /// engine's own server returns them: the reasoning and its delimiters, the
 /// content and the EOS token, in order; the stream carries the same entries
@@ -138,14 +198,17 @@ async fn chat_logprobs(stream: bool) -> Vec<(String, f64)> {
 /// their chunks made no text delta).
 #[tokio::test]
 async fn unary_and_streamed_logprobs_cover_every_generated_token() {
-    // Token `100 + i` (chunk `i`) reports logprob `-(i + 1)`; the last token
-    // decodes to nothing, like an EOS token.
-    let every_token: Vec<(String, f64)> = CHUNKS
-        .iter()
-        .chain(std::iter::once(&""))
-        .enumerate()
-        .map(|(i, token)| (token.to_string(), -((i + 1) as f64)))
-        .collect();
-    assert_eq!(chat_logprobs(false).await, every_token);
-    assert_eq!(chat_logprobs(true).await, every_token);
+    let every_token = every_token(CHUNKS);
+    assert_eq!(chat_logprobs(&THINK_TAGS, false).await, every_token);
+    assert_eq!(chat_logprobs(&THINK_TAGS, true).await, every_token);
+}
+
+/// The same for a model of the channel format, read by its name: the logprob
+/// of every generated token reaches the client once, the channel markers and
+/// the thought included, unary and streamed (the markers' on empty deltas).
+#[tokio::test]
+async fn a_channel_format_models_logprobs_cover_every_generated_token() {
+    let every_token = every_token(CHANNEL_CHUNKS);
+    assert_eq!(chat_logprobs(&CHANNELS, false).await, every_token);
+    assert_eq!(chat_logprobs(&CHANNELS, true).await, every_token);
 }

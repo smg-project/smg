@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import types
@@ -963,7 +964,7 @@ def test_the_repository_gate_files_load(mod):
     root = Path(__file__).resolve().parents[2]
     files = sorted((root / ".github" / "bench-gates").glob("*.toml"))
     counting = [path.name for path in files if mod.load_gates(path).count]
-    assert "policy-engine.toml" in counting
+    assert "grand-central-engine.toml" in counting
 
 
 def test_a_profile_is_read_for_the_harness_timed_calls(mod, tmp_path):
@@ -1285,26 +1286,35 @@ def test_the_same_count_keeps_the_failure_unmoved_or_beyond_twice_the_threshold(
     assert "FAIL regression" in text and " 1 placement (" not in text
     assert (
         f"{same}, and `{unit}` starts at 0x3be0c0 in both: where the code sits does not explain "
-        "the time, and the failure stands."
+        "the time, and the second measurement decides. Measured again from a fresh copy of each "
+        "executable: base runs [101, 101, 101] ns, pull request runs [118, 118, 118] ns "
+        "(+16.8%): the failure repeats."
     ) in text
 
 
-def test_an_id_beyond_twice_its_threshold_is_not_counted(mod, tmp_path, monkeypatch):
-    # +29.7 % on a 10 % threshold: no count makes it a placement, so none is taken.
+def test_an_id_beyond_twice_its_threshold_is_counted_for_a_second_measurement(
+    mod, tmp_path, monkeypatch
+):
+    # +29.7 % on a 10 % threshold: no count makes it a placement, and a count that reads level
+    # still asks for the second measurement, which repeats here.
     counts = {"base": {"encode/a": [1, 2]}, "head": {"encode/a": [1, 2]}}
     rc, out, calls = count_run(mod, tmp_path, monkeypatch, counts, slow=OVER)
-    assert rc == 1 and not calls.exists()
+    assert rc == 1 and calls.read_text().splitlines() == ["base encode/a", "head encode/a"]
     saved = json.loads((out / "results.json").read_text())
-    assert saved["count"] == {"encode/a": {"skipped": "beyond"}}
+    assert saved["count"]["encode/a"]["base"]["batches"] == [1, 2]
+    assert saved["second"]["ids"] == ["encode/a"]
     text = (out / "gate.md").read_text()
     assert "### Benchmark gate: FAIL" in text and "FAIL regression" in text
-    assert "Counted before the verdict" not in text
+    assert "Counted before the verdict" in text and "Not counted" not in text
+    assert "pull request runs [133, 133, 133] ns (+31.7%): the failure repeats." in text
+    # Results saved when the count passed such an id carry the reason, and read as they did.
+    saved["count"], saved["second"] = {"encode/a": {"skipped": "beyond"}}, None
+    (out / "results.json").write_text(json.dumps(saved))
+    summary, gate_file = tmp_path / "old.md", str(tmp_path / "gates.toml")
+    args = ["compare", "--gates", gate_file, "--summary", str(summary), str(out / "results.json")]
+    assert mod.main(args) == 1
     said = "a change beyond 2 times the threshold, which no placement excuses."
-    assert f"Not counted, `encode/a`: {said}" in text
-    assert f"pull request 133 ns (+31.7%). Not counted: {said}" in text
-    # the saved results carry the reason: re-evaluated, the verdict is the same
-    gate_file = str(tmp_path / "gates.toml")
-    assert mod.main(["compare", "--gates", gate_file, str(out / "results.json")]) == 1
+    assert f"Not counted, `encode/a`: {said}" in summary.read_text()
 
 
 def test_an_id_whose_base_median_is_zero_is_not_counted_and_says_so(mod, tmp_path, monkeypatch):
@@ -1435,13 +1445,36 @@ def test_a_counting_gate_ends_its_count_before_its_gate_step_does(mod):
         found = step.search(text)
         if found is None:
             continue
-        for name in sorted(set(re.findall(r"[\w-]+\.toml", text))):
+        # A comment may name another workflow's gate file, as the store workflows name the
+        # decision bench's for its placement flags. The files a workflow runs stand outside
+        # its comment lines.
+        runs = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        for name in sorted(set(re.findall(r"[\w-]+\.toml", runs))):
             path = root / ".github" / "bench-gates" / name
             if path.exists() and mod.load_gates(path).count:
                 budget = mod.load_gates(path).run_budget
                 assert budget <= int(found.group(1)) * 60 - 60, f"{workflow.name}: {name}"
                 checked.append(name)
-    assert "policy-engine.toml" in checked
+    # Every gate file that counts is held: one whose workflow's step went by another name
+    # would leave this check in silence.
+    counting = sorted(
+        path.name
+        for path in (root / ".github" / "bench-gates").glob("*.toml")
+        if mod.load_gates(path).count
+    )
+    assert sorted(set(checked)) == counting
+    assert "grand-central-engine.toml" in checked
+
+
+def test_the_ids_are_counted_in_name_order(mod, tmp_path, monkeypatch):
+    # The run's budget cuts the id whose turn it ends and the ids behind it: behind by name.
+    same = [5414, 8268, 16270]
+    ids = ("encode/a", "encode/b", "encode/0")
+    counts = {side: dict.fromkeys(ids, same) for side in ("base", "head")}
+    more = {bench_id: ([100, 101, 102, 101], SLOW) for bench_id in ("encode/b", "encode/0")}
+    count_run(mod, tmp_path, monkeypatch, counts, more=more)
+    calls = (tmp_path / "counts.calls").read_text().splitlines()
+    assert calls == [f"{side} {bench_id}" for bench_id in sorted(ids) for side in ("base", "head")]
 
 
 def test_the_timed_rounds_are_saved_before_the_count(mod, tmp_path, monkeypatch):
@@ -1467,3 +1500,711 @@ def test_a_count_that_hangs_is_ended_by_its_bound(mod, tmp_path, monkeypatch):
     text = (out / "gate.md").read_text()
     assert rc == 1 and "FAIL regression" in text
     assert "The count was not read (base: the count ran over 0.5 s; see " in text
+
+
+# ---------------------------------------------------------------- a whole pass
+
+# The counting gate file with its `encode/` ids marked as ones that time a whole pass.
+WHOLE_TOML = COUNT_TOML.replace(
+    'pattern = "^encode/"\nthreshold = 0.10\n',
+    'pattern = "^encode/"\nthreshold = 0.10\nwhole_pass = true\n',
+)
+LEVEL = "the 0.5% that reads as level for an id that times a whole pass"
+NOT_WORK = (
+    "The time is where the pass's code sits in the bench executable, not work the pull request "
+    "adds."
+)
+
+
+def gates_of(mod, tmp_path, text):
+    path = tmp_path / "marked.toml"
+    path.write_text(text)
+    return mod.load_gates(path)
+
+
+def doubling(total, last):
+    """The counts of batches of 1, 2, 4, ... iterations whose batch `last` counts `total`."""
+    return [total * 2**n // 2**last for n in range(last + 1)]
+
+
+def counted_twice(base, pr, last=2):
+    """A saved count of two executables that differ, each counted the same a second time."""
+    return {
+        "base": {"batches": doubling(base, last), "again": doubling(base, last)},
+        "pr": {"batches": doubling(pr, last), "again": doubling(pr, last)},
+    }
+
+
+def test_a_gate_entry_marks_an_id_that_times_a_whole_pass(mod, tmp_path):
+    gates = gates_of(mod, tmp_path, WHOLE_TOML)
+    assert gates.threshold_for("encode/a").whole_pass is True
+    assert gates.threshold_for("decode/slow").whole_pass is False
+    assert WHOLE_TOML != COUNT_TOML
+    with pytest.raises(ValueError, match="whole_pass must be true or false, got 1"):
+        gates_of(mod, tmp_path, WHOLE_TOML.replace("whole_pass = true", "whole_pass = 1"))
+    # The mark is read at the count: a gate file that does not count refuses it.
+    with pytest.raises(ValueError, match="whole_pass = true needs count = true"):
+        gates_of(mod, tmp_path, WHOLE_TOML.replace("count = true\nrun_budget = 3600\n", ""))
+
+
+def test_two_decide_ids_slower_on_a_level_count_are_placements(mod, tmp_path):
+    # The figures of two decide ids a pull request read slower in the gate's build and faster
+    # in a build of the same two sources without the alignment (2026-11-16): 6 and 2
+    # instructions more an iteration, on counts of 21,676 and 4,631.
+    res = results(
+        {"encode/64": [1382.67, 1318.22, 1402.19], "encode/8": [301.34, 331.485, 327.946]},
+        {"encode/64": [1556.38, 1498.28, 1547.46], "encode/8": [381.983, 353.995, 377.878]},
+    )
+    res["count"] = {
+        "encode/64": counted_twice(177_570_058, 177_619_210, last=13),
+        "encode/8": counted_twice(151_748_874, 151_814_410, last=15),
+    }
+    marked = mod.compare(res, gates_of(mod, tmp_path, WHOLE_TOML))
+    assert [(row.bench_id, row.verdict) for row in marked] == [
+        ("encode/64", "placement"),
+        ("encode/8", "placement"),
+    ]
+    assert mod.fmt_count(marked[0]) == (
+        " The count is level: 177,570,058 instructions on the base and 177,619,210 on the pull "
+        "request over a batch of 8,192 iterations (+0.028%, 6.0 instructions an iteration more), "
+        f"the same in two counts of each, within {LEVEL}. {NOT_WORK}"
+    )
+    assert "(+0.043%, 2.0 instructions an iteration more)" in mod.fmt_count(marked[1])
+    text = mod.markdown(res, marked)
+    assert "0 failed" in text and "FAIL" not in text
+    assert (
+        "2 placement (beyond the threshold within twice of it: on the same instruction count "
+        "with the measured function moved, or for an id that times a whole pass on a level "
+        "count; not failed)."
+    ) in text
+    assert (
+        "An id that times a whole pass (`encode/64`, `encode/8`) is a placement on a level "
+        "count instead: its two counts within 0.5% of each other, each executable's own two "
+        "the same, and the change within twice its threshold."
+    ) in text
+    # The mark is the gate file's: the same results under an entry without it fail as before.
+    plain = mod.compare(res, gates_of(mod, tmp_path, COUNT_TOML))
+    assert [row.verdict for row in plain] == ["regression", "regression"]
+    assert mod.fmt_count(plain[0]).startswith(" The count moved too: 177,570,058 instructions")
+    assert "whole pass" not in mod.markdown(res, plain)
+
+
+def whole_row(mod, tmp_path, count, pr_runs=(115, 116, 117)):
+    """The `encode/a` row of saved results under the marked gate file, with its count."""
+    res = results({"encode/a": [100, 101, 102]}, {"encode/a": list(pr_runs)})
+    res["count"] = {"encode/a": count}
+    row = mod.compare(res, gates_of(mod, tmp_path, WHOLE_TOML))[0]
+    return row.verdict, mod.fmt_count(row)
+
+
+def test_a_whole_pass_count_that_moved_beyond_the_level_keeps_the_failure(mod, tmp_path):
+    verdict, said = whole_row(mod, tmp_path, counted_twice(400_000, 412_000))
+    assert verdict == "regression"
+    assert said == (
+        " The count moved too: 400,000 instructions on the base and 412,000 on the pull request "
+        "over a batch of 4 iterations (+3.000%, 3,000.0 instructions an iteration more), the "
+        f"same in two counts of each, beyond {LEVEL}."
+    )
+
+
+def test_the_level_ends_at_half_a_percent_of_the_base_count(mod, tmp_path):
+    assert mod.LEVEL_COUNT == 0.005
+    for pr, verdict in [
+        (402_000, "placement"),
+        (402_004, "regression"),
+        (398_000, "placement"),
+        (397_996, "regression"),
+    ]:
+        assert whole_row(mod, tmp_path, counted_twice(400_000, pr))[0] == verdict, pr
+
+
+def test_a_level_count_is_two_counts_of_each_executable_that_agree(mod, tmp_path):
+    once = counted_twice(400_000, 400_024)
+    del once["pr"]["again"]
+    verdict, said = whole_row(mod, tmp_path, once)
+    assert verdict == "regression"
+    assert said.endswith(
+        "(+0.006%, 6.0 instructions an iteration more). A level count is two counts of each "
+        "executable that agree, and a second one was not read: the failure stands."
+    )
+    unsteady = counted_twice(400_000, 400_024)
+    unsteady["pr"]["again"] = doubling(400_040, 2)
+    verdict, said = whole_row(mod, tmp_path, unsteady)
+    assert verdict == "regression"
+    assert "it is not steady on one executable alone" in said and "level" not in said
+
+
+def test_two_counts_that_differ_are_decided_at_a_batch_all_four_counts_ran(mod, tmp_path):
+    # A second count that ended one batch early: the row is decided one batch earlier, where
+    # every count ran, and its line names that batch.
+    short = counted_twice(400_000, 400_024)
+    short["pr"]["again"] = doubling(400_024, 2)[:2]
+    verdict, said = whole_row(mod, tmp_path, short)
+    assert verdict == "placement"
+    assert (
+        "200,000 instructions on the base and 200,012 on the pull request over a batch of 2 "
+        "iterations (+0.006%, 6.0 instructions an iteration more), the same in two counts of each"
+    ) in said
+    # The base's second count one batch short bounds the row the same way.
+    mirror = counted_twice(400_000, 400_024)
+    mirror["base"]["again"] = doubling(400_000, 2)[:2]
+    verdict, said = whole_row(mod, tmp_path, mirror)
+    assert verdict == "placement" and "over a batch of 2 iterations" in said
+    # The batch that decides is the last that differs, not the last every count ran: four
+    # counts 1 % apart at the second batch and the same at the third keep the failure.
+    early = counted_twice(400_000, 400_000)
+    for key in ("batches", "again"):
+        early["pr"][key][1] = 202_000
+    verdict, said = whole_row(mod, tmp_path, early)
+    assert verdict == "regression" and "over a batch of 2 iterations (+1.000%" in said
+    # A second count of its first batch alone leaves no batch all four ran: the time decides.
+    alone = counted_twice(400_000, 400_024)
+    for side in ("base", "pr"):
+        alone[side]["again"] = alone[side]["again"][:1]
+    verdict, said = whole_row(mod, tmp_path, alone)
+    assert verdict == "regression"
+    assert said == (
+        " The count was not read (a second count ended before the batches that differ): the "
+        "time alone decides."
+    )
+    # First counts of two batches say the same: one ran past the first, and no second count.
+    two = counted_twice(400_000, 400_024, last=1)
+    for side in ("base", "pr"):
+        two[side]["again"] = two[side]["again"][:1]
+    assert whole_row(mod, tmp_path, two) == ("regression", said)
+
+
+def test_a_batch_counted_once_grants_no_level_count_and_refuses_one(mod, tmp_path):
+    def read_once(pr_last, short="pr"):
+        """Four counts 12 instructions apart at the last batch all of them ran, a level count,
+        and the pull request's `pr_last` at the batch the `short` side's second count left."""
+        count = counted_twice(400_000, 400_024)
+        for key in ("batches", "again"):
+            count["pr"][key][2] = pr_last
+        count[short]["again"].pop()
+        return whole_row(mod, tmp_path, count)
+
+    # Within the level, the batch all four ran decides as it did.
+    for pr_last in (400_024, 402_000, 398_000):
+        verdict, said = read_once(pr_last)
+        assert verdict == "placement" and "over a batch of 2 iterations (+0.006%" in said, pr_last
+    # Beyond it the placement is refused, whichever second count ended early.
+    for pr_last in (402_004, 397_996):
+        assert read_once(pr_last)[0] == "regression", pr_last
+        assert read_once(pr_last, short="base")[0] == "regression", pr_last
+    verdict, said = read_once(404_000)
+    assert verdict == "regression"
+    assert said == (
+        " The count is level where all four counts ran: 200,000 instructions on the base and "
+        "200,012 on the pull request over a batch of 2 iterations (+0.006%, 6.0 instructions an "
+        f"iteration more), the same in two counts of each, within {LEVEL}. Past it the first "
+        "counts read 400,000 and 404,000 over a batch of 4 iterations (+1.000%), beyond the "
+        "level, and a second count did not run that batch: the failure stands."
+    )
+    # Work that grows with the iterations, +0.2, +0.4 and +0.8 % of a batch: the last batch
+    # fails it with the second counts whole, and refuses the placement with one a batch short.
+    grown = counted_twice(800_000, 800_000, last=3)
+    for key in ("batches", "again"):
+        grown["pr"][key] = [100_100, 200_400, 401_600, 806_400]
+    assert whole_row(mod, tmp_path, grown)[0] == "regression"
+    grown["pr"]["again"] = grown["pr"]["again"][:3]
+    verdict, said = whole_row(mod, tmp_path, grown)
+    assert verdict == "regression" and "over a batch of 8 iterations (+0.800%)" in said
+    # The batch read is the last of the first counts that differs, so a row reads the same
+    # whether a second count ran it or not: 1 % apart at the third batch, and beyond the level,
+    # within it or the same at the fourth.
+    for fourth, verdict in [
+        (816_000, "regression"),
+        (800_800, "placement"),
+        (800_000, "regression"),
+    ]:
+        grown["pr"]["batches"][2:] = [404_000, fourth]
+        grown["pr"]["again"] = [100_100, 200_400]
+        short = whole_row(mod, tmp_path, grown)
+        grown["pr"]["again"] = list(grown["pr"]["batches"])
+        assert short[0] == whole_row(mod, tmp_path, grown)[0] == verdict, fourth
+    # A batch one first count alone ran has no pair, and nothing is read there.
+    longer = counted_twice(400_000, 400_024)
+    longer["base"]["batches"].append(900_000)
+    assert whole_row(mod, tmp_path, longer)[0] == "placement"
+
+
+def test_a_whole_pass_id_on_the_same_count_asks_no_moved_function(mod, tmp_path):
+    same = {"base": {"batches": [9, 20, 40]}, "pr": {"batches": [7, 20, 40]}}
+    verdict, said = whole_row(mod, tmp_path, same)
+    assert verdict == "placement"
+    assert said == (
+        " The two executables run it in the same instruction count in every batch after the "
+        "first, 40 over the 4 iterations of the last (10.0 an iteration): the id times a whole "
+        "pass, and the time is where the pass's code sits in the bench executable, not work "
+        "the pull request adds."
+    )
+    res = results({"encode/a": [100, 101, 102]}, {"encode/a": [115, 116, 117]})
+    res["count"] = {"encode/a": same}
+    plain = mod.compare(res, gates_of(mod, tmp_path, COUNT_TOML))[0]
+    assert plain.verdict == "regression"
+    assert "names no one function with a place on both sides" in mod.fmt_count(plain)
+
+
+def test_a_level_count_does_not_lift_the_ceiling(mod, tmp_path, monkeypatch):
+    # Saved results can hold a count for an id beyond twice its threshold: the failure stands.
+    verdict, said = whole_row(mod, tmp_path, counted_twice(400_000, 400_024), pr_runs=OVER)
+    assert verdict == "regression"
+    assert said.endswith(
+        f"the same in two counts of each, within {LEVEL}. A placement excuses a change up to "
+        "2 times the threshold, 20.0%: the failure stands."
+    )
+    same = {"base": {"batches": [9, 20, 40]}, "pr": {"batches": [7, 20, 40]}}
+    verdict, said = whole_row(mod, tmp_path, same, pr_runs=OVER)
+    assert verdict == "regression"
+    assert said.endswith(
+        "(10.0 an iteration). A placement excuses a change up to 2 times the "
+        "threshold, 20.0%: the failure stands."
+    )
+    # A run counts such an id, marked or not, and measures it again on its level count: the
+    # ceiling stands for the placement, and the second measurement decides.
+    counts = {"base": {"encode/a": [9, 20, 40]}, "head": {"encode/a": [7, 20, 40]}}
+    rc, out, _ = count_run(
+        mod, tmp_path, monkeypatch, counts, gate_text=WHOLE_TOML, name="over", slow=OVER
+    )
+    assert rc == 1
+    assert (
+        "20.0%: the second measurement decides. Measured again from a fresh copy of each "
+        "executable: base runs [101, 101, 101] ns, pull request runs [133, 133, 133] ns "
+        "(+31.7%): the failure repeats."
+    ) in (out / "gate.md").read_text()
+
+
+def test_a_run_places_a_marked_id_on_a_level_count_and_fails_one_that_moved(
+    mod, tmp_path, monkeypatch
+):
+    level = {"base": {"encode/a": [5414, 8268, 16270]}, "head": {"encode/a": [5414, 8270, 16274]}}
+    rc, out, calls = count_run(mod, tmp_path, monkeypatch, level, gate_text=WHOLE_TOML)
+    assert rc == 0
+    # two counts that differ are each taken once more, and the level is read on both
+    assert calls.read_text().splitlines() == ["base encode/a", "head encode/a"] * 2
+    text = (out / "gate.md").read_text()
+    assert "1 placement" in text and "0 failed" in text
+    assert (
+        "The count is level: 16,270 instructions on the base and 16,274 on the pull request "
+        "over a batch of 4 iterations (+0.025%, 1.0 instructions an iteration more), the same "
+        f"in two counts of each, within {LEVEL}. {NOT_WORK}"
+    ) in text
+    moved = {"base": {"encode/a": [5414, 8268, 16270]}, "head": {"encode/a": [5414, 8468, 16670]}}
+    rc, out, _ = count_run(mod, tmp_path, monkeypatch, moved, gate_text=WHOLE_TOML, name="moved")
+    assert rc == 1
+    text = (out / "gate.md").read_text()
+    assert "FAIL regression" in text and "1 failed" in text and "1 placement" not in text
+    assert f"the same in two counts of each, beyond {LEVEL}." in text
+
+
+def test_the_repository_gate_files_mark_the_rows_that_time_a_whole_decision(mod):
+    root = Path(__file__).resolve().parents[2] / ".github" / "bench-gates"
+    marked = {
+        "grand-central-engine.toml": {
+            "engine/decide/cache_aware/8": True,
+            "engine/decide/least_load_credited/8": True,
+            "engine/decide/cache_aware/512": True,
+            "engine/decide/passthrough/8": True,
+            "engine/decide/manual_keyed_miss/8": True,
+            "engine/decide/manual_keyed_hit/8": False,
+            "engine/decide/passthrough/64": False,
+            "engine/decide/power_of_two/512": False,
+            "engine/decide/random/64": False,
+            "engine/decide/round_robin/512": False,
+            "engine/decide/passthrough/512": False,
+            "engine/decide/power_of_two/64": False,
+            "engine/decide/random/512": False,
+            "engine/decide/round_robin/64": False,
+            "engine/view_build/64": False,
+            "engine/spec/parse_validate": False,
+        },
+        "grand-central-engine-affinity.toml": {
+            "policy_affinity/decide/cache_aware/8": True,
+            "policy_affinity/decide/cache_aware/512": True,
+            "policy_affinity/view_build/64": False,
+        },
+        "grand-central-engine-prefix-hash.toml": {
+            "engine/prefix_hash/owner/512": True,
+            "engine/prefix_hash/levels_owner/512": True,
+            "engine/prefix_hash/levels_owner/64": True,
+            "engine/prefix_hash/passed_over/8": True,
+            "engine/prefix_hash/levels_passed_over/8": True,
+        },
+    }
+    for name, ids in marked.items():
+        gates = mod.load_gates(root / name)
+        for bench_id, whole in ids.items():
+            assert gates.threshold_for(bench_id).whole_pass is whole, f"{name}: {bench_id}"
+    # The thresholds of the marked ids are the ones they had.
+    engine = mod.load_gates(root / "grand-central-engine.toml")
+    assert engine.threshold_for("engine/decide/least_load_credited/8").threshold == 0.15
+    assert engine.threshold_for("engine/decide/cache_aware/8").threshold == 0.10
+    assert engine.threshold_for("engine/decide/random/64").threshold == 0.10
+    prefix = mod.load_gates(root / "grand-central-engine-prefix-hash.toml")
+    # The 512-row ids read above 5 % on the hosted runner and take 15 %.
+    for path in ("owner", "passed_over", "levels_owner", "levels_passed_over"):
+        assert prefix.threshold_for(f"engine/prefix_hash/{path}/512").threshold == 0.15, path
+    for bench_id in ("owner/64", "passed_over/64", "levels_owner/64", "passed_over/8"):
+        assert prefix.threshold_for(f"engine/prefix_hash/{bench_id}").threshold == 0.10, bench_id
+    for name in ("grand-central-engine-power-of-two.toml", "policy-store.toml"):
+        assert not any(gate.whole_pass for gate in mod.load_gates(root / name).gates), name
+
+
+# ---------------------------------------------------------------- measured again
+
+# Four jobs failed by time alone on 2026-11-18 and passed when run again: ids of 110 to 270 ns
+# that no line of their pull requests reaches, the same instruction count on both executables
+# at the same address, the re-measured round agreeing. Per id: the base's runs, the pull
+# request's, the re-measured round and the count of the last batch.
+TIME_ONLY = {
+    "engine/decide/random/512": (
+        ([130.705, 130.803, 131.189], [152.681, 153.359, 151.732]),
+        (130.953, 158.896),
+        154_134_765,
+    ),
+    "engine/decide/round_robin/512": (
+        ([240.053, 245.549, 241.447], [273.386, 272.947, 273.457]),
+        (244.616, 274.436),
+        177_145_736,
+    ),
+    "engine/power_of_two/least_requests/8": (
+        ([111.903, 105.382, 107.504], [119.716, 120.697, 119.123]),
+        (107.17, 121.202),
+        303_081_870,
+    ),
+    "engine/decide/random/64": (
+        ([131.147, 129.616, 134.482], [152.831, 154.061, 147.547]),
+        (132.948, 146.643),
+        153_733_589,
+    ),
+}
+
+
+def time_only(mod, bench_id, second=None):
+    runs, recheck, count = TIME_ONLY[bench_id]
+    side = {"batches": [count // 4 + 9, count // 2, count], "unit": "decide", "address": 0x3E5FC0}
+    counts = {"base": dict(side), "pr": dict(side)}
+    gate = mod.Gate("^engine/", 0.10)
+    row = mod.Row(bench_id, *runs, gate, rechecks=[recheck], counts=counts, second=second)
+    row.verdict = mod.judge(row)
+    return row
+
+
+def test_four_jobs_red_by_time_on_the_same_count_ask_for_a_second_measurement(mod):
+    for bench_id in TIME_ONLY:
+        row = time_only(mod, bench_id)
+        # The same count at the same address places nothing, and reads level.
+        assert row.same_count and row.moved is False and not row.placed
+        assert row.reads_level and row.repeated is None
+        # Not measured again, the first measurement decides.
+        assert row.verdict == "regression"
+
+
+def test_a_second_measurement_decides_an_id_on_a_level_count(mod):
+    bench_id = "engine/power_of_two/least_requests/8"
+    # The runs of the job's second attempt: +4.7 %, within the threshold.
+    again = {"base": [150.575, 151.854, 150.691], "pr": [157.623, 157.849, 166.08]}
+    row = time_only(mod, bench_id, again)
+    assert row.repeated is False and row.verdict == "not repeated" and not row.fails
+    # Beyond the threshold with the runs overlapping is not the failure a second time.
+    row = time_only(mod, bench_id, {"base": [100, 100, 120], "pr": [118, 119, 121]})
+    assert row.repeated is False and row.verdict == "not repeated"
+    # Beyond it with every pull-request run worse than every base run: it repeats.
+    row = time_only(mod, bench_id, {"base": [107, 108, 109], "pr": [120, 121, 122]})
+    assert row.repeated is True and row.verdict == "regression" and row.fails
+
+
+def test_a_count_unsteady_on_one_executable_alone_reads_level_within_the_level(mod):
+    # One job's four counts of a failing id: the base's first read 0.023 % over the other three.
+    first, rest = [44_198_696, 88_397_128, 176_793_992], [44_188_328, 88_376_392, 176_752_520]
+    counts = {"base": {"batches": first, "again": rest}, "pr": {"batches": rest, "again": rest}}
+    runs = [240.542, 237.072, 245.485], [271.799, 271.623, 265.3]
+    gate = mod.Gate("^engine/", 0.10)
+    row = mod.Row("engine/decide/round_robin/512", *runs, gate, counts=counts)
+    assert row.counted.state == "unsteady" and not row.level_count and row.reads_level
+    # Further apart than the level, it tells nothing and asks for nothing.
+    counts["base"]["batches"] = [44_198_696, 88_397_128, 178_000_000]
+    assert row.counted.state == "unsteady" and not row.reads_level
+
+
+def test_a_count_that_moved_beyond_the_level_is_not_measured_again(mod, tmp_path, monkeypatch):
+    counts = {"base": {"encode/a": [5, 10, 2000]}, "head": {"encode/a": [5, 10, 2100]}}
+    rc, out, _ = count_run(mod, tmp_path, monkeypatch, counts)
+    assert rc == 1 and "second" not in json.loads((out / "results.json").read_text())
+    assert "Measured again" not in (out / "gate.md").read_text()
+
+
+def test_a_run_measures_an_id_again_from_fresh_copies_and_passes_one_that_does_not_repeat(
+    mod, tmp_path, monkeypatch
+):
+    same = {"encode/a": [5414, 8268, 16270], "address": 0x3BE0C0}
+    counts = {"base": dict(same), "head": dict(same)}
+    # The pull request's runs: four over the threshold (the rounds and the re-measured one),
+    # one the count's directory stands for, and the second measurement's three, level.
+    rc, out, _ = count_run(mod, tmp_path, monkeypatch, counts, slow=(*SLOW, 0, 101, 102, 100))
+    assert rc == 0
+    saved = json.loads((out / "results.json").read_text())
+    second = saved["second"]
+    assert second["ids"] == ["encode/a"] and "skipped" not in second
+    assert [run["encode/a"] for run in second["pr"]["runs"]] == [101, 102, 100]
+    assert second["order"] == ["base-1", "pr-1", "pr-2", "base-2", "base-3", "pr-3"]
+    # The first measurement stands as it was read, and no copy is left behind.
+    assert len(saved["pr"]["runs"]) == 4
+    assert not (out / "head" / "second").exists() and not (out / "head" / "bench").exists()
+    assert f"+ {out / 'head' / 'second'} --bench" in (out / "head" / "second-1.log").read_text()
+    text = (out / "gate.md").read_text()
+    assert "### Benchmark gate: PASS" in text and "| not repeated |" in text
+    assert "Measured again before the verdict, 3 more run(s) per side from a fresh copy" in text
+    assert " 1 not repeated (" in text and "0 failed" in text
+    assert "pull request runs [101, 102, 100] ns (+0.0%): it does not repeat." in text
+    # Saved, the results read the same.
+    gate_file = str(tmp_path / "gates.toml")
+    assert mod.main(["compare", "--gates", gate_file, str(out / "results.json")]) == 0
+
+
+def test_a_second_measurement_starts_only_with_room_for_all_its_runs(mod, tmp_path, monkeypatch):
+    # A clock that moves a second at each read: a run takes one, the second measurement's six
+    # runs ask for six, and the count ends three before the run's budget does.
+    clock = [0.0]
+
+    def monotonic():
+        clock[0] += 1.0
+        return clock[0]
+
+    def count_ids(ids, copies, out, cwd, gates, extra_args, cpu, deadline):
+        clock[0] = deadline - 4.0
+        side = {"batches": [9, 20, 40], "unit": "decide", "address": 0x5000}
+        return {bench_id: {"base": dict(side), "pr": dict(side)} for bench_id in ids}
+
+    stand_in = types.SimpleNamespace(monotonic=monotonic, sleep=lambda seconds: None)
+    monkeypatch.setattr(mod, "time", stand_in)
+    monkeypatch.setattr(mod, "count_ids", count_ids)
+    rc, out, _ = count_run(mod, tmp_path, monkeypatch, {})
+    assert rc == 1
+    saved = json.loads((out / "results.json").read_text())
+    assert saved["second"]["skipped"] == "budget" and saved["second"]["base"]["runs"] == []
+    assert not (out / "head" / "second-1").exists()
+    text = (out / "gate.md").read_text()
+    assert "Not measured again, `encode/a`: the run's budget left no room" in text
+    assert "and the failure stands." in text and "FAIL regression" in text
+    # With room for the six runs it is taken.
+    clock[0] = 0.0
+    monkeypatch.setattr(
+        mod, "count_ids", lambda ids, *rest: count_ids(ids, *rest[:-1], rest[-1] - 96.0)
+    )
+    rc, out, _ = count_run(mod, tmp_path, monkeypatch, {}, name="room")
+    saved = json.loads((out / "results.json").read_text())
+    assert rc == 1 and len(saved["second"]["pr"]["runs"]) == 3
+
+
+def counted_row(mod, counts, whole=False):
+    """A failing row on which each executable counted what `counts` gives it."""
+    gate = mod.Gate("^encode/", 0.10, whole_pass=whole)
+    return mod.Row("encode/a", [100, 101, 102], [115, 116, 117], gate, counts=counts)
+
+
+def level_row(mod, base, pr, whole=False):
+    """A failing row whose count read `base` and `pr`: for each executable, the last batch of
+    its first count and of its second."""
+
+    def side(first, again):
+        return {"batches": [5, 10, first], "again": [5, 10, again]}
+
+    return counted_row(mod, {"base": side(*base), "pr": side(*pr)}, whole)
+
+
+def test_a_count_reads_level_where_every_count_is_within_the_level(mod):
+    # Not steady on the base alone, 0.02 % apart, the pull request's two counts the same.
+    assert level_row(mod, (100_020, 100_000), (100_000, 100_000)).reads_level
+    # Not steady on both, each inside the level.
+    assert level_row(mod, (100_020, 100_000), (100_010, 100_000)).reads_level
+    # The pull request's own two counts 10 % apart beside a base that is not steady either:
+    # the base's drift says nothing of them. The mirrored shape reads the same.
+    assert not level_row(mod, (100_020, 100_000), (100_000, 110_000)).reads_level
+    assert not level_row(mod, (100_000, 110_000), (100_020, 100_000)).reads_level
+    # The two executables further apart than the level.
+    assert not level_row(mod, (100_020, 100_000), (101_000, 101_000)).reads_level
+    # An executable counted once has no second count to be inside the level.
+    once = level_row(mod, (100_020, 100_000), (100_000, 100_000))
+    del once.counts["pr"]["again"]
+    assert not once.reads_level
+    # Each neighbour inside the level and the two second counts 1.4 % apart: every pair of the
+    # four is compared.
+    assert not level_row(mod, (100_000, 99_500), (100_400, 100_900)).reads_level
+    # A count that moved, the same twice on each executable, is the same noise in its other
+    # state: inside the level it reads level too, on an id that times a whole pass or none.
+    moved = (100_000, 100_000), (100_020, 100_020)
+    assert level_row(mod, *moved).reads_level
+    assert level_row(mod, *moved, whole=True).reads_level
+    assert not level_row(mod, (100_000, 100_000), (100_600, 100_600)).reads_level
+
+
+def test_a_count_that_ended_a_batch_early_hides_no_other_from_the_level(mod):
+    def level(base, pr):
+        """Whether a row reads level on which each executable counted the two lists given."""
+        sides = {"base": base, "pr": pr}
+        counts = {side: dict(zip(("batches", "again"), two)) for side, two in sides.items()}
+        return counted_row(mod, counts).reads_level
+
+    short = [50_000, 100_000, 200_000], [50_000, 100_000]
+    # One executable's second count ended a batch early, and the other's own two counts are
+    # 10 % apart at the batch it left: the counts that ran that batch are read there, each way.
+    far = [50_010, 100_020, 200_040], [50_010, 100_020, 220_040]
+    assert not level(short, far)
+    assert not level(far, short)
+    # The same shape 0.005 % apart at that batch reads level.
+    near = [50_010, 100_020, 200_040], [50_010, 100_020, 200_050]
+    assert level(short, near)
+    assert level(near, short)
+    # Three counts ran the batch, each neighbour inside the level and the ends 0.9 % apart: the
+    # ends are a pair that last differs there.
+    ends = [50_000, 100_010, 200_900], [50_000, 100_010, 201_800]
+    assert not level(short, ends)
+    assert not level(ends, short)
+    # The set: two counts last differ at the third batch, level there, where a third count that
+    # ran it is 5 % off and level with both at the fourth. No pair's own last batch shows it:
+    # the batch is compared on every count that ran it.
+    whole = [50_000, 100_000, 200_000, 400_000], [50_000, 100_000]
+    apart = [50_000, 100_010, 200_010, 400_000], [50_000, 100_010, 210_000, 400_001]
+    assert not level(whole, apart)
+    assert not level(apart, whole)
+    # The two second counts alone ran the fourth batch, 1.5 % apart there: every two of the four
+    # are read, over the batches the two ran.
+    seconds = [5, 10, 100_000], [5, 10, 100_000, 200_000]
+    further = [5, 10, 100_020], [5, 10, 100_020, 203_000]
+    assert not level(seconds, further)
+    assert not level(further, seconds)
+    # The first counts 1 % apart at the last batch all four ran that differs, and level at the
+    # batch after it, which one second count left: the batches all four ran are read too.
+    early = [5, 100_000, 200_000, 400_000], [5, 100_000, 200_040]
+    late = [5, 101_000, 200_000, 400_100], [5, 101_000, 200_000, 400_100]
+    assert not level(early, late)
+    assert not level(late, early)
+
+
+def test_a_second_measurement_short_of_its_runs_leaves_the_first_to_decide(mod):
+    bench_id = "engine/power_of_two/least_requests/8"
+    row = time_only(mod, bench_id, {"base": [100, 101, 102], "pr": [100, 101]})
+    assert row.measured_again is None and row.repeated is None
+    assert row.verdict == "regression"
+
+
+# ---------------------------------------------------------------- the same program
+
+
+def elf(image: bytes, build_id: bytes, unloaded: bytes) -> bytes:
+    """A 64-bit little-endian ELF file of one loadable segment (its headers, two notes and
+    `image`) with `unloaded` bytes behind it, and a section table its header names there."""
+    # A note of another kind stands first: the walk steps over it to the build id.
+    note = struct.pack("<III", 4, 16, 1) + b"GNU\x00" + bytes(16)
+    note += struct.pack("<III", 4, len(build_id), 3) + b"GNU\x00" + build_id
+    loaded = 64 + 2 * 56 + len(note) + len(image)
+    sections = (loaded + len(unloaded), 64, len(unloaded) % 7, 1)
+    header = struct.pack(
+        "<6s10xHHIQQQIHHH", b"\x7fELF\x02\x01", 3, 62, 1, 0x1000, 64, sections[0], 0, 64, 56, 2
+    )
+    header += struct.pack("<HHH", *sections[1:])
+    segments = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, loaded, loaded, 4096)
+    segments += struct.pack("<IIQQQQQQ", 4, 4, 176, 176, 0, len(note), len(note), 4)
+    return header + segments + note + image + unloaded
+
+
+def test_two_files_that_load_the_same_image_are_the_same_program(mod, tmp_path, monkeypatch):
+    # A change outside a bench's code moves its executable's build id and what no run reads.
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    base, pr = tmp_path / "base.elf", tmp_path / "pr.elf"
+    base.write_bytes(elf(b"code" * 64, b"A" * 20, b"symbols"))
+    pr.write_bytes(elf(b"code" * 64, b"B" * 20, b"other symbols, longer"))
+    assert base.read_bytes()[0x28:0x30] != pr.read_bytes()[0x28:0x30]
+    assert mod.image_of(base) == mod.image_of(pr) is not None
+    gate_file, out = tmp_path / "gates.toml", tmp_path / "out"
+    gate_file.write_text(GATE_TOML)
+    args = ["run", "--gates", str(gate_file), "--base", str(base), "--pr", str(pr)]
+    assert mod.main([*args, "--out", str(out)]) == 0
+    saved = json.loads((out / "results.json").read_text())
+    assert saved["identical"] is True and saved["base"]["runs"] == []
+    assert saved["binaries"]["base"]["image"] == saved["binaries"]["pr"]["image"]
+    assert "### Benchmark gate: PASS (the same program)" in (out / "gate.md").read_text()
+    # One byte of the image apart they are two programs.
+    pr.write_bytes(elf(b"code" * 63 + b"cade", b"A" * 20, b"symbols"))
+    assert mod.image_of(base) != mod.image_of(pr)
+    # A file that is no such ELF has no image, nor has one whose headers do not add up.
+    script = tmp_path / "bench.py"
+    script.write_text("#!/usr/bin/env python3\n")
+    assert mod.image_of(script) is None
+    base.write_bytes(elf(b"code" * 64, b"A" * 20, b"")[:200])
+    assert mod.image_of(base) is None
+
+
+def test_a_file_whose_header_no_loadable_segment_covers_has_no_image(mod, tmp_path):
+    def entered(at: int, covered: bool) -> Path:
+        """A file whose entry address is `at`, its header inside the loadable segment or not."""
+        data = bytearray(elf(b"code" * 64, b"A" * 20, b"symbols"))
+        struct.pack_into("<Q", data, 0x18, at)
+        if not covered:
+            # The segment starts behind the file header: 64 bytes on, 64 bytes fewer.
+            (size,) = struct.unpack_from("<Q", data, 64 + 32)
+            struct.pack_into("<Q", data, 64 + 8, 64)
+            struct.pack_into("<Q", data, 64 + 32, size - 64)
+        path = tmp_path / f"bench-{at:x}-{covered}"
+        path.write_bytes(bytes(data))
+        return path
+
+    # The loader maps the header with the first segment: the entry address is in the image.
+    one, other = mod.image_of(entered(0x1000, True)), mod.image_of(entered(0x2000, True))
+    assert one != other and None not in (one, other)
+    # No segment covers it: two entry addresses would read as one image, so there is none.
+    assert mod.image_of(entered(0x1000, False)) is None
+    assert mod.image_of(entered(0x2000, False)) is None
+
+
+def test_what_the_loader_reads_from_the_file_lies_inside_a_loadable_segment(mod, tmp_path):
+    def image(named: bytes, held: bool) -> str | None:
+        """The image of a file whose second program header, the interpreter's, names the two
+        notes that hold `named`, inside the loadable segment or behind its end."""
+        data = bytearray(elf(b"code" * 64, named, b"symbols"))
+        struct.pack_into("<I", data, 64 + 56, 3)
+        if not held:
+            struct.pack_into("<Q", data, 64 + 32, 64 + 2 * 56)
+        path = tmp_path / f"bench-{named[:1].decode()}-{held}"
+        path.write_bytes(bytes(data))
+        return mod.image_of(path)
+
+    # Inside the segment the path is in the image: two paths, two images.
+    one, other = image(b"A" * 20, True), image(b"B" * 20, True)
+    assert one != other and None not in (one, other)
+    # Behind the segment's end the loader still reads it, from the file: two paths would read as
+    # one image, so there is none.
+    assert image(b"A" * 20, False) is None
+    assert image(b"B" * 20, False) is None
+    # A segment that starts at the file's start holds the header only where it holds all of it.
+    data = bytearray(elf(b"code" * 64, b"A" * 20, b"symbols"))
+    # The note names no bytes here: behind so short a segment it would refuse the file itself.
+    struct.pack_into("<Q", data, 64 + 56 + 32, 0)
+    path = tmp_path / "bench-short"
+    for size, held in ((63, False), (64, True)):
+        struct.pack_into("<Q", data, 64 + 32, size)
+        path.write_bytes(bytes(data))
+        assert (mod.image_of(path) is not None) == held
+
+
+def test_a_header_no_loader_reads_from_the_file_may_pass_its_segments_end(mod, tmp_path):
+    def image(kind: int, held: bool) -> str | None:
+        """The image of a file whose second program header is of `kind` and names the two
+        notes, whole inside the loadable segment or from inside it past its end."""
+        data = bytearray(elf(b"code" * 64, b"A" * 20, b"symbols"))
+        struct.pack_into("<I", data, 64 + 56, kind)
+        if not held:
+            struct.pack_into("<Q", data, 64 + 32, 64 + 2 * 56 + 24)
+        path = tmp_path / f"bench-{kind:x}-{held}"
+        path.write_bytes(bytes(data))
+        return mod.image_of(path)
+
+    # A loader reads the interpreter's path, a note and the property note from the file: each
+    # lies whole inside the segment, or the file has no image.
+    for kind in (3, 4, 0x6474E553):
+        assert image(kind, True) is not None and image(kind, False) is None
+    # The range made read-only after relocation is read from memory alone, and a linker may
+    # round its header's file size up past the segment's end: such a file keeps its image.
+    assert image(0x6474E552, True) is not None and image(0x6474E552, False) is not None

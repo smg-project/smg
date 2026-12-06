@@ -25,12 +25,9 @@ use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, model_card::ModelCard,
 };
 use smg::{
-    config::RoutingMode,
-    middleware::TenantRequestMeta,
-    routers::RouterTrait,
-    tenant::TenantKey,
-    worker::{RuntimeType, WorkerType},
+    config::RoutingMode, middleware::TenantRequestMeta, routers::RouterTrait, tenant::TenantKey,
 };
+use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
 
 use crate::common;
 
@@ -50,11 +47,7 @@ async fn start_mock_grpc_worker() -> u16 {
     .await
 }
 
-fn worker(
-    port: u16,
-    worker_type: WorkerType,
-    context_length: Option<u32>,
-) -> Arc<dyn smg::worker::Worker> {
+fn worker(port: u16, worker_type: WorkerType, context_length: Option<u32>) -> Arc<dyn Worker> {
     let mut card = ModelCard::new(MODEL);
     if let Some(len) = context_length {
         card = card.with_context_length(len);
@@ -62,10 +55,7 @@ fn worker(
     Arc::new(grpc_worker(port, worker_type, RuntimeType::TokenSpeed, card).build())
 }
 
-async fn build_router(
-    mode: RoutingMode,
-    workers: Vec<Arc<dyn smg::worker::Worker>>,
-) -> Box<dyn RouterTrait> {
+async fn build_router(mode: RoutingMode, workers: Vec<Arc<dyn Worker>>) -> Box<dyn RouterTrait> {
     let config = grpc_router_config()
         .mode(mode)
         .random_policy()
@@ -329,7 +319,9 @@ async fn regular_over_long_chat_prompt_is_a_400() {
     }))
     .unwrap();
 
-    let response = router.route_chat(None, &tenant(), request, MODEL).await;
+    let response = router
+        .route_chat(None, &tenant(), Arc::new(request), MODEL)
+        .await;
 
     assert_context_length_rejection(response).await;
 }
@@ -430,7 +422,12 @@ async fn regular_budget_beyond_the_window_is_a_400_on_every_route() {
         }))
         .expect("a generate request");
         let answers = [
-            ("chat", router.route_chat(None, &tenant, chat, MODEL).await),
+            (
+                "chat",
+                router
+                    .route_chat(None, &tenant, Arc::new(chat), MODEL)
+                    .await,
+            ),
             (
                 "completions",
                 router
@@ -439,7 +436,9 @@ async fn regular_budget_beyond_the_window_is_a_400_on_every_route() {
             ),
             (
                 "messages",
-                router.route_messages(None, &tenant, messages, MODEL).await,
+                router
+                    .route_messages(None, &tenant, Arc::new(messages), MODEL)
+                    .await,
             ),
             (
                 "responses",

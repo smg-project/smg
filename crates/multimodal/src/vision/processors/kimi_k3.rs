@@ -20,24 +20,27 @@ use image::DynamicImage;
 use serde_json::Value;
 
 use super::moonvit::{self, MoonVitParams};
-use crate::vision::{
-    preprocessor_config::PreProcessorConfig,
-    processor::{PreprocessedEncoderInputs, VisionPreProcessor},
-    transforms::{
-        TransformError, TransparentBg, TransparentBgConfig, TransparentBgFillStage,
-        TransparentBgPattern,
+use crate::{
+    encoder_inputs::EncoderDtype,
+    vision::{
+        preprocessor_config::PreProcessorConfig,
+        processor::{PreprocessedEncoderInputs, VisionPreProcessor},
+        transforms::{
+            TransformError, TransparentBg, TransparentBgConfig, TransparentBgFillStage,
+            TransparentBgPattern,
+        },
     },
 };
 
-pub const KIMI_K3_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
-pub const KIMI_K3_STD: [f64; 3] = [0.5, 0.5, 0.5];
+pub(crate) const KIMI_K3_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
+pub(crate) const KIMI_K3_STD: [f64; 3] = [0.5, 0.5, 0.5];
 
-pub const DEFAULT_PATCH_SIZE: usize = 14;
-pub const DEFAULT_MERGE_SIZE: usize = 2;
+pub(crate) const DEFAULT_PATCH_SIZE: usize = 14;
+pub(crate) const DEFAULT_MERGE_SIZE: usize = 2;
 /// Maximum total patches before merge (`in_patch_limit`) — 4x K2.5's budget.
-pub const DEFAULT_IN_PATCH_LIMIT: usize = 65536;
+pub(crate) const DEFAULT_IN_PATCH_LIMIT: usize = 65536;
 /// Maximum patches along one spatial dimension
-pub const DEFAULT_PATCH_LIMIT_ON_ONE_SIDE: usize = 512;
+pub(crate) const DEFAULT_PATCH_LIMIT_ON_ONE_SIDE: usize = 512;
 
 /// The `transparent_bg_config` shipped with `moonshotai/Kimi-K3`, verbatim from
 /// the checkpoint's `preprocessor_config.json`. These values describe K3 only —
@@ -69,15 +72,15 @@ impl Default for KimiK3Processor {
 }
 
 impl KimiK3Processor {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             params: MoonVitParams {
                 patch_size: DEFAULT_PATCH_SIZE,
                 merge_size: DEFAULT_MERGE_SIZE,
                 in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
                 patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
-                mean: PreProcessorConfig::CLIP_MEAN,
-                std: PreProcessorConfig::CLIP_STD,
+                mean: KIMI_K3_MEAN,
+                std: KIMI_K3_STD,
             },
             transparent_bg: Some(default_transparent_bg()),
         }
@@ -89,14 +92,6 @@ impl KimiK3Processor {
             params: base.params.resolved(config),
             transparent_bg: base.resolved_transparent_bg(config),
         }
-    }
-
-    pub fn patch_size(&self) -> usize {
-        self.params.patch_size
-    }
-
-    pub fn merge_size(&self) -> usize {
-        self.params.merge_size
     }
 
     /// Overlay the model's own transparency settings, if it ships any.
@@ -151,6 +146,14 @@ impl VisionPreProcessor for KimiK3Processor {
         moonvit::preprocess(self.params, images, self.transparent_bg)
     }
 
+    fn preprocess_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        moonvit::preprocess_wire(self.params, images, self.transparent_bg, dtype)
+    }
+
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
         Ok(self
             .params
@@ -199,8 +202,8 @@ mod tests {
     #[test]
     fn test_defaults_differ_from_k25() {
         let p = KimiK3Processor::new();
-        assert_eq!(p.patch_size(), 14);
-        assert_eq!(p.merge_size(), 2);
+        assert_eq!(p.params.patch_size, 14);
+        assert_eq!(p.params.merge_size, 2);
         assert_eq!(p.params.in_patch_limit, 65536);
         assert_ne!(
             p.params.in_patch_limit, K25_LIM,
@@ -457,5 +460,35 @@ mod tests {
     fn test_empty_batch_errors() {
         let p = KimiK3Processor::new();
         assert!(p.preprocess(&[]).is_err());
+    }
+
+    /// A config that names no mean and no std is normalized by the family's
+    /// own constants, 0.5 three times each, the ones its shipped config
+    /// names; the generic constants stood in for them. The reference is the
+    /// K2.5 class of the reference library built with K3's patch limit (the
+    /// two share the stack): four values of its tensor for a seeded 70x100
+    /// image, the last one a cell of the padding. The two sides round the
+    /// last bit differently, so each is held to one part in a million.
+    #[test]
+    fn a_config_with_no_mean_and_std_normalizes_by_the_family_constants_as_the_reference() {
+        let image = crate::test_support::lcg_rgb_image(70, 100, 31);
+        let p = KimiK3Processor::from_preprocessor_config(&PreProcessorConfig::default());
+        let result = p.preprocess(&[&image]).unwrap();
+        assert_eq!(result.encoder_input.shape(), &[48, 3, 14, 14]);
+
+        let flat = result.encoder_input_flat();
+        assert_eq!(flat.len(), 28224);
+        for (index, reference) in [
+            (0, -0.976_470_6_f32),
+            (9408, 0.976_470_6),
+            (18817, 0.764_705_9),
+            (28223, -1.0),
+        ] {
+            assert!(
+                (flat[index] - reference).abs() < 1e-6,
+                "value {index}: {} against the reference's {reference}",
+                flat[index]
+            );
+        }
     }
 }

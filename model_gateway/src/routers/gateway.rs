@@ -41,10 +41,13 @@ use openai_protocol::{
     responses::ResponsesRequest,
     systemone::SystemOneRequest,
     transcription::{AudioFile, TranscriptionRequest},
+    worker::ProviderType,
     UNKNOWN_MODEL_ID,
 };
 use smg_data_connector::MemoryConfig;
 use smg_external_router::spec_for_provider;
+use smg_grand_central::engine::{LentList, Phase};
+use smg_worker::identity::basic::ConnectionMode;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -53,7 +56,12 @@ use crate::{
     middleware::TenantRequestMeta,
     policies::PolicyRegistry,
     routers::{
-        common::{body_policy::REASON_MODEL_SELECTION, header_utils::ROUTING_KEY_HINT_MAX_BYTES},
+        common::{
+            body_policy::REASON_MODEL_SELECTION,
+            header_utils::ROUTING_KEY_HINT_MAX_BYTES,
+            pair_index::PdWire,
+            snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
+        },
         error as route_error,
         factory::{router_ids, RouterId},
         grpc::regular::stages::decisions::supports_worker as supports_decisions_worker,
@@ -62,7 +70,6 @@ use crate::{
     },
     server::ServerConfig,
     tenant::storage_tenant,
-    worker::{ConnectionMode, ProviderType, RoutingPool, WorkerRegistry},
 };
 
 /// A router family the weighted selection chooses among: its router and the
@@ -355,6 +362,152 @@ impl Gateway {
         weights
     }
 
+    /// `weights`, the families' weights by their pools' sizes
+    /// ([`Self::family_weights`]), with each family that the labels of the
+    /// model's binding reach weighed by the workers they leave it, where
+    /// Grand Central places the request
+    /// ([`InProcess::labelled_count`](smg_grand_central::engine::InProcess::labelled_count)).
+    /// A regular family's pool is asked at the single phase. A pair
+    /// family's two sides are asked at the prefill's, over the lists its
+    /// route lends: a pair's decode is held to the labels of the binding
+    /// its prefill's lookup finds. The EPD family's encoders are asked at
+    /// the encode's, and are left out where the plan places no encode
+    /// request: under a pair plan the family is weighed by its pair alone.
+    /// A family weighs the sum of its sides' counts where each side of its
+    /// pair holds a worker, else nothing: its router would shed each
+    /// request under the labels' name while another family has weight.
+    /// Encoders add to the sum and take nothing from it: a family whose
+    /// encoders carry no label still serves a request with no item, which
+    /// its route holds to its pair alone.
+    ///
+    /// The plan is asked ahead of the labels
+    /// ([`InProcess::plan_places`](smg_grand_central::engine::InProcess::plan_places)):
+    /// a kind of family, regular or pair, none of whose requests a binding
+    /// places weighs nothing, since its route would decline each one. A
+    /// regular family's request is a single one, a pair family's a pair. It
+    /// is asked where both kinds have weight: in a fleet of one kind every
+    /// family is placed, or none is. Where no binding places the model the
+    /// sizes stand. Where a request's facts choose among the model's
+    /// bindings, a kind weighs nothing where none of them places its
+    /// request: the draw is handed the model alone.
+    ///
+    /// The draw states what a router's placement states: the model's own
+    /// name behind an alias. The count is the engine's: the gateway keeps
+    /// no rule of what carries a label. A family's shadow stands as the
+    /// pools' sizes judged it ([`Self::family_weights`]): a family that
+    /// stands aside is asked nothing.
+    ///
+    /// The weights stand as they were:
+    ///
+    /// - With no engine, and for a request that names no model.
+    /// - Where fewer than two families have weight: the draw has one
+    ///   answer, and nothing is asked.
+    /// - For a kind of family, regular or pair, that hears no count at its
+    ///   first phase: the labelled binding places no request of that kind,
+    ///   the model's binding lists no label, or no one binding takes the
+    ///   model's every request (the call's own page lists each case). The
+    ///   kind is asked no more: under a document that binds no label that
+    ///   is one read of a flag a kind.
+    /// - Where the labels leave no family a weight: the weights the plan
+    ///   left stand, and the drawn family's router sheds the request under
+    ///   the labels' name. With every weight at zero the default router
+    ///   would answer in its place.
+    ///
+    /// A kind that a second binding places with no label keeps its pools'
+    /// sizes beside the labelled one, and takes the model's every request
+    /// where the labelled families hold no labelled worker.
+    fn by_labelled_workers(
+        &self,
+        model: Option<&str>,
+        snapshot: &ModelWorkerSnapshot,
+        weights: [usize; ROUTER_FAMILIES.len()],
+    ) -> [usize; ROUTER_FAMILIES.len()] {
+        let engine = self
+            .policies
+            .as_ref()
+            .and_then(|policies| policies.engine());
+        let (Some(engine), Some(model)) = (engine, model) else {
+            return weights;
+        };
+        if weights.iter().filter(|weight| **weight > 0).count() < 2 {
+            return weights;
+        }
+        let canonical = self.worker_registry.resolve_model_alias(model);
+        let model = canonical.as_deref().unwrap_or(model);
+        // The plan ahead of the labels. A kind of family, regular or pair,
+        // none of whose requests a binding places weighs nothing. Asked
+        // where both kinds have weight.
+        let kind_of = |family: &RouterFamily| usize::from(family.pools.len() > 1);
+        let weighs = |kind: usize| {
+            let mut families = ROUTER_FAMILIES.iter().zip(&weights);
+            families.any(|(family, weight)| *weight > 0 && kind_of(family) == kind)
+        };
+        let mut placed = weights;
+        if weighs(0) && weighs(1) {
+            let asked = [Phase::Single, Phase::Prefill];
+            let unplaced = asked.map(|phase| !engine.plan_places(model, phase));
+            for (weight, family) in placed.iter_mut().zip(&ROUTER_FAMILIES) {
+                if unplaced[kind_of(family)] {
+                    *weight = 0;
+                }
+            }
+            // No binding places the model: the sizes stand.
+            if placed.iter().all(|weight| *weight == 0) {
+                placed = weights;
+            }
+        }
+        let count = |phase: Phase, list: LentList<'_>| engine.labelled_count(model, phase, list);
+        // A family's weight by its sides. `None` where its kind's first
+        // phase hears nothing: the single phase, or a pair's prefill.
+        let of_sides = |pools: &[RoutingPool]| {
+            if let [pool] = *pools {
+                return count(Phase::Single, snapshot.lent(pool));
+            }
+            let http = pools.contains(&RoutingPool::HttpPrefill);
+            let wire = if http { PdWire::Http } else { PdWire::Grpc };
+            // The engine is the policies' own: they are there.
+            let pairing = self.policies.as_ref()?.pd_pairing_mode();
+            let pairs = snapshot.pd_pairs(wire, pairing);
+            let ([prefills, decodes], _) = pairs.lent();
+            // A pair's two sides are held to the labels of the binding its
+            // prefill's lookup finds.
+            let prefill = count(Phase::Prefill, prefills)?;
+            let decode = count(Phase::Prefill, decodes)?;
+            // Encoders are a side where the plan places the encode phase.
+            // They add to the weight and never empty it: a request with no
+            // item is held to its pair alone.
+            let encode = if pools.contains(&RoutingPool::GrpcEncode) {
+                count(Phase::Encode, snapshot.lent(RoutingPool::GrpcEncode))
+            } else {
+                None
+            };
+            let held = prefill > 0 && decode > 0;
+            Some(if held {
+                prefill + decode + encode.unwrap_or(0)
+            } else {
+                0
+            })
+        };
+        let mut labelled = placed;
+        // A kind of family that hears no count keeps its weight, and is
+        // asked no more.
+        let mut unheard = [false; 2];
+        for (weight, family) in labelled.iter_mut().zip(&ROUTER_FAMILIES) {
+            let kind = kind_of(family);
+            if *weight == 0 || unheard[kind] {
+                continue;
+            }
+            let asked = of_sides(family.pools);
+            unheard[kind] = asked.is_none();
+            *weight = asked.unwrap_or(*weight);
+        }
+        if labelled.iter().all(|weight| *weight == 0) {
+            placed
+        } else {
+            labelled
+        }
+    }
+
     /// One router drawn with probability proportional to its family's
     /// weight, `weights` in [`ROUTER_FAMILIES`] order ([`Self::family_weights`]
     /// for the model-serving draw; other routes weigh the families their own
@@ -409,7 +562,11 @@ impl Gateway {
     /// the wire the family selects over, which is how a worker on a transport
     /// the family cannot use (ZMQ prefill or decode) no longer counts; a
     /// family with one pool missing takes the request only when no family
-    /// has weight (see [`Self::incomplete_disaggregated_router`]).
+    /// has weight (see [`Self::incomplete_disaggregated_router`]). Under a
+    /// binding that lists labels a family that the binding places is
+    /// weighted by the workers that carry them, and a family none of whose
+    /// requests a binding places takes none
+    /// ([`Self::by_labelled_workers`]).
     fn select_router_for_model(&self, model_id: Option<&str>) -> Option<Arc<dyn RouterTrait>> {
         let snapshot = self
             .worker_registry
@@ -421,6 +578,7 @@ impl Gateway {
         }
         let size = |pool: RoutingPool| snapshot.pool(pool).len();
         let weights = self.family_weights(size);
+        let weights = self.by_labelled_workers(model_id, &snapshot, weights);
         self.pick_router_by_weights(&weights).or_else(|| {
             self.incomplete_disaggregated_router(
                 size(RoutingPool::GrpcEncode),
@@ -620,9 +778,7 @@ impl Gateway {
 
     /// The router of a Messages request: in IGW mode an empty message (a
     /// `max_tokens` of 0) may go to a router that answers it without an
-    /// engine. Takes the request's `max_tokens`, not the request: a local
-    /// that was borrowed keeps its slot in the route's task across the awaits
-    /// that follow, a second copy of the request per plain request.
+    /// engine. Takes the request's `max_tokens`, the one field it reads.
     fn select_messages_router(
         &self,
         max_tokens: u32,
@@ -682,12 +838,14 @@ impl Gateway {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CreateMessageRequest,
+        body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
+        // The resolver rebuilds a continued turn, so it takes the request
+        // out of the pointer; the resolved request goes on behind a new one.
         let (body, turn) = match self
             .threads
-            .resolve(body, storage_tenant(tenant_meta))
+            .resolve(Arc::unwrap_or_clone(body), storage_tenant(tenant_meta))
             .await
         {
             Ok(resolved) => resolved,
@@ -698,7 +856,7 @@ impl Gateway {
         let response = match self.select_messages_router(body.max_tokens, model_id) {
             Some(router) => {
                 router
-                    .route_messages(headers, tenant_meta, body, model_id)
+                    .route_messages(headers, tenant_meta, Arc::new(body), model_id)
                     .await
             }
             None => no_router(),
@@ -794,13 +952,16 @@ impl RouterTrait for Gateway {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        mut body: ChatCompletionRequest,
+        mut body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
+        // The handler's `Arc` is the only handle at this point, so this
+        // borrows the request in place.
+        let request = Arc::make_mut(&mut body);
         let lora_model = match lora::normalize_model(
             &self.worker_registry,
-            &mut body.model,
-            &mut body.lora_path,
+            &mut request.model,
+            &mut request.lora_path,
         ) {
             Ok(model) => model,
             Err(response) => return response,
@@ -856,20 +1017,13 @@ impl RouterTrait for Gateway {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CreateMessageRequest,
+        body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
         // A thread turn runs as its own boxed future: its locals (the chain
         // walk, the rebuild, the answer read back) would otherwise size every
-        // plain request's task. The request is read by value and moved, never
-        // borrowed, before the awaits: a borrowed local keeps a second copy of
-        // the request in every plain request's task (`is_some()` borrows it;
-        // the `matches!` reads the discriminant in place).
-        #[expect(
-            clippy::redundant_pattern_matching,
-            reason = "is_some() borrows the request; a borrowed local keeps its slot in the task"
-        )]
-        if matches!(body.thread, Some(_)) {
+        // plain request's task, which holds the request's pointer alone.
+        if body.thread.is_some() {
             return Box::pin(self.route_messages_thread(headers, tenant_meta, body, model_id))
                 .await;
         }
@@ -1151,6 +1305,7 @@ impl RouterTrait for Gateway {
     async fn route_realtime_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeSessionCreateRequest,
     ) -> Response {
         let miss = || {
@@ -1161,7 +1316,7 @@ impl RouterTrait for Gateway {
         };
         let model = body.model.as_deref();
         self.dispatch(model, miss, |router| async move {
-            router.route_realtime_session(headers, body).await
+            router.route_realtime_session(headers, caller, body).await
         })
         .await
     }
@@ -1169,6 +1324,7 @@ impl RouterTrait for Gateway {
     async fn route_realtime_client_secret(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeClientSecretCreateRequest,
     ) -> Response {
         let miss = || {
@@ -1179,7 +1335,9 @@ impl RouterTrait for Gateway {
         };
         let model = body.session.model.as_deref();
         self.dispatch(model, miss, |router| async move {
-            router.route_realtime_client_secret(headers, body).await
+            router
+                .route_realtime_client_secret(headers, caller, body)
+                .await
         })
         .await
     }
@@ -1187,6 +1345,7 @@ impl RouterTrait for Gateway {
     async fn route_realtime_transcription_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeTranscriptionSessionCreateRequest,
     ) -> Response {
         let miss = || {
@@ -1198,7 +1357,7 @@ impl RouterTrait for Gateway {
         let model = body.model.as_deref();
         self.dispatch(model, miss, |router| async move {
             router
-                .route_realtime_transcription_session(headers, body)
+                .route_realtime_transcription_session(headers, caller, body)
                 .await
         })
         .await
@@ -1246,20 +1405,28 @@ impl std::fmt::Debug for Gateway {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/routers/gateway/labelled_draw.rs"]
+mod labelled_draw;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
     use async_trait::async_trait;
     use axum::{http::StatusCode, response::IntoResponse};
     use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
+    use smg_worker::{
+        health::circuit_breaker::CircuitBreakerConfig,
+        identity::basic::{RuntimeType, WorkerType},
+    };
 
     use super::*;
     use crate::{
         config::types::{PolicyConfig, RoutingKeyOverrideConfig},
         middleware::{RouteRequestMeta, TenantKey},
-        routers::{factory::router_ids, tests::error_shape},
-        worker::{
-            BasicWorkerBuilder, CircuitBreakerConfig, RuntimeType, WorkerRegistry, WorkerType,
+        routers::{
+            common::snapshot::WorkerRegistry, factory::router_ids,
+            grpc::backend_client::BasicWorkerBuilder, tests::error_shape,
         },
     };
 
@@ -1515,13 +1682,14 @@ mod tests {
             ),
             (
                 gateway
-                    .route_realtime_session(None, &body(json!({"type": "realtime"})))
+                    .route_realtime_session(None, None, &body(json!({"type": "realtime"})))
                     .await,
                 "No router available for realtime session request",
             ),
             (
                 gateway
                     .route_realtime_client_secret(
+                        None,
                         None,
                         &body(json!({"session": {"type": "realtime"}})),
                     )
@@ -1531,6 +1699,7 @@ mod tests {
             (
                 gateway
                     .route_realtime_transcription_session(
+                        None,
                         None,
                         &body(json!({"type": "transcription"})),
                     )
@@ -1550,9 +1719,9 @@ mod tests {
                     .route_chat(
                         None,
                         &meta,
-                        body(
+                        Arc::new(body(
                             json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
-                        ),
+                        )),
                         "m",
                     )
                     .await,
@@ -1592,10 +1761,10 @@ mod tests {
                     .route_messages(
                         None,
                         &meta,
-                        body(json!({
+                        Arc::new(body(json!({
                             "model": "m", "max_tokens": 16,
                             "messages": [{"role": "user", "content": "hi"}]
-                        })),
+                        }))),
                         "m",
                     )
                     .await,
@@ -1938,7 +2107,7 @@ mod tests {
             &self,
             _headers: Option<&HeaderMap>,
             _tenant_meta: &TenantRequestMeta,
-            _body: CreateMessageRequest,
+            _body: Arc<CreateMessageRequest>,
             _model_id: &str,
         ) -> Response {
             (StatusCode::OK, self.0).into_response()
@@ -2188,27 +2357,31 @@ mod tests {
         .unwrap()
     }
 
-    /// A plain Messages request's task holds the request once: a local
-    /// borrowed before the move keeps a second copy across the awaits (the
-    /// task read 1,072 bytes around a 488-byte request that way, 584 with
-    /// the request moved).
+    /// A plain Messages request's task holds the request's pointer, never
+    /// the request: the task is smaller than one request (it read 584
+    /// bytes around a 488-byte request while the request came by value).
     #[test]
-    fn a_plain_messages_task_holds_the_request_once() {
+    fn a_plain_messages_task_holds_the_request_behind_its_pointer() {
         let gateway = test_gateway(true);
         let meta = test_tenant_meta();
-        let task = gateway.route_messages(None, &meta, message_request(1), "m");
+        let task = gateway.route_messages(None, &meta, Arc::new(message_request(1)), "m");
         let task = size_of_val(&*task);
         let request = size_of::<CreateMessageRequest>();
         assert!(
-            task < 2 * request,
-            "the task is {task} bytes around a request of {request}"
+            task < request,
+            "the task is {task} bytes beside a request of {request}"
         );
     }
 
     /// The name of the router that answered a Messages request for `m`.
     async fn messages_router(gateway: &Gateway, max_tokens: u32) -> String {
         let response = gateway
-            .route_messages(None, &test_tenant_meta(), message_request(max_tokens), "m")
+            .route_messages(
+                None,
+                &test_tenant_meta(),
+                Arc::new(message_request(max_tokens)),
+                "m",
+            )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -2339,7 +2512,7 @@ mod tests {
         let mut no_router = Gateway::new(Arc::new(WorkerRegistry::new()));
         no_router.enable_igw = true;
         let response = no_router
-            .route_messages(None, &test_tenant_meta(), message_request(0), "m")
+            .route_messages(None, &test_tenant_meta(), Arc::new(message_request(0)), "m")
             .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
@@ -2714,7 +2887,7 @@ mod tests {
             &self,
             headers: Option<&HeaderMap>,
             _tenant_meta: &TenantRequestMeta,
-            _body: CreateMessageRequest,
+            _body: Arc<CreateMessageRequest>,
             _model_id: &str,
         ) -> Response {
             self.seen.lock().unwrap().push(headers.cloned());
@@ -2807,7 +2980,7 @@ mod tests {
                 .map(str::to_string)
         };
         gateway
-            .route_messages(None, &meta, turn(json!("conv_t2"), true), "m")
+            .route_messages(None, &meta, Arc::new(turn(json!("conv_t2"), true)), "m")
             .await;
         assert_eq!(
             seen.last_routing_key().as_deref(),
@@ -2821,7 +2994,7 @@ mod tests {
         );
 
         gateway
-            .route_messages(None, &meta, turn(json!("conv_t1_t2"), true), "m")
+            .route_messages(None, &meta, Arc::new(turn(json!("conv_t1_t2"), true)), "m")
             .await;
         assert_eq!(
             placed(&seen).as_deref(),
@@ -2833,7 +3006,7 @@ mod tests {
         let base = "a".repeat(ROUTING_KEY_HINT_MAX_BYTES - 3);
         let long = format!("{base}_t1_t2");
         gateway
-            .route_messages(None, &meta, turn(json!(long), true), "m")
+            .route_messages(None, &meta, Arc::new(turn(json!(long), true)), "m")
             .await;
         assert_eq!(
             seen.last_routing_key().as_deref(),
@@ -2860,7 +3033,7 @@ mod tests {
             ),
         ] {
             gateway
-                .route_messages(None, &meta, turn(json!(rid), true), "m")
+                .route_messages(None, &meta, Arc::new(turn(json!(rid), true)), "m")
                 .await;
             assert_eq!(placed(&seen).as_deref(), Some(key.as_str()), "{why}");
         }
@@ -2868,23 +3041,28 @@ mod tests {
         let mut mine = HeaderMap::new();
         mine.insert("x-smg-routing-key", "mine".parse().unwrap());
         gateway
-            .route_messages(Some(&mine), &meta, turn(json!("conv_t2"), true), "m")
+            .route_messages(
+                Some(&mine),
+                &meta,
+                Arc::new(turn(json!("conv_t2"), true)),
+                "m",
+            )
             .await;
         assert_eq!(placed(&seen).as_deref(), Some("mine"));
 
         gateway
-            .route_messages(None, &meta, turn(json!(null), true), "m")
+            .route_messages(None, &meta, Arc::new(turn(json!(null), true)), "m")
             .await;
         assert_eq!(seen.last_routing_key(), None, "no client rid");
 
         gateway
-            .route_messages(None, &meta, turn(json!("conv_t2"), false), "m")
+            .route_messages(None, &meta, Arc::new(turn(json!("conv_t2"), false)), "m")
             .await;
         assert_eq!(seen.last_routing_key(), None, "a plain request");
 
         let (gateway, seen) = recording_gateway(false);
         gateway
-            .route_messages(None, &meta, turn(json!("conv_t2"), true), "m")
+            .route_messages(None, &meta, Arc::new(turn(json!("conv_t2"), true)), "m")
             .await;
         assert_eq!(seen.last_routing_key(), None, "the override off");
     }
@@ -2918,7 +3096,9 @@ mod tests {
                 .map(str::to_string)
         };
 
-        gateway.route_messages(None, &meta, turn(), "m").await;
+        gateway
+            .route_messages(None, &meta, Arc::new(turn()), "m")
+            .await;
         assert_eq!(
             seen.last_header("x-routing-key").as_deref(),
             Some("conv_t2"),
@@ -2949,7 +3129,7 @@ mod tests {
         let mut mine = HeaderMap::new();
         mine.insert("x-smg-routing-key", "mine".parse().unwrap());
         gateway
-            .route_messages(Some(&mine), &meta, turn(), "m")
+            .route_messages(Some(&mine), &meta, Arc::new(turn()), "m")
             .await;
         assert_eq!(
             seen.last_header("x-routing-key"),

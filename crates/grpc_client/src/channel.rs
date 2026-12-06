@@ -57,7 +57,7 @@ use tonic::{
 };
 use tracing::{debug, info};
 
-use self::connection::{Connection, End};
+use self::connection::{Connection, DialFailure, End, KeepAliveTimeout};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -200,21 +200,51 @@ pub async fn connect_channel_with_timeout(
 /// a dial the peer refuses or that times out (the channel's `UNAVAILABLE`
 /// over the connect error, before any call was in flight), nor the
 /// `UNAVAILABLE` "keep-alive timed out" of a connection this side dropped
-/// for a pong that never came, as tonic answered it.
+/// for a pong that never came, as tonic answered it
+/// ([`is_keep_alive_timeout`] tells that one).
 ///
 /// The gateway's liveness asks a different question of the ends of its
 /// polls and streams, whether the peer is reachable for work, and answers
 /// it from the code alone (`worker::health::liveness::is_connection_code` in the
 /// gateway crate); the two are not interchangeable.
 pub fn is_transport_failure(status: &tonic::Status) -> bool {
-    let mut source = std::error::Error::source(status);
-    while let Some(error) = source {
-        if error.is::<h2::Error>() {
-            return true;
-        }
-        source = error.source();
-    }
-    false
+    sources(status).any(|error| error.is::<h2::Error>())
+}
+
+/// Whether `status` is this client's own for a call whose connection it
+/// dropped at the keep-alive timeout ([`keep_alive_timeout_status`]): the
+/// peer answered no ping, so the status is no answer of the worker's. Its
+/// source says so; a worker's own `UNAVAILABLE` has none, whatever its
+/// words.
+pub fn is_keep_alive_timeout(status: &tonic::Status) -> bool {
+    sources(status).any(|error| error.is::<KeepAliveTimeout>())
+}
+
+/// The status of a call whose connection this side dropped at the keep-alive
+/// timeout: `UNAVAILABLE` "keep-alive timed out", the answer tonic gave that
+/// case, over the timeout as its source (see [`is_keep_alive_timeout`]).
+#[must_use]
+pub fn keep_alive_timeout_status() -> tonic::Status {
+    let mut status = tonic::Status::unavailable("keep-alive timed out");
+    status.set_source(Arc::new(KeepAliveTimeout));
+    status
+}
+
+/// The message of `status` less the peer's address, when the status is the
+/// channel's own for a dial that failed: the peer refused, the connect ran
+/// into its timeout, the host did not resolve. The status itself names the
+/// peer, so the log line of a failed call says which worker it was; an
+/// answer to a client takes this form. `None` for every other status, the
+/// worker's own included.
+pub fn dial_failure_without_peer(status: &tonic::Status) -> Option<&str> {
+    sources(status)
+        .find_map(DialFailure::of)
+        .map(DialFailure::without_peer)
+}
+
+/// The errors behind `status`, the nearest first.
+fn sources(status: &tonic::Status) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+    std::iter::successors(std::error::Error::source(status), |error| error.source())
 }
 
 /// Convert a `grpc://` or `grpcs://` endpoint to a tonic-compatible
@@ -239,10 +269,10 @@ struct Shared {
     /// the first.
     live: Mutex<Option<Connection>>,
     /// Held for the length of a dial, so a dead connection is re-dialled
-    /// once however many callers find it dead; the guard carries the text
-    /// of the failure the last dial ended in (`None` after a connection),
-    /// for the callers that queued behind that dial.
-    dial: tokio::sync::Mutex<Option<String>>,
+    /// once however many callers find it dead; the guard carries the
+    /// failure the last dial ended in (`None` after a connection), for the
+    /// callers that queued behind that dial.
+    dial: tokio::sync::Mutex<Option<DialFailure>>,
     /// Dials finished so far: a caller reads it before queuing for the
     /// lock and knows, once it holds the lock, whether a dial ended while
     /// it waited.
@@ -365,11 +395,14 @@ impl Shared {
         // lock is this caller's answer too: the callers behind a dial that
         // times out pay one connect timeout between them, not one each.
         let dialled_meanwhile = self.dials.load(Ordering::Acquire) != dials_before;
-        if let (true, Some(failure)) = (dialled_meanwhile, last_dial.as_deref()) {
-            return Err(ConnectError(std::io::Error::other(failure.to_owned()).into()).into());
+        if let (true, Some(failure)) = (dialled_meanwhile, last_dial.as_ref()) {
+            return Err(ConnectError(std::io::Error::other(failure.clone()).into()).into());
         }
         let dialled = self.dial().await;
-        *last_dial = dialled.as_ref().err().map(ToString::to_string);
+        *last_dial = dialled
+            .as_ref()
+            .err()
+            .map(|error| DialFailure::replay_of(error.as_ref()));
         self.dials.fetch_add(1, Ordering::Release);
         Ok(dialled.map_err(ConnectError)?)
     }
@@ -443,12 +476,21 @@ fn stream_ended(error: impl fmt::Display) -> Unwritten {
     Unwritten::Stream
 }
 
+/// How much of the body's first data goes to h2 with no wait for send
+/// capacity: one DATA frame of the protocol's default size. h2 grants a
+/// stream no capacity before it has written the stream's HEADERS, so a
+/// wait there lets the connection write the HEADERS alone and the data in
+/// a second write; data handed over first goes out with the HEADERS in one
+/// write, still under the stream's window.
+const FIRST_DATA: usize = 16 * 1024;
+
 /// The request body's write to its stream, under the stream's send window:
 /// one DATA frame per message, the one the body ends with flagged as the
 /// stream's end (so a one-message body is one frame), the trailers last when
 /// the body has them. A future the call polls with the response head, and
 /// the response body after it when the head came first; it holds no
-/// reference, so it moves between the two.
+/// reference, so it moves between the two. Past its first [`FIRST_DATA`]
+/// bytes, the body waits for capacity.
 #[derive(Debug)]
 struct BodyWrite {
     stream: SendStream<Bytes>,
@@ -458,6 +500,8 @@ struct BodyWrite {
     next: Option<Option<Result<Frame<Bytes>, tonic::Status>>>,
     /// The data waiting for the window, and whether it ends the stream.
     pending: Option<(Bytes, bool)>,
+    /// Whether the body's first data went to h2 (with no wait).
+    started: bool,
 }
 
 impl BodyWrite {
@@ -467,6 +511,7 @@ impl BodyWrite {
             body,
             next: None,
             pending: None,
+            started: false,
         }
     }
 
@@ -494,18 +539,25 @@ impl Future for BodyWrite {
                         .send_data(Bytes::new(), *end)
                         .map_err(stream_ended)?;
                 } else {
-                    this.stream.reserve_capacity(data.len());
-                    let granted = match ready!(this.stream.poll_capacity(cx)) {
-                        Some(granted) => granted.map_err(stream_ended)?,
-                        // The send side closed under the write: the peer
-                        // reset the stream, or the connection failed. The
-                        // response says how.
-                        None => {
-                            return Poll::Ready(Err(match ready!(this.stream.poll_reset(cx)) {
-                                Ok(reason) => stream_ended(h2::Error::from(reason)),
-                                Err(e) => stream_ended(e),
-                            }));
+                    let granted = if this.started {
+                        this.stream.reserve_capacity(data.len());
+                        match ready!(this.stream.poll_capacity(cx)) {
+                            Some(granted) => granted.map_err(stream_ended)?,
+                            // The send side closed under the write: the peer
+                            // reset the stream, or the connection failed. The
+                            // response says how.
+                            None => {
+                                return Poll::Ready(Err(
+                                    match ready!(this.stream.poll_reset(cx)) {
+                                        Ok(reason) => stream_ended(h2::Error::from(reason)),
+                                        Err(e) => stream_ended(e),
+                                    },
+                                ));
+                            }
                         }
+                    } else {
+                        this.started = true;
+                        FIRST_DATA
                     };
                     let piece = data.split_to(granted.min(data.len()));
                     let finished = data.is_empty();

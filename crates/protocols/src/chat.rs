@@ -1,4 +1,9 @@
-use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fmt::{self, Write as _},
+    sync::Arc,
+};
 
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -27,11 +32,12 @@ use crate::{
 // Chat Messages
 // ============================================================================
 
+crate::kind_read::by_kind! {
 /// One message of a chat conversation, tagged by its `role` (system, user,
 /// assistant, tool, function, developer or root), carrying the content and
 /// fields that role has.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "role")]
 pub enum ChatMessage {
     #[serde(rename = "system")]
@@ -101,11 +107,26 @@ pub enum ChatMessage {
     /// Hoisted to the front for dispatch (several merge into one), where the
     /// chat template reads it; a template without a root branch gets it as
     /// the leading system message. Rejected by other profiles.
+    ///
+    /// The vendor's chat templates read a date and a location off this
+    /// message beside its content and print one line for each behind the
+    /// text of the slot it fills. Both are plain fields with a default, not
+    /// a flattened struct: a variant with a flattened field is no longer
+    /// read from the array form of a message, which this one is. A date or
+    /// a location that is no string is dropped, as a key the message does
+    /// not know is: the request is not refused for it.
     #[serde(rename = "root")]
     Root {
         content: MessageContent,
         name: Option<String>,
+        /// The text behind `Current date: ` in the rendered prompt.
+        #[serde(default, deserialize_with = "crate::chat::deserialize_text_or_none")]
+        current_date: Option<String>,
+        /// The text behind `Current location: ` in the rendered prompt.
+        #[serde(default, deserialize_with = "crate::chat::deserialize_text_or_none")]
+        current_location: Option<String>,
     },
+}
 }
 
 /// The audio answer of an earlier assistant turn, referred to by its id: the
@@ -374,6 +395,7 @@ impl MessageContent {
 pub struct ChatCompletionRequest {
     /// A list of messages comprising the conversation so far
     #[validate(custom(function = "validate_messages"))]
+    #[serde(deserialize_with = "crate::kind_read::list")]
     pub messages: Vec<ChatMessage>,
 
     /// ID of the model to use
@@ -394,6 +416,7 @@ pub struct ChatCompletionRequest {
     /// Modify the likelihood of specified tokens appearing in the completion:
     /// token id to a bias in -100..=100, applied by the engine's sampler
     #[validate(custom(function = "validate_logit_bias"))]
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub logit_bias: Option<HashMap<String, f32>>,
 
     /// Whether to return log probabilities of the output tokens
@@ -410,6 +433,7 @@ pub struct ChatCompletionRequest {
     pub max_completion_tokens: Option<u32>,
 
     /// Developer-defined tags and values used for filtering completions in the dashboard
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub metadata: Option<HashMap<String, String>>,
 
     /// Output types that you would like the model to generate for this request
@@ -570,6 +594,7 @@ pub struct ChatCompletionRequest {
     pub lora_path: Option<String>,
 
     /// Session parameters for continual prompting
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub session_params: Option<HashMap<String, Value>>,
 
     /// Separate reasoning content from final answer (O1-style models)
@@ -589,6 +614,7 @@ pub struct ChatCompletionRequest {
     pub stream_reasoning: bool,
 
     /// Chat template kwargs
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub chat_template_kwargs: Option<HashMap<String, Value>>,
 
     /// Return model hidden states
@@ -598,6 +624,25 @@ pub struct ChatCompletionRequest {
         skip_serializing_if = "is_false"
     )]
     pub return_hidden_states: bool,
+
+    /// Return the prompt as rendered for the model. With `true` the answer
+    /// carries `prompt_text` ([`ChatCompletionResponse::prompt_text`]; on a
+    /// stream, [`ChatCompletionStreamResponse::prompt_text`]) where the path
+    /// that serves the request returns it (that field says which): the chat
+    /// template's output for this request, with the special tokens and the
+    /// generation prefix the template wrote. Encoding that string anew need
+    /// not give the token ids the model received: where the text of a
+    /// message is encoded as plain text in the prompt, text that spells a
+    /// special token becomes that token when the whole string is encoded
+    /// again.
+    /// This type serializes the key only when `true`; a path that forwards
+    /// the client's own bytes forwards the key as the client wrote it.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_false",
+        skip_serializing_if = "is_false"
+    )]
+    pub return_prompt_text: bool,
 
     /// Random seed for sampling for deterministic outputs
     pub sampling_seed: Option<u64>,
@@ -782,6 +827,19 @@ where
     }
 }
 
+/// The date or the location of a root message: the string where the key
+/// holds one, nothing for any other value, so a key of another shape is
+/// dropped as it was before the message read the two keys.
+fn deserialize_text_or_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(text) => Some(text),
+        _ => None,
+    })
+}
+
 // ============================================================================
 // Validation Functions
 // ============================================================================
@@ -957,6 +1015,11 @@ fn validate_chat_cross_parameters(
     Ok(())
 }
 
+/// The longest allowed-tools list [`validate_tool_choice`] checks by a search
+/// for each entry. Up to this length the search is the cheaper check; a longer
+/// list is walked once.
+const SEARCHED_ALLOWED_ENTRIES: usize = 36;
+
 /// A `tool_choice` against the tools the model will see: the request's tools
 /// plus the dynamic tools its system and developer messages declare under
 /// `provider`, the request's profile the caller derived. Only `none` and
@@ -984,8 +1047,41 @@ fn validate_tool_choice(
     if !has_tools {
         return Ok(());
     }
+    // The names of the function tools the model will see, in their order.
+    let function_names = || {
+        effective_tools()
+            .filter(|tool| tool.tool_type == "function")
+            .map(|tool| {
+                #[cfg(test)]
+                crate::responses::count_declared_name_read();
+                tool.function.name.as_str()
+            })
+    };
     let declared = |name: &str| {
-        effective_tools().any(|tool| tool.tool_type == "function" && tool.function.name == name)
+        effective_tools().any(|tool| {
+            #[cfg(test)]
+            if tool.tool_type == "function" {
+                crate::responses::count_declared_name_read();
+            }
+            tool.tool_type == "function" && tool.function.name == name
+        })
+    };
+    let not_declared = |name: &str| {
+        invalid_at(
+            "tool_choice.tools",
+            "tool_choice_tool_not_found",
+            format!("Invalid value for 'tool_choice.allowed_tools.tools': tool '{name}' not found in 'tools'."),
+        )
+    };
+    let no_function = |tool_ref: &ToolReference| {
+        invalid_at(
+            "tool_choice.tools",
+            "tool_choice_invalid_tool_type",
+            format!(
+                "Invalid value for 'tool_choice.allowed_tools.tools': Chat Completion API only supports function tools, got '{}'.",
+                tool_ref.identifier()
+            ),
+        )
     };
     match tool_choice {
         ToolChoice::Function { function, .. } if !declared(&function.name) => Err(invalid_at(
@@ -1006,21 +1102,25 @@ fn validate_tool_choice(
             ))
         }
         // The Chat Completions API takes function tools only in an allowed-tools choice.
+        // A long list reads the declared names once for all its entries. Its entries
+        // are refused in the order a search for each refuses them: only the entries
+        // ahead of the first that is no function tool can be refused as undeclared.
+        ToolChoice::AllowedTools { tools, .. } if tools.len() > SEARCHED_ALLOWED_ENTRIES => {
+            let ahead = tools
+                .iter()
+                .take_while(|tool_ref| matches!(tool_ref, ToolReference::Function { .. }))
+                .count();
+            let (functions, rest) = tools.split_at(ahead);
+            match (crate::responses::first_undeclared_function(functions, function_names()), rest.first()) {
+                (Some(name), _) => Err(not_declared(name)),
+                (None, Some(tool_ref)) => Err(no_function(tool_ref)),
+                (None, None) => Ok(()),
+            }
+        }
         ToolChoice::AllowedTools { tools, .. } => tools.iter().try_for_each(|tool_ref| match tool_ref {
-            ToolReference::Function { name } if !declared(name) => Err(invalid_at(
-                "tool_choice.tools",
-                "tool_choice_tool_not_found",
-                format!("Invalid value for 'tool_choice.allowed_tools.tools': tool '{name}' not found in 'tools'."),
-            )),
+            ToolReference::Function { name } if !declared(name) => Err(not_declared(name)),
             ToolReference::Function { .. } => Ok(()),
-            _ => Err(invalid_at(
-                "tool_choice.tools",
-                "tool_choice_invalid_tool_type",
-                format!(
-                    "Invalid value for 'tool_choice.allowed_tools.tools': Chat Completion API only supports function tools, got '{}'.",
-                    tool_ref.identifier()
-                ),
-            )),
+            _ => Err(no_function(tool_ref)),
         }),
         ToolChoice::Function { .. } | ToolChoice::Value(_) => Ok(()),
     }
@@ -1239,6 +1339,10 @@ impl GenerationRequest for ChatCompletionRequest {
         self.rid.as_deref()
     }
 
+    fn max_output_tokens(&self) -> Option<u32> {
+        self.output_token_cap()
+    }
+
     fn is_stream(&self) -> bool {
         self.stream
     }
@@ -1258,62 +1362,232 @@ impl GenerationRequest for ChatCompletionRequest {
     }
 
     fn extract_text_for_routing(&self) -> String {
-        // Extract text from messages for routing decisions
-        // Use a single buffer to avoid intermediate Vec<String> allocations
-        let mut buffer = String::new();
-        let mut has_content = false;
+        self.joined_text(|_, _| {})
+    }
 
+    fn routing_text(&self) -> String {
+        let mut markers = 0;
+        self.joined_text(|buffer, part| {
+            if markers < PART_MARKERS_A_REQUEST {
+                markers += 1;
+                push_part_marker(buffer, part);
+            }
+        })
+    }
+}
+
+impl ChatCompletionRequest {
+    /// The request's text in message and part order, each piece that is not
+    /// empty joined to the text before it by one space; `other` is handed
+    /// each part that is no text, at its place.
+    fn joined_text(&self, mut other: impl FnMut(&mut String, &ContentPart)) -> String {
+        fn join(buffer: &mut String, text: &str) {
+            if !text.is_empty() {
+                if !buffer.is_empty() {
+                    buffer.push(' ');
+                }
+                buffer.push_str(text);
+            }
+        }
+        let mut buffer = String::new();
+        let mut join_content = |buffer: &mut String, content: &MessageContent| match content {
+            MessageContent::Text(text) => join(buffer, text),
+            MessageContent::Parts(parts) => {
+                for part in parts {
+                    match part.text() {
+                        Some(text) => join(buffer, text),
+                        None => other(buffer, part),
+                    }
+                }
+            }
+        };
         for msg in &self.messages {
             match msg {
                 ChatMessage::System { content, .. }
                 | ChatMessage::User { content, .. }
                 | ChatMessage::Tool { content, .. }
                 | ChatMessage::Developer { content, .. }
-                | ChatMessage::Root { content, .. } => {
-                    if has_content && content.has_text() {
-                        buffer.push(' ');
-                    }
-                    if content.append_text_to(&mut buffer) {
-                        has_content = true;
-                    }
-                }
+                | ChatMessage::Root { content, .. } => join_content(&mut buffer, content),
                 ChatMessage::Assistant {
                     content, reasoning, ..
                 } => {
-                    // Append main content
-                    if let Some(c) = content {
-                        if has_content && c.has_text() {
-                            buffer.push(' ');
-                        }
-                        if c.append_text_to(&mut buffer) {
-                            has_content = true;
-                        }
+                    if let Some(content) = content {
+                        join_content(&mut buffer, content);
                     }
-                    // Append reasoning content
                     if let Some(text) = &reasoning.text {
-                        if !text.is_empty() {
-                            if has_content {
-                                buffer.push(' ');
-                            }
-                            buffer.push_str(text);
-                            has_content = true;
-                        }
+                        join(&mut buffer, text);
                     }
                 }
                 ChatMessage::Function { content, .. } => {
-                    if let Some(content) = content.as_deref().filter(|c| !c.is_empty()) {
-                        if has_content {
-                            buffer.push(' ');
-                        }
-                        buffer.push_str(content);
-                        has_content = true;
+                    if let Some(content) = content {
+                        join(&mut buffer, content);
                     }
                 }
             }
         }
-
         buffer
     }
+}
+
+/// The width in characters of the marker the routing text carries at the
+/// place of a part that is no text: the part's digest in hex, repeated. A
+/// marker of a few characters would leave two requests that differ in such a
+/// part alone alike under a policy that weighs how much of a key matched.
+const PART_MARKER_WIDTH: usize = 256;
+
+/// The markers the routing text of one request carries at most. A part
+/// behind them is left out of the key, as every part that is no text was:
+/// the key of a conversation stays a prefix of the key of its next turn,
+/// and later parts no longer tell two such conversations apart.
+const PART_MARKERS_A_REQUEST: usize = 32;
+
+/// The bytes a part's digest reads at most, whatever the part's size.
+const PART_DIGEST_BYTES: usize = 1024;
+
+/// The state an FNV-1a digest starts from.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Joins the marker of a part that is no text to the routing text. Out of
+/// line: a request of text alone never comes here, and its walk stays the
+/// walk of `extract_text_for_routing`.
+#[cold]
+fn push_part_marker(buffer: &mut String, part: &ContentPart) {
+    if !buffer.is_empty() {
+        buffer.push(' ');
+    }
+    let start = buffer.len();
+    let _ = write!(buffer, "{:016x}", part_digest(part));
+    for _ in 1..PART_MARKER_WIDTH / 16 {
+        buffer.extend_from_within(start..start + 16);
+    }
+}
+
+/// FNV-1a over `bytes`, from `state`: the same in every build and on every
+/// host, which a key that later processes and other gateways meet again
+/// needs, with no dependency of this crate.
+fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(state, |state, &byte| {
+        (state ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Folds a string of a part into its digest and takes what it read from
+/// `budget`: the length and every byte or, of a string longer than the
+/// budget, windows of 64 bytes spread evenly from its first byte to its
+/// last, as many as the budget holds, or its first bytes where the budget
+/// holds no window. An inline image of megabytes is never read whole and
+/// never copied.
+fn fold_sampled(state: u64, text: &str, budget: &mut usize) -> u64 {
+    let bytes = text.as_bytes();
+    let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let state = fnv1a(state, &length.to_le_bytes());
+    if bytes.len() <= *budget {
+        *budget -= bytes.len();
+        return fnv1a(state, bytes);
+    }
+    let windows = *budget / 64;
+    if windows == 0 {
+        let head = bytes.get(..*budget).unwrap_or_default();
+        *budget = 0;
+        return fnv1a(state, head);
+    }
+    *budget -= windows * 64;
+    let (last, steps) = (bytes.len().saturating_sub(64), windows.max(2) - 1);
+    (0..windows).fold(state, |state, window| {
+        let start = last / steps * window + last % steps * window / steps;
+        fnv1a(state, bytes.get(start..start + 64).unwrap_or_default())
+    })
+}
+
+/// Folds a JSON value of a part of an unknown kind into its digest, its
+/// strings by [`fold_sampled`]. Each node the budget reaches folds a byte
+/// of its kind ahead of what it holds, and a list its length too, so two
+/// values that part in the kind or the shape of such a node do not fold
+/// alike; a whole number folds exactly.
+/// A node costs eight bytes of the budget. No further entry of a list is
+/// visited once it is spent; an object's members share what is left
+/// equally, by [`fold_members`].
+fn fold_value(state: u64, value: &Value, budget: &mut usize) -> u64 {
+    if *budget < 8 {
+        return state;
+    }
+    *budget -= 8;
+    match value {
+        Value::Null => fnv1a(state, &[0]),
+        Value::Bool(flag) => fnv1a(state, &[1 + u8::from(*flag)]),
+        Value::Number(number) => {
+            let (kind, bytes) = match (number.as_u64(), number.as_i64()) {
+                (Some(whole), _) => (3, whole.to_le_bytes()),
+                (None, Some(whole)) => (4, whole.to_le_bytes()),
+                (None, None) => (5, number.as_f64().map_or(0, f64::to_bits).to_le_bytes()),
+            };
+            fnv1a(fnv1a(state, &[kind]), &bytes)
+        }
+        Value::String(text) => fold_sampled(fnv1a(state, &[6]), text, budget),
+        Value::Array(items) => {
+            let length = u64::try_from(items.len()).unwrap_or(u64::MAX);
+            let mut state = fnv1a(fnv1a(state, &[7]), &length.to_le_bytes());
+            for item in items {
+                if *budget < 8 {
+                    break;
+                }
+                state = fold_value(state, item, budget);
+            }
+            state
+        }
+        Value::Object(fields) => fold_members(fnv1a(state, &[8]), fields, budget),
+    }
+}
+
+/// Folds the members of an object into the digest whatever their order: a
+/// client that replays a part with its members in another order keeps the
+/// part's marker. Each member reads an equal share of the budget, so what
+/// is read of one member does not depend on the members in front of it, and
+/// the members' digests are folded in their sorted order: no two of them
+/// cancel as they would in a sum. An object of more members than the budget
+/// has shares for folds their count alone.
+fn fold_members(state: u64, fields: &Map<String, Value>, budget: &mut usize) -> u64 {
+    let share = budget.checked_div(fields.len()).unwrap_or(0);
+    let mut members = [0u64; PART_DIGEST_BYTES / 8];
+    let mut read = 0;
+    if share >= 8 {
+        let mut left = 0;
+        for ((name, field), member) in fields.iter().zip(&mut members) {
+            let mut own = share;
+            *member = fold_value(fold_sampled(FNV_OFFSET, name, &mut own), field, &mut own);
+            left += own;
+        }
+        *budget = left;
+        read = fields.len();
+    }
+    let members = members.get_mut(..read).unwrap_or_default();
+    members.sort_unstable();
+    let count = u64::try_from(fields.len()).unwrap_or(u64::MAX);
+    members
+        .iter()
+        .fold(fnv1a(state, &count.to_le_bytes()), |state, member| {
+            fnv1a(state, &member.to_le_bytes())
+        })
+}
+
+/// The digest of a part that is no text, for its marker in the routing text:
+/// the part's kind and what it names (the URL or the inline data as the
+/// request carries it; the members of a part of an unknown kind), reading
+/// [`PART_DIGEST_BYTES`] at most. It reads the reference, never the media:
+/// one image under two URLs has two digests.
+fn part_digest(part: &ContentPart) -> u64 {
+    let mut budget = PART_DIGEST_BYTES;
+    let (kind, reference) = match part {
+        ContentPart::ImageUrl { image_url } => ("image_url", image_url.url.as_str()),
+        ContentPart::AudioUrl { audio_url } => ("audio_url", audio_url.url.as_str()),
+        ContentPart::InputAudio { input_audio } => ("input_audio", input_audio.data.as_str()),
+        ContentPart::VideoUrl { video_url } => ("video_url", video_url.url.as_str()),
+        ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
+            ("text", text.as_str())
+        }
+        ContentPart::Unknown(fields) => return fold_members(FNV_OFFSET, fields, &mut budget),
+    };
+    fold_sampled(fnv1a(FNV_OFFSET, kind.as_bytes()), reference, &mut budget)
 }
 
 // ============================================================================
@@ -1336,6 +1610,17 @@ pub struct ChatCompletionResponse {
     /// OpenAI API sends it; the gateway has one tier, `default`.
     #[serde(default = "default_service_tier")]
     pub service_tier: String,
+    /// The prompt as rendered for the model, on the answer of a request that
+    /// set `return_prompt_text`: the chat template's output, with the
+    /// special tokens and the generation prefix the template wrote. The
+    /// gateway's gRPC path returns it for a request that sends the worker no
+    /// media; where media
+    /// travels to the worker with the prompt, the answer carries none. The
+    /// rule follows what
+    /// was sent: an image that a text-only model's template turned into a
+    /// note in the prompt sent no media, and the answer carries the prompt,
+    /// note included. Absent otherwise.
+    pub prompt_text: Option<String>,
 }
 
 /// The one service tier the gateway serves.
@@ -1407,6 +1692,11 @@ pub struct ChatCompletionStreamResponse {
     pub created: u64,
     pub model: String,
     pub system_fingerprint: Option<String>,
+    /// The prompt as rendered for the model
+    /// ([`ChatCompletionResponse::prompt_text`]). The gateway's gRPC path
+    /// writes it on the first chunk that opens a choice and on no other, so
+    /// a stream of several choices carries it once.
+    pub prompt_text: Option<String>,
     pub choices: Vec<ChatStreamChoice>,
     pub usage: Option<Usage>,
 }
@@ -2290,6 +2580,193 @@ mod tests {
             size_of::<ChatMessage>()
         );
     }
+
+    /// The routing text of a chat request carries, at the place of each part
+    /// that is no text, a marker of 256 characters made from the part's
+    /// digest, 32 markers a request at most. The pairs below are parts the
+    /// digest tells apart within the bytes it reads; a part whose members
+    /// come in another order keeps its marker.
+    #[test]
+    fn the_routing_text_carries_a_marker_of_each_part_that_is_no_text() {
+        let routed = |parts: Value| -> String {
+            let chat: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m", "messages": [{"role": "user", "content": parts}]
+            }))
+            .unwrap();
+            chat.routing_text()
+        };
+        let text = json!({"type": "text", "text": "what does it show"});
+        let image = |url: &str| json!({"type": "image_url", "image_url": {"url": url}});
+        let around = |part: Value| json!([text, part, text]);
+
+        let first = routed(around(image("https://example.com/a.png")));
+        assert!(first.starts_with("what does it show ") && first.ends_with(" what does it show"));
+        // The marker is the digest's 16 digits sixteen times: 256 characters.
+        assert_eq!(first.len(), 18 + 256 + 18);
+        assert_eq!(first[18..274], first[18..34].repeat(16));
+
+        // An inline image far over the bytes its digest reads: its last
+        // byte still parts two keys.
+        let inline = |last: char| {
+            image(&format!(
+                "data:image/png;base64,{}{last}",
+                "A".repeat(1 << 20)
+            ))
+        };
+        assert_ne!(routed(around(inline('B'))), routed(around(inline('C'))));
+
+        for (one, two) in [
+            (
+                json!({"type": "audio_url", "audio_url": {"url": "https://example.com/a.wav"}}),
+                json!({"type": "audio_url", "audio_url": {"url": "https://example.com/b.wav"}}),
+            ),
+            (
+                json!({"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}}),
+                json!({"type": "input_audio", "input_audio": {"data": "QUJE", "format": "wav"}}),
+            ),
+            (
+                json!({"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}),
+                json!({"type": "video_url", "video_url": {"url": "https://example.com/b.mp4"}}),
+            ),
+            (
+                json!({"type": "file", "file": {"file_id": "file-1", "filename": "a.pdf"}}),
+                json!({"type": "file", "file": {"file_id": "file-2", "filename": "a.pdf"}}),
+            ),
+            // Two kinds of value, two shapes of a list and two whole numbers
+            // that one float holds are each two parts; so are two members
+            // that change together, a string longer than its share and a
+            // list with an entry more behind what its share reads.
+            (
+                json!({"type": "file", "file": {"file_id": 0}}),
+                json!({"type": "file", "file": {"file_id": ""}}),
+            ),
+            (
+                json!({"type": "file", "file": {"pages": [[1, 2], [3]]}}),
+                json!({"type": "file", "file": {"pages": [[1], [2, 3]]}}),
+            ),
+            (
+                json!({"type": "file", "file": {"file_id": 9_007_199_254_740_993_u64}}),
+                json!({"type": "file", "file": {"file_id": 9_007_199_254_740_992_u64}}),
+            ),
+            (
+                json!({"type": "file", "a": null, "b": null}),
+                json!({"type": "file", "a": false, "b": false}),
+            ),
+            (
+                json!({"type": "file", "file": {
+                    "file_data": "A".repeat(64),
+                    "a": null, "b": null, "c": null, "d": null, "e": null, "f": null, "g": null
+                }}),
+                json!({"type": "file", "file": {
+                    "file_data": format!("B{}", "A".repeat(63)),
+                    "a": null, "b": null, "c": null, "d": null, "e": null, "f": null, "g": null
+                }}),
+            ),
+            (
+                json!({"type": "file", "file": {"pages": ["x".repeat(479)]}}),
+                json!({"type": "file", "file": {"pages": ["x".repeat(479), null]}}),
+            ),
+        ] {
+            let (one, two) = (routed(around(one)), routed(around(two)));
+            assert_eq!(one[..18], two[..18]);
+            assert_ne!(one[18..34], two[18..34], "{one} / {two}");
+        }
+
+        // A part replayed with its members in another order keeps its marker.
+        assert_eq!(
+            routed(around(
+                json!({"type": "file", "file": {"file_id": "file-1", "filename": "a.pdf"}})
+            )),
+            routed(around(
+                json!({"file": {"filename": "a.pdf", "file_id": "file-1"}, "type": "file"})
+            )),
+        );
+        // So does a part whose inline data is longer than its digest reads:
+        // each member reads its own share, whatever stands in front of it.
+        let (data, other) = ("QUJD".repeat(1024), "QUJE".repeat(1024));
+        assert_eq!(
+            routed(around(
+                json!({"type": "file", "file": {"file_data": data, "filename": "a.pdf"}})
+            )),
+            routed(around(
+                json!({"file": {"filename": "a.pdf", "file_data": data}, "type": "file"})
+            )),
+        );
+        assert_ne!(
+            routed(around(
+                json!({"type": "file", "file": {"file_data": data, "filename": "a.pdf"}})
+            )),
+            routed(around(
+                json!({"type": "file", "file": {"file_data": other, "filename": "a.pdf"}})
+            )),
+        );
+
+        // One request carries 32 markers at most: the 32nd image still parts
+        // two keys, the 33rd no longer does, and the key stays a prefix of
+        // the key of the same parts with a turn behind them.
+        let images = |changed: usize| -> Vec<Value> {
+            (0..40)
+                .map(|at| image(&format!("https://example.com/{at}-{}.png", at == changed)))
+                .collect()
+        };
+        assert_ne!(routed(json!(images(31))), routed(json!(images(40))));
+        assert_eq!(routed(json!(images(32))), routed(json!(images(40))));
+        let mut longer = images(40);
+        longer.extend([text.clone(), image("https://example.com/next.png")]);
+        assert!(routed(json!(longer)).starts_with(&routed(json!(images(40)))));
+    }
+
+    /// The text for routing of a mixed request, piece by piece: an empty
+    /// text part joins nothing, a part that is no text gives nothing between
+    /// two texts, an assistant's reasoning follows its content and a function
+    /// message gives its content. The routing text is another text exactly
+    /// where a part of the request is no text.
+    #[test]
+    fn the_text_for_routing_joins_the_texts_of_a_mixed_request() {
+        let chat = |messages: Value| -> ChatCompletionRequest {
+            serde_json::from_value(json!({"model": "m", "messages": messages})).unwrap()
+        };
+        let image = json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}});
+        let history = |part: Value| {
+            chat(json!([
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": ""},
+                    {"type": "text", "text": "what does"},
+                    part,
+                    {"type": "text", "text": "it show"},
+                ]},
+                {"role": "assistant", "content": "a cat", "reasoning_content": "four legs"},
+                {"role": "function", "name": "lookup", "content": "tabby"},
+            ]))
+        };
+        let mixed = history(image.clone());
+        assert_eq!(
+            mixed.extract_text_for_routing(),
+            "be brief what does it show a cat four legs tabby"
+        );
+        // A refusal part is text: it joins its text and has no marker.
+        let refused = history(json!({"type": "refusal", "refusal": "no"}));
+        assert_eq!(
+            refused.extract_text_for_routing(),
+            "be brief what does no it show a cat four legs tabby"
+        );
+        let replayed = chat(json!([
+            {"role": "user", "content": "what does it show"},
+            {"role": "assistant", "content": [{"type": "text", "text": "a cat"}, image]},
+        ]));
+        assert_eq!(
+            replayed.extract_text_for_routing(),
+            "what does it show a cat"
+        );
+
+        for (request, marked) in [(mixed, true), (refused, false), (replayed, true)] {
+            assert_eq!(
+                request.routing_text() != request.extract_text_for_routing(),
+                marked
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2605,6 +3082,106 @@ mod tool_choice_tests {
                 "{tool_choice}"
             );
         }
+    }
+
+    fn functions(count: usize) -> Value {
+        (0..count)
+            .map(|at| json!({"type": "function", "function": {"name": format!("f{at}"), "parameters": {"type": "object"}}}))
+            .collect()
+    }
+
+    /// The code an allowed list of 40 entries over 40 declared functions is
+    /// refused with: its entry at `missing` names no declared function and its
+    /// entry at `other` is no function tool (40 leaves either out).
+    fn long_list_verdict(missing: usize, other: usize) -> Option<String> {
+        let tools: Vec<Value> = (0..40)
+            .map(|at| match at {
+                _ if at == other => json!({"type": "mcp", "server_label": "docs"}),
+                _ if at == missing => json!({"type": "function", "name": "absent"}),
+                _ => json!({"type": "function", "name": format!("f{at}")}),
+            })
+            .collect();
+        verdict(
+            functions(40),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": tools}),
+        )
+    }
+
+    /// The declared names one check reads for an allowed list of `entries`
+    /// entries over as many declared functions.
+    fn names_read_for_a_list_of(entries: usize) -> u64 {
+        let listed: Vec<Value> = (0..entries)
+            .map(|at| json!({"type": "function", "name": format!("f{at}")}))
+            .collect();
+        let req = request(
+            functions(entries),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": listed}),
+        );
+        let choice = req.tool_choice.as_ref().expect("a tool choice");
+        let before = crate::responses::declared_names_read();
+        assert!(validate_tool_choice(&req, ProviderProfile::for_model(&req.model), choice).is_ok());
+        crate::responses::declared_names_read() - before
+    }
+
+    #[test]
+    fn a_long_allowed_list_reads_each_declared_tool_once() {
+        let read = names_read_for_a_list_of(64);
+        assert_eq!(
+            read, 64,
+            "{read} declared tools read for a list of 64 entries over 64 tools"
+        );
+    }
+
+    #[test]
+    fn a_list_of_thirty_six_entries_is_searched_and_one_of_thirty_seven_is_walked() {
+        // A search reads the declared names up to the one it looks for: 1 to 36.
+        assert_eq!(names_read_for_a_list_of(36), 666);
+        let read = names_read_for_a_list_of(37);
+        assert_eq!(
+            read, 37,
+            "{read} declared tools read for a list of 37 entries over 37 tools"
+        );
+    }
+
+    #[test]
+    fn a_long_allowed_list_names_its_first_entry_of_another_type() {
+        let tools: Vec<Value> = (0..40)
+            .map(|at| match at {
+                5 => json!({"type": "mcp", "server_label": "docs"}),
+                12 => json!({"type": "mcp", "server_label": "wiki"}),
+                _ => json!({"type": "function", "name": format!("f{at}")}),
+            })
+            .collect();
+        let req = request(
+            functions(40),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": tools}),
+        );
+        let choice = req.tool_choice.as_ref().expect("a tool choice");
+        let refused = validate_tool_choice(&req, ProviderProfile::for_model(&req.model), choice)
+            .expect_err("an entry that is no function tool");
+        let message = refused.message.as_deref().unwrap_or_default();
+        assert!(message.contains("got 'mcp:docs'"), "{message}");
+    }
+
+    #[test]
+    fn a_long_allowed_list_refuses_the_entry_a_search_refuses_first() {
+        assert_eq!(long_list_verdict(40, 40), None);
+        assert_eq!(
+            long_list_verdict(7, 40).as_deref(),
+            Some("tool_choice_tool_not_found")
+        );
+        assert_eq!(
+            long_list_verdict(3, 10).as_deref(),
+            Some("tool_choice_tool_not_found")
+        );
+        assert_eq!(
+            long_list_verdict(10, 3).as_deref(),
+            Some("tool_choice_invalid_tool_type")
+        );
+        assert_eq!(
+            long_list_verdict(40, 19).as_deref(),
+            Some("tool_choice_invalid_tool_type")
+        );
     }
 }
 

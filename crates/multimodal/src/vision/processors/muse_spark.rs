@@ -22,11 +22,14 @@
 //! normalization ([`EncoderInput::U8`]), so the destination's dtype is written
 //! once at serialization and a cached item serves every destination.
 
+use std::collections::TryReserveError;
+
 use image::DynamicImage;
 use ndarray::Array2;
 
 use super::qwen_vl_base::pixel_norm;
 use crate::{
+    buffer_pool,
     encoder_inputs::{
         EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
     },
@@ -39,26 +42,26 @@ use crate::{
 };
 
 /// Spatial patch size of the reference image and video processors.
-pub const DEFAULT_PATCH_SIZE: usize = 14;
+pub(crate) const DEFAULT_PATCH_SIZE: usize = 14;
 /// Patches merged into one token along each spatial axis.
-pub const DEFAULT_MERGE_SIZE: usize = 2;
+pub(crate) const DEFAULT_MERGE_SIZE: usize = 2;
 /// Frames per temporal patch.
-pub const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
+pub(crate) const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
 /// The reference image processor's merged-token cap per image.
-pub const DEFAULT_MAX_IMAGE_TOKENS: usize = 4096;
+pub(crate) const DEFAULT_MAX_IMAGE_TOKENS: usize = 4096;
 /// The reference video processor class's merged-token cap per frame; the
 /// released checkpoints raise it in their processor config.
-pub const DEFAULT_MAX_VIDEO_FRAME_TOKENS: usize = 144;
+pub(crate) const DEFAULT_MAX_VIDEO_FRAME_TOKENS: usize = 144;
 /// Normalization mean of the family.
-pub const MUSE_SPARK_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
+pub(crate) const MUSE_SPARK_MEAN: [f64; 3] = [0.5, 0.5, 0.5];
 /// Normalization std of the family.
-pub const MUSE_SPARK_STD: [f64; 3] = [0.5, 0.5, 0.5];
+pub(crate) const MUSE_SPARK_STD: [f64; 3] = [0.5, 0.5, 0.5];
 
 const CHANNELS: usize = 3;
 
 /// The processor's view of one preprocessor config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MuseSparkVisionSettings {
+pub(crate) struct MuseSparkVisionSettings {
     pub patch_size: usize,
     pub merge_size: usize,
     pub temporal_patch_size: usize,
@@ -69,24 +72,29 @@ pub struct MuseSparkVisionSettings {
 
 impl MuseSparkVisionSettings {
     /// The settings of an image config: the cap is `max_image_tokens`.
-    pub fn for_images(config: &PreProcessorConfig) -> Self {
+    pub(crate) fn for_images(config: &PreProcessorConfig) -> Self {
         Self::read(
             config,
-            config
-                .get_extra::<usize>("max_image_tokens")
-                .unwrap_or(DEFAULT_MAX_IMAGE_TOKENS),
+            Self::cap(config, "max_image_tokens").unwrap_or(DEFAULT_MAX_IMAGE_TOKENS),
         )
     }
 
     /// The settings of a video config: the cap is `max_video_frame_tokens`,
     /// applied to every frame.
-    pub fn for_video(config: &PreProcessorConfig) -> Self {
+    pub(crate) fn for_video(config: &PreProcessorConfig) -> Self {
         Self::read(
             config,
-            config
-                .get_extra::<usize>("max_video_frame_tokens")
-                .unwrap_or(DEFAULT_MAX_VIDEO_FRAME_TOKENS),
+            Self::cap(config, "max_video_frame_tokens").unwrap_or(DEFAULT_MAX_VIDEO_FRAME_TOKENS),
         )
+    }
+
+    /// A cap of `config`, read by the rule of
+    /// [`PreProcessorConfig::extra_usize`]: a non-negative integer, also one
+    /// written as an integral float (`256.0`), which the reference classes
+    /// take as the number. A value the rule cannot read reads as an absent
+    /// key does: the class default applies.
+    fn cap(config: &PreProcessorConfig, key: &str) -> Option<usize> {
+        config.extra_usize(key).ok().flatten()
     }
 
     fn read(config: &PreProcessorConfig, max_tokens: usize) -> Self {
@@ -112,7 +120,8 @@ impl MuseSparkVisionSettings {
     }
 
     /// The resize target of a `height` x `width` input and the patch grid
-    /// behind it.
+    /// behind it. A grid past the token cap is refused: the reference falls
+    /// back to the uncapped ideal grid where no rounding of it fits the cap.
     fn plan(&self, height: usize, width: usize) -> Result<ResizePlan, TransformError> {
         if height == 0 || width == 0 {
             return Err(TransformError::ShapeError(format!(
@@ -121,19 +130,26 @@ impl MuseSparkVisionSettings {
         }
         let (grid_rows, grid_cols) =
             smart_resize_grid(height, width, self.factor(), self.max_tokens);
+        let tokens = grid_rows.saturating_mul(grid_cols);
+        if tokens > self.max_tokens {
+            return Err(TransformError::ShapeError(format!(
+                "Muse Spark cannot fit a {width}x{height} input under its cap of {} merged tokens: its grid holds {tokens}",
+                self.max_tokens
+            )));
+        }
         Ok(ResizePlan {
             height: grid_rows * self.factor(),
             width: grid_cols * self.factor(),
             grid_h: grid_rows * self.merge_size,
             grid_w: grid_cols * self.merge_size,
-            tokens: grid_rows * grid_cols,
+            tokens,
         })
     }
 }
 
 /// One item's resize target and patch grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResizePlan {
+pub(crate) struct ResizePlan {
     /// Resized height in pixels.
     pub height: usize,
     /// Resized width in pixels.
@@ -157,7 +173,7 @@ pub struct ResizePlan {
 /// CPython's hash table, is reproduced here because near-square inputs have
 /// two grids of identical distortion. `max_tokens / ratio` is raised to `0.5`
 /// through the C library's `pow`, as the interpreter does.
-pub fn smart_resize_grid(
+pub(crate) fn smart_resize_grid(
     height: usize,
     width: usize,
     factor: usize,
@@ -314,34 +330,14 @@ fn resized_frame<'a>(
     })
 }
 
-/// The three channel planes of `width` x `height` interleaved RGB bytes.
-fn planes(data: &[u8], width: usize, height: usize) -> [Vec<u8>; 3] {
-    let pixels = width * height;
-    let mut planes = [vec![0u8; pixels], vec![0u8; pixels], vec![0u8; pixels]];
-    let [red, green, blue] = &mut planes;
-    for (((pixel, r), g), b) in data
-        .as_chunks::<CHANNELS>()
-        .0
-        .iter()
-        .zip(red.iter_mut())
-        .zip(green.iter_mut())
-        .zip(blue.iter_mut())
-    {
-        *r = pixel[0];
-        *g = pixel[1];
-        *b = pixel[2];
-    }
-    planes
-}
-
 /// Lay `frames` (one temporal group, up to `temporal_patch_size` frames of
 /// `plan.width` x `plan.height` interleaved RGB; the last repeated for the
 /// slots the group did not fill) out as patch rows into `out`, which must
 /// hold `grid_h * grid_w * patch_features` bytes: for every patch its
 /// temporal slots, each slot its channels, each channel the patch's rows.
-/// Each frame is split into channel planes once, so every patch row is a
-/// handful of contiguous copies; a frame that fills several slots is copied
-/// into the first and the row duplicated from there.
+/// Every patch line is written straight from the interleaved bytes of its
+/// frame, with no channel plane in between; a frame that fills several slots
+/// is written into the first and the row duplicated from there.
 fn patchify_group(
     frames: &[&[u8]],
     plan: ResizePlan,
@@ -354,10 +350,9 @@ fn patchify_group(
     let features = settings.patch_features();
     debug_assert_eq!(out.len(), plan.grid_h * plan.grid_w * features);
     debug_assert!(!frames.is_empty());
-    let frame_planes: Vec<[Vec<u8>; 3]> = frames
+    debug_assert!(frames
         .iter()
-        .map(|frame| planes(frame, plan.width, plan.height))
-        .collect();
+        .all(|frame| frame.len() == plan.width * plan.height * CHANNELS));
     let width = plan.width;
     for (row_index, row) in out.chunks_exact_mut(features).enumerate() {
         let patch_row = row_index / plan.grid_w;
@@ -366,14 +361,45 @@ fn patchify_group(
         let left = patch_col * patch;
         for temporal in 0..settings.temporal_patch_size {
             let slot = &mut row[temporal * slot_block..(temporal + 1) * slot_block];
-            match frame_planes.get(temporal) {
-                Some(planes) => {
-                    for (channel, plane) in planes.iter().enumerate() {
-                        let block =
-                            &mut slot[channel * channel_block..(channel + 1) * channel_block];
-                        for (y, line) in block.chunks_exact_mut(patch).enumerate() {
-                            let start = (top + y) * width + left;
-                            line.copy_from_slice(&plane[start..start + patch]);
+            match frames.get(temporal) {
+                Some(frame) => {
+                    let (red, rest) = slot.split_at_mut(channel_block);
+                    let (green, blue) = rest.split_at_mut(channel_block);
+                    for (y, ((r, g), b)) in red
+                        .chunks_exact_mut(patch)
+                        .zip(green.chunks_exact_mut(patch))
+                        .zip(blue.chunks_exact_mut(patch))
+                        .enumerate()
+                    {
+                        let start = ((top + y) * width + left) * CHANNELS;
+                        let pixels = frame[start..start + patch * CHANNELS]
+                            .as_chunks::<CHANNELS>()
+                            .0;
+                        // The released patch size is known here, so its line
+                        // is split over fixed arrays, in a loop of constant
+                        // length; the other sizes go over slices.
+                        if let (Ok(pixels), Ok(r), Ok(g), Ok(b)) = (
+                            <&[[u8; CHANNELS]; DEFAULT_PATCH_SIZE]>::try_from(pixels),
+                            <&mut [u8; DEFAULT_PATCH_SIZE]>::try_from(&mut *r),
+                            <&mut [u8; DEFAULT_PATCH_SIZE]>::try_from(&mut *g),
+                            <&mut [u8; DEFAULT_PATCH_SIZE]>::try_from(&mut *b),
+                        ) {
+                            for x in 0..DEFAULT_PATCH_SIZE {
+                                r[x] = pixels[x][0];
+                                g[x] = pixels[x][1];
+                                b[x] = pixels[x][2];
+                            }
+                        } else {
+                            for (((pixel, r), g), b) in pixels
+                                .iter()
+                                .zip(r.iter_mut())
+                                .zip(g.iter_mut())
+                                .zip(b.iter_mut())
+                            {
+                                *r = pixel[0];
+                                *g = pixel[1];
+                                *b = pixel[2];
+                            }
                         }
                     }
                 }
@@ -389,6 +415,11 @@ fn patchify_group(
             }
         }
     }
+}
+
+/// The request's error for a patch output that cannot be reserved.
+fn refused(error: TryReserveError) -> TransformError {
+    TransformError::ReserveRefused(format!("cannot reserve Muse Spark patch output: {error}"))
 }
 
 /// Muse Spark image and video processor.
@@ -414,7 +445,7 @@ impl MuseSparkVisionProcessor {
 
     /// Resolve the image and video settings, the resize switch and the
     /// normalization of `config` once.
-    pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
+    pub(crate) fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
         let image = MuseSparkVisionSettings::for_images(config);
         Self {
             image,
@@ -433,24 +464,6 @@ impl MuseSparkVisionProcessor {
             MUSE_SPARK_STD,
             settings.patch_size * settings.patch_size,
         )
-    }
-
-    /// The resize plan of a `width` x `height` image under `config`.
-    pub fn image_plan(
-        width: u32,
-        height: u32,
-        config: &PreProcessorConfig,
-    ) -> Result<ResizePlan, TransformError> {
-        MuseSparkVisionSettings::for_images(config).plan(height as usize, width as usize)
-    }
-
-    /// The resize plan of a clip's `width` x `height` frames under `config`.
-    pub fn video_plan(
-        width: u32,
-        height: u32,
-        config: &PreProcessorConfig,
-    ) -> Result<ResizePlan, TransformError> {
-        MuseSparkVisionSettings::for_video(config).plan(height as usize, width as usize)
     }
 
     fn preprocess_frames<'a, I>(
@@ -473,7 +486,7 @@ impl MuseSparkVisionProcessor {
         let mut original = (0u32, 0u32);
         let mut rows_per_group = 0;
         let mut out: Vec<u8> = Vec::new();
-        let mut group: Vec<std::borrow::Cow<'a, [u8]>> = Vec::with_capacity(temporal);
+        let mut group: Vec<std::borrow::Cow<'a, [u8]>> = Vec::with_capacity(temporal.min(count));
         let mut written = 0;
         for (index, (width, height, data)) in frames.enumerate() {
             let plan = match plan {
@@ -481,8 +494,13 @@ impl MuseSparkVisionProcessor {
                 None => {
                     let first = settings.plan(height, width)?;
                     original = (width as u32, height as u32);
-                    rows_per_group = first.grid_h * first.grid_w;
-                    out = vec![0u8; groups * rows_per_group * features];
+                    rows_per_group = first.grid_h.saturating_mul(first.grid_w);
+                    out = buffer_pool::try_take(
+                        groups
+                            .saturating_mul(rows_per_group)
+                            .saturating_mul(features),
+                    )
+                    .map_err(refused)?;
                     plan = Some(first);
                     first
                 }
@@ -591,21 +609,20 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if images.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
+        TransformError::if_empty(images)?;
         let settings = self.image;
         let do_resize = self.do_resize;
         let features = settings.patch_features();
         let mut plans = Vec::with_capacity(images.len());
-        let mut total_rows = 0;
+        let mut total_rows = 0usize;
         for image in images {
             let (width, height) = (image.width() as usize, image.height() as usize);
             let plan = settings.plan(height, width)?;
-            total_rows += plan.grid_h * plan.grid_w;
+            total_rows = total_rows.saturating_add(plan.grid_h.saturating_mul(plan.grid_w));
             plans.push(plan);
         }
-        let mut out = vec![0u8; total_rows * features];
+        let mut out =
+            buffer_pool::try_take(total_rows.saturating_mul(features)).map_err(refused)?;
         let mut tokens = Vec::with_capacity(images.len());
         let mut sizes = Vec::with_capacity(images.len());
         let mut grids = Vec::with_capacity(images.len() * 3);
@@ -848,6 +865,82 @@ mod tests {
         );
     }
 
+    /// The reference classes take a cap written as an integral float as the
+    /// number. Their patch grids: a 1000 x 700 image under `256.0` gets 26 x 38
+    /// as under `256` (50 x 72 under the default cap); a 640 x 480 frame under
+    /// `64.0` gets 14 x 18 as under `64` (20 x 26 under the default cap).
+    #[test]
+    fn a_cap_written_as_an_integral_float_reads_as_the_number() {
+        let config = PreProcessorConfig::from_json(
+            r#"{"max_image_tokens": 256.0, "max_video_frame_tokens": 64.0}"#,
+        )
+        .unwrap();
+        let images = MuseSparkVisionSettings::for_images(&config);
+        assert_eq!(images.max_tokens, 256);
+        let plan = images.plan(700, 1000).unwrap();
+        assert_eq!((plan.grid_h, plan.grid_w, plan.tokens), (26, 38, 247));
+        let video = MuseSparkVisionSettings::for_video(&config);
+        assert_eq!(video.max_tokens, 64);
+        let plan = video.plan(480, 640).unwrap();
+        assert_eq!((plan.grid_h, plan.grid_w, plan.tokens), (14, 18, 63));
+        // The processor a request builds from that config counts the same grid.
+        let processor = MuseSparkVisionProcessor::from_preprocessor_config(&config);
+        assert_eq!(processor.calculate_num_tokens(1000, 700).unwrap(), 247);
+    }
+
+    /// Where no rounding of the ideal grid fits the token cap, the reference
+    /// falls back to the ideal grid with no cap; the plan refuses that grid.
+    /// A one-row strip at the two sides of the image cap and of the video
+    /// frame cap, by the plan alone (no resize is built).
+    #[test]
+    fn a_grid_past_the_token_cap_is_refused() {
+        let images = MuseSparkVisionSettings {
+            patch_size: 14,
+            merge_size: 2,
+            temporal_patch_size: 2,
+            max_tokens: 4096,
+        };
+        let video = MuseSparkVisionSettings {
+            patch_size: 14,
+            merge_size: 2,
+            temporal_patch_size: 2,
+            max_tokens: DEFAULT_MAX_VIDEO_FRAME_TOKENS,
+        };
+        for (settings, served, refused) in [(&images, 114_715, 114_716), (&video, 4_059, 4_060)] {
+            let cap = settings.max_tokens;
+            assert_eq!(settings.plan(1, served).unwrap().tokens, cap);
+            assert_eq!(smart_resize_grid(1, refused, 28, cap), (1, cap + 1));
+            let error = settings.plan(1, refused).unwrap_err().to_string();
+            let expected = format!(
+                "a {refused}x1 input under its cap of {cap} merged tokens: its grid holds {}",
+                cap + 1
+            );
+            assert!(error.contains(&expected), "{error}");
+        }
+    }
+
+    /// A cap the rule cannot read keeps the class default, as an absent key
+    /// does: a fractional float, a string, a negative, a null.
+    #[test]
+    fn a_cap_that_is_no_whole_number_keeps_the_class_default() {
+        for value in ["256.5", r#""256""#, "-1", "null"] {
+            let config = PreProcessorConfig::from_json(&format!(
+                r#"{{"max_image_tokens": {value}, "max_video_frame_tokens": {value}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                MuseSparkVisionSettings::for_images(&config).max_tokens,
+                DEFAULT_MAX_IMAGE_TOKENS,
+                "{value}"
+            );
+            assert_eq!(
+                MuseSparkVisionSettings::for_video(&config).max_tokens,
+                DEFAULT_MAX_VIDEO_FRAME_TOKENS,
+                "{value}"
+            );
+        }
+    }
+
     /// Grids from the reference `smart_resize` (patch 28, cap 4096): inputs
     /// under the cap round each axis independently; a near-square input has
     /// two grids of equal distortion and the set order decides.
@@ -966,6 +1059,71 @@ mod tests {
                 assert!(r > 0.0 && b < 0.0, "row {index}");
             } else {
                 assert!(r < 0.0 && b > 0.0, "row {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_patch_size_keeps_the_reading_order() {
+        // Patch 16 is not the released size, so its lines take the plain copy.
+        // 64x32: four patch columns, the left half red and the right half blue.
+        let image = RgbImage::from_fn(64, 32, |x, _| {
+            Rgb(if x < 32 { [200, 0, 0] } else { [0, 0, 200] })
+        });
+        let config = PreProcessorConfig::from_json(r#"{"patch_size": 16}"#).unwrap();
+        let output = MuseSparkVisionProcessor::from_preprocessor_config(&config)
+            .preprocess(&[&DynamicImage::ImageRgb8(image)])
+            .unwrap();
+        assert_eq!(output.encoder_input.shape(), &[8, 1536]);
+        let values = output.encoder_input.as_f32().into_owned();
+        for index in 0..8 {
+            // The end of the last patch line of the red and of the blue plane.
+            let (r, b) = (values[[index, 255]], values[[index, 767]]);
+            let red = index % 4 < 2;
+            assert_eq!((r > 0.0, b > 0.0), (red, !red), "row {index}");
+        }
+    }
+
+    /// Every value of every row is the byte of its own pixel and channel, at
+    /// the released patch size (the fixed line) and at another (the plain
+    /// copy): no pixel of the image equals its neighbours, so a line, a
+    /// column or a channel out of place changes a value.
+    #[test]
+    fn every_value_of_a_row_is_the_byte_of_its_own_pixel() {
+        let norm = |byte: u8| (f32::from(byte) - 127.5) / 127.5;
+        let pixel = |x: u32, y: u32| {
+            Rgb([
+                ((x * 7 + y * 3) % 256) as u8,
+                ((x * 5 + y * 11) % 256) as u8,
+                ((x + y * 2) % 256) as u8,
+            ])
+        };
+        for patch in [14_usize, 16] {
+            // Four patch columns by two patch rows: the image keeps its size.
+            let side = patch as u32;
+            let image = RgbImage::from_fn(4 * side, 2 * side, pixel);
+            let config =
+                PreProcessorConfig::from_json(&format!(r#"{{"patch_size": {patch}}}"#)).unwrap();
+            let output = MuseSparkVisionProcessor::from_preprocessor_config(&config)
+                .preprocess(&[&DynamicImage::ImageRgb8(image)])
+                .unwrap();
+            let block = patch * patch;
+            let features = 2 * CHANNELS * block;
+            assert_eq!(output.encoder_input.shape(), &[8, features]);
+            let values = output.encoder_input.as_f32().into_owned();
+            for row in 0..8 {
+                for index in 0..features {
+                    // A row is its temporal slots (the image fills both), each
+                    // slot its channels, each channel the lines of the patch.
+                    let channel = index / block % CHANNELS;
+                    let x = (row % 4 * patch + index % patch) as u32;
+                    let y = (row / 4 * patch + index / patch % patch) as u32;
+                    assert_eq!(
+                        values[[row, index]],
+                        norm(pixel(x, y)[channel]),
+                        "patch {patch} row {row} value {index}"
+                    );
+                }
             }
         }
     }
@@ -1093,12 +1251,56 @@ mod tests {
     fn video_frames_resize_under_the_per_frame_cap() {
         let config = video_config();
         // 1280x720 under 256 tokens per frame: the reference grid is 12x21.
-        let plan = MuseSparkVisionProcessor::video_plan(1280, 720, &config).unwrap();
+        let plan = MuseSparkVisionSettings::for_video(&config)
+            .plan(720, 1280)
+            .unwrap();
         assert_eq!((plan.grid_h, plan.grid_w, plan.tokens), (24, 42, 252));
         assert_eq!((plan.width, plan.height), (588, 336));
         // The same frame as an image gets the image cap instead.
-        let plan = MuseSparkVisionProcessor::image_plan(1280, 720, &image_config()).unwrap();
+        let plan = MuseSparkVisionSettings::for_images(&image_config())
+            .plan(720, 1280)
+            .unwrap();
         assert_eq!((plan.grid_h, plan.grid_w, plan.tokens), (52, 92, 1196));
+    }
+
+    /// A batch's and a clip's patch rows are buffers of the pool, and the only
+    /// ones a run takes from it: with the rows written out, the pool holds
+    /// their classes and nothing more, and the next run writes the same bytes
+    /// into them.
+    #[test]
+    fn a_batch_and_a_clip_take_their_rows_alone_from_the_pool() {
+        use crate::buffer_pool::{self, BufferPool};
+
+        static BATCH: BufferPool = BufferPool::new();
+        static CLIP: BufferPool = BufferPool::new();
+        let frame = DynamicImage::ImageRgb8(RgbImage::from_fn(700, 700, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let frames = [frame.clone(), frame.clone()];
+        let image = MuseSparkVisionProcessor::from_preprocessor_config(&image_config());
+        let video = MuseSparkVisionProcessor::from_preprocessor_config(&video_config());
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let bytes = |output: Result<PreprocessedEncoderInputs, TransformError>| {
+            output
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Uint8)
+                .unwrap()
+        };
+        let reused = |pool: &'static BufferPool, kept: usize, run: &dyn Fn() -> Vec<u8>| {
+            buffer_pool::with_pool(pool, || {
+                let first = run();
+                assert_eq!(pool.held(), kept, "the buffers went back to their classes");
+                assert!(run() == first, "the bytes differ on the reused buffers");
+            });
+        };
+        // 700x700 keeps its size as an image: 2,940,000 bytes of rows, and no
+        // channel plane of 490,000 bytes beside them.
+        reused(&BATCH, 4 << 20, &|| bytes(image.preprocess(&[&frame])));
+        // A clip's frame shrinks to 448x448: 1,204,224 bytes of rows.
+        reused(&CLIP, 2 << 20, &|| {
+            bytes(video.preprocess_video(&frames, &clip))
+        });
     }
 
     #[test]
@@ -1119,5 +1321,39 @@ mod tests {
             videos.preprocess_video(&frames, &clip),
             Err(TransformError::InconsistentShapes)
         ));
+    }
+
+    /// A patch row no allocation holds, then sizes `usize` cannot count (the
+    /// patch grid of an image, the rows of a batch, the patch grid of a clip
+    /// whose temporal width no frame list holds): each reads the refused
+    /// reserve.
+    #[test]
+    fn a_patch_output_that_cannot_be_reserved_is_an_error() {
+        let processor = |patch_size, merge_size| {
+            let mut processor = MuseSparkVisionProcessor::new();
+            processor.image.patch_size = patch_size;
+            processor.image.merge_size = merge_size;
+            processor.video = processor.image;
+            processor.do_resize = false;
+            processor
+        };
+        let half = usize::BITS / 2;
+        let image = solid(1, 1, Rgb([0; 3]));
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let mut long_groups = processor(1, 1 << half);
+        long_groups.video.temporal_patch_size = 1 << (usize::BITS - 2);
+
+        for result in [
+            processor(1 << 30, 1).preprocess(&[&image]),
+            processor(1, 1 << half).preprocess(&[&image]),
+            processor(1, (1 << half) - 1).preprocess(&[&image; 2]),
+            long_groups.preprocess_video(std::slice::from_ref(&image), &clip),
+        ] {
+            assert!(
+                matches!(&result, Err(TransformError::ReserveRefused(message))
+                    if message.starts_with("cannot reserve Muse Spark patch output: ")),
+                "{result:?}"
+            );
+        }
     }
 }

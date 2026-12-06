@@ -7,7 +7,15 @@
 //! - MCP tool execution loops within streaming responses
 //! - Event transformation and output index remapping
 
-use std::{borrow::Cow, io, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashSet, VecDeque},
+    future::Future,
+    io,
+    pin::{pin, Pin},
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use axum::{
     body::Body,
@@ -54,14 +62,19 @@ use crate::{
     openai::{
         context::{RequestContext, StreamingEventContext, StreamingRequest},
         mcp::{
+            client_call_output_items, client_function_names, close_streaming_open_items,
             execute_streaming_tool_calls, inject_mcp_metadata_last, prepare_mcp_tools_as_functions,
             resume_payload_in_place, retained_output_items, send_mcp_list_tools_events,
             skip_streaming_tool_calls, StreamAction, StreamingToolHandler, ToolLoopState,
-            TOOL_CALL_LIMIT_REASON,
+            NOT_EXECUTED_AT_STREAM_BREAK, NOT_EXECUTED_AT_TOOL_CALL_LIMIT, TOOL_CALL_LIMIT_REASON,
         },
     },
-    persistence_utils::persist_conversation_items,
+    persistence_utils::persist_conversation_items_owned,
     sse::{sse_channel, SseEncoder, SseSender},
+    upstream_body::{
+        error_body_text, read_response_body_limited, ReadBodyResult, ERROR_BODY_TOO_LARGE,
+        MAX_ERROR_RESPONSE_SIZE,
+    },
 };
 
 /// Apply all transformations to event data in-place (rewrite + transform)
@@ -385,7 +398,9 @@ pub(super) async fn forward_streaming_event(
         pre_parsed,
     } = event;
 
-    if event_name == Some(FunctionCallEvent::ARGUMENTS_DELTA) {
+    // The argument deltas of a call the loop runs are not relayed (its
+    // whole arguments go out at its `arguments.done` event).
+    if event_name == Some(FunctionCallEvent::ARGUMENTS_DELTA) && !handler.holds_client_call() {
         return true;
     }
 
@@ -406,9 +421,18 @@ pub(super) async fn forward_streaming_event(
         return true;
     }
 
+    // The events of a call the client runs pass as the upstream wrote them,
+    // its argument deltas and its `arguments.done` event too: they are the
+    // client's `function_call` events, not the loop's `mcp_call` events.
+    let client_call_event = handler.is_client_call_event(&parsed_data);
+    if event_name == Some(FunctionCallEvent::ARGUMENTS_DELTA) && !client_call_event {
+        return true;
+    }
+
     // Handle function_call_arguments.done - send buffered args first
     let mut mapped_output_index: Option<usize> = None;
     if event_name == Some(FunctionCallEvent::ARGUMENTS_DONE)
+        && !client_call_event
         && !send_buffered_arguments(
             &mut parsed_data,
             handler,
@@ -431,7 +455,9 @@ pub(super) async fn forward_streaming_event(
         parsed_data["output_index"] = json!(mapped);
     }
 
-    apply_event_transformations_inplace(&mut parsed_data, ctx);
+    if !client_call_event {
+        apply_event_transformations_inplace(&mut parsed_data, ctx);
+    }
 
     if let Some(response_obj) = parsed_data
         .get_mut("response")
@@ -451,6 +477,7 @@ pub(super) async fn forward_streaming_event(
     // `String`). On the (practically impossible) serialization error, fall
     // back to forwarding the original raw block unchanged.
     let final_bytes = match event_name {
+        Some(evt) if client_call_event => enc.encode_event(evt, &parsed_data),
         Some(evt) => enc.encode_event(map_event_name(evt), &parsed_data),
         None => enc.encode_data(&parsed_data),
     };
@@ -511,8 +538,9 @@ async fn maybe_inject_tool_in_progress(
     send_sse_event(tx, enc, event_type, &event).await
 }
 
-/// How the tool loop ended: with the model's answer, or at the request's
-/// tool-call allowance before one. Both are a normal end of the run
+/// How the tool loop ended: with the model's answer, behind a turn that
+/// holds a call the client runs, or at the request's tool-call allowance
+/// before an answer. Each is a normal end of the run
 /// (`response.completed`, the response `completed`, the record stored); the
 /// second carries the note the non-streamed loop leaves on the same stop,
 /// `incomplete_details.reason` `max_tool_calls`, so a streamed and a
@@ -520,7 +548,37 @@ async fn maybe_inject_tool_in_progress(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ToolLoopEnd {
     Answered,
+    /// The turn ran calls of the session and holds a call for a function
+    /// the client runs: that call waits for the client's answer, so the
+    /// upstream is not asked again. The response is the turn's, without the
+    /// model's asks for the calls the loop rendered.
+    ClientCall,
     ToolCallLimit,
+}
+
+/// Drops the model's asks for server calls from a final response's items:
+/// the loop rendered each as its own item. A client function's call stays.
+fn drop_server_call_asks(response: &mut Value, original_request: &ResponsesRequest) {
+    if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
+        let retained = retained_output_items(output, original_request);
+        output.clear();
+        output.extend(retained);
+    }
+}
+
+/// [`drop_server_call_asks`] for the end at a call the client runs: the
+/// session ran every call for a name it exposes, a name the request
+/// declares too, so only the calls for the client's own functions stay.
+fn keep_client_calls(
+    response: &mut Value,
+    original_request: &ResponsesRequest,
+    session: &McpToolSession<'_>,
+) {
+    if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
+        let retained = client_call_output_items(output, original_request, session);
+        output.clear();
+        output.extend(retained);
+    }
 }
 
 /// What the non-streamed loop does to a response it ended at the request's
@@ -530,14 +588,10 @@ pub(super) enum ToolLoopEnd {
 /// calls that ran are answered; the ones that did not are not a failure of
 /// the run).
 fn end_at_tool_call_limit(response: &mut Value, original_request: &ResponsesRequest) {
+    drop_server_call_asks(response, original_request);
     let Some(obj) = response.as_object_mut() else {
         return;
     };
-    if let Some(output) = obj.get_mut("output").and_then(Value::as_array_mut) {
-        let retained = retained_output_items(output, original_request);
-        output.clear();
-        output.extend(retained);
-    }
     obj.insert(
         "incomplete_details".to_string(),
         json!({ "reason": TOOL_CALL_LIMIT_REASON }),
@@ -577,8 +631,13 @@ pub(super) fn shape_final_response(
         ctx.previous_response_id,
     );
 
-    if end == ToolLoopEnd::ToolCallLimit {
-        end_at_tool_call_limit(final_response, ctx.original_request);
+    match end {
+        ToolLoopEnd::Answered => {}
+        ToolLoopEnd::ClientCall => match ctx.session {
+            Some(session) => keep_client_calls(final_response, ctx.original_request, session),
+            None => drop_server_call_asks(final_response, ctx.original_request),
+        },
+        ToolLoopEnd::ToolCallLimit => end_at_tool_call_limit(final_response, ctx.original_request),
     }
 }
 
@@ -677,9 +736,15 @@ pub(super) async fn handle_simple_streaming_passthrough(
     worker.record_outcome(status.as_u16());
 
     if !status.is_success() {
-        let error_body = response.text().await.unwrap_or_else(|err| {
-            format!("Failed to read upstream error body: {}", err.without_url())
-        });
+        let error_body = match read_response_body_limited(response, MAX_ERROR_RESPONSE_SIZE).await {
+            ReadBodyResult::Ok(body) => body,
+            ReadBodyResult::TooLarge => {
+                return error::create_error(status, "upstream_error", ERROR_BODY_TOO_LARGE);
+            }
+            // The reader's text of a failed read is the body stream's own, which
+            // carries no request URL.
+            ReadBodyResult::Error(err) => format!("Failed to read upstream error body: {err}"),
+        };
         let error_body = error::sanitize_error_body(&error_body);
         return (status, error_body).into_response();
     }
@@ -762,11 +827,11 @@ pub(super) async fn handle_simple_streaming_passthrough(
                 );
 
                 // Always persist conversation items and response (even without conversation)
-                if let Err(err) = persist_conversation_items(
+                if let Err(err) = persist_conversation_items_owned(
                     storage.conversation.clone(),
                     storage.conversation_item.clone(),
                     storage.response.clone(),
-                    &response_json,
+                    response_json,
                     &original_request,
                     storage.tenant.as_deref(),
                     storage.request_context.clone(),
@@ -800,11 +865,109 @@ pub(super) async fn handle_simple_streaming_passthrough(
     response
 }
 
+/// The most a turn's read-ahead holds, in bytes: what was taken off the
+/// upstream's stream while a tool call ran and the relay has not read yet.
+const READ_AHEAD_BOUND: usize = 8 * 1024 * 1024;
+
+/// One upstream turn's byte stream, read ahead while the turn's tool calls
+/// run. What `read_during` takes off the stream waits here in order, up to
+/// `bound` bytes, and is yielded before the stream is polled again. At the
+/// bound the rest of the turn waits unread until the calls are done.
+struct TurnStream<S> {
+    upstream: S,
+    read_ahead: VecDeque<reqwest::Result<Bytes>>,
+    /// The bytes waiting in `read_ahead`.
+    read_ahead_bytes: usize,
+    /// `READ_AHEAD_BOUND`, or a test's own.
+    bound: usize,
+    /// The stream ended or broke under `read_during`: it is not polled
+    /// again.
+    ended: bool,
+    /// A call of this turn ran under `read_during`: from here on an error
+    /// of the stream ends the turn, not the request.
+    handed_over: bool,
+}
+
+impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin> TurnStream<S> {
+    fn new(upstream: S) -> Self {
+        Self {
+            upstream,
+            read_ahead: VecDeque::new(),
+            read_ahead_bytes: 0,
+            bound: READ_AHEAD_BOUND,
+            ended: false,
+            handed_over: false,
+        }
+    }
+
+    /// Runs `work` to its end and reads the stream meanwhile, up to the
+    /// read-ahead's bound.
+    async fn read_during<T>(&mut self, work: impl Future<Output = T>) -> T {
+        tokio::pin!(work);
+        self.handed_over = true;
+        loop {
+            tokio::select! {
+                output = &mut work => return output,
+                read = futures_util::future::poll_fn(|cx| self.poll_upstream(cx)), if !self.ended && !self.read_ahead_is_full() => match read {
+                    Some(chunk) => {
+                        match &chunk {
+                            Ok(bytes) => self.read_ahead_bytes += bytes.len(),
+                            Err(_) => self.ended = true,
+                        }
+                        self.read_ahead.push_back(chunk);
+                    }
+                    None => self.ended = true,
+                },
+            }
+        }
+    }
+
+    /// Whether the read-ahead holds its bound: the stream waits unread.
+    fn read_ahead_is_full(&self) -> bool {
+        self.read_ahead_bytes >= self.bound
+    }
+
+    fn poll_upstream(&mut self, cx: &mut Context<'_>) -> Poll<Option<reqwest::Result<Bytes>>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        let read = self.upstream.poll_next_unpin(cx);
+        if matches!(read, Poll::Ready(Some(Err(_)) | None)) {
+            self.ended = true;
+        }
+        read
+    }
+}
+
+impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin> Stream for TurnStream<S> {
+    type Item = reqwest::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(chunk) = self.read_ahead.pop_front() {
+            if let Ok(bytes) = &chunk {
+                self.read_ahead_bytes -= bytes.len();
+            }
+            return Poll::Ready(Some(chunk));
+        }
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        self.poll_upstream(cx)
+    }
+}
+
 /// What one relayed upstream stream ended with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelayEnd {
-    /// The model finished without asking for a tool.
+    /// The stream ended in order: the answer of the model, or the end of a
+    /// turn whose closed calls the loop has run. A call the upstream never
+    /// closed may still wait in the handler: behind a call of the turn that
+    /// ran, the loop closes it as not executed.
     Answered,
+    /// The turn was cut behind a call of it the loop ran (its stream broke,
+    /// carried a terminal other than `response.completed`, or ended with
+    /// none): the turn ends there and the loop asks the upstream again.
+    Broke,
     /// The handler holds complete tool calls; the loop executes them.
     ToolCalls,
     /// The client is gone or the stream broke (its error event sent):
@@ -821,17 +984,36 @@ struct RelayFlags {
     mcp_list_tools_sent: bool,
 }
 
-/// Relays one upstream event stream to the client: every block goes through
-/// the handler and is forwarded, buffered or dropped as it says; the MCP
-/// list-tools items (the loop's, built once with its session; none without
-/// one) go out at the first `in_progress` of the first stream; a tool-call
-/// trigger ends the relay with the calls pending in the handler.
+/// The cause an upstream terminal other than `response.completed` names, a
+/// short word: a failed response's error code, an incomplete response's
+/// reason, the `error` event's code. The upstream's free text stays out of
+/// the log.
+fn unfinished_turn_cause(event: &Value) -> Option<&str> {
+    [
+        "/response/error/code",
+        "/response/incomplete_details/reason",
+        "/code",
+    ]
+    .iter()
+    .find_map(|pointer| event.pointer(pointer).and_then(Value::as_str))
+}
+
+/// Relays one upstream event stream to the client: every block but the
+/// upstream's end sentinel (the loop ends the client's stream with its own)
+/// goes through the handler and is forwarded, buffered or dropped as it says;
+/// the MCP list-tools items (the loop's, built once with its session; none
+/// without one) go out at the first `in_progress` of the first stream; a
+/// tool-call trigger ends the relay with the calls pending in the handler.
+/// The caller runs them and relays the same stream again: `chunk_processor`
+/// keeps the blocks this relay split off and did not read, so the next relay
+/// goes on from where this one stopped.
 #[expect(
     clippy::too_many_arguments,
     reason = "The relay reads the loop's client side as the loop's own text did (the sender, the encoder, the sequence number) beside the handler and its two flags; a struct for one call would be a type the loop's other phases do not share."
 )]
 async fn relay_upstream_stream(
-    upstream_stream: &mut (impl Stream<Item = reqwest::Result<Bytes>> + Unpin),
+    upstream_stream: &mut TurnStream<impl Stream<Item = reqwest::Result<Bytes>> + Unpin>,
+    chunk_processor: &mut ChunkProcessor,
     handler: &mut StreamingToolHandler,
     flags: &mut RelayFlags,
     list_tools_items: &[Value],
@@ -840,9 +1022,11 @@ async fn relay_upstream_stream(
     streaming_ctx: &StreamingEventContext<'_>,
     sequence_number: &mut u64,
 ) -> RelayEnd {
-    let mut chunk_processor = ChunkProcessor::new();
     let mut seen_in_progress = false;
-    while let Some(chunk_result) = upstream_stream.next().await {
+    // An empty chunk first: the blocks an earlier relay of this turn left in
+    // the processor are read before the stream is awaited again.
+    let mut chunk_result: reqwest::Result<Bytes> = Ok(Bytes::new());
+    loop {
         match chunk_result {
             Ok(chunk) => {
                 chunk_processor.push_chunk(&chunk);
@@ -851,7 +1035,7 @@ async fn relay_upstream_stream(
                     // Parse event
                     let (event_name, data) = parse_sse_block(raw_block);
 
-                    if data.is_empty() {
+                    if data.is_empty() || data == "[DONE]" {
                         continue;
                     }
 
@@ -866,6 +1050,50 @@ async fn relay_upstream_stream(
 
                     match action {
                         StreamAction::Forward => {
+                            // Behind a call of this turn the loop ran, an
+                            // upstream terminal other than
+                            // `response.completed` ends the turn as a broken
+                            // stream does: it is not forwarded (the loop
+                            // writes the request's one terminal) and the
+                            // upstream is asked again.
+                            if upstream_stream.handed_over || handler.has_waiting_calls() {
+                                let terminal = parsed
+                                    .as_ref()
+                                    .and_then(|v| v.get("type"))
+                                    .and_then(|t| t.as_str())
+                                    .filter(|kind| {
+                                        matches!(
+                                            *kind,
+                                            ResponseEvent::INCOMPLETE
+                                                | ResponseEvent::FAILED
+                                                | "error"
+                                        )
+                                    });
+                                if let Some(terminal) = terminal {
+                                    // What the upstream says of the turn
+                                    // it ends unfinished stays for a final
+                                    // response built from this turn.
+                                    if let Some(event) = parsed.as_ref() {
+                                        handler.accumulator.keep_unfinished_outcome(event);
+                                    }
+                                    // A call that waits for its closing
+                                    // item is handed over first, as it was
+                                    // at its empty `arguments.done` event:
+                                    // the turn then ends behind it.
+                                    if handler.end_waiting_calls() {
+                                        return RelayEnd::ToolCalls;
+                                    }
+                                    if upstream_stream.handed_over {
+                                        warn!(
+                                            event = terminal,
+                                            cause = parsed.as_ref().and_then(unfinished_turn_cause),
+                                            "An upstream turn ended unfinished behind a tool call of that turn: the turn ends there and the upstream is asked again"
+                                        );
+                                        return RelayEnd::Broke;
+                                    }
+                                }
+                            }
+
                             // Skip response.created and response.in_progress on subsequent iterations
                             let should_skip = if flags.first_iteration {
                                 false
@@ -947,7 +1175,11 @@ async fn relay_upstream_stream(
                             // is the LAST event for a given item.
                             // Unlike `ExecuteTools`, this does NOT
                             // kick the tool loop — there is no
-                            // dispatched call to finish.
+                            // dispatched call to finish. The same
+                            // holds for the upstream's own
+                            // `output_item.done` of a call the loop
+                            // took already: the loop writes that
+                            // call's umbrella itself.
                         }
                         StreamAction::ExecuteTools {
                             forward_triggering_event,
@@ -985,11 +1217,48 @@ async fn relay_upstream_stream(
                 }
             }
             Err(e) => {
+                // A call that waits for its closing item is handed over
+                // first, as it was at its empty `arguments.done` event: the
+                // stream is not read again and the turn ends behind it.
+                if handler.end_waiting_calls() {
+                    warn!(
+                        error = %e.without_url(),
+                        "The stream of an upstream turn broke while a tool call waited for its closing item: the call runs and the turn ends there"
+                    );
+                    return RelayEnd::ToolCalls;
+                }
+                // Behind a call of this turn the loop ran, the turn ends at
+                // the error and the upstream is asked again, as it was asked
+                // after every call before one stream served a whole turn.
+                if upstream_stream.handed_over {
+                    warn!(
+                        error = %e.without_url(),
+                        "The stream of an upstream turn broke behind a tool call of that turn: the turn ends there and the upstream is asked again"
+                    );
+                    return RelayEnd::Broke;
+                }
                 let message = format!("Stream error: {}", e.without_url());
                 send_error_event(tx, sse_encoder, sequence_number, STREAM_ERROR, &message).await;
                 return RelayEnd::Stopped;
             }
         }
+        chunk_result = match upstream_stream.next().await {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    // A call an empty `arguments.done` event left waiting for its closing
+    // item is handed over at the stream's end where that item never came.
+    if handler.end_waiting_calls() {
+        return RelayEnd::ToolCalls;
+    }
+    // Behind a call of this turn the loop ran, a stream that ends without
+    // the turn's `response.completed` is a cut turn as well.
+    if upstream_stream.handed_over && !handler.accumulator.is_completed() {
+        warn!(
+            "The stream of an upstream turn ended without its terminal event behind a tool call of that turn: the turn ends there and the upstream is asked again"
+        );
+        return RelayEnd::Broke;
     }
     RelayEnd::Answered
 }
@@ -1030,12 +1299,15 @@ pub(super) fn handle_streaming_with_tool_interception(
 
         // Create session inside spawned task (borrows from orchestrator_clone which lives in closure)
         let session_request_id = format!("resp_{}", uuid::Uuid::now_v7());
-        let session = McpToolSession::new_with_headers(
+        let mut session = McpToolSession::new_with_headers(
             &orchestrator_clone,
             mcp_servers.clone(),
-            &session_request_id,
+            session_request_id,
             forwarded_headers.clone(),
         );
+        if let Some(tools) = original_request.tools.as_deref() {
+            openai_bridge::configure_response_tools_approval(&mut session, tools);
+        }
         let mut current_payload = payload;
         prepare_mcp_tools_as_functions(&mut current_payload, &session);
         let mut flags = RelayFlags {
@@ -1057,7 +1329,22 @@ pub(super) fn handle_streaming_with_tool_interception(
         let auth_header =
             provider.extract_auth_header(headers_opt.as_ref(), worker_api_key.as_ref());
 
-        let (handler, end) = loop {
+        // The read-ahead's bound is logged once a request.
+        let mut read_ahead_full_logged = false;
+        // The functions the client runs, once a request and only where it
+        // declares any: a call for one is never the session's.
+        let client_functions = {
+            let names = client_function_names(&original_request, &session);
+            (!names.is_empty()).then(|| {
+                Arc::new(
+                    names
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect::<HashSet<String>>(),
+                )
+            })
+        };
+        let (handler, end) = 'turns: loop {
             // Make streaming request
             let mut request_builder = client_clone.post(&url_clone).json(&current_payload);
             request_builder = provider.apply_headers(request_builder, auth_header.as_ref());
@@ -1081,104 +1368,229 @@ pub(super) fn handle_streaming_with_tool_interception(
 
             if !response.status().is_success() {
                 let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                let body = error::sanitize_error_body(&body);
+                let body = error_body_text(response).await;
                 let (code, message) = upstream_status_error(status, &body);
                 send_error_event(&tx, &mut sse_encoder, &mut sequence_number, &code, &message)
                     .await;
                 return;
             }
 
-            let mut upstream_stream = response.bytes_stream();
-            let mut handler = StreamingToolHandler::with_starting_index(next_output_index);
+            let mut upstream_stream = TurnStream::new(response.bytes_stream());
+            let mut handler = StreamingToolHandler::with_starting_index(next_output_index)
+                .with_client_functions(client_functions.clone());
             if let Some(ref id) = preserved_response_id {
                 handler.original_response_id = Some(id.clone());
             }
-            let end = relay_upstream_stream(
-                &mut upstream_stream,
-                &mut handler,
-                &mut flags,
-                state.mcp_list_tools_items(&session),
-                &tx,
-                &mut sse_encoder,
-                &streaming_ctx,
-                &mut sequence_number,
-            )
-            .await;
-            if end == RelayEnd::Stopped {
-                return;
-            }
+            // One upstream turn. The relay hands over at each complete call,
+            // the call runs, and the relay reads the same stream on from
+            // where it stopped: a turn that asks for several tools is served
+            // call by call in this one round trip, and the model is not asked
+            // for the rest again.
+            let mut chunk_processor = ChunkProcessor::new();
+            let mut calls_ran = false;
+            let mut turn_answered = false;
+            loop {
+                let end = relay_upstream_stream(
+                    &mut upstream_stream,
+                    &mut chunk_processor,
+                    &mut handler,
+                    &mut flags,
+                    state.mcp_list_tools_items(&session),
+                    &tx,
+                    &mut sse_encoder,
+                    &streaming_ctx,
+                    &mut sequence_number,
+                )
+                .await;
+                if end == RelayEnd::Stopped {
+                    return;
+                }
 
-            next_output_index = handler.next_output_index();
-            if let Some(id) = handler.original_response_id().map(|s| s.to_string()) {
-                preserved_response_id = Some(id);
+                next_output_index = handler.next_output_index();
+                if let Some(id) = handler.original_response_id().map(|s| s.to_string()) {
+                    preserved_response_id = Some(id);
+                }
+
+                // The stream's end: this turn has nothing more to hand over.
+                // Behind a call of it that ran, a call the upstream
+                // announced and never closed is closed as not executed, as
+                // a cut turn's is. An item of another kind the upstream left
+                // open at an in-order end is not closed here.
+                if end == RelayEnd::Answered {
+                    turn_answered = true;
+                    if calls_ran
+                        && !skip_streaming_tool_calls(
+                            handler.take_half_open_calls(),
+                            NOT_EXECUTED_AT_STREAM_BREAK,
+                            &session,
+                            &format_registry,
+                            &tx,
+                            &mut state,
+                            &mut sequence_number,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    break;
+                }
+                // The turn was cut behind a call of it: the turn ends there.
+                // A call it left half-open is closed as not executed, any
+                // other item it left half-open as incomplete with what was
+                // streamed, and the upstream is asked again with the calls
+                // that ran.
+                if end == RelayEnd::Broke {
+                    let half_open = handler.take_half_open_calls();
+                    if !skip_streaming_tool_calls(
+                        half_open,
+                        NOT_EXECUTED_AT_STREAM_BREAK,
+                        &session,
+                        &format_registry,
+                        &tx,
+                        &mut state,
+                        &mut sequence_number,
+                    )
+                    .await
+                        || !close_streaming_open_items(
+                            handler.take_open_items(),
+                            &tx,
+                            &mut state,
+                            &mut sequence_number,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    break;
+                }
+                calls_ran = true;
+
+                // Execute tools
+                let mut pending_calls = handler.take_pending_calls();
+
+                // Check iteration limit
+                state.iteration += 1;
+                state.total_calls += pending_calls.len();
+
+                // Record tool loop iteration metric: one a hand-over, so the
+                // calls of a turn count the same whether the upstream is
+                // asked once for them all or once for each.
+                Metrics::record_mcp_tool_iteration(&original_request.model);
+
+                let effective_limit = match max_tool_calls {
+                    Some(user_max) => user_max.min(DEFAULT_MAX_ITERATIONS),
+                    None => DEFAULT_MAX_ITERATIONS,
+                };
+
+                // The calls that fit the request's remaining allowance run, as
+                // the non-streamed loop runs them; the rest of the batch is the
+                // stop, the loop's end before an answer.
+                let over_limit = state.total_calls.saturating_sub(effective_limit);
+                let mut skipped =
+                    pending_calls.split_off(pending_calls.len().saturating_sub(over_limit));
+
+                // Execute all pending tool calls. Pass the caller-declared tools so
+                // hosted-tool overrides (e.g. image_generation size/quality) are
+                // merged into dispatch args before MCP execution. The request-level
+                // `user` is also forwarded into hosted-tool dispatch args.
+                // The turn's stream goes on being read while the calls run,
+                // up to the read-ahead's bound. The calls' future stays in
+                // this task's own state and is handed over pinned: it is
+                // neither moved into the read's future nor boxed.
+                let executed = {
+                    let calls = pin!(execute_streaming_tool_calls(
+                        pending_calls,
+                        &session,
+                        &format_registry,
+                        &tx,
+                        &mut state,
+                        &mut sequence_number,
+                        &original_request.model,
+                        original_request.tools.as_deref().unwrap_or(&[]),
+                        original_request.user.as_deref(),
+                    ));
+                    upstream_stream.read_during(calls).await
+                };
+                if !executed {
+                    return;
+                }
+                if upstream_stream.read_ahead_is_full() && !read_ahead_full_logged {
+                    read_ahead_full_logged = true;
+                    warn!(
+                        bound_bytes = READ_AHEAD_BOUND,
+                        "The read-ahead of an upstream turn reached its bound while a tool call ran: the rest of the turn waits unread"
+                    );
+                }
+
+                if !skipped.is_empty() {
+                    // The stop ends the turn: a call whose arguments still
+                    // stream there is closed as not executed with the rest.
+                    skipped.extend(handler.take_half_open_calls());
+                    warn!(
+                        effective_limit,
+                        skipped = skipped.len(),
+                        "Reached the tool call limit during streaming: the remaining calls are not executed"
+                    );
+                    if !skip_streaming_tool_calls(
+                        skipped,
+                        NOT_EXECUTED_AT_TOOL_CALL_LIMIT,
+                        &session,
+                        &format_registry,
+                        &tx,
+                        &mut state,
+                        &mut sequence_number,
+                    )
+                    .await
+                        // The stop ends the turn where it stands: an item
+                        // the upstream still holds open there is closed as
+                        // a cut turn's is.
+                        || !close_streaming_open_items(
+                            handler.take_open_items(),
+                            &tx,
+                            &mut state,
+                            &mut sequence_number,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    // The final response of this stop is built from this
+                    // turn's handler: the items the upstream closed in the
+                    // turn, ahead of its first call too, leave it for their
+                    // places among the loop's items, by the output index
+                    // the client read, and are not listed behind the calls.
+                    for (output_index, item) in handler.take_closed_items() {
+                        state.retain_streamed_item(output_index, item);
+                    }
+                    break 'turns (handler, ToolLoopEnd::ToolCallLimit);
+                }
             }
 
             // The model answered without asking for a tool: the loop's end.
-            if end == RelayEnd::Answered {
+            if !calls_ran {
                 break (handler, ToolLoopEnd::Answered);
             }
 
-            // Execute tools
-            let mut pending_calls = handler.take_pending_calls();
-
-            // Check iteration limit
-            state.iteration += 1;
-            state.total_calls += pending_calls.len();
-
-            // Record tool loop iteration metric
-            Metrics::record_mcp_tool_iteration(&original_request.model);
-
-            let effective_limit = match max_tool_calls {
-                Some(user_max) => user_max.min(DEFAULT_MAX_ITERATIONS),
-                None => DEFAULT_MAX_ITERATIONS,
-            };
-
-            // The calls that fit the request's remaining allowance run, as
-            // the non-streamed loop runs them; the rest of the batch is the
-            // stop, the loop's end before an answer.
-            let over_limit = state.total_calls.saturating_sub(effective_limit);
-            let skipped = pending_calls.split_off(pending_calls.len().saturating_sub(over_limit));
-
-            // Execute all pending tool calls. Pass the caller-declared tools so
-            // hosted-tool overrides (e.g. image_generation size/quality) are
-            // merged into dispatch args before MCP execution. The request-level
-            // `user` is also forwarded into hosted-tool dispatch args.
-            if !execute_streaming_tool_calls(
-                pending_calls,
-                &session,
-                &format_registry,
-                &tx,
-                &mut state,
-                &mut sequence_number,
-                &original_request.model,
-                original_request.tools.as_deref().unwrap_or(&[]),
-                original_request.user.as_deref(),
-            )
-            .await
+            // The turn the upstream ended holds a call for a function the
+            // client runs: that call waits for the client's answer, so the
+            // upstream is not asked again and this turn's response is the
+            // final one, its kept items at the indices the client read. A
+            // turn cut behind such a call the upstream closed ends the same
+            // way: the next request would not carry that call.
+            if handler.holds_closed_client_call() || (turn_answered && handler.holds_client_call())
             {
-                return;
+                for (output_index, item) in handler.take_closed_items() {
+                    state.retain_streamed_item(output_index, item);
+                }
+                break (handler, ToolLoopEnd::ClientCall);
             }
 
-            if !skipped.is_empty() {
-                warn!(
-                    effective_limit,
-                    skipped = skipped.len(),
-                    "Reached the tool call limit during streaming: the remaining calls are not executed"
-                );
-                if !skip_streaming_tool_calls(
-                    skipped,
-                    &session,
-                    &format_registry,
-                    &tx,
-                    &mut state,
-                    &mut sequence_number,
-                )
-                .await
-                {
-                    return;
-                }
-                break (handler, ToolLoopEnd::ToolCallLimit);
+            // The next turn's handler replaces this one: the items the
+            // upstream closed in this turn, ahead of its first call too,
+            // stay for the final response, each at the output index the
+            // client read for it.
+            for (output_index, item) in handler.take_closed_items() {
+                state.retain_streamed_item(output_index, item);
             }
 
             // The next turn's payload: this one, the calls just executed
@@ -1204,8 +1616,16 @@ pub(super) fn handle_streaming_with_tool_interception(
 
         // The loop's end, answered or stopped at the tool-call allowance: the
         // final response once, shaped once, the terminal event from it, the
-        // same value the record, the sentinel.
-        let mut final_response = match handler.accumulator.into_final_response() {
+        // same value the record, the sentinel. What the upstream said of a
+        // turn it ended unfinished is read by the end at a client's call
+        // alone: the stop at the tool-call limit leaves the status
+        // `completed` and names its own reason.
+        let accumulator = if end == ToolLoopEnd::ClientCall {
+            handler.accumulator
+        } else {
+            handler.accumulator.without_unfinished_outcome()
+        };
+        let mut final_response = match accumulator.into_final_response() {
             Some(resp) => resp,
             None => {
                 warn!("Final response unavailable; skipping synthetic completion event");
@@ -1233,11 +1653,11 @@ pub(super) fn handle_streaming_with_tool_interception(
 
         if should_store {
             // Always persist conversation items and response (even without conversation)
-            if let Err(err) = persist_conversation_items(
+            if let Err(err) = persist_conversation_items_owned(
                 storage.conversation.clone(),
                 storage.conversation_item.clone(),
                 storage.response.clone(),
-                &final_response,
+                final_response,
                 &original_request,
                 storage.tenant.as_deref(),
                 storage.request_context.clone(),
@@ -1330,1015 +1750,5 @@ pub async fn handle_streaming_response(ctx: RequestContext) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
-    use openai_protocol::responses::ResponseInput;
-
-    use super::*;
-
-    /// The terminal event says `completed` on the wire whatever the shaped
-    /// value carries, and the value is left as it was once the event is out:
-    /// an upstream `incomplete` stays `incomplete` for the record, a value
-    /// without a status gets none.
-    #[tokio::test]
-    async fn the_terminal_event_writes_completed_on_the_wire_and_leaves_the_value_its_own_status() {
-        for (own_status, expected_after) in [
-            (Some("incomplete"), Some(json!("incomplete"))),
-            (None, None),
-        ] {
-            let mut final_response = json!({"id": "resp_1", "object": "response", "output": []});
-            if let Some(status) = own_status {
-                final_response["status"] = json!(status);
-            }
-            let (tx, mut rx) = sse_channel();
-            let mut enc = SseEncoder::new();
-            let mut sequence_number = 3;
-            assert!(
-                send_final_response_event(&mut final_response, &tx, &mut enc, &mut sequence_number)
-                    .await
-            );
-            drop(tx);
-            let frame = rx.recv().await.expect("the terminal").expect("a frame");
-            let frame = String::from_utf8(frame.to_vec()).expect("utf-8");
-            let data = frame
-                .strip_prefix("event: response.completed\ndata: ")
-                .expect("the completed event");
-            let event: Value = serde_json::from_str(data.trim_end()).expect("json");
-            assert_eq!(
-                event["response"]["status"],
-                json!("completed"),
-                "{own_status:?}"
-            );
-            assert_eq!(sequence_number, 4, "{own_status:?}");
-            assert_eq!(
-                final_response.get("status").cloned(),
-                expected_after,
-                "the value keeps its own status once the event is out"
-            );
-        }
-    }
-
-    /// The terminal of a loop stopped at the request's tool-call allowance
-    /// is the terminal of an answered loop, `response.completed` with the
-    /// response `completed` at the stream's own sequence number, plus the
-    /// note the non-streamed loop leaves on the same stop,
-    /// `incomplete_details.reason` `max_tool_calls`; nothing else differs
-    /// between the two frames.
-    #[tokio::test]
-    async fn the_tool_call_limit_terminal_is_the_completed_terminal_with_the_non_streamed_note() {
-        let request = ResponsesRequest {
-            model: "m".to_string(),
-            input: ResponseInput::Text("hi".to_string()),
-            ..Default::default()
-        };
-        let ctx = StreamingEventContext {
-            original_request: &request,
-            previous_response_id: None,
-            session: None,
-            mcp_format_registry: None,
-        };
-        let mut state = ToolLoopState::new(Vec::new());
-        let created =
-            "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\
-             \"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\
-             \"model\":\"m\",\"status\":\"in_progress\",\"output\":[]}}";
-
-        let mut frames = Vec::new();
-        for end in [ToolLoopEnd::Answered, ToolLoopEnd::ToolCallLimit] {
-            let (tx, mut rx) = sse_channel();
-            let mut enc = SseEncoder::new();
-            let mut sequence_number = 7;
-            let mut handler = StreamingToolHandler::with_starting_index(0);
-            handler.accumulator.ingest_block(created);
-            let preserved_id = handler.original_response_id().map(str::to_string);
-            let mut final_response = handler
-                .accumulator
-                .into_final_response()
-                .expect("the final response");
-            shape_final_response(
-                &mut final_response,
-                preserved_id.as_deref(),
-                &mut state,
-                &ctx,
-                end,
-            );
-            assert!(
-                send_final_response_event(
-                    &mut final_response,
-                    &tx,
-                    &mut enc,
-                    &mut sequence_number,
-                )
-                .await
-            );
-            drop(tx);
-            assert_eq!(sequence_number, 8, "{end:?}");
-            let frame = rx.recv().await.expect("the terminal").expect("a frame");
-            assert!(rx.recv().await.is_none(), "one frame, {end:?}");
-            frames.push(String::from_utf8(frame.to_vec()).expect("utf-8"));
-        }
-
-        let data = |frame: &str| -> Value {
-            let data = frame
-                .strip_prefix("event: response.completed\ndata: ")
-                .expect("the completed event");
-            serde_json::from_str(data.trim_end()).expect("json")
-        };
-        let answered = data(&frames[0]);
-        let mut limited = data(&frames[1]);
-        assert_eq!(limited["type"], "response.completed");
-        assert_eq!(limited["sequence_number"], 7);
-        assert_eq!(limited["response"]["status"], "completed");
-        assert_eq!(
-            limited["response"]["incomplete_details"],
-            json!({ "reason": "max_tool_calls" })
-        );
-        assert!(answered["response"].get("incomplete_details").is_none());
-        limited["response"]
-            .as_object_mut()
-            .expect("an object")
-            .remove("incomplete_details");
-        assert_eq!(answered, limited, "the note is the only difference");
-    }
-
-    /// The error event that ends a failed stream is the frame every router
-    /// writes for one, at the stream's own sequence number, which it
-    /// advances; nothing follows it.
-    #[tokio::test]
-    async fn the_error_event_is_the_shared_frame_at_the_streams_sequence_number() {
-        let (tx, mut rx) = sse_channel();
-        let mut enc = SseEncoder::new();
-        let mut sequence_number = 4;
-        send_error_event(
-            &tx,
-            &mut enc,
-            &mut sequence_number,
-            STREAM_ERROR,
-            "Stream error: connection reset",
-        )
-        .await;
-        drop(tx);
-        assert_eq!(sequence_number, 5);
-        let frame = rx.recv().await.expect("the error frame").expect("a frame");
-        assert_eq!(
-            frame,
-            SseEncoder::new().encode_responses_error(
-                "stream_error",
-                "Stream error: connection reset",
-                4
-            )
-        );
-        assert!(rx.recv().await.is_none(), "nothing follows the error event");
-    }
-
-    /// An upstream status answered after the stream began: the body's own
-    /// code (else its type) and message when it carries the error envelope;
-    /// the status's error type, with the status and the body, when it does
-    /// not.
-    #[test]
-    fn an_upstream_status_keeps_the_bodys_code_and_message_when_it_has_them() {
-        let cases = [
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                r#"{"error":{"code":"overloaded","type":"server_error","message":"busy"}}"#,
-                "overloaded",
-                "busy",
-            ),
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
-                "rate_limit_error",
-                "slow down",
-            ),
-            (
-                StatusCode::BAD_REQUEST,
-                r#"{"error":{"message":"bad input"}}"#,
-                "invalid_request_error",
-                "bad input",
-            ),
-            (
-                StatusCode::BAD_GATEWAY,
-                "bad gateway",
-                "server_error",
-                "Upstream error 502 Bad Gateway: bad gateway",
-            ),
-        ];
-        for (status, body, code, message) in cases {
-            assert_eq!(
-                upstream_status_error(status, body),
-                (code.to_string(), message.to_string()),
-                "{status} {body}"
-            );
-        }
-    }
-
-    /// The routed-worker header of a streaming answer names the worker
-    /// masked: the header reaches every client of the stream and the access
-    /// log copies it, so a credential in a worker URL never reaches either.
-    #[tokio::test]
-    async fn the_routed_worker_header_names_the_worker_masked() {
-        use std::sync::Arc;
-
-        use axum::{
-            http::{header::CONTENT_TYPE, StatusCode},
-            routing::any,
-            Router,
-        };
-        use openai_protocol::responses::ResponsesRequest;
-        use serde_json::json;
-        use smg_data_connector::{
-            MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
-        };
-
-        use crate::{
-            openai::context::StorageHandles,
-            test_support::{http_client, StubWorker},
-        };
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("a listener");
-        let port = listener.local_addr().expect("an address").port();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test stub upstream answering one event stream; aborted at the test's end"
-        )]
-        let upstream = tokio::spawn(async move {
-            let app = Router::new().fallback(any(|| async {
-                (
-                    [(CONTENT_TYPE, "text/event-stream")],
-                    "event: response.completed\ndata: {}\n\n",
-                )
-            }));
-            axum::serve(listener, app).await.expect("the stub serves");
-        });
-        let worker_url = format!("http://user:secret@127.0.0.1:{port}");
-        let request: ResponsesRequest =
-            serde_json::from_value(json!({"model": "m", "input": "hi", "stream": true}))
-                .expect("a request");
-        let req = StreamingRequest {
-            url: format!("{worker_url}/v1/responses"),
-            payload: json!({}),
-            original_body: request,
-            previous_response_id: None,
-            existing_mcp_list_tools_labels: Vec::new(),
-            storage: StorageHandles {
-                response: Arc::new(MemoryResponseStorage::new()),
-                conversation: Arc::new(MemoryConversationStorage::new()),
-                conversation_item: Arc::new(MemoryConversationItemStorage::new()),
-                request_context: None,
-                tenant: None,
-            },
-        };
-
-        let response = handle_simple_streaming_passthrough(
-            &http_client(),
-            &StubWorker::at(&worker_url),
-            None,
-            req,
-        )
-        .await;
-        upstream.abort();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let header = response
-            .headers()
-            .get("x-smg-routed-worker-id")
-            .and_then(|value| value.to_str().ok())
-            .expect("the routed-worker header");
-        assert!(!header.contains("secret"), "{header}");
-        assert_eq!(header, format!("http://***@127.0.0.1:{port}"));
-    }
-
-    /// A streamed forward nothing answers: the caller's 502 says why without
-    /// the worker's address. The HTTP client's own error text ends with the
-    /// request URL.
-    #[tokio::test]
-    async fn a_failed_streamed_forward_answers_without_the_workers_address() {
-        use axum::http::StatusCode;
-
-        use crate::test_support::{text_of, RefusedAddress};
-
-        let refused = RefusedAddress::reserve();
-
-        let response = streamed_answer_from(&format!("http://{}", refused.addr())).await;
-
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        let body = text_of(response).await;
-        assert!(!body.contains(&refused.addr().to_string()), "{body}");
-    }
-
-    /// A refusal whose body is lost mid-answer: the caller's answer says so
-    /// without the worker's address. The HTTP client's text of a failed body
-    /// read ends with the request URL.
-    #[tokio::test]
-    async fn an_unread_refusal_is_answered_without_the_workers_address() {
-        use axum::http::StatusCode;
-
-        use crate::test_support::{answering, text_of};
-
-        let addr = answering(500, "short", true).await;
-
-        let response = streamed_answer_from(&format!("http://{addr}")).await;
-
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let body = text_of(response).await;
-        assert!(
-            body.contains("Failed to read upstream error body"),
-            "{body}"
-        );
-        assert!(!body.contains(&addr.to_string()), "{body}");
-    }
-
-    /// The plain streaming path's answer to a streamed request for the worker
-    /// at `worker_url`, over empty stores.
-    async fn streamed_answer_from(worker_url: &str) -> Response {
-        use std::sync::Arc;
-
-        use openai_protocol::responses::ResponsesRequest;
-        use serde_json::json;
-        use smg_data_connector::{
-            MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
-        };
-
-        use crate::{
-            openai::context::StorageHandles,
-            test_support::{http_client, StubWorker},
-        };
-
-        let request: ResponsesRequest =
-            serde_json::from_value(json!({"model": "m", "input": "hi", "stream": true}))
-                .expect("a request");
-        let req = StreamingRequest {
-            url: format!("{worker_url}/v1/responses"),
-            payload: json!({}),
-            original_body: request,
-            previous_response_id: None,
-            existing_mcp_list_tools_labels: Vec::new(),
-            storage: StorageHandles {
-                response: Arc::new(MemoryResponseStorage::new()),
-                conversation: Arc::new(MemoryConversationStorage::new()),
-                conversation_item: Arc::new(MemoryConversationItemStorage::new()),
-                request_context: None,
-                tenant: None,
-            },
-        };
-
-        handle_simple_streaming_passthrough(&http_client(), &StubWorker::at(worker_url), None, req)
-            .await
-    }
-
-    /// A header the upstream sent more than once reaches the client of a
-    /// streamed answer with every value, in order: the relay's copy of the
-    /// preserved headers appends a pair per value instead of keeping the last.
-    #[tokio::test]
-    async fn the_streamed_answer_keeps_every_value_of_a_repeated_upstream_header() {
-        use std::sync::Arc;
-
-        use axum::{
-            http::{
-                header::{CONTENT_TYPE, SET_COOKIE},
-                StatusCode,
-            },
-            response::AppendHeaders,
-            routing::any,
-            Router,
-        };
-        use openai_protocol::responses::ResponsesRequest;
-        use serde_json::json;
-        use smg_data_connector::{
-            MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
-        };
-
-        use crate::{
-            openai::context::StorageHandles,
-            test_support::{http_client, StubWorker},
-        };
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("a listener");
-        let port = listener.local_addr().expect("an address").port();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test stub upstream answering one event stream; aborted at the test's end"
-        )]
-        let upstream = tokio::spawn(async move {
-            // `AppendHeaders`: the plain header array would insert and keep one cookie.
-            let app = Router::new().fallback(any(|| async {
-                (
-                    AppendHeaders([
-                        (CONTENT_TYPE, "text/event-stream"),
-                        (SET_COOKIE, "a=1"),
-                        (SET_COOKIE, "b=2"),
-                    ]),
-                    "event: response.completed\ndata: {}\n\n",
-                )
-            }));
-            axum::serve(listener, app).await.expect("the stub serves");
-        });
-        let worker_url = format!("http://127.0.0.1:{port}");
-        let request: ResponsesRequest =
-            serde_json::from_value(json!({"model": "m", "input": "hi", "stream": true}))
-                .expect("a request");
-        let req = StreamingRequest {
-            url: format!("{worker_url}/v1/responses"),
-            payload: json!({}),
-            original_body: request,
-            previous_response_id: None,
-            existing_mcp_list_tools_labels: Vec::new(),
-            storage: StorageHandles {
-                response: Arc::new(MemoryResponseStorage::new()),
-                conversation: Arc::new(MemoryConversationStorage::new()),
-                conversation_item: Arc::new(MemoryConversationItemStorage::new()),
-                request_context: None,
-                tenant: None,
-            },
-        };
-
-        let response = handle_simple_streaming_passthrough(
-            &http_client(),
-            &StubWorker::at(&worker_url),
-            None,
-            req,
-        )
-        .await;
-        upstream.abort();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let cookies: Vec<_> = response
-            .headers()
-            .get_all(SET_COOKIE)
-            .iter()
-            .map(|value| value.to_str().expect("an ascii cookie"))
-            .collect();
-        assert_eq!(cookies, ["a=1", "b=2"]);
-    }
-
-    /// The relay's inputs: a stream of chunks, one SSE block per chunk.
-    fn chunks(blocks: &[&str]) -> impl Stream<Item = reqwest::Result<Bytes>> + Unpin {
-        let frames: Vec<reqwest::Result<Bytes>> = blocks
-            .iter()
-            .map(|block| Ok(Bytes::from(format!("{block}\n\n"))))
-            .collect();
-        futures_util::stream::iter(frames)
-    }
-
-    const CREATED: &str = "event: response.created\ndata: {\"type\":\"response.created\",\
-                           \"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"object\":\
-                           \"response\",\"created_at\":1,\"model\":\"m\",\"status\":\
-                           \"in_progress\",\"output\":[]}}";
-    const IN_PROGRESS: &str = "event: response.in_progress\ndata: {\"type\":\
-                               \"response.in_progress\",\"sequence_number\":1,\"response\":{\"id\":\
-                               \"resp_1\",\"object\":\"response\",\"created_at\":1,\"model\":\"m\",\
-                               \"status\":\"in_progress\",\"output\":[]}}";
-    const DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\
-                         \"response.output_text.delta\",\"sequence_number\":2,\"item_id\":\"msg_1\",\
-                         \"output_index\":0,\"content_index\":0,\"delta\":\"hi\"}";
-    const COMPLETED: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\
-                             \"sequence_number\":3,\"response\":{\"id\":\"resp_1\",\"object\":\
-                             \"response\",\"created_at\":1,\"model\":\"m\",\"status\":\
-                             \"completed\",\"output\":[]}}";
-    const CALL_ADDED: &str = "event: response.output_item.added\ndata: {\"type\":\
-                              \"response.output_item.added\",\"sequence_number\":1,\"output_index\":0,\
-                              \"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\
-                              \"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}";
-    const CALL_DONE: &str = "event: response.function_call_arguments.done\ndata: {\"type\":\
-                             \"response.function_call_arguments.done\",\"sequence_number\":2,\
-                             \"item_id\":\"fc_1\",\"output_index\":0,\"arguments\":\"{}\"}";
-
-    /// Relays `blocks` through a fresh context with no session; the client
-    /// reads the frames as they come, or is gone before the first one. Returns
-    /// the relay's end, the frames, the sequence number and the count of
-    /// blocks the relay left unread.
-    async fn relayed(
-        blocks: &[&str],
-        flags: &mut RelayFlags,
-        handler: &mut StreamingToolHandler,
-        connected: bool,
-    ) -> (RelayEnd, Vec<String>, u64, usize) {
-        let request = ResponsesRequest {
-            model: "m".to_string(),
-            input: ResponseInput::Text("hi".to_string()),
-            ..Default::default()
-        };
-        let ctx = StreamingEventContext {
-            original_request: &request,
-            previous_response_id: None,
-            session: None,
-            mcp_format_registry: None,
-        };
-        let (tx, rx) = sse_channel();
-        let rx = connected.then_some(rx);
-        let mut encoder = SseEncoder::new();
-        let mut sequence_number = 0;
-        let mut upstream = chunks(blocks);
-        let relay = async {
-            let end = relay_upstream_stream(
-                &mut upstream,
-                handler,
-                flags,
-                &[],
-                &tx,
-                &mut encoder,
-                &ctx,
-                &mut sequence_number,
-            )
-            .await;
-            drop(tx);
-            end
-        };
-        let read = async {
-            let mut frames = Vec::new();
-            if let Some(mut rx) = rx {
-                while let Some(frame) = rx.recv().await {
-                    let frame = frame.expect("a frame");
-                    frames.push(String::from_utf8(frame.to_vec()).expect("utf-8"));
-                }
-            }
-            frames
-        };
-        let (end, frames) = tokio::join!(relay, read);
-        let unread = upstream.count().await;
-        (end, frames, sequence_number, unread)
-    }
-
-    /// The first stream's events reach the client in order, re-stamped from
-    /// the stream's own sequence number; the upstream's `response.completed`
-    /// is not among them (the loop's end sends the terminal); the relay ends
-    /// answered with the response id kept and the list-tools step taken.
-    #[tokio::test]
-    async fn the_first_stream_is_forwarded_and_ends_answered() {
-        let mut flags = RelayFlags {
-            first_iteration: true,
-            mcp_list_tools_sent: false,
-        };
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        let (end, frames, sequence_number, unread) = relayed(
-            &[CREATED, IN_PROGRESS, DELTA, COMPLETED],
-            &mut flags,
-            &mut handler,
-            true,
-        )
-        .await;
-        assert_eq!(end, RelayEnd::Answered);
-        assert_eq!(unread, 0, "the stream is read to its end");
-        let events: Vec<&str> = frames
-            .iter()
-            .map(|frame| frame.split('\n').next().expect("an event line"))
-            .collect();
-        assert_eq!(
-            events,
-            [
-                "event: response.created",
-                "event: response.in_progress",
-                "event: response.output_text.delta"
-            ]
-        );
-        assert_eq!(sequence_number, 3);
-        assert_eq!(handler.original_response_id(), Some("resp_1"));
-        assert!(flags.mcp_list_tools_sent);
-    }
-
-    /// A resumed stream (after a tool round) skips its own `response.created`
-    /// and `response.in_progress`: the client saw the first stream's.
-    #[tokio::test]
-    async fn a_resumed_stream_skips_created_and_in_progress() {
-        let mut flags = RelayFlags {
-            first_iteration: false,
-            mcp_list_tools_sent: true,
-        };
-        let mut handler = StreamingToolHandler::with_starting_index(1);
-        let (end, frames, sequence_number, unread) = relayed(
-            &[CREATED, IN_PROGRESS, DELTA, COMPLETED],
-            &mut flags,
-            &mut handler,
-            true,
-        )
-        .await;
-        assert_eq!(end, RelayEnd::Answered);
-        assert_eq!(unread, 0, "the stream is read to its end");
-        assert_eq!(frames.len(), 1, "{frames:?}");
-        assert!(frames[0].starts_with("event: response.output_text.delta"));
-        assert_eq!(sequence_number, 1);
-    }
-
-    /// A function call the upstream completes ends the relay with the call
-    /// pending in the handler: the loop's tool phase runs it, and the blocks
-    /// after the trigger are not read by this relay.
-    #[tokio::test]
-    async fn a_completed_tool_call_ends_the_relay_with_the_call_pending() {
-        let mut flags = RelayFlags {
-            first_iteration: true,
-            mcp_list_tools_sent: false,
-        };
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        let (end, _frames, _, unread) = relayed(
-            &[CREATED, CALL_ADDED, CALL_DONE, COMPLETED],
-            &mut flags,
-            &mut handler,
-            true,
-        )
-        .await;
-        assert_eq!(end, RelayEnd::ToolCalls);
-        assert_eq!(unread, 1, "the completed after the trigger is not read");
-        assert_eq!(handler.take_pending_calls().len(), 1);
-    }
-
-    /// A client that is gone before the first frame stops the relay at that
-    /// frame: the frame is numbered, its send fails, nothing is read further
-    /// and nothing reaches the client.
-    #[tokio::test]
-    async fn a_gone_client_stops_the_relay() {
-        let mut flags = RelayFlags {
-            first_iteration: true,
-            mcp_list_tools_sent: false,
-        };
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        let (end, frames, sequence_number, unread) = relayed(
-            &[CREATED, DELTA, COMPLETED],
-            &mut flags,
-            &mut handler,
-            false,
-        )
-        .await;
-        assert_eq!(end, RelayEnd::Stopped);
-        assert_eq!(unread, 2, "the relay stops at the first refused send");
-        assert!(frames.is_empty());
-        assert_eq!(sequence_number, 1);
-    }
-
-    /// The whole interception path against a stub upstream that answers one
-    /// four-event stream: the client reads the stream's events, the loop's
-    /// terminal and the sentinel.
-    #[tokio::test]
-    async fn a_tool_interception_stream_ends_with_the_terminal_and_the_sentinel() {
-        use std::sync::Arc;
-
-        use axum::{
-            http::{header::CONTENT_TYPE, StatusCode},
-            routing::any,
-            Router,
-        };
-        use smg_data_connector::{
-            MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
-        };
-        use smg_mcp::McpConfig;
-
-        use crate::{
-            openai::context::StorageHandles, openai_bridge::FormatRegistry,
-            test_support::http_client,
-        };
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("a listener");
-        let port = listener.local_addr().expect("an address").port();
-        let body = [CREATED, IN_PROGRESS, DELTA, COMPLETED].join("\n\n") + "\n\n";
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test stub upstream answering one event stream per request; aborted at the test's end"
-        )]
-        let upstream = tokio::spawn(async move {
-            let app = Router::new().fallback(any(move || {
-                let body = body.clone();
-                async move { ([(CONTENT_TYPE, "text/event-stream")], body) }
-            }));
-            axum::serve(listener, app).await.expect("the stub serves");
-        });
-        let orchestrator = Arc::new(
-            McpOrchestrator::new(McpConfig::default())
-                .await
-                .expect("an orchestrator with no servers"),
-        );
-        let client = http_client();
-        let storage = StorageHandles {
-            response: Arc::new(MemoryResponseStorage::new()),
-            conversation: Arc::new(MemoryConversationStorage::new()),
-            conversation_item: Arc::new(MemoryConversationItemStorage::new()),
-            request_context: None,
-            tenant: None,
-        };
-        let request: ResponsesRequest =
-            serde_json::from_value(json!({"model": "m", "input": "hi", "stream": true}))
-                .expect("a request");
-        let req = StreamingRequest {
-            url: format!("http://127.0.0.1:{port}/v1/responses"),
-            payload: json!({"model": "m", "input": "hi", "stream": true}),
-            original_body: request,
-            previous_response_id: None,
-            existing_mcp_list_tools_labels: Vec::new(),
-            storage: StorageHandles {
-                response: Arc::clone(&storage.response),
-                conversation: Arc::clone(&storage.conversation),
-                conversation_item: Arc::clone(&storage.conversation_item),
-                request_context: None,
-                tenant: None,
-            },
-        };
-        let response = handle_streaming_with_tool_interception(
-            &client,
-            None,
-            None,
-            req,
-            &orchestrator,
-            FormatRegistry::new(),
-            Vec::new(),
-        );
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("the stream to its end");
-        let text = String::from_utf8(bytes.to_vec()).expect("utf-8");
-        assert!(text.contains("event: response.created\n"), "{text}");
-        assert!(
-            text.contains("event: response.output_text.delta\n"),
-            "{text}"
-        );
-        assert!(text.contains("event: response.completed\n"), "{text}");
-        assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
-        upstream.abort();
-    }
-
-    /// The streaming MCP relay hands its request payload to the loop it
-    /// spawns instead of copying it: what the call itself allocates before
-    /// the loop runs a single turn (the task, the channel, the loop's own
-    /// state) does not grow with the request body, where a copy of the whole
-    /// JSON tree would grow with it byte for byte. The stub upstream's
-    /// received body is the one serialization the turn needs, as before. The
-    /// counts are printed for the Numbers table.
-    #[tokio::test]
-    #[expect(
-        clippy::print_stderr,
-        reason = "the exchange's allocation counts, read from the test's output by the measurement of the relay"
-    )]
-    async fn a_streaming_mcp_request_hands_its_payload_to_the_loop_without_a_copy() {
-        use std::sync::{Arc, Mutex};
-
-        use axum::{
-            extract::Request,
-            http::{header::CONTENT_TYPE, StatusCode},
-            routing::any,
-            Router,
-        };
-        use smg_data_connector::{
-            MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
-        };
-        use smg_mcp::McpConfig;
-
-        use crate::{
-            openai::context::StorageHandles,
-            openai_bridge::FormatRegistry,
-            test_support::{counting_alloc, http_client},
-        };
-
-        let orchestrator = Arc::new(
-            McpOrchestrator::new(McpConfig::default())
-                .await
-                .expect("an orchestrator with no servers"),
-        );
-        let client = http_client();
-        let answer = [CREATED, IN_PROGRESS, COMPLETED].join("\n\n") + "\n\n";
-
-        // (input length, body length, bytes the call allocated) per request.
-        let mut by_the_call = Vec::new();
-        for input_len in [2usize, 64 * 1024] {
-            let input = "x".repeat(input_len);
-            let payload = json!({"model": "m", "input": input, "stream": true});
-            let body_len = serde_json::to_vec(&payload).expect("the body").len();
-            let request: ResponsesRequest =
-                serde_json::from_value(payload.clone()).expect("a request");
-
-            // The stub keeps the body of the one request it answers.
-            let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("a listener");
-            let port = listener.local_addr().expect("an address").port();
-            let (bodies, answer) = (Arc::clone(&received), answer.clone());
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "test stub upstream answering one event stream per request; aborted at the test's end"
-            )]
-            let upstream = tokio::spawn(async move {
-                let app = Router::new().fallback(any(move |req: Request| {
-                    let (bodies, answer) = (Arc::clone(&bodies), answer.clone());
-                    async move {
-                        let body = axum::body::to_bytes(req.into_body(), usize::MAX)
-                            .await
-                            .expect("the request body");
-                        bodies.lock().expect("the bodies").push(body.to_vec());
-                        ([(CONTENT_TYPE, "text/event-stream")], answer)
-                    }
-                }));
-                axum::serve(listener, app).await.expect("the stub serves");
-            });
-            let req = StreamingRequest {
-                url: format!("http://127.0.0.1:{port}/v1/responses"),
-                payload,
-                original_body: request,
-                previous_response_id: None,
-                existing_mcp_list_tools_labels: Vec::new(),
-                storage: StorageHandles {
-                    response: Arc::new(MemoryResponseStorage::new()),
-                    conversation: Arc::new(MemoryConversationStorage::new()),
-                    conversation_item: Arc::new(MemoryConversationItemStorage::new()),
-                    request_context: None,
-                    tenant: None,
-                },
-            };
-
-            // The call spawns the loop and returns; on this current-thread
-            // runtime the loop has not run yet, so the counters move only by
-            // what the call itself allocated.
-            let (calls_before, bytes_before) = (counting_alloc::calls(), counting_alloc::bytes());
-            let response = handle_streaming_with_tool_interception(
-                &client,
-                None,
-                None,
-                req,
-                &orchestrator,
-                FormatRegistry::new(),
-                Vec::new(),
-            );
-            let bytes_by_the_call = counting_alloc::bytes() - bytes_before;
-            assert_eq!(response.status(), StatusCode::OK);
-            let stream = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("the stream to its end");
-            let (exchange_calls, exchange_bytes) = (
-                counting_alloc::calls() - calls_before,
-                counting_alloc::bytes() - bytes_before,
-            );
-            upstream.abort();
-
-            eprintln!(
-                "input {input_len} bytes (body {body_len} bytes): the call allocated {bytes_by_the_call} bytes before the loop ran; the exchange {exchange_calls} allocation calls, {exchange_bytes} bytes"
-            );
-            let stream = String::from_utf8(stream.to_vec()).expect("utf-8");
-            assert!(stream.ends_with("data: [DONE]\n\n"), "{stream}");
-            let bodies = received.lock().expect("the bodies");
-            assert_eq!(bodies.len(), 1, "one turn, one upstream request");
-            let on_the_wire: Value = serde_json::from_slice(&bodies[0]).expect("the body is JSON");
-            assert_eq!(on_the_wire["input"].as_str().map(str::len), Some(input_len));
-            assert_eq!(on_the_wire["model"], json!("m"));
-            by_the_call.push((input_len, body_len, bytes_by_the_call));
-        }
-
-        let [(_, _, small), (_, large_body, large)] = by_the_call[..] else {
-            panic!("two requests measured, {by_the_call:?}");
-        };
-        let growth = large.saturating_sub(small);
-        assert!(
-            growth * 4 < large_body,
-            "the call's allocation grew by {growth} bytes for a {large_body}-byte body (small request {small} bytes, large {large}): the payload was copied, not moved"
-        );
-    }
-
-    /// A tool loop whose upstream answers with a large final response (64
-    /// message items of 2 KiB) ends with the same items on the wire, in the
-    /// `response.completed` event, and in the stored record, the record
-    /// carrying the upstream's status. The allocation count of the whole
-    /// exchange is printed for the measurement of the loop's end.
-    #[tokio::test]
-    async fn a_large_final_response_is_streamed_and_stored_with_the_same_items() {
-        use std::sync::Arc;
-
-        use axum::{
-            http::{header::CONTENT_TYPE, StatusCode},
-            routing::any,
-            Router,
-        };
-        use smg_data_connector::{
-            MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
-            ResponseId,
-        };
-        use smg_mcp::McpConfig;
-
-        use crate::{
-            openai::context::StorageHandles,
-            openai_bridge::FormatRegistry,
-            test_support::{counting_alloc, http_client},
-        };
-
-        let text = "x".repeat(2048);
-        let items: Vec<Value> = (0..64)
-            .map(|i| {
-                json!({
-                    "type": "message", "id": format!("msg_{i}"), "role": "assistant",
-                    "status": "completed",
-                    "content": [{"type": "output_text", "text": text, "annotations": []}]
-                })
-            })
-            .collect();
-        let completed = format!(
-            "event: response.completed\ndata: {}",
-            json!({
-                "type": "response.completed", "sequence_number": 3,
-                "response": {
-                    "id": "resp_1", "object": "response", "created_at": 1, "model": "m",
-                    "status": "incomplete", "output": items
-                }
-            })
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("a listener");
-        let port = listener.local_addr().expect("an address").port();
-        let body = [CREATED, IN_PROGRESS, completed.as_str()].join("\n\n") + "\n\n";
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test stub upstream answering one event stream per request; aborted at the test's end"
-        )]
-        let upstream = tokio::spawn(async move {
-            let app = Router::new().fallback(any(move || {
-                let body = body.clone();
-                async move { ([(CONTENT_TYPE, "text/event-stream")], body) }
-            }));
-            axum::serve(listener, app).await.expect("the stub serves");
-        });
-        let orchestrator = Arc::new(
-            McpOrchestrator::new(McpConfig::default())
-                .await
-                .expect("an orchestrator with no servers"),
-        );
-        let client = http_client();
-        let storage = StorageHandles {
-            response: Arc::new(MemoryResponseStorage::new()),
-            conversation: Arc::new(MemoryConversationStorage::new()),
-            conversation_item: Arc::new(MemoryConversationItemStorage::new()),
-            request_context: None,
-            tenant: None,
-        };
-        let request: ResponsesRequest =
-            serde_json::from_value(json!({"model": "m", "input": "hi", "stream": true}))
-                .expect("a request");
-        let req = StreamingRequest {
-            url: format!("http://127.0.0.1:{port}/v1/responses"),
-            payload: json!({"model": "m", "input": "hi", "stream": true}),
-            original_body: request,
-            previous_response_id: None,
-            existing_mcp_list_tools_labels: Vec::new(),
-            storage: StorageHandles {
-                response: Arc::clone(&storage.response),
-                conversation: Arc::clone(&storage.conversation),
-                conversation_item: Arc::clone(&storage.conversation_item),
-                request_context: None,
-                tenant: None,
-            },
-        };
-
-        let allocations_before = counting_alloc::calls();
-        let response = handle_streaming_with_tool_interception(
-            &client,
-            None,
-            None,
-            req,
-            &orchestrator,
-            FormatRegistry::new(),
-            Vec::new(),
-        );
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("the stream to its end");
-        let stored = storage
-            .response
-            .get_response(&ResponseId::from("resp_1"))
-            .await
-            .expect("the storage answers")
-            .expect("the record");
-        let allocations = counting_alloc::calls() - allocations_before;
-        #[expect(
-            clippy::print_stderr,
-            reason = "the exchange's allocation count, read from the test's output by the measurement of the loop's end"
-        )]
-        {
-            eprintln!("allocations during the streamed loop with 64 items: {allocations}");
-        }
-        upstream.abort();
-
-        let stream = String::from_utf8(bytes.to_vec()).expect("utf-8");
-        let completed_frame = stream
-            .split("\n\n")
-            .find(|frame| frame.starts_with("event: response.completed\n"))
-            .expect("the terminal event");
-        let data = completed_frame
-            .strip_prefix("event: response.completed\ndata: ")
-            .expect("the terminal's data");
-        let event: Value = serde_json::from_str(data).expect("the terminal's JSON");
-        let on_the_wire = &event["response"];
-        assert_eq!(on_the_wire["id"], json!("resp_1"));
-        assert_eq!(on_the_wire["status"], json!("completed"));
-        assert_eq!(on_the_wire["output"].as_array().map(Vec::len), Some(64));
-        assert_eq!(
-            stored.raw_response["output"], on_the_wire["output"],
-            "the record and the wire carry the same items"
-        );
-        assert_eq!(
-            stored.raw_response["status"],
-            json!("incomplete"),
-            "the record keeps the status the upstream reported; the wire said completed"
-        );
-        assert!(stream.ends_with("data: [DONE]\n\n"), "{stream}");
-    }
-}
+#[path = "../../../tests/unit/openai/responses/streaming/tests.rs"]
+mod tests;

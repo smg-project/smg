@@ -7,7 +7,7 @@ use std::{
 };
 
 use engine_zmq_adapter::{connect_with_eos, EosTokenIds, Handshake, ZmqEngineClient};
-use engine_zmq_client::{EngineLiveness, StartupBudget};
+use engine_zmq_client::{EngineLiveness, LoadSignal, StartupBudget};
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::worker::RuntimeType;
 use tracing::{error, info, warn};
@@ -129,6 +129,10 @@ pub(crate) async fn connect_engine(
                 return;
             }
             silence.apply(&client);
+            // From here on the client's own writes (dispatches, routed
+            // batches, releases) are told to the load records' readers, as
+            // the load tracker's are.
+            client.signal_loads(link.load_signal.clone());
             info!(
                 handshake = %handshake_address,
                 engines = engine_count,
@@ -138,6 +142,8 @@ pub(crate) async fn connect_engine(
                 words.peer
             );
             let _ = link.client.set(client);
+            // The ranks, their capacity and their entries appeared.
+            link.load_signal.bump();
         }
         Err(connect_error) => {
             let ceiling = startup_ceiling
@@ -164,6 +170,20 @@ pub(crate) struct EngineLink {
     /// (it polls the engine process it launched); they extend the handshake's
     /// silence bound.
     pub(crate) liveness: EngineLiveness,
+    /// Bumped at every write that may move a rank's load record: by the
+    /// connected client at its own (dispatches, routed batches, releases),
+    /// by the servicer's load tracker at its own, and at the connect and the
+    /// state's end. The records-only stream waits on it
+    /// ([`crate::load_stream`]).
+    pub(crate) load_signal: LoadSignal,
+}
+
+impl Drop for EngineLink {
+    /// The servicer state is going: its records-only streams wake, find it
+    /// gone and end.
+    fn drop(&mut self) {
+        self.load_signal.bump();
+    }
 }
 
 impl EngineLink {
@@ -214,31 +234,5 @@ impl EngineLink {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn without_a_directory_the_slot_holds_none() {
-        let slot = TokenizerSlot::new();
-        load_tokenizer_once(&slot, None).await;
-        assert!(matches!(slot.get(), Some(None)));
-    }
-
-    #[tokio::test]
-    async fn a_directory_that_does_not_load_leaves_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let slot = TokenizerSlot::new();
-        load_tokenizer_once(&slot, Some(dir.path().to_str().unwrap())).await;
-        assert!(matches!(slot.get(), Some(None)));
-    }
-
-    #[tokio::test]
-    async fn a_slot_already_set_is_left_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let slot = TokenizerSlot::new();
-        let _ = slot.set(None);
-        // Nothing is loaded for a set slot (the directory is not read).
-        load_tokenizer_once(&slot, Some(dir.path().to_str().unwrap())).await;
-        assert!(matches!(slot.get(), Some(None)));
-    }
-}
+#[path = "../tests/unit/engine_link/tests.rs"]
+mod tests;

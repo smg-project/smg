@@ -23,7 +23,7 @@ pub mod transcription {
 
     /// Qwen3-ASR: transcript forced via a `language {name}<asr_text>`
     /// assistant continuation; `<asr_text>` framing stripped from the output.
-    pub struct Qwen3Asr;
+    pub(crate) struct Qwen3Asr;
 
     impl TranscriptionFamily for Qwen3Asr {
         fn name(&self) -> &'static str {
@@ -52,13 +52,13 @@ pub mod transcription {
 
     /// The tag Qwen3-ASR emits (and the continuation prompt pre-seeds)
     /// between the language header and the transcript body.
-    pub const ASR_TEXT_TAG: &str = "<asr_text>";
+    pub(crate) const ASR_TEXT_TAG: &str = "<asr_text>";
 
     /// Byte cap on caller prompts, applied before sanitization.
     pub const MAX_PROMPT_BYTES: usize = 4096;
 
     /// `(code, name)` pairs of the languages the checkpoint transcribes.
-    pub const SUPPORTED_LANGUAGES: &[(&str, &str)] = &[
+    pub(crate) const SUPPORTED_LANGUAGES: &[(&str, &str)] = &[
         ("ar", "Arabic"),
         ("yue", "Cantonese"),
         ("zh", "Chinese"),
@@ -92,7 +92,7 @@ pub mod transcription {
     ];
 
     /// Whether a model id, path, or label value names this family.
-    pub fn is_qwen3_asr_identifier(value: &str) -> bool {
+    pub(crate) fn is_qwen3_asr_identifier(value: &str) -> bool {
         let value = value.to_ascii_lowercase();
         value.contains("qwen3-asr") || value.contains("qwen3_asr")
     }
@@ -100,7 +100,7 @@ pub mod transcription {
     /// Sanitize a caller prompt: cap its size, then strip ChatML-like
     /// control tokens and the [`ASR_TEXT_TAG`] to a fixpoint, so a prompt
     /// cannot smuggle framing the output parser would misread.
-    pub fn sanitize_prompt(mut text: String) -> Result<String, PromptTooLong> {
+    pub(crate) fn sanitize_prompt(mut text: String) -> Result<String, PromptTooLong> {
         if text.len() > MAX_PROMPT_BYTES {
             return Err(PromptTooLong {
                 max_bytes: MAX_PROMPT_BYTES,
@@ -116,29 +116,38 @@ pub mod transcription {
         }
     }
 
+    /// One pass over `text` that drops every `<|token|>` whose token is not
+    /// empty and holds no `|`. The first closer at or after an opener's body is
+    /// found once and reused by every later opener whose body does not pass
+    /// it, so a pass reads the text once.
     fn strip_chatml_like_tokens(text: &str) -> String {
-        let mut remaining = text;
         let mut output = String::with_capacity(text.len());
-        while let Some(start) = remaining.find("<|") {
-            output.push_str(&remaining[..start]);
-            let candidate = &remaining[start + 2..];
-            if let Some(end) = candidate.find("|>") {
-                let token = &candidate[..end];
-                if !token.is_empty() && !token.contains('|') {
-                    remaining = &candidate[end + 2..];
-                    continue;
-                }
+        let mut read = 0;
+        // Where the last search for a closer ended: at a closer, or at the end
+        // of the text where the rest holds none.
+        let mut closer = 0;
+        while let Some(found) = text[read..].find("<|") {
+            let start = read + found;
+            output.push_str(&text[read..start]);
+            let body = start + 2;
+            if closer < body {
+                closer = text[body..].find("|>").map_or(text.len(), |at| body + at);
             }
-            output.push_str("<|");
-            remaining = candidate;
+            let token = &text[body..closer];
+            if closer < text.len() && !token.is_empty() && !token.contains('|') {
+                read = closer + 2;
+            } else {
+                output.push_str("<|");
+                read = body;
+            }
         }
-        output.push_str(remaining);
+        output.push_str(&text[read..]);
         output
     }
 
     /// Resolve a language code or English name to the checkpoint's canonical
     /// language name; `None` in and blank map to `None` out.
-    pub fn normalize_language(
+    pub(crate) fn normalize_language(
         language: Option<&str>,
     ) -> Result<Option<String>, UnsupportedLanguage> {
         let Some(language) = language.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -155,7 +164,7 @@ pub mod transcription {
 
     /// Strip the model's framing from raw chat content: drop `<|im_end|>`,
     /// keep everything after the [`ASR_TEXT_TAG`] when present.
-    pub fn parse_transcript(raw: &str) -> String {
+    pub(crate) fn parse_transcript(raw: &str) -> String {
         let cleaned = raw.replace("<|im_end|>", "");
         let cleaned = cleaned.trim();
         cleaned
@@ -251,6 +260,95 @@ pub mod transcription {
             assert_eq!(sanitize_prompt(adversarial).unwrap(), "");
         }
 
+        /// The pass as it stood while every opener searched its own closer: the
+        /// answers a pass must keep.
+        fn strip_by_a_search_an_opener(text: &str) -> String {
+            let mut remaining = text;
+            let mut output = String::with_capacity(text.len());
+            while let Some(start) = remaining.find("<|") {
+                output.push_str(&remaining[..start]);
+                let candidate = &remaining[start + 2..];
+                if let Some(end) = candidate.find("|>") {
+                    let token = &candidate[..end];
+                    if !token.is_empty() && !token.contains('|') {
+                        remaining = &candidate[end + 2..];
+                        continue;
+                    }
+                }
+                output.push_str("<|");
+                remaining = candidate;
+            }
+            output.push_str(remaining);
+            output
+        }
+
+        fn clean_by_a_search_an_opener(mut text: String) -> String {
+            loop {
+                let cleaned = strip_by_a_search_an_opener(&text).replace(ASR_TEXT_TAG, "");
+                if cleaned == text {
+                    return text;
+                }
+                text = cleaned;
+            }
+        }
+
+        fn assert_cleans_alike(text: &str) {
+            assert_eq!(
+                strip_chatml_like_tokens(text),
+                strip_by_a_search_an_opener(text),
+                "one pass over {text:?}"
+            );
+            assert_eq!(
+                sanitize_prompt(text.to_string()).unwrap(),
+                clean_by_a_search_an_opener(text.to_string()),
+                "the fixpoint of {text:?}"
+            );
+        }
+
+        #[test]
+        fn a_pass_that_keeps_the_closer_cleans_as_a_search_an_opener_did() {
+            // Every text of up to eight of the four bytes a control token is made of.
+            for len in 0..=8_u32 {
+                for code in 0..4_usize.pow(len) {
+                    let text: String = (0..len)
+                        .map(|place| match (code >> (2 * place)) & 3 {
+                            0 => '<',
+                            1 => '|',
+                            2 => '>',
+                            _ => 'a',
+                        })
+                        .collect();
+                    assert_cleans_alike(&text);
+                }
+            }
+
+            // Longer texts of mixed pieces: the tag, a two-byte letter, halves of a token.
+            let pieces = [
+                "<|",
+                "|>",
+                "a",
+                "|",
+                "<",
+                ">",
+                ASR_TEXT_TAG,
+                "\u{e9}",
+                "<|a",
+                "b|>",
+            ];
+            let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+            for _ in 0..2_000 {
+                let mut text = String::new();
+                for _ in 0..40 {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let pick = usize::try_from(state >> 33).unwrap_or(0) % pieces.len();
+                    text.push_str(pieces.get(pick).copied().unwrap_or_default());
+                }
+                assert_cleans_alike(&text);
+            }
+        }
+
         #[test]
         fn parses_tagged_and_plain_transcripts() {
             assert_eq!(
@@ -318,10 +416,7 @@ impl ModelProcessorSpec for Qwen3AsrSpec {
                 }
             }
             Modality::Image | Modality::Video | Modality::ImageEmbeds => {
-                Err(ModelRegistryError::UnsupportedModality {
-                    spec: self.name(),
-                    modality,
-                })
+                Err(ModelRegistryError::unsupported(self.name(), modality))
             }
         }
     }
@@ -334,10 +429,7 @@ impl ModelProcessorSpec for Qwen3AsrSpec {
         match modality {
             Modality::Audio => Self::audio_token_id(metadata),
             Modality::Image | Modality::Video | Modality::ImageEmbeds => {
-                Err(ModelRegistryError::UnsupportedModality {
-                    spec: self.name(),
-                    modality,
-                })
+                Err(ModelRegistryError::unsupported(self.name(), modality))
             }
         }
     }
@@ -405,10 +497,7 @@ impl ModelProcessorSpec for Qwen3AsrSpec {
                 ))
             }
             Modality::Image | Modality::Video | Modality::ImageEmbeds => {
-                Err(ModelRegistryError::UnsupportedModality {
-                    spec: self.name(),
-                    modality,
-                })
+                Err(ModelRegistryError::unsupported(self.name(), modality))
             }
         }
     }

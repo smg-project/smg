@@ -59,7 +59,8 @@
 use super::params::Params;
 use crate::{
     event::{
-        drop_carried, release_between, runs, DropReason, Event, Events, MalformedReason, Text,
+        drop_carried, release_between, runs, CallEnd, DropReason, Event, Events, MalformedReason,
+        Text,
     },
     format::CallId,
     json::{self, arguments::Strings},
@@ -101,9 +102,6 @@ pub struct Assembler {
     id: String,
     /// Where the call's id comes from: the one minted for it, or its header as written.
     call_id: CallId,
-    /// The ids the output's earlier calls were given: a header id that repeats one of them
-    /// falls back to the minted id, so the ids of one response stay distinct.
-    taken: Vec<String>,
     shape: &'static CallShape,
     /// How the call's values read.
     values: Values,
@@ -218,7 +216,6 @@ impl Assembler {
             index,
             id: id.into(),
             call_id: CallId::Minted,
-            taken: Vec::new(),
             shape,
             values,
             before,
@@ -226,15 +223,12 @@ impl Assembler {
         }
     }
 
-    /// Where the call's id comes from; the minted one unless the table says otherwise, and the
-    /// minted one again where the header's id repeats one of `taken`, the ids the output's
-    /// earlier calls were given.
+    /// Where the call's id comes from; the minted one unless the table says otherwise. A
+    /// header's id goes out as written: the engine holds the ids the output's earlier calls
+    /// were given, and puts the minted one in its place where it repeats one of them.
     #[must_use]
-    pub(crate) fn with_call_id(mut self, source: CallId, taken: &[String]) -> Self {
+    pub(crate) fn with_call_id(mut self, source: CallId) -> Self {
         self.call_id = source;
-        if source == CallId::Header {
-            self.taken = taken.to_vec();
-        }
         self
     }
 
@@ -247,6 +241,32 @@ impl Assembler {
                 self.decided(verdict)
             }
             Stage::Matched { .. } | Stage::Body(_) | Stage::Done => Header::Matched,
+        }
+    }
+
+    /// Read `opener`, the terminal this call came after, written again after it, into the header,
+    /// and say what the bytes decide. A header that fails later can start again behind it
+    /// ([`restart_header`](Self::restart_header)).
+    pub(crate) fn header_opener(&mut self, opener: &str) -> Header {
+        match &mut self.stage {
+            Stage::Header(matcher) => {
+                let verdict = matcher.feed_opener(opener);
+                self.decided(verdict)
+            }
+            Stage::Matched { .. } | Stage::Body(_) | Stage::Done => Header::Matched,
+        }
+    }
+
+    /// The header failed: start it again behind the first opener it read
+    /// ([`header_opener`](Self::header_opener)) behind which it came to stand as a new call's
+    /// header does, without reading again what follows it ([`Matcher::restart`]). Returns the
+    /// bytes before that place, the opener's included, which are given back; the assembler is
+    /// then the one a call opened there has once its header has read every byte after it. `None`
+    /// where the header read no such opener: nothing changes.
+    pub(crate) fn restart_header(&mut self) -> Option<String> {
+        match &mut self.stage {
+            Stage::Header(matcher) => matcher.restart(),
+            Stage::Matched { .. } | Stage::Body(_) | Stage::Done => None,
         }
     }
 
@@ -300,7 +320,10 @@ impl Assembler {
         let header = &held[..end];
         let before = header.chars().next_back().or(self.before);
         let shape = self.shape;
-        if let Arguments::Envelope { .. } = &shape.arguments {
+        if let Arguments::Envelope {
+            name, arguments, ..
+        } = &shape.arguments
+        {
             if !header.is_empty() {
                 out.push(Event::Dropped {
                     text: Text::uncounted(header.to_owned()),
@@ -311,8 +334,12 @@ impl Assembler {
             // arguments refused as JSON, or its outline stopped short of the close) and the trailer
             // reads what follows; without one, the region's terminal closes the call wherever the
             // object stands, and the object's bytes after a break stay the call's fragments, the
-            // break said once.
-            let assembler = json::Assembler::new(self.index, self.id.clone());
+            // break said once. The name and the arguments are read at the shape's keys alone,
+            // one key at the top each by the shape's check.
+            let mut assembler = json::Assembler::new(self.index, self.id.clone());
+            if let ([name], [arguments]) = (&*name.0, &*arguments.0) {
+                assembler = assembler.keyed(name, arguments);
+            }
             let reader = JsonReader::Envelope(if shape.trailer.0.is_empty() {
                 assembler
             } else {
@@ -330,13 +357,11 @@ impl Assembler {
                 .unwrap_or_default(),
         };
         // The call's id: the one minted for it, or the header's as the model wrote it; a header
-        // that leaves nothing after its literal, or repeats an id this output gave already, falls
-        // back to the minted one, so a response's ids stay distinct.
+        // that leaves nothing after its literal falls back to the minted one. Whether the
+        // output gave that id already is the engine's to settle, which holds the ids given.
         let id = match self.call_id {
             CallId::Minted => self.id.clone(),
-            CallId::Header => header_id(header, &shape.header)
-                .filter(|id| !self.taken.contains(id))
-                .unwrap_or_else(|| self.id.clone()),
+            CallId::Header => header_id(header, &shape.header).unwrap_or_else(|| self.id.clone()),
         };
         out.push(Event::ToolCallStart {
             index: self.index,
@@ -421,6 +446,7 @@ impl Assembler {
         out.push(Event::ToolCallEnd {
             index: self.index,
             source: Text::uncounted(format!("{trailer}{terminal}")),
+            ended: CallEnd::Closed,
         });
         true
     }
@@ -453,6 +479,7 @@ impl Assembler {
             out.push(Event::ToolCallEnd {
                 index: self.index,
                 source: Text::default(),
+                ended: CallEnd::Closed,
             });
         }
     }
@@ -521,7 +548,10 @@ impl Value {
             // The reader takes the delta's own bytes, so a fragment within them borrows them.
             let taken = match &mut self.reader {
                 JsonReader::Json(arguments) => arguments.feed(bytes, &typing, out),
-                JsonReader::Envelope(assembler) => assembler.feed(bytes, out),
+                JsonReader::Envelope(assembler) => {
+                    assembler.start_at_name(declared.calls_start_at_name());
+                    assembler.feed(bytes, out)
+                }
             };
             if let Some(last) = bytes[..taken].chars().next_back() {
                 self.before = Some(last);
@@ -834,12 +864,22 @@ mod tests {
         output: &str,
         finish: EngineFinish,
     ) -> Vec<Event<'static>> {
+        let engine = || Engine::with_call_ids(Arc::new(format.clone()), declared.clone(), ids());
+        run_engine(engine, prompt, output, finish)
+    }
+
+    /// [`run_declared`] over the engines `engine` makes, one a chunking.
+    fn run_engine(
+        engine: impl Fn() -> Engine,
+        prompt: &str,
+        output: &str,
+        finish: EngineFinish,
+    ) -> Vec<Event<'static>> {
         let starts: Vec<usize> = output.char_indices().map(|(at, _)| at).skip(1).collect();
         let mut plans: Vec<Vec<usize>> = vec![vec![], starts.clone()];
         plans.extend(starts.iter().map(|&cut| vec![cut]));
         let mut runs = plans.iter().map(|cuts| {
-            let mut engine =
-                Engine::with_call_ids(Arc::new(format.clone()), declared.clone(), ids());
+            let mut engine = engine();
             let mut out = Events::new();
             engine
                 .feed(
@@ -929,6 +969,16 @@ mod tests {
         Event::ToolCallEnd {
             index: 0,
             source: Text::uncounted(source.to_owned()),
+            ended: CallEnd::Closed,
+        }
+    }
+
+    /// The end, of no bytes, of a call the output's end found open: by the stop or by a cut.
+    fn left_open(ended: CallEnd) -> Event<'static> {
+        Event::ToolCallEnd {
+            index: 0,
+            source: Text::uncounted(String::new()),
+            ended,
         }
     }
 
@@ -1022,7 +1072,7 @@ mod tests {
                     text: Text::default(),
                     why: MalformedReason::UnterminatedRegion,
                 },
-                end(""),
+                left_open(CallEnd::Cut),
                 Event::Finish {
                     reason: crate::event::FinishReason::Length,
                     tool_calls: 1,
@@ -1171,6 +1221,89 @@ mod tests {
         );
     }
 
+    /// [`named`] with any characters but `!` before the name (`[^!]*?<n=NAME>`): the header reads
+    /// its own terminal written again as its bytes and starts again behind it, and a `!` fails it.
+    fn skipping() -> &'static CallShape {
+        intern(CallShape {
+            header: Pattern(
+                [
+                    Atom::Run {
+                        class: Class::new([('!', '!')], true),
+                        min: 0,
+                        max: None,
+                        greedy: false,
+                        capture: None,
+                    },
+                    lit("<n="),
+                    Atom::Run {
+                        class: word(),
+                        min: 1,
+                        max: None,
+                        greedy: true,
+                        capture: Some(Slot::Name),
+                    },
+                    lit(">"),
+                ]
+                .into(),
+            ),
+            name: NameSource::Header,
+            arguments: Arguments::Json(Dialect::default()),
+            trailer: Pattern::default(),
+            word: word(),
+            hold_cap: 64,
+        })
+    }
+
+    #[test]
+    fn a_header_started_again_is_read_again_where_its_terminal_takes_no_call() {
+        // In each output the header of a `<c>` reads the next `<c>` and fails at `!`: it starts
+        // again behind that one, the next terminal taken, which takes no call here, so the `!`
+        // the new header read follows the terminal as text.
+        let in_a_string = table(skipping());
+        let engine = || {
+            Engine::with_call_ids(Arc::new(in_a_string.clone()), Declared::default(), ids())
+                .reads_json_answer()
+        };
+        assert_eq!(
+            run_engine(engine, "", "<c>\"<c>!\"", EngineFinish::Stop),
+            [content("<c>\"<c>!\""), finish(0)],
+            "inside a string of the JSON answer the terminal is the answer's text"
+        );
+        // The call's row leaves the first state only: the text given back started the turn in
+        // the start row's state, which has no row for the terminal.
+        let starts_in_thought = Format::new("shaped")
+            .terminal("think_close", "</t>")
+            .terminal("call_open", "<c>")
+            .terminal("call_close", "</c>")
+            .state("content", Emits::Content)
+            .state("reasoning", Emits::Reasoning)
+            .state("call", Emits::Arguments)
+            .transition("reasoning", "think_close", "content")
+            .transition("content", "call_open", "call")
+            .transition("call", "call_close", "content")
+            .calls(CallSyntax::Shaped(skipping()))
+            .starts_in("reasoning");
+        assert_eq!(
+            run(&starts_in_thought, "<c>x<c>!</t>"),
+            [
+                Event::ReasoningStart,
+                Event::Reasoning(Text::uncounted("<c>x<c>!")),
+                wrapper("</t>"),
+                Event::ReasoningEnd,
+                finish(0),
+            ],
+            "without a row the terminal is the text of the state the turn started in"
+        );
+    }
+
+    #[test]
+    fn the_end_of_the_stream_decides_a_header_that_started_again() {
+        // The end fails the header of the first `<c>`, which starts again behind the second: the
+        // end fails that header too, and every byte is the content it came in.
+        let format = table(skipping());
+        assert_eq!(run(&format, "<c>x<c>y"), [content("<c>x<c>y"), finish(0)]);
+    }
+
     #[test]
     fn a_shaped_call_has_no_structural_tag_yet() {
         let tools = [openai_protocol::common::Tool {
@@ -1256,7 +1389,7 @@ mod tests {
                     text: Text::uncounted("</c>"),
                     why: MalformedReason::UnterminatedRegion,
                 },
-                end(""),
+                left_open(CallEnd::Cut),
                 Event::Finish {
                     reason: crate::event::FinishReason::Length,
                     tool_calls: 1,
@@ -1417,6 +1550,29 @@ mod tests {
             ],
             "text where a member should be"
         );
+        // More in the region behind the refused member than the piece an object takes of one
+        // delta: the object hands back what it took past its stop, so the call reads the same
+        // however much that was.
+        let long = " Done.".repeat(500);
+        assert_eq!(
+            run(
+                &format,
+                &format!("<c>{{\"name\": \"f\", \"arguments\": {{\"a\": 1}}, junk{long}</f>\n</c>")
+            ),
+            [
+                wrapper("<c>"),
+                start("f", "{\"name\": \"f\", \"arguments\": "),
+                arguments("{\"a\": 1}"),
+                end(", "),
+                Event::Malformed {
+                    text: Text::uncounted(format!("junk{long}")),
+                    why: MalformedReason::TextAfterTheArguments,
+                },
+                wrapper("</f>\n</c>"),
+                finish(1),
+            ],
+            "text where a member should be, with a long text before the trailer"
+        );
         assert_eq!(
             run(
                 &format,
@@ -1432,6 +1588,48 @@ mod tests {
                 finish(1),
             ],
             "a literal in another member runs into the trailer"
+        );
+    }
+
+    #[test]
+    fn an_envelope_starts_its_call_at_the_name_under_an_engine_that_starts_calls_there() {
+        let format = table(intern(CallShape {
+            header: Pattern::default(),
+            name: NameSource::Body,
+            arguments: Arguments::Envelope {
+                dialect: Dialect::default(),
+                name: Path::new(["name"]),
+                arguments: Path::new(["arguments"]),
+            },
+            trailer: closing_f(),
+            word: word(),
+            hold_cap: 64,
+        }));
+        let mut at_name = Declared::default();
+        at_name.start_calls_at_name();
+        // Every cut starts the call at its name, and what stands between the name and the value
+        // leaves with the value's first fragment.
+        assert_eq!(
+            run_declared(
+                &format,
+                &at_name,
+                "",
+                "<c>{\"name\": \"f\", \"arguments\": {\"a\": 1}</f>\n</c>Done.",
+                EngineFinish::Stop,
+            ),
+            [
+                wrapper("<c>"),
+                start("f", "{\"name\": \"f\""),
+                Event::ToolCallArguments {
+                    index: 0,
+                    json: "{\"a\": 1}".to_string().into(),
+                    source: Text::uncounted(", \"arguments\": {\"a\": 1}".to_owned()),
+                },
+                end(""),
+                wrapper("</f>\n</c>"),
+                content("Done."),
+                finish(1),
+            ],
         );
     }
 
@@ -1454,7 +1652,7 @@ mod tests {
                 wrapper("<c>"),
                 start("f", "<n=f>"),
                 arguments("{}"),
-                end(""),
+                left_open(CallEnd::Stop),
                 finish(1),
             ],
             "with no trailer the stop does not close the call, which is cut"
@@ -1772,7 +1970,7 @@ mod tests {
                 start("f", ""),
                 member("{\"a\": 1}", "<k=a>1</k>  "),
                 malformed("<k=b>2"),
-                end(""),
+                left_open(CallEnd::Cut),
                 length.clone(),
             ],
             "the parameter whose end waited for more whitespace is whole at the end, the object \
@@ -1786,7 +1984,7 @@ mod tests {
                 start("f", ""),
                 member("{}", ""),
                 malformed("<k=b>2"),
-                end(""),
+                left_open(CallEnd::Cut),
                 length.clone(),
             ],
             "a call cut before any parameter finished closes with no arguments and says the cut"
@@ -1798,7 +1996,7 @@ mod tests {
                 start("f", ""),
                 member("{\"a\": 1}", "<k=a>1</k>\n"),
                 malformed("<k"),
-                end(""),
+                left_open(CallEnd::Cut),
                 length.clone(),
             ],
             "a start of the trigger the cut left unfinished is the cut's marker, not wrapping"
@@ -1810,7 +2008,7 @@ mod tests {
                 start("f", ""),
                 member("{\"a\": 1}", "<k=a>1</k>\n"),
                 malformed(""),
-                end(""),
+                left_open(CallEnd::Cut),
                 length,
             ],
             "a cut between parameters is said with a marker of no bytes, as the tagged syntax says it"
@@ -1914,7 +2112,7 @@ mod tests {
             ],
             "a parameter the stop came inside is no parameter, as at the end of the text"
         );
-        let cut = |reason| {
+        let cut = |reason, ended| {
             vec![
                 wrapper("<c>"),
                 start("f", ""),
@@ -1922,7 +2120,7 @@ mod tests {
                 wrapper("\n</c>"),
                 closed(),
                 malformed(""),
-                end(""),
+                left_open(ended),
                 Event::Finish {
                     reason,
                     tool_calls: 1,
@@ -1935,13 +2133,13 @@ mod tests {
                 &table(tagged(closed_by_tag(), closing_f())),
                 "<c><k=a>1</k>\n</c>"
             ),
-            cut(crate::event::FinishReason::Stop),
+            cut(crate::event::FinishReason::Stop, CallEnd::Stop),
             "without the row the stop does not close the region, which is cut and closes as at \
              the end of the text, saying the cut once before its end"
         );
         assert_eq!(
             run_after(&format, "", "<c><k=a>1</k>\n</c>", EngineFinish::Length),
-            cut(crate::event::FinishReason::Length),
+            cut(crate::event::FinishReason::Length, CallEnd::Cut),
             "a stream cut for length closes the call as at the end of the text"
         );
     }
@@ -2198,6 +2396,71 @@ mod tests {
         );
     }
 
+    /// A key is found among the keys written before it in one step once they are many: the
+    /// steps of the search are the walk of the few keys the list holds and one a later parameter.
+    /// A reader that keeps the first of two refuses a key written again wherever its first
+    /// stands: in the list, among the keys moved into the set, or past the list. A reader that
+    /// writes a key again is asked first, and its call searches no key.
+    #[test]
+    fn a_key_is_found_among_the_keys_written_before_it_in_one_step() {
+        use crate::{
+            shape::STEPS,
+            testing::{arguments, drive_to, malformed},
+        };
+
+        let format =
+            table(tagged(closed_by_tag(), Pattern::default())).reads_values_with(Arc::new(Strict));
+        // One call of `parameters` parameters and then `more`, through the engine in one piece:
+        // its arguments and what was refused.
+        let read = |format: &Format, parameters: usize, more: &str| {
+            let members: String = (0..parameters)
+                .map(|at| format!("<k=k{at}>1</k>"))
+                .collect();
+            let output = format!("<c>{members}{more}</c>");
+            let events = drive_to(
+                &mut Engine::new(format.clone(), tools()),
+                "",
+                &[output.as_str()],
+                EngineFinish::Stop,
+            );
+            let written: serde_json::Value =
+                serde_json::from_str(&arguments(&events)).expect("the arguments");
+            (written, malformed(&events))
+        };
+        let steps: Vec<usize> = [125, 1_000, 8_000]
+            .into_iter()
+            .map(|parameters| {
+                STEPS.with(|steps| steps.set(0));
+                let (written, refused) = read(&format, parameters, "");
+                assert_eq!(
+                    written.as_object().map(|members| members.len()),
+                    Some(parameters)
+                );
+                assert!(refused.is_empty(), "{refused:?}");
+                STEPS.with(|steps| steps.get())
+            })
+            .collect();
+        // `LISTED` (64) by value: each count is its parameters and 64 * 63 / 2 = 2_016 more.
+        assert_eq!(steps, [2_141, 3_016, 10_016]);
+
+        let plain = table(tagged(closed_by_tag(), Pattern::default()));
+        STEPS.with(|steps| steps.set(0));
+        let (_, refused) = read(&plain, 2, "<k=k0>2</k>");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(STEPS.with(|steps| steps.get()), 0);
+
+        for (parameters, key) in [(2, 0), (200, 0), (200, 199)] {
+            let again = format!("<k=k{key}>2</k>");
+            let (written, refused) = read(&format, parameters, &again);
+            assert_eq!(written[format!("k{key}")], "1", "k{key} of {parameters}");
+            assert_eq!(
+                refused,
+                [(again, MalformedReason::KeyWrittenTwice)],
+                "k{key} of {parameters}"
+            );
+        }
+    }
+
     #[test]
     fn tokens_given_back_are_counted_in_the_outputs_order() {
         let format = table(named(Pattern::default()));
@@ -2260,5 +2523,55 @@ mod tests {
             ],
             "the given-back terminal's token counts where its first byte is shown"
         );
+    }
+
+    /// What a parameter leaves behind it stays within a piece: a call handed in one delta is
+    /// taken in pieces, so the bytes split off behind its parameters grow with the call. Its
+    /// arguments read as they do piece by piece.
+    #[test]
+    fn what_a_parameter_leaves_behind_it_stays_within_a_piece() {
+        use crate::{
+            shape::params::BEHIND,
+            testing::{arguments, drive},
+        };
+
+        let format = table(tagged(closed_by_tag(), Pattern::default()));
+        // One call through the engine in the pieces given: its arguments.
+        let read = |pieces: &[&str]| {
+            arguments(&drive(
+                &mut Engine::new(format.clone(), tools()),
+                "",
+                pieces,
+            ))
+        };
+        let behind: Vec<usize> = [500, 2_000, 8_000]
+            .into_iter()
+            .map(|parameters| {
+                let members: String = (0..parameters)
+                    .map(|at| format!("<k=k{at}>€</k>"))
+                    .collect();
+                let output = format!("<c>{members}</c>");
+                let mut pieces = Vec::new();
+                let mut rest = output.as_str();
+                while !rest.is_empty() {
+                    let (piece, after) = rest.split_at(rest.floor_char_boundary(1_000));
+                    pieces.push(piece);
+                    rest = after;
+                }
+                let in_pieces = read(&pieces);
+                BEHIND.with(|behind| behind.set(0));
+                let in_one = read(&[output.as_str()]);
+                let behind = BEHIND.with(|behind| behind.get());
+                assert_eq!(in_one, in_pieces, "{parameters} parameters");
+                let written: serde_json::Value =
+                    serde_json::from_str(&in_one).expect("the arguments");
+                assert_eq!(
+                    written.as_object().map(|members| members.len()),
+                    Some(parameters)
+                );
+                behind
+            })
+            .collect();
+        assert_eq!(behind, [1_891_966, 7_964_158, 32_754_942]);
     }
 }

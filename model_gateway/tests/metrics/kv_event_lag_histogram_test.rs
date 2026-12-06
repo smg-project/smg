@@ -6,16 +6,26 @@
 //! is this binary's, installed once for all its tests (see `recorder()` in
 //! the group's `mod.rs`).
 
-use smg::observability::{metrics::Metrics, metrics_server::start_metrics_server};
+use smg::{
+    observability::metrics_server::start_metrics_server,
+    server::connection_timeouts::ConnectionTimeouts,
+};
+use smg_worker::metrics::writers::Metrics;
 
 use crate::metrics::recorder;
 
 #[tokio::test]
 async fn kv_event_lag_renders_histogram_buckets() {
     let handle = recorder();
-    let (addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0)
-        .await
-        .expect("metrics server binds an ephemeral port");
+    let (addr, _server) = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .expect("metrics server binds an ephemeral port");
 
     Metrics::record_kv_event_lag("grpc://worker-a:50051", 0.004);
     Metrics::record_kv_event_lag("grpc://worker-b:50051", 2.0);

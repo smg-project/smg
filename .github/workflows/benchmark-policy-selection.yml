@@ -8,19 +8,26 @@ on:
       - '.github/bench-gates/policy-selection.toml'
       - 'scripts/bench_gate.py'
       - 'model_gateway/benches/policy_selection.rs'
+      - 'model_gateway/src/config/types.rs'
+      - 'model_gateway/src/observability/metrics.rs'
       - 'model_gateway/src/policies/**'
-      - 'model_gateway/src/routers/common/placement.rs'
-      - 'model_gateway/src/routers/common/attempt_ledger.rs'
-      - 'model_gateway/src/routers/common/mod.rs'
+      - 'model_gateway/src/routers/common/**'
+      - 'model_gateway/src/routers/grpc/mod.rs'
+      - 'model_gateway/src/routers/grpc/backend_client.rs'
+      - 'model_gateway/src/routers/grpc/common/stages/mod.rs'
       - 'model_gateway/src/routers/grpc/common/stages/worker_selection.rs'
       - 'model_gateway/src/routers/grpc/common/stages/context_length.rs'
-      - 'model_gateway/src/worker/identity/basic.rs'
-      - 'model_gateway/src/worker/registry.rs'
-      - 'model_gateway/src/worker/runtime.rs'
+      - 'crates/worker/src/identity/basic.rs'
+      - 'crates/worker/src/load/**'
+      - 'crates/worker/src/registry.rs'
+      - 'crates/worker/src/runtime.rs'
       - 'crates/kv_index/src/**'
       - '!model_gateway/src/policies/**/tests/**'
       - '!model_gateway/src/policies/**/*_test.rs'
       - '!model_gateway/src/policies/**/test_*.rs'
+      - '!model_gateway/src/policies/classic_*_rows.rs'
+      - '!model_gateway/src/policies/bucket/classic_*'
+      - '!**/*.md'
   pull_request:
     branches: [ main, release/** ]
     paths:
@@ -28,22 +35,29 @@ on:
       - '.github/bench-gates/policy-selection.toml'
       - 'scripts/bench_gate.py'
       - 'model_gateway/benches/policy_selection.rs'
+      - 'model_gateway/src/config/types.rs'
+      - 'model_gateway/src/observability/metrics.rs'
       - 'model_gateway/src/policies/**'
-      - 'model_gateway/src/routers/common/placement.rs'
-      - 'model_gateway/src/routers/common/attempt_ledger.rs'
-      - 'model_gateway/src/routers/common/mod.rs'
+      - 'model_gateway/src/routers/common/**'
+      - 'model_gateway/src/routers/grpc/mod.rs'
+      - 'model_gateway/src/routers/grpc/backend_client.rs'
+      - 'model_gateway/src/routers/grpc/common/stages/mod.rs'
       - 'model_gateway/src/routers/grpc/common/stages/worker_selection.rs'
       - 'model_gateway/src/routers/grpc/common/stages/context_length.rs'
-      - 'model_gateway/src/worker/identity/basic.rs'
-      - 'model_gateway/src/worker/registry.rs'
-      - 'model_gateway/src/worker/runtime.rs'
+      - 'crates/worker/src/identity/basic.rs'
+      - 'crates/worker/src/load/**'
+      - 'crates/worker/src/registry.rs'
+      - 'crates/worker/src/runtime.rs'
       - 'crates/kv_index/src/**'
       - '!model_gateway/src/policies/**/tests/**'
       - '!model_gateway/src/policies/**/*_test.rs'
       - '!model_gateway/src/policies/**/test_*.rs'
+      - '!model_gateway/src/policies/classic_*_rows.rs'
+      - '!model_gateway/src/policies/bucket/classic_*'
+      - '!**/*.md'
   workflow_dispatch:
   schedule:
-    - cron: '0 0 * * 0'
+    - cron: '30 2 * * 0'
 
 concurrency:
   group: benchmark-policy-selection-${{ github.ref }}
@@ -73,6 +87,10 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+        with:
+          # No Rust cache: bench-profile entries take ~1.5 GB each of the 10 GB repo cache
+          # cap and evict unit-tests caches used by PRs.
+          cache: 'false'
 
       # A pull request is gated: its bench binary and the base branch's (the merge
       # commit's first parent) are built in this checkout, run interleaved on this
@@ -104,6 +122,20 @@ jobs:
             cargo bench -p smg --bench policy_selection --no-run
           git checkout --quiet "$head"
 
+      # The gate counts an id that fails by time, on both binaries under valgrind's
+      # callgrind, before the verdict (`count` in the gate file): the same
+      # instruction count on both sides, with the measured function moved and the
+      # change within twice the threshold, is a placement, reported and not failed.
+      # Without the tool the count is not read and the id fails as the time read
+      # it, so this step never fails the job.
+      - name: Install valgrind
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          bash scripts/ci_apt_install.sh sudo -y --no-install-recommends valgrind
+
+      # The gate file ends its count below this bound (`run_budget`).
       - name: Run the benchmark gate
         if: github.event_name == 'pull_request'
         timeout-minutes: 40

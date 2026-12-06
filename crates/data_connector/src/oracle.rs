@@ -26,7 +26,7 @@ use super::core::{
 };
 use crate::{
     common::{
-        build_response_select_base, extra_column_defs, parse_conversation_metadata,
+        bound_count, build_response_select_base, extra_column_defs, parse_conversation_metadata,
         parse_json_value, parse_raw_response, resolve_extra_column_values,
     },
     config::OracleConfig,
@@ -865,12 +865,7 @@ impl ConversationItemStorage for OracleConversationItemStorage {
                 }
 
                 let (sql, binds) = create_item_sql(&table, &columns);
-                let named: Vec<(&str, &dyn ToSql)> = binds
-                    .iter()
-                    .map(String::as_str)
-                    .zip(params.iter().copied())
-                    .collect();
-                match conn.execute_named(&sql, &named) {
+                match conn.execute_named(&sql, &named_binds(&binds, &params)) {
                     Ok(stmt) => stmt.row_count().map_err(map_oracle_error),
                     // ORA-00001: a concurrent create of the same id won the
                     // insert between this MERGE's probe and its own insert;
@@ -935,12 +930,8 @@ impl ConversationItemStorage for OracleConversationItemStorage {
                 }
 
                 let (sql, binds) = link_sql(&table, &columns);
-                let named: Vec<(&str, &dyn ToSql)> = binds
-                    .iter()
-                    .map(String::as_str)
-                    .zip(params.iter().copied())
-                    .collect();
-                conn.execute_named(&sql, &named).map_err(map_oracle_error)?;
+                conn.execute_named(&sql, &named_binds(&binds, &params))
+                    .map_err(map_oracle_error)?;
                 Ok(())
             })
             .await
@@ -1016,7 +1007,7 @@ impl ConversationItemStorage for OracleConversationItemStorage {
         params: ListParams,
     ) -> Result<Vec<ConversationItem>, ConversationItemStorageError> {
         let cid = conversation_id.0.clone();
-        let limit: i64 = params.limit as i64;
+        let limit: i64 = bound_count(params.limit);
         let order_desc = matches!(params.order, SortOrder::Desc);
         let after_id = params.after.clone();
         let schema = self.store.schema.clone();
@@ -1281,6 +1272,31 @@ fn build_item_from_oracle_row(row: &Row, si: &TableConfig) -> Result<Conversatio
 pub(super) struct OracleResponseStorage {
     store: OracleStore,
     select_base: String,
+    /// The statement of `store_response`, built once in `new` and shared by
+    /// every store and every clone of the storage.
+    store_statement: Arc<BuiltStatement>,
+}
+
+/// A statement a storage builds once from its schema, with the names of its
+/// binds in the columns' order.
+struct BuiltStatement {
+    sql: String,
+    binds: Vec<String>,
+}
+
+/// The statement of [`ResponseStorage::store_response`] under `schema`. Its
+/// columns are those [`ResponseRow::columns_and_binds`] lays for every row
+/// under every hook (the id, the logical fields the table keeps, each
+/// configured extra column with a value or without), so they are read from a
+/// blank row here and the one text serves every store.
+fn response_store_statement(schema: &SchemaConfig) -> BuiltStatement {
+    let s = &schema.responses;
+    let blank = ResponseRow::default();
+    let extra_cols = resolve_extra_column_values(s, &HashMap::new());
+    let (columns, _) = blank.columns_and_binds(s, &extra_cols);
+    let table = s.qualified_table(schema.owner.as_deref());
+    let (sql, binds) = store_response_sql(&table, &columns);
+    BuiltStatement { sql, binds }
 }
 
 /// The query behind `find_response_by_output_item`: `raw_response` holds the
@@ -1307,7 +1323,18 @@ fn find_by_output_item_sql(schema: &SchemaConfig, select_base: &str) -> Option<S
 impl OracleResponseStorage {
     pub fn new(store: OracleStore) -> Self {
         let select_base = build_response_select_base(&store.schema);
-        Self { store, select_base }
+        let store_statement = Arc::new(response_store_statement(&store.schema));
+        Self {
+            store,
+            select_base,
+            store_statement,
+        }
+    }
+
+    /// The statement of `store_response`: the one `new` built, so a store
+    /// formats no text.
+    fn store_statement(&self) -> Arc<BuiltStatement> {
+        Arc::clone(&self.store_statement)
     }
 
     pub(crate) fn init_schema(conn: &Connection, schema: &SchemaConfig) -> Result<(), String> {
@@ -1525,6 +1552,7 @@ fn identifier_filter<'a>(
 
 /// The responses row of a stored response, its JSON fields serialized once:
 /// what both writers (the store and the conditional store) bind.
+#[derive(Default)]
 struct ResponseRow {
     id: String,
     previous_response_id: Option<String>,
@@ -1600,6 +1628,17 @@ impl ResponseRow {
     }
 }
 
+/// The named binds of a statement built here (`merge_on_id_sql`, `link_sql`,
+/// `update_if_open_sql`): each bind name with its value, in the columns'
+/// order.
+fn named_binds<'a>(binds: &'a [String], params: &[&'a dyn ToSql]) -> Vec<(&'a str, &'a dyn ToSql)> {
+    binds
+        .iter()
+        .map(String::as_str)
+        .zip(params.iter().copied())
+        .collect()
+}
+
 /// The statement that stores a response, with the names of its binds in the
 /// columns' order: a merge on the id (the first column, the table's primary
 /// key) that inserts a new row or updates every other column of the
@@ -1629,11 +1668,33 @@ fn create_item_sql(table: &str, columns: &[&str]) -> (String, Vec<String>) {
     merge_on_id_sql(table, columns, false)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The statement texts `merge_on_id_sql` built on this thread: the work a
+    /// unit test counts, with the harness running each test on a thread of
+    /// its own.
+    static MERGE_TEXTS_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one statement text built on this thread.
+#[cfg(test)]
+fn count_merge_text_built() {
+    MERGE_TEXTS_BUILT.with(|count| count.set(count.get() + 1));
+}
+
+/// The statement texts this thread built so far.
+#[cfg(test)]
+fn merge_texts_built() -> u64 {
+    MERGE_TEXTS_BUILT.with(std::cell::Cell::get)
+}
+
 /// A MERGE on the first of `columns` (the id) with one named bind per column
 /// (`v1..vn`; the id's is the one-row source): a row under the id takes the
 /// other columns' values when `update_matched` and is left as it is
 /// otherwise; no row inserts one.
 fn merge_on_id_sql(table: &str, columns: &[&str], update_matched: bool) -> (String, Vec<String>) {
+    #[cfg(test)]
+    count_merge_text_built();
     let binds: Vec<String> = (1..=columns.len()).map(|i| format!("v{i}")).collect();
     let id_col = columns.first().copied().unwrap_or("id");
     let id_bind = binds.first().cloned().unwrap_or_else(|| "v1".to_string());
@@ -1839,23 +1900,17 @@ impl ResponseStorage for OracleResponseStorage {
         let return_id = response.id.clone();
         let row = ResponseRow::new(response)?;
         let schema = self.store.schema.clone();
+        let statement = self.store_statement();
         // Capture extra columns before spawn_blocking (task-locals don't propagate)
         let hook_extra = current_extra_columns().unwrap_or_default();
 
         self.store
             .execute(move |conn| {
                 let s = &schema.responses;
-                let table = s.qualified_table(schema.owner.as_deref());
                 let extra_cols = resolve_extra_column_values(s, &hook_extra);
-                let (columns, params) = row.columns_and_binds(s, &extra_cols);
+                let (_, params) = row.columns_and_binds(s, &extra_cols);
 
-                let (sql, binds) = store_response_sql(&table, &columns);
-                let named: Vec<(&str, &dyn ToSql)> = binds
-                    .iter()
-                    .map(String::as_str)
-                    .zip(params.iter().copied())
-                    .collect();
-                conn.execute_named(&sql, &named)
+                conn.execute_named(&statement.sql, &named_binds(&statement.binds, &params))
                     .map(|_| ())
                     .map_err(map_oracle_error)
             })
@@ -1883,12 +1938,9 @@ impl ResponseStorage for OracleResponseStorage {
                 let (columns, params) = row.columns_and_binds(s, &extra_cols);
                 let open = oracle_open_predicate_for(s);
                 let (sql, binds) = update_if_open_sql(&table, &columns, open.as_deref());
-                let named: Vec<(&str, &dyn ToSql)> = binds
-                    .iter()
-                    .map(String::as_str)
-                    .zip(params.iter().copied())
-                    .collect();
-                let stmt = conn.execute_named(&sql, &named).map_err(map_oracle_error)?;
+                let stmt = conn
+                    .execute_named(&sql, &named_binds(&binds, &params))
+                    .map_err(map_oracle_error)?;
                 stmt.row_count().map_err(map_oracle_error)
             })
             .await
@@ -1918,9 +1970,9 @@ impl ResponseStorage for OracleResponseStorage {
                 let (sql, binds) =
                     update_if_open_sql(&table, &[s.col("id"), s.col("raw_response")], Some(&open));
                 let params: Vec<&dyn ToSql> = vec![&id_str, &json_raw_response];
-                let named: Vec<(&str, &dyn ToSql)> =
-                    binds.iter().map(String::as_str).zip(params).collect();
-                let stmt = conn.execute_named(&sql, &named).map_err(map_oracle_error)?;
+                let stmt = conn
+                    .execute_named(&sql, &named_binds(&binds, &params))
+                    .map_err(map_oracle_error)?;
                 stmt.row_count().map_err(map_oracle_error)
             })
             .await
@@ -2197,328 +2249,5 @@ fn create_index_if_missing(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{sync::mpsc, time::Instant};
-
-    use super::*;
-
-    /// A pooled connect a bound gave up on runs on a thread of its own, not
-    /// in the runtime's blocking pool: a runtime that shuts down after the
-    /// verdict does not wait for it, so a drain ends in the process's exit
-    /// while the connect's thread still sleeps.
-    #[test]
-    fn a_pooled_connect_the_bound_gave_up_on_does_not_hold_the_runtime_s_shutdown() {
-        let (done_tx, done_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .expect("a runtime of the test's own");
-            let limiter = Arc::new(Semaphore::new(1));
-            let verdict = runtime.block_on(async move {
-                let permit = limiter.acquire_owned().await.expect("a permit");
-                tokio::time::timeout(
-                    Duration::from_secs(1),
-                    connect_on_own_thread(permit, || {
-                        std::thread::sleep(Duration::from_secs(30));
-                        7u8
-                    }),
-                )
-                .await
-            });
-            assert!(verdict.is_err(), "the bound gives the verdict: {verdict:?}");
-            let dropping = Instant::now();
-            drop(runtime);
-            let _ = done_tx.send(dropping.elapsed());
-        });
-        let took = done_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the runtime shut down while the connect's thread still ran");
-        assert!(took < Duration::from_secs(5), "the drop took {took:?}");
-    }
-
-    /// The connect permit rides on the connect's thread, not on the waiting
-    /// future: once a bound has dropped the wait, the limiter stays one permit
-    /// short until the stalled connect's thread returns, so the next connect
-    /// waits for it; then the permit comes back with the thread. (A permit
-    /// held on the async side would come back with the dropped future and
-    /// let the next connect start while the stalled one still ran.)
-    #[tokio::test]
-    async fn a_stalled_connect_keeps_its_permit_after_the_bound_dropped_the_wait() {
-        let limiter = Arc::new(Semaphore::new(1));
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let permit = limiter.clone().acquire_owned().await.expect("a permit");
-        let gave_up = tokio::time::timeout(
-            Duration::from_millis(100),
-            connect_on_own_thread(permit, move || {
-                let _ = release_rx.recv();
-                7u8
-            }),
-        )
-        .await;
-        assert!(
-            gave_up.is_err(),
-            "the bound gives up on the stalled connect: {gave_up:?}"
-        );
-        // The waiting future is gone; the thread runs on and holds the permit.
-        assert!(
-            limiter.try_acquire().is_err(),
-            "the stalled connect's thread holds the only permit after the bound dropped the wait"
-        );
-        release_tx
-            .send(())
-            .expect("the connect's thread waits for the release");
-        // The permit comes back when the thread returns; its answer goes to a
-        // receiver that is gone.
-        let next = tokio::time::timeout(Duration::from_secs(10), limiter.acquire())
-            .await
-            .expect("the permit came back with the thread");
-        assert!(next.is_ok(), "the limiter is open again: {next:?}");
-    }
-
-    /// The identifier filter binds the identifier first and the tenant scope
-    /// second, and leaves the scope out when the table keeps no tenant.
-    #[test]
-    fn the_identifier_filter_scopes_by_tenant_only_when_the_table_keeps_one() {
-        let mut s = SchemaConfig::default().responses;
-        let identifier = "user-1".to_string();
-        let tenant = Some("t".to_string());
-        let scope = || IdentifierScope {
-            identifier: &identifier,
-            tenant: &tenant,
-        };
-        let (filter, binds) = identifier_filter(&s, scope());
-        assert_eq!(
-            filter,
-            "safety_identifier = :1 AND (tenant IS NULL OR tenant = :2)"
-        );
-        assert_eq!(binds.len(), 2);
-        assert!(
-            std::ptr::addr_eq(binds[0], &identifier),
-            "the identifier is :1"
-        );
-        assert!(std::ptr::addr_eq(binds[1], &tenant), "the tenant is :2");
-
-        s.skip_columns.insert("tenant".to_string());
-        let (filter, binds) = identifier_filter(&s, scope());
-        assert_eq!(filter, "safety_identifier = :1");
-        assert_eq!(binds.len(), 1);
-        assert!(std::ptr::addr_eq(binds[0], &identifier));
-    }
-
-    /// The responses row binds the id whatever the table skips, the other
-    /// logical fields unless skipped, then the extra columns, one bind per
-    /// column.
-    #[test]
-    fn the_responses_row_keeps_the_id_skips_the_skipped_and_appends_the_extras() {
-        let mut s = SchemaConfig::default().responses;
-        s.skip_columns.insert("id".to_string());
-        s.skip_columns.insert("model".to_string());
-        let row = ResponseRow::new(StoredResponse {
-            id: ResponseId("resp_1".to_string()),
-            previous_response_id: Some(ResponseId("resp_0".to_string())),
-            input: serde_json::json!([]),
-            created_at: Utc::now(),
-            safety_identifier: None,
-            model: Some("m".to_string()),
-            conversation_id: None,
-            raw_response: serde_json::json!({"id": "resp_1"}),
-            tenant: None,
-        })
-        .expect("the JSON fields serialize");
-        let extras = vec![("region", Some("eu".to_string()))];
-        let (columns, binds) = row.columns_and_binds(&s, &extras);
-        assert_eq!(
-            columns,
-            [
-                "id",
-                "previous_response_id",
-                "input",
-                "created_at",
-                "safety_identifier",
-                "conversation_id",
-                "raw_response",
-                "tenant",
-                "region",
-            ]
-        );
-        assert_eq!(binds.len(), columns.len());
-    }
-
-    #[test]
-    fn output_item_lookup_binds_the_id_into_the_json_path_and_takes_one_row() {
-        let schema = SchemaConfig::default();
-        let sql = find_by_output_item_sql(&schema, &build_response_select_base(&schema))
-            .expect("raw_response is stored by default");
-        assert!(
-            sql.contains(
-                "JSON_EXISTS(raw_response, '$.output[*]?(@.id == $iid)' PASSING :1 AS \"iid\")"
-            ),
-            "{sql}"
-        );
-        assert!(
-            sql.ends_with(" ORDER BY created_at DESC) WHERE ROWNUM <= 1"),
-            "{sql}"
-        );
-    }
-
-    #[test]
-    fn output_item_lookup_needs_the_raw_response_column() {
-        let mut schema = SchemaConfig::default();
-        schema
-            .responses
-            .skip_columns
-            .insert("raw_response".to_string());
-        assert!(find_by_output_item_sql(&schema, "SELECT 1 FROM dual").is_none());
-    }
-
-    #[test]
-    fn link_sql_merges_on_the_conversation_and_item_key() {
-        let (sql, binds) = link_sql(
-            "links",
-            &["conversation_id", "item_id", "added_at", "tenant"],
-        );
-        assert_eq!(
-            sql,
-            "MERGE INTO links t USING (SELECT :v1 AS conversation_id, :v2 AS item_id, \
-             :v3 AS added_at FROM dual) s \
-             ON (t.conversation_id = s.conversation_id AND t.item_id = s.item_id) \
-             WHEN MATCHED THEN UPDATE SET t.added_at = s.added_at, t.tenant = :v4 \
-             WHEN NOT MATCHED THEN INSERT (conversation_id, item_id, added_at, tenant) \
-             VALUES (s.conversation_id, s.item_id, s.added_at, :v4)"
-        );
-        assert_eq!(binds, ["v1", "v2", "v3", "v4"]);
-        // An extra column may be a CLOB: its value is never bound inside the
-        // source (ORA-01461 above 4,000 bytes there), as in `store_response_sql`.
-        let source = &sql[sql.find("USING (").unwrap()..sql.find(") s ON").unwrap()];
-        assert!(!source.contains(":v4"), "{source}");
-        // The key alone leaves nothing to move.
-        let (sql, _) = link_sql("l", &["conversation_id", "item_id"]);
-        assert!(!sql.contains("WHEN MATCHED"), "{sql}");
-        assert!(
-            sql.ends_with("VALUES (s.conversation_id, s.item_id)"),
-            "{sql}"
-        );
-    }
-
-    #[test]
-    fn link_items_sql_merges_the_batch_in_one_statement() {
-        let sql = link_items_sql(
-            "links",
-            &["conversation_id", "item_id", "added_at", "tenant"],
-            2,
-        );
-        assert_eq!(
-            sql,
-            "MERGE INTO links t USING (\
-             SELECT :cid AS conversation_id, :iid0 AS item_id, :ts0 AS added_at FROM dual \
-             UNION ALL \
-             SELECT :cid AS conversation_id, :iid1 AS item_id, :ts1 AS added_at FROM dual) s \
-             ON (t.conversation_id = s.conversation_id AND t.item_id = s.item_id) \
-             WHEN MATCHED THEN UPDATE SET t.added_at = s.added_at, t.tenant = :ex0 \
-             WHEN NOT MATCHED THEN INSERT (conversation_id, item_id, added_at, tenant) \
-             VALUES (s.conversation_id, s.item_id, s.added_at, :ex0)"
-        );
-        let source = &sql[sql.find("USING (").unwrap()..sql.find(") s ON").unwrap()];
-        assert!(!source.contains(":ex0"), "{source}");
-    }
-
-    #[test]
-    fn a_batch_keeps_the_last_stamp_of_a_repeated_item() {
-        let t = |secs: i64| DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
-        let rows = last_stamp_per_item(vec![
-            ("a".to_string(), t(1)),
-            ("b".to_string(), t(2)),
-            ("a".to_string(), t(3)),
-            ("c".to_string(), t(4)),
-            ("b".to_string(), t(5)),
-        ]);
-        assert_eq!(
-            rows,
-            vec![
-                ("a".to_string(), t(3)),
-                ("b".to_string(), t(5)),
-                ("c".to_string(), t(4)),
-            ]
-        );
-    }
-
-    #[test]
-    fn update_if_open_sql_updates_the_row_under_its_id_only_while_its_status_is_open() {
-        let open = oracle_open_predicate("raw_response");
-        let (sql, binds) =
-            update_if_open_sql("responses", &["id", "input", "raw_response"], Some(&open));
-        assert_eq!(binds, ["v1", "v2", "v3"]);
-        assert_eq!(
-            sql,
-            "UPDATE responses SET input = :v2, raw_response = :v3 WHERE id = :v1 AND \
-             COALESCE(JSON_VALUE(raw_response, '$.status'), ' ') NOT IN ('completed', \
-             'incomplete', 'failed', 'cancelled')"
-        );
-        let (plain, _) = update_if_open_sql("r", &["response_key", "input"], None);
-        assert_eq!(plain, "UPDATE r SET input = :v2 WHERE response_key = :v1");
-    }
-
-    #[test]
-    fn create_item_sql_inserts_under_a_free_id_and_leaves_a_stored_row_as_it_is() {
-        let (sql, binds) = create_item_sql("conversation_items", &["id", "item_type", "content"]);
-        assert_eq!(
-            sql,
-            "MERGE INTO conversation_items t USING (SELECT :v1 AS id FROM dual) s ON (t.id = s.id) \
-             WHEN NOT MATCHED THEN INSERT (id, item_type, content) VALUES (:v1, :v2, :v3)"
-        );
-        assert_eq!(binds, ["v1", "v2", "v3"]);
-        // The content may be a CLOB: bound in INSERT VALUES, never inside the
-        // source (ORA-01461 above 4,000 bytes there), as `store_response_sql` binds.
-        let source = &sql[sql.find("USING (").unwrap()..sql.find(") s ON").unwrap()];
-        assert!(!source.contains(":v3"), "{source}");
-    }
-
-    #[test]
-    fn store_response_sql_merges_on_the_id_and_binds_the_values_outside_the_source() {
-        let (sql, binds) = store_response_sql("responses", &["id", "input", "raw_response"]);
-        assert_eq!(
-            sql,
-            "MERGE INTO responses t USING (SELECT :v1 AS id FROM dual) s ON (t.id = s.id) \
-             WHEN MATCHED THEN UPDATE SET t.input = :v2, t.raw_response = :v3 \
-             WHEN NOT MATCHED THEN INSERT (id, input, raw_response) VALUES (:v1, :v2, :v3)"
-        );
-        assert_eq!(
-            binds,
-            ["v1", "v2", "v3"],
-            "one bind per column, in the columns' order"
-        );
-        // The CLOB-sized values never sit in the USING source (ORA-01461 above
-        // 4,000 bytes there); they are bound where an INSERT binds them.
-        let source = &sql[sql.find("USING (").unwrap()..sql.find(") s ON").unwrap()];
-        assert!(
-            !source.contains(":v2") && !source.contains(":v3"),
-            "{source}"
-        );
-        let (sql, binds) = store_response_sql("r", &["id"]);
-        assert_eq!(
-            sql,
-            "MERGE INTO r t USING (SELECT :v1 AS id FROM dual) s ON (t.id = s.id) \
-             WHEN NOT MATCHED THEN INSERT (id) VALUES (:v1)"
-        );
-        assert_eq!(binds, ["v1"]);
-    }
-
-    #[test]
-    fn a_schema_without_the_object_column_has_no_open_condition() {
-        let mut s = TableConfig::with_table("responses");
-        s.columns
-            .insert("raw_response".to_string(), "payload".to_string());
-        assert_eq!(
-            oracle_open_predicate_for(&s).as_deref(),
-            Some(oracle_open_predicate("payload").as_str()),
-            "the mapped column is checked"
-        );
-        s.skip_columns.insert("raw_response".to_string());
-        assert_eq!(
-            oracle_open_predicate_for(&s),
-            None,
-            "no object column: the conditional store is a plain update"
-        );
-    }
-}
+#[path = "../tests/unit/oracle/tests.rs"]
+mod tests;

@@ -22,6 +22,10 @@ use crate::format::{CallSyntax, Emits, Format};
 /// The marker between a call's name and its arguments.
 pub const ARGS: &str = "[ARGS]";
 
+/// What stands between two calls: nothing. The syntax and the layout both say it, and the tag of
+/// several calls reads the layout's, so the two read this one text.
+const BETWEEN_CALLS: &str = "";
+
 /// The Mistral v13 table.
 pub fn mistral_v13() -> Format {
     Format::new("mistral_v13")
@@ -37,9 +41,10 @@ pub fn mistral_v13() -> Format {
         .transition("call", "call_open", "call")
         .calls(CallSyntax::NamedArguments {
             marker: ARGS,
-            between_calls: "",
+            between_calls: BETWEEN_CALLS,
         })
         .opens_turn("[/INST]")
+        .with_layout(super::calls_layout(BETWEEN_CALLS))
 }
 
 #[cfg(test)]

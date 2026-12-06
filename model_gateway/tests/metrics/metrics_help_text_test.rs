@@ -11,7 +11,14 @@
 
 use std::collections::BTreeSet;
 
-use smg::observability::{metrics::Metrics, metrics_server::start_metrics_server};
+use smg::{
+    observability::{
+        metrics::{metrics_labels, Metrics},
+        metrics_server::start_metrics_server,
+    },
+    server::connection_timeouts::ConnectionTimeouts,
+};
+use smg_worker::metrics::writers::{Metrics as WorkerMetrics, WorkerHandles};
 
 use crate::metrics::recorder;
 
@@ -28,9 +35,15 @@ fn families(body: &str, marker: &str) -> BTreeSet<String> {
 #[tokio::test]
 async fn every_smg_family_has_help_text() {
     let handle = recorder();
-    let (addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0)
-        .await
-        .expect("metrics server binds an ephemeral port");
+    let (addr, _server) = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .expect("metrics server binds an ephemeral port");
 
     // One family per layer: router, policy, PD, worker protection, retry,
     // circuit breaker, KV events. The tokenizer families are recorded by the
@@ -42,16 +55,32 @@ async fn every_smg_family_has_help_text() {
     Metrics::record_worker_manual_policy_branch("vacant");
     Metrics::record_worker_consistent_hashing_policy_branch("routing_key_hit");
     Metrics::record_worker_prefix_hash_policy_branch("ring_hit");
-    Metrics::set_worker_routing_keys_active(worker, 1);
+    WorkerMetrics::set_worker_routing_keys_active(&WorkerHandles::new(worker), 1);
     Metrics::record_pd_admission_wait();
     Metrics::record_pd_admission_shed();
     Metrics::record_worker_overload_shed("selection");
     Metrics::record_worker_retry("regular", "chat");
-    Metrics::set_worker_health(worker, true);
-    Metrics::set_worker_cb_state(worker, 0);
-    Metrics::record_worker_cb_transition(worker, "closed", "open");
+    WorkerMetrics::set_worker_health(worker, true);
+    WorkerMetrics::set_worker_cb_state(worker, 0);
+    WorkerMetrics::record_worker_cb_transition(worker, "closed", "open");
     // A worker of its own: the lag histogram test counts the samples on the workers it names.
-    Metrics::record_kv_event_lag("grpc://worker-help:50051", 0.004);
+    WorkerMetrics::record_kv_event_lag("grpc://worker-help:50051", 0.004);
+    // A tenant of its own: tenant_token_metrics_test checks tenant-specific series on the shared recorder.
+    Metrics::record_tenant_tokens(
+        "tenant-help",
+        "model-help",
+        metrics_labels::ENDPOINT_CHAT,
+        10,
+        5,
+        Some(2),
+        None,
+    );
+    Metrics::record_tenant_usage_outcome(
+        "tenant-help",
+        "model-help",
+        metrics_labels::ENDPOINT_CHAT,
+        metrics_labels::USAGE_OUTCOME_REPORTED,
+    );
 
     let body = smg::server::http_client()
         .get(format!("http://{addr}/metrics"))

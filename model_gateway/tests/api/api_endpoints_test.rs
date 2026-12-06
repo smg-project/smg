@@ -1531,6 +1531,23 @@ mod cache_tests {
         serde_json::from_slice(&body).unwrap()
     }
 
+    /// The body names the gateway's own package on both routes: the code
+    /// that builds it lives in the worker crate, which has a version of its
+    /// own.
+    #[tokio::test]
+    async fn the_loads_routes_name_the_gateways_own_version() {
+        let ctx = AppTestContext::new(vec![]).await;
+        for uri in ["/loads", "/get_loads"] {
+            let body = loads_body(&ctx, uri).await;
+            assert_eq!(
+                body["version"],
+                concat!("smg-", env!("CARGO_PKG_VERSION")),
+                "{uri}"
+            );
+        }
+        ctx.shutdown().await;
+    }
+
     #[tokio::test]
     async fn test_get_loads() {
         let ctx = AppTestContext::new(vec![
@@ -2773,6 +2790,7 @@ mod validated_body_tests {
                 "integer_below_min_value",
                 "dimensions",
             ),
+            (input_body(inputs(2049)), "array_above_max_length", "input"),
         ] {
             let (status, content_type, body) =
                 post(&app, "/v1/embeddings", "application/json", &sent).await;
@@ -2791,7 +2809,7 @@ mod validated_body_tests {
             input_body(json!([1, 2, 3])),
             input_body(json!([[1, 2], [3]])),
             input_body(json!([{"text": "a"}, {"image": "https://example.com/a.jpg"}])),
-            input_body(inputs(4096)),
+            input_body(inputs(2048)),
             with("x", json!({"dimensions": 1, "encoding_format": "float"})),
             with("x", json!({"encoding_format": "base64"})),
             with("x", json!({"encoding_format": "hex"})),
@@ -2825,6 +2843,7 @@ mod validated_body_tests {
             (input_body(json!([{"text": "a"}])), "invalid_type"),
             (input_body(json!(null)), "invalid_type"),
             (input_body(json!(["a", 1])), "invalid_type"),
+            (input_body(inputs(2049)), "array_above_max_length"),
         ] {
             let (status, content_type, body) =
                 post(&app, "/v1/classify", "application/json", &sent).await;
@@ -2841,7 +2860,7 @@ mod validated_body_tests {
             input_body(json!("hello")),
             input_body(json!(["a", "b"])),
             input_body(json!([1, 2, 3])),
-            input_body(inputs(4096)),
+            input_body(inputs(2048)),
         ] {
             let (status, _, body) = post(&app, "/v1/classify", "application/json", &served).await;
             assert_eq!(

@@ -1,11 +1,13 @@
 """The SGLang Python servicer's ``GetServerInfo`` carries the engine's reasoning
 parser and where it starts a request's grammar on a thinking prompt as
-``server_args`` keys, the Router's label source for this engine."""
+``server_args`` keys, the Router's label source for this engine. Neither it
+nor the Rust servicer's launcher reports a credential among those args."""
 
 from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -88,6 +90,15 @@ class _OlderServerArgs(msgspec.Struct):
     model_path: str = "org/model"
 
 
+class _GrammarServerArgs(msgspec.Struct):
+    """Server arguments with the grammar backend flag and the tokenizer
+    switch its resolution reads."""
+
+    model_path: str = "org/model"
+    grammar_backend: str | None = None
+    skip_tokenizer_init: bool = False
+
+
 class _WindowServerArgs(msgspec.Struct):
     """Server arguments with the running-window flag, None unless set."""
 
@@ -96,6 +107,16 @@ class _WindowServerArgs(msgspec.Struct):
     dp_size: int = 1
     enable_dp_attention: bool = False
     attn_dp_size: int | None = None
+
+
+class _CredentialServerArgs(msgspec.Struct):
+    """Server arguments holding credentials beside the knobs the Router reads."""
+
+    model_path: str = "org/model"
+    api_key: str | None = "sk-serve"
+    admin_api_key: str | None = "sk-admin"
+    hf_token: str | None = "hf-read"
+    max_total_tokens: int = 8192
 
 
 def _servicer(servicer_mod, server_args, **request_manager):
@@ -266,6 +287,26 @@ def test_server_info_carries_where_the_engine_starts_a_grammar(servicer_mod, mon
     assert older["model_path"] == "org/model", "the other server args are reported as before"
 
 
+def test_server_info_carries_the_structural_tag_vocabulary(servicer_mod, monkeypatch):
+    monkeypatch.delenv("SMG_PAIRING_PROTOCOL", raising=False)
+    labels = servicer_mod.grammar_backend_entry.__globals__
+    # An xgrammar before 0.1.33 takes the older structural-tag nodes alone, so
+    # the Router spells this worker's tags in the older vocabulary.
+    monkeypatch.setitem(labels, "installed_xgrammar_version", lambda: "0.1.32")
+    xgrammar = _GrammarServerArgs(grammar_backend="xgrammar")
+    assert _server_info(servicer_mod, xgrammar).server_args["structural_tag_vocabulary"] == "older"
+    # The label follows the backend the scheduler runs, as resolved: another
+    # backend, or none without the scheduler's tokenizer, reports nothing.
+    for other in (
+        _GrammarServerArgs(grammar_backend="llguidance"),
+        _GrammarServerArgs(grammar_backend="xgrammar", skip_tokenizer_init=True),
+    ):
+        assert "structural_tag_vocabulary" not in _server_info(servicer_mod, other).server_args
+
+    monkeypatch.setitem(labels, "installed_xgrammar_version", lambda: "0.1.33")
+    assert "structural_tag_vocabulary" not in _server_info(servicer_mod, xgrammar).server_args
+
+
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32", "float8_e4m3fn"])
 def test_server_info_advertises_effective_encoder_dtype(servicer_mod, dtype):
     """Publish the effective dtype, falling back for unsupported engine types."""
@@ -273,3 +314,74 @@ def test_server_info_advertises_effective_encoder_dtype(servicer_mod, dtype):
     servicer.model_config.dtype = "torch." + dtype
     expected = "float32" if dtype == "float8_e4m3fn" else dtype
     assert _info(servicer).server_args["multimodal_encoder_dtype"] == expected
+
+
+def _holds_no_credential(server_args):
+    assert not {"api_key", "admin_api_key", "hf_token"} & set(server_args.keys())
+    assert server_args["model_path"] == "org/model", "the other server args stay"
+    assert server_args["max_total_tokens"] == 8192, "tokens is not a credential"
+
+
+def test_server_info_reports_no_credential_among_the_server_args(servicer_mod):
+    _holds_no_credential(_server_info(servicer_mod, _CredentialServerArgs()).server_args)
+
+
+def test_the_rust_servicers_launcher_reports_no_credential_among_the_server_args():
+    from smg_grpc_servicer.sglang.rust import server_facts
+
+    _holds_no_credential(json.loads(server_facts(_CredentialServerArgs())["server_args_json"]))
+
+
+class _EngineSecretServerArgs(msgspec.Struct):
+    """Server arguments holding a field the engine itself declares secret."""
+
+    model_path: str = "org/model"
+    watermark_key: str | None = "wm-secret"
+
+
+def test_both_launchers_replace_what_the_engine_declares_secret(servicer_mod, monkeypatch):
+    """A release that declares its own secrets replaces them through its own
+    function, ahead of the name filter, in either launcher."""
+
+    def redact_server_args_secrets(values):
+        return {k: "<redacted>" if k == "watermark_key" else v for k, v in values.items()}
+
+    monkeypatch.setattr(
+        sys.modules["sglang.srt.server_args"],
+        "redact_server_args_secrets",
+        redact_server_args_secrets,
+        raising=False,
+    )
+    from smg_grpc_servicer.sglang.rust import server_facts
+
+    reported = _server_info(servicer_mod, _EngineSecretServerArgs()).server_args
+    launched = json.loads(server_facts(_EngineSecretServerArgs())["server_args_json"])
+    for server_args in (reported, launched):
+        assert server_args["watermark_key"] == "<redacted>"
+        assert server_args["model_path"] == "org/model"
+
+
+class _OlderReleaseServerArgs(msgspec.Struct):
+    """Server arguments of a release with no redaction function of its own,
+    holding fields a later release declares secret."""
+
+    model_path: str = "org/model"
+    watermark_key: str | None = "wm-secret"
+    watermark_config: str | None = '{"key": "wm-secret"}'
+    hicache_storage_backend_extra_config: str | None = '{"store": "creds"}'
+
+
+def test_an_older_release_drops_what_a_later_release_declares_secret(servicer_mod, monkeypatch):
+    """Where the release holds no redaction function, either launcher drops by
+    name the fields a later release declares secret."""
+    monkeypatch.delattr(
+        sys.modules["sglang.srt.server_args"], "redact_server_args_secrets", raising=False
+    )
+    from smg_grpc_servicer.sglang.rust import server_facts
+
+    reported = _server_info(servicer_mod, _OlderReleaseServerArgs()).server_args
+    launched = json.loads(server_facts(_OlderReleaseServerArgs())["server_args_json"])
+    declared = {"watermark_key", "watermark_config", "hicache_storage_backend_extra_config"}
+    for server_args in (reported, launched):
+        assert not declared & set(server_args.keys())
+        assert server_args["model_path"] == "org/model"

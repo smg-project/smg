@@ -1,0 +1,263 @@
+//! Labels of a worker's spec: the names the worker's own code and its hosts
+//! read, and the flat map an engine's answer becomes.
+
+use std::collections::HashMap;
+
+pub use crate::inference_pool::INFERENCE_POOL_LABEL;
+#[cfg(feature = "runtime")]
+use crate::{
+    identity::basic::Worker,
+    worker::{ConnectionMode, RuntimeType},
+};
+
+/// Which discovery provider owns the worker: `kubernetes`, `file`, `slurm` or
+/// `consul`. A provider's registration carries it, and the health checker
+/// reads it to tell a worker that discovery registers again from one that
+/// nothing re-adds.
+pub const DISCOVERY_PROVIDER_LABEL: &str = "smg.ai/discovery-provider";
+
+/// The label that carries an engine's vision-input capability, as its model
+/// info reports it. `"false"` on a multimodal architecture means the engine
+/// runs without a vision encoder, so no pixel payload (image, video) may
+/// reach it. A multimodal model reports `"true"`; a text-only model also
+/// reports `"false"`. The label speaks for the vision encoder only: an engine
+/// that still takes audio or pre-computed embeddings reports `"false"` too.
+///
+/// The label is tri-state. A `false` becomes a label only where the engine's
+/// servicer computes the verdict itself; elsewhere a `false` cannot be told
+/// from a default and is dropped. A servicer that carries no media to its
+/// engine says so in its server info instead, and that deliberate `false` is
+/// kept. An absent label reads as unknown, never as a refusal.
+pub const SUPPORTS_VISION_LABEL: &str = "supports_vision";
+
+/// The prefix-cache partition fields that the worker's servicer gives to the
+/// engine. The value is comma-separated, for example `cache_salt,extra_key`.
+/// An absent label means none.
+pub const CACHE_PARTITION_FIELDS_LABEL: &str = "cache_partition_fields";
+
+/// The label that carries the media processor a worker advertises
+/// (`GetServerInfo.mm_processor`): how it processes the media a request
+/// hands it by reference. A worker with no such label processes none. The
+/// rule that reads it is `accepts_media_refs`, in a build with the worker's
+/// runtime.
+pub const MM_PROCESSOR_LABEL: &str = "mm_processor";
+
+/// The [`MM_PROCESSOR_LABEL`] value of a worker that runs the gateway's own
+/// media pipeline in place of the engine's processor (`runs_gateway_pipeline`
+/// reads it, in a build with the worker's runtime). It expands a family's
+/// anchor exactly as the gateway would, and takes image and video references,
+/// never audio.
+pub const GATEWAY_PIPELINE_PROCESSOR: &str = "smg";
+
+/// Whether `worker` can fetch and process media references itself: a worker
+/// on the gRPC wire whose [`MM_PROCESSOR_LABEL`] says so, by its runtime's
+/// rule. A vLLM worker processes them under any value that is not empty. An
+/// SGLang worker processes them under [`GATEWAY_PIPELINE_PROCESSOR`] alone,
+/// read trimmed and in any case. A worker of any other runtime, one on
+/// another wire and one with no such label process none.
+///
+/// It is the rule for whoever states a worker's facts for a placement made
+/// elsewhere, and a gateway's own selection reads a worker by it too: the
+/// rule stands here alone. This crate's case of it spells the label and the
+/// processor's name as words, which holds the two constants to them.
+#[cfg(feature = "runtime")]
+pub fn accepts_media_refs(worker: &dyn Worker) -> bool {
+    let spec = &worker.metadata().spec;
+    *worker.connection_mode() == ConnectionMode::Grpc
+        && spec
+            .labels
+            .get(MM_PROCESSOR_LABEL)
+            .is_some_and(|value| match spec.runtime_type {
+                RuntimeType::Vllm => !value.is_empty(),
+                RuntimeType::Sglang => value
+                    .trim()
+                    .eq_ignore_ascii_case(GATEWAY_PIPELINE_PROCESSOR),
+                _ => false,
+            })
+}
+
+/// Whether `worker` processes media references with the gateway's own
+/// pipeline ([`GATEWAY_PIPELINE_PROCESSOR`]) rather than the engine's: it
+/// processes them at all ([`accepts_media_refs`]), and its label names that
+/// pipeline, read trimmed and in any case.
+#[cfg(feature = "runtime")]
+pub fn runs_gateway_pipeline(worker: &dyn Worker) -> bool {
+    accepts_media_refs(worker)
+        && worker
+            .metadata()
+            .spec
+            .labels
+            .get(MM_PROCESSOR_LABEL)
+            .is_some_and(|value| {
+                value
+                    .trim()
+                    .eq_ignore_ascii_case(GATEWAY_PIPELINE_PROCESSOR)
+            })
+}
+
+/// Whether text contains a Unicode control character.
+pub fn has_control_character(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+/// Serialize to flat label map, skipping nulls/zeros/empty.
+///
+/// Booleans are emitted as `"true"` / `"false"` so downstream consumers
+/// (e.g. `is_generation == "false"` for embedding detection) work correctly.
+pub fn flat_labels<T: serde::Serialize>(value: &T) -> HashMap<String, String> {
+    let mut labels = HashMap::new();
+    if let Ok(serde_json::Value::Object(obj)) = serde_json::to_value(value) {
+        for (key, val) in obj {
+            match val {
+                serde_json::Value::String(s) if !s.is_empty() && s != "null" => {
+                    labels.insert(key, s);
+                }
+                serde_json::Value::Number(n) if n.as_f64().is_some_and(|v| v != 0.0) => {
+                    // Format integers without decimal point
+                    let formatted = n
+                        .as_i64()
+                        .map(|i| i.to_string())
+                        .unwrap_or_else(|| n.to_string());
+                    labels.insert(key, formatted);
+                }
+                serde_json::Value::Bool(b) => {
+                    labels.insert(key, b.to_string());
+                }
+                serde_json::Value::Array(arr) if !arr.is_empty() => {
+                    if let Ok(s) = serde_json::to_string(&arr) {
+                        labels.insert(key, s);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    labels
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Serialize;
+
+    use super::flat_labels;
+    #[cfg(feature = "runtime")]
+    use super::{accepts_media_refs, runs_gateway_pipeline};
+    #[cfg(feature = "runtime")]
+    use crate::{
+        identity::builder::BasicWorkerBuilder,
+        worker::{ConnectionMode, RuntimeType},
+    };
+
+    /// The rule for a worker's media by reference, a row a worker: its
+    /// runtime, its wire and what its `mm_processor` label says, then
+    /// whether it processes media by reference and whether by the gateway's
+    /// own pipeline. A vLLM worker processes them under any value that is
+    /// not empty, an SGLang worker under the gateway's processor alone,
+    /// read trimmed and in any case, and no worker of another runtime. A
+    /// worker off the gRPC wire processes none, whatever it advertises, and
+    /// neither does one with no such label. Only a worker that processes
+    /// them runs the gateway's pipeline.
+    ///
+    /// The rows spell the label and the processor's name as words,
+    /// `mm_processor` and `smg`: the words a worker's server info carries.
+    /// So the two constants of this module are held to them.
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn a_worker_processes_media_by_reference_by_its_runtimes_rule() {
+        use ConnectionMode::{Grpc, Http, Zmq};
+        use RuntimeType::{Generic, Sglang, TokenSpeed, Unspecified, Vllm};
+        let rows = [
+            (Vllm, Grpc, None, false, false),
+            (Vllm, Grpc, Some(""), false, false),
+            (Vllm, Grpc, Some("inprocess"), true, false),
+            (Vllm, Grpc, Some("redis"), true, false),
+            (Vllm, Grpc, Some("smg"), true, true),
+            (Vllm, Grpc, Some(" SMG "), true, true),
+            (Vllm, Grpc, Some("smg2"), true, false),
+            (Sglang, Grpc, None, false, false),
+            (Sglang, Grpc, Some(""), false, false),
+            (Sglang, Grpc, Some("inprocess"), false, false),
+            (Sglang, Grpc, Some("smg"), true, true),
+            (Sglang, Grpc, Some("\tSmg "), true, true),
+            (TokenSpeed, Grpc, Some("smg"), false, false),
+            (Generic, Grpc, Some("smg"), false, false),
+            (Unspecified, Grpc, Some("smg"), false, false),
+            (Vllm, Http, Some("smg"), false, false),
+            (Sglang, Http, Some("smg"), false, false),
+            (Vllm, Zmq, Some("smg"), false, false),
+        ];
+        for (runtime, wire, says, processes, pipeline) in rows {
+            let built = <BasicWorkerBuilder>::new("grpc://worker:9000")
+                .runtime_type(runtime)
+                .connection_mode(wire);
+            let built = match says {
+                Some(says) => built.label("mm_processor", says),
+                None => built,
+            };
+            let worker = built.build();
+            let read = (accepts_media_refs(&worker), runs_gateway_pipeline(&worker));
+            assert_eq!(
+                read,
+                (processes, pipeline),
+                "{runtime:?} on {wire:?} under {says:?}"
+            );
+        }
+    }
+
+    #[derive(Serialize)]
+    struct Nested {
+        inner: u32,
+    }
+
+    #[derive(Serialize)]
+    struct Answer {
+        name: &'static str,
+        empty: &'static str,
+        null_word: &'static str,
+        count: u32,
+        ratio: f64,
+        zero: u32,
+        on: bool,
+        off: bool,
+        list: Vec<&'static str>,
+        no_list: Vec<&'static str>,
+        absent: Option<u32>,
+        nested: Nested,
+    }
+
+    /// A string, a whole number, a fraction, either boolean and a list each
+    /// become a label. An empty string, the word `null`, a zero, an empty
+    /// list, a null and a nested map become none.
+    #[test]
+    fn a_flat_map_keeps_each_field_that_says_something() {
+        let mut labels: Vec<(String, String)> = flat_labels(&Answer {
+            name: "model",
+            empty: "",
+            null_word: "null",
+            count: 3,
+            ratio: 0.5,
+            zero: 0,
+            on: true,
+            off: false,
+            list: vec!["a", "b"],
+            no_list: Vec::new(),
+            absent: None,
+            nested: Nested { inner: 1 },
+        })
+        .into_iter()
+        .collect();
+        labels.sort();
+        let kept = [
+            ("count", "3"),
+            ("list", r#"["a","b"]"#),
+            ("name", "model"),
+            ("off", "false"),
+            ("on", "true"),
+            ("ratio", "0.5"),
+        ];
+        assert_eq!(
+            labels,
+            kept.map(|(key, value)| (key.to_string(), value.to_string()))
+        );
+    }
+}

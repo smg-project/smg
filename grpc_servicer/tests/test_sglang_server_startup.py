@@ -20,6 +20,42 @@ def _module(name, **attrs):
     return module
 
 
+def test_object_storage_metadata_is_prepared_before_native_publish(server_mod, monkeypatch):
+    calls = []
+
+    class Published(Exception):
+        pass
+
+    monkeypatch.setattr(server_mod, "default_kv_events_config", lambda _args, exclude=(): None)
+    monkeypatch.setattr(
+        server_mod, "prepare_model_metadata", lambda args: calls.append(args.model_path)
+    )
+
+    def publish(args, *, role):
+        assert calls == [args.model_path]
+        assert role == "tokenizer"
+        raise Published
+
+    monkeypatch.setattr(server_mod, "publish", publish)
+    args = SimpleNamespace(model_path="s3://bucket/checkpoint", disaggregation_mode="null")
+    with pytest.raises(Published):
+        asyncio.run(server_mod.serve_grpc(args))
+
+
+def test_object_storage_download_failure_is_a_startup_configuration_error(server_mod, monkeypatch):
+    from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
+
+    def denied(_args):
+        raise ServicerConfigError("object storage access denied")
+
+    monkeypatch.setattr(server_mod, "default_kv_events_config", lambda _args, exclude=(): None)
+    monkeypatch.setattr(server_mod, "prepare_model_metadata", denied)
+    args = SimpleNamespace(model_path="s3://bucket/checkpoint", disaggregation_mode="null")
+    with pytest.raises(SystemExit) as error:
+        asyncio.run(server_mod.serve_grpc(args))
+    assert error.value.code == 2
+
+
 @pytest.fixture(autouse=True)
 def python_servicer(monkeypatch):
     """These tests drive the Python servicer's start-up: since the Rust servicer
@@ -779,7 +815,7 @@ def test_a_host_with_no_free_publisher_port_is_a_named_exit_on_the_python_path_t
     monkeypatch.delenv(sglang_rust.KV_EVENTS_ENV, raising=False)
     refusal = "no block of 1 consecutive free ports for the KV event publishers"
 
-    def no_block(ranks=1):
+    def no_block(ranks=1, exclude=()):
         raise rust_lifecycle.ServicerConfigError(
             f"{refusal} after 64 draws; pass --kv-events-config with an endpoint"
         )
@@ -796,15 +832,58 @@ def test_a_host_with_no_free_publisher_port_is_a_named_exit_on_the_python_path_t
     launched.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("hook", "sidecar_port", "mode", "excluded"),
+    [
+        (True, None, "null", {50052}),
+        (True, 29300, "null", {29300}),
+        (False, None, "null", set()),
+        (False, None, "prefill", {20000}),
+        (True, None, "prefill", {20000, 50052}),
+    ],
+    ids=["default-port", "named-port", "no-hook", "prefill-bootstrap", "bootstrap-and-sidecar"],
+)
+def test_the_python_path_draws_the_publishers_clear_of_sglangs_http_sidecar(
+    monkeypatch, server_mod, hook, sidecar_port, mode, excluded
+):
+    """SGLang's embedding process binds its HTTP sidecar from
+    `on_request_manager_ready`, after the schedulers started and so after the
+    publishers' ports were drawn, at --smg-http-sidecar-port or else the gRPC
+    port + 1, and a prefill side starts its bootstrap server after the draw:
+    the draw is told to keep clear of both. Without the hook nothing binds at
+    the sidecar's port, and without the prefill role nothing at the
+    bootstrap port."""
+    from smg_grpc_servicer import rust_lifecycle
+
+    asked: list = []
+
+    def recorded(server_args, exclude=()):
+        asked.append(set(exclude))
+        raise rust_lifecycle.ServicerConfigError("the draw is where this test stops")
+
+    monkeypatch.setattr(server_mod, "default_kv_events_config", recorded)
+    server_args = _serving_server(monkeypatch, server_mod, [], scheduler_exited=False)
+    server_args.smg_http_sidecar_port = sidecar_port
+    server_args.disaggregation_mode = mode
+    server_args.disaggregation_bootstrap_port = 20000
+    callback = AsyncMock() if hook else None
+    with pytest.raises(SystemExit):
+        asyncio.run(
+            server_mod.serve_grpc(server_args, model_info={}, on_request_manager_ready=callback)
+        )
+    assert asked == [excluded]
+
+
 def test_the_sidecar_note_on_the_rust_servicer_names_metrics_and_warns_when_asked_for(
     monkeypatch, server_mod, caplog
 ):
-    """On the Rust servicer SGLang's HTTP sidecar never starts, so its /metrics,
-    admin and profiling endpoints stay off: a note on every launch that hands
-    the request-manager callback, naming the Rust servicer's own metrics
-    endpoint and the Python servicer as the way to keep the sidecar; a WARNING
-    when the launch asked for the sidecar's metrics (--enable-metrics), which
-    nothing serves then."""
+    """On the Rust servicer SGLang's HTTP sidecar never starts, so its admin and
+    profiling endpoints stay off, and of its /metrics only the scheduler's
+    series are served (by the launcher, on the sidecar's port): a note on every
+    launch that hands the request-manager callback, naming where the frontend's
+    request metrics are instead and the Python servicer as the way to keep the
+    sidecar; a WARNING when the launch asked for the sidecar's metrics
+    (--enable-metrics), whose frontend series it does not get."""
     monkeypatch.setenv("SMG_SGLANG_SERVICER_IMPL", "rust")
 
     async def rust_served(_server_args):
@@ -827,8 +906,12 @@ def test_the_sidecar_note_on_the_rust_servicer_names_metrics_and_warns_when_aske
 
     (note,) = launch(False)
     assert note.levelno == logging.INFO
-    assert "(its /metrics, admin and profiling endpoints stay off)" in note.getMessage()
-    assert "--metrics-port / SMG_SGLANG_SERVICER_METRICS_PORT" in note.getMessage()
+    assert "(its admin and profiling endpoints stay off)" in note.getMessage()
+    assert (
+        "under --enable-metrics the launcher serves the scheduler's metrics on the sidecar's "
+        "port; the frontend's request metrics are the servicer's own, on "
+        "--metrics-port / SMG_SGLANG_SERVICER_METRICS_PORT"
+    ) in note.getMessage()
     assert "(--servicer-impl python / SMG_SGLANG_SERVICER_IMPL=python) keeps the sidecar" in (
         note.getMessage()
     )

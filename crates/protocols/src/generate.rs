@@ -6,8 +6,8 @@ use validator::Validate;
 
 use super::{
     common::{
-        default_true, deserialize_null_as_false, invalid, invalid_at, is_false, join_ids,
-        CachePartition, GenerationRequest, InputIds,
+        default_true, deserialize_null_as_false, invalid, invalid_at, is_false, join_ids, on_field,
+        validate_batch_len, CachePartition, GenerationRequest, InputIds,
     },
     sampling_params::SamplingParams,
 };
@@ -107,6 +107,7 @@ pub struct GenerateRequest {
 
     /// Session parameters for continual prompting
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub session_params: Option<HashMap<String, Value>>,
 
     /// Path to LoRA adapter(s) for model customization
@@ -165,6 +166,7 @@ pub struct GenerateRequest {
 
     /// Custom metric labels
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub custom_labels: Option<HashMap<String, String>>,
 
     /// Whether to return bytes for image generation
@@ -228,8 +230,10 @@ impl Normalizable for GenerateRequest {
 /// prompt is sent with an empty `text`, as the engine reads it; a body with
 /// two of `text`, `input_ids` and `input_embeds` is served, the engine taking
 /// the ids over the text and the embeds only without a text), an empty
-/// `input_ids` is refused as the chat route refuses an empty `messages`, and
-/// a negative id in `input_ids` is refused.
+/// `input_ids` is refused as the chat route refuses an empty `messages`, a
+/// batch of more id lists or embeds prompts than the completions route takes
+/// prompts is refused as that route refuses it, and a negative id in
+/// `input_ids` is refused.
 fn validate_generate_request(req: &GenerateRequest) -> Result<(), validator::ValidationError> {
     // A body with no prompt at all is refused. `input_embeds` is a prompt on
     // the paths that forward the body as-is.
@@ -269,6 +273,26 @@ fn validate_generate_request(req: &GenerateRequest) -> Result<(), validator::Val
         ));
     }
 
+    // A batch of id lists is a batch of prompts: the bound of the completions
+    // and embeddings routes.
+    if let Some(InputIds::Batch(sequences)) = &req.input_ids {
+        validate_batch_len("input_ids", sequences.len()).map_err(|e| on_field(e, "input_ids"))?;
+    }
+    // So is a batch of embeds. The list is one prompt only where the first
+    // value of its first vector is a float, however many vectors it holds;
+    // any other list of lists, an empty first one too, is a batch of its
+    // length.
+    if let Some(Value::Array(prompts)) = &req.input_embeds {
+        let batch = prompts
+            .first()
+            .and_then(Value::as_array)
+            .is_some_and(|vectors| vectors.first().is_none_or(|v| !v.is_f64()));
+        if batch {
+            validate_batch_len("input_embeds", prompts.len())
+                .map_err(|e| on_field(e, "input_embeds"))?;
+        }
+    }
+
     // A negative id is no token. Refused here, both wires answer it the same
     // way at the boundary: the HTTP routers key the routing tokens with a
     // cast that would wrap it, and an engine refuses it in its own words one
@@ -303,6 +327,12 @@ impl GenerateRequest {
 impl GenerationRequest for GenerateRequest {
     fn rid(&self) -> Option<&str> {
         self.rid.as_deref()
+    }
+
+    fn max_output_tokens(&self) -> Option<u32> {
+        self.sampling_params
+            .as_ref()
+            .and_then(|params| params.max_new_tokens)
     }
 
     fn is_stream(&self) -> bool {
@@ -487,6 +517,67 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_of_id_lists_is_bounded_as_a_batch_of_prompts() {
+        let mut r = req();
+        r.input_ids = Some(InputIds::Batch(vec![
+            vec![1];
+            crate::common::MAX_BATCH_PROMPTS
+        ]));
+        assert!(validate_generate_request(&r).is_ok());
+
+        r.input_ids = Some(InputIds::Batch(vec![
+            vec![1];
+            crate::common::MAX_BATCH_PROMPTS + 1
+        ]));
+        let err = validate_generate_request(&r).expect_err("one list past the bound");
+        assert_eq!(err.code, "array_above_max_length");
+        assert_eq!(
+            err.params.get("field").map(ToString::to_string).as_deref(),
+            Some("\"input_ids\"")
+        );
+        assert!(
+            err.message.as_deref().unwrap_or("").contains("'input_ids'"),
+            "the message names the field: {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_batch_of_embeds_is_bounded_as_a_batch_of_prompts() {
+        let batch = |n: usize| Some(Value::Array(vec![serde_json::json!([[0.5]]); n]));
+        let mut r = req();
+        r.input_embeds = batch(crate::common::MAX_BATCH_PROMPTS);
+        assert!(validate_generate_request(&r).is_ok());
+
+        r.input_embeds = batch(crate::common::MAX_BATCH_PROMPTS + 1);
+        let err = validate_generate_request(&r).expect_err("one prompt past the bound");
+        assert_eq!(err.code, "array_above_max_length");
+        assert_eq!(
+            err.params.get("field").map(ToString::to_string).as_deref(),
+            Some("\"input_embeds\"")
+        );
+
+        // The embeds of one prompt (two levels) are no batch, however many
+        // vectors they hold.
+        r.input_embeds = Some(Value::Array(vec![
+            serde_json::json!([0.5]);
+            crate::common::MAX_BATCH_PROMPTS + 1
+        ]));
+        assert!(validate_generate_request(&r).is_ok());
+
+        // A list whose first value is no float is a batch of its length.
+        let mut prompts = vec![serde_json::json!([1])];
+        prompts.extend(vec![
+            serde_json::json!([[0.5]]);
+            crate::common::MAX_BATCH_PROMPTS
+        ]);
+        r.input_embeds = Some(Value::Array(prompts));
+        let field = validate_generate_request(&r)
+            .err()
+            .and_then(|e| e.params.get("field").map(ToString::to_string));
+        assert_eq!(field.as_deref(), Some("\"input_embeds\""));
+    }
+
+    #[test]
     fn routing_tokens_prefer_input_ids_over_text() {
         let mut r = req();
         r.text = Some("hello".to_string());
@@ -581,7 +672,7 @@ mod tests {
     }
 
     /// The rules of `sampling_params` run on the request as the chat route's
-    /// run on its fields, with the chat route's lower bound on `n`, and an
+    /// run on its fields, with the chat route's bounds on `n`, and an
     /// empty `input_ids` is refused as the chat route refuses an empty
     /// `messages`; a request within the rules passes.
     #[test]
@@ -594,7 +685,7 @@ mod tests {
         let within = request(serde_json::json!({
             "model": "m",
             "text": "hi",
-            "sampling_params": {"temperature": 0.5, "top_p": 0.9, "n": 1, "max_new_tokens": 4}
+            "sampling_params": {"temperature": 0.5, "top_p": 0.9, "n": 128, "max_new_tokens": 4}
         }));
         assert!(
             within.validate().is_ok(),
@@ -605,6 +696,7 @@ mod tests {
             ("temperature", serde_json::json!(-1), "range"),
             ("top_p", serde_json::json!(2), "decimal_above_max_value"),
             ("n", serde_json::json!(0), "range"),
+            ("n", serde_json::json!(129), "range"),
         ] {
             let refused = request(serde_json::json!({
                 "model": "m",

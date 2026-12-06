@@ -16,11 +16,11 @@
 //!   prefix-cache reset is built on it by the adapter.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ops::ControlFlow,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -39,6 +39,7 @@ use zeromq::{RouterSendHalf, SocketRecv};
 use crate::{
     codec::{FrameStr, OpaqueValue},
     error::{Error, Result},
+    load_signal::LoadSignal,
     protocol::{
         kv_transfer::KvTransferStats, sglang::SglangProtocol, tokenspeed::TokenSpeedProtocol,
         trtllm::TrtllmProtocol, vllm::VllmProtocol, EngineBatch, EngineLoad, EngineOutput,
@@ -517,7 +518,7 @@ struct InputFrame {
     payload: Bytes,
     aux_frames: Vec<Bytes>,
     /// Where the caller waits for the write's result; `None` for a frame no
-    /// caller waits on (the dispatcher's aborts and wakes).
+    /// caller waits on (owned requests, dispatcher aborts and wakes).
     done: Option<oneshot::Sender<Result<()>>>,
     /// The payload bytes the queue bound counts while the frame waits:
     /// `Some` for an add-request, `None` for a control frame.
@@ -638,6 +639,10 @@ struct ClientInner<P: EngineProtocol> {
     /// written) and their payload bytes, for the bound.
     waiting_adds: AtomicUsize,
     waiting_add_bytes: AtomicUsize,
+    /// When each waiting add-request was queued, oldest first: one entry per
+    /// frame `waiting_adds` counts, pushed in the order the frames enter the
+    /// input queue and popped as the writer takes them.
+    waiting_since: Mutex<VecDeque<Instant>>,
     /// Logical payload bytes held by queued frames and the active write.
     retained_input_bytes: Arc<AtomicUsize>,
     /// Data allowance: [`ENGINE_INPUT_RETAINED_BYTES`] unless
@@ -650,9 +655,9 @@ struct ClientInner<P: EngineProtocol> {
     /// frame, for one log line when it does.
     refused: AtomicUsize,
     engines: Vec<ConnectedEngine>,
-    /// What `P` read off the engines' handshakes ([`connection_layout`]):
-    /// handed to every request it frames and every output it decodes.
-    layout: P::Layout,
+    /// What `P` read off each engine's handshake, in the order of `engines`:
+    /// an add-request is framed with the layout of the engine it goes to.
+    engine_layouts: Vec<P::Layout>,
     registry: Mutex<RequestRegistry<P::Output>>,
     routing: Mutex<RoutingState>,
     /// Rotates the selection scan start so all-zero ties (cold start, fresh
@@ -696,6 +701,9 @@ struct ClientInner<P: EngineProtocol> {
     /// none, so a client nobody drains (the gateway's direct lane) keeps no
     /// growing series. Read by the dispatcher on every batch.
     kv_transfer_wanted: AtomicBool,
+    /// Told at every write that may move the figures a load reader reads
+    /// ([`Client::signal_loads`]); unset until a reader hands one over.
+    load_signal: OnceLock<LoadSignal>,
 }
 
 impl<P: EngineProtocol> ClientInner<P> {
@@ -722,14 +730,16 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// [`Self::release`]. (vLLM additionally bumps its report cache because
     /// multiple client processes share its engines; this connector is the
     /// sole client of its group, so the in-flight floor already covers it.)
-    fn select_engine(&self, data_parallel_rank: Option<u32>, request_id: &str) -> Result<EngineId> {
+    ///
+    /// Returns the engine's position in `engines`, which is also its place in
+    /// `engine_layouts`.
+    fn select_engine(&self, data_parallel_rank: Option<u32>, request_id: &str) -> Result<usize> {
         match data_parallel_rank {
             Some(rank) => {
-                let engine_id = self
+                let position = self
                     .engines
                     .iter()
-                    .find(|engine| engine.engine_id.engine_index() == Some(rank))
-                    .map(|engine| engine.engine_id.clone())
+                    .position(|engine| engine.engine_id.engine_index() == Some(rank))
                     .ok_or(Error::InvalidDataParallelRank {
                         rank,
                         num_engines: self.engines.len() as u32,
@@ -740,7 +750,7 @@ impl<P: EngineProtocol> ClientInner<P> {
                     .entry(rank)
                     .or_default()
                     .insert(request_id.to_string());
-                Ok(engine_id)
+                Ok(position)
             }
             None => {
                 if self.engines.is_empty() {
@@ -779,7 +789,7 @@ impl<P: EngineProtocol> ClientInner<P> {
                         .or_default()
                         .insert(request_id.to_string());
                 }
-                Ok(engine.engine_id.clone())
+                Ok(position)
             }
         }
     }
@@ -795,6 +805,25 @@ impl<P: EngineProtocol> ClientInner<P> {
     fn note_output(&self) {
         self.last_output_ms
             .store(self.clock_ms().max(1), Ordering::Relaxed);
+    }
+
+    /// A rank's load, the in-flight registry or the engine's silence may have
+    /// moved: tell the load signal, when a reader handed one over.
+    fn loads_moved(&self) {
+        if let Some(signal) = self.load_signal.get() {
+            signal.bump();
+        }
+    }
+
+    /// The engine is gone: fail every in-flight request and pending utility
+    /// call with `error`, closing the registry, forget the ranks' in-flight
+    /// sets, and tell the load signal (the silence count and the prefill
+    /// backlog went with them), whether or not anyone reads the failed
+    /// streams.
+    fn fail_in_flight(&self, error: Arc<Error>) {
+        self.registry.lock().fail_all(error);
+        self.routing.lock().inflight.clear();
+        self.loads_moved();
     }
 
     /// Retire in-flight request ids from a rank. Idempotent: an id already
@@ -820,8 +849,12 @@ impl<P: EngineProtocol> ClientInner<P> {
             if let Some(load) = routing.load.get_mut(&engine_index) {
                 load.num_running = 0;
                 load.num_waiting = 0;
+                load.num_resident_tokens = load.num_resident_tokens.map(|_| 0);
+                load.num_waiting_uncached_tokens = load.num_waiting_uncached_tokens.map(|_| 0);
             }
         }
+        drop(routing);
+        self.loads_moved();
     }
 
     /// Retire one request from the rank named by `engine_id`, if it has one.
@@ -876,25 +909,39 @@ impl<P: EngineProtocol> ClientInner<P> {
             .await
     }
 
-    /// [`Self::send_to_engine`] for an add-request: admitted against the
-    /// queue bound first (see [`Self::admit_add`]) and counted while it waits.
+    /// Admit an Add and transfer the frame to the writer. A managed owner can
+    /// take the output stream as soon as the frame is queued.
     async fn send_add_to_engine(
         &self,
         engine_id: &EngineId,
         payload: Vec<u8>,
         aux_frames: Vec<Bytes>,
+        owned_queue: bool,
     ) -> Result<()> {
         let bytes = aux_frames.iter().fold(payload.len(), |total, frame| {
             total.saturating_add(frame.len())
         });
         self.admit_add(bytes)?;
+        if owned_queue {
+            return self.queue_frame(
+                engine_id,
+                P::add_frame(),
+                payload,
+                aux_frames,
+                None,
+                Some(bytes),
+            );
+        }
         self.send_frame(engine_id, P::add_frame(), payload, aux_frames, Some(bytes))
             .await
     }
 
     /// Admit an add-request of `bytes` to the input queue. Free while the
     /// zeromq accepts frames locally; once admission has stalled for a whole
-    /// send window (the transport-owned payload budget is full), a request that would take the waiting
+    /// send window (the transport-owned payload budget is full), or the oldest
+    /// waiting add-request has waited a whole window behind writes that each
+    /// finished inside one (an input that accepts, but slower than the adds
+    /// come), a request that would take the waiting
     /// add-requests past the queue bound is refused at once with
     /// [`Error::EngineInputFull`]: it is better served elsewhere than parked
     /// here for the death window, and the frames already waiting keep their
@@ -903,16 +950,26 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// what may be parked, and a request refused at once is retried elsewhere
     /// a whole window sooner than one that waits; the error names the
     /// request's size. The check is not synchronized with the
-    /// queue, so a burst can overshoot the bound by a few frames; a burst to
-    /// an engine that reads is never refused by this check. Independently,
+    /// queue, so a burst can overshoot the bound by a few frames; a burst the
+    /// engine drains within a send window is never refused by this check.
+    /// Independently,
     /// enqueueing enforces [`Client::set_input_byte_limit`] even on healthy
     /// engines and can return [`Error::EngineInputBytesFull`].
     fn admit_add(&self, bytes: usize) -> Result<()> {
+        if self.input_tx.is_closed() {
+            // The writer is gone and left what it never took counted: the
+            // enqueue reports the client closed.
+            return Ok(());
+        }
         let send_timeout = *self.send_timeout.lock();
-        let blocked = self
-            .writing_since
-            .lock()
-            .is_some_and(|since| since.elapsed() >= send_timeout);
+        // The write in progress pending a whole window, or the oldest add
+        // waiting behind the writes for one.
+        let writing_since = *self.writing_since.lock();
+        let oldest_waiting = self.waiting_since.lock().front().copied();
+        let blocked = [writing_since, oldest_waiting]
+            .into_iter()
+            .flatten()
+            .any(|since| since.elapsed() >= send_timeout);
         if !blocked {
             return Ok(());
         }
@@ -928,8 +985,8 @@ impl<P: EngineProtocol> ClientInner<P> {
                 bytes = waiting,
                 limit_frames = limit.frames,
                 limit_bytes = limit.bytes,
-                "engine input blocked and its queue at the bound; refusing new requests \
-                 until the engine reads again"
+                "engine input blocked (a write or the oldest waiting add pending a send \
+                 window) and its queue at the bound; refusing new requests until it drains"
             );
         }
         Err(Error::EngineInputFull {
@@ -1040,9 +1097,13 @@ impl<P: EngineProtocol> ClientInner<P> {
                 usize::MAX
             },
         )?;
-        if let Some(bytes) = counted {
+        // Held across the send, so the queue times are in the order the frames
+        // enter the input queue, which is the order the writer pops them.
+        let mut waiting_since = counted.map(|_| self.waiting_since.lock());
+        if let (Some(bytes), Some(waiting_since)) = (counted, waiting_since.as_mut()) {
             self.waiting_adds.fetch_add(1, Ordering::AcqRel);
             self.waiting_add_bytes.fetch_add(bytes, Ordering::AcqRel);
+            waiting_since.push_back(Instant::now());
         }
         self.input_tx
             .send(InputFrame {
@@ -1054,28 +1115,38 @@ impl<P: EngineProtocol> ClientInner<P> {
                 done,
                 counted,
             })
-            .map_err(|_writer_gone| Error::ClientClosed {
-                message: "the engine input writer ended".to_string(),
+            .map_err(|_writer_gone| {
+                // A failed enqueue was never popped by the writer. Return its
+                // waiting charge here; RetainedInput returns payload bytes.
+                if let (Some(bytes), Some(waiting_since)) = (counted, waiting_since.as_mut()) {
+                    self.waiting_adds.fetch_sub(1, Ordering::AcqRel);
+                    self.waiting_add_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                    waiting_since.pop_back();
+                }
+                Error::ClientClosed {
+                    message: "the engine input writer ended".to_string(),
+                }
             })
     }
 
-    /// Tell every rank to start `wave`. Does nothing for a protocol without a
-    /// wave protocol.
+    /// Queue a START_DP_WAVE for `wave` to every rank, returning where each
+    /// write's result arrives. Does nothing for a protocol without a wave
+    /// protocol.
     ///
     /// No rank is excluded, not even the one already holding the request: a
     /// rank that skips an update keeps a lower `current_wave` than its peers,
     /// and the group's wave numbers must stay identical for
     /// [`Self::wake_group`]'s ordering argument to hold.
-    async fn broadcast_start_wave(&self, wave: u64) -> Result<()> {
+    ///
+    /// Every rank's frame is queued before any is waited for: a window that
+    /// runs out (a frame is blocked ahead in the queue) then never leaves the
+    /// group half woken; the wake reaches every rank when the engine reads
+    /// again.
+    fn queue_start_wave_writes(&self, wave: u64) -> Result<Vec<oneshot::Receiver<Result<()>>>> {
         let Some((frame, payload)) = P::encode_start_wave(wave)? else {
-            return Ok(());
+            return Ok(Vec::new());
         };
-        // Every rank's frame is queued before any is waited for: a window that
-        // runs out (a frame is blocked ahead in the queue) then never leaves
-        // the group half woken; the wake reaches every rank when the engine
-        // reads again.
-        let pending = self
-            .engines
+        self.engines
             .iter()
             .map(|engine| {
                 self.queue_write(
@@ -1086,13 +1157,12 @@ impl<P: EngineProtocol> ClientInner<P> {
                     None,
                 )
             })
-            .collect::<Result<Vec<_>>>()?;
-        self.await_writes(pending).await
+            .collect()
     }
 
-    /// [`Self::broadcast_start_wave`] without waiting for the engines to
-    /// accept the frames: the dispatcher's wake, which must keep routing the
-    /// output of every rank while a frame ahead in the queue is blocked.
+    /// [`Self::queue_start_wave_writes`] without a result to wait for: the
+    /// dispatcher's wake, which must keep routing the output of every rank
+    /// while a frame ahead in the queue is blocked.
     fn queue_start_wave(&self, wave: u64) -> Result<()> {
         let Some((frame, payload)) = P::encode_start_wave(wave)? else {
             return Ok(());
@@ -1120,9 +1190,10 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// The wake is UNCONDITIONAL for a lockstep group. Gating it on the
     /// tracked `running` flag raced the drain: between the ranks agreeing to
     /// park and this client processing their `wave_complete`, a submit would
-    /// see a stale "running" state, skip the wake, and — without a
-    /// coordinator, a parked engine does not self-wake on ADD — strand the
-    /// request until the silence watchdog killed the group.
+    /// see a stale "running" state and skip the wake. Without a coordinator
+    /// nothing else wakes the holder's peers: the holder steps on its own
+    /// request and blocks alone in the all-reduce, stranding the request
+    /// until the silence watchdog killed the group.
     ///
     /// The wave number is a logical clock this client owns, bumped on every
     /// wake, and an engine only obeys a wave at or above its own. Bumping is
@@ -1134,19 +1205,36 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// engine. Bumping keeps us ahead: every rank sits at the last number we
     /// broadcast plus at most one self-increment (a second needs another wave,
     /// which needs another wake), so `last + 1` is never stale.
+    ///
+    /// Bumping alone does not cover a wake that lands on SOME ranks before the
+    /// park and on others after it: the early readers adopt it while still
+    /// running and then park past it, the late readers start the wave without
+    /// them. [`Self::observe_wave`] closes that hole by re-waking when the
+    /// group reports a park while a prompt it was handed is still unanswered
+    /// ([`RequestRegistry::take_rewake`]).
+    ///
+    /// The wake is numbered and queued under the clock's lock
+    /// ([`Self::queue_next_wave`]), so every rank reads the wakes in
+    /// numbering order: a re-wake numbered after this one can never overtake
+    /// it in a rank's input. Only the wait for the engines to accept the
+    /// frames happens outside it.
     async fn wake_group(&self) -> Result<()> {
-        let Some(wave) = self.next_wave() else {
+        let Some(pending) = self.queue_next_wave(|wave| self.queue_start_wave_writes(wave)) else {
             return Ok(());
         };
-        self.broadcast_start_wave(wave).await
+        self.await_writes(pending?).await
     }
 
-    /// Bump the group's wave clock for a wake; `None` for independent ranks.
-    fn next_wave(&self) -> Option<u64> {
+    /// Bump the group's wave clock for a wake and hand the new number to
+    /// `queue`, which queues the wake, all under the clock's lock: wakes
+    /// reach the input queue in the order they are numbered. `queue` only
+    /// queues frames (no lock of its own, no wait). `None` for independent
+    /// ranks.
+    fn queue_next_wave<T>(&self, queue: impl FnOnce(u64) -> Result<T>) -> Option<Result<T>> {
         let state = self.wave.as_ref()?;
         let mut current = state.lock();
         *current = current.saturating_add(1);
-        Some(*current)
+        Some(queue(*current))
     }
 
     /// Fold a wave notification from an engine into the group's clock. Never
@@ -1215,10 +1303,9 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// keeps flowing), and the wake reaches the whole group when the engine
     /// reads again. `wave` and `why` name the notification it answers.
     fn queue_wake(&self, wave: u64, why: &str) {
-        let queued = match self.next_wave() {
-            Some(next) => self.queue_start_wave(next),
-            None => Ok(()),
-        };
+        let queued = self
+            .queue_next_wave(|next| self.queue_start_wave(next))
+            .unwrap_or(Ok(()));
         if let Err(error) = queued {
             warn!(%error, wave, "failed to queue the wake for {why}");
         }
@@ -1240,29 +1327,14 @@ impl<P: EngineProtocol> ClientInner<P> {
     }
 }
 
-/// The layout of a connection: what its engines declared for the optional
-/// output columns `P` knows and for its request decoder. The ranks of one
-/// connection run one engine build and declare one layout; a group that
-/// disagrees is read at the default layout (none of the optional columns,
-/// every tensor inline) rather than a column at the wrong position on some
-/// rank, and says so once. Every rank's declaration is logged with its id at
-/// the handshake: on a running connection that is the one place that tells
-/// which form the wire takes, and which rank fell behind when they disagree.
-fn connection_layout<P: EngineProtocol>(engines: &[ConnectedEngine]) -> P::Layout {
-    // Every rank is read, and logged, before the decision: the ranks behind a
-    // disagreeing one are the ones that tell which rank fell behind.
-    let layouts: Vec<P::Layout> = engines
-        .iter()
-        .map(|engine| {
-            let layout = P::read_layout(&engine.ready_response);
-            info!(
-                engine_id = ?engine.engine_id,
-                ?layout,
-                "engine's wire layout declared at the handshake"
-            );
-            layout
-        })
-        .collect();
+/// The layout a connection's outputs are decoded with, of the `layouts` its
+/// engines declared: what they declared for the optional output columns `P`
+/// knows. The ranks of one connection run one engine build and declare one
+/// layout; a group that disagrees is read at the default layout (none of the
+/// optional columns) rather than a column at the wrong position on some
+/// rank, and says so once. Its requests need no such agreement: each is
+/// framed with the layout of the engine it goes to.
+fn connection_layout<P: EngineProtocol>(layouts: &[P::Layout]) -> P::Layout {
     let Some(first) = layouts.first() else {
         return P::Layout::default();
     };
@@ -1270,8 +1342,8 @@ fn connection_layout<P: EngineProtocol>(engines: &[ConnectedEngine]) -> P::Layou
         first.clone()
     } else {
         warn!(
-            "the engines of this connection declare different layouts; the optional output \
-             columns are not read and every tensor is sent inline"
+            "the engines of this connection declare different layouts: each is sent its \
+             requests in the form it declared, and the optional output columns are not read"
         );
         P::Layout::default()
     }
@@ -1307,7 +1379,22 @@ impl<P: EngineProtocol> Client<P> {
         let lockstep = engines
             .iter()
             .any(|engine| engine.ready_response.data_parallel_size > 1);
-        let layout = connection_layout::<P>(&engines);
+        // Every rank's declaration is logged with its id at the handshake: on
+        // a running connection that is the one place that tells which form
+        // the wire takes, and which rank fell behind when they disagree.
+        let engine_layouts: Vec<P::Layout> = engines
+            .iter()
+            .map(|engine| {
+                let layout = P::read_layout(&engine.ready_response);
+                info!(
+                    engine_id = ?engine.engine_id,
+                    ?layout,
+                    "engine's wire layout declared at the handshake"
+                );
+                layout
+            })
+            .collect();
+        let layout = connection_layout::<P>(&engine_layouts);
 
         let (abort_tx, abort_rx) = mpsc::unbounded_channel();
         let (input_tx, input_rx) = mpsc::unbounded_channel();
@@ -1322,12 +1409,13 @@ impl<P: EngineProtocol> Client<P> {
             input_budget: Arc::new(InputBudget::default()),
             waiting_adds: AtomicUsize::new(0),
             waiting_add_bytes: AtomicUsize::new(0),
+            waiting_since: Mutex::new(VecDeque::new()),
             retained_input_bytes: Arc::new(AtomicUsize::new(0)),
             input_byte_limit: AtomicUsize::new(ENGINE_INPUT_RETAINED_BYTES),
             writing_since: Mutex::new(None),
             refused: AtomicUsize::new(0),
             engines,
-            layout,
+            engine_layouts,
             registry: Mutex::new(RequestRegistry::default()),
             routing: Mutex::new(RoutingState::default()),
             scan_start: AtomicUsize::new(0),
@@ -1340,6 +1428,7 @@ impl<P: EngineProtocol> Client<P> {
             step_reports_since_ms: AtomicU64::new(0),
             steps_reported: AtomicBool::new(false),
             kv_transfer_wanted: AtomicBool::new(false),
+            load_signal: OnceLock::new(),
         });
 
         // The input monitor was opened when the frontend bound the input
@@ -1418,8 +1507,7 @@ impl<P: EngineProtocol> Client<P> {
                             ?engine_id,
                             "an engine of this link disconnected while the handshake admitted it"
                         );
-                        writer_inner.registry.lock().fail_all(Arc::new(Error::EngineCoreDead));
-                        writer_inner.routing.lock().inflight.clear();
+                        writer_inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
                         return;
                     }
                     while let Some(event) = input_events.next().await {
@@ -1440,8 +1528,7 @@ impl<P: EngineProtocol> Client<P> {
                             continue;
                         }
                         warn!(?peer, "engine input transport disconnected after queue admission");
-                        writer_inner.registry.lock().fail_all(Arc::new(Error::EngineCoreDead));
-                        writer_inner.routing.lock().inflight.clear();
+                        writer_inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
                         return;
                     }
                     // Monitor closure alone does not prove engine death.
@@ -1455,11 +1542,7 @@ impl<P: EngineProtocol> Client<P> {
             clippy::disallowed_methods,
             reason = "background tasks are aborted on client drop"
         )]
-        let output_task = tokio::spawn(run_output_loop::<P>(
-            output_socket,
-            out_tx,
-            inner.layout.clone(),
-        ));
+        let output_task = tokio::spawn(run_output_loop::<P>(output_socket, out_tx, layout));
         #[expect(
             clippy::disallowed_methods,
             reason = "background tasks are aborted on client drop"
@@ -1627,6 +1710,7 @@ impl<P: EngineProtocol> Client<P> {
     /// client told nothing is classified by what its wire shows.
     pub fn note_reports_steps(&self) {
         self.inner.steps_reported.store(true, Ordering::Relaxed);
+        self.inner.loads_moved();
     }
 
     /// Keep the KV-transfer samples the engines report from now on, for
@@ -1636,6 +1720,17 @@ impl<P: EngineProtocol> Client<P> {
     /// behind the routing lock of a client nobody drains.
     pub fn keep_kv_transfer(&self) {
         self.inner.kv_transfer_wanted.store(true, Ordering::Relaxed);
+    }
+
+    /// Tell `signal` at every write that may move the figures a load reader
+    /// reads here ([`Self::engine_load`], [`Self::output_silence`],
+    /// [`Self::reports_steps`], [`Self::prefill_pending_tokens`]): a request
+    /// handed to an engine, every batch routed, a request released, a sign of
+    /// progress. A reader that pushes those figures (the servicer's load
+    /// records) waits on it instead of polling them. The first signal handed
+    /// over is the one told.
+    pub fn signal_loads(&self, signal: LoadSignal) {
+        let _ = self.inner.load_signal.set(signal);
     }
 
     /// A sign of the engine's progress from outside its output wire: a
@@ -1660,6 +1755,8 @@ impl<P: EngineProtocol> Client<P> {
         let mut registry = self.inner.registry.lock();
         registry.output_seen(now);
         registry.work_resumes(now);
+        drop(registry);
+        self.inner.loads_moved();
     }
 
     /// Prompt tokens of the requests the engine has accepted (their add
@@ -1689,6 +1786,32 @@ impl<P: EngineProtocol> Client<P> {
         request: P::Request,
         extra_aux_frames: Vec<Bytes>,
     ) -> Result<RequestStream<P>> {
+        self.submit_inner(request, extra_aux_frames, false).await
+    }
+
+    /// Ordinary submission waits for socket admission. A managed owner instead
+    /// takes the queued frame and its output registration together, without an
+    /// await between enqueue and handoff: a send window cannot roll back native
+    /// D work before P has finished transferring KV.
+    async fn submit_inner(
+        &self,
+        request: P::Request,
+        extra_aux_frames: Vec<Bytes>,
+        owned_queue: bool,
+    ) -> Result<RequestStream<P>> {
+        self.submit_encoded(request, extra_aux_frames, owned_queue, |req, layout, _| {
+            P::encode_add(req, layout)
+        })
+        .await
+    }
+
+    async fn submit_encoded(
+        &self,
+        request: P::Request,
+        extra_aux_frames: Vec<Bytes>,
+        owned_queue: bool,
+        encode: impl FnOnce(&P::Request, &P::Layout, &ConnectedEngine) -> Result<(Vec<u8>, Vec<Bytes>)>,
+    ) -> Result<RequestStream<P>> {
         P::validate(&request)?;
         let request_id = P::request_id(&request).to_string();
         // Register before selecting: registration is the admission gate (it
@@ -1714,11 +1837,11 @@ impl<P: EngineProtocol> Client<P> {
 
         // Selection reserves the engine's in-flight slot; every failure path
         // from here to a successful hand-off must release it.
-        let engine_id = match self
+        let position = match self
             .inner
             .select_engine(P::data_parallel_rank(&request), &request_id)
         {
-            Ok(engine_id) => engine_id,
+            Ok(position) => position,
             Err(error) => {
                 self.inner.registry.lock().remove_all([request_id.as_str()]);
                 return Err(error);
@@ -1731,11 +1854,23 @@ impl<P: EngineProtocol> Client<P> {
         // while the frame waits for the engine.
         let mut guard = SubmitGuard {
             inner: &self.inner,
-            engine_id,
+            engine_id: self.inner.engines[position].engine_id.clone(),
             request_id,
             armed: true,
         };
-        let (payload, mut aux_frames) = match P::encode_add(&request, &self.inner.layout) {
+        // The registration may have started the engine's silence count
+        // (`output_silence`): a load reader hears of it now, not after the
+        // wait for the engine's admission below, which a full input can hold
+        // for the whole send window.
+        self.inner.loads_moved();
+        // The ranks of a group that declare different layouts are each sent
+        // the form their own handshake declared: one sent its peer's may not
+        // decode it.
+        let (payload, mut aux_frames) = match encode(
+            &request,
+            &self.inner.engine_layouts[position],
+            &self.inner.engines[position],
+        ) {
             Ok(encoded) => encoded,
             Err(error) => {
                 guard.take_back(false);
@@ -1745,7 +1880,7 @@ impl<P: EngineProtocol> Client<P> {
         aux_frames.extend(extra_aux_frames);
         if let Err(error) = self
             .inner
-            .send_add_to_engine(&guard.engine_id, payload, aux_frames)
+            .send_add_to_engine(&guard.engine_id, payload, aux_frames, owned_queue)
             .await
         {
             // A frame the engine has not accepted is still queued for it: the
@@ -1753,22 +1888,22 @@ impl<P: EngineProtocol> Client<P> {
             // arrival instead of serving it for nobody. A frame refused at the
             // queue's bound, or by the socket, never reached the engine, so
             // nothing is there to abort.
-            guard.take_back(matches!(error, Error::EngineInputBlocked { .. }));
+            guard.take_back(!owned_queue && matches!(error, Error::EngineInputBlocked { .. }));
             return Err(error);
         }
-        // The engine has the prompt: its prefill is work in hand from here,
-        // whatever becomes of the submit (a request taken back from the engine
-        // keeps its allowance like any withdrawn prompt).
+        // Charge an accepted or owned queued prompt to the silence allowance.
         self.inner.registry.lock().handed(&guard.request_id);
+        self.inner.loads_moved();
 
-        // The rank now holds the request; its peers must be awake for it to
-        // step. Waking after the send keeps the group parked (and so unable to
-        // report another drained wave) for the whole window.
-        if let Err(error) = self.inner.wake_group().await {
-            // The request can never make progress with its peers asleep, so
-            // take it back rather than leaving it stranded on the engine.
-            guard.take_back(true);
-            return Err(error);
+        // SGLang has independent ranks. Ordinary submits still wake peers only
+        // after the engine accepts the frame.
+        if !owned_queue {
+            if let Err(error) = self.inner.wake_group().await {
+                // The request can never make progress with its peers asleep, so
+                // take it back rather than leaving it stranded on the engine.
+                guard.take_back(true);
+                return Err(error);
+            }
         }
 
         let (engine_id, request_id) = guard.complete();
@@ -1809,9 +1944,11 @@ impl<P: EngineProtocol> Client<P> {
     /// wire carries). Nothing answers it, no stream is opened, no registration
     /// or in-flight slot is taken; the frame is admitted against the input
     /// queue bound and counted while it waits, as an add frame is (see
-    /// `ClientInner::admit_add`): once the engine has stopped reading for
-    /// a whole send window, a frame that would take the waiting payload past
-    /// the bound is refused at once rather than parked and delivered later.
+    /// `ClientInner::admit_add`): once a write has been pending a whole send
+    /// window, or the oldest waiting frame has waited one (an engine that
+    /// stopped reading, or reads slower than the frames come), a frame that
+    /// would take the waiting payload past the bound is refused at once
+    /// rather than parked and delivered later.
     /// The unconditional [`Self::set_input_byte_limit`] also applies, returning
     /// [`Error::EngineInputBytesFull`] even if input is not blocked.
     pub async fn send_typed(
@@ -1828,6 +1965,62 @@ impl<P: EngineProtocol> Client<P> {
         self.inner
             .send_frame(engine_id, request_type, payload, aux_frames, Some(bytes))
             .await
+    }
+}
+
+impl Client<TokenSpeedProtocol> {
+    /// Submit a generation tagged with its cache owner on a worker that accepts the field.
+    pub async fn submit_with_cache_session(
+        &self,
+        request: <TokenSpeedProtocol as EngineProtocol>::Request,
+        session_id: &str,
+    ) -> Result<TokenSpeedStream> {
+        self.submit_encoded(request, Vec::new(), false, |req, _, engine| {
+            if !TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response) {
+                return Err(Error::UnsupportedField {
+                    context: "the connected TokenSpeed engine's declared request layout",
+                    field: "cache_session_id",
+                });
+            }
+            req.encode_for_session(session_id)
+        })
+        .await
+    }
+
+    /// Enqueue a control call before any subsequent submit, without waiting
+    /// for the engine on the caller's path. The returned future observes the
+    /// engine's reply; dropping it retires the registration.
+    pub fn queue_utility<'a>(
+        &self,
+        engine_id: &EngineId,
+        method: &'a str,
+        args: &[OpaqueValue],
+        timeout: Duration,
+    ) -> Result<impl std::future::Future<Output = Result<OpaqueValue>> + Send + use<'a>> {
+        let (frame, payload, pending) = self.prepare_utility(method, args)?;
+        self.inner
+            .queue_frame(engine_id, frame, payload, Vec::new(), None, None)?;
+        Ok(pending.reply(method, timeout))
+    }
+}
+
+impl Client<SglangProtocol> {
+    /// Transfer a queued Add and its output registration to a native resource
+    /// owner. Writer failure reaches that stream; it never manufactures native
+    /// completion. Only callers that retain it until safe termination may use
+    /// this path. Legacy submit keeps its original send-window rollback.
+    pub async fn submit_owned(
+        &self,
+        request: <SglangProtocol as EngineProtocol>::Request,
+    ) -> Result<RequestStream<SglangProtocol>> {
+        self.submit_inner(request, Vec::new(), true).await
+    }
+
+    /// Queue cancellation behind Add without retiring its terminal observer.
+    /// Controls bypass Add admission but retain the transport's FIFO and memory
+    /// budget. A successful enqueue is not a native release acknowledgement.
+    pub fn abort_retaining_output(&self, engine_id: &EngineId, request_id: &str) -> Result<()> {
+        self.inner.queue_abort(engine_id, request_id)
     }
 }
 
@@ -1853,23 +2046,44 @@ impl<P: EngineProtocol> Client<P> {
         args: Vec<OpaqueValue>,
         timeout: Duration,
     ) -> Result<OpaqueValue> {
-        let call_id = self.inner.next_call_id.fetch_add(1, Ordering::Relaxed);
-        let Some((frame, payload)) = P::encode_utility(call_id, method, &args)? else {
-            return Err(Error::UtilityUnsupported {
-                method: method.to_string(),
-            });
-        };
-        let receiver = self.inner.registry.lock().register_utility(call_id)?;
-        // Retires the registration on every exit (timeout, cancellation, a
-        // failed send); a resolved call has already left the map.
-        let _pending = PendingUtilityCall {
-            inner: &self.inner,
-            call_id,
-        };
+        let (frame, payload, pending) = self.prepare_utility(method, &args)?;
         self.inner
             .send_to_engine(engine_id, frame, payload, Vec::new())
             .await?;
-        match tokio::time::timeout(timeout, receiver).await {
+        pending.reply(method, timeout).await
+    }
+
+    fn prepare_utility(
+        &self,
+        method: &str,
+        args: &[OpaqueValue],
+    ) -> Result<(Bytes, Vec<u8>, PendingUtilityCall<P>)> {
+        let call_id = self.inner.next_call_id.fetch_add(1, Ordering::Relaxed);
+        let Some((frame, payload)) = P::encode_utility(call_id, method, args)? else {
+            return Err(Error::UtilityUnsupported {
+                method: method.to_owned(),
+            });
+        };
+        let receiver = self.inner.registry.lock().register_utility(call_id)?;
+        let pending = PendingUtilityCall {
+            inner: Arc::clone(&self.inner),
+            call_id,
+            receiver,
+        };
+        Ok((frame, payload, pending))
+    }
+}
+
+/// Removes a utility call's registry entry once its caller stops waiting.
+struct PendingUtilityCall<P: EngineProtocol> {
+    inner: Arc<ClientInner<P>>,
+    call_id: i64,
+    receiver: oneshot::Receiver<Result<OpaqueValue>>,
+}
+
+impl<P: EngineProtocol> PendingUtilityCall<P> {
+    async fn reply(mut self, method: &str, timeout: Duration) -> Result<OpaqueValue> {
+        match tokio::time::timeout(timeout, &mut self.receiver).await {
             Ok(Ok(outcome)) => outcome,
             // The registry closed and dropped the sender without an error item.
             Ok(Err(_closed)) => Err(Error::ClientClosed {
@@ -1883,13 +2097,7 @@ impl<P: EngineProtocol> Client<P> {
     }
 }
 
-/// Removes a utility call's registry entry once its caller stops waiting.
-struct PendingUtilityCall<'a, P: EngineProtocol> {
-    inner: &'a ClientInner<P>,
-    call_id: i64,
-}
-
-impl<P: EngineProtocol> Drop for PendingUtilityCall<'_, P> {
+impl<P: EngineProtocol> Drop for PendingUtilityCall<P> {
     fn drop(&mut self) {
         self.inner
             .registry
@@ -2068,16 +2276,29 @@ impl<P: EngineProtocol> Dispatcher<P> {
             .kv_transfer
             .filter(|_| inner.kv_transfer_wanted.load(Ordering::Relaxed));
         if batch.load.is_some() || kv_transfer.is_some() {
-            let mut routing = inner.routing.lock();
-            if let Some(load) = batch.load {
-                routing.load.insert(batch.engine_index, load);
-            }
-            if let Some(transfers) = kv_transfer {
-                routing
-                    .kv_transfer
-                    .entry(batch.engine_index)
-                    .or_default()
-                    .merge(*transfers);
+            // A report is kept under the index of an engine this client
+            // holds, so the maps keep one entry a connected rank.
+            let held = inner
+                .engines
+                .iter()
+                .any(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
+            if held {
+                let mut routing = inner.routing.lock();
+                if let Some(load) = batch.load {
+                    routing.load.insert(batch.engine_index, load);
+                }
+                if let Some(transfers) = kv_transfer {
+                    routing
+                        .kv_transfer
+                        .entry(batch.engine_index)
+                        .or_default()
+                        .merge(*transfers);
+                }
+            } else {
+                trace!(
+                    engine_index = batch.engine_index,
+                    "report for an index no engine holds; dropping"
+                );
             }
         }
         if let Some(event) = batch.wave {
@@ -2104,6 +2325,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
         let next = registry.next_tick(now);
         drop(registry);
         inner.release(batch.engine_index, finished.iter().map(FrameStr::as_str));
+        inner.loads_moved();
         next
     }
 
@@ -2175,6 +2397,8 @@ impl<P: EngineProtocol> Dispatcher<P> {
              {window:?}); treating engine as dead"
         );
         registry.fail_all(Arc::new(Error::EngineCoreDead));
+        drop(registry);
+        self.inner.loads_moved();
         Verdict::Dead
     }
 
@@ -2186,11 +2410,10 @@ impl<P: EngineProtocol> Dispatcher<P> {
         });
     }
 
-    /// Fail every in-flight request and pending utility call with `error`,
-    /// closing the registry, and forget the ranks' in-flight sets.
+    /// Fail every in-flight request and pending utility call with `error`
+    /// ([`ClientInner::fail_in_flight`]).
     fn fail_all(&self, error: Error) {
-        self.inner.registry.lock().fail_all(Arc::new(error));
-        self.inner.routing.lock().inflight.clear();
+        self.inner.fail_in_flight(Arc::new(error));
     }
 }
 
@@ -2268,6 +2491,7 @@ async fn run_input_writer<P: EngineProtocol>(
         if let Some(bytes) = frame.counted {
             inner.waiting_adds.fetch_sub(1, Ordering::AcqRel);
             inner.waiting_add_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            inner.waiting_since.lock().pop_front();
         }
         let death_timeout = *inner.input_death_timeout.lock();
         *inner.writing_since.lock() = Some(Instant::now());
@@ -2298,19 +2522,23 @@ async fn run_input_writer<P: EngineProtocol>(
                     "local zeromq admission stalled for the whole death window; \
                      treating engine as dead"
                 );
-                inner
-                    .registry
-                    .lock()
-                    .fail_all(Arc::new(Error::EngineCoreDead));
-                inner.routing.lock().inflight.clear();
+                inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
                 if let Some(done) = frame.done {
                     let _ = done.send(Err(Error::EngineCoreDead));
                 }
                 return;
             }
         };
-        if result.is_ok() {
-            // Local queue admission resumed: an episode of refusals is over.
+        // Local queue admission resumed: an episode of refusals is over, once
+        // no add waits behind the writes for a whole window either (an
+        // input that accepts, but slower than the adds come, stays blocked).
+        let send_timeout = *inner.send_timeout.lock();
+        let still_behind = inner
+            .waiting_since
+            .lock()
+            .front()
+            .is_some_and(|since| since.elapsed() >= send_timeout);
+        if result.is_ok() && !still_behind {
             let refused = inner.refused.swap(0, Ordering::AcqRel);
             if refused > 0 {
                 warn!(
@@ -2330,13 +2558,12 @@ async fn run_input_writer<P: EngineProtocol>(
             }
             None => {
                 if let Err(error) = result {
-                    warn!(%error, "failed to write a queued abort or wake");
+                    warn!(%error, "failed to write an owned request or queued control");
                     if matches!(error, Error::EngineCoreDead | Error::Transport(_)) {
                         // The socket to the engine is gone, and with it the way
                         // to stop the requests it holds: fail what is in flight,
                         // as the output side does on a transport failure.
-                        inner.registry.lock().fail_all(Arc::new(error));
-                        inner.routing.lock().inflight.clear();
+                        inner.fail_in_flight(Arc::new(error));
                         return;
                     }
                 }

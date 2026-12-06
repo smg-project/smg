@@ -1,17 +1,39 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, io::Read, path::Path};
 
 use llm_multimodal::jpeg_turbo::TurboJpegPolicy;
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
+use smg_grand_central::document::operator::{Format, SpecRejected, MAX_DOCUMENT_BYTES};
 use smg_mcp::McpConfig;
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType};
 
 use super::{
-    AccessLogField, CircuitBreakerConfig, ConfigError, ConfigResult, DiscoveryConfig,
-    GroupedDpSticky, HealthCheckConfig, HistoryBackend, KubernetesDiscoveryConfig, MemoryConfig,
-    MetricsConfig, OracleConfig, ParserChoice, PdPairingMode, PdReadinessConfig, PolicyConfig,
-    PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig, RoutingMode,
-    TenantApiKeyEntry, TokenizerCacheConfig, TraceConfig,
+    validation::ConfigValidator, AccessLogField, CircuitBreakerConfig, ConfigError, ConfigResult,
+    DiscoveryConfig, GroupedDpSticky, HealthCheckConfig, HistoryBackend, KubernetesDiscoveryConfig,
+    MemoryConfig, MetricsConfig, OracleConfig, ParserChoice, PdPairingMode, PdReadinessConfig,
+    PolicyConfig, PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig,
+    RoutingMode, TenantApiKeyEntry, TokenizerCacheConfig, TraceConfig,
 };
-use crate::worker::{ConnectionMode, RuntimeType};
+
+/// A policy document's bytes from its opened source, where `stated` is the
+/// size the file's metadata states. A file over the controller's bound on
+/// a document ([`MAX_DOCUMENT_BYTES`]) is refused by that size, unread, in
+/// the controller's words. A file may grow behind its metadata, and a
+/// source that is no regular file states no size: the read takes one byte
+/// past the bound and no more. The Grand Central crate's read ([`Format::read`])
+/// then refuses a source that reaches past the bound, by its size.
+fn bounded_document(stated: u64, source: impl Read) -> std::io::Result<Vec<u8>> {
+    if stated > MAX_DOCUMENT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            SpecRejected::TooLarge(stated).to_string(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    source
+        .take(MAX_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
 
 /// Builder for RouterConfig that wraps the config itself
 /// This eliminates field duplication and stays in sync automatically
@@ -70,6 +92,26 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Choose Grand Central for the whole process when `on`.
+    pub fn grand_central(mut self, on: bool) -> Self {
+        self.config.grand_central = on;
+        self
+    }
+
+    /// Put the gateway under the Grand Central controller whose gateway
+    /// listener stands at this address, as `host:port`.
+    pub fn maybe_grand_central_address(mut self, address: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_address = address.map(Into::into);
+        self
+    }
+
+    /// Dial that controller under TLS, trusting the root in the PEM file at
+    /// this path alone. With none the dial is plain.
+    pub fn maybe_grand_central_ca_cert_path(mut self, path: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_ca_cert_path = path.map(Into::into);
+        self
+    }
+
     pub fn cache_boundaries(mut self, boundaries: Vec<usize>) -> Self {
         self.config.cache_boundaries = boundaries;
         self
@@ -119,10 +161,35 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// DP engines per startup ZMQ worker (grouped worker; see
-    /// `RouterConfig::zmq_engine_count`).
+    #[doc(hidden)]
     pub fn zmq_engine_count(mut self, count: Option<usize>) -> Self {
         self.config.zmq_engine_count = count;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn decode_zmq_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_zmq_engine_count = count;
+        self
+    }
+
+    pub fn engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.engine_count = count;
+        self
+    }
+
+    pub fn prefill_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.prefill_engine_count = count;
+        self
+    }
+
+    pub fn decode_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_engine_count = count;
+        self
+    }
+
+    pub fn encode_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.encode_engine_count = count;
         self
     }
 
@@ -273,6 +340,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn load_monitor_interval_ms(mut self, interval: Option<u64>) -> Self {
+        self.config.load_monitor_interval_ms = interval;
+        self
+    }
+
     pub fn worker_stall_secs(mut self, secs: u64) -> Self {
         self.config.worker_stall_secs = secs;
         self
@@ -306,6 +378,11 @@ impl RouterConfigBuilder {
 
     pub fn pd_admission_wait_secs(mut self, secs: u64) -> Self {
         self.config.pd_admission_wait_secs = secs;
+        self
+    }
+
+    pub fn disable_pd_admission(mut self, disabled: bool) -> Self {
+        self.config.disable_pd_admission = disabled;
         self
     }
 
@@ -384,6 +461,24 @@ impl RouterConfigBuilder {
     /// Video download timeout in milliseconds; unset uses env/default.
     pub fn mm_video_fetch_timeout_ms(mut self, timeout: Option<u64>) -> Self {
         self.config.mm_video_fetch_timeout_ms = timeout;
+        self
+    }
+
+    /// Maximum retries for transient media URL fetch failures (`0` disables retries).
+    pub fn mm_fetch_max_retries(mut self, max_retries: Option<u32>) -> Self {
+        self.config.mm_fetch_max_retries = max_retries;
+        self
+    }
+
+    /// Initial backoff delay before the first media URL fetch retry, in milliseconds.
+    pub fn mm_fetch_initial_backoff_ms(mut self, backoff_ms: Option<u64>) -> Self {
+        self.config.mm_fetch_initial_backoff_ms = backoff_ms;
+        self
+    }
+
+    /// Maximum backoff delay between media URL fetch retries, in milliseconds.
+    pub fn mm_fetch_max_backoff_ms(mut self, backoff_ms: Option<u64>) -> Self {
+        self.config.mm_fetch_max_backoff_ms = backoff_ms;
         self
     }
 
@@ -510,6 +605,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn tenant_token_metrics_enabled(mut self, enabled: bool) -> Self {
+        self.config.tenant_token_metrics_enabled = enabled;
+        self
+    }
+
     // ==================== Security & CORS ====================
 
     pub fn api_key<S: Into<String>>(mut self, key: S) -> Self {
@@ -609,6 +709,13 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Send the debug response headers: the routed worker and the parser (off
+    /// by default).
+    pub fn debug_headers(mut self, enabled: bool) -> Self {
+        self.config.debug_headers = enabled;
+        self
+    }
+
     pub fn request_id_headers(mut self, headers: Vec<String>) -> Self {
         self.config.request_id_headers = Some(headers);
         self
@@ -669,6 +776,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn trust_remote_code(mut self, trust: bool) -> Self {
+        self.config.trust_remote_code = trust;
+        self
+    }
+
     /// Alias → canonical model ID map applied to locally created workers.
     pub fn model_aliases(mut self, aliases: HashMap<String, String>) -> Self {
         self.config.model_aliases = aliases;
@@ -721,8 +833,27 @@ impl RouterConfigBuilder {
     // ==================== Boolean Setters ====================
     // Accept bool parameters to conditionally set flags without if statements
 
+    /// Deprecated global DP-awareness switch, kept for existing callers.
     pub fn dp_aware(mut self, enable: bool) -> Self {
         self.config.dp_aware = enable;
+        self
+    }
+
+    /// Whether the prefill pool exposes each routable DP rank as a worker.
+    pub fn prefill_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.prefill_dp_aware = enabled;
+        self
+    }
+
+    /// Whether the decode pool exposes each routable DP rank as a worker.
+    pub fn decode_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.decode_dp_aware = enabled;
+        self
+    }
+
+    /// Whether the encode pool exposes each routable DP rank as a worker.
+    pub fn encode_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.encode_dp_aware = enabled;
         self
     }
 
@@ -928,6 +1059,12 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Load the policy document from this path during `build()`.
+    pub fn maybe_policy_spec_path(mut self, path: Option<impl Into<String>>) -> Self {
+        self.config.policy_spec_path = path.map(Into::into);
+        self
+    }
+
     // ==================== Build ====================
 
     pub fn build(self) -> ConfigResult<RouterConfig> {
@@ -936,6 +1073,16 @@ impl RouterConfigBuilder {
 
     pub fn build_unchecked(self) -> RouterConfig {
         self.into()
+    }
+
+    /// The configuration of a builder that holds the routing part alone,
+    /// checked by the validator's routing rules alone. No file is read: no
+    /// certificate, no key, no MCP configuration and no policy document.
+    /// What `--print-policy-spec` converts.
+    pub fn build_routing(self) -> ConfigResult<RouterConfig> {
+        let config: RouterConfig = self.into();
+        ConfigValidator::validate_routing(&config)?;
+        Ok(config)
     }
 
     pub fn build_with_validation(mut self, validate: bool) -> ConfigResult<RouterConfig> {
@@ -947,6 +1094,7 @@ impl RouterConfigBuilder {
 
         // Read MCP config from path if provided
         self = self.read_mcp_config()?;
+        self = self.read_policy_spec()?;
 
         let config: RouterConfig = self.into();
         if validate {
@@ -1022,6 +1170,43 @@ impl RouterConfigBuilder {
 
         Ok(self)
     }
+
+    /// Reads the supplied policy document by the Grand Central crate's own read
+    /// ([`Format::read`]), the one an apply passes too, in the form the
+    /// file's name states ([`Format::of`]). A refusal names the file and
+    /// stands in that read's words: the field by its path, or the line and
+    /// column where the file itself does not read.
+    fn read_policy_spec(mut self) -> ConfigResult<Self> {
+        if let Some(path) = &self.config.policy_spec_path {
+            let refused = |reason: String| ConfigError::ValidationFailed {
+                reason: format!("Grand Central: {path}: {reason}"),
+            };
+            let document = std::fs::File::open(path)
+                .and_then(|file| Ok((file.metadata()?.len(), file)))
+                .and_then(|(stated, file)| bounded_document(stated, file))
+                .map_err(|error| {
+                    refused(format!("could not read the policy document ({error})"))
+                })?;
+            let format = Format::of(Path::new(path));
+            let spec = format.read(&document).map_err(|rejected| {
+                // The file's name alone made it JSON, and it does not read
+                // as JSON at all: it may be a YAML document.
+                let named = matches!(
+                    &rejected,
+                    SpecRejected::Unparsed { path, .. } if format == Format::Json && path.is_empty()
+                );
+                refused(if named {
+                    format!(
+                        "{rejected}: a file named .json is read as JSON, any other name as YAML"
+                    )
+                } else {
+                    rejected.to_string()
+                })
+            })?;
+            self.config.policy_spec = Some(spec);
+        }
+        Ok(self)
+    }
 }
 
 fn cert_and_key<'a>(
@@ -1058,56 +1243,5 @@ impl RouterConfig {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-
-    /// Test complex routing mode helper method
-    #[test]
-    fn test_builder_prefill_decode_mode() {
-        let config = RouterConfigBuilder::new()
-            .prefill_decode_mode(
-                vec![("http://prefill:8000".to_string(), Some(8001))],
-                vec!["http://decode:8000".to_string()],
-            )
-            .power_of_two_policy()
-            .build()
-            .unwrap();
-
-        assert!(config.mode.is_pd_mode());
-        assert_eq!(config.mode.worker_count(), 2);
-    }
-
-    /// Test complex policy helper method with multiple parameters
-    #[test]
-    fn test_builder_cache_aware_policy() {
-        let config = RouterConfigBuilder::new()
-            .regular_mode(vec!["http://worker1:8000".to_string()])
-            .cache_aware_policy(0.8, 10, 1.5, 300, 1000)
-            .build()
-            .unwrap();
-
-        match config.policy {
-            PolicyConfig::CacheAware {
-                cache_threshold, ..
-            } => {
-                assert!((cache_threshold - 0.8).abs() < 0.0001);
-            }
-            _ => panic!("Expected CacheAware policy"),
-        }
-    }
-
-    #[test]
-    fn test_builder_storage_context_headers_round_trip() {
-        let headers = HashMap::from([("x-tenant-id".to_string(), "tenant_id".to_string())]);
-
-        let config = RouterConfigBuilder::new()
-            .regular_mode(vec!["http://worker1:8000".to_string()])
-            .storage_context_headers(headers.clone())
-            .build()
-            .unwrap();
-
-        assert_eq!(config.storage_context_headers, headers);
-    }
-}
+#[path = "../../tests/unit/config/builder/tests.rs"]
+mod tests;

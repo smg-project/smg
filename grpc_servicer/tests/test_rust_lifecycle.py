@@ -1044,6 +1044,38 @@ def test_the_default_publisher_port_is_a_free_one_not_the_engines_fixed_default(
     assert rust_lifecycle.KV_EVENTS_PORT_FLOOR <= base and base + 3 < low
 
 
+def test_free_port_draws_again_on_an_excluded_port_and_gives_up_after_its_attempts(monkeypatch):
+    draws = iter([50071, 50072, 41234])
+
+    class Drawn:
+        def __init__(self, *args):
+            self.port = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def bind(self, address):
+            self.port = next(draws)
+
+        def getsockname(self):
+            return ("127.0.0.1", self.port)
+
+    # The module's own name only: asyncio and other tests keep the real socket class.
+    fake = types.SimpleNamespace(
+        socket=Drawn, AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM
+    )
+    monkeypatch.setattr(rust_lifecycle, "socket", fake)
+    assert rust_lifecycle.free_port(exclude=(50071, 50072, None)) == 41234
+
+    monkeypatch.setattr(rust_lifecycle, "FREE_PORT_ATTEMPTS", 3)
+    draws = iter([50071] * 3)
+    with pytest.raises(OSError, match="50071"):
+        rust_lifecycle.free_port(exclude=(50071,))
+
+
 def test_the_ports_are_drawn_from_below_the_ephemeral_range(tmp_path, monkeypatch, caplog):
     """An outbound connection the engine opens while its model loads draws its
     source port from the OS's ephemeral range, and could take a port picked
@@ -1077,6 +1109,57 @@ def test_the_ports_are_drawn_from_below_the_ephemeral_range(tmp_path, monkeypatc
     assert len(warnings) == 1 and "--kv-events-config" in warnings[0].message
     assert "starts at 1024" in warnings[0].message
     rust_lifecycle._warn_inside_ephemeral_range.cache_clear()
+
+
+def test_the_kv_events_draw_keeps_its_block_clear_of_the_excluded_ports(monkeypatch):
+    """A port this process is about to bind (the gRPC or the metrics port) is
+    free while the publishers' block is drawn, so the bind check alone would
+    pass it: a block that holds one, at any rank, is drawn again."""
+    monkeypatch.setattr(rust_lifecycle, "_ephemeral_low", lambda: 32768)
+    monkeypatch.setattr(rust_lifecycle, "_bindable", lambda port: True)
+    draws = iter([29999, 30000, 20000])
+    monkeypatch.setattr(rust_lifecycle._port_draw, "randrange", lambda low, high: next(draws))
+    endpoint = rust_lifecycle.free_kv_events_endpoint(ranks=2, exclude=(30000, None))
+    assert endpoint == "tcp://*:20000"
+
+    monkeypatch.setattr(rust_lifecycle, "KV_EVENTS_PORT_ATTEMPTS", 3)
+    draws = iter([30000] * 3)
+    with pytest.raises(rust_lifecycle.ServicerConfigError, match="after 3 draws"):
+        rust_lifecycle.free_kv_events_endpoint(exclude=(30000,))
+
+
+def test_the_kv_events_default_draws_clear_of_the_targets_grpc_port(monkeypatch):
+    """The rule keeps the publishers off the gRPC port the launcher binds
+    (``target.port``: SGLang's default is 30000, inside the draw's range) and
+    off the ports the caller names."""
+    asked: list = []
+
+    def endpoint(ranks=1, exclude=()):
+        asked.append(set(exclude))
+        return "tcp://*:20000"
+
+    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    target = types.SimpleNamespace(kv_events_config=None, port=30000)
+    rust_lifecycle.apply_kv_events_default(
+        target, lambda e: e, env_name="X", environ={}, exclude=(29100,)
+    )
+    assert {30000, 29100} <= asked[-1]
+    assert target.kv_events_config == "tcp://*:20000"
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "ranks", "ports"),
+    [
+        ("tcp://*:20000", 1, (20000,)),
+        ("tcp://127.0.0.1:20000", 3, (20000, 20001, 20002)),
+        ("tcp://*:20000", 0, (20000,)),
+        ("tcp://*:0", 2, ()),
+        ("ipc:///tmp/kv", 2, ()),
+        ("", 1, ()),
+    ],
+)
+def test_the_kv_events_ports_are_one_per_rank_from_a_tcp_endpoint(endpoint, ranks, ports):
+    assert rust_lifecycle.kv_events_ports(endpoint, ranks) == ports
 
 
 def test_the_probe_sees_what_a_zmq_publisher_holds():
@@ -1168,7 +1251,8 @@ def test_drain_deadline_bounds_active_requests_and_older_bindings(count):
         """Measure that pending requests receive their full grace period."""
         start = asyncio.get_running_loop().time()
         assert await rust_lifecycle.drain_server(server, engine, 0.01, 0.002)
-        assert asyncio.get_running_loop().time() - start >= 0.01
+        # 1e-6: a wait timed on a large monotonic clock can come out a rounding step short.
+        assert asyncio.get_running_loop().time() - start >= 0.01 - 1e-6
 
     asyncio.run(run())
 

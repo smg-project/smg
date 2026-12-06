@@ -16,6 +16,15 @@ with nothing in it, on every path that reads the fragments (a client of the stre
 server call made from the arguments). A member whose key came and whose value never began is not
 one: the call ends with what arrived, and nothing is made up for a value the model botched.
 
+An engine built with `Engine::starts_calls_at_name` starts the call at the name instead: the head
+up to the name's closing quote is the `source` of `ToolCallStart`, and what stands between the name
+and the arguments value leaves with the value's first fragment. It is for a reader that streams, so
+that a client holds the name while the arguments are still being written. An output that ends
+behind the name and before the arguments value is then a call that started: it ends with no
+arguments, one `Malformed { UnterminatedRegion }` of no bytes says they are no whole value, and what
+stood behind the name comes back as the tail of an object that never closed does. Without the
+option, the default, such an output never started a call.
+
 The assembler keeps the promise `ToolCallArguments` makes, that the fragments so far are a prefix
 of JSON a strict reader accepts until the parser says otherwise: each new run of argument bytes is
 judged by `Prefix` before it is emitted, and at the first byte a strict reader refuses, one
@@ -91,6 +100,10 @@ with no word.
 `feed` takes one piece and returns how many of its bytes the object took: all of them before the
 close, and up to the closing brace in the piece that carries it, so the format routes whatever
 follows the object (a closing marker, more text) itself. Bytes fed after the close are not taken.
+An object that ends where its outline stopped (text where a member should be, for example) may take
+less of a long piece than all of it: it reads a long piece in parts, stops at the end of the part
+in which its outline stopped, and hands back what it took past the stop, so the rest of the piece
+stays with the caller.
 
 What the assembler does not decide: the call's index and id (the format mints them and passes them
 to `Assembler::new`), whether the name is a declared tool, and whether a string-valued arguments
@@ -124,7 +137,9 @@ the output, where anything but a list is prose; `Framed` (Llama Nemotron) is the
 markers, where text in place of it is malformed; `ObjectOrList` (the `json` table) also reads a
 `{` at the first byte as one call alone and every further object after it, behind a `;` or behind
 whitespace alone, as another call, and carries the family's call marker the output may open with
-(Llama 3.1's `<|python_tag|>`), dropped as the template's wrapping where it does; `Forced` (a
+(Llama 3.1's `<|python_tag|>`), dropped as the template's wrapping where it does;
+`FramedObjectOrList` (Command) reads as `ObjectOrList` with no marker between a table's markers,
+where text in place of the calls is malformed as under `Framed`; `Forced` (a
 required call's list under the request's JSON schema) reads as `ObjectOrList` with no marker and
 differs at the end of the stream alone, where the engine held the output to the list and no byte of
 an open one is prose: the separators held after a call, an object cut before its arguments began and
@@ -142,11 +157,12 @@ under every framing.
 The JSON family so reads as one object reader with the framings around it, each stated once:
 none, where a table's markers frame one object (`CallSyntax::Json`, the JSON assembler itself); a
 header (`json::named`, whose `After` says what the JSON after the marker is); a list (`json::list`,
-whose `Framing` says what is around the objects). The lone object between markers is not a framing
-of the list reader: the engine, not the reader, reports what follows the object there
-(`Engine::wrapping`, per piece), where the list reader holds the whitespace after a lone object
-across pieces and reads a `;`, another object or prose after it; folding it in would change those
-events, or put a branch on the busiest JSON path for no reader fewer. The forced call
+whose `Framing` says what is around the objects). The one object a table's markers frame
+(`CallSyntax::Json`) is not a framing of the list reader: the engine, not the reader, reports what
+follows the object there (`Engine::wrapping`, per piece), where the list reader, between Command's
+markers too (`FramedObjectOrList`), holds the whitespace after a lone object across pieces and
+reads a `;`, another object or prose after it; folding it in would change those events, or put a
+branch on the busiest JSON path for no reader fewer. The forced call
 (`json::forced`) reads through the value reader (`json::arguments`), which ends where the value is
 whole and holds the strings a caller types, not at an object's brace: a different reader by design,
 named by the request rather than framed.
@@ -163,6 +179,9 @@ never read as something they are not, never shown as the answer, and never vanis
 Inside a value only `</parameter>` is a tag; `<function=`, `<parameter=` and `</function>` there
 are the value's text (the engine's parser ends a value at the next `<parameter=` or `</function>`
 as well, a tolerance to judge with adversarial fixtures rather than port).
+The structural tag is narrower than the reader there: under a tag, a value written as text does
+not hold `<parameter` and cannot go on over the next parameter's tag. A bare `<` remains text, and
+the reader's rule is unchanged for a worker that takes no grammar.
 
 Two endings. `Assembler::close` is for a block the model ended before `</function>` (its own closing
 marker came, or the next call began): the call is over as far as the model is concerned, so after
@@ -357,6 +376,33 @@ What the syntax says, and what the assembler does with it:
 - **Or the tag's `type` attribute types the value** (`Typing::TypeAttribute`, XTML), with
   every type: `string` streams, `number`, `boolean`, `null`, `array` and `object` are written
   whole through `json`'s inference; a type that is none of the six is no parameter tag.
+- **Or the arguments are one JSON object** (`Tags::json_arguments`, DSML in both spellings): where
+  the first word after the invoke tag opens an object, before any parameter tag and any refusal,
+  the object is the call's arguments as the model wrote it, read by the JSON family's arguments
+  reader (`json::named_arguments`, Mistral's): every byte a fragment for as long as the bytes keep
+  it a JSON prefix, `Malformed { InvalidArguments }` at the first that does not and the model's
+  bytes as written after it, a parameter tag inside it its text, the values the model's JSON and
+  not typed by the request's tools. Only the two parameter tags are the object's text: they are
+  the tags the assembler scans for. The invoke's close, the next invoke's opening and the block's
+  close are the table's terminals, and any of them ends the call where it stands, inside one of
+  the object's strings too, as it does inside a parameter's value: the object then ends as one the
+  stream cut, and the table reads what follows the tag from where it stands, after the next
+  invoke's opening the next call. The newlines around the object are the template's, dropped, and
+  the invoke's close is the call's end. An object a terminal, the cut or the stop found open stays
+  as written, no brace made up, and one `Malformed` event of no bytes says it is no whole value:
+  the reader's at the first byte that is no JSON where it refused the object, else the one at
+  the call's end; an object that closed whole before a cut or a stop stays whole, as the
+  JSON assembler ends one. A word or a tag after the object is text where the syntax has tags,
+  refused as below, and the call it stands in is no whole call, as a call of parameter tags the
+  syntax refused bytes in is none: the closing brace of an object that closed whole, held back
+  until the call ends, is refused with the text, and the arguments stay the strict JSON prefix the
+  fragments wrote. An object after a parameter is refused whole, and that call gets no close. The
+  family's reference encoder never writes the shape, and its parser refuses it
+  (`Tool name format error`); one serving engine's parser for the family reads it, the object as
+  written, and the structural tag that engine builds for a call writes it (the invoke tag, the
+  parameters' schema, the invoke's close), so an engine that constrains a call that way gets it
+  back. Before, the object was refused as text between tags, and the call reached the client with
+  no arguments. The other spellings (MiniMax M2, dots3, MiniCPM5, XTML) keep refusing it.
 - **A tag ends at `>`, or at a marker** (`TagEnd`): XTML's `<|sep|>` is a token of its own
   and may arrive in pieces, so the scanner holds it like the other tags, and inside a value it
   is the value's text. XTML's call tag carries the model's count of the turn's calls,
@@ -405,7 +451,9 @@ What the syntax says, and what the assembler does with it:
   same rule (their sections): no assembler of this module closes a call its syntax refused bytes
   in, with one reading of their own: a bare closing tag between members carries no member the
   client could lose, so there it is refused and counted but costs the call nothing, where this
-  assembler reads it as any tag out of its place.
+  assembler reads it as any tag out of its place. The keyed and Qwen tagged assemblers count it
+  as a tag out of its place all the same (`TagOutOfPlace`); the XML assembler alone counts it
+  under a reason of its own (`StrayClosingTag`, which says the tag carried nothing).
 - **Every byte of the call lands in exactly one event.**
 
 ## The XML assembler (`tagged::xml`)
@@ -434,8 +482,9 @@ What the syntax says, and what the assembler does with it:
   not only for the tags. Whitespace right after an opening tag is held
   until the element's next byte says what it is: a leaf's text when text or its own closing tag
   follows (a value that is one space is one space), the template's when a child tag follows.
-- **A value's type comes from the request's tools at every depth** (`Declared::kind_at`:
-  below an object a key selects a property, below an array any element selects its items). A
+- **A value's type comes from the request's tools at every depth** (`Declared::kind_at`,
+  asked once an element, at its opening tag, and kept while it is open: below an object a key
+  selects a property, below an array any element selects its items). A
   declared string is its text, streamed as it arrives; every other leaf is written whole at
   its closing tag through `json`, which reads the booleans and numbers the template writes
   as text and infers the rest. An empty element is `[]` or `{}` when the tool declares an
@@ -454,6 +503,24 @@ What the syntax says, and what the assembler does with it:
   bound, and when it names an element further out; the call's own end closes no element so.
   Nothing is taken from a value: the template writes it directly between the tags, with no
   escaping.
+- **A key written again keeps its first value.** A tag that names a key its object already holds
+  (the arguments object, or an object nested in them written as tags; a list's items have no keys,
+  and a value the model writes as JSON text is its text as written) opens the model's second value
+  of the member, and the first was streamed by then. So the second is never written, and the
+  arguments stay one value per key, the first, decided at that tag. One `Malformed {
+  KeyWrittenTwice }` event of no bytes says so. The element is read as any other, so it ends where
+  it would, and what it would have written leaves as its bytes, `Dropped { MalformedCall }`, as
+  they arrive. Nothing inside it is counted again or makes the call less whole, and one the call's
+  end finds open is dropped with it, with these exceptions, which refuse the rest of the call as
+  they do without the repeat: a nesting past the bound; a close that names the element or one
+  around it while an element inside it is open (an inner close left out), after which every member
+  would land inside the dropped element; a close out of its place inside it whose named element
+  the call's end finds still open; a tag the end cut short between elements inside it; and the
+  call's end finding it, or an element inside it, before its text's close or its first child,
+  where tags read as a value's text may hold members (a streamed string the end finds open is
+  dropped quietly, as the end closes one without the repeat). A third value goes as the second.
+  The keys of the objects open are one list for the call, each object's run walked at a tag and
+  dropped at its close; past 64 keys an object's run moves to a set.
 - **A top-level null is never written.** The template leaves an argument whose value is `None`
   out (`for k, v in arguments.items() if v is not none`), so no output carries one; the
   parity test counts that as a corpus class.
@@ -464,6 +531,18 @@ What the syntax says, and what the assembler does with it:
   closing tag is the leaf's text; a closing tag that matches nothing open is refused, as is text
   where the syntax has tags (`tagged::refuse`: a `Malformed` event of no bytes counts it, the bytes
   leave as `Dropped { MalformedCall }`, never content).
+- **A declared parameter's tag ends a string left open.** Inside a string the tool declares,
+  its text begun, an opening tag behind the template's separator that names a parameter the
+  tool declares beside the string (in the object around it, not the string's own) ends the
+  string there: the model left its closing tag out, and the template never writes the
+  separator inside a value. The string's bytes already streamed stand, the string closes with
+  no bytes of its own behind one `Malformed { OpenAtASiblingsTag }` event of no bytes (before
+  its closing quote, or before a nullable string's value held for its close), and the tag
+  opens that parameter as a tag after any close does: a parameter the call's end then finds
+  begun and empty is refused as anywhere, and the call gets no close. Decided at the tag, as a
+  stream must: waiting for the string's own closing tag would hold its bytes back.
+  A tag that names nothing declared there, one with no separator before it, a string with no
+  text yet and a string under a list read the tag as the string's text, as before.
 - **The name ends at its quote**, and the invoke tag at `>`; text between the two is refused,
   as for DSML. An invoke with no name starts no call, and it is refused whole, the terminal that
   ended it included.
@@ -495,6 +574,25 @@ What the syntax says, and what the assembler does with it:
   (`tagged::end_cut_call`); what an invoke that named no call held is refused as
   `UnterminatedRegion` too, so that the reader's release of a refused output that made no call
   takes the whole slice.
+- **The stop ends a call the model wrote whole.** The model's own stop (`EngineFinish::Stop`)
+  where a parameter was written, every element the model opened is closed, no tag is begun and
+  nothing was refused that costs the call (a stray closing tag costs nothing) is the call's
+  end: the call ends `CallEnd::Closed`, as at its closing tag, which carries nothing of the
+  arguments (`Assembler::whole_but_its_close`), where the arguments also hold every parameter
+  the function's schema lists as `required` (`Assembler::wrote_required`). The object closes as
+  at any ending and the one `Malformed { OpenAtTheStop }` event of no bytes still says the
+  closing tag was missing. A stop inside an element (a string, a held value, a container),
+  right after the invoke tag before any parameter, or before a required parameter (a name the
+  `required` list holds that the arguments object does not, a key inside a value counting for
+  none) still finds the call open, `Stop`, and a cut is a cut. So a stop can take only optional
+  parameters from a call it closes, which no reader can tell from a model that left them out. A
+  schema with no `required` list or an empty one, and a function no tool declares, have nothing
+  to miss; a request that forces the function reads the same. The list is read from the
+  request's tools where the stop is decided (`Declared::required`), never per byte. The
+  invoke's own closing tag ends a call whatever it holds. A stop sequence of the
+  request's is no stop here: a driver hands it over as another finish, which ends the call as
+  a cut does (the stop row in `format`). The decision falls at the stop, so nothing streamed
+  before it changes.
 - **Every byte of the invoke lands in exactly one event**, with the tagged assemblers'
   accounting: the name's bytes in `ToolCallStart`, each tag's and value's bytes in the
   fragments they produce, text where the syntax has tags refused run by run
@@ -593,9 +691,10 @@ What the syntax says, and what the assembler does with it:
   no bytes and the call's bytes stay the call's, since a client reads the prefix as written
   under `length` and never the call's bytes as the answer's prose: the member the cut found
   inside its value leaves as the call's own fragment, its key and the JSON the assembler would
-  have written for the value as far as that is known (an open string in either quote as an open
-  JSON string holding its text so far, decoded as the dialect reads it, `{"city": "Par`, an
-  escape the cut left unfinished left out; a value whole before the separator that never came
+  have written for the value as far as that is known (an open string in either quote, and so a
+  quoted dialect's value that went on behind a quote that closed its string, as an open JSON
+  string holding its text so far, decoded as the dialect reads it, `{"city": "Par`, an escape
+  the cut left unfinished left out; a value whole before the separator that never came
   written whole, `"days": 3`; a number's digits, the start of a literal word (`Tr` as `tr`)
   and a list or a dict still open as the JSON they stand for so far, which is the text as
   written where that is a prefix of a JSON value and a string holding the text where it is not,
@@ -605,12 +704,24 @@ What the syntax says, and what the assembler does with it:
   tagged syntax, since no member can be written for it. Before this the held bytes left as the
   word's text at both ends, and a chat client read `city="Par` as content next to a call whose
   arguments stopped at the member before. Outside a call the two endings differ: at the close a
-  name that never got its `(` comes back as `Malformed` with its own reason and the list's
-  wrapping before any call is dropped; at the stream's end what was held comes back as
-  `Malformed { UnterminatedRegion }`.
+  name that never got its `(` comes back as `Malformed`, a lone name or a word of prose as the
+  rule below has it, and the list's wrapping before any call is dropped; at the stream's end
+  what was held comes back as `Malformed { UnterminatedRegion }`.
 - **Python's whitespace is allowed** between a name and its `(`, around the `=`, and around a
   value, as the old parser's regular expression allowed it; a name or a key is the text less
   that whitespace.
+- **A name no `(` follows is a lone name or a word of prose.** A row is the words that
+  whitespace alone separates on one line. Every word of a row of two or more leaves as
+  `Malformed { TextBetweenCalls }`, as free text between calls does, the last one whatever ends
+  it (`sunny]`). A row of one word leaves as `Malformed { NameWithoutACall }`: a name alone on
+  its line, before a `,` or at the region's end, and a word that a character no name holds
+  parts from its neighbours (the `I` of `I'm`, `get_weather: Paris`, the `Enjoy` of
+  `sunny! Enjoy`), so that a tool named and not called keeps its own reason. Such a character
+  ends the row before it and leaves as text itself (a `,` or a bracket as the list's wrapping),
+  and the whitespace after it is dropped: a sentence it parts is one stretch of text a row, not
+  one stretch. The five pythonic tables share the rule: the list between markers (`olmo3`,
+  `lfm2.5`, `lfm2.5_quoted`, `lfm2.5_single_quoted`) and the turn's bare list once a call opened
+  it (`llama4`).
 - **A list bare in the turn** (`Assembler::bare`, which the engine picks for a table no row of
   which enters the arguments state, as it picks the bare JSON list): a `[` is held with the name
   after it until a `(` says it opens a list, or anything else gives it back as content. At the
@@ -629,7 +740,13 @@ What the syntax says, and what the assembler does with it:
   of every value): the text between a value's double quotes, as written and with no escape
   decoded, is typed by the kind the request's tool declares for the parameter, through the value
   module's `json`, or by its text where none is declared; a bare value, a single-quoted Python
-  string included, reads as under the other dialects.
+  string included, reads as under the other dialects. One escape is the model's own: a `"` right
+  after a backslash, with more of the value after it, is a quote the model escaped, and the
+  value is typed from its text with the quote alone (`"5\" screen"` is `5" screen`, at the cost
+  of a value meant to hold that backslash), save a list or an object the literal reader takes
+  as written, which keeps its text. The stream's end right after such a backslash, or after its
+  quote, holds both back, since the next character decides between the escape and the value's
+  last character; a value with such a quote under a kind that is no string is held whole.
 - **A parameter without a value is reported and skipped.** `key=` followed by the comma or the
   call's `)` is a member Python refuses and the templates never write: its bytes, the separator
   before it, the key, the `=` and the whitespace around them, come back as
@@ -640,6 +757,32 @@ What the syntax says, and what the assembler does with it:
 Ported in spirit from the old crate's pythonic parser, which compiled a regular expression per call
 and read the arguments with a Python-literal evaluator at the end; here the arguments are read as
 the stream arrives, at the value's extent.
+
+## The dicts reader (`pythonic::dicts`)
+
+- **A dict is held whole and read once.** The reader counts a dict's brackets, skips its
+  strings and holds its bytes until its own `}`; then
+  `tagged::value::literal_with_json_strings` reads the dict as the Python literal it is, a
+  double-quoted string that is a JSON string by the strict JSON read first (the grammar writes
+  some values as JSON, and JSON's escapes are JSON's there: two escaped halves are the one
+  character, an escaped slash is the slash), and a dict whose `name` is a string leaves as one call: the
+  start, the JSON of its `arguments` as one fragment and the end. The outline of the JSON calls
+  (`json::outline`) finds both in the literal as JSON, so the members are named as a JSON call
+  names them (`name` or `tool_name`; `arguments`, `parameters` or `args`; the first of each),
+  and the arguments are the literal's own bytes, every digit of a number as written. The
+  gateway's older parser of
+  the family held the whole list; here each call leaves at its own `}`.
+- **The hold has no cap of its own.** It is one call's bytes, which the output's length bounds.
+- **A dict that names no call is text.** It leaves as `Malformed { CallWithoutName }`, spends
+  no index, and the list goes on.
+- **The arguments nest as deep as on every table.** The crate's JSON judge (`json::Prefix`)
+  reads the arguments' bytes alone, so their own object is the first of the containers it
+  allows and the dict around them takes none; a dict whose arguments nest deeper is text too,
+  `Malformed { InvalidArguments }` where it names its call: its arguments were refused, not
+  its name.
+- **Text ends the calls.** Text where the next dict or the `]` should stand, and text after the
+  calls, is the model's prose from there on (`Malformed { TextAfterTheList }`); the list reader
+  of JSON calls goes on to the next object instead.
 
 ## The Gemma assembler (`gemma`)
 

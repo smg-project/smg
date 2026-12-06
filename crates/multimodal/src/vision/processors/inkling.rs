@@ -8,17 +8,21 @@
 use image::{DynamicImage, GenericImageView, RgbImage};
 use ndarray::{ArrayD, IxDyn};
 
-use crate::vision::{
-    preprocessor_config::PreProcessorConfig,
-    processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
-    transforms::{self, TransformError},
+use crate::{
+    buffer_pool,
+    encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
+    vision::{
+        preprocessor_config::PreProcessorConfig,
+        processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
+        transforms::{self, TransformError},
+    },
 };
 
-pub const INKLING_IMAGE_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
-pub const INKLING_IMAGE_STD: [f64; 3] = [0.26862954, 0.2613026, 0.2757771];
-pub const DEFAULT_PATCH_SIZE: usize = 40;
-pub const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
-pub const DEFAULT_RESCALE_IMAGE_MAX_UPSCALED_LONG_EDGE: u32 = 2048;
+pub(crate) const INKLING_IMAGE_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
+pub(crate) const INKLING_IMAGE_STD: [f64; 3] = [0.26862954, 0.2613026, 0.2757771];
+pub(crate) const DEFAULT_PATCH_SIZE: usize = 40;
+pub(crate) const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
+pub(crate) const DEFAULT_RESCALE_IMAGE_MAX_UPSCALED_LONG_EDGE: u32 = 2048;
 const PAD_RAW_VALUE: f32 = -1.0 / 255.0;
 
 /// Default cap on the total number of patches materialized for one preprocess
@@ -27,7 +31,7 @@ const PAD_RAW_VALUE: f32 = -1.0 / 255.0;
 /// small crafted image that decodes to huge dimensions drives a multi-GB
 /// allocation that aborts the process. Override via the `in_patch_limit`
 /// preprocessor-config key.
-pub const DEFAULT_INKLING_MAX_PATCHES: usize = 32_768;
+pub(crate) const DEFAULT_INKLING_MAX_PATCHES: usize = 32_768;
 
 #[derive(Debug, Clone)]
 pub struct InklingImageProcessor {
@@ -84,8 +88,17 @@ impl InklingImageProcessor {
             processor.rescale_image_frac = value.as_f64();
         }
         if let Some(value) = config.extra.get("rescale_image_max_upscaled_long_edge") {
-            processor.rescale_image_max_upscaled_long_edge =
-                value.as_u64().and_then(|v| u32::try_from(v).ok());
+            // The cap under [`PreProcessorConfig::extra_usize`]'s rule: a whole
+            // number, also one written as an integral float (`1024.0`), which the
+            // reference image processor takes in plain arithmetic. Any other
+            // value sets no cap, as before; so does `0.0`, which is not read as
+            // the `0` that `validate` refuses.
+            processor.rescale_image_max_upscaled_long_edge = config
+                .extra_usize("rescale_image_max_upscaled_long_edge")
+                .ok()
+                .flatten()
+                .filter(|&cap| cap > 0 || value.is_u64())
+                .and_then(|cap| u32::try_from(cap).ok());
         }
         // Only override on a well-formed value; a missing/malformed key keeps the
         // default cap rather than silently disabling the budget.
@@ -200,28 +213,45 @@ impl InklingImageProcessor {
         if (scaled_width, scaled_height) == (width, height) {
             image.to_rgb8()
         } else {
-            transforms::resize_lanczos_pil(image, scaled_width, scaled_height).to_rgb8()
+            transforms::resize_lanczos_pil(image, scaled_width, scaled_height).into_rgb8()
         }
     }
 
-    fn append_image_patches(
+    /// Mean and std in byte units: the norm of the reference processor,
+    /// which subtracts once and divides once.
+    fn pixel_norm(&self) -> PixelNorm {
+        PixelNorm {
+            scale: 1.0,
+            offset: self.mean.map(|mean| mean as f32 * 255.0),
+            divisor: self.std.map(|std| std as f32 * 255.0),
+            channel_block: 1,
+        }
+    }
+
+    /// The float a raw value of a channel is normalized to, by the arithmetic
+    /// of [`PixelNorm::table_f32`]: a byte and the padding map to the floats
+    /// of the reference processor, so to its float in every narrower width.
+    fn normalized(&self) -> impl Fn(f32, usize) -> f32 {
+        let norm = self.pixel_norm();
+        move |raw, channel| (raw - norm.offset[channel]) / norm.divisor[channel]
+    }
+
+    fn append_image_patches<E: Copy, C: PatchCells<E>>(
         &self,
         image: &DynamicImage,
-        mean: &[f64; 3],
-        std: &[f64; 3],
-        output: &mut Vec<f32>,
+        cells: &C,
+        output: &mut Vec<E>,
     ) {
         let rgb = self.prepare_rgb_image(image);
         let width = rgb.width() as usize;
         let height = rgb.height() as usize;
         let raw = rgb.as_raw();
         let (_, npw, _) = self.patch_grid(width, height);
-        // Fused: (raw/255 - mean) / std = raw * (1/(255*std)) - mean/std.
-        let scale: [f32; 3] = std::array::from_fn(|c| 1.0 / (255.0 * std[c] as f32));
-        let bias: [f32; 3] = std::array::from_fn(|c| -(mean[c] as f32) / (std[c] as f32));
-        // PAD_RAW_VALUE is in the [0,1] domain; recover the raw byte for scale/bias.
-        let pad_byte = PAD_RAW_VALUE * 255.0;
-        let pad_norm: [f32; 3] = std::array::from_fn(|c| pad_byte * scale[c] + bias[c]);
+        let (pixels, _) = raw.as_chunks::<3>();
+        // One row of padding cells: the tail of a patch's row behind the
+        // image's pixels, and every row of a patch below the image.
+        let pad_row = cells.padding(self.patch_size);
+        let pixel_len = 3 * C::CHANNEL;
 
         for patch_idx in 0..height.div_ceil(self.patch_size) * npw {
             let patch_y = patch_idx / npw;
@@ -230,47 +260,42 @@ impl InklingImageProcessor {
             let x_base = patch_x * self.patch_size;
             let patch_start = output.len();
 
-            for y in 0..self.patch_size {
-                let iy = y_base + y;
-                for x in 0..self.patch_size {
-                    let ix = x_base + x;
-                    if iy < height && ix < width {
-                        let offset = (iy * width + ix) * 3;
-                        for c in 0..3 {
-                            output.push(raw[offset + c] as f32 * scale[c] + bias[c]);
-                        }
-                    } else {
-                        output.extend_from_slice(&pad_norm);
-                    }
-                }
+            // The patch's columns that lie on the image: a run of its pixels
+            // at the head of the row; the cells behind the run are padding.
+            let columns = x_base.min(width)..(x_base + self.patch_size).min(width);
+            for iy in y_base..y_base + self.patch_size {
+                // A row below the image holds no pixel: it is padding whole.
+                let on_image: &[[u8; 3]] = if iy < height {
+                    &pixels[iy * width..][columns.clone()]
+                } else {
+                    &[]
+                };
+                // The row goes into its place in the output with no buffer
+                // between: the cells of its pixels, each byte stored once,
+                // then its padding.
+                cells.extend_pixels(on_image, output);
+                let pad_cells = self.patch_size - on_image.len();
+                output.extend_from_slice(&pad_row[..pad_cells * pixel_len]);
             }
 
-            let single_temporal_patch_len = self.patch_size * self.patch_size * 3;
+            let single_temporal_patch_len = pixel_len * self.patch_size * self.patch_size;
             for _ in 1..self.temporal_patch_size {
                 output.extend_from_within(patch_start..patch_start + single_temporal_patch_len);
             }
         }
     }
-}
 
-impl VisionPreProcessor for InklingImageProcessor {
-    fn default_mean(&self) -> [f64; 3] {
-        INKLING_IMAGE_MEAN
-    }
-
-    fn default_std(&self) -> [f64; 3] {
-        INKLING_IMAGE_STD
-    }
-
-    fn preprocess(
+    /// The pipeline of both outputs, the float tensor and the wire: `take`
+    /// gives the storage of the batch's elements, `cells` the elements the
+    /// pixels of a patch row are written as, `finish` the encoder input.
+    fn batch<E: Copy, C: PatchCells<E>>(
         &self,
         images: &[&DynamicImage],
+        take: impl FnOnce(usize) -> Result<Vec<E>, TransformError>,
+        cells: C,
+        finish: impl FnOnce(Vec<E>, usize) -> Result<EncoderInput, TransformError>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if images.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
-
-        let (mean, std) = (self.mean, self.std);
+        TransformError::if_empty(images)?;
 
         let mut feature_token_counts = Vec::with_capacity(images.len());
         let mut tokens_per_item = Vec::with_capacity(images.len());
@@ -291,33 +316,11 @@ impl VisionPreProcessor for InklingImageProcessor {
         // decode to huge dimensions; the reservation below would otherwise abort
         // the whole process (with_capacity/handle_alloc_error is uncatchable).
         self.ensure_patch_budget(total_patches)?;
-        let capacity = total_patches * self.num_patch_features();
-        let mut patches: Vec<f32> = Vec::new();
-        patches.try_reserve_exact(capacity).map_err(|e| {
-            TransformError::ShapeError(format!(
-                "Inkling: cannot reserve {capacity} f32 for image patches: {e}"
-            ))
-        })?;
+        let mut patches = take(C::CHANNEL * total_patches * self.num_patch_features())?;
         for image in images {
-            self.append_image_patches(image, &mean, &std, &mut patches);
+            self.append_image_patches(image, &cells, &mut patches);
         }
-
-        let encoder_input = ArrayD::from_shape_vec(
-            IxDyn(&[
-                total_patches,
-                self.temporal_patch_size,
-                self.patch_size,
-                self.patch_size,
-                3,
-            ]),
-            patches,
-        )
-        .map_err(|e| {
-            TransformError::ShapeError(format!(
-                "failed to create Inkling image encoder input [{total_patches}, {}, {}, {}, 3]: {e}",
-                self.temporal_patch_size, self.patch_size, self.patch_size
-            ))
-        })?;
+        let encoder_input = finish(patches, total_patches)?;
 
         Ok(
             PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes)
@@ -326,6 +329,214 @@ impl VisionPreProcessor for InklingImageProcessor {
                     ModelSpecificValue::int_1d(tokens_per_item),
                 ),
         )
+    }
+
+    /// The encoder input's shape for `total_patches` patches.
+    fn shape(&self, total_patches: usize) -> Vec<usize> {
+        vec![
+            total_patches,
+            self.temporal_patch_size,
+            self.patch_size,
+            self.patch_size,
+            3,
+        ]
+    }
+}
+
+/// The elements the pixels of a patch row are written as, for one form of
+/// the output.
+trait PatchCells<E> {
+    /// The elements one channel of a pixel takes.
+    const CHANNEL: usize;
+
+    /// Appends the cells of `pixels`, in their order.
+    fn extend_pixels(&self, pixels: &[[u8; 3]], output: &mut Vec<E>);
+
+    /// The cells of `count` padding pixels.
+    fn padding(&self, count: usize) -> Vec<E>;
+}
+
+/// The raw value of a padding pixel's channels: `PAD_RAW_VALUE` is in the
+/// [0,1] domain; the norm takes the raw byte.
+const PAD_BYTE: f32 = PAD_RAW_VALUE * 255.0;
+
+/// The cells by one table a channel, a byte's `N` elements: it serves every
+/// element type and width.
+struct ChannelTables<E, const N: usize> {
+    table: [[[E; N]; 256]; 3],
+    pad: [[E; N]; 3],
+}
+
+impl<E: Copy, const N: usize> ChannelTables<E, N> {
+    /// `level` gives the elements a raw value of a channel is written as.
+    fn new(level: impl Fn(f32, usize) -> [E; N]) -> Self {
+        Self {
+            table: std::array::from_fn(|c| std::array::from_fn(|byte| level(byte as f32, c))),
+            pad: std::array::from_fn(|c| level(PAD_BYTE, c)),
+        }
+    }
+}
+
+impl<E: Copy, const N: usize> PatchCells<E> for ChannelTables<E, N> {
+    const CHANNEL: usize = N;
+
+    fn extend_pixels(&self, pixels: &[[u8; 3]], output: &mut Vec<E>) {
+        // An iterator of exact length: the output grows once.
+        output.extend(
+            pixels
+                .iter()
+                .flat_map(|pixel| {
+                    [
+                        self.table[0][usize::from(pixel[0])],
+                        self.table[1][usize::from(pixel[1])],
+                        self.table[2][usize::from(pixel[2])],
+                    ]
+                })
+                .flatten(),
+        );
+    }
+
+    fn padding(&self, count: usize) -> Vec<E> {
+        vec![self.pad; count].into_flattened().into_flattened()
+    }
+}
+
+/// The pair writer over the channel tables of a wire of two bytes a
+/// channel: the twelve bytes of two pixels are three 32-bit words, each the
+/// wire bytes of two neighbouring channels side by side, read from those
+/// tables. A last odd pixel and the padding are the tables' own.
+struct PackedWords(ChannelTables<u8, 2>);
+
+impl PackedWords {
+    /// `level` gives the 16 bits a raw value of a channel is written as, the
+    /// low byte first on the wire.
+    fn new(level: impl Fn(f32, usize) -> u16) -> Self {
+        Self(ChannelTables::new(|raw, channel| {
+            level(raw, channel).to_le_bytes()
+        }))
+    }
+}
+
+impl PatchCells<u8> for PackedWords {
+    const CHANNEL: usize = 2;
+
+    fn extend_pixels(&self, pixels: &[[u8; 3]], output: &mut Vec<u8>) {
+        let (pairs, odd) = pixels.as_chunks::<2>();
+        let table = &self.0.table;
+        // A channel's two wire bytes as the low half of a word.
+        let word = |c: usize, byte: u8| u32::from(u16::from_le_bytes(table[c][usize::from(byte)]));
+        // An iterator of exact length: the output grows once for the pairs.
+        output.extend(
+            pairs
+                .iter()
+                .flat_map(|[first, second]| {
+                    [
+                        (word(0, first[0]) | word(1, first[1]) << 16).to_le_bytes(),
+                        (word(2, first[2]) | word(0, second[0]) << 16).to_le_bytes(),
+                        (word(1, second[1]) | word(2, second[2]) << 16).to_le_bytes(),
+                    ]
+                })
+                .flatten(),
+        );
+        // A last odd pixel is written by the tables.
+        self.0.extend_pixels(odd, output);
+    }
+
+    fn padding(&self, count: usize) -> Vec<u8> {
+        self.0.padding(count)
+    }
+}
+
+impl VisionPreProcessor for InklingImageProcessor {
+    fn default_mean(&self) -> [f64; 3] {
+        INKLING_IMAGE_MEAN
+    }
+
+    fn default_std(&self) -> [f64; 3] {
+        INKLING_IMAGE_STD
+    }
+
+    fn preprocess(
+        &self,
+        images: &[&DynamicImage],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        let normalized = self.normalized();
+        self.batch(
+            images,
+            |capacity| {
+                let mut patches: Vec<f32> = Vec::new();
+                patches.try_reserve_exact(capacity).map_err(|e| {
+                    TransformError::ReserveRefused(format!(
+                        "Inkling: cannot reserve {capacity} f32 for image patches: {e}"
+                    ))
+                })?;
+                Ok(patches)
+            },
+            ChannelTables::new(|raw, channel| [normalized(raw, channel)]),
+            |patches, total_patches| {
+                ArrayD::from_shape_vec(IxDyn(&self.shape(total_patches)), patches)
+                    .map(EncoderInput::from)
+                    .map_err(|e| {
+                        TransformError::ShapeError(format!(
+                            "failed to create Inkling image encoder input {:?}: {e}",
+                            self.shape(total_patches)
+                        ))
+                    })
+            },
+        )
+    }
+
+    /// The float dtypes are written in one pass into a buffer of the pool: a
+    /// byte maps to the bytes of its level on the wire, so neither the float
+    /// tensor nor the pass that writes it out is made. A `float32` wire holds
+    /// the levels of the float tensor themselves, each as its four bytes.
+    /// `None` for a byte wire (the pipeline emits floats).
+    fn preprocess_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        // The levels are those of the norm the wire names, under every mean
+        // and std a config sets.
+        let normalized = self.normalized();
+        let norm = self.pixel_norm();
+        let take = |elements: usize| {
+            // Empty: the patches are appended, so no byte of a previous
+            // request can be part of the wire.
+            buffer_pool::take_empty(elements).map_err(|e| {
+                TransformError::ReserveRefused(format!(
+                    "Inkling: cannot reserve {elements} bytes for image patches: {e}"
+                ))
+            })
+        };
+        let finish = |wire: Vec<u8>, total_patches: usize| {
+            EncoderInput::wire(wire, dtype, self.shape(total_patches), norm)
+                .map_err(TransformError::ShapeError)
+        };
+        // One arm a dtype, each with its level function called directly: the
+        // patch writer is compiled once for each. The dtypes of two bytes a
+        // channel write two pixels at once, as three words.
+        Some(match dtype {
+            EncoderDtype::BFloat16 => self.batch(
+                images,
+                take,
+                PackedWords::new(|raw, channel| f32_to_bf16_bits(normalized(raw, channel))),
+                finish,
+            ),
+            EncoderDtype::Float16 => self.batch(
+                images,
+                take,
+                PackedWords::new(|raw, channel| f32_to_f16_bits(normalized(raw, channel))),
+                finish,
+            ),
+            EncoderDtype::Float32 => self.batch(
+                images,
+                take,
+                ChannelTables::new(|raw, channel| normalized(raw, channel).to_le_bytes()),
+                finish,
+            ),
+            EncoderDtype::Uint8 => return None,
+        })
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -467,6 +678,90 @@ mod tests {
         assert!((flat[second_patch_start + 2] - pad_norm(2)).abs() < 1e-6);
     }
 
+    /// The layout, written out: element `[patch, slice, y, x, channel]` is
+    /// the level of the image's pixel at `(patch_x * size + x, patch_y * size
+    /// + y)`, and of the padding where that pixel is off the image.
+    #[test]
+    fn every_element_is_the_level_of_the_pixel_the_layout_names_or_of_the_padding() {
+        let processor = processor_without_rescale();
+        let normalized = processor.normalized();
+        let size = DEFAULT_PATCH_SIZE;
+        let seeded = |width: usize, height: usize| {
+            let mut image = RgbImage::new(width as u32, height as u32);
+            for (x, y, pixel) in image.enumerate_pixels_mut() {
+                *pixel = Rgb([(x * 7 + y) as u8, (y * 5 + x) as u8, (x * y + 3) as u8]);
+            }
+            DynamicImage::ImageRgb8(image)
+        };
+        // A width that is a multiple of the patch, whose last column is
+        // padding alone; a part column; a part row; both; one pixel.
+        let images = [
+            seeded(2 * size, size),
+            seeded(size + 3, 2 * size),
+            seeded(size, size + 5),
+            seeded(2 * size - 1, size - 1),
+            seeded(1, 1),
+        ];
+        // Each image alone, then all of them as one batch.
+        let mut batches: Vec<Vec<&DynamicImage>> = images.iter().map(|image| vec![image]).collect();
+        batches.push(images.iter().collect());
+        for batch in &batches {
+            let mut expected = Vec::new();
+            for image in batch {
+                let rgb = image.to_rgb8();
+                let (width, height) = (rgb.width() as usize, rgb.height() as usize);
+                for patch_y in 0..height.div_ceil(size) {
+                    for patch_x in 0..=width / size {
+                        for _slice in 0..DEFAULT_TEMPORAL_PATCH_SIZE {
+                            for y in patch_y * size..(patch_y + 1) * size {
+                                for x in patch_x * size..(patch_x + 1) * size {
+                                    for channel in 0..3 {
+                                        expected.push(if x < width && y < height {
+                                            let pixel = rgb.get_pixel(x as u32, y as u32);
+                                            normalized(f32::from(pixel[channel]), channel)
+                                        } else {
+                                            normalized(PAD_RAW_VALUE * 255.0, channel)
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let floats: Vec<u8> = expected
+                .iter()
+                .flat_map(|level| level.to_le_bytes())
+                .collect();
+            let narrowed: Vec<u8> = expected
+                .iter()
+                .flat_map(|&level| f32_to_bf16_bits(level).to_le_bytes())
+                .collect();
+            assert!(
+                processor
+                    .preprocess(batch)
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::Float32)
+                    == floats,
+                "the float tensor of {} images differs from the layout",
+                batch.len()
+            );
+            assert!(
+                processor
+                    .preprocess_wire(batch, EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap()
+                    == narrowed,
+                "the bfloat16 wire of {} images differs from the layout",
+                batch.len()
+            );
+        }
+    }
+
     #[test]
     fn calculate_num_tokens_matches_expected_grid_rule() {
         let config = PreProcessorConfig {
@@ -498,6 +793,51 @@ mod tests {
         let processor = InklingImageProcessor::from_preprocessor_config(&config).unwrap();
 
         assert_eq!(processor.calculate_num_tokens(640, 480).unwrap(), 792);
+    }
+
+    /// A processor built from a config that doubles the picture under `cap`.
+    fn doubled_under_cap(cap: &str) -> InklingImageProcessor {
+        let json =
+            format!(r#"{{"rescale_image_frac":2.0,"rescale_image_max_upscaled_long_edge":{cap}}}"#);
+        let config = PreProcessorConfig::from_json(&json).unwrap();
+        InklingImageProcessor::from_preprocessor_config(&config).unwrap()
+    }
+
+    #[test]
+    fn a_cap_written_as_an_integral_float_caps_the_upscale_as_the_number() {
+        // Through the config, as a request builds the processor: 800 x 600 at
+        // twice its size stops at a long edge of 1024 (1024 x 768: 20 rows of
+        // 26 patches), where no cap leaves 1600 x 1200 (1,230 patches).
+        for cap in ["1024", "1024.0"] {
+            let processor = doubled_under_cap(cap);
+
+            assert_eq!(
+                processor.scaled_image_dimensions(800, 600),
+                (1024, 768),
+                "cap {cap}"
+            );
+            assert_eq!(
+                processor.calculate_num_tokens(800, 600).unwrap(),
+                520,
+                "cap {cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_cap_value_still_sets_no_cap() {
+        // What the strict rule cannot read keeps the reading it had: no cap, so
+        // the picture grows to the full 1600 x 1200. `0.0` is among them: it is
+        // not read as the `0` that `validate` refuses.
+        for cap in ["1024.5", "\"1024\"", "-1", "null", "0.0", "4294967296.0"] {
+            let processor = doubled_under_cap(cap);
+
+            assert_eq!(
+                processor.scaled_image_dimensions(800, 600),
+                (1600, 1200),
+                "cap {cap}"
+            );
+        }
     }
 
     #[test]
@@ -571,6 +911,299 @@ mod tests {
         assert_eq!(
             capped_processor.scaled_image_dimensions(3000, 2000),
             (3000, 2000)
+        );
+    }
+
+    #[test]
+    fn inkling_wire_is_the_float_tensor_written_as_bfloat16_where_the_norm_names_it() {
+        let mut wide = RgbImage::new(83, 121);
+        for (x, y, pixel) in wide.enumerate_pixels_mut() {
+            *pixel = Rgb([(x * 3) as u8, (y * 2) as u8, (x + y) as u8]);
+        }
+        let (wide, small) = (DynamicImage::ImageRgb8(wide), test_image());
+        let images = [&wide, &small];
+        let processor = processor_without_rescale();
+        let two_pass = processor.preprocess(&images).unwrap();
+        let wire = processor
+            .preprocess_wire(&images, EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
+        assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
+        assert!(
+            wire.encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap()
+                == two_pass.encoder_input.write_as(EncoderDtype::BFloat16),
+            "the wire differs from the float tensor's bytes"
+        );
+        // A byte wire is not this pipeline's: it emits floats.
+        assert!(processor
+            .preprocess_wire(&images, EncoderDtype::Uint8)
+            .is_none());
+        // A mean and a std a config sets take the one pass too: the levels
+        // are those of the byte-unit norm under every mean and std.
+        let halves = InklingImageProcessor {
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            ..processor_without_rescale()
+        };
+        assert!(
+            halves
+                .preprocess_wire(&images, EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap()
+                == halves
+                    .preprocess(&images)
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::BFloat16),
+            "the wire under a set mean and std differs from the float tensor's bytes"
+        );
+    }
+
+    #[test]
+    fn inkling_float16_and_float32_wires_are_the_float_tensor_written_out() {
+        let mut wide = RgbImage::new(83, 121);
+        for (x, y, pixel) in wide.enumerate_pixels_mut() {
+            *pixel = Rgb([(x * 3) as u8, (y * 2) as u8, (x + y) as u8]);
+        }
+        let (wide, small) = (DynamicImage::ImageRgb8(wide), test_image());
+        let images = [&wide, &small];
+        // The defaults, then a mean and a std a config sets.
+        let halves = InklingImageProcessor {
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            ..processor_without_rescale()
+        };
+        for processor in [processor_without_rescale(), halves] {
+            let two_pass = processor.preprocess(&images).unwrap();
+            for dtype in [EncoderDtype::Float16, EncoderDtype::Float32] {
+                let wire = processor.preprocess_wire(&images, dtype).unwrap().unwrap();
+                assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
+                assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
+                // A wire, so no float tensor was made on the way.
+                assert!(
+                    matches!(wire.encoder_input, EncoderInput::Wire { .. }),
+                    "{dtype}: not a wire"
+                );
+                assert!(
+                    wire.encoder_input.into_bytes_as(dtype).unwrap()
+                        == two_pass.encoder_input.write_as(dtype),
+                    "{dtype}: the wire differs from the float tensor's bytes"
+                );
+            }
+        }
+    }
+
+    /// The wires of two bytes a channel write the pixels of a patch row two
+    /// at once and a last odd one by itself: whatever the count of a row's
+    /// pixels (one, odd, even, a whole patch, with whole patches ahead or
+    /// none, and none in the rows below the image), they are the float
+    /// tensor written out.
+    #[test]
+    fn two_byte_wires_are_the_float_tensor_written_out_at_every_width() {
+        let processor = processor_without_rescale();
+        for width in 1..=2 * DEFAULT_PATCH_SIZE as u32 + 1 {
+            let mut image = RgbImage::new(width, 3);
+            for (x, y, pixel) in image.enumerate_pixels_mut() {
+                // Neighbours differ in every channel: a pixel out of its
+                // place shows.
+                *pixel = Rgb([
+                    (x * 7 + y * 31) as u8,
+                    (x * 13 + y * 5 + 85) as u8,
+                    (x * 29 + y * 17 + 170) as u8,
+                ]);
+            }
+            let image = DynamicImage::ImageRgb8(image);
+            let two_pass = processor.preprocess(&[&image]).unwrap();
+            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+                let wire = processor
+                    .preprocess_wire(&[&image], dtype)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    wire.encoder_input.into_bytes_as(dtype).unwrap()
+                        == two_pass.encoder_input.write_as(dtype),
+                    "{dtype}: the wire at width {width} differs from the float tensor's bytes"
+                );
+            }
+        }
+    }
+
+    /// The reference processor's output by its defaults over
+    /// `lcg_rgb_image(width, height, seed)`: the sha256 of its float32
+    /// tensor and of that tensor cast to float16 and to bfloat16.
+    const REFERENCE_DIGESTS: [(u32, u32, u32, [&str; 3]); 2] = [
+        (
+            70,
+            100,
+            31,
+            [
+                "dfb03f34e256579d49e95a4ed97a889d706e95ca9856cb8ad7ea1dd51199b081",
+                "277d0089e3214e751bc2e2f72109d09fb1d882119249792f72cb1936c7b9952f",
+                "a77be32eea17b06bf04e49c56449e405545b80d517513b44b4f7f12b06b6a40d",
+            ],
+        ),
+        (
+            39,
+            81,
+            5,
+            [
+                "fbc5158138a8c0be5dfea369bb4be61bfe8ac9026c68583535fa58859c83dec5",
+                "ece419fdc563dbf46caa7d0054e77fb83731eebc4d66e1939942b61e4d242c43",
+                "dfd96b7db52ae0cfcb5539fc0314701999b04459f3913e3b624ebc2a8ddcfa8a",
+            ],
+        ),
+    ];
+
+    fn digest_as(image: &DynamicImage, dtype: EncoderDtype) -> String {
+        use sha2::{Digest, Sha256};
+
+        let result = InklingImageProcessor::new().preprocess(&[image]).unwrap();
+        let bytes = result.encoder_input.write_as(dtype);
+        crate::test_support::hex(&Sha256::digest(&bytes))
+    }
+
+    #[test]
+    fn float32_and_float16_are_the_reference_processors_to_the_bit() {
+        for (width, height, seed, [float32, float16, _]) in REFERENCE_DIGESTS {
+            let image = crate::test_support::lcg_rgb_image(width, height, seed);
+            assert_eq!(
+                digest_as(&image, EncoderDtype::Float32),
+                float32,
+                "{width}x{height} float32"
+            );
+            assert_eq!(
+                digest_as(&image, EncoderDtype::Float16),
+                float16,
+                "{width}x{height} float16"
+            );
+        }
+    }
+
+    #[test]
+    fn bfloat16_is_the_reference_processors_to_the_bit_in_both_forms() {
+        use sha2::{Digest, Sha256};
+
+        for (width, height, seed, [_, _, bfloat16]) in REFERENCE_DIGESTS {
+            let image = crate::test_support::lcg_rgb_image(width, height, seed);
+            assert_eq!(
+                digest_as(&image, EncoderDtype::BFloat16),
+                bfloat16,
+                "{width}x{height} bfloat16, two passes"
+            );
+            let wire = InklingImageProcessor::new()
+                .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            assert_eq!(
+                crate::test_support::hex(&Sha256::digest(&wire[..])),
+                bfloat16,
+                "{width}x{height} bfloat16, one pass"
+            );
+        }
+    }
+
+    /// The reference processor's output with a mean and a std of one half
+    /// over `lcg_rgb_image(70, 100, 31)`, whose tensor holds byte 127 in
+    /// every channel: the sha256 of its float32 tensor and of that tensor
+    /// cast to float16 and to bfloat16.
+    const REFERENCE_DIGESTS_AT_ONE_HALF: [&str; 3] = [
+        "d6c9b9a8a50ffb14607143290d571abe3df0264daa8e669da504b2648fa9ec73",
+        "f0f9ad289075d5bc4c8d8203a9c3a02decb151bfa8ca3f8e95e8ab26e10b4bba",
+        "6a0f492cd18be0adaf07b6e5005396a5f7cc11250d713114ad230c7104adf8b0",
+    ];
+
+    #[test]
+    fn a_set_mean_and_std_gives_the_reference_processors_floats_to_the_bit() {
+        use sha2::{Digest, Sha256};
+
+        let halves = InklingImageProcessor {
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            ..InklingImageProcessor::new()
+        };
+        let image = crate::test_support::lcg_rgb_image(70, 100, 31);
+        let tensor = halves.preprocess(&[&image]).unwrap().encoder_input;
+        let [float32, float16, bfloat16] = REFERENCE_DIGESTS_AT_ONE_HALF;
+        for (dtype, digest) in [
+            (EncoderDtype::Float32, float32),
+            (EncoderDtype::Float16, float16),
+            (EncoderDtype::BFloat16, bfloat16),
+        ] {
+            let bytes = tensor.write_as(dtype);
+            assert_eq!(
+                crate::test_support::hex(&Sha256::digest(&bytes)),
+                digest,
+                "{dtype:?}, two passes"
+            );
+        }
+        let wire = halves
+            .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .unwrap();
+        assert_eq!(
+            crate::test_support::hex(&Sha256::digest(&wire[..])),
+            bfloat16,
+            "bfloat16, one pass"
+        );
+    }
+
+    #[test]
+    fn float32_and_float16_are_the_reference_processors_to_the_bit_in_one_pass() {
+        use sha2::{Digest, Sha256};
+
+        let one_pass = |processor: &InklingImageProcessor, image: &DynamicImage, dtype| {
+            let wire = processor
+                .preprocess_wire(&[image], dtype)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            crate::test_support::hex(&Sha256::digest(&wire[..]))
+        };
+        let defaults = InklingImageProcessor::new();
+        for (width, height, seed, [float32, float16, _]) in REFERENCE_DIGESTS {
+            let image = crate::test_support::lcg_rgb_image(width, height, seed);
+            assert_eq!(
+                one_pass(&defaults, &image, EncoderDtype::Float32),
+                float32,
+                "{width}x{height} float32"
+            );
+            assert_eq!(
+                one_pass(&defaults, &image, EncoderDtype::Float16),
+                float16,
+                "{width}x{height} float16"
+            );
+        }
+        // A mean and a std a config sets.
+        let halves = InklingImageProcessor {
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            ..InklingImageProcessor::new()
+        };
+        let image = crate::test_support::lcg_rgb_image(70, 100, 31);
+        let [float32, float16, _] = REFERENCE_DIGESTS_AT_ONE_HALF;
+        assert_eq!(
+            one_pass(&halves, &image, EncoderDtype::Float32),
+            float32,
+            "a set mean and std, float32"
+        );
+        assert_eq!(
+            one_pass(&halves, &image, EncoderDtype::Float16),
+            float16,
+            "a set mean and std, float16"
         );
     }
 }

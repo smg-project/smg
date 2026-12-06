@@ -26,10 +26,10 @@ mod dp_removal_tests {
     use smg::{
         app_context::AppContext,
         config::RouterConfig,
-        routers::http::router::Router as HttpRouter,
-        worker::{BasicWorkerBuilder, Worker},
+        routers::{grpc::backend_client::BasicWorkerBuilder, http::router::Router as HttpRouter},
         workflow::create_worker_removal_workflow_data,
     };
+    use smg_worker::{identity::basic::Worker, jobs::WorkerJobAsker};
     use wfaas::WorkflowId;
 
     use super::*;
@@ -109,7 +109,6 @@ mod dp_removal_tests {
             (WorkerType::Decode, WorkerType::Prefill),
         ] {
             let context = create_test_context(RouterConfig {
-                dp_aware: true,
                 disable_load_monitoring: true,
                 ..Default::default()
             })
@@ -155,6 +154,7 @@ mod dp_removal_tests {
             url.to_string(),
             expected_revisions,
             Arc::clone(context),
+            WorkerJobAsker::Api,
         );
         let instance = engine
             .start_workflow(WorkflowId::new("worker_removal"), data)
@@ -174,7 +174,6 @@ mod dp_removal_tests {
     #[tokio::test]
     async fn dp_group_removal_skips_only_the_rank_whose_revision_moved() {
         let context = create_test_context(RouterConfig {
-            dp_aware: true,
             disable_load_monitoring: true,
             ..Default::default()
         })
@@ -212,7 +211,6 @@ mod dp_removal_tests {
     #[tokio::test]
     async fn dp_group_removal_leaves_ranks_absent_from_the_snapshot() {
         let context = create_test_context(RouterConfig {
-            dp_aware: true,
             disable_load_monitoring: true,
             ..Default::default()
         })
@@ -277,52 +275,48 @@ mod dp_removal_tests {
 
     #[tokio::test]
     async fn discovery_removal_resolves_plain_and_dp_groups_without_global_dp_setting() {
-        for dp_aware in [false, true] {
-            for scheme in ["http", "grpc"] {
-                let context = create_test_context(RouterConfig {
-                    dp_aware,
-                    disable_load_monitoring: true,
-                    ..Default::default()
-                })
-                .await;
-                let base = format!("{scheme}://worker:30000");
-                let plain = register(&context, &base, WorkerType::Prefill, None);
-                let rank0 = register(&context, &base, WorkerType::Decode, Some(0));
-                let rank1 = register(&context, &base, WorkerType::Decode, Some(1));
-                let other = register(
-                    &context,
-                    &format!("{scheme}://worker:30001"),
-                    WorkerType::Prefill,
-                    None,
-                );
+        for scheme in ["http", "grpc"] {
+            let context = create_test_context(RouterConfig {
+                disable_load_monitoring: true,
+                ..Default::default()
+            })
+            .await;
+            let base = format!("{scheme}://worker:30000");
+            let plain = register(&context, &base, WorkerType::Prefill, None);
+            let rank0 = register(&context, &base, WorkerType::Decode, Some(0));
+            let rank1 = register(&context, &base, WorkerType::Decode, Some(1));
+            let other = register(
+                &context,
+                &format!("{scheme}://worker:30001"),
+                WorkerType::Prefill,
+                None,
+            );
 
-                // A mismatched revision must preserve every current registration.
-                let stale: HashMap<String, Option<u64>> =
-                    guards(&context, &[&plain, &rank0, &rank1])
-                        .into_iter()
-                        .map(|(id, revision)| (id, revision.map(|revision| revision + 1)))
-                        .collect();
-                run_removal(&context, "worker:30000", Some(stale))
-                    .await
-                    .unwrap();
-                assert_eq!(context.worker_registry.len(), 4);
+            // A mismatched revision must preserve every current registration.
+            let stale: HashMap<String, Option<u64>> = guards(&context, &[&plain, &rank0, &rank1])
+                .into_iter()
+                .map(|(id, revision)| (id, revision.map(|revision| revision + 1)))
+                .collect();
+            run_removal(&context, "worker:30000", Some(stale))
+                .await
+                .unwrap();
+            assert_eq!(context.worker_registry.len(), 4);
 
-                let current = guards(&context, &[&plain, &rank0, &rank1]);
-                run_removal(&context, "worker:30000", Some(current))
-                    .await
-                    .unwrap();
-                for removed in [plain, rank0, rank1] {
-                    assert!(context.worker_registry.get_by_url(removed.url()).is_none());
-                }
-                assert!(context.worker_registry.get_by_url(other.url()).is_some());
-                assert_eq!(context.worker_registry.len(), 1);
-
-                // Discovery removal is idempotent; an explicit missing target errors.
-                run_removal(&context, "worker:30000", Some(HashMap::new()))
-                    .await
-                    .unwrap();
-                assert!(run_removal(&context, "worker:30000", None).await.is_err());
+            let current = guards(&context, &[&plain, &rank0, &rank1]);
+            run_removal(&context, "worker:30000", Some(current))
+                .await
+                .unwrap();
+            for removed in [plain, rank0, rank1] {
+                assert!(context.worker_registry.get_by_url(removed.url()).is_none());
             }
+            assert!(context.worker_registry.get_by_url(other.url()).is_some());
+            assert_eq!(context.worker_registry.len(), 1);
+
+            // Discovery removal is idempotent; an explicit missing target errors.
+            run_removal(&context, "worker:30000", Some(HashMap::new()))
+                .await
+                .unwrap();
+            assert!(run_removal(&context, "worker:30000", None).await.is_err());
         }
     }
 }
@@ -538,10 +532,9 @@ mod discovery_ownership_tests {
     use openai_protocol::worker::{HealthCheckConfig, WorkerType};
     use smg::{
         config::RouterConfig,
-        routers::http::router::Router as HttpRouter,
-        service_discovery::{DISCOVERY_ID_LABEL, DISCOVERY_PROVIDER_LABEL},
-        worker::BasicWorkerBuilder,
+        routers::{grpc::backend_client::BasicWorkerBuilder, http::router::Router as HttpRouter},
     };
+    use smg_service_discovery::{DISCOVERY_ID_LABEL, DISCOVERY_PROVIDER_LABEL};
 
     use super::*;
     use crate::common::{create_test_context, test_app::create_test_app_with_context};
@@ -762,10 +755,8 @@ async fn the_manifest_format_exports_the_registered_fleet() {
 mod pending_registration_tests {
     use std::{sync::Arc, time::Duration};
 
-    use smg::{
-        config::RouterConfig, routers::http::router::Router as HttpRouter,
-        worker::test_support::RefusedAddress,
-    };
+    use smg::{config::RouterConfig, routers::http::router::Router as HttpRouter};
+    use smg_worker::test_support::RefusedAddress;
     use wfaas::{StateStore, StepId, StepStatus};
 
     use super::*;
@@ -1110,5 +1101,193 @@ mod pending_registration_tests {
             "no registration task is left"
         );
         mock.stop().await;
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod under_a_controller_tests {
+    use std::sync::Arc;
+
+    use openai_protocol::worker::{HealthCheckConfig, WorkerType};
+    use smg::{
+        app_context::AppContext,
+        config::RouterConfig,
+        routers::{grpc::backend_client::BasicWorkerBuilder, http::router::Router as HttpRouter},
+        workflow::{JobQueue, JobQueueConfig, WorkflowEngines},
+    };
+    use smg_worker::test_support::RefusedAddress;
+
+    use super::*;
+    use crate::common::test_app::create_test_app_with_context;
+
+    const FOLLOWED: &str = "http://followed:30000";
+
+    /// A gateway under the controller at `address`, with the admin key
+    /// `api_key` or with none: its routes and its context. The context is
+    /// the start's own, with the start's job queue and workflow engines
+    /// laid behind it, so a worker write that reaches its handler is taken.
+    async fn under_a_controller(
+        address: &RefusedAddress,
+        api_key: Option<&str>,
+    ) -> (axum::Router, Arc<AppContext>) {
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.addr().to_string()),
+            api_key: api_key.map(str::to_owned),
+            ..Default::default()
+        };
+        let context = AppContext::from_config(config.clone(), 10, None, None)
+            .await
+            .unwrap();
+        let context = Arc::new(context);
+        let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+        context.worker_job_queue.set(queue).unwrap();
+        let engines = WorkflowEngines::new(&config);
+        context.workflow_engines.set(engines).unwrap();
+        let router = Arc::new(HttpRouter::new(&context).await.unwrap());
+        let app = create_test_app_with_context(router, Arc::clone(&context));
+        (app, context)
+    }
+
+    /// A gateway under a controller (`--grand-central-address`) refuses
+    /// every worker write on its admin routes: the controller owns the
+    /// worker list. POST, PUT, PATCH and DELETE answer 409
+    /// `WORKER_CONTROLLER_OWNED` in the routes' error body, ahead of the
+    /// request's body, and the list stays as it was. The reads answer as on
+    /// any gateway. The refusal stands behind the routes' authentication.
+    #[tokio::test]
+    async fn a_gateway_under_a_controller_refuses_worker_writes() {
+        // Nothing listens at the address: the follower dials and waits.
+        let unserved = RefusedAddress::reserve();
+        let (app, context) = under_a_controller(&unserved, None).await;
+        // A worker of the list, as the follower lays one.
+        let followed = BasicWorkerBuilder::new(FOLLOWED)
+            .worker_type(WorkerType::Regular)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        context
+            .worker_registry
+            .register(Arc::new(followed))
+            .unwrap();
+        let id = context.worker_registry.get_id_by_url(FOLLOWED).unwrap();
+        let one = format!("/workers/{}", id.as_str());
+
+        let worker = json!({"url": "http://new:30000"});
+        for (method, uri, body) in [
+            ("POST", "/workers", Some(worker.clone())),
+            (
+                "PUT",
+                one.as_str(),
+                Some(json!({"url": FOLLOWED, "priority": 7})),
+            ),
+            ("PATCH", one.as_str(), Some(json!({"priority": 7}))),
+            ("DELETE", one.as_str(), None),
+            // A body no handler takes: the refusal comes ahead of it.
+            ("POST", "/workers", Some(json!("no worker"))),
+        ] {
+            let (status, answer) = send(&app, method, uri, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{method} {uri}: {answer}");
+            assert_eq!(
+                answer,
+                json!({
+                    "error": "This gateway is under a Grand Central controller \
+                              (--grand-central-address): the controller owns the worker list. \
+                              Add, change and remove workers at the controller.",
+                    "code": "WORKER_CONTROLLER_OWNED"
+                }),
+                "{method} {uri}"
+            );
+        }
+        let list = json_of(&app, "/workers").await;
+        assert_eq!(list["total"], json!(1), "{list}");
+        assert_eq!(list["workers"][0]["url"], json!(FOLLOWED), "{list}");
+        assert_eq!(json_of(&app, &one).await["url"], json!(FOLLOWED));
+
+        let (keyed, _context) = under_a_controller(&unserved, Some("admin-key")).await;
+        let (status, answer) = send(&keyed, "POST", "/workers", Some(worker)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no key: {answer}");
+    }
+
+    /// A gateway under a controller (`--grand-central-address`) polls no
+    /// worker's load, and its two loads routes say so: `GET /loads` and its
+    /// alias `GET /get_loads` answer 409 `LOADS_CONTROLLER_OWNED` in the
+    /// worker routes' error body, with a query or with none. The public
+    /// route answers a caller that shows no key. The alias is an admin
+    /// route: its refusal stands behind the routes' authentication.
+    #[tokio::test]
+    async fn a_gateway_under_a_controller_refuses_a_read_of_the_loads() {
+        // Nothing listens at the address: the follower dials and waits.
+        let unserved = RefusedAddress::reserve();
+        let refusal = json!({
+            "error": "This gateway is under a Grand Central controller \
+                      (--grand-central-address): it polls no worker's load.",
+            "code": "LOADS_CONTROLLER_OWNED"
+        });
+        let (app, _context) = under_a_controller(&unserved, None).await;
+        for uri in [
+            "/loads",
+            "/get_loads",
+            "/loads?model=a-model",
+            "/get_loads?no=such",
+        ] {
+            let (status, answer) = send(&app, "GET", uri, None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri}: {answer}");
+            assert_eq!(answer, refusal, "{uri}");
+        }
+
+        let (keyed, _context) = under_a_controller(&unserved, Some("admin-key")).await;
+        let (status, answer) = send(&keyed, "GET", "/loads", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "the public route: {answer}");
+        assert_eq!(answer, refusal, "the public route, no key");
+        let (status, answer) = send(&keyed, "GET", "/get_loads", None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "the alias, no key: {answer}"
+        );
+        let with_key = Request::builder()
+            .uri("/get_loads")
+            .header("authorization", "Bearer admin-key")
+            .body(Body::empty())
+            .unwrap();
+        let response = keyed.clone().oneshot(with_key).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "the alias, keyed");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer, refusal, "the alias, keyed");
+    }
+
+    /// The refusal is the follower's alone. A classic gateway, and one with
+    /// Grand Central in its own process (`--grand-central on` and no
+    /// controller's address), answer both loads routes with their usual
+    /// object, as before: here with no worker polled, so with no load in it.
+    #[tokio::test]
+    async fn a_gateway_under_no_controller_answers_the_loads_as_before() {
+        for grand_central in [false, true] {
+            let config = RouterConfig {
+                grand_central,
+                ..Default::default()
+            };
+            let context = AppContext::from_config(config, 10, None, None)
+                .await
+                .unwrap();
+            let context = Arc::new(context);
+            let router = Arc::new(HttpRouter::new(&context).await.unwrap());
+            let app = create_test_app_with_context(router, Arc::clone(&context));
+            for uri in ["/loads", "/get_loads"] {
+                let body = json_of(&app, uri).await;
+                let at = format!("the option {grand_central}, {uri}: {body}");
+                assert_eq!(body["loads"], json!([]), "{at}");
+                assert_eq!(body["dp_rank_count"], json!(0), "{at}");
+                let version = concat!("smg-", env!("CARGO_PKG_VERSION"));
+                assert_eq!(body["version"], json!(version), "{at}");
+            }
+        }
     }
 }

@@ -38,6 +38,21 @@ const LOADER_FPS: f64 = 2.0;
 /// walk is scaled by the same two.
 const FRAMES_PER_GROUP: usize = 2;
 
+/// `items` without their repeats, each where it first stands. The family's
+/// loader hands its picks ascending, which one pass tells: nothing repeats
+/// there. Any other order is sorted with its places, so that no item is
+/// searched for among the ones kept before it.
+fn first_occurrences<T: Copy + Ord>(items: &[T]) -> Vec<T> {
+    if items.is_sorted_by(|before, after| before < after) {
+        return items.to_vec();
+    }
+    let mut placed: Vec<(T, usize)> = items.iter().copied().zip(0..).collect();
+    placed.sort_unstable();
+    placed.dedup_by_key(|entry| entry.0);
+    placed.sort_unstable_by_key(|entry| entry.1);
+    placed.into_iter().map(|entry| entry.0).collect()
+}
+
 pub(super) struct Glm53FlashSpec;
 
 impl Glm53FlashSpec {
@@ -54,12 +69,7 @@ impl Glm53FlashSpec {
         if !(sampling.source_fps.is_finite() && sampling.source_fps > 0.0) {
             return None;
         }
-        let mut distinct: Vec<usize> = Vec::with_capacity(sampling.frame_indices.len());
-        for &index in &sampling.frame_indices {
-            if !distinct.contains(&index) {
-                distinct.push(index);
-            }
-        }
+        let mut distinct = first_occurrences(&sampling.frame_indices);
         let last = *distinct.last()?;
         if !distinct.len().is_multiple_of(FRAMES_PER_GROUP) {
             distinct.push(last);
@@ -166,10 +176,7 @@ impl Glm53FlashSpec {
     }
 
     fn unsupported(modality: Modality) -> ModelRegistryError {
-        ModelRegistryError::UnsupportedModality {
-            spec: "glm53_flash",
-            modality,
-        }
+        ModelRegistryError::unsupported("glm53_flash", modality)
     }
 }
 
@@ -269,10 +276,7 @@ impl ModelProcessorSpec for Glm53FlashSpec {
                     },
                 )?,
             )),
-            _ => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -351,6 +355,8 @@ impl ModelProcessorSpec for Glm53FlashSpec {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, cmp::Ordering};
+
     use serde_json::json;
 
     use super::*;
@@ -695,5 +701,122 @@ mod tests {
             Some(&FieldLayout::Batched)
         );
         assert!(!layouts.model_specific.contains_key("pixel_values"));
+    }
+
+    /// A frame index that counts every compare made on it.
+    #[derive(Clone, Copy)]
+    struct Counted<'a>(usize, &'a Cell<u64>);
+
+    impl PartialEq for Counted<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other) == Ordering::Equal
+        }
+    }
+
+    impl Eq for Counted<'_> {}
+
+    impl PartialOrd for Counted<'_> {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Counted<'_> {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.1.set(self.1.get() + 1);
+            self.0.cmp(&other.0)
+        }
+    }
+
+    /// The rule `first_occurrences` stands for: each item searched for among
+    /// the ones kept before it.
+    fn by_search<T: Copy + PartialEq>(items: &[T]) -> Vec<T> {
+        let mut distinct = Vec::new();
+        for &item in items {
+            if !distinct.contains(&item) {
+                distinct.push(item);
+            }
+        }
+        distinct
+    }
+
+    /// Every list of up to six indices out of four, so ascending, repeating
+    /// and out of order alike, keeps what the search keeps.
+    #[test]
+    fn first_occurrences_keep_what_a_search_keeps_in_every_small_layout() {
+        let mut layouts = 0;
+        for len in 0..=6u32 {
+            for code in 0..4usize.pow(len) {
+                let items: Vec<usize> =
+                    (0..len).map(|place| code / 4usize.pow(place) % 4).collect();
+                assert_eq!(first_occurrences(&items), by_search(&items), "{items:?}");
+                layouts += 1;
+            }
+        }
+        assert_eq!(layouts, 5461);
+    }
+
+    /// A repeated frame keeps its first place whatever the order, and the
+    /// groups are the pairs of what is left, an odd last frame repeated.
+    #[test]
+    fn group_seconds_pair_the_distinct_frames_in_the_order_they_come() {
+        let seconds = |frame_indices: Vec<usize>| {
+            Glm53FlashSpec::group_seconds(&VideoSamplingInfo {
+                source_fps: 30.0,
+                frame_indices,
+            })
+        };
+        assert_eq!(seconds(vec![30, 0, 30, 60, 0]), Some(vec![1.0, 2.0]));
+        assert_eq!(seconds(vec![0, 0, 45, 45, 90]), Some(vec![0.0, 3.0]));
+        assert_eq!(seconds(vec![0, 15, 30, 45]), Some(vec![0.0, 1.0]));
+        assert_eq!(seconds(Vec::new()), None);
+    }
+
+    /// A clip at the loader's cap, its picks ascending as the loader hands
+    /// them, is told distinct by one compare a frame.
+    #[test]
+    fn the_frames_of_a_clip_at_the_cap_are_told_distinct_in_one_pass() {
+        let compares = Cell::new(0);
+        let picks: Vec<usize> = (0..LOADER_MAX_FRAMES).map(|frame| frame * 3).collect();
+        let counted: Vec<Counted<'_>> =
+            picks.iter().map(|&pick| Counted(pick, &compares)).collect();
+        let kept: Vec<usize> = first_occurrences(&counted)
+            .iter()
+            .map(|item| item.0)
+            .collect();
+        assert_eq!(kept, picks);
+        assert_eq!(
+            compares.get(),
+            LOADER_MAX_FRAMES as u64 - 1,
+            "compares for {LOADER_MAX_FRAMES} ascending frames"
+        );
+    }
+
+    /// Frames out of order, every one of them named twice, cost a sort: a few
+    /// compares a frame for each doubling of the list, never one for every
+    /// frame kept before it.
+    #[test]
+    fn frames_out_of_order_are_told_distinct_without_a_search() {
+        let compares = Cell::new(0);
+        // 769 shares no factor with the cap, so the stride names every frame.
+        let once: Vec<usize> = (0..LOADER_MAX_FRAMES)
+            .map(|place| place * 769 % LOADER_MAX_FRAMES)
+            .collect();
+        let twice: Vec<usize> = once.iter().chain(&once).copied().collect();
+        let counted: Vec<Counted<'_>> = twice
+            .iter()
+            .map(|&index| Counted(index, &compares))
+            .collect();
+        let kept: Vec<usize> = first_occurrences(&counted)
+            .iter()
+            .map(|item| item.0)
+            .collect();
+        assert_eq!(kept, once);
+        let compares = compares.get();
+        assert!(
+            compares <= 64 * twice.len() as u64,
+            "{compares} compares for {} frames out of order",
+            twice.len()
+        );
     }
 }

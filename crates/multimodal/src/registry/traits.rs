@@ -65,6 +65,13 @@ pub enum ModelRegistryError {
     },
 }
 
+impl ModelRegistryError {
+    /// The error for a modality that the spec named `spec` does not serve.
+    pub(crate) fn unsupported(spec: &'static str, modality: Modality) -> Self {
+        Self::UnsupportedModality { spec, modality }
+    }
+}
+
 pub type RegistryResult<T> = Result<T, ModelRegistryError>;
 
 static IMAGE_MAX_COUNT_OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
@@ -169,7 +176,7 @@ pub struct ModelMetadata<'a> {
 }
 
 impl<'a> ModelMetadata<'a> {
-    pub fn token_id(&self, token: &str) -> RegistryResult<TokenId> {
+    pub(crate) fn token_id(&self, token: &str) -> RegistryResult<TokenId> {
         self.tokenizer
             .token_to_id(token)
             .map(|id| id as TokenId)
@@ -183,7 +190,11 @@ impl<'a> ModelMetadata<'a> {
     /// tokenizer that cannot encode it is the request's error, never an
     /// empty splice: a replacement missing a stamp would reach the engine
     /// with a layout its reference processor does not write.
-    pub fn encode_plain(&self, spec: &'static str, text: &str) -> RegistryResult<Vec<TokenId>> {
+    pub(crate) fn encode_plain(
+        &self,
+        spec: &'static str,
+        text: &str,
+    ) -> RegistryResult<Vec<TokenId>> {
         let ids = self.tokenizer.encode_text(text).ok_or_else(|| {
             ModelRegistryError::TextEncodingFailed {
                 spec,
@@ -193,7 +204,7 @@ impl<'a> ModelMetadata<'a> {
         Ok(ids.into_iter().map(|id| id as TokenId).collect())
     }
 
-    pub fn config_u32(&self, path: &[&str]) -> Option<u32> {
+    pub(crate) fn config_u32(&self, path: &[&str]) -> Option<u32> {
         Self::find_value(self.config, path).and_then(|value| value.as_u64().map(|v| v as u32))
     }
 
@@ -204,7 +215,7 @@ impl<'a> ModelMetadata<'a> {
     /// value that is not a token id (negative, fractional, quoted, or above
     /// the id range) is `InvalidConfigField` naming what was found, so the
     /// operator reads the fault that is there.
-    pub fn config_token_id(&self, field: &str) -> RegistryResult<TokenId> {
+    pub(crate) fn config_token_id(&self, field: &str) -> RegistryResult<TokenId> {
         let value = Self::find_value(self.config, &[field])
             .filter(|value| !value.is_null())
             .ok_or_else(|| ModelRegistryError::MissingConfigField {
@@ -227,7 +238,7 @@ impl<'a> ModelMetadata<'a> {
         })
     }
 
-    pub fn config_model_type(&self) -> Option<&str> {
+    pub(crate) fn config_model_type(&self) -> Option<&str> {
         Self::find_value(self.config, &["model_type"]).and_then(Value::as_str)
     }
 
@@ -328,6 +339,28 @@ pub trait ModelProcessorSpec: Send + Sync {
         false
     }
 
+    /// Whether the image processor of the model whose config is
+    /// `model_config` reads the selector of the inclusive crop window
+    /// boundary ([`crate::vision::processors::step3_vl::INCLUSIVE_WINDOW_KEY`])
+    /// from its preprocessor config. `true` lets the gateway lay that selector
+    /// for a worker whose engine keeps the rule of the smaller images through
+    /// the boundary for that model. `false` for a model whose processor reads
+    /// no such selector, or whose engine's rule at the boundary is not known:
+    /// the gateway then builds no configs of its own for any engine.
+    fn reads_inclusive_window_selector(&self, _model_config: &Value) -> bool {
+        false
+    }
+
+    /// Whether the language model computes its rotary token positions from
+    /// the grid tensors the processor emits (`image_grid_thw` and friends),
+    /// as an M-RoPE model (the Qwen-VL family) does. `false` for a family
+    /// whose language model runs plain RoPE over token positions, where the
+    /// grids feed the vision tower alone. Default `true`: grids are taken to
+    /// set the positions unless the family says otherwise.
+    fn language_model_reads_grids(&self) -> bool {
+        true
+    }
+
     fn placeholder_token(&self, metadata: &ModelMetadata) -> RegistryResult<String>;
     fn placeholder_token_id(&self, metadata: &ModelMetadata) -> RegistryResult<TokenId>;
     fn placeholder_token_for(
@@ -338,10 +371,7 @@ pub trait ModelProcessorSpec: Send + Sync {
         match (self.hooks(modality), modality) {
             (Some(hooks), _) => (hooks.placeholder)(metadata),
             (None, Modality::Image) => self.placeholder_token(metadata),
-            (None, _) => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            (None, _) => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
     fn placeholder_token_id_for(
@@ -352,10 +382,7 @@ pub trait ModelProcessorSpec: Send + Sync {
         match (self.hooks(modality), modality) {
             (Some(hooks), _) => (hooks.placeholder_id)(metadata),
             (None, Modality::Image) => self.placeholder_token_id(metadata),
-            (None, _) => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            (None, _) => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
     /// The text the model's chat template writes for one item of `modality`
@@ -417,10 +444,7 @@ pub trait ModelProcessorSpec: Send + Sync {
         _preprocessor_config: &PreProcessorConfig,
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
-        Err(ModelRegistryError::UnsupportedModality {
-            spec: self.name(),
-            modality,
-        })
+        Err(ModelRegistryError::unsupported(self.name(), modality))
     }
 
     /// Build the audio preprocessor for this model, if it supports audio.
@@ -466,10 +490,7 @@ pub trait ModelProcessorSpec: Send + Sync {
                 (hooks.replacements)(metadata, preprocessed, &[], &PreProcessorConfig::default())
             }
             (None, Modality::Image) => self.prompt_replacements(metadata, preprocessed),
-            (None, _) => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+            (None, _) => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
 
@@ -755,6 +776,11 @@ mod tests {
     fn worker_expandable_defaults_to_false() {
         assert!(!TestSpec.worker_expandable(Modality::Image));
         assert!(!TestSpec.worker_expandable(Modality::Video));
+    }
+
+    #[test]
+    fn language_model_reads_grids_defaults_to_true() {
+        assert!(TestSpec.language_model_reads_grids());
     }
 
     #[test]

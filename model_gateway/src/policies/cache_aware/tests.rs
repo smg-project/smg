@@ -1,6 +1,7 @@
 use kv_index::{compute_content_hash, ContentHash, GroupKind, SequenceHash, StoredBlock};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus};
+use smg_worker::load::state::TestFeed;
 use tokio::sync::watch;
 use tracing_test::traced_test;
 
@@ -11,7 +12,6 @@ use crate::{
         test_support::{make_worker, make_workers},
         PolicyRegistry, PowerOfTwoPolicy,
     },
-    worker::load::state::TestFeed,
 };
 
 #[test]
@@ -19,6 +19,35 @@ fn text_is_wanted_only_without_token_ids() {
     let policy = CacheAwarePolicy::new();
     assert!(policy.needs_request_text());
     assert!(!policy.needs_request_text_with_tokens());
+}
+
+#[test]
+fn prefill_prefix_is_scoped_to_prefill_token_keys() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        ..Default::default()
+    });
+    let tokens = [1, 2, 3, 4, 5, 6, 7];
+    let info = SelectWorkerInfo {
+        tokens: Some(&tokens),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    let marker = [1 << 30, (1 << 30) + 1, (1 << 30) + 2, (1 << 30) + 3];
+    let prefix = vec![(2, marker)].into();
+    with_prefill_image_prefix(Some(&prefix), || {
+        let (key, _) = policy.keyed_tokens(&info, &tokens);
+        assert_eq!(&key[..2], &tokens[..2]);
+        assert_eq!(&key[2..6], &marker);
+        assert_eq!(&key[6..], &tokens[6..]);
+        let decode = SelectWorkerInfo {
+            role: WorkerRole::Decode,
+            ..info.clone()
+        };
+        let (key, _) = policy.keyed_tokens(&decode, &tokens);
+        assert_eq!(key.as_ref(), &tokens);
+    });
+    assert_eq!(policy.keyed_tokens(&info, &tokens).0.as_ref(), &tokens);
 }
 
 /// Neutral tuning: decay and temperature off, no load snapshot — the
@@ -51,12 +80,17 @@ fn overlap_affinity_group(
     );
     CacheAwarePolicy::affinity_score_group(&candidates, tuning.selection_temperature)
 }
+use smg_worker::{
+    identity::basic::WorkerType,
+    runtime::StallReason,
+    test_support::{no_health_check, ready_worker},
+};
+
 use crate::{
     observability::metrics::CACHE_AWARE_MATCH_RATIO_BUCKETS,
-    worker::{
-        runtime::StallReason,
-        test_support::{no_health_check, ready_worker, worker_of},
-        BasicWorkerBuilder, WorkerBlocks, WorkerType,
+    policies::kv_index::index_backend::WorkerBlocks,
+    routers::{
+        common::snapshot::test_support::worker_of, grpc::backend_client::BasicWorkerBuilder,
     },
 };
 
@@ -236,16 +270,18 @@ fn string_tree_totals_sums_tenant_chars() {
     tree.insert_text("", "http://w1:8000");
     assert_eq!(string_tree_totals(&tree), (0, 1));
 
+    // A node counts 1024 beside its chars, for every tenant on it.
     tree.insert_text("hello", "http://w1:8000");
-    assert_eq!(string_tree_totals(&tree), (5, 1));
+    assert_eq!(string_tree_totals(&tree), (5 + 1024, 1));
 
     // A shared path counts its chars for every tenant on it.
     tree.insert_text("hello", "http://w2:8000");
-    assert_eq!(string_tree_totals(&tree), (10, 2));
+    assert_eq!(string_tree_totals(&tree), (10 + 2 * 1024, 2));
 
-    // "help!" shares "hel", adds only "p!" for w1.
+    // "help!" shares "hel", adds only "p!" for w1: both tenants stand on
+    // "hel" and "lo" now, and w1 on "p!".
     tree.insert_text("help!", "http://w1:8000");
-    assert_eq!(string_tree_totals(&tree), (12, 2));
+    assert_eq!(string_tree_totals(&tree), (12 + 5 * 1024, 2));
 }
 
 #[test]
@@ -333,7 +369,7 @@ fn update_expected_wait_loads(
             )
         })
         .collect();
-    TestFeed::attached_to(policy).publish(&loads);
+    TestFeed::attached_to(|rx| policy.set_load_receiver(rx)).publish(&loads);
 }
 
 /// Like [`update_expected_wait_loads`], with each report counting the
@@ -357,7 +393,7 @@ fn update_expected_wait_loads_counting_held(
             (worker.url().to_string(), load)
         })
         .collect();
-    TestFeed::attached_to(policy).publish(&loads);
+    TestFeed::attached_to(|rx| policy.set_load_receiver(rx)).publish(&loads);
 }
 
 /// One selection for `text` through the string path.
@@ -596,7 +632,7 @@ fn a_miss_avoids_the_worker_whose_report_hides_the_requests_the_router_holds() {
     one_queued.loads[0].num_waiting_reqs = 1;
     let mut idle = expected_wait_load(0, 0.1, 100.0);
     idle.loads[0].num_running_reqs = 0;
-    TestFeed::attached_to(&policy).publish(&HashMap::from([
+    TestFeed::attached_to(|rx| policy.set_load_receiver(rx)).publish(&HashMap::from([
         (workers[0].url().to_string(), one_queued),
         (workers[1].url().to_string(), idle),
     ]));
@@ -628,7 +664,7 @@ fn a_request_the_report_already_counts_is_not_priced_again() {
     running.loads[0].num_running_reqs = 3;
     let mut queued = expected_wait_load(3_100, 0.1, 100.0);
     queued.loads[0].num_running_reqs = 0;
-    TestFeed::attached_to(&policy).publish(&HashMap::from([
+    TestFeed::attached_to(|rx| policy.set_load_receiver(rx)).publish(&HashMap::from([
         (workers[0].url().to_string(), running),
         (workers[1].url().to_string(), queued),
     ]));
@@ -640,7 +676,7 @@ fn a_request_the_report_already_counts_is_not_priced_again() {
     // the fixture's one running request (10.24 s each), so it cancels:
     // 40.96 s against `w2`'s 41.24 s.
     let (policy, workers) = initialised_pair();
-    TestFeed::attached_to(&policy).publish(&HashMap::from([
+    TestFeed::attached_to(|rx| policy.set_load_receiver(rx)).publish(&HashMap::from([
         (
             workers[0].url().to_string(),
             expected_wait_load(0, 0.1, 100.0),
@@ -668,7 +704,7 @@ fn a_request_the_report_already_counts_is_not_priced_again() {
 #[test]
 fn a_report_the_snapshot_dropped_is_no_longer_scored() {
     let (policy, workers) = initialised_pair();
-    let feed = TestFeed::attached_to(&policy);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
     feed.publish(&HashMap::from([
         (
             workers[0].url().to_string(),
@@ -703,7 +739,7 @@ fn a_report_the_snapshot_dropped_is_no_longer_scored() {
 #[test]
 fn the_shared_snapshot_is_the_score_source() {
     let (policy, workers) = initialised_pair();
-    let feed = TestFeed::attached_to(&policy);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
     feed.publish(&HashMap::from([
         (
             workers[0].url().to_string(),
@@ -782,7 +818,7 @@ fn cache_aware_worker_removal_prunes_expected_wait_state() {
             (worker.url().to_string(), load)
         })
         .collect();
-    let feed = TestFeed::attached_to(&policy);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
     feed.publish(&loads);
 
     let first = SelectWorkerInfo {
@@ -832,7 +868,7 @@ fn seed_string_tenants(
 ) -> Arc<Tree> {
     policy.init_workers(workers);
     let model_key = normalize_model_key(workers[0].model_id()).to_string();
-    let tree = Arc::clone(policy.string_trees.get(&model_key).unwrap().value());
+    let tree = policy.trees.string_tree(&model_key).unwrap();
     for url in tenant_urls {
         tree.insert_text(text, url);
     }
@@ -849,7 +885,7 @@ fn seed_token_tenants(
 ) -> Arc<TokenTree> {
     policy.init_workers(workers);
     let model_key = normalize_model_key(workers[0].model_id()).to_string();
-    let tree = Arc::clone(policy.token_trees.get(&model_key).unwrap().value());
+    let tree = policy.trees.token_tree(&model_key).unwrap();
     for url in tenant_urls {
         tree.insert_tokens(tokens, url);
     }
@@ -883,7 +919,7 @@ fn prefill_miss_ignores_generation_rate() {
             .map(|url| worker_of(url, WorkerType::Prefill))
             .collect();
         policy.init_workers(&workers);
-        let feed = TestFeed::attached_to(&policy.load_scorer);
+        let feed = TestFeed::attached_to(|rx| policy.load_scorer.set_load_receiver(rx));
         feed.publish(&HashMap::from([
             (
                 workers[0].url().to_string(),
@@ -912,7 +948,7 @@ fn string_tree_miss_uses_expected_wait_and_records_final_worker() {
     assert_only_final_worker_credited(&policy, &workers, 1, 1024);
 
     let model = normalize_model_key(workers[0].model_id());
-    let tree = policy.string_trees.get(model).unwrap();
+    let tree = policy.trees.string_tree(model).unwrap();
     let matched = tree.match_prefix_with_counts(text);
     assert!(matched
         .matched_tenants
@@ -1009,7 +1045,7 @@ fn token_tree_miss_uses_expected_wait_and_records_final_worker() {
     assert_only_final_worker_credited(&policy, &workers, 1, 8);
 
     let model = normalize_model_key(workers[0].model_id());
-    let tree = policy.token_trees.get(model).unwrap();
+    let tree = policy.trees.token_tree(model).unwrap();
     let matched = tree.match_prefix_with_counts(&tokens);
     assert!(matched
         .matched_tenants
@@ -1537,6 +1573,67 @@ fn the_string_tree_prices_a_held_prefix_at_four_characters_a_token() {
 }
 
 #[test]
+fn the_string_tree_prices_multibyte_utf8_prefixes_in_bytes() {
+    // 87,382 CJK chars = 262,146 UTF-8 bytes (~65,536 tokens at 4 bytes/token).
+    // With price=4,096 at 25/7 (mean=16, swing=8, excess=9), a 65,536-token
+    // prefix earns margin=16 > 9 and stays pinned on w1; char-counting would
+    // underprice it at 21,845 tokens (margin=6 < 9) and prematurely spill.
+    // Meanwhile 10,923 CJK chars = 32,769 bytes (~8,192 tokens, margin=2 <= 8)
+    // still spills, matching its 32,768-byte ASCII counterpart.
+    let cfg = CacheAwareConfig {
+        balance_prefix_margin_tokens: 4_096,
+        ..priced_defaults()
+    };
+    for (cjk_chars, expected) in [(87_382usize, 0usize), (10_923, 1)] {
+        let policy = CacheAwarePolicy::with_config(cfg.clone());
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let text = "語".repeat(cjk_chars);
+        seed_string_tenants(&policy, &workers, &text, &["http://w1:8000"]);
+        for _ in 0..25 {
+            workers[0].increment_load();
+        }
+        for _ in 0..7 {
+            workers[1].increment_load();
+        }
+        assert_eq!(
+            route_text(&policy, &workers, &text),
+            Some(expected),
+            "{cjk_chars} CJK chars"
+        );
+    }
+
+    // Mixed-script match ratio: 2,000 cached CJK chars (6,000 UTF-8 bytes)
+    // followed by 2,500 uncached ASCII chars (2,500 bytes) is 70.6% cached
+    // in UTF-8 bytes (> 0.5 threshold), whereas char counting sees 44.4% (< 0.5).
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        cache_threshold: 0.5,
+        ..launcher_defaults()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let prefix = "語".repeat(2_000);
+    seed_string_tenants(&policy, &workers, &prefix, &["http://w1:8000"]);
+    workers[0].increment_load();
+    let mixed = format!("{prefix}{}", "a".repeat(2_500));
+    assert_eq!(route_text(&policy, &workers, &mixed), Some(0));
+
+    // Unpartitioned text with leading marker delimiters (`\u{1}`): the tree
+    // matches the stripped key, so byte sizing must measure the stripped body.
+    // Prefix = 20 ASCII + 2 CJK = 22 chars / 26 UTF-8 bytes; suffix = 24 ASCII
+    // bytes -> 26 / 50 = 52% > 0.50 keeps w1. Sizing the unstripped text (with
+    // 4 leading `\u{1}` bytes) would scan 22 / 54 = 40.7% (< 0.50) and miss w1.
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        cache_threshold: 0.5,
+        ..launcher_defaults()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let stripped_prefix = format!("{}語語", "a".repeat(20));
+    seed_string_tenants(&policy, &workers, &stripped_prefix, &["http://w1:8000"]);
+    workers[0].increment_load();
+    let delimited = format!("\u{1}\u{1}\u{1}\u{1}{stripped_prefix}{}", "b".repeat(24));
+    assert_eq!(route_text(&policy, &workers, &delimited), Some(0));
+}
+
+#[test]
 fn an_event_index_holder_of_a_deep_prefix_keeps_it() {
     // The event-driven path prices the blocks a holder reports: 16,384
     // blocks of 4 tokens on w1 keep a 65,536-token prompt there at 25/7;
@@ -1777,8 +1874,8 @@ fn test_remove_worker_purges_tree_tenants() {
     // Seed both tenants explicitly; worker cleanup is the behavior under
     // test, independent of random tie-breaking in a fully dark fleet.
     let model_key = normalize_model_key(workers[0].model_id()).to_string();
-    let string_tree = Arc::clone(policy.string_trees.get(&model_key).unwrap().value());
-    let token_tree = Arc::clone(policy.token_trees.get(&model_key).unwrap().value());
+    let string_tree = policy.trees.string_tree(&model_key).unwrap();
+    let token_tree = policy.trees.token_tree(&model_key).unwrap();
     string_tree.insert_text("purge me please", workers[0].url());
     string_tree.insert_text("keep me around", workers[1].url());
     let tokens_a: Vec<u32> = (0..32).collect();
@@ -1818,23 +1915,19 @@ fn test_remove_workers_from_model_does_not_mutate_other_models() {
     let tokens: Vec<u32> = (0..32).collect();
 
     for model_id in ["retired-model", "active-model"] {
-        let string_tree = Arc::new(Tree::new());
+        let string_tree = policy.trees.string_tree_or_new(model_id);
         string_tree.insert_text("shared prefix", worker_url);
-        policy
-            .string_trees
-            .insert(model_id.to_string(), string_tree);
 
-        let token_tree = Arc::new(policy.new_token_tree());
+        let token_tree = policy.trees.token_tree_or_new(model_id);
         token_tree.insert_tokens(&tokens, worker_url);
-        policy.token_trees.insert(model_id.to_string(), token_tree);
 
         policy.record_placement(model_id, None, &tokens, &[16], worker_url, Instant::now());
     }
 
     policy.remove_workers_from_model("retired-model", &HashSet::from([worker_url.to_string()]));
 
-    let retired_string = policy.string_trees.get("retired-model").unwrap();
-    let retired_token = policy.token_trees.get("retired-model").unwrap();
+    let retired_string = policy.trees.string_tree("retired-model").unwrap();
+    let retired_token = policy.trees.token_tree("retired-model").unwrap();
     assert!(!retired_string
         .get_tenant_char_count()
         .contains_key(worker_url));
@@ -1846,8 +1939,8 @@ fn test_remove_workers_from_model_does_not_mutate_other_models() {
         .get("retired-model")
         .is_some_and(|placements| placements.is_empty()));
 
-    let active_string = policy.string_trees.get("active-model").unwrap();
-    let active_token = policy.token_trees.get("active-model").unwrap();
+    let active_string = policy.trees.string_tree("active-model").unwrap();
+    let active_token = policy.trees.token_tree("active-model").unwrap();
     assert!(active_string
         .get_tenant_char_count()
         .contains_key(worker_url));
@@ -1985,9 +2078,10 @@ fn a_repaired_path_resolves_until_the_tree_evicts_it() {
     ));
 
     // Both workers hold each path now, so a budget under one copy of the
-    // tokens evicts both from the token tree and one from the string tree.
-    let string_tree = Arc::clone(policy.string_trees.get("model1").unwrap().value());
-    let token_tree = Arc::clone(policy.token_trees.get("model1").unwrap().value());
+    // tokens evicts both from the token tree; it is under the 1024 a node of
+    // the string tree counts too, so that tree keeps neither.
+    let string_tree = policy.trees.string_tree("model1").unwrap();
+    let token_tree = policy.trees.token_tree("model1").unwrap();
     assert_eq!(
         (string_tree.hashed_paths(), token_tree.hashed_paths()),
         (1, 1)
@@ -2000,8 +2094,6 @@ fn a_repaired_path_resolves_until_the_tree_evicts_it() {
         kv_index::hash_token_path(&tokens),
         "http://w3",
     ));
-    assert_eq!(string_tree.hashed_paths(), 1);
-    policy.evict_cache(text.len() - 1);
     assert_eq!(string_tree.hashed_paths(), 0);
     assert!(!policy.apply_known_remote_insert(
         "model1",
@@ -2073,10 +2165,12 @@ fn a_peer_delta_attaches_the_worker_along_the_whole_request() {
         kv_index::hash_node_path(&second),
         "http://remote",
     ));
-    let tree = Arc::clone(policy.string_trees.get(model).unwrap().value());
+    let tree = policy.trees.string_tree(model).unwrap();
+    // Two nodes (the first turn and what the second adds): 1024 each beside
+    // their characters.
     assert_eq!(
         tree.tenant_char_size(&Arc::<str>::from("http://remote")),
-        second.chars().count()
+        second.chars().count() + 2 * 1024
     );
 }
 
@@ -2103,7 +2197,7 @@ fn a_peer_delta_for_a_recent_request_resolves_after_eviction() {
     };
 
     let older = converse("first");
-    let tree = Arc::clone(policy.string_trees.get(model).unwrap().value());
+    let tree = policy.trees.string_tree(model).unwrap();
     let one_conversation = tree.total_char_size();
     let newer = converse("second");
     policy.evict_cache(one_conversation * 3 / 2);
@@ -2138,8 +2232,8 @@ fn every_turn_of_a_conversation_resolves_while_the_tree_keeps_it() {
             kv_index::hash_token_path(&tokens),
         ));
     }
-    let string_tree = Arc::clone(policy.string_trees.get(model).unwrap().value());
-    let token_tree = Arc::clone(policy.token_trees.get(model).unwrap().value());
+    let string_tree = policy.trees.string_tree(model).unwrap();
+    let token_tree = policy.trees.token_tree(model).unwrap();
     assert_eq!(
         (string_tree.hashed_paths(), token_tree.hashed_paths()),
         (5, 5)
@@ -2181,8 +2275,8 @@ fn nothing_is_hashed_without_the_mesh() {
     let tokens: Vec<u32> = (0..32).collect();
     route_text(&policy, &workers, text).unwrap();
     route_tokens(&policy, &workers, &tokens);
-    assert_eq!(policy.string_trees.get(model).unwrap().hashed_paths(), 0);
-    assert_eq!(policy.token_trees.get(model).unwrap().hashed_paths(), 0);
+    assert_eq!(policy.trees.string_tree(model).unwrap().hashed_paths(), 0);
+    assert_eq!(policy.trees.token_tree(model).unwrap().hashed_paths(), 0);
     assert!(!policy.apply_known_remote_insert(
         model,
         TreeKind::String,
@@ -2212,10 +2306,10 @@ fn a_token_prompt_under_one_page_is_not_hashed() {
     let model = normalize_model_key(workers[0].model_id());
     let short: Vec<u32> = (0..15).collect();
     route_tokens(&policy, &workers, &short);
-    assert_eq!(policy.token_trees.get(model).unwrap().hashed_paths(), 0);
+    assert_eq!(policy.trees.token_tree(model).unwrap().hashed_paths(), 0);
     let page: Vec<u32> = (0..16).collect();
     route_tokens(&policy, &workers, &page);
-    assert_eq!(policy.token_trees.get(model).unwrap().hashed_paths(), 1);
+    assert_eq!(policy.trees.token_tree(model).unwrap().hashed_paths(), 1);
 }
 
 #[test]
@@ -2237,7 +2331,7 @@ fn a_routed_tailed_prompt_and_a_repair_page_name_the_node_by_its_aligned_hash() 
     let model = normalize_model_key(workers[0].model_id());
     let tailed: Vec<u32> = (0..17).collect();
     route_tokens(&policy, &workers, &tailed);
-    assert_eq!(policy.token_trees.get(model).unwrap().hashed_paths(), 1);
+    assert_eq!(policy.trees.token_tree(model).unwrap().hashed_paths(), 1);
 
     let aligned: Vec<u32> = (0..16).collect();
     let never_routed: Vec<u32> = (100..116).collect();
@@ -2281,7 +2375,7 @@ fn a_routed_tailed_prompt_and_a_repair_page_name_the_node_by_its_aligned_hash() 
         resolves(&never_routed),
         "a repaired path the gateway never routed answers to its hash"
     );
-    assert_eq!(policy.token_trees.get(model).unwrap().hashed_paths(), 2);
+    assert_eq!(policy.trees.token_tree(model).unwrap().hashed_paths(), 2);
 }
 
 #[test]
@@ -2320,7 +2414,7 @@ fn peers_resolve_every_tail_of_a_shared_prefix() {
     for prompt in &prompts {
         route_tokens(&a, &workers, prompt);
     }
-    assert_eq!(a.token_trees.get(model).unwrap().hashed_paths(), 1);
+    assert_eq!(a.trees.token_tree(model).unwrap().hashed_paths(), 1);
     route_tokens(&b, &workers, &prompts[0]);
     let resolved = prompts
         .iter()
@@ -2360,7 +2454,7 @@ fn peers_resolve_every_tail_of_a_shared_prefix() {
         })
         .count();
     assert_eq!(resolved_after, prompts.len());
-    assert_eq!(b.token_trees.get(model).unwrap().hashed_paths(), 1);
+    assert_eq!(b.trees.token_tree(model).unwrap().hashed_paths(), 1);
 }
 
 #[test]
@@ -3183,7 +3277,16 @@ fn fleet_with_holders_of(holders: usize, blocks: usize) -> HolderFleet {
 /// A fleet of `workers`, eight of them; the first `holders` hold `blocks`
 /// blocks each of their own sequence, the rest nothing.
 fn fleet_of(workers: Vec<Arc<dyn Worker>>, holders: usize, blocks: usize) -> HolderFleet {
-    let policy = CacheAwarePolicy::with_config(test_config());
+    fleet_with_config(workers, holders, blocks, test_config())
+}
+
+fn fleet_with_config(
+    workers: Vec<Arc<dyn Worker>>,
+    holders: usize,
+    blocks: usize,
+    config: CacheAwareConfig,
+) -> HolderFleet {
+    let policy = CacheAwarePolicy::with_config(config);
     policy.init_workers(&workers);
     update_expected_wait_loads(&policy, &workers, &[0, 0, 0, 0, 0, 0, 0, 0]);
     let indexer = Arc::new(KvIndex::chain());
@@ -3210,6 +3313,70 @@ fn fleet_of(workers: Vec<Arc<dyn Worker>>, holders: usize, blocks: usize) -> Hol
         indexer,
         heads: prefixes,
     }
+}
+
+const MAXIMAL_DIVERSION_PERIOD_CHILD: &str = "SMG_TEST_MAXIMAL_CACHE_AWARE_DIVERSION_PERIOD";
+
+/// Liveness budgets are first-set-wins process globals, so a child contains this test's value.
+/// The child's output is captured: its lines stay out of this run's own, and a failure shows them.
+#[test]
+fn a_maximal_cache_aware_diversion_period_does_not_overflow() {
+    if std::env::var_os(MAXIMAL_DIVERSION_PERIOD_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "policies::cache_aware::tests::a_maximal_cache_aware_diversion_period_does_not_overflow",
+            ])
+            .env(MAXIMAL_DIVERSION_PERIOD_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "isolated regression test failed: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // A name that matches no test also exits with success: the child
+        // must have run this one case.
+        assert!(
+            stdout.contains("test result: ok. 1 passed;"),
+            "the isolated child ran no test:\n{stdout}"
+        );
+        return;
+    }
+
+    let mut budgets = liveness::budgets();
+    budgets.warmup_divert_every = (1_u64 << 63) + 1;
+    liveness::configure_from(budgets);
+    assert_eq!(liveness::warmup().divert_every, (1_u64 << 63) + 1);
+
+    let urls: Vec<String> = (0..8).map(|i| format!("http://w{i}:8000")).collect();
+    let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let fleet = fleet_with_config(
+        make_workers(&refs),
+        7,
+        1_100,
+        CacheAwareConfig {
+            cache_threshold: 0.25,
+            ..test_config()
+        },
+    );
+    let mut shallow = fleet.heads[0][..32].to_vec();
+    shallow.extend(90_000_000..90_000_048);
+    for _ in 0..2 {
+        assert_eq!(route_tokens(&fleet.policy, &fleet.workers, &shallow), 0);
+    }
+    fleet.policy.divert_hits.store(u64::MAX, Ordering::Relaxed);
+    assert_eq!(route_tokens(&fleet.policy, &fleet.workers, &shallow), 0);
+}
+
+#[test]
+fn a_maximal_cache_aware_diversion_period_does_not_overflow_filter_guard() {
+    assert!(
+        std::env::var_os(MAXIMAL_DIVERSION_PERIOD_CHILD).is_none(),
+        "the isolated child also ran a sibling test"
+    );
 }
 
 #[test]
@@ -3658,8 +3825,9 @@ async fn no_row_of_the_cache_trace_carries_a_registered_address_whole() {
 /// decision, the event-driven decision, the warm-up slice and diversion, and
 /// both hash decisions. Each names its worker masked.
 #[test]
-#[traced_test]
 fn no_debug_line_of_a_decision_carries_a_registered_address_whole() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     // What tells each line among the test's lines.
     const LINES: [(&str, &[&str]); 8] = [
         (
@@ -3760,7 +3928,7 @@ fn no_debug_line_of_a_decision_carries_a_registered_address_whole() {
     let novel: Vec<u32> = (100..116).collect();
     route_tokens(&policy, &workers, &novel);
 
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let written = |told_by: &[&str]| -> Vec<&str> {
             lines
                 .iter()
@@ -3840,7 +4008,7 @@ fn event_decay_keeps_strict_affinity_ahead_of_expected_wait() {
             expected_wait_load(8, 0.0, 1_000.0),
         ),
     ]);
-    TestFeed::attached_to(&policy).publish(&overlap_loads);
+    TestFeed::attached_to(|rx| policy.set_load_receiver(rx)).publish(&overlap_loads);
 
     let monitor = Arc::new(KvEventMonitor::new());
     monitor.indexers.insert("unknown".to_string(), indexer);
@@ -4130,7 +4298,7 @@ fn gated_pair(config: CacheAwareConfig) -> (CacheAwarePolicy, Vec<Arc<dyn Worker
     let policy = CacheAwarePolicy::with_config(gate_at_mean(config));
     let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
     policy.init_workers(&workers);
-    TestFeed::attached_to(&policy).publish(&skewed_rate_loads(&workers));
+    TestFeed::attached_to(|rx| policy.set_load_receiver(rx)).publish(&skewed_rate_loads(&workers));
     (policy, workers)
 }
 
@@ -4217,7 +4385,7 @@ fn idle_rate_residual_does_not_herd_misses() {
         }],
         ..Default::default()
     };
-    TestFeed::attached_to(&policy).publish(&HashMap::from([
+    TestFeed::attached_to(|rx| policy.set_load_receiver(rx)).publish(&HashMap::from([
         (workers[0].url().to_string(), idle(0.36)),
         (workers[1].url().to_string(), idle(0.0)),
     ]));
@@ -4380,15 +4548,15 @@ fn hash_mode_never_touches_trees() {
     let policy = CacheAwarePolicy::with_config(hash_config(&[16]));
     let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
     policy.init_workers(&workers);
-    assert!(policy.string_trees.is_empty());
-    assert!(policy.token_trees.is_empty());
+    assert_eq!(policy.trees.string_tree_count(), 0);
+    assert_eq!(policy.trees.token_tree_count(), 0);
 
     let tokens: Vec<u32> = (0..32).collect();
     route_tokens(&policy, &workers, &tokens);
     route_text(&policy, &workers, "a text prompt long enough to insert").unwrap();
 
-    assert!(policy.string_trees.is_empty());
-    assert!(policy.token_trees.is_empty());
+    assert_eq!(policy.trees.string_tree_count(), 0);
+    assert_eq!(policy.trees.token_tree_count(), 0);
     assert!(!policy.placement_index.is_empty());
 }
 
@@ -4480,7 +4648,7 @@ fn hash_mode_untokenized_text_stays_dark_fleet_expected_wait() {
         assert_eq!(policy.select_worker(&workers, &info), Some(1));
     }
     assert!(policy.placement_index.is_empty());
-    assert!(policy.string_trees.is_empty());
+    assert_eq!(policy.trees.string_tree_count(), 0);
 }
 
 #[test]
@@ -4686,6 +4854,37 @@ fn sweep_placement_index_drops_expired_and_empty_keys() {
         .is_some());
 }
 
+/// The sweep tells each model's gauge, `smg_cache_placement_entries`, the
+/// keys the model's map keeps, and returns their sum across models.
+#[test]
+fn the_sweep_sets_each_models_placement_gauge() {
+    use crate::observability::metrics::test_support::render_with_recorder;
+
+    let policy = CacheAwarePolicy::with_config(hash_config(&[16]));
+    let one: Vec<u32> = (0..16).collect();
+    let other: Vec<u32> = (500..516).collect();
+    let t0 = Instant::now();
+    for tokens in [&one, &other] {
+        policy.record_placement("m", None, tokens, &[16], "http://w1:8000", t0);
+    }
+    policy.record_placement("n", None, &one, &[16], "http://w1:8000", t0);
+    let ttl = Duration::from_secs(180);
+    let rendered = render_with_recorder(|| {
+        let live = CacheAwarePolicy::sweep_placement_index(&policy.placement_index, ttl, t0);
+        assert_eq!(live, 3);
+    });
+    // One line a model: each is found by its own label.
+    for (model, keys) in [("m", "2"), ("n", "1")] {
+        let label = format!("model=\"{model}\"");
+        let told = rendered.lines().any(|line| {
+            line.starts_with("smg_cache_placement_entries{")
+                && line.contains(&label)
+                && line.ends_with(&format!(" {keys}"))
+        });
+        assert!(told, "no line of {label} at {keys}:\n{rendered}");
+    }
+}
+
 #[test]
 fn live_holder_resolution_skips_dead_holders_and_unknown_keys() {
     let policy = CacheAwarePolicy::with_config(hash_config(&[16]));
@@ -4712,6 +4911,23 @@ fn live_holder_resolution_skips_dead_holders_and_unknown_keys() {
     assert_eq!(
         policy.live_holder_candidates(&url_to_idx, "m", (32, 7), now),
         Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn live_holder_resolution_names_every_healthy_row_of_a_shared_url() {
+    let policy = CacheAwarePolicy::with_config(hash_config(&[16]));
+    let workers = make_workers(&["http://w1:8000", "http://w1:8000", "http://w2:8000"]);
+    let tokens: Vec<u32> = (0..16).collect();
+    let now = Instant::now();
+    let key = (16usize, hash_token_head(None, &tokens[..16]));
+    policy.record_placement("m", None, &tokens, &[16], "http://w1:8000", now);
+
+    // Two healthy rows share the one live holder's URL: both are candidates.
+    let url_to_idx = CacheAwarePolicy::healthy_url_index(&workers, &[0, 1, 2]);
+    assert_eq!(
+        policy.live_holder_candidates(&url_to_idx, "m", key, now),
+        vec![0, 1]
     );
 }
 
@@ -4862,7 +5078,7 @@ fn a_request_is_keyed_once_for_both_trees_and_the_marker_length_is_what_a_match_
     // What the token tree reads back for the namespaced key is the
     // prompt plus the marker: the match count minus the marker length
     // is the prompt's own match, and the plain key sees none of it.
-    let tree = policy.new_token_tree();
+    let tree = policy.trees.token_tree_or_new("keyed-once");
     tree.insert_tokens(&keyed, "http://w1:8000");
     let hit = tree.match_and_insert(&keyed, "http://w1:8000");
     assert_eq!(hit.matched_token_count - marker_len, prompt.len());
@@ -4937,7 +5153,7 @@ fn imbalance_fallback_inserts_under_the_cache_namespace() {
         .select_worker_fallback(&workers, &info, &[0, 1], model_id)
         .unwrap();
 
-    let tree = policy.token_trees.get(model_id).unwrap().value().clone();
+    let tree = policy.trees.token_tree(model_id).unwrap();
     // The unpartitioned prompt cannot see the namespaced insert...
     assert!(tree.prefix_match_legacy(&prompt).0.is_empty());
     // ...while the namespaced key matches in full.
@@ -5232,6 +5448,23 @@ fn accounting_books_the_dispatch_until_completion() {
     assert_eq!(accounting.pending_prefill_tokens("http://w1:8000"), 0);
 }
 
+/// The policy acts on a request's end only while it books dispatches. With
+/// no accounting, the default, its hook does nothing and it says so, which
+/// lets a registry report a request's end to no policy.
+#[test]
+fn the_policy_hears_a_request_end_only_while_it_books() {
+    assert_eq!(CacheAwareConfig::default().selection_accounting_ttl_ms, 0);
+    let quiet = CacheAwarePolicy::with_config(test_config());
+    assert!(quiet.accounting.is_none());
+    assert!(!quiet.hears_request_complete());
+
+    let booking = CacheAwarePolicy::with_config(CacheAwareConfig {
+        selection_accounting_ttl_ms: 60_000,
+        ..test_config()
+    });
+    assert!(booking.hears_request_complete());
+}
+
 #[test]
 fn reconciliation_releases_bookings_whose_completion_never_arrived() {
     let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
@@ -5403,6 +5636,129 @@ fn a_large_pool_miss_spreads_over_the_pool() {
         "200 misses reached {} workers; a fresh sample per decision reaches the pool",
         picked.len()
     );
+}
+
+/// `count` workers of one model behind a policy whose model has no event
+/// index: the token tree places, and it holds `tokens` for the worker at
+/// `holder`.
+fn large_pool_on_the_tree(
+    count: usize,
+    holder: usize,
+    tokens: &[u32],
+) -> (CacheAwarePolicy, Vec<Arc<dyn Worker>>) {
+    let urls: Vec<String> = (0..count).map(|i| format!("http://w{i}:8000")).collect();
+    let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let workers = make_workers(&refs);
+    let policy = CacheAwarePolicy::with_config(test_config());
+    seed_token_tenants(&policy, &workers, tokens, &[refs[holder]]);
+    policy.set_kv_event_monitor(Some(Arc::new(KvEventMonitor::new())));
+    (policy, workers)
+}
+
+/// A pool of one model above the sample's reach decides what the scan
+/// decides, at 33 workers and at 200. With an event index the sampled
+/// decision places the holder the index names; without one the scan decides
+/// (the tree's holder), and the sampled decision hands the request over
+/// before it draws a worker.
+#[test]
+fn a_large_pool_of_one_model_decides_as_the_scan_with_and_without_an_event_index() {
+    let prompt: Vec<u32> = (1..=8).collect();
+    for count in [2 * FLEET_SAMPLE + 1, 200] {
+        let holder = count - 3;
+        let (policy, workers) = large_pool(
+            count,
+            holder,
+            &[&[1, 2, 3, 4], &[5, 6, 7, 8]],
+            test_config(),
+        );
+        for _ in 0..8 {
+            let info = tokens_info(&prompt);
+            assert!(
+                matches!(
+                    policy.select_worker_sampled(&workers, &info),
+                    Sampled::Decided(Some(idx)) if idx == holder
+                ),
+                "{count} workers with an index: the sample decides"
+            );
+            assert_eq!(policy.select_worker(&workers, &info), Some(holder));
+            assert_eq!(policy.select_worker_scanned(&workers, &info), Some(holder));
+        }
+
+        let (policy, workers) = large_pool_on_the_tree(count, holder, &prompt);
+        for _ in 0..8 {
+            let info = tokens_info(&prompt);
+            assert!(
+                matches!(policy.select_worker_sampled(&workers, &info), Sampled::Scan),
+                "{count} workers without an index: the scan decides"
+            );
+            assert_eq!(policy.select_worker(&workers, &info), Some(holder));
+            assert_eq!(policy.select_worker_scanned(&workers, &info), Some(holder));
+        }
+    }
+}
+
+/// A pool whose workers name different models is the scan's when its first
+/// worker's model has no event index, whatever index the other workers'
+/// model has and whichever workers a sample would draw: no sample is drawn
+/// for it.
+#[test]
+fn a_mixed_pool_whose_first_worker_has_no_event_index_is_the_scans() {
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{identity::basic::WorkerType, test_support::no_health_check};
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let (policy, mut workers) = large_pool(40, 37, &[&[1, 2, 3, 4], &[5, 6, 7, 8]], test_config());
+    workers[0] = Arc::new(
+        BasicWorkerBuilder::new("http://plain:8000")
+            .model(ModelCard::new("plain"))
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build(),
+    );
+    policy.init_workers(&workers);
+    let prompt: Vec<u32> = (1..=8).collect();
+    for _ in 0..8 {
+        assert!(matches!(
+            policy.select_worker_sampled(&workers, &tokens_info(&prompt)),
+            Sampled::Scan
+        ));
+    }
+}
+
+/// The lookup after the draw still decides one pool: its first worker names
+/// a model with an event index and is never drawn, and every worker a sample
+/// can draw names a model without one. The sample's first worker names the
+/// index the decision reads, there is none, and the scan decides.
+#[test]
+fn a_mixed_pool_whose_sampled_workers_have_no_event_index_is_the_scans() {
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{identity::basic::WorkerType, test_support::no_health_check};
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let (policy, mut workers) = large_pool(40, 37, &[&[1, 2, 3, 4], &[5, 6, 7, 8]], test_config());
+    workers[0].set_status(WorkerStatus::NotReady);
+    for (i, worker) in workers.iter_mut().enumerate().skip(1) {
+        *worker = Arc::new(
+            BasicWorkerBuilder::new(format!("http://plain{i}:8000").as_str())
+                .model(ModelCard::new("plain"))
+                .worker_type(WorkerType::Regular)
+                .health_config(no_health_check())
+                .build(),
+        );
+    }
+    policy.init_workers(&workers);
+    let prompt: Vec<u32> = (1..=8).collect();
+    let info = tokens_info(&prompt);
+    assert!(!info.admits(workers[0].routing_state()));
+    assert!(info.admits(workers[1].routing_state()));
+    for _ in 0..8 {
+        assert!(matches!(
+            policy.select_worker_sampled(&workers, &info),
+            Sampled::Scan
+        ));
+    }
 }
 
 #[test]
@@ -6051,6 +6407,244 @@ fn a_stale_table_is_rebuilt_by_one_decision_while_the_others_read_it() {
     assert_eq!(policy.named_tables.load().len(), 1);
 }
 
+/// Three workers over one index for the tests of an id that changes hands:
+/// worker 0 holds `prompt` under the id `first`, worker 1 is interned and
+/// holds nothing, worker 2 is not interned yet. `request` opens with the
+/// prompt.
+struct IdHandOver {
+    policy: CacheAwarePolicy,
+    workers: Vec<Arc<dyn Worker>>,
+    indexer: Arc<KvIndex>,
+    prompt: Vec<u32>,
+    request: Vec<u32>,
+    first: u32,
+}
+
+impl IdHandOver {
+    /// The case, and what worker 0's stream holds in the index.
+    fn new() -> (Self, WorkerBlocks) {
+        let workers = make_workers(&["http://w0:8000", "http://w1:8000", "http://w2:8000"]);
+        let policy = CacheAwarePolicy::with_config(test_config());
+        policy.init_workers(&workers);
+        update_expected_wait_loads(&policy, &workers, &[0, 0, 0]);
+        let indexer = Arc::new(KvIndex::chain());
+        let first = indexer.intern_worker(workers[0].url()).unwrap();
+        indexer.intern_worker(workers[1].url()).unwrap();
+        let prompt: Vec<u32> = (0..4_400u32).map(|i| 100_000 + i).collect();
+        let held = Self::store(&indexer, first, &prompt, 1_000_000);
+        let monitor = Arc::new(KvEventMonitor::new());
+        monitor
+            .indexers
+            .insert("unknown".to_string(), Arc::clone(&indexer));
+        policy.set_kv_event_monitor(Some(monitor));
+        let mut request: Vec<u32> = prompt[..240].to_vec();
+        request.extend(90_000..90_016);
+        let case = Self {
+            policy,
+            workers,
+            indexer,
+            prompt,
+            request,
+            first,
+        };
+        (case, held)
+    }
+
+    /// The prompt's blocks stored for index worker `id`.
+    fn store(indexer: &KvIndex, id: u32, prompt: &[u32], seq_base: u64) -> WorkerBlocks {
+        let blocks: Vec<StoredBlock> = prompt
+            .chunks(4)
+            .enumerate()
+            .map(|(i, chunk)| StoredBlock {
+                seq_hash: SequenceHash(seq_base + i as u64),
+                content_hash: compute_content_hash(chunk),
+            })
+            .collect();
+        let mut held = WorkerBlocks::default();
+        indexer.apply_stored(id, &blocks, None, &mut held).unwrap();
+        held
+    }
+
+    /// Worker 0's stream ends, and worker 2 is interned and stores the
+    /// prompt: the id it was handed.
+    fn hand_on(&self, held: WorkerBlocks) -> u32 {
+        self.indexer.remove_worker(self.first, held);
+        let second = self.indexer.intern_worker(self.workers[2].url()).unwrap();
+        Self::store(&self.indexer, second, &self.prompt, 2_000_000);
+        second
+    }
+}
+
+/// A decision inside the rows' period reads them again once the index
+/// handed a removed worker's id to another: the prompt the new worker holds
+/// under the id goes to that worker, not to the id's former one.
+#[test]
+fn an_id_handed_on_inside_the_rows_period_names_its_new_worker() {
+    let (case, held) = IdHandOver::new();
+    // The first decision reads the rows while worker 0 holds the prompt.
+    let before = route_tokens(&case.policy, &case.workers, &case.request);
+    let second = case.hand_on(held);
+    assert_eq!(case.first, second, "the id changed hands");
+    let inside = route_tokens(&case.policy, &case.workers, &case.request);
+    assert_eq!((before, inside), (0, 2));
+}
+
+/// A decision that reads the standing rows while another reads them again
+/// maps no lookup through them once an id was handed on: the id's former
+/// worker is not named a holder of its new worker's blocks.
+#[test]
+fn a_lookup_behind_a_handed_on_id_names_nobody_through_the_standing_rows() {
+    let (case, held) = IdHandOver::new();
+    let hashes = compute_request_content_hashes(&case.request, 4);
+    let holders = |table: &PoolTable<'_>| -> Vec<usize> {
+        CacheAwarePolicy::overlap_holders(
+            &case.workers,
+            &hashes,
+            table,
+            &case.indexer,
+            4,
+            Gather::All { cap: None },
+            &SelectWorkerInfo::default(),
+        )
+        .iter()
+        .map(|candidate| candidate.idx)
+        .collect()
+    };
+    // The rows read while worker 0 holds the id.
+    let table = case
+        .policy
+        .pool_table(&case.workers, None, &case.indexer, liveness::now_ms());
+    assert_eq!(holders(&table), [0]);
+    let second = case.hand_on(held);
+    assert_eq!(case.first, second, "the id changed hands");
+    assert!(
+        holders(&table).is_empty(),
+        "the standing rows name no holder by an id that changed hands"
+    );
+}
+
+/// Three workers over one index for the warm-up's reads through standing
+/// rows: workers 0 and 1 hold a fleet-sized cache each, worker 2 a thin one
+/// under the id `third`.
+struct ThinThird {
+    policy: CacheAwarePolicy,
+    workers: Vec<Arc<dyn Worker>>,
+    indexer: Arc<KvIndex>,
+    third: u32,
+}
+
+impl ThinThird {
+    /// The fleet's level, in blocks.
+    const LEVEL: u32 = 1_100;
+    /// Worker 2's cache, in blocks.
+    const THIN: u32 = 100;
+
+    /// The case, and what worker 2's stream holds in the index.
+    fn new() -> (Self, WorkerBlocks) {
+        let workers = make_workers(&["http://w0:8000", "http://w1:8000", "http://w2:8000"]);
+        let policy = CacheAwarePolicy::with_config(test_config());
+        policy.init_workers(&workers);
+        update_expected_wait_loads(&policy, &workers, &[0, 0, 0]);
+        let indexer = Arc::new(KvIndex::chain());
+        let ids: Vec<u32> = workers
+            .iter()
+            .map(|worker| indexer.intern_worker(worker.url()).unwrap())
+            .collect();
+        Self::fill(&indexer, ids[0], Self::LEVEL, 100_000);
+        Self::fill(&indexer, ids[1], Self::LEVEL, 200_000);
+        let held = Self::fill(&indexer, ids[2], Self::THIN, 300_000);
+        let case = Self {
+            policy,
+            workers,
+            indexer,
+            third: ids[2],
+        };
+        (case, held)
+    }
+
+    /// `blocks` blocks of four tokens from `base` on, stored for index
+    /// worker `id`.
+    fn fill(indexer: &KvIndex, id: u32, blocks: u32, base: u32) -> WorkerBlocks {
+        let tokens: Vec<u32> = (base..base + 4 * blocks).collect();
+        IdHandOver::store(indexer, id, &tokens, u64::from(base) * 10)
+    }
+
+    /// Worker 2's stream ends, and a worker outside the list is interned:
+    /// the id it is handed, and it stores nothing.
+    fn hand_on(&self, held: WorkerBlocks) {
+        self.indexer.remove_worker(self.third, held);
+        let taker = self.indexer.intern_worker("http://w9:8000").unwrap();
+        assert_eq!(taker, self.third, "the id changed hands");
+    }
+}
+
+/// The warm-up slice through rows that stand while another decision reads
+/// them again books no block count under an id that changed hands: the thin
+/// worker's growth baseline stays the count of its own blocks, and the
+/// standing rows slice nothing.
+#[test]
+fn the_slice_through_standing_rows_books_no_count_of_a_handed_on_id() {
+    let (case, held) = ThinThird::new();
+    let thin = ThinThird::THIN as usize;
+    // The rows read while worker 2 holds its id: its baseline is its count.
+    let table = case
+        .policy
+        .pool_table(&case.workers, None, &case.indexer, liveness::now_ms());
+    let grown_before = case.workers[2].warmup_growth(thin);
+    case.hand_on(held);
+    let slice = case.policy.warmup_slice(
+        &case.workers,
+        &table,
+        &case.indexer,
+        &SelectWorkerInfo::default(),
+        0.0,
+    );
+    let grown_behind = case.workers[2].warmup_growth(thin);
+    assert_eq!(
+        (grown_before, grown_behind),
+        (0, 0),
+        "worker 2's baseline stays the count of its own blocks"
+    );
+    assert_eq!(
+        slice, None,
+        "the standing rows slice nothing by an id that changed hands"
+    );
+}
+
+/// The hit diversion through standing rows reads no block count under an id
+/// that changed hands: a worker that came back under another id with a
+/// fleet-sized cache is not read thin by the count of the empty worker that
+/// took its old id.
+#[test]
+fn the_diversion_through_standing_rows_reads_no_count_of_a_handed_on_id() {
+    let (case, held) = ThinThird::new();
+    // The rows read while worker 2 is thin under its id.
+    let table = case
+        .policy
+        .pool_table(&case.workers, None, &case.indexer, liveness::now_ms());
+    case.hand_on(held);
+    let again = case.indexer.intern_worker(case.workers[2].url()).unwrap();
+    assert_ne!(again, case.third, "worker 2 came back under another id");
+    ThinThird::fill(&case.indexer, again, ThinThird::LEVEL, 900_000);
+    // Every hit up to the one a diversion is due at.
+    let diverted: Vec<usize> = (0..liveness::warmup().divert_every)
+        .filter_map(|_| {
+            case.policy.warmup_divert(
+                &case.workers,
+                &table,
+                &case.indexer,
+                &SelectWorkerInfo::default(),
+                &[],
+                0.0,
+            )
+        })
+        .collect();
+    assert!(
+        diverted.is_empty(),
+        "the standing rows divert no hit by an id that changed hands: {diverted:?}"
+    );
+}
+
 /// `count` workers that all hold the shared block `[1, 2, 3, 4]` (a chat
 /// template's head), the one at `deep` also `[5, 6, 7, 8]`.
 fn shared_prefix_pool(
@@ -6167,7 +6761,7 @@ fn prefill_miss_uses_input_capacity_without_generation_rate_bias() {
             let mut more_work = expected_wait_load(4_000, 0.0, 2_000.0);
             less_work.loads[0].prefill_throughput = less_rate;
             more_work.loads[0].prefill_throughput = more_rate;
-            let feed = TestFeed::attached_to(&policy.load_scorer);
+            let feed = TestFeed::attached_to(|rx| policy.load_scorer.set_load_receiver(rx));
             feed.publish(&HashMap::from([
                 (workers[0].url().to_string(), less_work),
                 (workers[1].url().to_string(), more_work),

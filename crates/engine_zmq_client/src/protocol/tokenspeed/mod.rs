@@ -44,7 +44,10 @@ use crate::{
             output::{
                 decode_wire_output, SlimOutputLayout, TokenSpeedOutput, TokenSpeedWireOutput,
             },
-            request::{TokenSpeedRequestType, TokenizedGenerateReqInput},
+            request::{
+                supports_cache_session_id, TokenSpeedRequestType, TokenizedGenerateReqInput,
+                TOKENIZED_GENERATE_REQ_INPUT_TAG,
+            },
         },
         EngineBatch, EngineLoad, EngineProtocol, UtilityReply,
     },
@@ -62,6 +65,17 @@ pub fn wire_carries_control_calls(layouts: &BTreeMap<String, Vec<String>>) -> bo
 /// The TokenSpeed engine protocol: drives [`TokenizedGenerateReqInput`] over
 /// the shared ZMQ transport and decodes [`BatchTokenIDOutSlim`](output::BatchTokenIDOutSlim) back.
 pub struct TokenSpeedProtocol;
+
+impl TokenSpeedProtocol {
+    /// Whether this engine declares the request fields needed to send a cache
+    /// retention identity. Each intervening field must have its expected slot.
+    pub fn supports_cache_session_id(ready: &EngineCoreReadyResponse) -> bool {
+        ready
+            .positional_layouts
+            .get(TOKENIZED_GENERATE_REQ_INPUT_TAG)
+            .is_some_and(|fields| supports_cache_session_id(fields))
+    }
+}
 
 impl EngineProtocol for TokenSpeedProtocol {
     type Request = TokenizedGenerateReqInput;
@@ -209,6 +223,8 @@ impl EngineProtocol for TokenSpeedProtocol {
             num_running: batch.num_running,
             num_waiting: batch.num_waiting,
             kv_cache_usage: batch.kv_active_pages as f64 / batch.kv_total_pages as f64,
+            num_resident_tokens: batch.num_resident_tokens,
+            num_waiting_uncached_tokens: batch.num_waiting_uncached_tokens,
         });
         let outputs = batch.into_outputs()?;
         // TokenSpeed has no out-of-band finish channel: every finish is carried
@@ -391,6 +407,20 @@ mod tests {
         assert_eq!(payload, encode_msgpack(&text).unwrap());
     }
 
+    #[test]
+    fn tagged_media_keeps_its_prefix_and_auxiliary_frames() {
+        let request = media_request();
+        let (original, aux) =
+            TokenSpeedProtocol::encode_add(&request, &Default::default()).unwrap();
+        let (tagged, tagged_aux) = request.encode_for_session("owner").unwrap();
+        assert_eq!(aux, tagged_aux);
+        let original = decode_value(&original).unwrap();
+        let tagged = decode_value(&tagged).unwrap();
+        let fields = tagged.as_array().unwrap();
+        assert_eq!(&fields[..23], original.as_array().unwrap());
+        assert_eq!(fields[23..], [Value::Nil, Value::Nil, Value::from("owner")]);
+    }
+
     /// A payload that already addresses auxiliary frames (a caller's own
     /// split) is sent as it is: a second extraction would rebase its indices.
     #[test]
@@ -481,6 +511,7 @@ mod tests {
                 num_running: 2,
                 num_waiting: 5,
                 kv_cache_usage: 0.25,
+                ..EngineLoad::default()
             })
         );
     }

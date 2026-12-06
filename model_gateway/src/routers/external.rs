@@ -22,9 +22,10 @@ use smg_external_router::{
     worker::{ExternalWorker, LoadHold, SelectWorkerRequest, WorkerSource, WorkerStats},
     ExternalContext, ExternalRouter, ExternalRouterSpec, RetryConfig,
 };
+use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 
 use super::{
-    common::worker_selection::WorkerSelector,
+    common::{placement::Placed, worker_selection::WorkerSelector},
     grpc::utils::{error_reason_for_response, error_type_for_response, route_to_endpoint},
     http::tenant_rate_limit::{self, TenantCharge},
     RouterTrait,
@@ -34,7 +35,7 @@ use crate::{
     middleware::TenantRequestMeta,
     observability::metrics::{bool_to_static_str, metrics_labels, Metrics},
     rate_limit::RateLimitManager,
-    worker::{RuntimeType, Worker, WorkerLoadGuard, WorkerRegistry},
+    routers::common::snapshot::WorkerRegistry,
 };
 
 /// A gateway worker as an external router sees it.
@@ -43,6 +44,18 @@ pub struct GatewayWorker(Arc<dyn Worker>);
 impl GatewayWorker {
     pub fn handle(worker: Arc<dyn Worker>) -> Arc<dyn ExternalWorker> {
         Arc::new(Self(worker))
+    }
+
+    /// The handle of the worker Grand Central placed a realtime session on.
+    /// The session's load guard is made here, of the engine's answer
+    /// ([`Placed::guard`]): the engine hears the dispatch now, and the
+    /// handle keeps the guard to its own end ([`PlacedWorker`]).
+    pub(crate) fn placed(placed: &Placed, headers: Option<&HeaderMap>) -> Arc<dyn ExternalWorker> {
+        let guard = placed.guard(extract_routing_key(headers));
+        Arc::new(PlacedWorker {
+            worker: Self(Arc::clone(placed.worker())),
+            _guard: guard,
+        })
     }
 }
 
@@ -92,6 +105,65 @@ impl ExternalWorker for GatewayWorker {
             Arc::clone(&self.0),
             extract_routing_key(headers),
         ))
+    }
+}
+
+/// A gateway worker with the load guard of the realtime session Grand
+/// Central placed on it ([`GatewayWorker::placed`]). The handle is all a
+/// session keeps of its set-up, and it keeps it to its end: the relay of a
+/// REST call returns, a WebSocket's proxy ends, a WebRTC bridge ends. The
+/// guard falls there with the handle, and the engine hears that the session
+/// ended, as an end nobody reported. It hears no outcome: the handle reports
+/// the upstream status to the worker alone.
+///
+/// The hold a session asks of its worker ([`ExternalWorker::hold_load`]) is
+/// an empty one here: the handle's own guard counts the session once.
+struct PlacedWorker {
+    worker: GatewayWorker,
+    _guard: WorkerLoadGuard,
+}
+
+impl fmt::Debug for PlacedWorker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.worker, f)
+    }
+}
+
+impl ExternalWorker for PlacedWorker {
+    fn url(&self) -> &str {
+        self.worker.url()
+    }
+
+    fn redacted_url(&self) -> &str {
+        self.worker.redacted_url()
+    }
+
+    fn api_key(&self) -> Option<&String> {
+        self.worker.api_key()
+    }
+
+    fn model_id(&self) -> &str {
+        self.worker.model_id()
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.worker.is_healthy()
+    }
+
+    fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+        self.worker.provider_for_model(model_id)
+    }
+
+    fn record_outcome(&self, status_code: u16) {
+        self.worker.record_outcome(status_code);
+    }
+
+    fn http_client(&self) -> &reqwest::Client {
+        self.worker.http_client()
+    }
+
+    fn hold_load(&self, _: Option<&HeaderMap>) -> LoadHold {
+        Box::new(())
     }
 }
 
@@ -324,12 +396,12 @@ impl RouterTrait for ExternalRouterAdapter {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: ChatCompletionRequest,
+        body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
         self.route_reserved(
             tenant_meta,
-            body,
+            Arc::unwrap_or_clone(body),
             "/v1/chat/completions",
             model_id,
             |body| self.inner.route_chat(headers, tenant_meta, body, model_id),
@@ -355,7 +427,7 @@ impl RouterTrait for ExternalRouterAdapter {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CreateMessageRequest,
+        body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
         // `rid` is this gateway's extension, forwarded to an engine for log
@@ -363,7 +435,7 @@ impl RouterTrait for ExternalRouterAdapter {
         // OpenAI-compatible providers drop the gateway-only fields from
         // their JSON payload (`strip_sglang_fields`); a Messages provider
         // posts the typed request, so the field is cleared here.
-        let mut body = body;
+        let mut body = Arc::unwrap_or_clone(body);
         body.rid = None;
         self.route_reserved(tenant_meta, body, "/v1/messages", model_id, |body| {
             self.inner
@@ -392,9 +464,11 @@ impl RouterTrait for ExternalRouterAdapter {
         .await
     }
 
+    // A provider's realtime set-up reads no caller: no engine places it.
     async fn route_realtime_session(
         &self,
         headers: Option<&HeaderMap>,
+        _caller: Option<&TenantRequestMeta>,
         body: &RealtimeSessionCreateRequest,
     ) -> Response {
         self.inner.route_realtime_session(headers, body).await
@@ -403,6 +477,7 @@ impl RouterTrait for ExternalRouterAdapter {
     async fn route_realtime_client_secret(
         &self,
         headers: Option<&HeaderMap>,
+        _caller: Option<&TenantRequestMeta>,
         body: &RealtimeClientSecretCreateRequest,
     ) -> Response {
         self.inner.route_realtime_client_secret(headers, body).await
@@ -411,6 +486,7 @@ impl RouterTrait for ExternalRouterAdapter {
     async fn route_realtime_transcription_session(
         &self,
         headers: Option<&HeaderMap>,
+        _caller: Option<&TenantRequestMeta>,
         body: &RealtimeTranscriptionSessionCreateRequest,
     ) -> Response {
         self.inner
@@ -428,106 +504,5 @@ impl RouterTrait for ExternalRouterAdapter {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-
-    use axum::{http::StatusCode, response::IntoResponse};
-    use serde_json::{json, Value};
-    use smg_external_router::spec_for_provider;
-
-    use super::*;
-    use crate::{
-        middleware::{RouteRequestMeta, TenantKey},
-        worker::BasicWorkerBuilder,
-    };
-
-    /// A provider router of the kind the adapter mounts, keeping the
-    /// Messages request it was handed as the JSON it would post: the trait's
-    /// two required methods, every other route its default.
-    #[derive(Debug, Default)]
-    struct RecordingProvider {
-        posted: Mutex<Option<Value>>,
-    }
-
-    #[async_trait]
-    impl ExternalRouter for RecordingProvider {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
-        fn router_type(&self) -> &'static str {
-            "stub"
-        }
-
-        async fn route_messages(
-            &self,
-            _headers: Option<&HeaderMap>,
-            _tenant_meta: &TenantRequestMeta,
-            body: CreateMessageRequest,
-            _model_id: &str,
-        ) -> Response {
-            let posted = serde_json::to_value(&body).expect("a request serializes");
-            *self.posted.lock().expect("the recorder") = Some(posted);
-            StatusCode::OK.into_response()
-        }
-    }
-
-    /// A Messages request reaches its provider without the gateway's `rid`:
-    /// a thread turn carries the id the gateway minted, a plain request the
-    /// client's own, and a provider refuses the unknown field.
-    #[tokio::test]
-    async fn a_provider_gets_no_rid() {
-        let provider = Arc::new(RecordingProvider::default());
-        let adapter = ExternalRouterAdapter {
-            spec: spec_for_provider(None).expect("the OpenAI-compatible spec"),
-            inner: provider.clone(),
-            rate_limit_manager: None,
-            worker_registry: Arc::new(WorkerRegistry::new()),
-        };
-        let request: CreateMessageRequest = serde_json::from_value(json!({
-            "model": "m",
-            "max_tokens": 1,
-            "rid": "msg_minted",
-            "messages": [{"role": "user", "content": "q"}],
-        }))
-        .expect("a request");
-        let tenant_meta = RouteRequestMeta::new(TenantKey::from("test-tenant"));
-        let response = adapter
-            .route_messages(None, &tenant_meta, request, "m")
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let posted = provider
-            .posted
-            .lock()
-            .expect("the recorder")
-            .take()
-            .expect("a posted request");
-        assert!(posted.get("rid").is_none(), "{posted}");
-        assert_eq!(posted["model"], "m");
-        assert_eq!(posted["messages"][0]["content"], "q");
-    }
-
-    /// The adapter holds a worker's load under the request's routing key:
-    /// the key the header names counts on the worker until the hold drops,
-    /// and a request without the header holds unkeyed load.
-    #[test]
-    fn a_hold_counts_the_requests_routing_key() {
-        let worker: Arc<dyn Worker> =
-            Arc::new(BasicWorkerBuilder::new("http://external:8000").build());
-        let adapter = GatewayWorker::handle(Arc::clone(&worker));
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-smg-routing-key",
-            "key-123".parse().expect("a header value"),
-        );
-
-        let keyed = adapter.hold_load(Some(&headers));
-        assert_eq!((worker.load(), worker.routing_key_load()), (1, 1));
-        let unkeyed = adapter.hold_load(None);
-        assert_eq!((worker.load(), worker.routing_key_load()), (2, 1));
-
-        drop(keyed);
-        drop(unkeyed);
-        assert_eq!((worker.load(), worker.routing_key_load()), (0, 0));
-    }
-}
+#[path = "../../tests/unit/routers/external/tests.rs"]
+mod tests;

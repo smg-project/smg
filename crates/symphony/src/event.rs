@@ -150,8 +150,9 @@ pub enum DropReason {
     Whitespace,
     /// A call after the first, where the request takes one call only ([`first_call_only`]).
     LaterCall,
-    /// A call the request forbade (`tool_choice: none`), read whole so its bytes are no content
-    /// and delivered as none ([`forbidden_calls`]).
+    /// A call the request forbade (every call under `tool_choice: none`; under a choice that
+    /// narrows the tools, a call to a function it leaves out), read whole so its bytes are no
+    /// content and delivered as none ([`forbidden_calls`]).
     ForbiddenCall,
     /// Bytes of a call block the call syntax could not read as the call, for a syntax whose block
     /// is never prose (the keyed syntax: the block's markers and its four tags are the format's
@@ -215,7 +216,8 @@ malformed_reasons! {
     /// Text where the call's syntax has only tags: between a tag and the next, outside a value.
     TextBetweenTags => "text between a call's tags",
     /// A tag of the syntax where it has no place: a value's close with no value open, a
-    /// parameter tag before the function's.
+    /// parameter tag before the function's. The XML syntax alone names a closing tag that
+    /// names nothing open by a reason of its own, [`Self::StrayClosingTag`].
     TagOutOfPlace => "a tag where the call's syntax has none",
     /// A tag another tag, or the call's end, cut short before it closed.
     TagCutShort => "a tag that another tag or the call's end cut short",
@@ -249,7 +251,10 @@ malformed_reasons! {
     /// A name with no call after it: a message that names a tool and writes none, a Python
     /// name without its parenthesis.
     NameWithoutACall => "a name without a call",
-    /// A parameter whose key the call already wrote.
+    /// A parameter whose key the call already wrote. Where the syntax keeps the first value
+    /// (the shaped syntax under a reader that says so, the XML syntax for every object of the
+    /// arguments written as tags), the second is never written; dropping it does not by itself
+    /// make the call less whole.
     KeyWrittenTwice => "a parameter whose key the call already wrote",
     /// A key with no value after it.
     KeyWithoutAValue => "a key without a value",
@@ -283,11 +288,81 @@ malformed_reasons! {
     /// JSON. The marker is the model's own end of the call, so the value's bytes are complete, as
     /// at the stop. The event carries no bytes and stands before the closing quote.
     OpenAtTheMarker => "a string value left open at the call's closing marker",
+    /// A string value of the XML syntax that the model left open at the opening tag of a
+    /// parameter the tool declares beside it, behind the template's separator: the value's
+    /// closing tag never came, the next parameter's did. The template writes the separator
+    /// before every tag of its own and never inside a value, so the tag is structure: the
+    /// string is closed there with no bytes of its own, and the tag opens that parameter, its
+    /// bytes carried with it as any tag's. Every byte the model wrote is in the call. The event
+    /// carries no bytes and stands before the fragment that ends the value: a string's closing
+    /// quote, or a nullable string's whole value where it was held for its close. The reason is
+    /// its own so that the rate of the reading can be counted: had the model meant the tag as
+    /// the string's text, the string ends early.
+    OpenAtASiblingsTag => "a string value left open at the tag of a parameter declared beside it",
+    /// A closing tag of the XML syntax that names nothing open, where the syntax has the next
+    /// member's tag, the next call or a close: between a call's members, or between a block's
+    /// calls with no text before it since the last call. The tag is ignored: it carries no
+    /// member, the call it stands in or beside is as whole after it as before, and what
+    /// follows is read where it stands. The event carries no bytes and stands before the
+    /// tag's own, which leave as `Dropped { MalformedCall }`, never content. Only the XML
+    /// syntax gives the reason: the other syntaxes of tags count a closing tag between a
+    /// call's members as a tag out of its place ([`Self::TagOutOfPlace`]).
+    StrayClosingTag => "a closing tag that names nothing open",
 }
 
 impl std::fmt::Display for MalformedReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.sentence())
+    }
+}
+
+/// How a tool call ended: what closed it. Every [`Event::ToolCallEnd`] says it, so a driver knows
+/// of each call whether the model ended it. A call ends once, and its fragments say what its
+/// arguments are either way; this says who ended it.
+///
+/// The engine writes it, from how the call's region ended. Only a call the end of the output
+/// found open ends as [`Stop`](Self::Stop) or [`Cut`](Self::Cut), so at most the output's last
+/// call does; every call before it ended [`Closed`](Self::Closed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallEnd {
+    /// The model ended the call: its closing marker arrived, or what the syntax reads as the
+    /// call's end (the next call's opener, the block's close, the brace that closes a call's
+    /// object), or the stream's stop where the table's stop row stands for the closing marker
+    /// the stop decoder hides. Or the output ended where a call with no delimiter of its own
+    /// was whole: the forced arguments, which are the whole output, when their value is a
+    /// literal the bytes end on, or a number the model's own stop found. Or the model's own
+    /// stop found an XML call whole but for its closing tag: a parameter written, every
+    /// element the model opened closed, and every parameter the function's schema lists as
+    /// `required` written.
+    #[default]
+    Closed,
+    /// The model's own end of output found the call open, in a state the table has no stop row
+    /// for: the stream stopped (`EngineFinish::Stop`) before anything the syntax reads as the
+    /// call's end. A syntax that writes the arguments' JSON closes what was open there, and says
+    /// so by a `Malformed { OpenAtTheStop }` event; the model still did not end the call.
+    Stop,
+    /// The stream was cut inside the call: by the token limit, an abort, or a finish the crate
+    /// does not read. Nothing is closed for the client, and a `Malformed` event before the end
+    /// says that the arguments are no whole value. One cut call has whole arguments and no
+    /// such event: the forced arguments that are a number where the cut came, which read whole
+    /// and may be the start of a longer number (`12` of `123`).
+    Cut,
+}
+
+impl CallEnd {
+    /// Whether the model ended the call ([`CallEnd::Closed`]).
+    pub fn is_closed(self) -> bool {
+        matches!(self, Self::Closed)
+    }
+
+    /// [`Self::is_closed`] as serde asks whether to write the member.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's `skip_serializing_if` passes the field by reference"
+    )]
+    fn is_unwritten(&self) -> bool {
+        self.is_closed()
     }
 }
 
@@ -357,6 +432,11 @@ pub enum Event<'d> {
         /// The output bytes this event accounts for: the closing marker, and any buffered bytes
         /// no earlier event of this call accounted for.
         source: Text<'d>,
+        /// How the call ended: closed by the model, left open at the model's own stop, or cut.
+        /// Not written when serialized for a call the model closed, and read as that when
+        /// absent, so an event recorded before the field reads and writes as it did.
+        #[serde(default, skip_serializing_if = "CallEnd::is_unwritten")]
+        ended: CallEnd,
     },
     /// Text the format consumed without showing it.
     Dropped {
@@ -412,9 +492,14 @@ impl Event<'_> {
                 json: Cow::Owned(json.into_owned()),
                 source: source.into_owned(),
             },
-            Event::ToolCallEnd { index, source } => Event::ToolCallEnd {
+            Event::ToolCallEnd {
+                index,
+                source,
+                ended,
+            } => Event::ToolCallEnd {
                 index,
                 source: source.into_owned(),
+                ended,
             },
             Event::Dropped { text, why } => Event::Dropped {
                 text: text.into_owned(),
@@ -485,6 +570,12 @@ impl<'d> Events<'d> {
     /// Append reasoning text.
     pub fn push_reasoning(&mut self, text: Text<'d>) {
         self.push(Event::Reasoning(text));
+    }
+
+    /// Take back the last event, for a parser that pushed it in this step and holds its bytes
+    /// for a later one; nothing when the list is empty.
+    pub(crate) fn pop(&mut self) -> Option<Event<'d>> {
+        self.items.pop()
     }
 
     /// The events so far.
@@ -609,23 +700,54 @@ pub fn first_call_only(events: &mut [Event]) {
 /// call become its dropped text, as [`first_call_only`] drops the later calls, so a call the
 /// model writes anyway is neither a call nor content, as the engine's own server reads and
 /// withholds it; the finish counts none, and a `tool_calls` finish is the engine's `stop` again.
+/// A caller may pass one call's events alone: under a choice that narrows the tools, the call to
+/// a function the choice leaves out, and the finish once no call is kept.
 pub fn forbidden_calls(events: &mut [Event]) {
     drop_calls_from(events, 0, DropReason::ForbiddenCall);
 }
 
 /// The events of every call from the index `kept` on become their dropped text under `why`, so
 /// every byte of the output still lands in one event; the finish counts at most `kept` calls,
-/// and one that counts none no longer says `tool_calls`.
+/// and one that counts none no longer says `tool_calls`. Text the syntax could not read inside
+/// such a call (the bytes behind the arguments of an object that never closed) is the call's
+/// and is dropped with it.
 fn drop_calls_from(events: &mut [Event], kept: u32, why: DropReason) {
+    // A call that began before `events` goes on in them: its next event is then no start.
+    let mut inside = events
+        .iter()
+        .find_map(|event| match event {
+            Event::ToolCallStart { .. } => Some(false),
+            Event::ToolCallArguments { index, .. } | Event::ToolCallEnd { index, .. } => {
+                Some(*index >= kept)
+            }
+            _ => None,
+        })
+        .unwrap_or(false);
     for event in events {
         match event {
             Event::ToolCallStart { index, source, .. }
             | Event::ToolCallArguments { index, source, .. }
-            | Event::ToolCallEnd { index, source, .. }
                 if *index >= kept =>
             {
+                inside = true;
                 *event = Event::Dropped {
                     text: std::mem::take(source),
+                    why,
+                };
+            }
+            Event::ToolCallEnd { index, source, .. } if *index >= kept => {
+                inside = false;
+                *event = Event::Dropped {
+                    text: std::mem::take(source),
+                    why,
+                };
+            }
+            Event::ToolCallStart { .. }
+            | Event::ToolCallArguments { .. }
+            | Event::ToolCallEnd { .. } => inside = false,
+            Event::Malformed { text, .. } if inside => {
+                *event = Event::Dropped {
+                    text: std::mem::take(text),
                     why,
                 };
             }
@@ -714,6 +836,62 @@ mod tests {
         assert_eq!(seen.len(), MalformedReason::ALL.len());
     }
 
+    /// A call's end serializes as it did before it said how the call ended, for a call the
+    /// model closed: the member is not written, and an end recorded without it reads as closed.
+    /// A call the stop or a cut ended writes the word and reads it back.
+    #[test]
+    fn a_closed_end_serializes_as_before_and_the_other_two_say_their_word() {
+        let end = |ended| Event::ToolCallEnd {
+            index: 0,
+            source: Text::uncounted("</c>"),
+            ended,
+        };
+        let closed = serde_json::to_value(end(CallEnd::Closed)).expect("an event serializes");
+        assert_eq!(
+            closed,
+            serde_json::json!({
+                "kind": "tool_call_end", "index": 0, "source": {"text": "</c>", "tokens": null}
+            })
+        );
+        let read: Event = serde_json::from_value(closed).expect("the event reads back");
+        assert_eq!(read, end(CallEnd::Closed));
+        assert!(CallEnd::default().is_closed());
+        for (ended, word) in [(CallEnd::Stop, "stop"), (CallEnd::Cut, "cut")] {
+            assert!(!ended.is_closed());
+            let written = serde_json::to_value(end(ended)).expect("an event serializes");
+            assert_eq!(written["ended"], word);
+            let read: Event = serde_json::from_value(written).expect("the event reads back");
+            assert_eq!(read, end(ended));
+        }
+    }
+
+    /// An end keeps its word when the event is freed of its delta, and a call the request drops
+    /// loses it with the rest of the call.
+    #[test]
+    fn an_end_keeps_how_the_call_ended_when_it_is_owned() {
+        let end = Event::ToolCallEnd {
+            index: 0,
+            source: Text::uncounted("x"),
+            ended: CallEnd::Cut,
+        };
+        assert!(matches!(
+            end.clone().into_owned(),
+            Event::ToolCallEnd {
+                ended: CallEnd::Cut,
+                ..
+            }
+        ));
+        let mut events = [end];
+        forbidden_calls(&mut events);
+        assert!(matches!(
+            &events[0],
+            Event::Dropped {
+                why: DropReason::ForbiddenCall,
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn reasoning_text_tokens_sum_the_reasoning_texts_alone() {
         let events = vec![
@@ -744,6 +922,7 @@ mod tests {
             Event::ToolCallEnd {
                 index,
                 source: Text::uncounted(">"),
+                ended: CallEnd::Closed,
             },
         ]
     }
@@ -754,6 +933,45 @@ mod tests {
         events.extend(call(0));
         events.extend(call(1));
         events
+    }
+
+    /// Text the syntax could not read inside a dropped call is dropped with it; such text after
+    /// a call's end, or inside a call that is kept, stays.
+    #[test]
+    fn text_inside_a_dropped_call_is_dropped_with_it() {
+        fn dropped(events: &[Event]) -> Vec<String> {
+            let text = |event: &Event| match event {
+                Event::Dropped { text, .. } => Some(text.text.to_string()),
+                _ => None,
+            };
+            events.iter().filter_map(text).collect()
+        }
+        let tail = |text: &'static str| Event::Malformed {
+            text: Text::uncounted(text),
+            why: MalformedReason::UnterminatedRegion,
+        };
+        let mut events: Vec<Event> = call(0).into();
+        events.insert(2, tail("a"));
+        events.push(tail("b"));
+        forbidden_calls(&mut events);
+        assert_eq!(dropped(&events), ["<", "{}", "a", ">"]);
+        assert!(matches!(events.last(), Some(Event::Malformed { text, .. }) if text.text == "b"));
+
+        let end = Event::ToolCallEnd {
+            index: 1,
+            source: Text::uncounted(">"),
+            ended: CallEnd::Closed,
+        };
+        let mut events = vec![tail("a"), end, tail("b")];
+        first_call_only(&mut events);
+        assert_eq!(dropped(&events), ["a", ">"]);
+        assert!(matches!(events.last(), Some(Event::Malformed { text, .. }) if text.text == "b"));
+
+        let mut events: Vec<Event> = call(0).into();
+        events.insert(2, tail("a"));
+        first_call_only(&mut events);
+        assert!(dropped(&events).is_empty(), "{events:?}");
+        assert!(matches!(&events[2], Event::Malformed { text, .. } if text.text == "a"));
     }
 
     #[test]

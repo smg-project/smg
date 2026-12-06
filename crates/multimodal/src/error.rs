@@ -22,15 +22,38 @@ pub enum TransformError {
     #[error("Shape error: {0}")]
     ShapeError(String),
 
-    /// The bytes the audio would decode to are over the cap `knob` sets: a
-    /// size refusal, which the decoder reports as
-    /// [`MediaConnectorError::DecodedTooLarge`].
-    #[error("decoded audio payload is {bytes} bytes, exceeding {knob}={limit}")]
+    /// The storage of a processor's output could not be reserved (the
+    /// allocator refused it, or its size passes what a `Vec` can hold). It
+    /// prints as a `ShapeError` does.
+    #[error("Shape error: {0}")]
+    ReserveRefused(String),
+
+    /// A managed caller could not admit this allocation in its CPU budget.
+    #[error("{0}")]
+    CpuBudgetExhausted(String),
+
+    /// The bytes the audio would decode to, or a resample of it would hold,
+    /// are over the cap `knob` sets: a size refusal. `stage` names what was
+    /// measured: `"decoded"`, which the decoder reports as
+    /// [`MediaConnectorError::DecodedTooLarge`], or `"resampled"`, which
+    /// stays a transform error of preprocessing with the same code.
+    #[error("{stage} audio payload is {bytes} bytes, exceeding {knob}={limit}")]
     DecodedTooLarge {
+        stage: &'static str,
         bytes: usize,
         limit: usize,
         knob: &'static str,
     },
+}
+
+impl TransformError {
+    /// Refuses a batch with no item: `Err(EmptyBatch)`.
+    pub(crate) fn if_empty<T>(batch: &[T]) -> Result<(), Self> {
+        if batch.is_empty() {
+            return Err(Self::EmptyBatch);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error)]
@@ -106,6 +129,9 @@ pub enum MediaConnectorError {
     DataUrl(String),
     #[error("{media} input payload exceeds the maximum size of {limit} bytes")]
     PayloadTooLarge { media: &'static str, limit: usize },
+    /// The caller's shared allowance cannot hold the next media buffer.
+    #[error("{0}")]
+    InputBudgetExhausted(String),
     /// The bytes the media would decode to are over the cap `knob` sets
     /// (`SMG_VIDEO_MAX_DECODED_BYTES`, `SMG_AUDIO_MAX_DECODED_BYTES`): a size
     /// refusal, the request's own
@@ -299,6 +325,7 @@ impl MediaConnectorError {
             | Self::Http(_)
             | Self::Io(_)
             | Self::Blocking(_)
+            | Self::InputBudgetExhausted(_)
             | Self::DecodeIo(_)
             | Self::DecoderUnavailable(_)
             | Self::Timeout { .. } => MediaErrorCode::FetchFailed,
@@ -314,9 +341,10 @@ impl MediaConnectorError {
         match self {
             Self::Http(http) => http_fault(http),
             Self::Timeout { .. } => MediaFault::Transient,
-            Self::Blocking(_) | Self::DecodeIo(_) | Self::DecoderUnavailable(_) => {
-                MediaFault::Internal
-            }
+            Self::Blocking(_)
+            | Self::DecodeIo(_)
+            | Self::DecoderUnavailable(_)
+            | Self::InputBudgetExhausted(_) => MediaFault::Internal,
             Self::InvalidImageLongSideCap { .. }
             | Self::InvalidSglangLongSideCap { .. }
             | Self::InvalidMaxLongSidePixel { .. }

@@ -9,7 +9,7 @@
 //! decision into a compile error instead of an audit of scattered
 //! `== RuntimeType::X` checks.
 
-use crate::worker::RuntimeType;
+use smg_worker::identity::basic::RuntimeType;
 
 /// Shape of the disaggregated dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +58,8 @@ pub(crate) enum DpPlacement {
 /// How an encode worker's output reaches the prefill side under EPD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EncodeHandoff {
+    /// SGLang E-local processing and native transfer, followed by P layout export.
+    PreparedInput,
     /// The gateway mints one bootstrap room per encode item and carries it
     /// in the prefill request; the encode job is dispatched beside the
     /// prefill/decode pair and the prefill side pulls the embedding at the
@@ -93,7 +95,7 @@ impl PdProtocol {
                 dispatch: PdDispatch::Parallel,
                 rendezvous: PdRendezvous::SglangBootstrap,
                 dp_placement: DpPlacement::RoomResidue,
-                encode: None,
+                encode: Some(EncodeHandoff::PreparedInput),
             }),
             RuntimeType::Vllm => Some(Self {
                 dispatch: PdDispatch::Sequential,
@@ -123,41 +125,5 @@ impl PdProtocol {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pd_protocol_table_rows() {
-        let sglang = PdProtocol::for_runtime(RuntimeType::Sglang).unwrap();
-        assert_eq!(sglang.dispatch, PdDispatch::Parallel);
-        assert_eq!(sglang.rendezvous, PdRendezvous::SglangBootstrap);
-        assert_eq!(sglang.dp_placement, DpPlacement::RoomResidue);
-        assert_eq!(sglang.encode, None);
-
-        let vllm = PdProtocol::for_runtime(RuntimeType::Vllm).unwrap();
-        assert_eq!(vllm.dispatch, PdDispatch::Sequential);
-        assert_eq!(vllm.rendezvous, PdRendezvous::None);
-        assert_eq!(vllm.dp_placement, DpPlacement::PinField);
-        assert_eq!(vllm.encode, Some(EncodeHandoff::Push));
-
-        let tokenspeed = PdProtocol::for_runtime(RuntimeType::TokenSpeed).unwrap();
-        assert_eq!(tokenspeed.dispatch, PdDispatch::Parallel);
-        assert_eq!(tokenspeed.rendezvous, PdRendezvous::KvBootstrapRoom);
-        assert_eq!(tokenspeed.dp_placement, DpPlacement::RoomResidue);
-        assert_eq!(tokenspeed.encode, Some(EncodeHandoff::Rendezvous));
-
-        for runtime in [
-            RuntimeType::Trtllm,
-            RuntimeType::Mlx,
-            RuntimeType::Generic,
-            RuntimeType::External,
-            RuntimeType::Unspecified,
-        ] {
-            assert!(
-                PdProtocol::for_runtime(runtime).is_none(),
-                "{runtime} must not claim PD support"
-            );
-            assert_eq!(PdProtocol::encode_handoff(runtime), None);
-        }
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/pd_protocol/tests.rs"]
+mod tests;

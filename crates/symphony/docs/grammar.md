@@ -15,9 +15,10 @@ wrapper state the calls sit in, and the thought's close the row from the reasoni
 where the thought opened; the request's tools give each call its name and schema. What the syntax
 inside the markers constrains comes from the call syntax: a JSON object around each tool's schema
 for the JSON family; the engines' `glm_xml` style of a schema for keyed arguments in the compact
-spelling, and the table's own tags written one pair per property for Ling's newlines and Hy4's
-suffixed tags (the `keyed` module); `<function=` and `<parameter=` tags, one per property, for Qwen
-3.5's and Seed-OSS's tagged syntax (the `tagged` module); a tag grammar per parameter for DSML; for
+spelling, its values free of the markers that end a call as the other keyed values are, and the
+table's own tags written one pair per property for Ling's newlines and Hy4's suffixed tags (the
+`keyed` module); `<function=` and `<parameter=` tags, one per property, for Qwen 3.5's and
+Seed-OSS's tagged syntax (the `tagged` module); a tag grammar per parameter for DSML; for
 Kimi K3's XTML, one argument tag per property of the schema (the `xtml` module); `<invoke name="…">`
 blocks of `<parameter name="…">` tags for MiniMax M2 (the `attributed` module); Python calls, one
 per line or as a list, each value in the template's spelling, for Olmo 3 and LFM2.5 (the `pythonic`
@@ -30,15 +31,27 @@ schema accepts, wherever the marker stands in a message. The forced call's forma
 no tag: its constraint is the request's own schema, which the gateway writes. The gateway's old
 parsers wrote these tags
 by hand, one function per parser; where one exists for a format Symphony has, the derived tag is
-pinned to it in the tests, so the switch changes nothing an engine sees.
+pinned to it in the tests, so the switch changes nothing an engine sees but the lead of a call the
+request owes where the engine names no start and the thought is open, and a block's way in behind
+that lead, both described below.
 
 With the prompt's reasoning still open, the tag is wrapped in a prefix: free text that can write
 none of the table's markers but the thought's own, nor the call syntax's inner tags, with nothing
 owed at its end, so the forced call follows the reasoning instead of replacing it, as the gateway's
-`wrap_in_reasoning_prefix` does. The text is the thought and its close where the engine applies the
+`wrap_in_reasoning_prefix` does, except before a call the request owes (below). The text is the
+thought and its close where the engine applies the
 grammar from the first token, and a newline or nothing where the engine runs a reasoning parser and
 applies the grammar only after the model's own close; a prefix the thought's close ended would be
 owed a second time there, and the model would fill the gap with a fabricated observation and answer.
+Before a call the request owes (`tool_choice` `required`, a named function), the text cannot write
+the thought's close: the close follows the text, once or not at all, and the calls follow at once.
+Where the calls sit in a block with a way in that writes that close first, the way in gives it up
+there and the block opens from its opener alone, so the close stands once. Where no lead writes
+it and blocks stand back to back (several calls the request owes), the tag writes that close
+once, before the first block alone: behind a block it would close nothing.
+So no prose stands between a close the model writes and the call, and an engine that applies the
+grammar after the model's own close reads the text it read before. The Lark spelling keeps the
+close writable in the text, since its lexer ends a text at one following word.
 A table without a thought has nothing to wrap, and the tag comes back as it is; a thought that
 closes only into the block has no prefix, its close being its own way in, and the table gives `None`
 rather than a tag the model could write inside its thought; a thought that closes into the text
@@ -54,7 +67,13 @@ its generation prompt adds no opener), the tag admits first what the model would
 or the bare close the turn's start also has a row for, which the model writes for an empty
 thought; or nothing. Then the calls. A forced call is written at once, so without this the tag
 would take the thought away, and the model, held to the call from its first token, answers worse
-than it reasons.
+than it reasons. Where the generation prompt itself ends with that close (a request with thinking
+switched off: the template closed the thought in the model's place, `Format::thought_closed`), a
+forced call starts at once: its tag holds no thought and no second close. The `auto` tag still
+admits them. A JSON answer's grammar takes no closed reading (`Format::answer_grammar_for`): asked
+as on a prompt with no marker it admits them too. A caller that read the prompt closed asks the
+answer as after the thought (`reasoning_open` with `GrammarStart::AfterReasoning`) and gets the
+schema alone, as the gateway does.
 
 Inkling's named JSON takes the tag the gateway's old Inkling parser writes, the call marker its
 trigger inside whatever message the model is writing. Mistral's named arguments take a tag per tool
@@ -100,6 +119,16 @@ and the call's end carries the terminal that ends the turn wherever the model st
 table has one (Kimi K3's message close), since nothing may follow; a turn a stop token ends has
 nothing after the call.
 
+Where a call is required and several are allowed, free text after a call would be read as content
+beside the calls. A table whose layout says what its template writes between two calls
+(`Layout::between_calls`) therefore gets a tag of one or more calls and no free text. In the tag
+built from the table's markers that text may follow each call, once or twice (between two calls
+and before the turn ends), nothing else may, and the terminal that ends the turn comes last where
+the table has one; in the tag written from the layout that text stands between two calls and the
+layout's `after_calls` follows the last. A table that says no such text keeps the tag that opens
+in free text. In a block syntax the text between two calls is written inside the block, and none
+stands between two blocks.
+
 `Format::answer_grammar` is the tag for an answer that is JSON a schema accepts, the
 `response_format` of a request, from the same table: the rows into the state the answer is written
 in, the schema, and the answer's close with the end of the turn. Where the output starts in
@@ -121,9 +150,26 @@ loosely, as before, though the gateway no longer asks for one). A table may boun
 its tokens (`Format::bounds_answer_whitespace`, written as xgrammar's `max_whitespace_cnt` on the
 answer's schema node; an xgrammar before 0.2.7 ignores the key): a model held to its answer's JSON
 after a long thought, by an engine that starts the grammar at the first token, may drift into tabs
-and newlines the schema's grammar otherwise admits without end. LFM2.5's table bounds them to
-thirty-two, which leaves four-space indentation seven levels deep; the calls' values are never
-bounded.
+and newlines the schema's grammar otherwise admits without end. LFM2.5's table and MiniMax M3's
+bound them to thirty-two, which leaves four-space indentation seven levels deep; the calls'
+values are never bounded.
+
+`Format::answer_opened` says the prompt opened the answer itself: the table writes the answer in a
+region of its own and the prompt's replay ends inside it, as where a template writes the region's
+opener for a request with thinking switched off. The model then writes neither a thought nor the
+way in, so the answer's grammar is `Format::opened_answer_grammar`: the schema, then the answer's
+close and the end of the turn as `Format::answer_grammar` ends it, with no rows into the state and
+no thought, from the first token whatever the engine's start. A table whose answer is the turn's
+own state has no such region: no prompt opens it and it has no such grammar. A call the request
+owes on such a prompt takes `Format::opened_call_grammar`, since the tag of `Format::grammar_for`
+starts where the turn starts and the model stands inside the answer: the tag leads with the way
+from the answer to the calls (XTML's block of calls: its way in from the answer for one call, and
+for several the answer's close once and then the ways in that close nothing; another table whose
+calls sit in a block has no such tag; else the answer's close and the
+rows back to the turn's own state, or the turn's text where the close lands there, as a template
+writes it between two messages), with no thought and no free text. A caller that also
+asks whether the prompt leaves the model inside its thought (`Format::reasoning_open`) asks
+`Format::left_inside`, which says both from one replay of the prompt.
 
 Where the thought is a message of its own before an answer that is another (Inkling's: the
 thought's close ends every message alike, and the next message's opener says what it is), and the
@@ -177,7 +223,8 @@ second time; the gateway reads it from the rendered prompt as it reads `reasonin
 (`Format::thought_closed`, `Options::thought_closed`), and a thought the model writes anyway carries
 its own. GLM 4.6's thinking-off prompt ends with the bare `<think></think>`, so its newline stays the
 tag's to write. An answer's tag keeps the schema alone after the close, the engine's own constraint,
-which the registry's tables leave to it.
+which the registry's tables leave to it unless they bound the answer's whitespace: such a table
+sends the schema alone as the tag of its node, where the bound is written.
 
 A marker that is one token of the model's vocabulary (`Format::marker_tokens`: a terminal, a
 structural token, one of the syntax's own tags (`CallSyntax::tag_texts`), or a token inside one) is

@@ -2,8 +2,12 @@
 //! surface, one connection for any of the four dialects of [`ZmqDialect`],
 //! plus the connect entry points and metadata reads.
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
+    num::NonZeroUsize,
     path::Path,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -25,12 +29,15 @@ use engine_zmq_client::{
         vllm::{request::EngineCoreRequest, sampling::EngineCoreSamplingParams, VllmProtocol},
         EngineLoad, EngineProtocol,
     },
-    ConnectedEngine, EngineCount, StartupBudget,
+    ConnectedEngine, EngineCount, LoadSignal, StartupBudget,
 };
 use futures::StreamExt;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::worker::{RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType};
-use smg_grpc_client::{sglang_proto, tokenspeed_proto, trtllm_proto, vllm_proto as vllm};
+use smg_grpc_client::{
+    constraint_refused_status, sglang_managed::proto as managed, sglang_proto, tokenspeed_proto,
+    trtllm_proto, vllm_proto as vllm,
+};
 use tokio::time::Instant;
 
 #[cfg(unix)]
@@ -40,29 +47,37 @@ use crate::{
     eos::EosTokenIds,
     pin_yield::PinYieldNote,
     sglang::{
-        aggregate_control, constraint_ref as sglang_constraint_ref, control_outcome,
-        encode_media_refs, fan_out_sglang_requests, translate_embed_request_sglang,
-        translate_request_sglang, RankPlacement, SglangGenerateStream, SglangProfileStart,
+        aggregate_control, cache_partition_fields_arg, constraint_ref as sglang_constraint_ref,
+        control_outcome, encode_media_refs, fan_out_sglang_requests, room_residue_rank,
+        send_answer_tag_as_schema as sglang_send_answer_tag_as_schema,
+        translate_embed_request_sglang, translate_request_sglang, RankPlacement, SglangConnection,
+        SglangGenerateStream, SglangProfileStart,
     },
     sglang_encode::{EncodeDispatchRequest, EncodeNotice, SglangEncodeDispatcher},
+    sglang_v41_items::PerImageItems,
     sockets::{ensure_ipc_socket_dir, zmq_socket_addresses, Handshake},
     stream::{RequestDeadline, ZmqGenerateStream},
     structured_outputs::{
         refuse_unenforceable_constraint, StructuredOutputsBackendConfig, StructuredOutputsSupport,
     },
     tokenspeed::{
-        constraint_ref as tokenspeed_constraint_ref, fan_out_tokenspeed_requests,
-        translate_encode_request, translate_request_tokenspeed_for, EncodeRendezvous, GridTensors,
-        LogprobColumns, RankIndices, TokenSpeedGenerateStream,
+        constraint_ref as tokenspeed_constraint_ref, fan_out_tokenspeed_requests, loads_by_rank,
+        send_answer_tag_as_schema as tokenspeed_send_answer_tag_as_schema,
+        session_cache::SessionCache, translate_encode_request, translate_request_tokenspeed_for,
+        EncodeRendezvous, GridTensors, TokenSpeedCacheSession, TokenSpeedConnection,
+        TokenSpeedGenerateStream, TokenSpeedHandshakes,
     },
     trtllm::{
-        constraint_ref as trtllm_constraint_ref, fan_out_trtllm_requests, translate_request_trtllm,
+        constraint_ref as trtllm_constraint_ref, fan_out_trtllm_requests,
+        send_answer_tag_as_schema as trtllm_send_answer_tag_as_schema, translate_request_trtllm,
         TrtllmGenerateStream,
     },
     vllm::{
-        fan_out_requests, has_media, kv_transfer_params, now_secs, ranked_candidate_count,
-        refuse_greedy_choices, translate_media, translate_request_with_media,
-        translated_from_processed, ProcessedMedia, TranslatedMedia, VllmGenerateStream,
+        constraint_ref as vllm_constraint_ref, fan_out_requests, has_media, kv_transfer_params,
+        now_secs, pulls_on_do_remote_prefill, ranked_candidate_count, refuse_greedy_choices,
+        send_answer_tag_as_schema as vllm_send_answer_tag_as_schema, translate_media,
+        translate_request_with_media, translated_from_processed, validate_token_ids,
+        ProcessedMedia, TranslatedMedia, VllmGenerateStream, VocabBounds,
     },
 };
 
@@ -113,6 +128,32 @@ pub enum ZmqDialect {
     Sglang,
     /// TensorRT-LLM's LLM API, behind the shim that performs the handshake.
     Trtllm,
+}
+
+impl ZmqDialect {
+    /// The dialect the ZMQ lane speaks to an engine of `runtime`, or none
+    /// for a runtime with no ZMQ engine adapter.
+    pub fn for_runtime(runtime: RuntimeType) -> Option<Self> {
+        match runtime {
+            // vLLM EngineCore is the default ZMQ wire; an unspecified runtime
+            // maps to it for backward compatibility (see `detect_backend`).
+            RuntimeType::Vllm | RuntimeType::Unspecified => Some(Self::Vllm),
+            RuntimeType::TokenSpeed => Some(Self::TokenSpeed),
+            RuntimeType::Sglang => Some(Self::Sglang),
+            RuntimeType::Trtllm => Some(Self::Trtllm),
+            _ => None,
+        }
+    }
+
+    /// The prefix-cache partition fields that this dialect's translation gives
+    /// to the engine, comma-separated. `None` means no field.
+    pub fn cache_partition_fields(self) -> Option<&'static str> {
+        match self {
+            Self::Vllm => Some("cache_salt"),
+            Self::Sglang => Some("cache_salt,extra_key"),
+            Self::TokenSpeed | Self::Trtllm => None,
+        }
+    }
 }
 
 /// The connected client for a [`ZmqDialect`]. All share the transport and
@@ -175,6 +216,17 @@ pub(crate) struct ZmqConnectionMeta {
     /// is the engine's `auto`, every kind taken
     /// ([`StructuredOutputsSupport::default`]).
     structured_outputs: OnceLock<StructuredOutputsSupport>,
+    /// The model's and the tokenizer's vocabulary bounds, set once by the
+    /// caller that knows them (the servicer); unset skips the out-of-vocab
+    /// token-id checks.
+    vocab_bounds: OnceLock<VocabBounds>,
+    /// Set once by the caller that knows it (the servicer that launched the
+    /// engine) when the engine's KV connector pulls a PD decode side's prompt
+    /// KV on `do_remote_prefill`: how many trailing prompt tokens the engine
+    /// still computes itself after the pull. Only then does a request's
+    /// handoff claim loosen its prompt bound, and only ahead of that tail
+    /// (see [`ZmqEngineClient::note_kv_transfer_config`]).
+    remote_kv_local_tail: OnceLock<NonZeroUsize>,
     /// The engine's supported tasks (`get_supported_tasks`), fetched on first
     /// use and kept for the connection, as vLLM's frontend keeps them.
     supported_tasks: tokio::sync::OnceCell<Arc<[String]>>,
@@ -201,6 +253,23 @@ pub(crate) struct ZmqConnectionMeta {
     /// (see [`ZmqEngineClient::set_request_timeout`]); unset leaves the
     /// streams unbounded.
     request_timeout: OnceLock<Duration>,
+    /// What the ranks declared at their handshakes of a batch that goes on
+    /// as one item an image, read once here for every request of the
+    /// connection ([`PerImageItems::declared`]): on the SGLang wire, whose
+    /// translation alone asks it.
+    per_image: PerImageItems,
+    /// What the ranks declared at their handshakes of where a request is
+    /// placed, of the logprob columns and of an item's grid tensors, read
+    /// once here for every request of the connection
+    /// ([`TokenSpeedHandshakes::declared`]): on the TokenSpeed wire, whose
+    /// generate path and load report alone ask it.
+    tokenspeed: TokenSpeedHandshakes,
+    /// Shared by all requests on this connection when idle-child demotion is enabled.
+    tokenspeed_session_cache: OnceLock<SessionCache>,
+    /// Engines the search of [`ZmqEngineClient::rank_load`] compared: read
+    /// by the tests alone.
+    #[cfg(test)]
+    engines_compared: AtomicUsize,
 }
 
 /// Bind the SMG-side ZMQ sockets and complete the handshake with the
@@ -356,7 +425,241 @@ pub struct ZmqEngineClient {
     meta: Arc<ZmqConnectionMeta>,
 }
 
+/// Lowercase hex-encode raw protobuf bytes for the managed plugin control envelope.
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// External encoder assignment for a managed Prefill request.
+///
+/// `encoder_urls` holds the ordered receive endpoints indexed by `image_counts`
+/// and `video_counts`, matching SGLang's `encoder_urls` + `num_items_assigned`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedExternalEncode {
+    pub encoder_urls: Vec<String>,
+    pub image_counts: Vec<u32>,
+    pub video_counts: Vec<u32>,
+}
+
+impl ManagedExternalEncode {
+    /// Single-encoder assignment for the fast path (`num_encoders == 1`).
+    pub fn single(endpoint: impl Into<String>, images: u32, videos: u32) -> Self {
+        Self {
+            encoder_urls: vec![endpoint.into()],
+            image_counts: if images > 0 { vec![images] } else { Vec::new() },
+            video_counts: if videos > 0 { vec![videos] } else { Vec::new() },
+        }
+    }
+
+    /// Return whether at least one image or video item is assigned to external encoders.
+    pub fn has_media(&self) -> bool {
+        self.image_counts.iter().any(|&n| n > 0) || self.video_counts.iter().any(|&n| n > 0)
+    }
+}
+
 impl ZmqEngineClient {
+    /// Submit one managed SGLang request through the native plugin.
+    /// `external` is `Some(...)` on Prefill with the ordered encoder receive endpoints
+    /// and per-encoder modality counts.
+    pub async fn generate_sglang_managed(
+        &self,
+        mut req: sglang_proto::GenerateRequest,
+        binding: &managed::InputBinding,
+        external: Option<&ManagedExternalEncode>,
+        manifest: Option<&managed::PreparedDecodeInput>,
+    ) -> Result<SglangGenerateStream, tonic::Status> {
+        use prost::Message;
+        let client = self.sglang_client("managed Generate")?;
+        let role = if external.is_some() {
+            "prefill"
+        } else {
+            "decode"
+        };
+        if client.engines().iter().any(|engine| {
+            engine
+                .ready_response
+                .sglang_managed
+                .as_ref()
+                .is_none_or(|cap| {
+                    cap.version != 1 || cap.role != role || cap.layout != binding.layout_contract
+                })
+        }) {
+            return Err(tonic::Status::failed_precondition(
+                "native scheduler lacks matching managed plugin capability",
+            ));
+        }
+        if let Some(input) = manifest {
+            req.tokenized
+                .as_mut()
+                .ok_or_else(|| tonic::Status::invalid_argument("missing managed tokenized input"))?
+                .input_ids
+                .clone_from(&input.unpadded_ids);
+        }
+        if let Some(sp) = req.sampling_params.as_mut() {
+            let support = self.structured_outputs_support();
+            sglang_send_answer_tag_as_schema(sp, support);
+            refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)
+                .map_err(constraint_refused_status)?;
+        }
+        let original_text = req.tokenized.as_ref().map(|t| t.original_text.clone());
+        let bootstrap = binding
+            .bootstrap
+            .as_ref()
+            .ok_or_else(|| tonic::Status::invalid_argument("missing managed bootstrap"))?;
+        let bootstrap_port = i32::try_from(bootstrap.port)
+            .map_err(|_| tonic::Status::invalid_argument("managed bootstrap port out of range"))?;
+        let pin = req.data_parallel_rank;
+        let replica_dp = self.meta.engine_ranks_are_replicas.get().is_some();
+        let placement = if role == "prefill" {
+            // Prefill placement follows `binding.bootstrap.room` authoritatively;
+            // clear any caller pin before translation so `room_residue_rank`
+            // below performs the single pin-yield check without pre-rejecting it.
+            req.data_parallel_rank = None;
+            if replica_dp {
+                RankPlacement::ReplicaRoomResidue
+            } else {
+                RankPlacement::RoomResidue
+            }
+        } else {
+            RankPlacement::Pin
+        };
+        if let Ok(room_i32) = i32::try_from(bootstrap.room) {
+            req.disaggregated_params = Some(sglang_proto::DisaggregatedParams {
+                bootstrap_host: bootstrap.host.clone(),
+                bootstrap_port,
+                bootstrap_room: room_i32,
+            });
+        }
+        let connection = SglangConnection {
+            max_model_len: self.prompt_bound()?,
+            ranks: client.engines().len(),
+            placement,
+            yields: &self.meta.pin_yield,
+            per_image: self.meta.per_image,
+        };
+        let mut native =
+            translate_request_sglang(req, &connection).map_err(tonic::Status::invalid_argument)?;
+        native.bootstrap_host = Some(bootstrap.host.clone());
+        native.bootstrap_port = Some(bootstrap_port);
+        native.bootstrap_room = Some(bootstrap.room);
+        if role == "prefill" {
+            let rank = room_residue_rank(
+                bootstrap.room,
+                pin,
+                client.engines().len(),
+                &native.rid,
+                &self.meta.pin_yield,
+            );
+            native.routed_dp_rank = rank;
+            if replica_dp {
+                native.disagg_prefill_dp_rank = rank;
+            }
+        }
+        if let Some(ext) = external {
+            if ext.has_media() {
+                native.input_text = original_text.filter(|text| !text.is_empty());
+                if native.input_text.is_none() {
+                    return Err(tonic::Status::invalid_argument(
+                        "managed P requires the rendered prompt",
+                    ));
+                }
+                if ext.encoder_urls.is_empty()
+                    || ext.encoder_urls.iter().any(String::is_empty)
+                    || (!ext.image_counts.is_empty()
+                        && ext.image_counts.len() != ext.encoder_urls.len())
+                    || (!ext.video_counts.is_empty()
+                        && ext.video_counts.len() != ext.encoder_urls.len())
+                {
+                    return Err(tonic::Status::invalid_argument(
+                        "invalid managed external encode plan",
+                    ));
+                }
+                native.need_wait_for_mm_inputs = Some(true);
+                let mut assigned = BTreeMap::new();
+                if ext.image_counts.iter().any(|&n| n > 0) {
+                    assigned.insert(1, ext.image_counts.clone());
+                }
+                if ext.video_counts.iter().any(|&n| n > 0) {
+                    assigned.insert(2, ext.video_counts.clone());
+                }
+                native.num_items_assigned = Some(assigned);
+                native.encoder_urls = Some(ext.encoder_urls.clone());
+            }
+        }
+        let mut envelope = vec![
+            (OpaqueValue::from("role"), OpaqueValue::from(role)),
+            (
+                OpaqueValue::from("binding"),
+                OpaqueValue::from(hex_encode(&binding.encode_to_vec())),
+            ),
+            (
+                OpaqueValue::from("text_only"),
+                OpaqueValue::from(external.is_some_and(|ext| !ext.has_media())),
+            ),
+        ];
+        if let Some(manifest) = manifest {
+            envelope.push((
+                OpaqueValue::from("manifest"),
+                OpaqueValue::from(hex_encode(&manifest.encode_to_vec())),
+            ));
+        }
+        let mut custom = match native.sampling_params.custom_params.take() {
+            None => Vec::new(),
+            Some(OpaqueValue::Map(fields)) => fields,
+            _ => {
+                return Err(tonic::Status::invalid_argument(
+                    "custom parameters must be a map",
+                ))
+            }
+        };
+        if custom
+            .iter()
+            .any(|(key, _)| key.as_str() == Some("__smg_managed_epd_v1"))
+        {
+            return Err(tonic::Status::invalid_argument(
+                "client supplied a private managed envelope",
+            ));
+        }
+        custom.push((
+            OpaqueValue::from("__smg_managed_epd_v1"),
+            OpaqueValue::Map(envelope),
+        ));
+        native.sampling_params.custom_params = Some(OpaqueValue::Map(custom));
+        let stream = client
+            .submit_owned(SglangRequest::Generate(native))
+            .await
+            .map_err(|error| {
+                let mut status = zmq_status_of(&error);
+                status.set_source(Arc::new(error));
+                status
+            })?;
+        Ok(SglangGenerateStream::new(stream, 0))
+    }
+
+    /// Managed cancellation keeps the output registration until the engine's terminal response.
+    pub fn abort_sglang_managed(&self, rank: u32, rid: &str) -> Result<(), tonic::Status> {
+        let client = self.sglang_client("managed Abort")?;
+        let engine = client
+            .engines()
+            .iter()
+            .find(|e| {
+                e.engine_id.engine_index() == Some(rank)
+                    || (rank == 0
+                        && client.engines().len() == 1
+                        && e.engine_id.engine_index().is_none())
+            })
+            .ok_or_else(|| tonic::Status::failed_precondition("managed native rank disappeared"))?;
+        client
+            .abort_retaining_output(&engine.engine_id, rid)
+            .map_err(zmq_status)
+    }
+
     /// Bind the frontend sockets and complete the handshake with the engine(s),
     /// which must already be running and dialing `handshake_address`.
     ///
@@ -384,20 +687,12 @@ impl ZmqEngineClient {
         // Resolve the dialect before the handshake: no silent fallback for a
         // runtime with no ZMQ engine adapter, and no such engine ever dials in,
         // so the handshake would just block for the full timeout.
-        let dialect = match runtime {
-            // vLLM EngineCore is the default ZMQ wire; an unspecified runtime
-            // maps to it for backward compatibility (see `detect_backend`).
-            RuntimeType::Vllm | RuntimeType::Unspecified => ZmqDialect::Vllm,
-            RuntimeType::TokenSpeed => ZmqDialect::TokenSpeed,
-            RuntimeType::Sglang => ZmqDialect::Sglang,
-            RuntimeType::Trtllm => ZmqDialect::Trtllm,
-            other => {
-                return Err(format!(
-                    "ZMQ direct backend has no engine implementation for runtime \
-                     {other}; only vllm, tokenspeed, sglang and trtllm are supported"
-                )
-                .into())
-            }
+        let Some(dialect) = ZmqDialect::for_runtime(runtime) else {
+            return Err(format!(
+                "ZMQ direct backend has no engine implementation for runtime \
+                 {runtime}; only vllm, tokenspeed, sglang and trtllm are supported"
+            )
+            .into());
         };
 
         let transport = connect_handshake(
@@ -419,6 +714,18 @@ impl ZmqEngineClient {
             ZmqDialect::Sglang => check_engine_layouts::<SglangProtocol>(&transport)?,
             ZmqDialect::Trtllm => check_engine_layouts::<TrtllmProtocol>(&transport)?,
         }
+        let per_image = match dialect {
+            ZmqDialect::Sglang => PerImageItems::declared(&transport.engines),
+            ZmqDialect::Vllm | ZmqDialect::TokenSpeed | ZmqDialect::Trtllm => {
+                PerImageItems::default()
+            }
+        };
+        let tokenspeed = match dialect {
+            ZmqDialect::TokenSpeed => TokenSpeedHandshakes::declared(&transport.engines),
+            ZmqDialect::Vllm | ZmqDialect::Sglang | ZmqDialect::Trtllm => {
+                TokenSpeedHandshakes::declared(&[])
+            }
+        };
         let backend = match dialect {
             ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::new(transport))),
             ZmqDialect::TokenSpeed => {
@@ -434,12 +741,19 @@ impl ZmqEngineClient {
                 eos,
                 tokenizer_eos: OnceLock::new(),
                 structured_outputs: OnceLock::new(),
+                vocab_bounds: OnceLock::new(),
+                remote_kv_local_tail: OnceLock::new(),
                 supported_tasks: tokio::sync::OnceCell::new(),
                 engine_truncates_long_prompts: OnceLock::new(),
                 engine_places_by_rendezvous_room: OnceLock::new(),
                 engine_ranks_are_replicas: OnceLock::new(),
                 pin_yield: PinYieldNote::default(),
                 request_timeout: OnceLock::new(),
+                per_image,
+                tokenspeed,
+                tokenspeed_session_cache: OnceLock::new(),
+                #[cfg(test)]
+                engines_compared: AtomicUsize::new(0),
             }),
         };
         // Every wire bounds a prompt by the window the engine reported
@@ -569,6 +883,49 @@ impl ZmqEngineClient {
             .request_timeout
             .get()
             .map(|timeout| RequestDeadline::after(*timeout))
+    }
+
+    /// Bound client-supplied token ids (prompt, `stop_token_ids`,
+    /// `logit_bias`) by the model's vocabulary, as vLLM's frontend does: an
+    /// out-of-range id reaching the engine faults the GPU. The tokenizer's
+    /// largest id (added tokens included) widens the bound where vLLM's does,
+    /// at the prompt positions whose embedding comes from elsewhere; unknown,
+    /// those positions get the model's. A zero `model_vocab_size` leaves the
+    /// checks off. The first call wins.
+    pub fn set_vocab_size(&self, model_vocab_size: u32, tokenizer_max_token_id: Option<u32>) {
+        if model_vocab_size > 0 {
+            let _ = self
+                .meta
+                .vocab_bounds
+                .set(VocabBounds::new(model_vocab_size, tokenizer_max_token_id));
+        }
+    }
+
+    /// The vocabulary bounds, once [`Self::set_vocab_size`] set them.
+    pub(crate) fn vocab_bounds(&self) -> Option<VocabBounds> {
+        self.meta.vocab_bounds.get().copied()
+    }
+
+    /// Note the engine's KV connector and role, as the servicer reports
+    /// them for PD (`kv_connector` projects a `MultiConnector` onto its one
+    /// P2P child), and `local_tail`: how many trailing prompt tokens a decode
+    /// side still computes itself after the pull (at least the last, which
+    /// is recomputed to sample the next; more where the connector pulls short
+    /// of a speculative drafter's prefill lookahead). When that connector
+    /// pulls a decode side's prompt KV on `do_remote_prefill: true` (NIXL,
+    /// Mooncake, MoRIIO, as a consumer), a request claiming that handoff has
+    /// its prompt ahead of the tail held to vLLM's own bound rather than the
+    /// model's (see `validate_token_ids`). Any other configuration leaves the
+    /// claim changing nothing: such an engine computes the prompt itself. So
+    /// does a zero `local_tail` (unknown): the tail is never assumed to be
+    /// one token. The first matching call wins.
+    pub fn note_kv_transfer_config(&self, kv_connector: &str, kv_role: &str, local_tail: u32) {
+        let Some(tail) = NonZeroUsize::new(local_tail as usize) else {
+            return;
+        };
+        if pulls_on_do_remote_prefill(kv_connector, kv_role) {
+            let _ = self.meta.remote_kv_local_tail.set(tail);
+        }
     }
 
     /// The tasks the engine's model runner serves (vLLM's
@@ -815,7 +1172,7 @@ impl ZmqEngineClient {
         // and unlinked, a single time) and off the runtime: `/dev/shm` reads
         // and the dtype casts of multi-megabyte tensors would otherwise hold a
         // worker thread per request, starving token forwarding and health.
-        let media = if let Some(processed) = processed {
+        let mut media = if let Some(processed) = processed {
             if processed.is_batches() {
                 let (returned, media) = tokio::task::spawn_blocking(move || {
                     let media = translated_from_processed(&req, processed, model_dtype);
@@ -847,9 +1204,35 @@ impl ZmqEngineClient {
         };
         let support = self.structured_outputs_support();
         // On the request's own `n`: every sub below carries `n = 1`.
-        if let Some(sp) = req.sampling_params.as_ref() {
+        if let Some(sp) = req.sampling_params.as_mut() {
+            vllm_send_answer_tag_as_schema(sp, support);
             refuse_greedy_choices(sp).map_err(tonic::Status::invalid_argument)?;
+            // A constraint the engine's grammar backend cannot enforce is
+            // refused here, before anything reaches the engine, as on every
+            // wire.
+            refuse_unenforceable_constraint(vllm_constraint_ref(sp), support)
+                .map_err(constraint_refused_status)?;
         }
+        // After the media translation, not before: an SHM payload must be read
+        // (and so unlinked) even when the request is then refused, and the
+        // translation says which prompt positions the media fills. Taken out
+        // of the media: nothing past this check reads them, and the fan-out
+        // below copies the media per choice.
+        let embed_positions = std::mem::take(&mut media.embed_positions);
+        let bounds = self.vocab_bounds();
+        if let Some(bounds) = bounds {
+            let handoff_tail = self.meta.remote_kv_local_tail.get().copied();
+            validate_token_ids(&req, &embed_positions, bounds, handoff_tail)
+                .map_err(tonic::Status::invalid_argument)?;
+        }
+        drop(embed_positions);
+        // The EOS ids every sub carries, past-vocabulary ones dropped: they
+        // ride `_all_stop_token_ids` even under `ignore_eos`, where they would
+        // index the logits as surely as a caller's id the check refused.
+        let eos = match bounds {
+            Some(bounds) => self.effective_eos().within_vocab(bounds.model),
+            None => Cow::Borrowed(self.effective_eos()),
+        };
         let subs = fan_out_requests(req);
         let last = subs.len().saturating_sub(1);
         let mut media = Some(media);
@@ -865,14 +1248,9 @@ impl ZmqEngineClient {
             // Worker-processed tensors ride as aux frames; each choice's
             // message carries them (shared bytes, not copies).
             let aux_frames = sub_media.aux_frames.clone();
-            let mut request = translate_request_with_media(
-                sub,
-                sub_media,
-                max_model_len,
-                self.effective_eos(),
-                support,
-            )
-            .map_err(tonic::Status::invalid_argument)?;
+            let mut request =
+                translate_request_with_media(sub, sub_media, max_model_len, &eos, support)
+                    .map_err(tonic::Status::invalid_argument)?;
             request.trace_headers.clone_from(&trace_headers);
             // The engine returns the sampled/prompt token's logprob
             // plus the requested ranked candidates per position; carry
@@ -972,8 +1350,19 @@ impl ZmqEngineClient {
         &self,
         req: tokenspeed_proto::GenerateRequest,
     ) -> Result<ZmqGenerateStream, tonic::Status> {
+        self.generate_tokenspeed_with_session(req, None).await
+    }
+
+    /// Submit a regular TokenSpeed request with explicit session-cache ownership.
+    pub async fn generate_tokenspeed_with_session(
+        &self,
+        req: tokenspeed_proto::GenerateRequest,
+        session: Option<TokenSpeedCacheSession<'_>>,
+    ) -> Result<ZmqGenerateStream, tonic::Status> {
         let deadline = self.request_deadline();
-        let subs = self.generate_tokenspeed_streams(req).await?;
+        let subs = self
+            .tokenspeed_streams(req, self.meta.tokenspeed.grid_tensors, session)
+            .await?;
         Ok(ZmqGenerateStream::tokenspeed(subs).with_deadline(deadline))
     }
 
@@ -990,10 +1379,7 @@ impl ZmqEngineClient {
         &self,
         req: tokenspeed_proto::GenerateRequest,
     ) -> Result<Vec<TokenSpeedGenerateStream>, tonic::Status> {
-        let grid_tensors = self
-            .ready_response()
-            .map_or(GridTensors::Positions, GridTensors::declared);
-        self.generate_tokenspeed_streams_for_model(req, grid_tensors)
+        self.generate_tokenspeed_streams_for_model(req, self.meta.tokenspeed.grid_tensors)
             .await
     }
 
@@ -1006,50 +1392,83 @@ impl ZmqEngineClient {
         req: tokenspeed_proto::GenerateRequest,
         grid_tensors: GridTensors,
     ) -> Result<Vec<TokenSpeedGenerateStream>, tonic::Status> {
+        self.tokenspeed_streams(req, grid_tensors, None).await
+    }
+
+    async fn tokenspeed_streams(
+        &self,
+        mut req: tokenspeed_proto::GenerateRequest,
+        grid_tensors: GridTensors,
+        session: Option<TokenSpeedCacheSession<'_>>,
+    ) -> Result<Vec<TokenSpeedGenerateStream>, tonic::Status> {
         let ZmqBackend::TokenSpeed(client) = &self.backend else {
             return Err(wrong_wire(&self.backend, "TokenSpeed", "generate"));
         };
         // A disaggregated encode worker lists `encode` alone: it runs no
         // language model, so the gRPC servicer's words for its Generate.
-        if !client
-            .engines()
-            .iter()
-            .any(|engine| engine.ready_response.takes_generate())
+        let declared = &self.meta.tokenspeed;
+        if session.is_some() && !declared.can_tag_sessions {
+            return Err(tonic::Status::failed_precondition(
+                "TokenSpeed worker does not declare cache_session_id",
+            ));
+        }
+        if matches!(
+            session,
+            Some(TokenSpeedCacheSession::DemoteIdleChildren { .. })
+        ) && !self.tokenspeed_wire_carries_control_calls()
         {
+            return Err(tonic::Status::failed_precondition(
+                "TokenSpeed worker does not declare control calls",
+            ));
+        }
+        if !declared.takes_generate {
             return Err(tonic::Status::failed_precondition(
                 "Generate is unavailable on TokenSpeed encode workers",
             ));
         }
         // A constraint the engine's grammar backend cannot enforce is refused
         // here, before anything reaches the engine, as on every wire.
-        if let Some(sp) = req.sampling_params.as_ref() {
-            refuse_unenforceable_constraint(
-                tokenspeed_constraint_ref(sp),
-                self.structured_outputs_support(),
-            )
-            .map_err(tonic::Status::invalid_argument)?;
+        if let Some(sp) = req.sampling_params.as_mut() {
+            let support = self.structured_outputs_support();
+            tokenspeed_send_answer_tag_as_schema(sp, support);
+            refuse_unenforceable_constraint(tokenspeed_constraint_ref(sp), support)
+                .map_err(constraint_refused_status)?;
         }
-        let max_model_len = self.prompt_bound()?;
-        // The ranks as the engine numbers them: a disaggregated request is
-        // placed on a prefill engine by its room's residue, a pinned one
-        // elsewhere by its pin.
-        let ranks = RankIndices::of(client.engines());
-        let logprobs = LogprobColumns::of(client.engines());
+        let connection = TokenSpeedConnection {
+            grid_tensors,
+            max_model_len: self.prompt_bound()?,
+            // The ranks as the engine numbers them: a disaggregated request is
+            // placed on a prefill engine by its room's residue, a pinned one
+            // elsewhere by its pin.
+            ranks: &declared.ranks,
+            logprobs: declared.logprobs,
+            yields: &self.meta.pin_yield,
+        };
         // Sub-streams submitted before a mid-loop failure are dropped with the
         // error, which auto-aborts their engine-side requests.
         let mut streams = Vec::new();
         for (index, sub) in fan_out_tokenspeed_requests(req).into_iter().enumerate() {
-            let request = translate_request_tokenspeed_for(
-                sub,
-                grid_tensors,
-                max_model_len,
-                &ranks,
-                logprobs,
-                &self.meta.pin_yield,
-            )
-            .map_err(tonic::Status::invalid_argument)?;
-            let stream = client.submit(request).await.map_err(zmq_status)?;
-            streams.push(TokenSpeedGenerateStream::new(stream, index as u32));
+            let request = translate_request_tokenspeed_for(sub, &connection)
+                .map_err(tonic::Status::invalid_argument)?;
+            let usage = match session {
+                Some(TokenSpeedCacheSession::DemoteIdleChildren { id, parent }) => {
+                    let cache = self
+                        .meta
+                        .tokenspeed_session_cache
+                        .get_or_init(Default::default);
+                    Some(cache.begin(id, parent, |ids| queue_idle_children(client, ids)))
+                }
+                _ => None,
+            };
+            let stream = match session {
+                Some(
+                    TokenSpeedCacheSession::Tag(id)
+                    | TokenSpeedCacheSession::DemoteIdleChildren { id, .. },
+                ) => client.submit_with_cache_session(request, id).await,
+                None => client.submit(request).await,
+            }
+            .map_err(zmq_status)?;
+            streams.push(TokenSpeedGenerateStream::new(stream, index as u32, usage));
         }
         Ok(streams)
     }
@@ -1072,15 +1491,7 @@ impl ZmqEngineClient {
         let ZmqBackend::TokenSpeed(client) = &self.backend else {
             return Err(wrong_wire(&self.backend, "TokenSpeed", "encode"));
         };
-        let encoders: Vec<&ConnectedEngine> = client
-            .engines()
-            .iter()
-            .filter(|engine| {
-                engine
-                    .ready_response
-                    .lists_request_kind(REQUEST_KIND_ENCODE)
-            })
-            .collect();
+        let encoders = &self.meta.tokenspeed.encoders;
         if encoders.is_empty() {
             return Err(tonic::Status::failed_precondition(
                 "Encode is not served by this engine: its handshake lists no encode request on \
@@ -1095,7 +1506,7 @@ impl ZmqEngineClient {
         let residue = request.bootstrap_room.rem_euclid(encoders.len() as i64) as usize;
         client
             .send_typed(
-                &encoders[residue].engine_id,
+                &encoders[residue],
                 TokenSpeedRequestType::Encode.to_frame(),
                 payload,
                 aux_frames,
@@ -1181,7 +1592,7 @@ impl ZmqEngineClient {
     /// identity supplied by an untrusted RPC caller.
     pub async fn generate_sglang_streams_dispatching_with_mm_hasher(
         &self,
-        req: sglang_proto::GenerateRequest,
+        mut req: sglang_proto::GenerateRequest,
         trace_headers: Option<BTreeMap<String, String>>,
         dispatcher: Option<&Arc<dyn SglangEncodeDispatcher>>,
         hasher: Option<&crate::SglangCpuMmHasher>,
@@ -1193,19 +1604,17 @@ impl ZmqEngineClient {
         };
         // A constraint the engine's grammar backend cannot enforce is refused
         // here, before anything reaches the engine, as on every wire.
-        if let Some(sp) = req.sampling_params.as_ref() {
-            refuse_unenforceable_constraint(
-                sglang_constraint_ref(sp),
-                self.structured_outputs_support(),
-            )
-            .map_err(tonic::Status::invalid_argument)?;
+        if let Some(sp) = req.sampling_params.as_mut() {
+            let support = self.structured_outputs_support();
+            sglang_send_answer_tag_as_schema(sp, support);
+            refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)
+                .map_err(constraint_refused_status)?;
         }
         let max_model_len = self.prompt_bound()?;
         // The connected scheduler ranks: a request is placed among them as
         // the engine's own dispatcher would place it, by its data-parallel
         // pin, or on a prefill side that follows the room by its room's
         // residue ([`Self::note_engine_places_by_rendezvous_room`]).
-        let ranks = client.engines().len();
         let placement = if self.meta.engine_places_by_rendezvous_room.get().is_none() {
             RankPlacement::Pin
         } else if self.meta.engine_ranks_are_replicas.get().is_some() {
@@ -1213,19 +1622,20 @@ impl ZmqEngineClient {
         } else {
             RankPlacement::RoomResidue
         };
+        let connection = SglangConnection {
+            max_model_len,
+            ranks: client.engines().len(),
+            placement,
+            yields: &self.meta.pin_yield,
+            per_image: self.meta.per_image,
+        };
         let mut streams = Vec::new();
         // Fan-out clones share identical media; cache only within this request.
         let mut shared_hashes = None;
         for (index, sub) in fan_out_sglang_requests(req).into_iter().enumerate() {
             let media_refs = sub.mm_inputs.as_deref().and_then(encode_media_refs);
-            let mut request = translate_request_sglang(
-                sub,
-                max_model_len,
-                ranks,
-                placement,
-                &self.meta.pin_yield,
-            )
-            .map_err(tonic::Status::invalid_argument)?;
+            let mut request = translate_request_sglang(sub, &connection)
+                .map_err(tonic::Status::invalid_argument)?;
             request.trace_headers.clone_from(&trace_headers);
             if let (Some(hasher), Some(mm)) = (hasher, request.mm_inputs.as_mut()) {
                 hasher
@@ -1362,7 +1772,7 @@ impl ZmqEngineClient {
     /// engine's own spans.
     pub async fn generate_trtllm_streams(
         &self,
-        req: trtllm_proto::GenerateRequest,
+        mut req: trtllm_proto::GenerateRequest,
         trace_headers: Option<BTreeMap<String, String>>,
     ) -> Result<Vec<TrtllmGenerateStream>, tonic::Status> {
         let ZmqBackend::Trtllm(client) = &self.backend else {
@@ -1372,11 +1782,10 @@ impl ZmqEngineClient {
         };
         // A constraint the engine's grammar backend cannot enforce is refused
         // here, before anything reaches the engine, as on every wire.
-        refuse_unenforceable_constraint(
-            trtllm_constraint_ref(&req),
-            self.structured_outputs_support(),
-        )
-        .map_err(tonic::Status::invalid_argument)?;
+        let support = self.structured_outputs_support();
+        trtllm_send_answer_tag_as_schema(&mut req, support);
+        refuse_unenforceable_constraint(trtllm_constraint_ref(&req), support)
+            .map_err(constraint_refused_status)?;
         let max_model_len = self.prompt_bound()?;
         let mut streams = Vec::new();
         for (index, sub) in fan_out_trtllm_requests(req).into_iter().enumerate() {
@@ -1675,6 +2084,18 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Tell `signal` at every write that may move this client's load figures
+    /// (the ZMQ client's `signal_loads`): a reader that pushes them waits on
+    /// it instead of polling.
+    pub fn signal_loads(&self, signal: LoadSignal) {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.signal_loads(signal),
+            ZmqBackend::TokenSpeed(client) => client.signal_loads(signal),
+            ZmqBackend::Sglang(client) => client.signal_loads(signal),
+            ZmqBackend::Trtllm(client) => client.signal_loads(signal),
+        }
+    }
+
     /// Prompt tokens of the in-flight requests without a first output yet
     /// (the ZMQ client's `prefill_pending_tokens`).
     pub fn prefill_pending_tokens(&self) -> u64 {
@@ -1712,13 +2133,36 @@ impl ZmqEngineClient {
 
     /// Per-rank load from the piggybacked scheduler stats (SMG's DP routing
     /// signal), in the same shape as the gRPC `GetLoads` response. A rank that
-    /// has not reported yet has no entry.
+    /// has not reported yet has no entry. An entry is numbered by its
+    /// engine's index.
     pub fn get_loads(&self) -> WorkerLoadResponse {
         let loads: Vec<SchedulerLoadSnapshot> = self
             .engines()
             .iter()
-            .filter_map(|engine| self.rank_load(engine.engine_id.engine_index()?))
+            .filter_map(|engine| self.reported_load(engine.engine_id.engine_index()?))
             .collect();
+        WorkerLoadResponse {
+            timestamp: String::new(),
+            dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+            loads,
+            ..Default::default()
+        }
+    }
+
+    /// [`get_loads`](Self::get_loads) with each entry numbered by the rank a
+    /// pin reaches, for a reader that scopes the answer to rank workers. A
+    /// TokenSpeed rank is its engine's index only when the ranks dialled in
+    /// at indices 0..n in rank order; the other dialects place a pin by
+    /// index.
+    pub fn get_loads_by_rank(&self) -> WorkerLoadResponse {
+        let ZmqBackend::TokenSpeed(_) = &self.backend else {
+            return self.get_loads();
+        };
+        // The rank table was read off the engines of this connection: every
+        // index it holds is a connected engine's.
+        let loads = loads_by_rank(&self.meta.tokenspeed.ranks, |index| {
+            self.reported_load(index)
+        });
         WorkerLoadResponse {
             timestamp: String::new(),
             dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
@@ -1734,14 +2178,32 @@ impl ZmqEngineClient {
     pub fn rank_load(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
         self.engines()
             .iter()
-            .any(|engine| engine.engine_id.engine_index() == Some(dp_rank))
-            .then(|| self.engine_load(dp_rank))
+            .any(|engine| {
+                #[cfg(test)]
+                self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
+                engine.engine_id.engine_index() == Some(dp_rank)
+            })
+            .then(|| self.reported_load(dp_rank))
             .flatten()
+    }
+
+    /// The entry of the engine at `engine_index`, `None` until it has
+    /// reported: for a caller that holds the index of a connected engine,
+    /// which [`rank_load`](Self::rank_load) finds out by a search of the
+    /// engines.
+    fn reported_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
+        self.engine_load(engine_index)
             .map(|load| SchedulerLoadSnapshot {
-                dp_rank: i32::try_from(dp_rank).unwrap_or(i32::MAX),
+                dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
                 num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
                 num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
                 token_usage: load.kv_cache_usage,
+                num_resident_tokens: load
+                    .num_resident_tokens
+                    .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
+                num_waiting_uncached_tokens: load
+                    .num_waiting_uncached_tokens
+                    .map_or(0, |tokens| i32::try_from(tokens).unwrap_or(i32::MAX)),
                 ..Default::default()
             })
     }
@@ -1834,6 +2296,10 @@ impl ZmqEngineClient {
             ZmqBackend::Vllm(_) => ZmqServerInfo::Vllm(Box::new(vllm::GetServerInfoResponse {
                 data_parallel_size: i32::try_from(data_parallel_size).unwrap_or(i32::MAX),
                 server_type: "vllm".to_string(),
+                cache_partition_fields: ZmqDialect::Vllm
+                    .cache_partition_fields()
+                    .unwrap_or_default()
+                    .to_string(),
                 ..Default::default()
             })),
             // TokenSpeed's server-info proto carries no data-parallel size or
@@ -1843,10 +2309,13 @@ impl ZmqEngineClient {
                 ZmqServerInfo::TokenSpeed(Box::<tokenspeed_proto::GetServerInfoResponse>::default())
             }
             // The handshake carries the version (as `vllm_version`) and the KV
-            // capacity; `server_args` has no source on this wire.
+            // capacity. `server_args` holds only the adapter's own fact.
             ZmqBackend::Sglang(_) => {
                 let ready = self.ready_response();
                 ZmqServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+                    server_args: Some(prost_types::Struct {
+                        fields: BTreeMap::from([cache_partition_fields_arg()]),
+                    }),
                     // The plugin reports `sglang-<version>` in the shared
                     // field; the gRPC servicer reports the bare version.
                     sglang_version: ready
@@ -1891,8 +2360,10 @@ impl ZmqEngineClient {
                     world_size: ready
                         .map_or(1, |r| i32::try_from(r.world_size).unwrap_or(i32::MAX)),
                     // The handshake does not say which structural-tag
-                    // vocabulary the engine's grammar compiler takes.
+                    // vocabulary the engine's grammar compiler takes, nor
+                    // where the engine starts a grammar.
                     structural_tag_vocabulary: String::new(),
+                    constrained_decoding_start: String::new(),
                 }))
             }
         }
@@ -1907,19 +2378,53 @@ pub(crate) fn zmq_status(error: engine_zmq_client::Error) -> tonic::Status {
 /// failure of its engine out to every request in flight as the one error
 /// shared (`Error::Shared`), and a shared error answers as the bare one.
 fn zmq_status_of(error: &engine_zmq_client::Error) -> tonic::Status {
+    if let engine_zmq_client::Error::Shared(inner) = error {
+        return zmq_status_of(inner);
+    }
+    // Everything not better served elsewhere is INTERNAL, including the
+    // dispatcher's terminal `Shared(Decode)` after a run of undecodable
+    // output frames. A later submit on that same dead client reads as
+    // `ClientClosed` and so UNAVAILABLE; the asymmetry is intentional. The
+    // requests in flight when decoding failed saw the protocol mismatch
+    // itself, which replaying on another worker of the same build will not
+    // cure, while the later submit only finds a closed link.
+    if is_served_elsewhere(error) {
+        tonic::Status::unavailable(error.to_string())
+    } else {
+        tonic::Status::internal(error.to_string())
+    }
+}
+
+/// Whether `error` says the engine, or the link to it, is gone or not
+/// taking input, rather than anything about the request: such a request is
+/// better served elsewhere.
+///
+/// A failure of the engine link itself (its socket's I/O, the ZMQ
+/// transport, a client closed under the call) says the same as a dead
+/// engine: an engine killed under the servicer surfaces as `Broken pipe` on
+/// the next send. Reporting it as INTERNAL would tell the router the worker
+/// failed on this payload, a definitive answer it does not replay. In-flight
+/// requests see the dispatcher's terminal error wrapped in `Shared`, so the
+/// check looks through it.
+///
+/// A request stream closed without a terminal output is also not served
+/// here, though the engine behind it is healthy: the dispatcher always
+/// delivers a terminal error before it drops the senders on an engine
+/// death, so a bare close only arises when it retires a request vLLM listed
+/// as finished out of band, or when the client itself is dropped.
+fn is_served_elsewhere(error: &engine_zmq_client::Error) -> bool {
+    use engine_zmq_client::Error;
     match error {
-        engine_zmq_client::Error::Shared(inner) => zmq_status_of(inner),
-        // The engine is gone, is not taking input right now, or the
-        // connector to it is shutting down (its engine died, or the servicer
-        // drains): either way this request is better served elsewhere.
-        engine_zmq_client::Error::EngineCoreDead
-        | engine_zmq_client::Error::EngineInputBlocked { .. }
-        | engine_zmq_client::Error::EngineInputFull { .. }
-        | engine_zmq_client::Error::EngineInputBytesFull { .. }
-        | engine_zmq_client::Error::ClientClosed { .. } => {
-            tonic::Status::unavailable(error.to_string())
-        }
-        other => tonic::Status::internal(other.to_string()),
+        Error::EngineCoreDead
+        | Error::Io(_)
+        | Error::Transport(_)
+        | Error::ClientClosed { .. }
+        | Error::EngineInputBlocked { .. }
+        | Error::EngineInputFull { .. }
+        | Error::EngineInputBytesFull { .. }
+        | Error::RequestStreamClosed { .. } => true,
+        Error::Shared(inner) => is_served_elsewhere(inner),
+        _ => false,
     }
 }
 
@@ -1939,6 +2444,47 @@ async fn control_on_every_rank<P: EngineProtocol>(
         .await
         .map_err(utility_status)?;
     Ok(replies.iter().map(control_outcome).collect())
+}
+
+/// Enqueue hints on the worker's input FIFO before the parent's generation.
+fn queue_idle_children(client: &TokenSpeedClient, ids: Vec<String>) {
+    let count = ids.len();
+    let args = [json_to_msgpack(
+        serde_json::json!({ "session_ids": ids, "ended": false }),
+    )];
+    for engine in client.engines() {
+        let reply = match client.queue_utility(
+            &engine.engine_id,
+            "demote_sessions",
+            &args,
+            Duration::from_secs(30),
+        ) {
+            Ok(reply) => reply,
+            Err(error) => {
+                tracing::warn!(count, %error, "TokenSpeed idle-child hint enqueue failed");
+                continue;
+            }
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "shutdown may discard the observation of an already queued cache hint"
+        )]
+        tokio::spawn(async move {
+            match reply.await {
+                Ok(value) => match control_outcome(&value) {
+                    (true, message) => {
+                        tracing::debug!(count, %message, "TokenSpeed idle-child hint applied");
+                    }
+                    (false, message) => {
+                        tracing::warn!(count, %message, "TokenSpeed idle-child hint rejected");
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(count, %error, "TokenSpeed idle-child hint reply failed");
+                }
+            }
+        });
+    }
 }
 
 /// A JSON value as the msgpack value the engine's control call reads: maps
@@ -2017,7 +2563,7 @@ mod tests {
             connect_to_frontend, default_ready_response, hello, EngineInbound, MockEngine,
         },
         protocol::vllm::request::UtilityCall,
-        EngineId,
+        EngineId, EngineLiveness,
     };
     use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
     use openai_protocol::worker::RuntimeType;
@@ -2025,6 +2571,272 @@ mod tests {
 
     use super::*;
     use crate::{eos::EosTokenIds, test_support::connected_pair};
+
+    async fn managed_decode_pair() -> (
+        ZmqEngineClient,
+        MockEngine,
+        tempfile::TempDir,
+        managed::InputBinding,
+    ) {
+        use engine_zmq_client::protocol::handshake::ManagedSglangHandshake;
+        let mut ready = default_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "decode".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+        });
+        let (client, engine, directory) =
+            crate::test_support::connected_pair_declaring(RuntimeType::Sglang, ready).await;
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-rid".into(),
+            decode_rid: "managed-decode".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 1,
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        (client, engine, directory, binding)
+    }
+
+    fn managed_decode_request() -> sglang_proto::GenerateRequest {
+        sglang_proto::GenerateRequest {
+            request_id: "managed-decode".into(),
+            tokenized: Some(sglang_proto::TokenizedInput {
+                input_ids: vec![1, 2, 3],
+                original_text: String::new(),
+            }),
+            sampling_params: Some(sglang_proto::SamplingParams {
+                max_new_tokens: Some(8),
+                ..Default::default()
+            }),
+            logprob_start_len: -1,
+            ..Default::default()
+        }
+    }
+
+    /// Managed Abort bypasses the Add byte budget and keeps the terminal output observer alive.
+    #[tokio::test]
+    async fn managed_abort_bypasses_add_budget_and_preserves_submission_boundary() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, encode_msgpack},
+            protocol::sglang::{output::BatchTokenIDSlimOutput, request::SglangRequestType},
+        };
+        use futures::StreamExt;
+        let (client, mut engine, _directory, binding) = managed_decode_pair().await;
+        let native = client.sglang_client("test").unwrap();
+        native.set_input_byte_limit(1);
+        assert!(client
+            .generate_sglang_managed(managed_decode_request(), &binding, None, None)
+            .await
+            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), engine.recv_request())
+                .await
+                .is_err()
+        );
+        native.set_input_byte_limit(1 << 20);
+        let mut stream = client
+            .generate_sglang_managed(managed_decode_request(), &binding, None, None)
+            .await
+            .unwrap();
+        let _ = engine.recv_request().await.unwrap();
+        native.set_input_byte_limit(1);
+        client
+            .abort_sglang_managed(0, "managed-decode")
+            .expect("Abort must bypass the Add byte budget");
+        let abort = engine.recv_request().await.unwrap();
+        assert_eq!(abort[0], SglangRequestType::Abort.to_frame());
+        assert_eq!(
+            decode_msgpack::<Vec<String>>(&abort[1]).unwrap(),
+            vec!["managed-decode"]
+        );
+        let terminal = BatchTokenIDSlimOutput {
+            rids: vec!["managed-decode".into()],
+            output_ids: vec![vec![]],
+            finished_reasons: vec!["abort".into()],
+            finished_messages: vec![Some("cancelled".into())],
+            finished_matched: vec![None],
+            output_token_logprobs_val: vec![vec![]],
+            output_token_logprobs_idx: vec![vec![]],
+            prompt_tokens: vec![3],
+            completion_tokens: vec![0],
+            cached_tokens: vec![0],
+            ..Default::default()
+        };
+        engine
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&terminal).unwrap())])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stream.next().await.is_some() {}
+        })
+        .await
+        .expect("native terminal must reach the retained observer");
+        assert!(stream.native_terminal_received());
+    }
+
+    #[tokio::test]
+    async fn managed_prefill_stamps_num_items_assigned_for_images_and_videos() {
+        use engine_zmq_client::{
+            codec::decode_msgpack,
+            protocol::{
+                handshake::ManagedSglangHandshake,
+                sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+            },
+        };
+
+        let mut ready = default_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "prefill".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+        });
+        let (client, mut engine, _directory) =
+            crate::test_support::connected_pair_declaring(RuntimeType::Sglang, ready).await;
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-rid".into(),
+            decode_rid: "decode-rid".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 7,
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        let mut req = managed_decode_request();
+        req.request_id = "prefill-rid".into();
+        req.tokenized.as_mut().unwrap().original_text = "media prompt".into();
+
+        let mixed_ext = ManagedExternalEncode::single("http://enc:30000", 2, 1);
+        let _stream_mixed = client
+            .generate_sglang_managed(req.clone(), &binding, Some(&mixed_ext), None)
+            .await
+            .unwrap();
+        let frame = engine.recv_request().await.unwrap();
+        assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        assert_eq!(wire.need_wait_for_mm_inputs, Some(true));
+        assert_eq!(
+            wire.num_items_assigned,
+            Some(BTreeMap::from([(1, vec![2]), (2, vec![1])]))
+        );
+        assert_eq!(wire.encoder_urls, Some(vec!["http://enc:30000".into()]));
+
+        let mut video_binding = binding.clone();
+        video_binding.prefill_rid = "prefill-rid-video".into();
+        req.request_id = "prefill-rid-video".into();
+        let video_ext = ManagedExternalEncode::single("http://enc:30000", 0, 1);
+        let _stream_video = client
+            .generate_sglang_managed(req.clone(), &video_binding, Some(&video_ext), None)
+            .await
+            .unwrap();
+        let frame = engine.recv_request().await.unwrap();
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        assert_eq!(
+            wire.num_items_assigned,
+            Some(BTreeMap::from([(2, vec![1])]))
+        );
+
+        let mut fanout_binding = binding;
+        fanout_binding.prefill_rid = "prefill-rid-fanout".into();
+        req.request_id = "prefill-rid-fanout".into();
+        let fanout_ext = ManagedExternalEncode {
+            encoder_urls: vec!["http://enc0:30000".into(), "http://enc1:30000".into()],
+            image_counts: vec![2, 2],
+            video_counts: vec![1, 0],
+        };
+        let _stream_fanout = client
+            .generate_sglang_managed(req, &fanout_binding, Some(&fanout_ext), None)
+            .await
+            .unwrap();
+        let frame = engine.recv_request().await.unwrap();
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        assert_eq!(wire.need_wait_for_mm_inputs, Some(true));
+        assert_eq!(
+            wire.encoder_urls,
+            Some(vec!["http://enc0:30000".into(), "http://enc1:30000".into()])
+        );
+        assert_eq!(
+            wire.num_items_assigned,
+            Some(BTreeMap::from([(1, vec![2, 2]), (2, vec![1, 0])]))
+        );
+    }
+
+    #[tokio::test]
+    async fn sglang_managed_prefill_sets_disagg_prefill_dp_rank_on_replica_dp() {
+        use engine_zmq_client::{
+            codec::decode_msgpack,
+            mock_engine::connect_to_frontend,
+            protocol::{
+                handshake::ManagedSglangHandshake,
+                sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+            },
+            EngineId,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let mut ready = default_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "prefill".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+        });
+        let (client, rank0, rank1) = tokio::join!(
+            ZmqEngineClient::connect(
+                &handshake,
+                &input,
+                &output,
+                2,
+                "m".to_string(),
+                crate::eos::EosTokenIds::default(),
+                RuntimeType::Sglang,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready.clone()),
+            connect_to_frontend(&handshake, EngineId::from_engine_index(1), ready),
+        );
+        let client = client.unwrap();
+        let _rank0 = rank0.unwrap();
+        let mut rank1 = rank1.unwrap();
+        client.note_engine_ranks_are_replicas();
+
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-dp-rid".into(),
+            decode_rid: "decode-dp-rid".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 7,
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        let mut req = managed_decode_request();
+        req.request_id = "prefill-dp-rid".into();
+        // Disagreeing/out-of-range caller pin must yield to binding.bootstrap.room (7 % 2 == 1).
+        req.data_parallel_rank = Some(0);
+        req.tokenized.as_mut().unwrap().original_text = "media prompt".into();
+
+        let ext = ManagedExternalEncode::single("http://enc:30000", 1, 0);
+        let _stream = client
+            .generate_sglang_managed(req, &binding, Some(&ext), None)
+            .await
+            .unwrap();
+        let frame = rank1.recv_request().await.unwrap();
+        assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        assert_eq!(wire.routed_dp_rank, Some(1));
+        assert_eq!(wire.disagg_prefill_dp_rank, Some(1));
+    }
 
     /// A route's JSON body becomes the control call's msgpack argument field
     /// by field: integers stay integers (one above `i64` included), floats
@@ -2094,8 +2906,9 @@ mod tests {
             zmq_status(engine_zmq_client::Error::EngineCoreDead).code(),
             Code::Unavailable
         );
-        let engine_failure = zmq_status(engine_zmq_client::Error::RequestStreamClosed {
-            request_id: "req-1".to_string(),
+        let engine_failure = zmq_status(engine_zmq_client::Error::Decode {
+            target_type: "EngineCoreOutputs",
+            message: "bad frame".to_string(),
         });
         assert_eq!(engine_failure.code(), Code::Internal, "{engine_failure:?}");
     }
@@ -2136,13 +2949,52 @@ mod tests {
             "{ended:?}"
         );
         let nested = zmq_status(engine_zmq_client::Error::Shared(Arc::new(
-            engine_zmq_client::Error::Shared(Arc::new(
-                engine_zmq_client::Error::RequestStreamClosed {
-                    request_id: "req-2".to_string(),
-                },
-            )),
+            engine_zmq_client::Error::Shared(Arc::new(engine_zmq_client::Error::Decode {
+                target_type: "EngineCoreOutputs",
+                message: "bad frame".to_string(),
+            })),
         )));
         assert_eq!(nested.code(), Code::Internal, "{nested:?}");
+    }
+
+    /// A lost engine link is "not served now", as a dead engine is, never
+    /// the worker's own failure on the payload: the router does not replay
+    /// an INTERNAL on the worker, so a killed engine must not read as one.
+    /// In-flight requests receive the dispatcher's error wrapped in `Shared`.
+    #[test]
+    fn a_lost_engine_link_is_unavailable_not_internal() {
+        use engine_zmq_client::Error;
+
+        let broken_pipe = Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(zmq_status(broken_pipe).code(), Code::Unavailable);
+        let closed = || Error::ClientClosed {
+            message: "engine output reader exited".to_string(),
+        };
+        assert_eq!(zmq_status(closed()).code(), Code::Unavailable);
+        assert_eq!(zmq_status(Error::EngineCoreDead).code(), Code::Unavailable);
+        let transport = Error::Transport(zeromq::ZmqError::NoMessage);
+        assert_eq!(zmq_status(transport).code(), Code::Unavailable);
+        // A stream closed without a terminal output is not served here,
+        // but the engine behind it is healthy: see `is_served_elsewhere`.
+        let stream_closed = || Error::RequestStreamClosed {
+            request_id: "r".to_string(),
+        };
+        assert_eq!(zmq_status(stream_closed()).code(), Code::Unavailable);
+        let shared_dead = Error::Shared(Arc::new(Error::EngineCoreDead));
+        assert_eq!(zmq_status(shared_dead).code(), Code::Unavailable);
+        let shared_closed = Error::Shared(Arc::new(closed()));
+        assert_eq!(zmq_status(shared_closed).code(), Code::Unavailable);
+        let decode = || Error::Decode {
+            target_type: "EngineCoreOutputs",
+            message: "bad frame".to_string(),
+        };
+        assert_eq!(zmq_status(decode()).code(), Code::Internal);
+        // The dispatcher's terminal decode failure stays INTERNAL even though
+        // a later submit on the same dead client is UNAVAILABLE: the requests
+        // in flight saw a protocol mismatch, which a replay elsewhere will
+        // not cure (see `zmq_status`).
+        let shared_decode = Error::Shared(Arc::new(decode()));
+        assert_eq!(zmq_status(shared_decode).code(), Code::Internal);
     }
 
     /// A connected client over a throwaway ipc endpoint. The mock engine is
@@ -2263,7 +3115,24 @@ mod tests {
         let base_url = format!("ipc://{}", dir.path().join("w").display());
         let handshake = format!("ipc://{}", dir.path().join("hs.sock").display());
 
-        let (gave_up, engine) = tokio::join!(
+        // The first connect gives up after one second of silence. Until its
+        // HELLO is answered the engine counts as alive, with a sign of life on
+        // every poll and the engine polled first, so a starved host cannot
+        // spend that second on the greeting: it runs out in the READY wait.
+        let alive = EngineLiveness::new();
+        let first_startup = StartupBudget {
+            silence: Duration::from_secs(1),
+            ceiling: None,
+            liveness: Some(alive.clone()),
+        };
+        let greeted = hello(&handshake, EngineId::from_engine_index(0));
+        tokio::pin!(greeted);
+        let (engine, gave_up) = tokio::join!(
+            biased;
+            std::future::poll_fn(|cx| {
+                alive.touch();
+                std::future::Future::poll(greeted.as_mut(), cx)
+            }),
             connect_with_eos(
                 &base_url,
                 "m".to_string(),
@@ -2271,9 +3140,8 @@ mod tests {
                 Handshake::TcpOrIpc(&handshake),
                 1,
                 EosTokenIds::default(),
-                Duration::from_secs(1),
+                first_startup,
             ),
-            hello(&handshake, EngineId::from_engine_index(0)),
         );
         let Err(reason) = gave_up else {
             panic!("the first connect must give up its READY wait");
@@ -2281,8 +3149,20 @@ mod tests {
         assert!(reason.contains("waiting for READY"), "{reason}");
         let engine = engine.expect("HELLO/INIT with the first connect");
         // The dropped listeners' socket files go on their own tasks; the
-        // gateway retries a health probe later.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // gateway retries a health probe later, the test once they are gone.
+        let (greeting, input, output) =
+            zmq_socket_addresses(&base_url, Handshake::TcpOrIpc(&handshake)).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while [&greeting, &input, &output].into_iter().any(|endpoint| {
+                endpoint
+                    .strip_prefix("ipc://")
+                    .is_some_and(|path| Path::new(path).exists())
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the dropped listeners' socket files go");
 
         let (client, engine) = tokio::join!(
             connect_with_eos(
@@ -2710,9 +3590,55 @@ mod tests {
         );
     }
 
+    /// Each runtime's dialect names the cache partition fields that its
+    /// translation gives to the engine. A runtime with no dialect names none.
+    #[test]
+    fn each_dialect_names_the_cache_partition_fields_it_forwards() {
+        for (runtime, fields) in [
+            (RuntimeType::Vllm, Some("cache_salt")),
+            (RuntimeType::Unspecified, Some("cache_salt")),
+            (RuntimeType::Sglang, Some("cache_salt,extra_key")),
+            (RuntimeType::TokenSpeed, None),
+            (RuntimeType::Trtllm, None),
+            (RuntimeType::Mlx, None),
+        ] {
+            assert_eq!(
+                ZmqDialect::for_runtime(runtime).and_then(ZmqDialect::cache_partition_fields),
+                fields,
+                "{runtime}"
+            );
+        }
+    }
+
+    /// The vLLM lane gives `cache_salt` to the engine, so its server info
+    /// gives the worker the `cache_partition_fields` label.
+    #[tokio::test]
+    async fn a_direct_zmq_vllm_worker_advertises_the_cache_partition_fields() {
+        use smg_grpc_client::engine_labels::ServerInfo;
+
+        let (client, _engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let ZmqServerInfo::Vllm(info) = client.server_info() else {
+            panic!("expected vLLM server info");
+        };
+        let labels = ServerInfo::Vllm(info).to_labels();
+        assert_eq!(
+            labels.get("cache_partition_fields").map(String::as_str),
+            Some("cache_salt")
+        );
+    }
+
     /// `count` mock ranks behind one vLLM-dialect client, kept alive so they
     /// can answer utility calls.
     async fn connected_ranks(dir: &Path, count: usize) -> (ZmqEngineClient, Vec<MockEngine>) {
+        connected_ranks_with_eos(dir, count, EosTokenIds::default()).await
+    }
+
+    /// [`connected_ranks`] with a connect-time EOS set.
+    async fn connected_ranks_with_eos(
+        dir: &Path,
+        count: usize,
+        eos: EosTokenIds,
+    ) -> (ZmqEngineClient, Vec<MockEngine>) {
         let ep = |name: &str| format!("ipc://{}", dir.join(name).display());
         let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
         let ranks = (0..count as u32).map(|rank| {
@@ -2732,7 +3658,7 @@ mod tests {
                 &output,
                 count,
                 "org/repo".to_string(),
-                EosTokenIds::default(),
+                eos,
                 RuntimeType::Vllm,
                 Duration::from_secs(10)
             ),
@@ -2772,6 +3698,120 @@ mod tests {
             engine.expect("mock engine");
         }
         client.expect("adapter connect")
+    }
+
+    /// A load read of every engine takes each load by its engine's index and
+    /// searches the engine list for none of them, by the list and by rank
+    /// alike; the read of one rank alone still searches it. The entries and
+    /// their order are those of the list and of the rank table.
+    #[tokio::test]
+    async fn a_load_read_of_every_engine_searches_the_engine_list_for_none() {
+        use engine_zmq_client::{
+            codec::encode_msgpack, protocol::tokenspeed::output::BatchTokenIDOutSlim,
+        };
+
+        let mut compared_by_both_reads = Vec::new();
+        for count in [2_u32, 8, 32] {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            // The ranks dial in against their indices, so the two reads
+            // differ in their order.
+            let ranks = (0..count).map(|index| {
+                connect_to_frontend(
+                    &handshake,
+                    EngineId::from_engine_index(index),
+                    EngineCoreReadyResponse {
+                        data_parallel_rank: count - 1 - index,
+                        ..default_ready_response()
+                    },
+                )
+            });
+            let (client, engines) = tokio::join!(
+                ZmqEngineClient::connect(
+                    &handshake,
+                    &input,
+                    &output,
+                    count as usize,
+                    "org/repo".to_string(),
+                    EosTokenIds::default(),
+                    RuntimeType::TokenSpeed,
+                    Duration::from_secs(10)
+                ),
+                futures::future::join_all(ranks),
+            );
+            let client = client.expect("adapter connect");
+            // Every engine reports a load that names it.
+            let mut engines: Vec<MockEngine> = engines
+                .into_iter()
+                .map(|engine| engine.expect("mock engine"))
+                .collect();
+            for (index, engine) in (0..count).zip(&mut engines) {
+                let report = BatchTokenIDOutSlim {
+                    engine_index: index,
+                    num_running: u64::from(index) + 1,
+                    kv_total_pages: 1,
+                    ..Default::default()
+                };
+                engine
+                    .send_output(vec![bytes::Bytes::from(encode_msgpack(&report).unwrap())])
+                    .await
+                    .unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while (0..count).any(|index| client.engine_load(index).is_none()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("every load report arrives");
+
+            let running_of = |index: u32| i32::try_from(index).unwrap() + 1;
+            let entries = |read: WorkerLoadResponse| -> Vec<(i32, i32)> {
+                assert_eq!(read.dp_rank_count, i32::try_from(count).unwrap());
+                read.loads
+                    .iter()
+                    .map(|load| (load.dp_rank, load.num_running_reqs))
+                    .collect()
+            };
+            let compared = || client.meta.engines_compared.swap(0, Ordering::Relaxed);
+            compared();
+            // By the list: an entry an engine, numbered by its index.
+            let listed: Vec<u32> = client
+                .engines()
+                .iter()
+                .filter_map(|engine| engine.engine_id.engine_index())
+                .collect();
+            assert_eq!(
+                entries(client.get_loads()),
+                listed
+                    .iter()
+                    .map(|&index| (i32::try_from(index).unwrap(), running_of(index)))
+                    .collect::<Vec<_>>(),
+                "{count} engines by the list"
+            );
+            // By rank: a rank's entry is the load of the engine that declared it.
+            assert_eq!(
+                entries(client.get_loads_by_rank()),
+                (0..count)
+                    .map(|rank| (i32::try_from(rank).unwrap(), running_of(count - 1 - rank)))
+                    .collect::<Vec<_>>(),
+                "{count} engines by rank"
+            );
+            compared_by_both_reads.push((count, compared()));
+
+            // One rank alone: the last engine of the list is found behind
+            // every other, and an index no engine holds behind all of them.
+            let last = *listed.last().unwrap();
+            assert_eq!(
+                client.rank_load(last).map(|load| load.num_running_reqs),
+                Some(running_of(last))
+            );
+            assert_eq!(compared(), listed.len(), "{count} engines, the last");
+            assert!(client.rank_load(count).is_none());
+            assert_eq!(compared(), listed.len(), "{count} engines, no engine");
+        }
+        assert_eq!(compared_by_both_reads, [(2, 0), (8, 0), (32, 0)]);
     }
 
     /// The handshake's role string, typed once: no role, `null` and an empty
@@ -2940,6 +3980,48 @@ mod tests {
         placed_encoder
             .check_declared_role(WorkerType::Encode)
             .expect("an encode worker that lists the encode request and declares its address");
+    }
+
+    /// What the ranks declared at their handshakes is read when the
+    /// connection is made and kept for its requests: a connection of an
+    /// encode worker alone refuses a generate request in the gRPC servicer's
+    /// words, and two ranks that dialled in against their own numbering are
+    /// reached by that numbering.
+    #[tokio::test]
+    async fn a_connection_keeps_what_its_ranks_declared() {
+        let dir = tempfile::tempdir().unwrap();
+        let encoder = tokenspeed_ranks(
+            &dir.path().join("e"),
+            vec![EngineCoreReadyResponse {
+                request_types: vec!["encode".into()],
+                ..default_ready_response()
+            }],
+        )
+        .await;
+        let Err(refused) = encoder
+            .generate_tokenspeed_streams(tokenspeed_proto::GenerateRequest::default())
+            .await
+        else {
+            panic!("an encode worker took a generate request");
+        };
+        assert_eq!(
+            (refused.code(), refused.message()),
+            (
+                Code::FailedPrecondition,
+                "Generate is unavailable on TokenSpeed encode workers"
+            )
+        );
+
+        let numbered = |rank: u32| EngineCoreReadyResponse {
+            data_parallel_rank: rank,
+            ..default_ready_response()
+        };
+        let swapped = tokenspeed_ranks(&dir.path().join("s"), vec![numbered(1), numbered(0)]).await;
+        assert_eq!(
+            swapped.meta.tokenspeed.ranks,
+            crate::tokenspeed::RankIndices::new(vec![1, 0]),
+            "rank 0 is the engine that dialled in second"
+        );
     }
 
     /// An RL operation rides the TokenSpeed control wire as a control call
@@ -3128,6 +4210,391 @@ mod tests {
             None,
             "a request without a grammar carries nothing"
         );
+    }
+
+    /// Once the vocabulary is known, an out-of-vocab id is refused as
+    /// INVALID_ARGUMENT before any frame reaches the engine (where it would
+    /// fault the GPU); unset, the request goes through as before.
+    #[tokio::test]
+    async fn out_of_vocab_ids_never_reach_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 1).await;
+        let request = || vllm::GenerateRequest {
+            request_id: "oov".to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![1, 2, 3],
+                },
+            )),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(4),
+                logit_bias: [(999_999_999, 5.0)].into_iter().collect(),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+
+        client.set_vocab_size(1000, None);
+        let Err(status) = client.generate_vllm_streams(request()).await else {
+            panic!("an out-of-vocab logit_bias key was accepted");
+        };
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains("[999999999] in logit_bias"));
+        let quiet = tokio::time::timeout(Duration::from_millis(200), engines[0].recv()).await;
+        assert!(
+            quiet.is_err(),
+            "a refused request reached the engine: {quiet:?}"
+        );
+
+        // The size is set once: a later zero (an unknown size) cannot clear it.
+        client.set_vocab_size(0, None);
+        assert!(client.generate_vllm_streams(request()).await.is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let (unsized_client, mut engines) = connected_ranks(dir.path(), 1).await;
+        unsized_client.set_vocab_size(0, None);
+        let _streams = unsized_client
+            .generate_vllm_streams(request())
+            .await
+            .expect("an unknown vocabulary skips the check");
+        assert!(matches!(
+            engines[0].recv().await.expect("inbound"),
+            EngineInbound::Add(_)
+        ));
+    }
+
+    /// The vocabulary bound reads the positions the engine's features fill: a
+    /// placeholder id past the model's vocabulary but within the tokenizer's
+    /// reaches the engine where an image is attached, the same id at a text
+    /// position is refused before it does, and so is one under a tensor-less
+    /// identity batch, which attaches nothing. An image position still has a
+    /// bound, the tokenizer's, and `prompt_logprobs`, which scores every
+    /// prompt id against the model's logits, refuses the placeholder.
+    #[tokio::test]
+    async fn an_out_of_vocab_placeholder_id_passes_only_where_the_image_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 1).await;
+        // The model's 1000 rows; the tokenizer's placeholder token is 1000.
+        client.set_vocab_size(1000, Some(1000));
+        // One image, its token 1000 at 1..3, its pixels inline.
+        let image = || vllm::MultimodalInputs {
+            pixel_values: Some(vllm::TensorData {
+                shape: vec![1, 4],
+                dtype: "float32".to_string(),
+                payload: Some(vllm::tensor_data::Payload::Inline(
+                    [0.0f32, 1.0, 2.0, 3.0]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<u8>>()
+                        .into(),
+                )),
+            }),
+            im_token_id: Some(1000),
+            mm_placeholders: vec![vllm::PlaceholderRange {
+                offset: 1,
+                length: 2,
+            }],
+            mm_hashes: vec!["h0".to_string()],
+            batched_keys: vec!["pixel_values".to_string()],
+            ..Default::default()
+        };
+        let scored = |input_ids: Vec<u32>, mm: vllm::MultimodalInputs, prompt_logprobs| {
+            vllm::GenerateRequest {
+                request_id: "mm".to_string(),
+                input: Some(vllm::generate_request::Input::Tokenized(
+                    vllm::TokenizedInput {
+                        original_text: String::new(),
+                        input_ids,
+                    },
+                )),
+                mm_inputs: Some(mm),
+                sampling_params: Some(vllm::SamplingParams {
+                    max_tokens: Some(4),
+                    prompt_logprobs,
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            }
+        };
+        let request = |input_ids, mm| scored(input_ids, mm, None);
+        let identity = vllm::MultimodalInputs {
+            pixel_values: None,
+            batched_keys: Vec::new(),
+            ..image()
+        };
+
+        let spoofed = vllm::MultimodalInputs {
+            im_token_id: Some(999_999_999),
+            ..image()
+        };
+        for (req, refusal) in [
+            (
+                request(vec![1000, 1000, 1000, 6], image()),
+                "Token id 1000 is out of vocabulary",
+            ),
+            (
+                request(vec![5, 1000, 1000, 6], identity),
+                "Token id 1000 is out of vocabulary",
+            ),
+            (
+                request(vec![5, 999_999_999, 999_999_999, 6], spoofed),
+                "Token id 999999999 is out of vocabulary",
+            ),
+            (
+                scored(vec![5, 1000, 1000, 6], image(), Some(0)),
+                "prompt_logprobs cannot score token id 1000",
+            ),
+        ] {
+            let Err(status) = client.generate_vllm_streams(req).await else {
+                panic!("an out-of-vocab id was accepted ({refusal})");
+            };
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert!(
+                status.message().starts_with(refusal),
+                "{}",
+                status.message()
+            );
+        }
+        let quiet = tokio::time::timeout(Duration::from_millis(200), engines[0].recv()).await;
+        assert!(
+            quiet.is_err(),
+            "a refused request reached the engine: {quiet:?}"
+        );
+
+        let _streams = client
+            .generate_vllm_streams(request(vec![5, 1000, 1000, 6], image()))
+            .await
+            .expect("the image's positions are not bounded by the vocabulary");
+        let EngineInbound::Add(add) = engines[0].recv().await.expect("inbound") else {
+            panic!("expected the add");
+        };
+        assert_eq!(add.prompt_token_ids, Some(vec![5, 1000, 1000, 6]));
+        assert!(add.mm_features.is_some(), "the image rides along");
+    }
+
+    /// EOS ids past the vocabulary never reach the engine: not the primary
+    /// (`_eos_token_id`), not the extras folded into `stop_token_ids`, and not
+    /// `_all_stop_token_ids`, which carries them even under `ignore_eos` and
+    /// which the engine's `min_tokens` mask indexes the logits with. That
+    /// holds for a connect-time set and for one adopted from the tokenizer;
+    /// in-range ids keep their places.
+    #[tokio::test]
+    async fn eos_ids_past_the_vocabulary_never_reach_the_engine() {
+        // Each request its own id: a dropped stream's abort is asynchronous.
+        let request = |id: &str, ignore_eos: bool| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![1, 2, 3],
+                },
+            )),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(4),
+                min_tokens: 1,
+                stop_token_ids: vec![9],
+                ignore_eos,
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+        async fn sent(
+            client: &ZmqEngineClient,
+            engine: &mut MockEngine,
+            req: vllm::GenerateRequest,
+        ) -> EngineCoreSamplingParams {
+            let _streams = client.generate_vllm_streams(req).await.expect("accepted");
+            // Skip the abort a previous request's dropped streams sent.
+            loop {
+                if let EngineInbound::Add(add) = engine.recv().await.expect("inbound") {
+                    return add.sampling_params.expect("sampling params");
+                }
+            }
+        }
+
+        // Connect-time set: primary 1500 and extra 1600 lie past the vocabulary.
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) =
+            connected_ranks_with_eos(dir.path(), 1, EosTokenIds::new(Some(1500), vec![7, 1600]))
+                .await;
+        client.set_vocab_size(1000, None);
+        let sp = sent(&client, &mut engines[0], request("a", false)).await;
+        assert_eq!(sp.eos_token_id, None);
+        assert_eq!(sp.stop_token_ids, vec![9, 7]);
+        assert_eq!(sp.all_stop_token_ids, [7, 9].into_iter().collect());
+        let sp = sent(&client, &mut engines[0], request("b", true)).await;
+        assert_eq!(sp.eos_token_id, None);
+        assert_eq!(sp.stop_token_ids, vec![9]);
+        assert_eq!(sp.all_stop_token_ids, [7, 9].into_iter().collect());
+
+        // An in-range primary stays; only the out-of-range extra goes.
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) =
+            connected_ranks_with_eos(dir.path(), 1, EosTokenIds::new(Some(2), vec![1500, 7])).await;
+        client.set_vocab_size(1000, None);
+        let sp = sent(&client, &mut engines[0], request("c", false)).await;
+        assert_eq!(sp.eos_token_id, Some(2));
+        assert_eq!(sp.stop_token_ids, vec![9, 7]);
+        assert_eq!(sp.all_stop_token_ids, [2, 7, 9].into_iter().collect());
+
+        // Adopted from the tokenizer: MockTokenizer's EOS is 999, past a
+        // vocabulary of 500.
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 1).await;
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+        client.adopt_tokenizer_eos(Some(&tokenizer));
+        client.set_vocab_size(500, None);
+        for (id, ignore_eos) in [("d", false), ("e", true)] {
+            let sp = sent(&client, &mut engines[0], request(id, ignore_eos)).await;
+            assert_eq!(sp.eos_token_id, None);
+            assert_eq!(sp.stop_token_ids, vec![9]);
+            assert_eq!(sp.all_stop_token_ids, [9].into_iter().collect());
+        }
+
+        // An unknown vocabulary leaves the set as configured.
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) =
+            connected_ranks_with_eos(dir.path(), 1, EosTokenIds::new(Some(1500), vec![1600])).await;
+        let sp = sent(&client, &mut engines[0], request("f", false)).await;
+        assert_eq!(sp.eos_token_id, Some(1500));
+        assert_eq!(sp.all_stop_token_ids, [9, 1500, 1600].into_iter().collect());
+    }
+
+    /// A request shaped like the gateway's language-model-only PD decode
+    /// leg (the prefill side's expanded prompt, image-token run past the
+    /// model's vocabulary included, the per-image hashes, `do_remote_prefill`)
+    /// reaches a NIXL consumer engine, held to the tokenizer's
+    /// bound; the same prompt without the handoff, with an id past the
+    /// tokenizer's too, ending in an id past the model's vocabulary (that
+    /// token is computed locally), with such an id in a longer local tail
+    /// (an MTP drafter's prefill lookahead), or with an out-of-vocab
+    /// `logit_bias` key, does not.
+    /// On an engine that would not pull on the claim (no connector, a
+    /// producer, an unprojected wrapper) or whose local tail is unknown the
+    /// claim changes nothing, nor does the legacy host/port pair on a
+    /// consumer: the engine would compute the prompt itself, so these are
+    /// refused.
+    #[tokio::test]
+    async fn a_pd_decode_leg_is_held_to_the_tokenizers_bound() {
+        let request = |input_ids: Vec<u32>,
+                       kv_transfer_params_json: Option<&str>,
+                       logit_bias: Option<i32>| vllm::GenerateRequest {
+            request_id: "decode".to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids,
+                },
+            )),
+            mm_inputs: Some(vllm::MultimodalInputs {
+                mm_hashes: vec!["h0".to_string()],
+                ..Default::default()
+            }),
+            kv_transfer_params_json: kv_transfer_params_json.map(str::to_string),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(4),
+                logit_bias: logit_bias.map(|id| (id, 1.0)).into_iter().collect(),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+        const DECODE: Option<&str> = Some(r#"{"do_remote_prefill":true}"#);
+        let leg = || vec![5, 1000, 1000, 6];
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 1).await;
+        client.set_vocab_size(1000, Some(1000));
+        client.note_kv_transfer_config("NixlConnector", "kv_both", 1);
+        for (req, refusal) in [
+            (
+                request(leg(), None, None),
+                "Token id 1000 is out of vocabulary",
+            ),
+            (
+                request(vec![5, 999_999_999, 6], DECODE, None),
+                "Token id 999999999 is out of vocabulary",
+            ),
+            (
+                request(leg(), DECODE, Some(999_999_999)),
+                "[999999999] in logit_bias",
+            ),
+            // The last prompt token is computed locally even on a full KV
+            // hit, so it keeps the model's bound.
+            (
+                request(vec![5, 1000, 1000], DECODE, None),
+                "Token id 1000 is out of vocabulary",
+            ),
+        ] {
+            let Err(status) = client.generate_vllm_streams(req).await else {
+                panic!("an out-of-vocab id was accepted ({refusal})");
+            };
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert!(status.message().contains(refusal), "{}", status.message());
+        }
+        let quiet = tokio::time::timeout(Duration::from_millis(200), engines[0].recv()).await;
+        assert!(
+            quiet.is_err(),
+            "a refused request reached the engine: {quiet:?}"
+        );
+
+        let _streams = client
+            .generate_vllm_streams(request(leg(), DECODE, None))
+            .await
+            .expect("a decode side's placeholder is within the tokenizer's bound");
+        let EngineInbound::Add(add) = engines[0].recv().await.expect("inbound") else {
+            panic!("expected the add");
+        };
+        assert_eq!(add.prompt_token_ids, Some(vec![5, 1000, 1000, 6]));
+
+        // On the same consumer, the legacy host/port pair alone: the
+        // connector pulls only on `do_remote_prefill`, so the engine would
+        // compute this prompt itself.
+        let mut legacy = request(leg(), None, None);
+        legacy.kv_transfer_params = Some(vllm::KvTransferParams {
+            remote_host: "10.0.0.1".to_string(),
+            remote_port: 8998,
+        });
+        let Err(status) = client.generate_vllm_streams(legacy).await else {
+            panic!("a legacy host/port pair lifted the bound on a NIXL consumer");
+        };
+        assert_eq!(status.message(), "Token id 1000 is out of vocabulary");
+
+        // The forged claim on engines that would not pull on it (no KV
+        // connector, a producer, an unprojected wrapper) or whose local tail
+        // is unknown, and the real claim on a consumer that computes the
+        // last three prompt tokens itself (an MTP drafter's lookahead).
+        for config in [
+            None,
+            Some(("NixlConnector", "kv_producer", 1)),
+            Some(("MultiConnector", "kv_both", 1)),
+            Some(("NixlConnector", "kv_both", 0)),
+            Some(("NixlConnector", "kv_both", 3)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (other, mut engines) = connected_ranks(dir.path(), 1).await;
+            other.set_vocab_size(1000, Some(1000));
+            if let Some((connector, role, tail)) = config {
+                other.note_kv_transfer_config(connector, role, tail);
+            }
+            let Err(status) = other
+                .generate_vllm_streams(request(leg(), DECODE, None))
+                .await
+            else {
+                panic!("a forged handoff claim lifted the bound ({config:?})");
+            };
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), "Token id 1000 is out of vocabulary");
+            let quiet = tokio::time::timeout(Duration::from_millis(200), engines[0].recv()).await;
+            assert!(
+                quiet.is_err(),
+                "a refused request reached the engine: {quiet:?}"
+            );
+        }
     }
 
     /// Answer each rank's next utility call with its entry in `answers`,

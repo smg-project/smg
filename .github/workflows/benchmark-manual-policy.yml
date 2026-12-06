@@ -8,10 +8,24 @@ on:
       - '.github/bench-gates/manual-policy.toml'
       - 'scripts/bench_gate.py'
       - 'model_gateway/benches/manual_policy_benchmark.rs'
-      - 'model_gateway/src/policies/**'
-      - '!model_gateway/src/policies/**/tests/**'
-      - '!model_gateway/src/policies/**/*_test.rs'
-      - '!model_gateway/src/policies/**/test_*.rs'
+      - 'model_gateway/src/policies/mod.rs'
+      - 'model_gateway/src/policies/manual.rs'
+      - 'model_gateway/src/policies/registry.rs'
+      - 'model_gateway/src/policies/factory.rs'
+      - 'model_gateway/src/routers/common/**'
+      - 'model_gateway/src/routers/grpc/backend_client.rs'
+      - 'model_gateway/src/observability/metrics.rs'
+      - 'crates/external_router/src/header_utils.rs'
+      - 'crates/worker/src/lib.rs'
+      - 'crates/worker/src/identity/**'
+      - 'crates/worker/src/periodic_task.rs'
+      - '!model_gateway/**/tests/**'
+      - '!model_gateway/**/*_test.rs'
+      - '!model_gateway/**/test_*.rs'
+      - '!crates/worker/**/tests/**'
+      - '!crates/worker/**/*_test.rs'
+      - '!crates/worker/**/test_*.rs'
+      - '!**/*.md'
   pull_request:
     branches: [ main, release/** ]
     paths:
@@ -19,13 +33,27 @@ on:
       - '.github/bench-gates/manual-policy.toml'
       - 'scripts/bench_gate.py'
       - 'model_gateway/benches/manual_policy_benchmark.rs'
-      - 'model_gateway/src/policies/**'
-      - '!model_gateway/src/policies/**/tests/**'
-      - '!model_gateway/src/policies/**/*_test.rs'
-      - '!model_gateway/src/policies/**/test_*.rs'
+      - 'model_gateway/src/policies/mod.rs'
+      - 'model_gateway/src/policies/manual.rs'
+      - 'model_gateway/src/policies/registry.rs'
+      - 'model_gateway/src/policies/factory.rs'
+      - 'model_gateway/src/routers/common/**'
+      - 'model_gateway/src/routers/grpc/backend_client.rs'
+      - 'model_gateway/src/observability/metrics.rs'
+      - 'crates/external_router/src/header_utils.rs'
+      - 'crates/worker/src/lib.rs'
+      - 'crates/worker/src/identity/**'
+      - 'crates/worker/src/periodic_task.rs'
+      - '!model_gateway/**/tests/**'
+      - '!model_gateway/**/*_test.rs'
+      - '!model_gateway/**/test_*.rs'
+      - '!crates/worker/**/tests/**'
+      - '!crates/worker/**/*_test.rs'
+      - '!crates/worker/**/test_*.rs'
+      - '!**/*.md'
   workflow_dispatch:
   schedule:
-    - cron: '0 0 * * 0'
+    - cron: '45 0 * * 0'
 
 concurrency:
   group: benchmark-manual-policy-${{ github.ref }}
@@ -54,6 +82,10 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+        with:
+          # No Rust cache: bench-profile entries take ~1.5 GB each of the 10 GB repo cache
+          # cap and evict unit-tests caches used by PRs.
+          cache: 'false'
 
       # A pull request is gated: its bench binary and the base branch's (the merge
       # commit's first parent) are built in this checkout, run interleaved on this

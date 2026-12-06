@@ -1,7 +1,6 @@
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    messages::CreateMessageRequest, responses::ResponsesRequest,
-    sampling_params::SamplingParams as GenerateSamplingParams,
+    messages::CreateMessageRequest, sampling_params::SamplingParams as GenerateSamplingParams,
 };
 use tonic::Request;
 use tracing::{debug, warn};
@@ -148,30 +147,6 @@ impl VllmEngineClient {
         ))
     }
 
-    /// Build a GenerateRequest from ResponsesRequest (OpenAI Responses API)
-    ///
-    /// NOTE: This is used by the Harmony router only. The Regular router uses
-    /// responses_to_chat() conversion and goes through the chat pipeline.
-    pub fn build_generate_request_from_responses(
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::GenerateRequest, String> {
-        // Build sampling params from ResponsesRequest
-        let sampling_params = Self::build_grpc_sampling_params_from_responses(body, constraint)?;
-
-        Ok(Self::tokenized_request(
-            request_id,
-            processed_text,
-            token_ids,
-            sampling_params,
-            body.stream.unwrap_or(false),
-            None,
-        ))
-    }
-
     /// Build gRPC SamplingParams from ChatCompletionRequest
     #[expect(
         deprecated,
@@ -216,10 +191,14 @@ impl VllmEngineClient {
             n: request.n.unwrap_or(1),
             logprobs,
             logit_bias: logit_bias_by_token_id(request.logit_bias.as_ref()),
-            // The proto seed is a signed 32-bit word, the OpenAI-compatible seed an int64: itself
-            // when it fits, else its bits folded, and never -1, which the engine reads as "no seed";
-            // None stays None and the engine picks its own.
-            seed: request.seed.map(seeded_i32),
+            // The proto seed is a signed 32-bit word. `sampling_seed` (a u64) wins when a request
+            // sets it, with its bits folded; else the OpenAI-compatible `seed` (an int64) is
+            // itself when it fits, else its bits folded. Never -1, which the engine reads as
+            // "no seed"; None stays None and the engine picks its own.
+            seed: request
+                .sampling_seed
+                .map(seeded_folded_i32)
+                .or_else(|| request.seed.map(seeded_i32)),
             constraint: Self::build_constraint_for_chat(request, constraint)?,
             ..Default::default()
         })
@@ -277,40 +256,10 @@ impl VllmEngineClient {
         }
     }
 
-    /// Build gRPC SamplingParams from ResponsesRequest
-    fn build_grpc_sampling_params_from_responses(
-        request: &ResponsesRequest,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::SamplingParams, String> {
-        // Used by Harmony models only. Regular models use Chat API path.
-        // Constraints come from Harmony preparation stage (structural_tag) or tool handling.
-
-        let max_tokens = request.max_output_tokens;
-
-        Ok(proto::SamplingParams {
-            temperature: request.temperature,
-            top_p: request.top_p.unwrap_or(1.0),
-            top_k: request.top_k.max(0) as u32,
-            min_p: request.min_p,
-            frequency_penalty: request.frequency_penalty.unwrap_or(0.0),
-            presence_penalty: request.presence_penalty.unwrap_or(0.0),
-            repetition_penalty: request.repetition_penalty,
-            max_tokens,
-            stop: stop_strings(request.stop.as_ref()),
-            stop_token_ids: vec![],     // Handled by Harmony stop tokens
-            skip_special_tokens: false, // Keep special tokens for Harmony
-            spaces_between_special_tokens: true,
-            ignore_eos: false,
-            n: 1, // Responses API doesn't support n>1
-            constraint: Self::build_constraint_for_responses(constraint)?,
-            ..Default::default()
-        })
-    }
-
-    /// Build constraint for Responses API
+    /// Build the constraint of a Messages request
     ///
-    /// Handles constraints from Harmony preparation stage (structural_tag for Harmony models,
-    /// structured output via text field, or tool call constraints).
+    /// Handles the constraint its preparation hands over as a kind and a value (a structural
+    /// tag, a JSON schema, a grammar or a regex).
     ///
     /// Note: Regular gRPC models use Chat API path with response_format, not this function.
     fn build_constraint_for_responses(
@@ -454,7 +403,10 @@ impl VllmEngineClient {
             n: request.n.unwrap_or(1),
             logprobs,
             logit_bias: logit_bias_by_token_id(request.logit_bias.as_ref()),
-            seed: request.seed.map(seeded_i32),
+            seed: request
+                .sampling_seed
+                .map(seeded_folded_i32)
+                .or_else(|| request.seed.map(seeded_i32)),
             constraint,
             ..Default::default()
         })
@@ -511,7 +463,7 @@ impl VllmEngineClient {
 // ---------------------------------------------------------------------------
 
 // The disaggregation fields stay absent until this wire exposes them.
-crate::impl_rank_load_conversions!(proto);
+crate::impl_rank_load_conversions!(proto, values);
 
 impl VllmEngineClient {
     /// `generate` with the request's large inline tensors as body frames of
@@ -539,6 +491,7 @@ impl VllmEngineClient {
                 "/vllm.grpc.engine.VllmEngine/Generate",
                 metadata.into_headers(),
                 frames,
+                None,
             )
             .await?;
             Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
@@ -548,7 +501,7 @@ impl VllmEngineClient {
 
 #[cfg(test)]
 mod tests {
-    use openai_protocol::{common::StringOrArray, completion::CompletionPrompt};
+    use openai_protocol::completion::CompletionPrompt;
 
     use super::*;
     use crate::channel::testing::refused_endpoint;
@@ -666,6 +619,41 @@ mod tests {
         assert_eq!(seed(seeded(None)), None);
     }
 
+    /// A chat or completion request's `sampling_seed` reaches the proto seed folded, as on the
+    /// plain route, and wins over `seed` when a request sets both; `seed` alone still arrives.
+    #[test]
+    fn chat_and_completion_sampling_seed_reaches_the_engine_request() {
+        let chat = |sampling_seed: Option<u64>, seed: Option<i64>| {
+            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "sampling_seed": sampling_seed, "seed": seed
+            }))
+            .expect("a chat request");
+            VllmEngineClient::build_grpc_sampling_params_from_chat(
+                &request,
+                OutputConstraint::default(),
+            )
+            .expect("build sampling params")
+            .seed
+        };
+        let completion = |sampling_seed: Option<u64>, seed: Option<i64>| {
+            let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "prompt": "hi", "sampling_seed": sampling_seed, "seed": seed
+            }))
+            .expect("a completion request");
+            VllmEngineClient::build_grpc_sampling_params_from_completion(&request)
+                .expect("build sampling params")
+                .seed
+        };
+        let both =
+            |sampling_seed, seed| (chat(sampling_seed, seed), completion(sampling_seed, seed));
+        assert_eq!(both(Some(7), None), (Some(7), Some(7)));
+        assert_eq!(both(Some(7), Some(42)), (Some(7), Some(7)));
+        assert_eq!(both(Some(1 << 32), None), (Some(1), Some(1)));
+        assert_eq!(both(None, Some(42)), (Some(42), Some(42)));
+        assert_eq!(both(None, None), (None, None));
+    }
+
     #[test]
     fn test_sampling_params_defaults() {
         let params = proto::SamplingParams::default();
@@ -767,65 +755,6 @@ mod tests {
             .expect("build sampling params");
             assert_eq!(sentinel_params.seed, Some(i32::MIN), "{seed}");
         }
-    }
-
-    #[test]
-    fn test_responses_sampling_params_are_passed_through() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        let request = ResponsesRequest {
-            top_k: 40,
-            min_p: 0.05,
-            repetition_penalty: 1.2,
-            frequency_penalty: Some(0.3),
-            presence_penalty: Some(-0.4),
-            temperature: Some(0.7),
-            top_p: Some(0.9),
-            max_output_tokens: Some(128),
-            ..Default::default()
-        };
-
-        let params = VllmEngineClient::build_grpc_sampling_params_from_responses(&request, None)
-            .expect("build sampling params");
-
-        assert_eq!(params.top_k, 40);
-        assert!((params.min_p - 0.05).abs() < 1e-6);
-        assert!((params.repetition_penalty - 1.2).abs() < 1e-6);
-        assert!((params.frequency_penalty - 0.3).abs() < 1e-6);
-        assert!((params.presence_penalty - (-0.4)).abs() < 1e-6);
-
-        // Negative top_k is clamped to 0 (vLLM's "disabled" sentinel).
-        let disabled = ResponsesRequest {
-            top_k: -1,
-            ..Default::default()
-        };
-        let disabled_params =
-            VllmEngineClient::build_grpc_sampling_params_from_responses(&disabled, None)
-                .expect("build sampling params");
-        assert_eq!(disabled_params.top_k, 0);
-    }
-
-    #[test]
-    fn a_responses_request_s_stop_sequences_reach_the_sampling_params() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        // The list form, as the chat builder forwards it.
-        let request = ResponsesRequest {
-            stop: Some(StringOrArray::Array(vec![
-                "STOP".to_string(),
-                "\n\n".to_string(),
-            ])),
-            ..Default::default()
-        };
-        let params = VllmEngineClient::build_grpc_sampling_params_from_responses(&request, None)
-            .expect("build sampling params");
-        assert_eq!(params.stop, vec!["STOP", "\n\n"]);
-
-        // A request without `stop` leaves the list empty.
-        let unset = ResponsesRequest::default();
-        let params = VllmEngineClient::build_grpc_sampling_params_from_responses(&unset, None)
-            .expect("build sampling params");
-        assert!(params.stop.is_empty());
     }
 
     #[test]

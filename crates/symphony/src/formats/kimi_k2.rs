@@ -58,6 +58,26 @@
 //! thought: this table reads them as content (pinned below too), and its variant for a forced
 //! call reads them as the call ([`Format::with_forced_call`](crate::Format::with_forced_call)).
 //!
+//! [`kimi()`] is this table with a second pair of markers for the thought, `◁think▷` and
+//! `◁/think▷`: the pair of the gateway's older `kimi` reasoning parser, which the older parsers
+//! paired with this line's calls. A thought `◁think▷` opens is a state of its own, which
+//! `◁/think▷` alone leaves: all between the two is the thought, a `</think>` and the markers of
+//! a call among it, as the older parser read it. A `◁think▷` the prompt writes opens no thought:
+//! the marker is a turn anchor of the table, as the turn's opener is, so the output starts in the
+//! content behind the last one, whatever the prompt holds before it, as the older parser, which
+//! read no prompt, had it. No prompt leaves that state open, then, and the structural tags, which
+//! close a thought the prompt left open with `</think>`, never meet it. Two limits come with the
+//! anchor: a thought between `<think>` and `</think>` that the prompt left open and that quotes
+//! `◁think▷` is read from the content, its `</think>` shown there; and a prompt without the
+//! line's opener is replayed from behind its last `◁think▷`, and not at all where it holds
+//! none. A call's id is minted ([`CallId::Minted`]), not the header's: the older parsers left the
+//! ids of this name to the gateway, which numbers them by the conversation for a model it knows
+//! as Kimi by its name, and still does. No group of the registry reads with it: an operator names
+//! it. Two departures from the older `kimi` parser: text before `◁think▷` is content when the
+//! output is read whole, as the older parser's streamed reading had it (its whole reading put
+//! that text in the thought); and a thought between `<think>` and `</think>` is read as a
+//! thought, where the older parser left it in the content with its markers.
+//!
 //! Notes on this table, and on what it leaves open: `docs/tables.md`.
 
 use crate::{
@@ -73,7 +93,27 @@ const HOLD_CAP_BYTES: u32 = 8192;
 
 /// The Kimi K2 table.
 pub fn kimi_k2() -> Format {
-    Format::new("kimi_k2")
+    table("kimi_k2").opens_turn("<|im_assistant|>assistant<|im_middle|>")
+}
+
+/// The Kimi table: [`kimi_k2()`]'s rows, and the thought between `◁think▷` and `◁/think▷` in a
+/// state of its own, which no other marker leaves; a `◁think▷` the prompt writes opens none (the
+/// marker is a turn anchor, as the turn's opener is); a call's id is minted.
+pub fn kimi() -> Format {
+    table("kimi")
+        .terminal("unicode_think_open", "◁think▷")
+        .terminal("unicode_think_close", "◁/think▷")
+        .state("unicode_reasoning", Emits::Reasoning)
+        .transition("content", "unicode_think_open", "unicode_reasoning")
+        .transition("unicode_reasoning", "unicode_think_close", "content")
+        .call_id(CallId::Minted)
+        .turn_anchor("<|im_assistant|>assistant<|im_middle|>")
+        .turn_anchor_starting_in("◁think▷", "content")
+}
+
+/// The Kimi K2 line's rows, under the table's `name`; the table says where its turn starts.
+fn table(name: &str) -> Format {
+    Format::new(name)
         .terminal("think_open", "<think>")
         .terminal("think_close", "</think>")
         .terminal("calls_open", "<|tool_calls_section_begin|>")
@@ -94,7 +134,6 @@ pub fn kimi_k2() -> Format {
         .transition("calls", "calls_close", "content")
         .calls(CallSyntax::Shaped(shape::intern(call_shape())))
         .call_id(CallId::Header)
-        .opens_turn("<|im_assistant|>assistant<|im_middle|>")
         .with_layout(layout())
 }
 
@@ -806,13 +845,18 @@ mod tests {
             }})
         );
         // `required` with parallel calls allowed: one or more calls to any of the tools, the
-        // block closed after the last, and more may follow.
+        // block closed after the last, and more may follow; the thought's close may stand once,
+        // before the first block.
         let got = payload(
             &[forecast(), artworks()],
             forced(false, false, GrammarStart::AfterReasoning),
         )
         .expect("a tag");
-        let format = &got["format"];
+        assert_eq!(
+            got["format"]["elements"][0],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+        );
+        let format = &got["format"]["elements"][1];
         assert_eq!(format["at_least_one"], true);
         assert_eq!(format["stop_after_first"], Value::Null);
         assert_eq!(
@@ -837,7 +881,7 @@ mod tests {
                 forced(false, true, GrammarStart::AfterReasoning)
             )
         );
-        // No call owed (`auto`): the same tags, free text before them.
+        // No call owed (`auto`): one tag a way into the block, free text before them.
         let auto = payload(
             &[forecast()],
             Options {
@@ -850,13 +894,24 @@ mod tests {
         )
         .expect("a tag");
         assert_eq!(auto["format"]["at_least_one"], false);
-        assert_eq!(auto["format"]["tags"], got["format"]["tags"].as_array().map(|tags| {
-            tags.iter().map(|tag| {
-                let mut tag = tag.clone();
-                tag["content"] = value!({"type": "plus", "content": {"type": "or", "elements": [written_call(&forecast())]}});
-                tag
-            }).collect::<Value>()
-        }).expect("tags"));
+        let calls = value!({"type": "plus", "content": one_call});
+        assert_eq!(
+            auto["format"]["tags"],
+            value!([
+                {
+                    "type": "tag",
+                    "begin": "<|tool_calls_section_begin|>",
+                    "content": calls,
+                    "end": "<|tool_calls_section_end|>",
+                },
+                {
+                    "type": "tag",
+                    "begin": "</think><|tool_calls_section_begin|>",
+                    "content": calls,
+                    "end": "<|tool_calls_section_end|>",
+                },
+            ])
+        );
     }
 
     #[test]
@@ -864,7 +919,8 @@ mod tests {
         // K2.5's prompt ends with `<think>`. After the gate of the engine's reasoning parser the
         // block comes at once, since the template writes nothing between `</think>` and the
         // block; from the first token the thought is written first, closed by its marker; an
-        // engine that does not say gets the free-text prefix.
+        // engine that does not say gets the free-text prefix, which cannot write the close, and
+        // the close behind it, once or not at all.
         let gated = payload(
             &[forecast()],
             forced(true, true, GrammarStart::AfterReasoning),
@@ -884,11 +940,24 @@ mod tests {
         assert_eq!(first["format"]["elements"][0]["type"], "tag");
         assert_eq!(first["format"]["elements"][0]["begin"], "");
         assert_eq!(first["format"]["elements"][0]["end"], "</think>");
-        assert_eq!(first["format"]["elements"][1], gated["format"]);
+        // The lead writes the close, so the block behind it opens from its opener alone: the way
+        // in that writes the close first gives it up there.
+        let mut block = gated["format"].clone();
+        block["triggers"] = value!(["<|tool_calls_section_begin|>"]);
+        block["tags"]
+            .as_array_mut()
+            .expect("the ways in")
+            .truncate(1);
+        assert_eq!(first["format"]["elements"][1], block);
         let unknown =
             payload(&[forecast()], forced(true, true, GrammarStart::Unknown)).expect("a tag");
         assert_eq!(unknown["format"]["elements"][0]["type"], "any_text");
-        assert_eq!(unknown["format"]["elements"][1], gated["format"]);
+        assert_eq!(
+            unknown["format"]["elements"][1],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+        );
+        // The same block behind the close this lead may write.
+        assert_eq!(unknown["format"]["elements"][2], block);
         // A tool with no name has no call; no tool, no tag.
         assert!(payload(&[], forced(false, true, GrammarStart::Unknown)).is_none());
         assert!(payload(
@@ -896,6 +965,53 @@ mod tests {
             forced(false, true, GrammarStart::Unknown)
         )
         .is_none());
+    }
+
+    #[test]
+    fn the_kimi_tables_first_token_tag_takes_the_close_once_only_where_a_call_is_owed() {
+        // The Kimi table on a prompt that left the thought open, for an engine that runs the
+        // grammar from the first token: the lead takes the thought and its close.
+        for one_call in [false, true] {
+            let tag = |at_least_one: bool, start: GrammarStart| {
+                kimi()
+                    .grammar_for(
+                        &[forecast()],
+                        Options {
+                            at_least_one,
+                            ..forced(true, one_call, start)
+                        },
+                    )
+                    .map(|grammar| grammar.payload())
+                    .expect("a tag")
+            };
+            // A call the request owes: the lead wrote the close, so the block opens from its
+            // opener alone, the block of an engine that does not say where it starts.
+            let first = tag(true, GrammarStart::FirstToken);
+            let unknown = tag(true, GrammarStart::Unknown);
+            let block = &first["format"]["elements"][1];
+            assert_eq!(first["format"]["elements"][0]["end"], "</think>");
+            assert!(block.is_object(), "one call: {one_call}: {first}");
+            assert_eq!(
+                block, &unknown["format"]["elements"][2],
+                "one call: {one_call}"
+            );
+            // A turn that owes no call takes the same lead, the thought and its close, and the
+            // free text behind it still keeps the close among its triggers: that text is the
+            // tag of such a turn behind the engine's gate.
+            let free = tag(false, GrammarStart::FirstToken);
+            let gated = tag(false, GrammarStart::AfterReasoning);
+            assert_eq!(free["format"]["elements"][0]["end"], "</think>");
+            assert!(
+                gated["format"]["triggers"]
+                    .as_array()
+                    .is_some_and(|ways| ways.iter().any(|way| way == "</think>")),
+                "one call: {one_call}: {gated}"
+            );
+            assert_eq!(
+                free["format"]["elements"][1], gated["format"],
+                "one call: {one_call}"
+            );
+        }
     }
 
     /// The thought of the recorded named case (a live Kimi K2 Thinking cell: `tool_choice`
@@ -1038,5 +1154,73 @@ mod tests {
                 reasoning: FORCED_REQUIRED_THOUGHT.to_string(),
             }
         );
+    }
+
+    #[test]
+    fn the_kimi_table_reads_the_older_parsers_thought_to_its_own_close_and_the_calls_behind_it() {
+        // The prompt, the output, its thought, its content and its calls: the unit cases of the
+        // gateway's older `kimi` reasoning parser that hold its pair, a call behind such a
+        // thought, a thought that holds the line's own close and a block, which `◁/think▷` alone
+        // ends, and a forced call after a prompt that ends in `◁think▷`, right behind the turn's
+        // opener and behind prefilled text, which opens no thought.
+        let call = (
+            "get_weather".to_string(),
+            "{\"city\": \"Paris\"}".to_string(),
+        );
+        let held = format!("A</think>{CALL}B");
+        let opened = format!("{PROMPT}◁think▷");
+        let prefilled = format!("{PROMPT}Sure.\n◁think▷");
+        let cases = [
+            (
+                PROMPT,
+                "◁think▷reasoning content◁/think▷answer".to_string(),
+                "reasoning content",
+                "answer",
+                0,
+            ),
+            (
+                PROMPT,
+                "normal ◁think▷thinking◁/think▷answer".to_string(),
+                "thinking",
+                "normal answer",
+                0,
+            ),
+            (PROMPT, "◁think▷reasoning".to_string(), "reasoning", "", 0),
+            (
+                PROMPT,
+                format!("◁think▷Paris.◁/think▷Checking.{CALL}"),
+                "Paris.",
+                "Checking.",
+                1,
+            ),
+            (
+                PROMPT,
+                format!("◁think▷{held}◁/think▷C"),
+                held.as_str(),
+                "C",
+                0,
+            ),
+            (opened.as_str(), CALL.to_string(), "", "", 1),
+            (prefilled.as_str(), CALL.to_string(), "", "", 1),
+        ];
+        for (prompt, output, thought, answer, called) in cases {
+            assert!(!kimi().reasoning_open(prompt), "{prompt}");
+            let said = crate::testing::the_same_at_every_cut(
+                |pieces| {
+                    drive(
+                        &mut Engine::new(kimi(), Declared::default()),
+                        prompt,
+                        pieces,
+                    )
+                },
+                &output,
+            );
+            assert_eq!(
+                (said.reasoning.as_str(), said.content.as_str()),
+                (thought, answer),
+                "{output}"
+            );
+            assert_eq!(said.calls, vec![call.clone(); called], "{output}");
+        }
     }
 }

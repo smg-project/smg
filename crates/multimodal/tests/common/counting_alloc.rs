@@ -1,12 +1,13 @@
-//! A counting global allocator for the pins that read what a path allocates.
+//! A counting global allocator for the pins and benches that read what a path allocates.
 //! The binary that measures declares it as its allocator
 //! (`#[global_allocator] static GLOBAL: Counting = Counting;`) and reads the
-//! counters it needs.
+//! counters it needs; a bench takes this file by `#[path]`.
 
 #![expect(unsafe_code, reason = "a global allocator that counts allocations")]
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -23,6 +24,23 @@ pub static BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Calls of [`LARGE`] bytes or more so far.
 pub static LARGE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// What the calling thread alone has allocated so far: its calls, its bytes and its
+    /// calls of [`LARGE`] bytes or more. The counters above take every thread of the
+    /// process, the test harness and the tests that start and end beside a measured
+    /// one among them; a window that pins an exact count of work done on its own
+    /// thread reads this.
+    pub static OWN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+}
+
+/// Adds one call of `size` bytes to the calling thread's own counts.
+fn count_own(size: usize) {
+    OWN.with(|own| {
+        let [calls, bytes, large] = own.get();
+        own.set([calls + 1, bytes + size, large + usize::from(size >= LARGE)]);
+    });
+}
+
 /// The allocator: the system allocator, counted.
 pub struct Counting;
 
@@ -33,6 +51,7 @@ unsafe impl GlobalAlloc for Counting {
         if layout.size() >= LARGE {
             LARGE_CALLS.fetch_add(1, Ordering::Relaxed);
         }
+        count_own(layout.size());
         // SAFETY: the layout is the caller's, handed to the system allocator unchanged.
         unsafe { System.alloc(layout) }
     }
@@ -48,6 +67,7 @@ unsafe impl GlobalAlloc for Counting {
         if new_size >= LARGE {
             LARGE_CALLS.fetch_add(1, Ordering::Relaxed);
         }
+        count_own(new_size);
         // SAFETY: `ptr` came from `alloc` or `realloc` above with this layout.
         unsafe { System.realloc(ptr, layout, new_size) }
     }

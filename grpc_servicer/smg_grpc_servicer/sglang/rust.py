@@ -55,7 +55,7 @@ import multiprocessing
 import os
 import signal
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from smg_grpc_servicer.constrained_decoding import (
@@ -67,6 +67,7 @@ from smg_grpc_servicer.constrained_decoding import (
 )
 from smg_grpc_servicer.mm_item_limits import MM_ITEM_LIMITS_KEY, sglang_item_limits
 from smg_grpc_servicer.pd_pairing import pairing_protocol_from_env
+from smg_grpc_servicer.redact import redact_secrets
 
 # The lifecycle's defaults and the switch's choices, re-exported: this
 # launcher's own documented values.
@@ -86,12 +87,22 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     apply_kv_events_default,
     ensure_spawn_start_method,
     on_fault_signal,
-    resolve_tokenizer_dir,
     servicer_switch,
 )
 from smg_grpc_servicer.sglang import METRICS_HOST_ENV, METRICS_PORT_ENV
+from smg_grpc_servicer.sglang.compat import redact_engine_secrets
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
 from smg_grpc_servicer.sglang.lora import PreloadedLoras
+from smg_grpc_servicer.sglang.model_artifacts import (
+    local_metadata_source,
+    prepare_model_metadata,
+    tokenizer_dir_for,
+)
+from smg_grpc_servicer.sglang.scheduler_metrics import (
+    SchedulerMetricsEndpoint,
+    serve_scheduler_metrics,
+    sidecar_port,
+)
 from smg_grpc_servicer.sglang.warmup import WARMUP_ENV, media_warmup, warmup_inputs, warmup_wire
 
 logger = logging.getLogger(__name__)
@@ -99,6 +110,8 @@ logger = logging.getLogger(__name__)
 SERVICER_IMPL_ENV = "SMG_SGLANG_SERVICER_IMPL"
 HANDSHAKE_PORT_ENV = "SMG_SGLANG_SERVICER_HANDSHAKE_PORT"
 DRAIN_SECS_ENV = "SMG_SGLANG_SERVICER_DRAIN_SECS"
+# How long the engine stays up after the drain's last stream (default 1 s).
+DRAIN_LINGER_SECS_ENV = "SMG_SGLANG_SERVICER_DRAIN_LINGER_SECS"
 STARTUP_TIMEOUT_SECS_ENV = "SMG_SGLANG_SERVICER_STARTUP_TIMEOUT_SECS"
 STARTUP_CEILING_SECS_ENV = "SMG_SGLANG_SERVICER_STARTUP_CEILING_SECS"
 SILENCE_TIMEOUT_SECS_ENV = "SMG_SGLANG_SERVICER_SILENCE_TIMEOUT_SECS"
@@ -212,9 +225,9 @@ def model_facts(server_args: Any, model_config: Any | None = None) -> dict[str, 
 
 def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str, Any]:
     """``SglangGrpcServer`` keyword arguments for ``GetServerInfo`` and
-    ``GetLoads``: the server args as the Router's label source (with the
-    operator's pairing protocol, as the Python servicer adds it), the
-    admission window and the data-parallel width."""
+    ``GetLoads``: the server args, less their credentials, as the Router's
+    label source (with the operator's pairing protocol, as the Python servicer
+    adds it), the admission window and the data-parallel width."""
     try:
         import msgspec
 
@@ -229,7 +242,7 @@ def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str,
         args_dict = dataclasses.asdict(server_args)
     else:
         args_dict = dict(getattr(server_args, "__dict__", {}))
-    args_dict = _json_safe(args_dict)
+    args_dict = redact_secrets(_json_safe(redact_engine_secrets(args_dict)))
     if model_config is not None:
         from smg_grpc_servicer.sglang.mm_defaults import encoder_dtype
 
@@ -309,21 +322,24 @@ def kv_events_publisher(server_args: Any) -> tuple[str, str, str]:
 
 
 def default_kv_events_config(
-    server_args: Any, environ: Mapping[str, str] | None = None
+    server_args: Any,
+    environ: Mapping[str, str] | None = None,
+    exclude: Iterable[int | None] = (),
 ) -> str | None:
     """Turn SGLang's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or None: the
     shared rule (``rust_lifecycle.apply_kv_events_default``) with
     :func:`default_kv_events_json` at a free port of this host, one per
-    scheduler (each publishes at the port after its predecessor's), applied
-    to the server args before the facts and the schedulers are built from
-    them."""
+    scheduler (each publishes at the port after its predecessor's), clear of
+    the gRPC port and of ``exclude``, applied to the server args before the
+    facts and the schedulers are built from them."""
     return apply_kv_events_default(
         server_args,
         default_kv_events_json,
         env_name=KV_EVENTS_ENV,
         environ=environ,
         ranks=EngineConfigView(server_args).server_args.scheduler_count,
+        exclude=exclude,
     )
 
 
@@ -446,12 +462,6 @@ def launch_scheduler_ranks(
     return engine
 
 
-def tokenizer_dir_for(server_args: Any) -> str | None:
-    """The local tokenizer directory for the served model, or ``None``."""
-    args = EngineConfigView(server_args).server_args
-    return resolve_tokenizer_dir(str(args.tokenizer_path or args.model_path), args.revision)
-
-
 # ---------------------------------------------------------------------------
 # Lifecycle
 # ---------------------------------------------------------------------------
@@ -528,6 +538,22 @@ def refuse_epd_disaggregation(server_args: Any) -> None:
         )
 
 
+def bootstrap_ports(server_args: Any) -> tuple[int, ...]:
+    """The bootstrap servers' ports a launch binds beside the schedulers,
+    after the KV event publishers' ports are drawn: a prefill side's KV
+    bootstrap server (``--disaggregation-bootstrap-port``) and a language-side
+    worker's encoder bootstrap server (``--encoder-bootstrap-port``, SGLang's
+    default 8997 when unset)."""
+    ports: list[int] = []
+    if EngineConfigView(server_args).server_args.disaggregation_mode == "prefill":
+        port = getattr(server_args, "disaggregation_bootstrap_port", None)
+        if isinstance(port, int):
+            ports.append(port)
+    if getattr(server_args, "language_only", False):
+        ports.append(int(getattr(server_args, "encoder_bootstrap_port", 8997) or 8997))
+    return tuple(ports)
+
+
 def start_bootstrap_server(server_args: Any) -> Any | None:
     """The prefill side's KV bootstrap server, started where the Python
     servicer starts it (``serve_grpc``, before the schedulers): SGLang's
@@ -565,6 +591,7 @@ class SglangLauncher(RustLauncher):
     ipc_prefix = "sglang-servicer"
     handshake_port_env = HANDSHAKE_PORT_ENV
     drain_secs_env = DRAIN_SECS_ENV
+    drain_linger_secs_env = DRAIN_LINGER_SECS_ENV
     startup_timeout_secs_env = STARTUP_TIMEOUT_SECS_ENV
     startup_ceiling_secs_env = STARTUP_CEILING_SECS_ENV
     silence_timeout_secs_env = SILENCE_TIMEOUT_SECS_ENV
@@ -576,8 +603,18 @@ class SglangLauncher(RustLauncher):
     without_tokenizer = "GetTokenizer will be unavailable"
     warmup_env = WARMUP_ENV
 
-    def kv_events_default(self, args: Any) -> str | None:
-        return default_kv_events_config(args)
+    def prepare(self, args: Any) -> None:
+        prepare_model_metadata(args)
+
+    def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> str | None:
+        return default_kv_events_config(args, exclude=exclude)
+
+    def listener_ports(self, args: Any) -> tuple[int, ...]:
+        # The bootstrap servers ``launch`` starts, and the scheduler metrics
+        # endpoint it serves once the ranks started (under --enable-metrics)
+        # at the sidecar's port.
+        metrics = (sidecar_port(args),) if getattr(args, "enable_metrics", False) else ()
+        return (*bootstrap_ports(args), *metrics)
 
     def facts(self, args: Any) -> dict[str, Any]:
         """Share the resolved model config between model facts and the wire dtype label."""
@@ -625,7 +662,7 @@ class SglangLauncher(RustLauncher):
             configure_threads()
             return {
                 "smg_media_processor": {
-                    "model_dir": str(args.model_path),
+                    "model_dir": local_metadata_source(str(args.model_path)),
                     "model_id": str(args.model_path),
                     "encoder_dtype": dtype,
                     "source": "env",
@@ -651,12 +688,27 @@ class SglangLauncher(RustLauncher):
         )
         return {"encode_dispatcher": self.encode}
 
+    # SGLang's scheduler metrics endpoint (``--enable-metrics``), started with
+    # the ranks and closed when the servicer stops; ``None`` without one.
+    scheduler_metrics: SchedulerMetricsEndpoint | None = None
+
     def launch(self, args: Any, handshake_port: int, facts: Mapping[str, Any]) -> Any:
         if self.encode is None:
-            return launch_scheduler_ranks(args, handshake_port=handshake_port)
-        return launch_scheduler_ranks(
-            args, handshake_port=handshake_port, encode_bridge=self.encode
-        )
+            engine = launch_scheduler_ranks(args, handshake_port=handshake_port)
+        else:
+            engine = launch_scheduler_ranks(
+                args, handshake_port=handshake_port, encode_bridge=self.encode
+            )
+        # After the ranks: their launch sets the metrics directory.
+        self.scheduler_metrics = serve_scheduler_metrics(args)
+        return engine
+
+    async def serve(self, args: Any) -> int:
+        try:
+            return await super().serve(args)
+        finally:
+            if self.scheduler_metrics is not None:
+                self.scheduler_metrics.close()
 
     # The media request's material, built with the inputs for a
     # language-side worker whose frontend dispatches to the encoders; ``None``

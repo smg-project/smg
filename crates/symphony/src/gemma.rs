@@ -45,7 +45,7 @@
 //! [`formats::gemma4`]: crate::formats::gemma4()
 
 use crate::{
-    event::{release_between, runs, DropReason, Event, Events, MalformedReason, Text},
+    event::{release_between, runs, CallEnd, DropReason, Event, Events, MalformedReason, Text},
     json::PartialJson,
     tagged::{
         assembler::{push_escaped, push_quoted},
@@ -110,6 +110,13 @@ pub(crate) struct Assembler {
     /// its colon before the value's first byte, a bare value before its end, or a trailing start
     /// of the string token.
     carried: String,
+    /// The whitespace at the front of what the stage in force reads of the bytes held, as far
+    /// as it was counted: a hold reads each byte once, however many feeds it lasts. Zero again,
+    /// as `searched` is, once a byte is taken or the stage turns.
+    blank: usize,
+    /// How far behind that whitespace the stage in force has searched for the byte that ends
+    /// its hold, and found none.
+    searched: usize,
     /// The length of a member's key and colon at the front of the bytes held, from the colon to
     /// the value's first byte: a member is written only once a value is there, so one that a
     /// comma or a close leaves without a value is reported whole and nothing of it written, and
@@ -177,6 +184,8 @@ impl Assembler {
             index,
             id: id.into(),
             carried: String::new(),
+            blank: 0,
+            searched: 0,
             key: None,
             stage: Stage::Header,
             containers: Vec::new(),
@@ -213,9 +222,19 @@ impl Assembler {
                 // the string token, or a key whose value has not begun. A reader that moved on
                 // without taking a byte (a key read, held for its value; a member without a
                 // value) has the next one read the same bytes.
-                self.carried.push_str(rest);
+                if rest.len() == text.len() {
+                    // Nothing was taken: the buffer stays the hold's and the next feed adds to
+                    // it, so a hold that lasts costs each feed its own bytes and no copy of
+                    // the bytes held.
+                    self.carried = text;
+                } else {
+                    self.carried.push_str(rest);
+                }
                 return;
             }
+            // A byte was taken or the stage turned: the next reader reads from its own start.
+            self.blank = 0;
+            self.searched = 0;
             rest = &rest[taken..];
         }
     }
@@ -234,6 +253,7 @@ impl Assembler {
             out.push(Event::ToolCallEnd {
                 index: self.index,
                 source: Text::uncounted(terminal.to_owned()),
+                ended: CallEnd::Closed,
             });
         } else if !terminal.is_empty() {
             out.push(Event::Malformed {
@@ -278,6 +298,7 @@ impl Assembler {
                 out.push(Event::ToolCallEnd {
                     index: self.index,
                     source: Text::default(),
+                    ended: CallEnd::Closed,
                 });
             }
             self.done = true;
@@ -398,7 +419,7 @@ impl Assembler {
 
     /// `call:NAME{`: the start, once the `{` arrives. Anything else up to the `{` is reported.
     fn header(&mut self, rest: &str, out: &mut Events) -> usize {
-        let Some(brace) = rest.find('{') else {
+        let Some(brace) = self.search(rest, |unsearched| unsearched.find('{')) else {
             return 0;
         };
         match header_name(&rest[..brace]) {
@@ -431,7 +452,7 @@ impl Assembler {
     /// A key up to its `:`, or the object's close. The key is held until its value's first byte
     /// ([`Self::value`]), since the template writes no member without a value.
     fn key(&mut self, rest: &str, out: &mut Events) -> usize {
-        let space = rest.len() - rest.trim_start().len();
+        let space = self.blank(rest);
         if space == rest.len() {
             return 0;
         }
@@ -439,7 +460,10 @@ impl Assembler {
             self.close_container(&rest[..=space], out);
             return space + 1;
         }
-        let Some(colon) = rest.find(':') else {
+        let Some(colon) = self
+            .search(&rest[space..], |unsearched| unsearched.find(':'))
+            .map(|at| space + at)
+        else {
             return 0;
         };
         if rest[space..colon].trim_end().is_empty() {
@@ -472,7 +496,7 @@ impl Assembler {
         // The key and colon held for the value stand at the front; the value's bytes follow.
         let key = self.key.unwrap_or(0);
         let text = &rest[key..];
-        let space = text.len() - text.trim_start().len();
+        let space = self.blank(text);
         if space == text.len() {
             return 0;
         }
@@ -483,7 +507,11 @@ impl Assembler {
         // Nothing is taken until the value's start is whole: a start of the string token still
         // arriving, or a bare literal whose end has not come, is held.
         if (!string && token.starts_with(after))
-            || (!string && !matches!(first, '{' | '[' | ']') && !after.contains([',', '}', ']']))
+            || (!string
+                && !matches!(first, '{' | '[' | ']')
+                && self
+                    .search(after, |unsearched| unsearched.find([',', '}', ']']))
+                    .is_none())
         {
             return 0;
         }
@@ -605,7 +633,7 @@ impl Assembler {
 
     /// After a value: `,` before the next member, or the container's close.
     fn after_value(&mut self, rest: &str, out: &mut Events) -> usize {
-        let space = rest.len() - rest.trim_start().len();
+        let space = self.blank(rest);
         if space == rest.len() {
             return 0;
         }
@@ -636,15 +664,14 @@ impl Assembler {
                     });
                 }
                 self.member_done();
-                let next = &rest[space..];
-                let taken = if self.in_list() {
-                    self.stage = Stage::Value;
-                    self.value(next, out)
+                // The member's own reader takes it from here, called as every reader is with
+                // nothing counted or searched yet.
+                self.stage = if self.in_list() {
+                    Stage::Value
                 } else {
-                    self.stage = Stage::Key;
-                    self.key(next, out)
+                    Stage::Key
                 };
-                return space + taken;
+                return space;
             }
         }
         space + 1
@@ -715,6 +742,25 @@ impl Assembler {
     fn take_held(&mut self) -> String {
         self.key = None;
         std::mem::take(&mut self.carried)
+    }
+
+    /// The whitespace at the front of `text`, counted on from where the feeds before stopped:
+    /// the stage in force reads its bytes from the same start at every feed of a hold.
+    fn blank(&mut self, text: &str) -> usize {
+        let uncounted = &text[self.blank..];
+        self.blank += uncounted.len() - uncounted.trim_start().len();
+        self.blank
+    }
+
+    /// Where `find` finds the byte that ends a hold in `text`, which it is handed from where
+    /// the feeds before stopped searching: the ends are single bytes, so none lies across
+    /// that place, and what was searched once holds none.
+    fn search(&mut self, text: &str, find: impl Fn(&str) -> Option<usize>) -> Option<usize> {
+        let found = find(&text[self.searched..]).map(|at| self.searched + at);
+        if found.is_none() {
+            self.searched = text.len();
+        }
+        found
     }
 
     /// `", "` before every member of a container but its first, and the member counted.
@@ -799,8 +845,7 @@ impl Assembler {
     /// last word is held, the next word's if one comes and the template's spacing before the
     /// marker otherwise, which the end drops. The same text however the bytes are cut.
     fn after_the_object(&mut self, text: &str, out: &mut Events) -> usize {
-        let kept = text.trim_end().len();
-        if kept == 0 {
+        if self.blank(text) == text.len() {
             if self.released {
                 return 0;
             }
@@ -810,6 +855,7 @@ impl Assembler {
             });
             return text.len();
         }
+        let kept = text.trim_end().len();
         let mut before = String::new();
         for (run, space) in runs(&text[..kept]) {
             if space {
@@ -1956,5 +2002,53 @@ mod tests {
         assert!(!header
             .iter()
             .any(|event| matches!(event, Event::ToolCallStart { .. })));
+    }
+
+    /// A hold reads each byte once: after every feed the stage in force has counted or
+    /// searched all it holds behind the key, so the next feed reads the bytes it brings and
+    /// no held byte again. (A start of the string token is the one hold read again, and it is
+    /// shorter than the token.)
+    #[test]
+    fn a_hold_has_read_all_it_holds() {
+        for (call, unit) in [
+            ("call:", "a"),
+            ("call:f{", "a"),
+            ("call:f{ k:", "1"),
+            ("call:f{", " "),
+            ("call:f{k:", " "),
+            ("call:f{k:[]", " "),
+            ("call:f{}x", " "),
+        ] {
+            let mut assembler = Assembler::new(0, "call_0", Spelling::GEMMA4);
+            let mut out = Events::new();
+            assembler.feed(call, &mut out);
+            for _ in 0..3 {
+                assembler.feed(unit, &mut out);
+                assert!(assembler.carried.ends_with(unit), "{call:?}: held");
+                assert_eq!(
+                    assembler.blank + assembler.searched,
+                    assembler.carried.len() - assembler.key.unwrap_or(0),
+                    "{call:?} and {unit:?}: {assembler:?}"
+                );
+            }
+        }
+    }
+
+    /// A search is handed the bytes no search before it read, and its count of whitespace
+    /// goes on from the last: neither reads again what the hold already read.
+    #[test]
+    fn a_search_goes_on_from_where_the_last_one_stopped() {
+        let mut assembler = Assembler::new(0, "call_0", Spelling::GEMMA4);
+        assert_eq!(
+            assembler.search("ab", |unsearched| unsearched.find('{')),
+            None
+        );
+        let found = assembler.search("ab{", |unsearched| {
+            assert_eq!(unsearched, "{");
+            unsearched.find('{')
+        });
+        assert_eq!(found, Some(2));
+        assert_eq!(assembler.blank(" \n"), 2);
+        assert_eq!(assembler.blank(" \n\t x"), 4);
     }
 }

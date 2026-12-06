@@ -5,8 +5,9 @@
 //! read a header beside the body ([`validate_with_betas`]). The handlers keep
 //! the raw [`HeaderMap`] they forward: nothing here changes what the backend
 //! receives. The extractor runs where the handlers run, on the buffered body
-//! path; a request the stream layer forwards whole reaches no handler and
-//! none of these checks, as before this module.
+//! path. A request the stream layer forwards whole reaches no handler: the
+//! layer makes the version check itself (`MessagesHeaders::check_version`),
+//! and the rules that read the body stay with the handler.
 
 use std::borrow::Cow;
 
@@ -16,7 +17,10 @@ use axum::{
     response::Response,
 };
 use chrono::{Datelike, NaiveDate};
-use openai_protocol::messages::{validate_with_betas, CreateMessageRequest, MessagesBetas};
+use openai_protocol::{
+    messages::{validate_with_betas, CreateMessageRequest, MessagesBetas},
+    validated::header_echo,
+};
 
 use crate::routers::error as route_error;
 
@@ -35,18 +39,29 @@ pub(crate) struct MessagesHeaders {
 }
 
 impl MessagesHeaders {
-    /// The typed headers of `headers`, or the public API's 400 for an
-    /// `anthropic-version` that is not a calendar date of 2023 or later.
-    pub(crate) fn parse(headers: &HeaderMap) -> Result<Self, Response> {
+    /// The public API's 400 for an `anthropic-version` that is not a calendar
+    /// date of 2023 or later. The stream layer makes this check on a request
+    /// it forwards whole, which reaches no handler. The message echoes the
+    /// client's value as text (a byte outside ASCII is shown, not dropped),
+    /// cut at the header echo bound.
+    pub(crate) fn check_version(headers: &HeaderMap) -> Result<(), Response> {
         if let Some(value) = headers.get("anthropic-version") {
-            let version = value.to_str().unwrap_or_default();
-            if parse_version(version).is_none() {
+            let version = String::from_utf8_lossy(value.as_bytes());
+            if parse_version(&version).is_none() {
+                let echo = header_echo(&version);
                 return Err(route_error::bad_request(
                     "invalid_anthropic_version",
-                    format!("anthropic-version: \"{version}\" is not a valid version"),
+                    format!("anthropic-version: \"{echo}\" is not a valid version"),
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// The typed headers of `headers`, or the refusal of
+    /// [`Self::check_version`].
+    pub(crate) fn parse(headers: &HeaderMap) -> Result<Self, Response> {
+        Self::check_version(headers)?;
         let betas = MessagesBetas::from_header_values(
             headers
                 .get_all("anthropic-beta")
@@ -99,114 +114,5 @@ fn parse_version(version: &str) -> Option<NaiveDate> {
 }
 
 #[cfg(test)]
-mod tests {
-    use axum::http::{HeaderValue, StatusCode};
-
-    use super::*;
-
-    fn with(name: &'static str, value: &'static str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(name, HeaderValue::from_static(value));
-        headers
-    }
-
-    fn message_request(body: serde_json::Value) -> CreateMessageRequest {
-        serde_json::from_value(body).expect("a well-formed request")
-    }
-
-    /// A request without `anthropic-version` is served (this gateway's own
-    /// SDK clients send none); a version that is not a real calendar date of
-    /// 2023 or later is refused, as the public API refuses it.
-    #[test]
-    fn messages_requests_take_a_missing_version_and_refuse_a_malformed_one() {
-        assert!(MessagesHeaders::parse(&HeaderMap::new()).is_ok());
-        for ok in ["2023-06-01", "2023-01-01", "2024-02-29", "2026-12-31"] {
-            assert!(
-                MessagesHeaders::parse(&with("anthropic-version", ok)).is_ok(),
-                "{ok}"
-            );
-            assert_eq!(
-                parse_version(ok).map(|date| date.to_string()).as_deref(),
-                Some(ok)
-            );
-        }
-        for bad in [
-            "1999-01-01",
-            "latest",
-            "2023-6-1",
-            "2023-02-30",
-            "2023-13-01",
-            "2023-00-10",
-            "2023-02-29",
-        ] {
-            let refused = MessagesHeaders::parse(&with("anthropic-version", bad)).expect_err(bad);
-            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{bad}");
-            assert_eq!(
-                route_error::extract_error_code_from_response(&refused),
-                "invalid_anthropic_version",
-                "{bad}"
-            );
-        }
-    }
-
-    /// A thinking budget at or above `max_tokens` is refused as the public
-    /// API refuses it, except under the interleaved-thinking beta, where the
-    /// public API takes it.
-    #[test]
-    fn thinking_budget_must_stay_under_max_tokens_unless_interleaved() {
-        let request = |max_tokens: u32, budget: u32| {
-            message_request(serde_json::json!({
-                "model": "m", "max_tokens": max_tokens,
-                "thinking": {"type": "enabled", "budget_tokens": budget},
-                "messages": [{"role": "user", "content": "hi"}]
-            }))
-        };
-        let plain = MessagesHeaders::parse(&HeaderMap::new()).expect("no header to refuse");
-        assert!(plain.validate(&request(4096, 1024)).is_ok());
-        let refused = plain.validate(&request(1024, 1024)).expect_err("refused");
-        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            route_error::extract_error_code_from_response(&refused),
-            "thinking_budget_exceeds_max_tokens"
-        );
-
-        let interleaved = MessagesHeaders::parse(&with(
-            "anthropic-beta",
-            "fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14",
-        ))
-        .expect("a beta header refuses nothing");
-        assert!(interleaved.validate(&request(1024, 1024)).is_ok());
-        assert!(interleaved.validate(&request(1024, 8192)).is_ok());
-    }
-
-    /// A `thread` field needs the message-threads beta header, as the public
-    /// API requires; a request without `thread` needs no header.
-    #[test]
-    fn a_thread_field_needs_the_message_threads_beta_header() {
-        let request = |thread: bool| {
-            let mut body = serde_json::json!({
-                "model": "m", "max_tokens": 64,
-                "messages": [{"role": "user", "content": "hi"}]
-            });
-            if thread {
-                body["thread"] = serde_json::json!({"type": "create"});
-            }
-            message_request(body)
-        };
-        let plain = MessagesHeaders::parse(&HeaderMap::new()).expect("no header to refuse");
-        assert!(plain.validate(&request(false)).is_ok());
-        let refused = plain.validate(&request(true)).expect_err("refused");
-        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            route_error::extract_error_code_from_response(&refused),
-            "thread_beta_required"
-        );
-
-        let named = MessagesHeaders::parse(&with(
-            "anthropic-beta",
-            "interleaved-thinking-2025-05-14, message-threads-2026-08-12",
-        ))
-        .expect("a beta header refuses nothing");
-        assert!(named.validate(&request(true)).is_ok());
-    }
-}
+#[path = "../../tests/unit/endpoints/messages/tests.rs"]
+mod tests;

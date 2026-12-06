@@ -20,7 +20,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -30,13 +33,11 @@ use kv_index::TenantId;
 use rand::seq::IndexedRandom;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use smg_mesh::{DrainHandle, StreamNamespace, MAX_STREAM_CHUNK_BYTES};
+use smg_worker::identity::endpoint::Endpoint;
 use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
 
-use crate::{
-    policies::{TreeHandle, TreeKind},
-    worker::identity::endpoint::Endpoint,
-};
+use crate::policies::{TreeHandle, TreeKind};
 
 const PREFIX: &str = "td:";
 pub(crate) const REPAIR_REQUEST_PREFIX: &str = "tree:req:";
@@ -186,10 +187,11 @@ pub struct TreeRepairPage {
 }
 
 /// Iterator that chunks a stream of [`RepairEntry`] into
-/// byte-capped [`TreeRepairPage`]s. Always emits at least one
-/// page (even on an empty stream — the empty page acts as an
-/// ACK for the requester and gives d-2c a clean session-cleanup
-/// signal).
+/// byte-capped [`TreeRepairPage`]s. Emits at least one page (even
+/// on an empty stream — the empty page acts as an ACK for the
+/// requester and gives d-2c a clean session-cleanup signal),
+/// unless its walk was replaced inside the skip of its start
+/// cursor.
 struct PagingIter {
     stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
     /// Entry pulled from the stream that didn't fit in the
@@ -218,13 +220,28 @@ impl PagingIter {
         tree_kind: TreeKind,
         byte_cap: usize,
         start_skip: u64,
+        holds_key: &impl Fn() -> bool,
     ) -> Self {
+        let entry_budget = byte_cap.saturating_sub(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
         // Best-effort cursor: skip entries the requester already
         // has. If the tree shrunk between rounds we end early —
-        // the final page just has fewer entries.
+        // the final page just has fewer entries. `holds_key` is
+        // read each time the skipped entries fill a page budget,
+        // as the walk reads it once a page: a walk replaced inside
+        // its skip ends there and emits no page.
+        let mut replaced = false;
+        let mut skipped_bytes = 0;
         for _ in 0..start_skip {
-            if stream.next().is_none() {
+            let Some(entry) = stream.next() else {
                 break;
+            };
+            skipped_bytes += repair_entry_size(&entry);
+            if skipped_bytes >= entry_budget {
+                if !holds_key() {
+                    replaced = true;
+                    break;
+                }
+                skipped_bytes = 0;
             }
         }
         Self {
@@ -233,10 +250,10 @@ impl PagingIter {
             session_id,
             model_id,
             tree_kind,
-            entry_budget: byte_cap.saturating_sub(TREE_REPAIR_PAGE_HEADER_OVERHEAD),
+            entry_budget,
             cumulative_consumed: start_skip,
             page_index: 0,
-            finished: false,
+            finished: replaced,
         }
     }
 }
@@ -261,8 +278,7 @@ impl PagingIter {
         size: &mut usize,
         entry: RepairEntry,
     ) -> Option<RepairEntry> {
-        let entry_size =
-            bincode::serialized_size(&entry).unwrap_or(REPAIR_ENTRY_HARD_CEILING as u64) as usize;
+        let entry_size = repair_entry_size(&entry);
 
         if entry_size > REPAIR_ENTRY_HARD_CEILING {
             error!(
@@ -364,6 +380,11 @@ impl Iterator for PagingIter {
     }
 }
 
+/// The serialized size of `entry`: the measure of a page budget.
+fn repair_entry_size(entry: &RepairEntry) -> usize {
+    bincode::serialized_size(entry).unwrap_or(REPAIR_ENTRY_HARD_CEILING as u64) as usize
+}
+
 /// Decode a [`TreeRepairRequest::cursor`] (bincode-encoded `u64`
 /// skip count). Treats `None` and decode errors as "start from
 /// the beginning" — a malformed cursor is best handled by re-
@@ -462,6 +483,13 @@ pub struct TreeSyncAdapter {
     /// retry count, and completion. Cleared on terminal page
     /// or after `TREE_REPAIR_MAX_RETRIES` failed retries.
     outstanding_repairs: DashMap<(String, TreeKind), RepairProgress>,
+    /// The repair walk this node serves last for each (requester,
+    /// model_id, kind). A newer ask replaces the walk in flight: the
+    /// requester drops the pages of an older session, so the older
+    /// walk ends before its next page (`ServingRepair`).
+    serving_repairs: DashMap<(String, String, TreeKind), u64>,
+    /// Source of the walk ids in `serving_repairs`.
+    repair_walks: AtomicU64,
     node_name: String,
     /// Keeps the drain registration alive; dropping it unregisters
     /// from the mesh. `OnceLock` guards against a second `start`.
@@ -475,6 +503,7 @@ impl std::fmt::Debug for TreeSyncAdapter {
             .field("node_name", &self.node_name)
             .field("pending_models", &self.pending_deltas.len())
             .field("outstanding_repairs", &self.outstanding_repairs.len())
+            .field("serving_repairs", &self.serving_repairs.len())
             .finish()
     }
 }
@@ -554,6 +583,8 @@ impl TreeSyncAdapter {
             tree,
             peers,
             outstanding_repairs: DashMap::new(),
+            serving_repairs: DashMap::new(),
+            repair_walks: AtomicU64::new(0),
             node_name,
             drain_handle: OnceLock::new(),
         })
@@ -801,8 +832,9 @@ impl TreeSyncAdapter {
     }
 
     /// Decode an incoming `tree:req:` payload and dispatch a
-    /// per-session paging task. Mismatched `target_peer_id` is
-    /// dropped silently — targeted routing should already filter,
+    /// per-session paging task, which replaces the walk in flight
+    /// for the same requester and tree. Mismatched `target_peer_id`
+    /// is dropped silently — targeted routing should already filter,
     /// but defense-in-depth against future routing changes.
     fn handle_incoming_repair_request(self: &Arc<Self>, fragments: &[Bytes]) {
         let Some(request) = decode::<TreeRepairRequest>(fragments, |err| {
@@ -825,36 +857,67 @@ impl TreeSyncAdapter {
         // doesn't starve tokio worker threads. Bounded by stream
         // length; loss on shutdown is fine (the requester retries
         // or times out via d-2c session cleanup).
-        let this = Arc::clone(self);
+        let serving = ServingRepair::admit(self, &request);
         tokio::task::spawn_blocking(move || {
-            this.respond_to_repair_request(request);
+            serving
+                .adapter
+                .respond_to_repair_request(request, || serving.holds_key());
         });
     }
 
     /// Walk the local tree for the requested model+kind, chunk
     /// it into byte-capped pages, and publish each page to the
-    /// requester. Always emits at least one page (an empty
-    /// `is_last=true` page if the tree is missing or empty) so
-    /// the requester sees an ACK and d-2c session-cleanup has a
-    /// clean signal.
-    fn respond_to_repair_request(&self, request: TreeRepairRequest) {
+    /// requester. Emits at least one page (an empty `is_last=true`
+    /// page if the tree is missing or empty) so the requester sees
+    /// an ACK and d-2c session-cleanup has a clean signal, unless
+    /// a newer ask of the same requester for the same tree replaced
+    /// this walk: `holds_key` is read before the tree is opened,
+    /// inside the skip of the start cursor and before each page,
+    /// and where it reads false the walk ends, since the requester
+    /// drops the pages of an older session.
+    fn respond_to_repair_request(&self, request: TreeRepairRequest, holds_key: impl Fn() -> bool) {
+        if !holds_key() {
+            debug!(
+                session_id = %request.session_id,
+                model_id = %request.model_id,
+                kind = ?request.tree_kind,
+                requester = %request.requester_peer_id,
+                "repair walk replaced by a newer request before it started",
+            );
+            return;
+        }
         let stream: Box<dyn Iterator<Item = RepairEntry> + Send> = self
             .tree
             .open_repair_stream(&request.model_id, request.tree_kind)
             .unwrap_or_else(|| Box::new(std::iter::empty()));
 
         let start_skip = decode_cursor(request.cursor.as_deref());
-        let pager = PagingIter::new(
+        let mut pager = PagingIter::new(
             stream,
             request.session_id,
             request.model_id.clone(),
             request.tree_kind,
             TREE_REPAIR_PAGE_BYTE_CAP,
             start_skip,
+            &holds_key,
         );
 
         let mut pages_sent: u32 = 0;
-        for page in pager {
+        loop {
+            if !holds_key() {
+                debug!(
+                    session_id = %request.session_id,
+                    model_id = %request.model_id,
+                    kind = ?request.tree_kind,
+                    requester = %request.requester_peer_id,
+                    pages_sent,
+                    "repair walk replaced by a newer request; stopping",
+                );
+                return;
+            }
+            let Some(page) = pager.next() else {
+                break;
+            };
             let key = format!(
                 "{REPAIR_PAGE_PREFIX}{}:{}",
                 page.session_id, page.page_index,
@@ -972,18 +1035,15 @@ impl TreeSyncAdapter {
         };
 
         let key = (page.model_id.clone(), page.tree_kind);
-        let mut entry = match self.outstanding_repairs.get_mut(&key) {
-            Some(e) => e,
-            None => {
-                debug!(
-                    model_id = %page.model_id,
-                    kind = ?page.tree_kind,
-                    session_id = %page.session_id,
-                    page_index = page.page_index,
-                    "received tree:page: with no matching outstanding session; dropping",
-                );
-                return;
-            }
+        let Some(mut entry) = self.outstanding_repairs.get_mut(&key) else {
+            debug!(
+                model_id = %page.model_id,
+                kind = ?page.tree_kind,
+                session_id = %page.session_id,
+                page_index = page.page_index,
+                "received tree:page: with no matching outstanding session; dropping",
+            );
+            return;
         };
 
         if entry.session_id != page.session_id {
@@ -1154,15 +1214,12 @@ impl TreeSyncAdapter {
             }) else {
                 continue;
             };
-            let stream_key = format!("{REPAIR_REQUEST_PREFIX}{new_session_id}");
-            self.tree_repair_requests
-                .publish_to(target, &stream_key, bytes);
-
             // Replace progress only if the same stale session is
-            // still current. If a page made progress or completion
-            // won the race after our snapshot, the extra retry
-            // request is harmless: its fresh session_id has no live
-            // progress entry, so responses are dropped as stale.
+            // still current, and publish the retry only where the
+            // replace took. If a page made progress or completion
+            // won the race after our snapshot, no retry goes out:
+            // a retry to the peer serving the live session would
+            // replace the walk that session reads.
             let replaced = self
                 .outstanding_repairs
                 .get_mut(&key)
@@ -1186,6 +1243,9 @@ impl TreeSyncAdapter {
                 });
 
             if replaced {
+                let stream_key = format!("{REPAIR_REQUEST_PREFIX}{new_session_id}");
+                self.tree_repair_requests
+                    .publish_to(target, &stream_key, bytes);
                 debug!(
                     model_id = %key.0,
                     kind = ?key.1,
@@ -1200,12 +1260,65 @@ impl TreeSyncAdapter {
                     model_id = %key.0,
                     kind = ?key.1,
                     new_session_id = %new_session_id,
-                    "skipped retry progress replacement because session changed or made progress",
+                    "skipped retry because session changed or made progress",
                 );
             }
         }
     }
 }
 
+/// The walk a repair ask admits: it takes the key of its requester and
+/// tree in the `serving_repairs` map of the adapter, replacing the walk
+/// in flight, and gives the key up when it ends, fails or never runs.
+struct ServingRepair {
+    adapter: Arc<TreeSyncAdapter>,
+    key: (String, String, TreeKind),
+    walk: u64,
+}
+
+impl ServingRepair {
+    fn admit(adapter: &Arc<TreeSyncAdapter>, request: &TreeRepairRequest) -> Self {
+        let key = (
+            request.requester_peer_id.clone(),
+            request.model_id.clone(),
+            request.tree_kind,
+        );
+        let walk = adapter.repair_walks.fetch_add(1, Ordering::Relaxed);
+        if adapter.serving_repairs.insert(key.clone(), walk).is_some() {
+            debug!(
+                session_id = %request.session_id,
+                requester = %request.requester_peer_id,
+                model_id = %request.model_id,
+                kind = ?request.tree_kind,
+                "repair request replaces the walk in flight for this requester and tree",
+            );
+        }
+        Self {
+            adapter: Arc::clone(adapter),
+            key,
+            walk,
+        }
+    }
+
+    /// Whether this walk still holds its key: no newer ask of its
+    /// requester for its tree replaced it.
+    fn holds_key(&self) -> bool {
+        self.adapter
+            .serving_repairs
+            .get(&self.key)
+            .is_some_and(|walk| *walk == self.walk)
+    }
+}
+
+impl Drop for ServingRepair {
+    fn drop(&mut self) {
+        let walk = self.walk;
+        self.adapter
+            .serving_repairs
+            .remove_if(&self.key, |_, held| *held == walk);
+    }
+}
+
 #[cfg(test)]
+#[path = "../../../tests/unit/mesh/adapters/tree_sync/tests.rs"]
 mod tests;

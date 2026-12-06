@@ -78,7 +78,7 @@ quarter of its words to its class.
 **Lanes.** Events of one worker apply in the order the engine sent them, so the unit of
 scheduling is the worker. Each event lane keeps, for the workers it owns, a lane map
 (`src/lane_map.rs`): an open-addressing table from engine hash to (run, offset) with 16-byte slots
-and a tag byte per slot, Fibonacci home slot, linear probing over the tags, backward-shift deletion
+and a tag byte per slot, a keyed home slot, linear probing over the tags, backward-shift deletion
 so steady churn never accumulates tombstones, and the home slots of the next keys prefetched a few
 keys ahead so one event's cache misses overlap. The lane pool (`src/lane_pool.rs`) gives every
 worker a bounded FIFO queue, puts a worker with queued events on exactly one lane's ready list, and
@@ -160,7 +160,7 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
 
 ## Routing and recovery in the gateway
 
-- **One index, one type.** `KvIndex` (`model_gateway/src/worker/kv/index_backend.rs`) holds the
+- **One index, one type.** `KvIndex` (`model_gateway/src/policies/kv_index/index_backend.rs`) holds the
   chain index; the monitor and the policy see the operations they used before. An in-gateway
   exactness test replays generated engine streams and a synthetic hole corpus through the
   monitor's own apply path into the index and the reference indexer.
@@ -186,8 +186,10 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
   fleet's (`--worker-warmup-thin-ratio`), receives a share of cache-miss traffic until its index has
   grown, so an empty index does not starve it while every prompt has a holder elsewhere.
 - **Completion reporting and the selection layer.** Every request's end reaches the policy that
-  placed it through the worker's load guard, on every path; booked state is reconciled with the
-  live in-flight count each poll. Worker selection runs through a cost-function selection layer
+  placed it through the worker's load guard, on every path, while that policy books dispatches
+  (`--selection-accounting-ttl-ms` above 0), and booked state is reconciled with the live
+  in-flight count each poll; until a policy that acts on a request's end is registered, the end
+  is reported to none. Worker selection runs through a cost-function selection layer
   (`model_gateway/src/policies/cost/`) whose default reproduces the existing cache-aware decision;
   event-driven requests are hashed under their cache namespace.
 - **Protection by default.** Worker overload protection is on as steering: a worker at or above
@@ -224,7 +226,8 @@ a hybrid engine's prefix entries at its hash granularity, left out of the index)
 `smg_kv_index_arena_free_bytes`, `smg_kv_index_arena_chunk_bytes` (what the arena holds from the
 allocator: whole 8 MiB chunks, kept once taken), `smg_kv_index_slab_bytes`, `smg_kv_index_moved_hashes`,
 `smg_kv_index_engine_conflicts`, `smg_kv_index_cap_refusals` (stores declined because a run's
-child table or hash array would outgrow an arena chunk);
+child table or hash array would outgrow an arena chunk, or the arena or the run slab is at its
+end);
 `smg_kv_event_batches_total{disposition}`, `smg_kv_event_gaps_total{outcome}`,
 `smg_kv_event_resyncs_total{reason}`, `smg_kv_event_lag_seconds`, `smg_kv_event_degraded_ranks`,
 `smg_kv_event_subscriptions_total`; `smg_worker_stalled{reason}`,
@@ -259,10 +262,25 @@ capture on, and they are independent of each other. A request header asks for it
 
   `attempt` counts the request's dispatches from 0, `origin` is `policy` or the routing-key branch
   that placed the request, `worker` is the URL of the worker that selection chose (the last one is
-  the response's `x-smg-routed-worker-id`), and `prediction` is the policy's estimate for that
+  the response's `x-smg-routed-worker-id`, which a gateway started with `--debug-headers` sends),
+  and `prediction` is the policy's estimate for that
   worker: on the event index `overlap_blocks` of `request_blocks`, on the approximate tree
   `matched_units` of `input_units` with the `credited_units` the chosen worker is expected to have
   cached.
+
+  With `--grand-central on` Grand Central places the request, each list it picked from is
+  one entry, and four of these read differently:
+  - `origin` is `engine`, whichever rule of the engine placed the request.
+  - `prediction` is `null`.
+  - `policy` is the profile that picked. Under the gateway's own routing settings an entry reads
+    as a classic one: a pair's side is under that side's policy, and an entry whose profile the
+    engine does not name, as one with no worker, is under the policy the settings name. Under a
+    supplied policy document `policy` is the profile's own name, and empty where the engine names
+    none: the settings name nothing that runs there.
+  - The last entry is not always the response's `x-smg-routed-worker-id`. Under a document that
+    picks a pair's decode behind its prefill, that decode may be decided again after the record is
+    written: the record holds the prefill's entry alone. A decode the engine booked with its
+    prefill has its entry too.
 - A request that carries the header `x-smg-cache-trace: 1` gets the same response header whatever
   the two switches say: one request's evidence on a running gateway, without a restart. The header
   alone writes no log line; `SMG_CACHE_TRACE=1` keeps logging every dispatch, the opted-in ones

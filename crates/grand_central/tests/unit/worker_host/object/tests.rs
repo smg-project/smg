@@ -1,0 +1,542 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Instant,
+};
+
+use smg_worker::worker::RuntimeType;
+
+use super::*;
+use crate::{
+    engine::view::threshold_permille,
+    store::{identity, Registrant},
+};
+
+const URL: &str = "http://w:8000";
+
+fn row(facts: WorkerFacts) -> WorkerRow {
+    WorkerRow {
+        id: identity(&facts.key, facts.incarnation),
+        facts,
+        status: WorkerStatus::Pending,
+        revision: 1,
+        admitted_at: Instant::now(),
+        maker: Registrant::Control,
+    }
+}
+
+fn at(key: &str) -> WorkerFacts {
+    WorkerFacts {
+        key: key.to_string(),
+        ..WorkerFacts::default()
+    }
+}
+
+fn ids(object: &Arc<dyn Worker>) -> Vec<String> {
+    object.models().into_iter().map(|card| card.id).collect()
+}
+
+/// A row's own thresholds as an object states them read back as the row
+/// stated them: every permille from one to a thousand comes back from
+/// its ratio, and 800 permille is the 0.8 an engine reports, not a value
+/// beside it. A row that names none states none.
+#[test]
+fn a_rows_thresholds_read_back_from_the_ratio_an_object_states() {
+    for permille in 1..=1_000_u16 {
+        let stated = thresholds(&Overload {
+            kv_usage_permille: Some(permille),
+            waiting_requests: Some(u32::from(permille)),
+        });
+        assert_eq!(stated.waiting_requests, Some(usize::from(permille)));
+        let usage = stated.token_usage.expect("a usage");
+        assert_eq!(threshold_permille(usage), permille);
+    }
+    let stated = thresholds(&Overload {
+        kv_usage_permille: Some(800),
+        waiting_requests: None,
+    });
+    assert_eq!(stated.token_usage, Some(0.8));
+    assert_eq!(thresholds(&Overload::default()), OverloadUpdate::default());
+}
+
+/// A threshold a row states as none is one on the object: its state
+/// machine moves a worker at the first outcome there, and never by a
+/// count of zero.
+#[test]
+fn a_threshold_of_none_is_one_on_the_object() {
+    let policy = HealthPolicy {
+        failure_threshold: 0,
+        success_threshold: 0,
+        ..HealthPolicy::default()
+    };
+    let checks = checks(&policy, None);
+    assert_eq!((checks.failure_threshold, checks.success_threshold), (1, 1));
+}
+
+/// The table, row by row: each fact the object carries reads back from
+/// the field the table names, and what no row states stays unsaid.
+#[test]
+fn every_fact_the_table_carries_reads_back_from_the_objects_field() {
+    let facts = WorkerFacts {
+        engine: "grpc://engine:9000".to_string(),
+        incarnation: 3,
+        role: Role::Prefill,
+        wire_modes: WireModes::GRPC,
+        engine_kind: "generic".to_string(),
+        models: vec!["m".to_string(), "n".to_string()],
+        dp_rank: 1,
+        dp_size: 2,
+        labels: BTreeMap::from([("tier".to_string(), "gold".to_string())]),
+        kv_block_size: Some(32),
+        bootstrap_port: Some(8_998),
+        health: HealthPolicy {
+            failure_threshold: 4,
+            success_threshold: 5,
+            check_interval_ms: 7_000,
+            timeout_ms: 2_000,
+            probes: true,
+        },
+        ..at("grpc://engine:9000@1")
+    };
+    let made = object(&WorkerRow {
+        status: WorkerStatus::Ready,
+        ..row(facts)
+    });
+    let spec = &made.metadata().spec;
+    assert_eq!(made.url(), "grpc://engine:9000@1");
+    assert_eq!(spec.dp_base_url.as_deref(), Some("grpc://engine:9000"));
+    assert_eq!(made.base_url(), "grpc://engine:9000");
+    assert_eq!(made.worker_type(), &WorkerType::Prefill);
+    assert_eq!(made.connection_mode(), &ConnectionMode::Grpc);
+    assert_eq!(spec.runtime_type, RuntimeType::Generic);
+    assert_eq!(ids(&made), ["m", "n"]);
+    assert_eq!((made.dp_rank(), made.dp_size()), (Some(1), Some(2)));
+    let labels = HashMap::from([("tier".to_string(), "gold".to_string())]);
+    assert_eq!(spec.labels, labels);
+    assert_eq!(spec.kv_block_size, Some(32));
+    assert_eq!(made.bootstrap_port(), Some(8_998));
+    let checks = &made.metadata().health_config;
+    assert_eq!((checks.failure_threshold, checks.success_threshold), (4, 5));
+    assert_eq!((checks.check_interval_secs, checks.timeout_secs), (7, 2));
+    assert!(!checks.disable_health_check);
+    assert_eq!(made.status(), ObjectStatus::Ready);
+    assert_eq!(made.api_key(), None);
+    assert!(made.engine_connector().is_none());
+}
+
+/// A row under its engine's own address that states a width is the
+/// engine whole: the object holds the width and no rank.
+#[test]
+fn a_row_under_its_engines_address_holds_its_width_and_no_rank() {
+    let made = object(&row(WorkerFacts {
+        engine: URL.to_string(),
+        dp_size: 4,
+        ..at(URL)
+    }));
+    assert_eq!(made.metadata().spec.dp_base_url, None);
+    assert_eq!((made.dp_rank(), made.dp_size()), (None, Some(4)));
+}
+
+/// A row that is its own engine, and one that names none, dials its key
+/// and holds no rank; what the row leaves unsaid the object does too.
+#[test]
+fn a_row_of_one_rank_dials_its_key_and_holds_no_rank() {
+    for (engine, dp_size) in [(URL, 1), ("", 1), (URL, 0)] {
+        let made = object(&row(WorkerFacts {
+            engine: engine.to_string(),
+            dp_size,
+            ..at(URL)
+        }));
+        let spec = &made.metadata().spec;
+        assert_eq!(spec.dp_base_url, None, "engine {engine:?}");
+        assert_eq!(made.base_url(), URL);
+        assert_eq!((made.dp_rank(), made.dp_size()), (None, None));
+        assert_eq!((spec.kv_block_size, made.bootstrap_port()), (None, None));
+        assert!(spec.labels.is_empty());
+    }
+}
+
+#[test]
+fn an_object_speaks_one_wire_of_its_rows_set() {
+    let (http, grpc, local) = (WireModes::HTTP, WireModes::GRPC, WireModes::ZMQ);
+    for (modes, wire) in [
+        (WireModes::NONE, ConnectionMode::Http),
+        (http, ConnectionMode::Http),
+        (grpc, ConnectionMode::Grpc),
+        (local, ConnectionMode::Zmq),
+        (http.union(grpc), ConnectionMode::Grpc),
+        (http.union(local), ConnectionMode::Http),
+        (grpc.union(local), ConnectionMode::Grpc),
+        (http.union(grpc).union(local), ConnectionMode::Grpc),
+    ] {
+        let made = object(&row(WorkerFacts {
+            wire_modes: modes,
+            ..at(URL)
+        }));
+        assert_eq!(made.connection_mode(), &wire, "{modes:?}");
+    }
+}
+
+#[test]
+fn a_rows_role_and_its_status_are_the_objects_own() {
+    for (role, kind) in [
+        (Role::Single, WorkerType::Regular),
+        (Role::Prefill, WorkerType::Prefill),
+        (Role::Decode, WorkerType::Decode),
+        (Role::Encode, WorkerType::Encode),
+    ] {
+        let made = object(&row(WorkerFacts { role, ..at(URL) }));
+        assert_eq!(made.worker_type(), &kind);
+    }
+    for (status, first) in [
+        (WorkerStatus::Pending, ObjectStatus::Pending),
+        (WorkerStatus::Ready, ObjectStatus::Ready),
+        (WorkerStatus::NotReady, ObjectStatus::NotReady),
+        (WorkerStatus::Failed, ObjectStatus::Failed),
+        (WorkerStatus::Draining, ObjectStatus::Draining),
+    ] {
+        let made = object(&WorkerRow {
+            status,
+            ..row(at(URL))
+        });
+        assert_eq!(made.status(), first);
+    }
+}
+
+/// And a row whose checks are off keeps the status its row holds: the
+/// object's own rule for one (ready at once) is not the store's.
+#[test]
+fn a_policy_in_milliseconds_is_checked_in_whole_seconds_and_never_none() {
+    for (milliseconds, seconds) in [(0, 1), (1, 1), (1_000, 1), (1_001, 2), (60_000, 60)] {
+        let made = object(&row(WorkerFacts {
+            health: HealthPolicy {
+                check_interval_ms: milliseconds,
+                timeout_ms: milliseconds,
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            ..at(URL)
+        }));
+        let checks = &made.metadata().health_config;
+        assert_eq!(
+            (checks.check_interval_secs, checks.timeout_secs),
+            (seconds, seconds),
+            "{milliseconds} ms"
+        );
+        assert!(checks.disable_health_check);
+        assert_eq!(
+            checks.drain_settle_secs,
+            HealthCheckConfig::default().drain_settle_secs
+        );
+        assert_eq!(made.status(), ObjectStatus::Pending);
+    }
+}
+
+#[test]
+fn a_row_of_no_model_is_a_wildcard_and_a_runtime_unknown_is_unspecified() {
+    let made = object(&row(at(URL)));
+    assert!(made.metadata().spec.models.is_wildcard());
+    assert_eq!(made.metadata().spec.runtime_type, RuntimeType::Unspecified);
+    let made = object(&row(WorkerFacts {
+        models: vec!["m".to_string()],
+        engine_kind: "no-such-runtime".to_string(),
+        ..at(URL)
+    }));
+    assert_eq!(ids(&made), ["m"]);
+    assert_eq!(made.metadata().spec.runtime_type, RuntimeType::Unspecified);
+}
+
+/// A row's card is the one a registration builds from the same labels: the
+/// parsers a row names by label stand on the object's card, and a row that
+/// names none leaves both unset.
+#[test]
+fn a_rows_card_carries_the_parsers_its_labels_name() {
+    let made = object(&row(WorkerFacts {
+        models: vec!["m".to_string()],
+        labels: BTreeMap::from([
+            ("tool_parser".to_string(), "a-tool-parser".to_string()),
+            (
+                "reasoning_parser".to_string(),
+                "a-reasoning-parser".to_string(),
+            ),
+        ]),
+        ..at(URL)
+    }));
+    assert_eq!(ids(&made), ["m"]);
+    let card = made.models().into_iter().next().expect("a card");
+    assert_eq!(card.tool_parser.as_deref(), Some("a-tool-parser"));
+    assert_eq!(card.reasoning_parser.as_deref(), Some("a-reasoning-parser"));
+
+    let made = object(&row(WorkerFacts {
+        models: vec!["m".to_string()],
+        ..at(URL)
+    }));
+    let card = made.models().into_iter().next().expect("a card");
+    assert_eq!(card.tool_parser, None);
+    assert_eq!(card.reasoning_parser, None);
+}
+
+/// What a row's cards cost is held to a number, whatever its labels say. A
+/// `num_labels` label within the bound makes the label map a registration
+/// makes. One that asks for more class labels than the cards of a row hold
+/// together, on one card or over two, leaves them with no map, and so does
+/// one the conversion cannot read. The object's own labels stay the row's.
+#[test]
+fn a_rows_cards_hold_a_bounded_count_of_class_labels() {
+    let made = |count: &str, models: &[&str]| {
+        object(&row(WorkerFacts {
+            models: models.iter().map(|model| (*model).to_string()).collect(),
+            labels: BTreeMap::from([("num_labels".to_string(), count.to_string())]),
+            ..at(URL)
+        }))
+    };
+    for (count, models, held) in [
+        ("3", &["m"][..], 3_usize),
+        ("4096", &["m"][..], 4_096),
+        ("2048", &["m", "n"][..], 2_048),
+        ("4097", &["m"][..], 0),
+        ("2049", &["m", "n"][..], 0),
+        ("many", &["m"][..], 0),
+        // The widest count the conversion reads. It is asked last: where no
+        // bound stands, the row before it fails this case first.
+        ("4294967295", &["m"][..], 0),
+    ] {
+        let worker = made(count, models);
+        let stated = worker.metadata().spec.labels.get("num_labels").cloned();
+        assert_eq!(stated.as_deref(), Some(count));
+        let cards = worker.models();
+        assert_eq!(cards.len(), models.len(), "{count}");
+        for card in cards {
+            assert_eq!(card.id2label.len(), held, "{count} over {models:?}");
+            assert_eq!(usize::try_from(card.num_labels), Ok(held), "{count}");
+        }
+    }
+}
+
+/// A row holds its worker's KV connector as a label. The object built of a
+/// pair's row states it in its own field, as a registration takes it out
+/// of the labels. With the host its address gives and the port it states,
+/// that is what a host's dispatch reads a pair's handoff from. The object
+/// states each as the worker crate's own builder does for a registration
+/// of the same worker, and the reading of it gives the row's labels back.
+/// An empty label names no connector and stays a label.
+#[test]
+fn a_pair_rows_connector_label_is_its_objects_connector() {
+    let key = "grpc://pair-host:9000";
+    for (role, kind, connector) in [
+        (Role::Prefill, WorkerType::Prefill, "NixlConnector"),
+        (Role::Decode, WorkerType::Decode, "MooncakeConnector"),
+    ] {
+        let stated = WorkerFacts {
+            role,
+            wire_modes: WireModes::GRPC,
+            bootstrap_port: Some(8998),
+            labels: BTreeMap::from([
+                ("kv_connector".to_string(), connector.to_string()),
+                ("tier".to_string(), "gold".to_string()),
+            ]),
+            ..at(key)
+        };
+        let made = object(&row(stated.clone()));
+        let spec = &made.metadata().spec;
+        assert_eq!(spec.kv_connector.as_deref(), Some(connector));
+        assert_eq!(spec.bootstrap_host, "pair-host");
+        assert_eq!(spec.bootstrap_port, Some(8998));
+        let tier = HashMap::from([("tier".to_string(), "gold".to_string())]);
+        assert_eq!(spec.labels, tier, "the connector's label left the labels");
+
+        // The builder a registration ends in, given the connector it took
+        // out of the labels.
+        let registered = <BasicWorkerBuilder>::new(key)
+            .worker_type(kind)
+            .connection_mode(ConnectionMode::Grpc)
+            .kv_connector(connector)
+            .bootstrap_port(Some(8998))
+            .label("tier", "gold")
+            .build();
+        let theirs = &registered.metadata().spec;
+        assert_eq!(spec.kv_connector, theirs.kv_connector);
+        assert_eq!(spec.bootstrap_host, theirs.bootstrap_host);
+        assert_eq!(spec.bootstrap_port, theirs.bootstrap_port);
+        assert_eq!(spec.labels, theirs.labels);
+
+        // The reading of the object states the row's labels again.
+        let read = crate::worker_host::facts(made.as_ref(), Some(&stated));
+        assert_eq!(read.labels, stated.labels);
+    }
+
+    // Row to object to row states every label of the row again, the
+    // connector's among the other KV transfer and pairing labels. An empty
+    // one names no connector and stays a label.
+    for connector in ["NixlConnector", ""] {
+        let stated = WorkerFacts {
+            role: Role::Prefill,
+            wire_modes: WireModes::GRPC,
+            labels: [
+                ("kv_connector", connector),
+                ("kv_role", "kv_producer"),
+                ("kv_engine_id", "engine-1"),
+                ("pairing_protocol", "ring-a"),
+                ("tier", "gold"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+            ..at(key)
+        };
+        let made = object(&row(stated.clone()));
+        let spec = &made.metadata().spec;
+        let named = (!connector.is_empty()).then_some(connector);
+        assert_eq!(spec.kv_connector.as_deref(), named);
+        assert_eq!(spec.labels.contains_key("kv_connector"), named.is_none());
+        // The engine id's label names an id, and leaves for its field too.
+        assert_eq!(spec.kv_engine_id.as_deref(), Some("engine-1"));
+        let left = named.iter().count() + 1;
+        assert_eq!(spec.labels.len(), stated.labels.len() - left);
+        let read = crate::worker_host::facts(made.as_ref(), Some(&stated));
+        assert_eq!(read.labels, stated.labels, "{connector:?}");
+    }
+}
+
+/// A row holds its worker's KV transfer engine id as a label. The object
+/// built of the row is built with it, as a registration takes it out of
+/// the labels: its own field states it and it is the id in force, which a
+/// host's handoff to the worker is minted for. The reading of the object
+/// gives the row's labels back, and once another id is in force on the
+/// object the reading states that one. An empty label names no id and
+/// stays a label.
+#[test]
+fn a_rows_engine_id_label_is_its_objects_engine_id() {
+    let key = "grpc://pair-host:9000";
+    let stated = WorkerFacts {
+        role: Role::Prefill,
+        wire_modes: WireModes::GRPC,
+        bootstrap_port: Some(8998),
+        labels: [
+            ("kv_connector", "MooncakeConnector"),
+            ("kv_engine_id", "engine-1"),
+            ("tier", "gold"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect(),
+        ..at(key)
+    };
+    let made = object(&row(stated.clone()));
+    let spec = &made.metadata().spec;
+    assert_eq!(spec.kv_engine_id.as_deref(), Some("engine-1"));
+    assert_eq!(made.kv_engine_id().as_deref(), Some("engine-1"));
+    let tier = HashMap::from([("tier".to_string(), "gold".to_string())]);
+    assert_eq!(spec.labels, tier, "both labels left the labels");
+
+    // The builder a registration ends in, given what it took out of the
+    // labels.
+    let registered = <BasicWorkerBuilder>::new(key)
+        .worker_type(WorkerType::Prefill)
+        .connection_mode(ConnectionMode::Grpc)
+        .kv_connector("MooncakeConnector")
+        .kv_engine_id("engine-1")
+        .bootstrap_port(Some(8998))
+        .label("tier", "gold")
+        .build();
+    let theirs = &registered.metadata().spec;
+    assert_eq!(spec.kv_connector, theirs.kv_connector);
+    assert_eq!(spec.kv_engine_id, theirs.kv_engine_id);
+    assert_eq!(made.kv_engine_id(), registered.kv_engine_id());
+    assert_eq!(spec.labels, theirs.labels);
+
+    // The reading states the row's labels again, then the id in force.
+    let read = crate::worker_host::facts(made.as_ref(), Some(&stated));
+    assert_eq!(read.labels, stated.labels);
+    assert!(made.refresh_kv_engine_id(Some("engine-2".to_string())));
+    let read = crate::worker_host::facts(made.as_ref(), Some(&stated));
+    let id = read.labels.get("kv_engine_id").map(String::as_str);
+    assert_eq!(id, Some("engine-2"));
+    assert_eq!(read.labels.len(), stated.labels.len());
+
+    let empty = WorkerFacts {
+        labels: BTreeMap::from([("kv_engine_id".to_string(), String::new())]),
+        ..at(key)
+    };
+    let made = object(&row(empty.clone()));
+    assert_eq!(made.metadata().spec.kv_engine_id, None);
+    assert_eq!(made.kv_engine_id(), None);
+    let read = crate::worker_host::facts(made.as_ref(), Some(&empty));
+    assert_eq!(read.labels, empty.labels);
+}
+
+/// A controller's number of a row's wire is one number for one runtime
+/// over one transport. Two rows have one number exactly where their
+/// objects state one runtime and speak one wire: over every runtime's
+/// name, a name no runtime has and no name at all, and over every set of
+/// wires. No number is under [`WIRE_NUMBERS_FROM`]: none is zero, which
+/// states none, and none is a number of a registering party's own.
+///
+/// The number goes out on the wire, so each runtime's part of it and each
+/// transport's are their own by name: neither moves with the order of the
+/// worker crate's lists.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_rows_wire_number_is_one_for_one_runtime_over_one_transport() {
+    let runtimes = [
+        RuntimeType::Unspecified,
+        RuntimeType::Sglang,
+        RuntimeType::Vllm,
+        RuntimeType::Trtllm,
+        RuntimeType::Mlx,
+        RuntimeType::TokenSpeed,
+        RuntimeType::Generic,
+        RuntimeType::External,
+    ];
+    let named = runtimes.iter().map(|runtime| runtime.as_str().to_owned());
+    let mut kinds: Vec<String> = named.collect();
+    kinds.extend(["no-such-runtime".to_owned(), String::new()]);
+    let (http, grpc, local) = (WireModes::HTTP, WireModes::GRPC, WireModes::ZMQ);
+    let sets = [
+        WireModes::NONE,
+        http,
+        grpc,
+        local,
+        http.union(grpc),
+        http.union(local),
+        grpc.union(local),
+    ];
+    let mut rows = Vec::new();
+    for kind in &kinds {
+        for modes in sets {
+            let made = object(&row(WorkerFacts {
+                engine_kind: kind.clone(),
+                wire_modes: modes,
+                ..at(URL)
+            }));
+            let stated = (made.metadata().spec.runtime_type, *made.connection_mode());
+            let number = wire_number(kind, modes);
+            assert!(number >= WIRE_NUMBERS_FROM, "{kind:?} over {modes:?}");
+            rows.push((stated, number));
+        }
+    }
+    for (stated, number) in &rows {
+        for (other, theirs) in &rows {
+            assert_eq!(
+                number == theirs,
+                stated == other,
+                "{stated:?} beside {other:?}"
+            );
+        }
+    }
+    let told = |runtime: RuntimeType| {
+        [http, grpc, local].map(|wire| wire_number(runtime.as_str(), wire) - WIRE_NUMBERS_FROM)
+    };
+    assert_eq!(
+        runtimes.map(told),
+        [
+            [0x001, 0x002, 0x003],
+            [0x101, 0x102, 0x103],
+            [0x201, 0x202, 0x203],
+            [0x301, 0x302, 0x303],
+            [0x401, 0x402, 0x403],
+            [0x501, 0x502, 0x503],
+            [0x601, 0x602, 0x603],
+            [0x701, 0x702, 0x703],
+        ]
+    );
+}

@@ -8,13 +8,13 @@ use std::{
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use rand::RngExt;
+use smg_worker::identity::{basic::Worker, endpoint::Endpoint};
 use tracing::{debug, info, warn};
 
 use super::{
     get_healthy_worker_indices, normalize_model_key, utils::PeriodicTask, BucketConfig,
     LoadBalancingPolicy, SelectWorkerInfo,
 };
-use crate::worker::{identity::endpoint::Endpoint, Worker};
 
 #[derive(Debug)]
 pub struct BucketPolicy {
@@ -212,6 +212,10 @@ impl LoadBalancingPolicy for BucketPolicy {
                 );
             }
         }
+    }
+
+    fn hears_request_complete(&self) -> bool {
+        false
     }
 
     fn name(&self) -> &'static str {
@@ -659,18 +663,23 @@ impl Bucket {
 }
 
 #[cfg(test)]
+#[expect(clippy::print_stdout, reason = "a recorder says where its sheet went")]
+mod classic_bucket_rows;
+
+#[cfg(test)]
 mod tests {
-    use tracing_test::traced_test;
+    use smg_worker::identity::basic::WorkerType;
 
     use super::*;
-    use crate::worker::{test_support::worker_of, WorkerType};
+    use crate::routers::common::snapshot::test_support::worker_of;
 
     /// The boundary lines name each worker's address masked. The table is
     /// written whole at info, when the prefill workers are listed and around
     /// every adjustment, and an address may carry a credential.
     #[test]
-    #[traced_test]
     fn the_boundary_lines_name_each_address_masked() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let mut bucket = Bucket::new(1000);
         let credentialed = "http://user:s3cret@10.0.0.7:8000".to_string();
         bucket.init_prefill_worker_urls(vec![
@@ -680,7 +689,7 @@ mod tests {
         bucket.post_process_request(64, credentialed);
         bucket.adjust_boundary();
 
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             for line in [
                 "Init boundary",
                 "Before adjusting boundary",
@@ -1307,8 +1316,9 @@ mod tests {
     /// removal will hand it to: the previous range's owner, the next one when
     /// it was first. Every request of the range goes there, none at random.
     #[test]
-    #[traced_test]
     fn an_unoffered_workers_range_goes_to_the_neighbour_the_removal_would_pick() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let policy = boundary_only_policy();
         let workers = prefill_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
         policy.init_prefill_worker_urls(&workers);
@@ -1330,7 +1340,7 @@ mod tests {
             assert_eq!(select(&policy, &only_w3, size), Some(0), "size {size}");
         }
         // A normal drain is not worth a warning per request.
-        assert!(!logs_contain("randomly selecting"));
+        assert!(!logs.contain("randomly selecting"));
     }
 
     /// The adjustment walks the size histogram and every bound it writes is

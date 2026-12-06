@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use futures::{channel::mpsc::channel as monitor_channel, SinkExt, StreamExt};
+use futures::{channel::mpsc::channel as monitor_channel, FutureExt, SinkExt, StreamExt};
 use zeromq::{util::PeerIdentity, Endpoint, SocketEvent};
 
 use super::*;
@@ -488,6 +488,172 @@ async fn scheduler_stats_surface_as_load_signal() {
     assert_eq!(load.num_waiting, 5);
 }
 
+/// A load report and a transfer sample are kept under the index of an
+/// engine the client holds, never under an index no engine holds.
+#[tokio::test]
+async fn a_report_under_an_index_no_engine_holds_is_not_kept() {
+    let (client, mut engine, _ns) = connect().await;
+    client.keep_kv_transfer();
+    let mut stream = client
+        .submit(EngineCoreRequest {
+            request_id: "r".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine.recv_request().await.unwrap();
+
+    let report = |engine_index: u32, running: u64| RequestBatchOutputs {
+        engine_index,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: running,
+            ..Default::default()
+        }),
+        kv_transfer: Some(Box::new(
+            KvTransferStats::default().with_samples("transfer_duration", vec![0.1]),
+        )),
+        ..Default::default()
+    };
+    // The client holds the engine of index 0 alone. The chunk of request
+    // "r" follows the report on the same socket, so once the stream yields
+    // it the report before it was read.
+    let stray = EngineCoreOutputs::RequestBatch(report(1, 9));
+    let chunk = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        outputs: vec![EngineCoreOutput {
+            request_id: "r".into(),
+            new_token_ids: vec![7],
+            ..Default::default()
+        }],
+        ..report(0, 3)
+    });
+    for outputs in [stray, chunk] {
+        engine
+            .send_output(vec![Bytes::from(encode_msgpack(&outputs).unwrap())])
+            .await
+            .unwrap();
+    }
+    let chunk = stream.next().await.expect("mid-stream chunk").unwrap();
+    assert!(!chunk.finished());
+
+    assert_eq!(client.engine_load(0).map(|load| load.num_running), Some(3));
+    assert!(
+        client.engine_load(1).is_none(),
+        "a report under index 1 kept"
+    );
+    let taken: Vec<u32> = client
+        .take_kv_transfer()
+        .into_iter()
+        .map(|(engine_index, _)| engine_index)
+        .collect();
+    assert_eq!(taken, [0]);
+}
+
+/// A load reader that handed the client a signal is told of every write it
+/// reads: the dispatch, a stats-only step report (no output any request
+/// stream would see) and the release of a dropped request.
+#[tokio::test]
+async fn a_load_signal_is_told_of_dispatches_step_reports_and_releases() {
+    let (client, mut engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+    let told = |seen: u64| {
+        let signal = signal.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), signal.changed(seen))
+                .await
+                .expect("the signal is told");
+        }
+    };
+
+    let seen = signal.version();
+    let stream = client
+        .submit(EngineCoreRequest {
+            request_id: "r".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(signal.version() > seen, "the dispatch is told");
+    engine.recv_request().await.unwrap();
+
+    let seen = signal.version();
+    let step = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            num_waiting_reqs: 2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&step).unwrap())])
+        .await
+        .unwrap();
+    told(seen).await;
+    assert_eq!(client.engine_load(0).expect("load recorded").num_waiting, 2);
+
+    let seen = signal.version();
+    drop(stream);
+    told(seen).await;
+}
+
+/// A submit that waits for a full input still tells a load reader at once:
+/// its registration started the engine's silence count, which the reader
+/// must see before the send window passes, not after.
+#[tokio::test]
+async fn a_load_signal_hears_of_a_submit_before_its_admission() {
+    let (client, _engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+    client.set_send_timeout(SEND_WINDOW);
+    saturate_input(&client).await;
+    let seen = signal.version();
+    let submit = client.submit(request_for("req-blocked", 0));
+    tokio::pin!(submit);
+    tokio::select! {
+        biased;
+        result = &mut submit => panic!(
+            "the submit returned before the signal was told: {:?}",
+            result.err()
+        ),
+        () = signal.changed(seen) => {}
+    }
+    assert!(
+        client.output_silence().is_some(),
+        "the silence count runs from the registration"
+    );
+    let error = submit.await.err().expect("the input is still full");
+    assert!(
+        matches!(error, Error::EngineInputBlocked { .. }),
+        "{error:?}"
+    );
+}
+
+/// An engine lost with a request in flight is told to a load reader at
+/// once, though nobody reads the failed request's stream: the silence count
+/// and the prefill backlog end with the registry.
+#[tokio::test]
+async fn a_load_signal_hears_of_a_lost_engine_with_its_stream_unread() {
+    let (client, mut engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+    let _unread = client.submit(request_for("req-lost", 0)).await.unwrap();
+    assert!(matches!(
+        engine.recv().await.unwrap(),
+        EngineInbound::Add(_)
+    ));
+    assert!(client.output_silence().is_some());
+    assert!(client.prefill_pending_tokens() > 0);
+    let seen = signal.version();
+    drop(engine);
+    tokio::time::timeout(TIMEOUT, signal.changed(seen))
+        .await
+        .expect("the loss is told");
+    assert_eq!(client.output_silence(), None, "nothing is in flight now");
+    assert_eq!(client.prefill_pending_tokens(), 0);
+}
+
 #[tokio::test]
 async fn unpinned_requests_prefer_the_least_loaded_engine() {
     let (client, mut engines, _ns) = connect_ranks(2, false).await;
@@ -820,8 +986,8 @@ async fn selection_and_release_race_without_deadlocking() {
             std::thread::spawn(move || {
                 for iteration in 0..ITERATIONS {
                     let request_id = format!("race-{thread}-{iteration}");
-                    let engine_id = inner.select_engine(None, &request_id).unwrap();
-                    inner.release_one(&engine_id, &request_id);
+                    let position = inner.select_engine(None, &request_id).unwrap();
+                    inner.release_one(&inner.engines[position].engine_id, &request_id);
                 }
                 completed.fetch_add(1, Ordering::Release);
             })
@@ -1498,6 +1664,181 @@ async fn a_holder_whose_add_is_still_unread_after_the_rewoken_wave_is_woken_agai
     .await;
 }
 
+/// The lost-wake split: a submit's wake reaches rank 0 while
+/// the old wave is still running, so rank 0 only adopts the number, parks
+/// with its peers and self-increments past it; rank 1 reads the same wake
+/// after parking and starts the new wave alone, holding the request in an
+/// all-reduce rank 0 never joins. The parked ranks' completion reports are
+/// the client's only signal (without a DP coordinator every rank reports its
+/// own; rank 0's names the wave it adopted), so that one report, while the
+/// prompt is unanswered, must re-wake the group above rank 0's wave.
+///
+/// Unlike `a_wave_drained_while_a_handed_prompt_is_unanswered_wakes_the_group_again`,
+/// only one rank reports the park here: a single rank's report is enough.
+#[tokio::test]
+async fn a_split_park_with_a_prompt_unanswered_rewakes_the_group() {
+    let (client, mut engines, _ns) = connect_ranks(2, true).await;
+
+    let _stream = client.submit(request_for("req-1", 1)).await.unwrap();
+    let wake = next_wake(&mut engines[0]).await;
+    assert_eq!(next_wake(&mut engines[1]).await, wake);
+
+    // Rank 0 consumed `wake` mid-wave, then parked: it reports completing
+    // `wake` and now sits on `wake + 1`.
+    engines[0]
+        .send_output(wave_control(0, DpControlMessage::WaveComplete(wake)))
+        .await
+        .unwrap();
+
+    let rewake = tokio::time::timeout(TIMEOUT, next_wake(&mut engines[0]))
+        .await
+        .expect("a park with a request in flight did not re-wake the group");
+    assert!(
+        rewake > wake + 1,
+        "re-wake {rewake} is not accepted by the rank parked on {}",
+        wake + 1
+    );
+    assert_eq!(next_wake(&mut engines[1]).await, rewake);
+}
+
+/// Every parked rank reports its own completion, so one park yields one
+/// re-wake, not one per rank; and a report below the last submit's wave (the
+/// late reader's, or a group's that parked before the wake went out) does
+/// not re-wake: that wake itself starts the rank. Otherwise a short request
+/// could meet the idle wave's park and split the group with nothing in
+/// flight. What this adds to the tests above is the second half: reports
+/// below the submit's wave.
+#[tokio::test]
+async fn a_rewake_fires_once_per_park_and_not_below_the_submits_wave() {
+    async fn assert_quiet(engines: &mut [MockEngine], why: &str) {
+        for engine in engines {
+            let quiet = tokio::time::timeout(Duration::from_millis(200), engine.recv()).await;
+            assert!(quiet.is_err(), "{why}: {quiet:?}");
+        }
+    }
+    async fn complete(engines: &mut [MockEngine], rank: u32, wave: u64) {
+        engines[rank as usize]
+            .send_output(wave_control(rank, DpControlMessage::WaveComplete(wave)))
+            .await
+            .unwrap();
+    }
+    let (client, mut engines, _ns) = connect_ranks(2, true).await;
+
+    // Split park: rank 0 adopted `wake` before parking, rank 1 did not.
+    let _stream = client.submit(request_for("req-1", 1)).await.unwrap();
+    let wake = next_wake(&mut engines[0]).await;
+    assert_eq!(next_wake(&mut engines[1]).await, wake);
+    complete(&mut engines, 0, wake).await;
+    let rewake = next_wake(&mut engines[0]).await;
+    assert_eq!(next_wake(&mut engines[1]).await, rewake);
+    complete(&mut engines, 1, wake - 1).await;
+    complete(&mut engines, 1, wake).await;
+    assert_quiet(&mut engines, "a second report of the same park re-woke").await;
+
+    // A new submit's wake: reports of the wave before it (the group parked
+    // before the wake went out) do not re-wake, with both prompts pending.
+    let _second = client.submit(request_for("req-2", 0)).await.unwrap();
+    let wake2 = next_wake(&mut engines[0]).await;
+    assert_eq!(next_wake(&mut engines[1]).await, wake2);
+    complete(&mut engines, 0, wake2 - 1).await;
+    complete(&mut engines, 1, wake2 - 1).await;
+    assert_quiet(&mut engines, "a report below the submit's wave re-woke").await;
+}
+
+/// A park after every request finished is the normal idle transition: it
+/// must not start a new wave (the ranks would otherwise spin dummy waves
+/// forever, each completion triggering the next). Unlike
+/// `answered_prompt_leaves_the_group_parked`, the group never split: one
+/// rank's report of the wave the submit woke it to.
+#[tokio::test]
+async fn a_park_with_nothing_in_flight_stays_parked() {
+    let (client, mut engines, _ns) = connect_ranks(2, true).await;
+
+    let mut stream = client.submit(request_for("req-1", 0)).await.unwrap();
+    let wake = next_wake(&mut engines[0]).await;
+    assert_eq!(next_wake(&mut engines[1]).await, wake);
+    engines[0]
+        .send_output(finished_output("req-1"))
+        .await
+        .unwrap();
+    assert!(stream.next().await.unwrap().unwrap().finished());
+
+    engines[0]
+        .send_output(wave_control(0, DpControlMessage::WaveComplete(wake)))
+        .await
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while *client.inner.wave.as_ref().unwrap().lock() <= wake {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the completion never reached the clock");
+
+    for engine in &mut engines {
+        let quiet = tokio::time::timeout(Duration::from_millis(200), engine.recv()).await;
+        assert!(quiet.is_err(), "an idle park re-woke the group: {quiet:?}");
+    }
+}
+
+/// Wakes are numbered and queued under the clock's lock, so however many
+/// wake the group at once (submits on several threads, and the dispatcher's
+/// re-wakes for the parks the ranks report meanwhile), every rank reads them
+/// in numbering order: a rank that read a lower number after a higher one
+/// would ignore it and could be left parked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_wakes_reach_every_rank_in_numbering_order() {
+    const SUBMITS: usize = 64;
+    let (client, mut engines, _ns) = connect_ranks(2, true).await;
+    let client = Arc::new(client);
+
+    let submits: Vec<_> = (0..SUBMITS)
+        .map(|i| {
+            let client = Arc::clone(&client);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "each submit is joined below, before the test ends"
+            )]
+            tokio::spawn(async move {
+                let rank = u32::try_from(i % 2).unwrap();
+                client
+                    .submit(request_for(&format!("req-{i}"), rank))
+                    .await
+                    .unwrap()
+            })
+        })
+        .collect();
+    // Parks reported while the submits race: with prompts unanswered they
+    // re-wake the group from the dispatcher's task.
+    for wave in 1..=8 {
+        for rank in 0..2u32 {
+            engines[rank as usize]
+                .send_output(wave_control(rank, DpControlMessage::WaveComplete(wave)))
+                .await
+                .unwrap();
+        }
+    }
+    let _streams = futures::future::join_all(submits).await;
+
+    for (rank, engine) in engines.iter_mut().enumerate() {
+        let mut waves = Vec::new();
+        while let Ok(wave) =
+            tokio::time::timeout(Duration::from_millis(300), next_wake(engine)).await
+        {
+            waves.push(wave);
+        }
+        assert!(
+            waves.len() >= SUBMITS,
+            "rank {rank} read {} wakes",
+            waves.len()
+        );
+        assert!(
+            waves.windows(2).all(|pair| pair[0] < pair[1]),
+            "rank {rank} read wakes out of numbering order: {waves:?}"
+        );
+    }
+}
+
 /// Submit `request_id` pinned to `rank` on a two-rank lockstep group: the
 /// rank reads its add and every rank the wake, whose wave is returned with
 /// the request's stream.
@@ -1886,6 +2227,25 @@ async fn saturate_input(client: &EngineCoreClient) {
     })
     .await
     .expect("transport-owned payload budget becomes full");
+}
+
+/// The byte bound of a case whose large submit must be queued behind the
+/// stalled writer. One large request fits under it, so the submit is
+/// admitted however long after the stall it starts; two do not, so the
+/// transport's budget (the same bound) is still full after the first
+/// saturation frame and the writer stalls on the second, as it does under
+/// the default bound.
+const QUEUED_SUBMIT_BYTES: usize = 96 << 20;
+
+/// [`saturate_input`] for a case whose large submit must be queued behind
+/// the stalled writer and then time out. Under the default byte bound a
+/// request this large is refused at once when its submit starts a whole
+/// send window after the stall: that is the bound's own rule, with its own
+/// cases, and such a case would depend on how soon the host lets it go from
+/// the stall to its submit.
+async fn saturate_input_for_a_queued_submit(client: &EngineCoreClient) {
+    client.set_input_queue_limit(usize::MAX, QUEUED_SUBMIT_BYTES);
+    saturate_input(client).await;
 }
 
 /// A finished one-token output for `request_id` on rank 0.
@@ -2324,7 +2684,12 @@ async fn an_engine_lost_while_the_handshake_waited_for_the_others_ends_the_link(
     ));
 }
 
-/// Local admission completes before receipt; output silence still detects stalls.
+/// Local admission completes before receipt; output silence still detects
+/// stalls. The client is given up on a whole silence window after the ask at
+/// the soonest, not at the input-death window, a quarter as long. The case
+/// reads when the give-up came and takes no sample of the client in
+/// between: the silence count starts inside the submit, and on a starved
+/// host the submit returns too late for a sample timed from its return.
 #[tokio::test]
 async fn accepted_large_frame_uses_output_silence_not_input_timeout() {
     let (client, _engine, _ns) = connect().await;
@@ -2332,17 +2697,23 @@ async fn accepted_large_frame_uses_output_silence_not_input_timeout() {
     client.set_input_death_timeout(SEND_WINDOW / 2);
     client.set_silence_death_timeout(SEND_WINDOW * 2);
     let (request, aux) = large_request("queued");
+    let asked = std::time::Instant::now();
     let mut stream = client.submit_with_aux(request, aux).await.unwrap();
-    tokio::time::sleep(SEND_WINDOW).await;
-    assert!(
-        client.is_alive(),
-        "queue admission finished despite the stalled receiver"
-    );
-    assert!(tokio::time::timeout(TIMEOUT, stream.next())
+    let error = tokio::time::timeout(TIMEOUT, stream.next())
         .await
         .unwrap()
         .unwrap()
-        .is_err());
+        .expect_err("the stalled request ends with an error");
+    let given_up_after = asked.elapsed();
+    assert!(
+        matches!(&error, Error::Shared(shared) if matches!(**shared, Error::EngineCoreDead)),
+        "{error:?}"
+    );
+    assert!(
+        given_up_after >= SEND_WINDOW * 2,
+        "queue admission finished despite the stalled receiver, and the client was \
+         given up on after {given_up_after:?}: sooner than a silence window"
+    );
     assert!(
         !client.is_alive(),
         "unanswered queued requests still trigger output silence"
@@ -2451,7 +2822,7 @@ async fn a_full_peer_queue_times_out_requests_without_closing_the_client() {
 async fn a_request_after_the_engine_resumes_is_served() {
     let (client, mut engine, _ns) = connect().await;
     client.set_send_timeout(SEND_WINDOW);
-    saturate_input(&client).await;
+    saturate_input_for_a_queued_submit(&client).await;
     let (request, aux) = large_request("req-large");
     let error = client
         .submit_with_aux(request, aux)
@@ -2494,7 +2865,7 @@ async fn output_is_routed_while_aborts_wait_on_a_blocked_input() {
     let (client, mut engine, _ns) = connect().await;
     client.set_send_timeout(SEND_WINDOW);
     let mut in_flight = client.submit(request_for("req-small", 0)).await.unwrap();
-    saturate_input(&client).await;
+    saturate_input_for_a_queued_submit(&client).await;
     let (request, aux) = large_request("req-large");
     let error = client
         .submit_with_aux(request, aux)
@@ -2530,7 +2901,7 @@ async fn an_input_blocked_for_the_death_window_ends_the_client() {
     client.set_send_timeout(SEND_WINDOW);
     client.set_input_death_timeout(SEND_WINDOW * 3);
     let mut in_flight = client.submit(request_for("req-small", 0)).await.unwrap();
-    saturate_input(&client).await;
+    saturate_input_for_a_queued_submit(&client).await;
     let (request, aux) = large_request("req-large");
     let error = client
         .submit_with_aux(request, aux)
@@ -2585,7 +2956,7 @@ async fn an_accepted_large_frame_can_arrive_after_client_drop() {
 async fn an_abandoned_submit_aborts_its_request_and_frees_its_id() {
     let (client, mut engine, _ns) = connect().await;
     client.set_send_timeout(SEND_WINDOW);
-    saturate_input(&client).await;
+    saturate_input_for_a_queued_submit(&client).await;
     let (request, aux) = large_request("req-large");
     let abandoned =
         tokio::time::timeout(SEND_WINDOW / 3, client.submit_with_aux(request, aux)).await;
@@ -2659,9 +3030,8 @@ async fn a_blocked_input_refuses_add_requests_past_the_frame_bound() {
         client.submit(request_for("req-behind-2", 0)),
         async {
             tokio::time::sleep(SEND_WINDOW / 3).await;
-            let started = std::time::Instant::now();
-            let result = client.submit(request_for("req-refused", 0)).await;
-            (result, started.elapsed())
+            // One poll: admission refuses before the submit first waits.
+            client.submit(request_for("req-refused", 0)).now_or_never()
         },
     );
     for behind in [behind_1, behind_2] {
@@ -2673,15 +3043,13 @@ async fn a_blocked_input_refuses_add_requests_past_the_frame_bound() {
             "{error:?}"
         );
     }
-    let (refused, waited) = refused;
-    let error = refused.err().expect("the queue is at its bound");
+    let error = refused
+        .expect("refused at once, not after a window")
+        .err()
+        .expect("the queue is at its bound");
     assert!(
         matches!(error, Error::EngineInputFull { frames: 3, .. }),
         "{error:?}"
-    );
-    assert!(
-        waited < SEND_WINDOW / 2,
-        "refused at once, not after a window: {waited:?}"
     );
     assert!(client.is_alive());
     // The engine reads again.
@@ -2733,7 +3101,7 @@ async fn a_blocked_input_refuses_typed_frames_past_the_byte_bound() {
     // The writer has been stuck for its window: the input counts as blocked.
     tokio::time::sleep(SEND_WINDOW).await;
     let engine_id = client.engines()[0].engine_id.clone();
-    let started = std::time::Instant::now();
+    // One poll: admission refuses before the call first waits.
     let error = client
         .send_typed(
             &engine_id,
@@ -2741,10 +3109,10 @@ async fn a_blocked_input_refuses_typed_frames_past_the_byte_bound() {
             vec![0u8; 8],
             vec![Bytes::from(vec![0u8; 2 << 20])],
         )
-        .await
+        .now_or_never()
+        .expect("refused at once")
         .expect_err("the waiting payload would pass the bound");
     assert!(matches!(error, Error::EngineInputFull { .. }), "{error:?}");
-    assert!(started.elapsed() < SEND_WINDOW / 2, "refused at once");
     assert!(client.is_alive());
     drop(engine);
 }
@@ -2782,17 +3150,17 @@ async fn a_blocked_input_refuses_add_requests_past_the_byte_bound() {
         started.elapsed() >= SEND_WINDOW,
         "a frame within the bound waits its window"
     );
-    let started = std::time::Instant::now();
+    // One poll: admission refuses before the submit first waits.
     let error = client
         .submit_with_aux(
             request_for("req-big", 0),
             vec![Bytes::from(vec![0u8; 2 << 20])],
         )
-        .await
+        .now_or_never()
+        .expect("refused at once")
         .err()
         .expect("the waiting payload would pass the bound");
     assert!(matches!(error, Error::EngineInputFull { .. }), "{error:?}");
-    assert!(started.elapsed() < SEND_WINDOW / 2, "refused at once");
     assert!(client.is_alive());
     let seen = drain_until_aborted(&mut engine, "req-small").await;
     let adds: Vec<&str> = seen
@@ -2801,6 +3169,167 @@ async fn a_blocked_input_refuses_add_requests_past_the_byte_bound() {
         .map(|(_, id)| id.as_str())
         .collect();
     assert_eq!(adds, ["req-large", "req-small"], "{seen:?}");
+}
+
+/// An input that accepts every frame inside its window, but slower than the
+/// adds come, refuses past the byte bound: the oldest waiting add has waited
+/// a whole window although no single write did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
+    const PADDING: usize = 6;
+    // A window of its own, wide enough that no 64 MiB write nears it on a
+    // loaded host.
+    const WINDOW: Duration = Duration::from_millis(600);
+    let (client, mut engine, _ns) = connect().await;
+    client.set_send_timeout(WINDOW);
+    client.set_input_queue_limit(usize::MAX, 1 << 20);
+    for _ in 0..PADDING {
+        let (request, aux) = large_request("slow-padding");
+        client
+            .inner
+            .queue_frame(
+                &EngineId::from_engine_index(0),
+                VllmProtocol::add_frame(),
+                encode_msgpack(&request).unwrap(),
+                aux,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    // Each frame is read within half a window of the last: no write stalls a
+    // whole window, while the padding keeps the add behind waiting for several
+    // windows.
+    #[expect(clippy::disallowed_methods, reason = "the reader is awaited below")]
+    let reader = tokio::spawn(async move {
+        for _ in 0..=PADDING {
+            engine.recv().await.unwrap();
+            tokio::time::sleep(WINDOW / 2).await;
+        }
+        engine
+    });
+    // Neither add passes the bound alone; together they do.
+    let behind = client.submit_with_aux(
+        request_for("req-behind", 0),
+        vec![Bytes::from(vec![0u8; 512 << 10])],
+    );
+    let (behind, big) = tokio::join!(behind, async {
+        // Until the add behind has waited a whole window in the queue, while
+        // the write in progress has not: only the new check is tripped.
+        let deadline = std::time::Instant::now() + 10 * WINDOW;
+        loop {
+            let oldest = client.inner.waiting_since.lock().front().copied();
+            if oldest.is_some_and(|since| since.elapsed() >= WINDOW) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the add behind never waited a window: {oldest:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let writing = *client.inner.writing_since.lock();
+        assert!(
+            writing.is_none_or(|since| since.elapsed() < WINDOW),
+            "a single write stalled a window, which the old check already refuses on"
+        );
+        let started = std::time::Instant::now();
+        let result = client
+            .submit_with_aux(
+                request_for("req-big", 0),
+                vec![Bytes::from(vec![0u8; 768 << 10])],
+            )
+            .await;
+        (result, started.elapsed())
+    });
+    let error = behind.err().expect("the add waits behind the padding");
+    assert!(
+        matches!(error, Error::EngineInputBlocked { .. }),
+        "{error:?}"
+    );
+    let (big, waited) = big;
+    let error = big.err().expect("the waiting payload would pass the bound");
+    assert!(matches!(error, Error::EngineInputFull { .. }), "{error:?}");
+    assert!(
+        waited < WINDOW / 2,
+        "refused at once, not after a window: {waited:?}"
+    );
+    assert!(
+        client.inner.refused.load(Ordering::Acquire) >= 1,
+        "the refusal opened an episode"
+    );
+    // The padding writes that complete while the add behind still waits a
+    // window do not end the episode. Read in this order, an ended episode
+    // with that add still waiting is never seen unless a write ended it.
+    let deadline = std::time::Instant::now() + 20 * WINDOW;
+    loop {
+        let refused = client.inner.refused.load(Ordering::Acquire);
+        let oldest = client.inner.waiting_since.lock().front().copied();
+        let Some(since) = oldest else {
+            break;
+        };
+        assert!(
+            refused > 0 || since.elapsed() < WINDOW,
+            "a write ended the episode while the add behind still waited a window"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the add behind never left the queue"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(client.is_alive());
+    drop(reader.await.unwrap());
+    // Drained, with no add waiting: the writer ends the episode.
+    let deadline = std::time::Instant::now() + 10 * WINDOW;
+    while client.inner.refused.load(Ordering::Acquire) != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the episode never ended after the input drained"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Once the input writer died at the death window, the counted frames it
+/// never took are no queue of a blocked engine: a typed frame is refused
+/// with the client closed, not with the input full.
+#[tokio::test]
+async fn a_typed_frame_after_the_writer_died_reports_the_client_closed() {
+    let (client, engine, _ns) = connect().await;
+    client.set_send_timeout(Duration::from_millis(10));
+    client.set_input_queue_limit(1, 1);
+    client.set_input_death_timeout(Duration::from_millis(20));
+    let credit = client.inner.reserve_input(1).await;
+    let id = EngineId::from_engine_index(0);
+    for _ in 0..2 {
+        client
+            .inner
+            .queue_frame(
+                &id,
+                Bytes::from_static(b"x"),
+                vec![0; 4],
+                vec![],
+                None,
+                Some(4),
+            )
+            .unwrap();
+    }
+    tokio::time::timeout(TIMEOUT, async {
+        while !client.inner.input_tx.is_closed() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the writer dies at its death window");
+    // The frame it never took has waited past the send window.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let error = client
+        .send_typed(&id, Bytes::from_static(b"x"), vec![0; 4], vec![])
+        .await
+        .expect_err("the writer is gone");
+    assert!(matches!(error, Error::ClientClosed { .. }), "{error:?}");
+    drop((credit, engine));
 }
 
 /// The silence watchdog counts from the moment work became in flight when
@@ -2848,7 +3377,7 @@ async fn a_wake_requested_while_a_frame_is_blocked_parks_no_output_and_skips_no_
     }
     assert_eq!(next_wake(&mut engines[1]).await, 1);
     // A frame rank 0 does not read blocks the input queue.
-    saturate_input(&client).await;
+    saturate_input_for_a_queued_submit(&client).await;
     let (request, aux) = large_request("req-large");
     let error = client
         .submit_with_aux(request, aux)
@@ -2984,16 +3513,16 @@ async fn a_request_past_the_byte_bound_on_its_own_is_refused_with_its_size_named
     client.set_input_queue_limit(usize::MAX, 1 << 20);
     saturate_input(&client).await;
     tokio::time::sleep(SEND_WINDOW).await;
-    let started = std::time::Instant::now();
+    // One poll: admission refuses before the submit first waits.
     let error = client
         .submit_with_aux(
             request_for("req-big", 0),
             vec![Bytes::from(vec![0u8; 2 << 20])],
         )
-        .await
+        .now_or_never()
+        .expect("refused at once")
         .err()
         .expect("the request alone passes the bound");
-    assert!(started.elapsed() < SEND_WINDOW / 2, "refused at once");
     match &error {
         Error::EngineInputFull {
             frames: 0,
@@ -3220,6 +3749,9 @@ async fn a_peer_disconnect_fails_accepted_typed_tensor_requests_on_the_tagged_wi
 async fn an_abandoned_typed_tensor_submit_aborts_its_request_on_the_tagged_wire() {
     let (client, mut engine, _ns) = connect_tagged().await;
     client.set_send_timeout(SEND_WINDOW);
+    // The large submit must be queued behind the stalled writer however
+    // late it starts: see `QUEUED_SUBMIT_BYTES`.
+    client.set_input_queue_limit(usize::MAX, QUEUED_SUBMIT_BYTES);
     for _ in 0..3 {
         let (payload, aux) = TokenSpeedProtocol::encode_add(
             &large_tagged_request("queue-saturation"),
@@ -3695,7 +4227,10 @@ async fn an_add_the_engine_never_received_queues_no_allowance_on_the_wire() {
     let (client, mut engine, _ns) = connect().await;
     client.set_prefill_tokens_per_sec(10_000);
     client.set_send_timeout(SEND_WINDOW);
-    client.set_input_queue_limit(0, usize::MAX);
+    // One add may wait behind a blocked input: the first submit after the
+    // stall is admitted however late the host lets it start, and the prompt
+    // after it finds the queue at its bound.
+    client.set_input_queue_limit(1, usize::MAX);
     // The engine reads one short request.
     let mut stream = client.submit(request_for("req-short", 0)).await.unwrap();
     engine.recv().await.unwrap();
@@ -3805,7 +4340,7 @@ fn a_routed_output_keeps_its_request_id_and_frees_the_step_frame() {
             ..Default::default()
         },
     );
-    let decoded = VllmProtocol::decode_batch(&frames, &()).expect("decode");
+    let decoded = VllmProtocol::decode_batch(&frames, &Default::default()).expect("decode");
     let output = decoded.outputs.into_iter().next().expect("one output");
     assert!(
         lies_within(&frames[0], output.request_id().as_bytes()),
@@ -3899,21 +4434,20 @@ fn the_default_prefill_allowance_is_500_s_per_million_tokens() {
 fn a_disagreeing_rank_in_the_middle_of_the_group_fails_the_agreement() {
     use crate::protocol::sglang::{SglangLayout, SglangProtocol};
 
-    let engine = |index: u32, tensor_aux_frames: bool| ConnectedEngine {
-        engine_id: EngineId::from_engine_index(index),
-        ready_response: EngineCoreReadyResponse {
+    let engine = |tensor_aux_frames: bool| {
+        SglangProtocol::read_layout(&EngineCoreReadyResponse {
             tensor_aux_frames,
             ..default_ready_response()
-        },
+        })
     };
-    let agreeing = [engine(0, true), engine(1, true), engine(2, true)];
+    let agreeing = [engine(true), engine(true), engine(true)];
     assert_eq!(
         connection_layout::<SglangProtocol>(&agreeing),
         SglangLayout {
             tensor_aux_frames: true
         }
     );
-    let middle_rank_behind = [engine(0, true), engine(1, false), engine(2, true)];
+    let middle_rank_behind = [engine(true), engine(false), engine(true)];
     assert_eq!(
         connection_layout::<SglangProtocol>(&middle_rank_behind),
         SglangLayout::default()
@@ -3922,6 +4456,137 @@ fn a_disagreeing_rank_in_the_middle_of_the_group_fails_the_agreement() {
         connection_layout::<SglangProtocol>(&[]),
         SglangLayout::default()
     );
+}
+
+/// An add-request is framed for the rank it goes to: in a group whose ranks
+/// report releases on both sides of 0.34, the older rank is sent the list of
+/// token ids and the newer one the array, whatever its peer reads.
+#[tokio::test]
+async fn each_rank_of_a_group_is_sent_the_add_request_its_own_release_reads() {
+    use crate::protocol::vllm::{VllmLayout, VllmProtocol};
+
+    let ranks = [
+        ("0.33.2", VllmLayout::TokenList),
+        ("0.34.0", VllmLayout::TokenArray),
+    ];
+    let (client, mut engines, _ns) =
+        connect_declaring::<VllmProtocol>(ranks.map(|(version, _)| EngineCoreReadyResponse {
+            vllm_version: version.to_string(),
+            ..default_ready_response()
+        }))
+        .await;
+
+    let mut streams = Vec::new();
+    for ((rank, (version, layout)), engine) in (0u32..).zip(ranks).zip(&mut engines) {
+        let request = request_for(version, rank);
+        let (expected, _) = VllmProtocol::encode_add(&request, &layout).unwrap();
+        streams.push(client.submit(request).await.unwrap());
+        let frames = tokio::time::timeout(TIMEOUT, engine.recv_request())
+            .await
+            .expect("the add-request should reach its rank")
+            .unwrap();
+        assert_eq!(
+            frames[1][..],
+            expected[..],
+            "the add-request sent to the rank on {version}"
+        );
+    }
+}
+
+/// The same on the SGLang wire: of two schedulers behind one transport that
+/// disagree on auxiliary tensor frames, the one that declared them is sent a
+/// large tensor as a frame behind the payload, and its peer is sent it inline.
+#[tokio::test]
+async fn each_scheduler_of_a_group_is_sent_a_large_tensor_as_it_declared() {
+    use crate::{
+        codec::tensor::TENSOR_AUX_MIN_BYTES,
+        protocol::sglang::{
+            multimodal::{
+                SglangWireMmInputs, SglangWireMmItem, SglangWireModality, SglangWireTensor,
+            },
+            request::{SglangRequest, TokenizedGenerateReqInput},
+            SglangLayout, SglangProtocol,
+        },
+    };
+
+    let declared = [false, true];
+    let (client, mut engines, _ns) =
+        connect_declaring::<SglangProtocol>(declared.map(|tensor_aux_frames| {
+            EngineCoreReadyResponse {
+                tensor_aux_frames,
+                ..default_ready_response()
+            }
+        }))
+        .await;
+
+    let mut streams = Vec::new();
+    for ((rank, tensor_aux_frames), engine) in (0u32..).zip(declared).zip(&mut engines) {
+        let feature = Bytes::from(vec![9u8; TENSOR_AUX_MIN_BYTES]);
+        let request = SglangRequest::Generate(TokenizedGenerateReqInput {
+            rid: format!("to-{rank}"),
+            input_ids: vec![1, 7, 2],
+            routed_dp_rank: Some(rank),
+            mm_inputs: Some(SglangWireMmInputs {
+                mm_items: vec![SglangWireMmItem {
+                    modality: SglangWireModality::Image,
+                    hash: None,
+                    offsets: Some(vec![(1, 1)]),
+                    feature: Some(
+                        SglangWireTensor::new("uint8", vec![feature.len() as u64], feature)
+                            .unwrap(),
+                    ),
+                    model_specific_data: std::collections::BTreeMap::new(),
+                }],
+                im_token_id: Some(7),
+                video_token_id: None,
+            }),
+            ..TokenizedGenerateReqInput::default()
+        });
+        let layout = SglangLayout { tensor_aux_frames };
+        let (payload, aux) = SglangProtocol::encode_add(&request, &layout).unwrap();
+        assert_eq!(aux.is_empty(), !tensor_aux_frames);
+        streams.push(client.submit(request).await.unwrap());
+        let frames = tokio::time::timeout(TIMEOUT, engine.recv_request())
+            .await
+            .expect("the add-request should reach its scheduler")
+            .unwrap();
+        assert_eq!(
+            frames.len() - 2,
+            aux.len(),
+            "the auxiliary frames sent to the scheduler that declared {tensor_aux_frames}"
+        );
+        assert!(
+            frames[1][..] == payload[..] && frames[2..] == aux[..],
+            "the add-request sent to the scheduler that declared {tensor_aux_frames}"
+        );
+    }
+}
+
+/// One mock rank for each ready response behind one transport: a group whose
+/// ranks declare at the handshake what the caller gives each.
+async fn connect_declaring<P: EngineProtocol>(
+    ready: [EngineCoreReadyResponse; 2],
+) -> (Client<P>, Vec<MockEngine>, IpcNamespace) {
+    let ns = IpcNamespace::new().unwrap();
+    let (handshake, input, output) = (
+        ns.handshake_endpoint(),
+        ns.input_endpoint(),
+        ns.output_endpoint(),
+    );
+    let count = ready.len();
+    let engines = (0u32..).zip(ready).map(|(rank, ready)| {
+        let ready = EngineCoreReadyResponse {
+            data_parallel_rank: rank,
+            ..ready
+        };
+        connect_to_frontend(&handshake, EngineId::from_engine_index(rank), ready)
+    });
+    let (transport, engines) = tokio::join!(
+        connect_handshake(&handshake, count, &input, &output, TIMEOUT),
+        futures::future::join_all(engines),
+    );
+    let engines = engines.into_iter().map(Result::unwrap).collect();
+    (Client::new(transport.unwrap()), engines, ns)
 }
 
 /// A connector's transfer samples are kept for a taker only, fold per rank
@@ -4112,6 +4777,7 @@ async fn retained_input_releases_on_send_and_enqueue_failure() {
     })
     .await
     .unwrap();
+    inner.admit_add(4).unwrap();
     assert!(matches!(
         inner.queue_frame(
             &missing,
@@ -4124,6 +4790,30 @@ async fn retained_input_releases_on_send_and_enqueue_failure() {
         Err(Error::ClientClosed { .. })
     ));
     assert_eq!(inner.retained_input_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(inner.waiting_adds.load(Ordering::Relaxed), 0);
+    assert_eq!(inner.waiting_add_bytes.load(Ordering::Relaxed), 0);
+    // The owned submission uses the same failure boundary, retaining neither
+    // a native registration nor a routing slot when enqueue was impossible.
+    let client = EngineCoreClient {
+        inner: Arc::clone(&inner),
+        tasks: Vec::new(),
+    };
+    assert!(matches!(
+        client
+            .submit_inner(request_for("owned-closed", 0), Vec::new(), true)
+            .await,
+        Err(Error::ClientClosed { .. })
+    ));
+    assert_eq!(inner.retained_input_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(inner.waiting_adds.load(Ordering::Relaxed), 0);
+    assert_eq!(inner.waiting_add_bytes.load(Ordering::Relaxed), 0);
+    assert!(inner
+        .routing
+        .lock()
+        .inflight
+        .values()
+        .all(HashSet::is_empty));
+    assert!(inner.registry.lock().requests.is_empty());
 }
 
 /// Successful local admission releases the writer allowance independently of
