@@ -49,6 +49,7 @@
 
 use std::time::Instant;
 
+pub(crate) use super::framework::admission::booked::{booked, key, DECODE_POOL, FIRST_POOL};
 use super::{
     decision::{Decision, Target},
     decision_engine::HeldDecision,
@@ -374,58 +375,6 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
             }
         }
     }
-}
-
-/// The pool of a plan's one list, and of a pair's prefills, as a booking
-/// on an admission's lines names its pools: the pool a single's word or a
-/// prefill's ends a booking on.
-pub(crate) const FIRST_POOL: u8 = 1;
-/// The pool of a pair's decodes: the pool a decode's word ends a booking
-/// on.
-pub(crate) const DECODE_POOL: u8 = 2;
-
-/// The pool a booking ends on at the dispatch of `side`: none at an
-/// encode side's, which books none.
-pub(crate) const fn pool_of(side: Side) -> u8 {
-    match side {
-        Side::Single | Side::Prefill => FIRST_POOL,
-        Side::Decode => DECODE_POOL,
-        Side::Encode => 0,
-    }
-}
-
-/// The key a request's booking is kept under, by the `decision` and the
-/// `lease` its host lends of it, where the pick bears the word that the
-/// request's part stands booked on an admission's lines. A single
-/// request's is its seed: its booking is kept ahead of its lease. A
-/// pair's is its lease, which every word of the pair is told under, a
-/// decode decided again too, and whose number both sides' leases bear.
-///
-/// It takes the two by themselves and not the held decision whole: a
-/// caller on a cold road that hands that value on by its address has it
-/// built in memory on its road in line too.
-pub(crate) fn booked(decision: &Decision, lease: &Lease) -> Option<Key> {
-    let pick = decision.pick()?;
-    pick.targets.booked().then_some(match lease.side {
-        Side::Single => Key::Seed(pick.trace.seed),
-        Side::Prefill | Side::Decode | Side::Encode => Key::Lease(lease.id.0),
-    })
-}
-
-/// The key an admission keeps what the limits charged a request under,
-/// whatever its pick bears: the key of its booking ([`booked`]), which no
-/// word of the pick says for a charge. `None` for a decision that picked
-/// no worker: nothing stands for it.
-///
-/// A function of its own beside [`booked`], which stands as it did: a
-/// lease's word under a document that states no limit of tokens runs no
-/// line of this one.
-pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
-    let pick = decision.pick()?;
-    Some(match lease.side {
-        Side::Single => Key::Seed(pick.trace.seed),
-        Side::Prefill | Side::Decode | Side::Encode => Key::Lease(lease.id.0),
-    })
 }
 
 /// The decode side's lease as issued beside `prefill`, the prefill side's:
