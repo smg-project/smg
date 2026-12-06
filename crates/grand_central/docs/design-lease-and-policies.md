@@ -166,6 +166,7 @@ A list of the ids that stand (section 8.1) ends the sends of each worker it leav
 A rank folds what stands past 8,192 entries: its newest sends keep an entry each, and one or two folds hold the older ones.
 A fold is dated at its newest send.
 A folded send counts on, and a fold's sends end together, when a report or the age reaches that newest send.
+[What a factory can ask](extending.md#what-a-factory-can-ask) states the fold's two limits for a stage's author.
 Classic's history folds by the same rule (Decision 16), and the two part in these places:
 
 - A rank whose folds hold 49,152 sends folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
@@ -282,7 +283,7 @@ The settings still refuse three pairs:
 
 - `manual` or `consistent_hashing` on one side with `prefix_hash` on the other, where the override's header list leaves the routing key header out: the two sides then read two lists of key sources, and a binding names one.
 
-The session table takes no new key once it holds 4,194,304 keys.
+The session table takes no new key once it holds 4,194,304 keys ([the session table's size](metrics.md#the-session-tables-size) names the series that shows its count).
 A request of such a key is placed with no pin, until keys leave the table.
 
 Upkeep, about once a second (`sweep`): expired session keys are removed, and the record of sent prefixes gets a bounded step of clean-up.

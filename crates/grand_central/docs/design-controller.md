@@ -5,6 +5,7 @@ Section 10 of [the design](design.md), on a page of its own: section 10 and its 
 ## 10. The controller **[partly]**
 
 The controller is the binary `smg-grand-central`.
+[Run as a service](run-as-a-service.md) says how to start one, and [the reference tables](reference-tables.md#the-controllers-flags) list its flags.
 This section fixes the direction.
 The switch is made in steps: 10.1 says what is on main.
 
@@ -67,7 +68,7 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | operators | [below](#on-main-call-by-call) |
 | `GetSnapshot`, `Explain` | operators | [below](#on-main-call-by-call) |
 | `Leader` | anyone | served by every replica |
-| `Replicate` (stream) | a standby follows the leader | served |
+| `Replicate` (stream) | a standby follows the leader | served; [the leader changes](what-breaks-when-a-part-fails.md#the-leader-changes) says when a standby copies the worker list |
 | `StepDown` | an operator hands the leader's lease over | [below](#on-main-call-by-call) |
 | `WatchRegime` (stream) | an autoscaler follows the overload word of each model and zone | served by the leader |
 
@@ -79,7 +80,7 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 - `Session` (stream): served in part: hello, dispatched, completed, released and a gateway's veto.
   The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters.
   The gateway's answer is kept.
-  A controller restores the single leases and the pairs' sides a gateway lists on the pages behind its hello, on protocol 3, and the session pins they list behind them.
+  A controller restores the single leases and the pairs' sides a gateway lists on the pages behind its hello, on protocol 3 ([what each call does](service.md#what-each-call-does)), and the session pins they list behind them.
   The reference link lists its single leases there and each side of its pairs', and its sessions' pins behind them, a pair's side's too.
   A hello says whether it and its pages state all its gateway holds (`Hello.resume`), and the reference link says so where its list is whole.
   Behind one that says so on protocol 3 and counts nothing, a controller releases each dispatched side it still holds of that gateway.
@@ -194,6 +195,7 @@ A registration states that bit (`WorkerSpec.vision`) **[built]**, the log's row 
 A shed keeps its demand's stage through the handle, and six names of the engine's own: `binding`, `target-worker`, `decode-later`, `profile-override`, `admission` and `admission-limit`.
 An encode request's later decode is declined under the third, and a request that names a profile its binding cannot take under the fourth.
 An admission sheds a request at its cap under the fifth, and a limit of its admission refuses one under the sixth.
+[Under a controller](admission.md#under-a-controller) says how a controller keeps its held requests and their tickets, and [the rate limit's page](rate-limit.md#in-a-hosts-own-process-and-under-a-controller) how it keeps a limit's counts.
 Any other stage reads `controller` there.
 So do the encode pass's own stages, which name the shed of an encode request whose demand no encoder meets.
 `wires` and `vision` also name the controller's own shed of a gateway's reach and of an encode request's media, as they do in process.

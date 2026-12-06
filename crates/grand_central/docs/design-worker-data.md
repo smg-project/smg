@@ -109,7 +109,7 @@ pub struct LoadSnapshot {
 pub type LoadReceiver = watch::Receiver<Arc<LoadSnapshot>>; // how a reader follows new snapshots
 ```
 
-The load monitor polls each worker (every 10 seconds by the gateway's default) and takes the load records that workers push.
+The load monitor polls each worker (every 10 seconds by the gateway's default, and by a controller's own: section 10.1) and takes the load records that workers push.
 A worker whose pushed records are fresh is not polled.
 A new snapshot is published after each poll, and for pushed records at most once in 20 ms.
 A snapshot is never changed after it is published.
@@ -402,6 +402,7 @@ Records B and C are the deciding process's own account of the prompts it sent, w
 No worker pushes them and no worker's stream carries them.
 In classic the gateway's policy keeps them.
 With the engine in the gateway the gateway keeps them, in the crate's owner of lent trees, and lends them to the engine.
+Section 14's entry of `cache_aware` holds the cases of a single request that follow.
 On main it lends both trees to a single request, and a token tree of its own to each side of a pair, under a document that reads the prefixes sent to each worker (section 9.2).
 A single request with token ids is decided inside its token tree, by classic's own key.
 That holds where its model has no index of cache events, or one that holds no block, and its profile reads sent prefixes and names the holders' rows.
@@ -443,7 +444,7 @@ The controller keeps the tree as a host must.
 It holds each model's tree to that model's `index` entry: `max_size`, in tokens summed over the workers, met every `sweep_s` seconds.
 A page counts there as one block of the spec's size: the tree is held to `max_size` divided by that size, in pages, and to one page at least.
 The hash table is held by the same rule under a tree index, over the block size its model's workers registered where they registered one.
-Between two passes a tree grows past it, and at the longest `sweep_s` no pass starts: that tree is held to no size, as a gateway's is.
+Between two passes a tree grows past it, and at the longest `sweep_s`, 4294967295, no pass starts ([`index`](policy-spec.md#index)): that tree is held to no size, as a gateway's is.
 It takes a worker that left out of every tree, by the worker's address.
 Both run on the tick of its presence sweep, on a thread that may block: no decision runs either.
 A spec that changes a model's `index` entry changes what the tree that stands is held to from its next pass on, and nothing leaves at the apply.

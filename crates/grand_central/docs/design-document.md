@@ -51,9 +51,7 @@ pub struct BindingSpec {
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
     pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
     pub profile_override: Override,          // whether a request may name its profile (`override`)
-    // an admission switched on runs in an SMG gateway, in the standalone service and in a host
-    // that links the library, under `enforce` where the host holds requests, as a gateway whose
-    // priority scheduler is off does; a canary this build does not decide is refused: section 14
+    // what of an admission and of a canary is built: section 14
 }
 
 pub struct Match {
@@ -112,7 +110,7 @@ A decode decided again is decided under the document that the one in force at th
 Behind a document whose binding cannot take the name, that call is declined under `profile-override`.
 The name of the binding's own profile is kept too: a document put in force between the two calls may write another profile on that binding, and the decode decided again then goes by the profile the pair named, as a controller decides its decode call.
 A host that asks a controller hands the name with `InProcess::place_asked_overriding`.
-The frame states it (`DecideRequest.named_profile`) over a session of protocol 3.
+The frame states it (`DecideRequest.named_profile`) over a session of protocol 3 ([a gateway's session](guarantees.md#a-gateways-session) says which protocols a session takes).
 A pair's decode call states it again, by the number its placement kept.
 The controller decides a named frame under the document its engine holds for the name.
 A host reads the name from a header of its own naming by one call of the engine (`InProcess::named_profile`): an SMG gateway names the request header `x-smg-policy-profile`.
@@ -402,6 +400,7 @@ For a prefill-decode mode of one router over HTTP that is the token count.
 
 **`--selection-temperature`.**
 Where the flag is above zero, the settings write it as the `temperature` of the `cache_aware` profile's `prefix-affinity` stage, and the preset's picker stays.
+The page of the stages holds that stage's rule for both flags, for a spec's author ([`prefix-affinity`](stages.md#prefix-affinity)).
 The stage then draws as classic does (`model_gateway/src/policies/cost/default.rs`).
 The draw weighs every holder, as classic reads each one under a temperature.
 The stage says so (`Scorer::weighs_every_holder`), and its profile keeps its sample and is named every holder.
