@@ -98,7 +98,8 @@ pub(crate) use alone::AloneAsks;
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
 pub(crate) use canary::{Canary, CanaryBy};
 use canary::{ASKED, OWN, TAKEN};
-pub use encode::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts};
+pub use encode::{EncodeItems, EncodePlaced, EncodePool};
+pub use encode_classes::EncoderFacts;
 use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
 pub(crate) use issuing::{Holding, Issuing, Stated, Stood};
