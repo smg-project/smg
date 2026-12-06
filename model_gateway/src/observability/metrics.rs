@@ -242,6 +242,8 @@ mod handles {
         pub(super) static HTTP_REQUESTS: RefCell<ByMethodAndPath<Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_http_request_duration_seconds`.
         pub(super) static HTTP_DURATIONS: RefCell<ByMethodAndPath<Histogram>> = RefCell::new(FxHashMap::default());
+        /// `smg_request_lifetime_seconds`.
+        pub(super) static REQUEST_LIFETIMES: RefCell<ByMethodAndPath<Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_http_responses_total`.
         pub(super) static HTTP_RESPONSES: RefCell<ByPathStatusAndError> = RefCell::new(FxHashMap::default());
         /// `smg_http_rate_limit_total` by result.
@@ -288,6 +290,7 @@ mod handles {
         force_on_this_thread(None);
         HTTP_REQUESTS.with_borrow_mut(HashMap::clear);
         HTTP_DURATIONS.with_borrow_mut(HashMap::clear);
+        REQUEST_LIFETIMES.with_borrow_mut(HashMap::clear);
         HTTP_RESPONSES.with_borrow_mut(HashMap::clear);
         HTTP_RATE_LIMITS.with_borrow_mut(HashMap::clear);
         HTTP_CONNECTIONS_ACTIVE.set(None);
@@ -418,6 +421,8 @@ impl PrometheusConfig {
 /// Upkeep interval for histogram maintenance. Must match the value passed to
 /// `PrometheusBuilder::upkeep_timeout()` in `start_prometheus`.
 pub(crate) const UPKEEP_INTERVAL_SECS: u64 = 5 * 60;
+
+pub(crate) const REQUEST_LIFETIME_SECONDS: &str = "smg_request_lifetime_seconds";
 
 /// Histogram buckets for `smg_cache_aware_match_ratio`. The ratio is
 /// dimensionless (matched/input, 0..1), so it takes deciles instead of the
@@ -718,6 +723,10 @@ pub(crate) fn init_metrics() {
     describe_histogram!(
         "smg_http_request_duration_seconds",
         "HTTP request duration by method and path"
+    );
+    describe_histogram!(
+        REQUEST_LIFETIME_SECONDS,
+        "HTTP request lifetime in seconds from entry to body completion, error or drop, including requests without a response, by method and path"
     );
     describe_gauge!(
         "smg_http_inflight_request_age_count",
@@ -1474,6 +1483,10 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
     let mm_request_images_matcher = Matcher::Full(String::from("smg_mm_request_images"));
 
     HashMap::from([
+        (
+            Matcher::Full(REQUEST_LIFETIME_SECONDS.into()),
+            duration_bucket.clone(),
+        ),
         (duration_matcher, duration_bucket.clone()),
         (ttft_matcher, duration_bucket.clone()),
         (tpot_matcher, duration_bucket.clone()),
@@ -1691,6 +1704,32 @@ impl Metrics {
             return;
         }
         handles::HTTP_DURATIONS.with_borrow_mut(|by_method| {
+            handles::with_handle(
+                by_method.entry(method).or_default(),
+                path,
+                build,
+                |histogram| {
+                    histogram.record(seconds);
+                },
+            );
+        });
+    }
+
+    /// Record the full HTTP request lifetime, including response-body delivery.
+    pub fn record_request_lifetime(method: &'static str, path: &str, duration: Duration) {
+        let build = || {
+            histogram!(
+                REQUEST_LIFETIME_SECONDS,
+                "method" => method,
+                "path" => intern_string(path)
+            )
+        };
+        let seconds = duration.as_secs_f64();
+        if !handles::keep_handles() {
+            build().record(seconds);
+            return;
+        }
+        handles::REQUEST_LIFETIMES.with_borrow_mut(|by_method| {
             handles::with_handle(
                 by_method.entry(method).or_default(),
                 path,
