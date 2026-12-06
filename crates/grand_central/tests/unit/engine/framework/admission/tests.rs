@@ -702,9 +702,9 @@ fn an_admissions_tickets_are_told_by_band_and_by_end_with_their_waits() {
     let counted = [
         None,
         None,
-        Some((Some(0), [0, 0, 2, 0, 1])),
-        Some((Some(-100), [1, 1, 0, 0, 0])),
-        Some((None, [0, 0, 0, 1, 0])),
+        Some((Some(0), [0, 0, 2, 0, 1, 0])),
+        Some((Some(-100), [1, 1, 0, 0, 0, 0])),
+        Some((None, [0, 0, 0, 1, 0, 0])),
     ];
     let waits = [2, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     let sum = 10_000 + 30_000_000 + 10_001 + 7_200_000_000 + 50_000;
@@ -738,7 +738,7 @@ fn a_ticket_the_document_holds_no_more_counts_under_its_admissions_name() {
     });
     // Two seconds stand under the bound of five.
     let waits = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
-    let turn = Some((Some(-100), [1, 0, 0, 0, 0]));
+    let turn = Some((Some(-100), [1, 0, 0, 0, 0, 0]));
     assert_eq!(told, [(batch.to_owned(), turn, waits, 2_000_000)]);
 }
 

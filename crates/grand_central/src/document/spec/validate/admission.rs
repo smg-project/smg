@@ -465,6 +465,15 @@ fn check_bands(admission: &Admission, at: &At) -> Result<(), SpecError> {
             let reason = "above 0 only where a held band lies under the entry";
             return Err(at.bad("reserved_share", entry.reserved_share, reason));
         }
+        // A ticket ends at its longest wait: a threshold at or over the
+        // wait of the entry's bands, its own or the admission's, is an age
+        // that no ticket reaches.
+        let wait = entry.queue_timeout_ms.or(admission.queue_timeout_ms);
+        let never = |ms: &u32| *ms == 0 || wait.is_some_and(|wait| *ms >= wait);
+        if let Some(ms) = entry.starvation_threshold_ms.filter(never) {
+            let reason = "a whole number from 1 to under the longest wait of the entry's bands";
+            return Err(at.bad("starvation_threshold_ms", ms, reason));
+        }
     }
     // The lowest band keeps a part of every load limit: the reserves
     // together stay under the whole of it. They are summed as the hold sums

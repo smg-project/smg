@@ -36,12 +36,13 @@ type LoadLimit<'a> = ((&'a str, &'a str, usize), (f64, f64), u32);
 
 /// The tickets of `admission` as the engine tells them where none ended:
 /// each of `bands` at zero, the contract's four by number and the others
-/// as `None`, and no wait.
+/// as `None`, and no wait. Its document states no age.
 fn no_ticket<'a>(admission: &'a str, bands: &[Option<i32>]) -> TicketCounts<'a> {
     let places = [Some(200), Some(100), Some(0), Some(-100), None];
     TicketCounts {
         admission,
-        ended: places.map(|band| bands.contains(&band).then_some((band, [0; 5]))),
+        ages: false,
+        ended: places.map(|band| bands.contains(&band).then_some((band, [0; 6]))),
         waits: [0; 13],
         waited_micros: 0,
     }
@@ -202,7 +203,7 @@ fn an_admission_that_holds_has_its_answers_and_its_tickets_as_counted() {
         count("low", Some(0), AdmissionResult::Closed, 1),
     ];
     let tickets = TicketCounts {
-        ended: [None, None, Some((Some(0), [4, 2, 1, 3, 1])), None, None],
+        ended: [None, None, Some((Some(0), [4, 2, 1, 3, 1, 0])), None, None],
         waits: [3, 0, 2, 0, 1, 0, 0, 0, 4, 0, 0, 0, 1],
         waited_micros: 1_234_567_000,
         ..no_ticket("low", &[])
@@ -238,6 +239,45 @@ fn an_admission_that_holds_has_its_answers_and_its_tickets_as_counted() {
     let wait: Vec<String> = buckets.chain(last.map(str::to_owned)).collect();
     assert_eq!(rows[10..], wait);
     assert_eq!(told.matches("# TYPE ").count(), 4, "{told}");
+}
+
+/// The end `aged` is an ageing admission's: one whose entries of `bands`
+/// state a threshold writes it behind the five others, a zero too. An
+/// admission that states no such word writes its five ends as it did,
+/// and the sixth only where its name counted an aged ticket under an
+/// earlier document.
+#[test]
+fn the_end_aged_is_written_for_an_admission_that_ages() {
+    let ends = |tickets: TicketCounts<'_>| -> Vec<String> {
+        let told = page(&[], &[(tickets, 0)], &[]);
+        let own = |row: &&str| row.starts_with("smg_policy_admission_tickets_total");
+        let own = rows(&told).into_iter().filter(own);
+        own.map(str::to_owned).collect()
+    };
+    let aged = |count: u64| {
+        format!("smg_policy_admission_tickets_total{{admission=\"low\",band=\"0\",end=\"aged\"}} {count}")
+    };
+    let plain = no_ticket("low", &[Some(0)]);
+    let unaged = ends(plain);
+    assert_eq!(
+        unaged.len(),
+        5,
+        "no row is new without the word: {unaged:?}"
+    );
+    assert!(unaged.iter().all(|row| !row.contains("aged")), "{unaged:?}");
+
+    let ageing = ends(TicketCounts {
+        ages: true,
+        ..plain
+    });
+    assert_eq!(ageing[..5], unaged[..], "the five ends stand as they stood");
+    assert_eq!(ageing[5..], [aged(0)]);
+
+    let counted = ends(TicketCounts {
+        ended: [None, None, Some((Some(0), [0, 0, 0, 0, 0, 2])), None, None],
+        ..plain
+    });
+    assert_eq!(counted[5..], [aged(2)], "a name keeps what it counted");
 }
 
 /// Each bound of the wait is labelled by the seconds the engine counts

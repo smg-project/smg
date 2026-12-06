@@ -1804,6 +1804,14 @@ pub struct AdmissionBand {
     #[serde(default, skip_serializing_if = "is_default")]
     #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
     pub reserved_share: f64,
+    /// The age, in milliseconds, at which the first waiting ticket of the
+    /// entry's bands is starved: where room opens, it is tried ahead of
+    /// every higher band. From 1 to under the entry's longest wait: its
+    /// own `queue_timeout_ms`, or the admission's. Left out, the entry's
+    /// tickets do not age.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
+    pub starvation_threshold_ms: Option<u32>,
 }
 
 /// An admission of a document's `admissions`, which its bindings name: a

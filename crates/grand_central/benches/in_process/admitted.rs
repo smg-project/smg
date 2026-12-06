@@ -64,6 +64,12 @@
 //! beside the same run without the switch is what a band's own words cost
 //! a ticket.
 //!
+//! `--bands 2`: that entry ages too, at 400 milliseconds, under its wait.
+//! No ticket of the run waits so long, so none is starved: where an order
+//! that holds a ticket is woken, and ahead of an arrival's own booking,
+//! the entry's first ticket is asked its age and the order goes on. The
+//! count beside `--bands 1` is what an entry that ages costs such a turn.
+//!
 //! `--reserve 1`: the admission holds band 1 too, and lists an entry of
 //! `bands` for it that reserves a quarter of every load limit. Each request
 //! of the run, of band 0, reads its band's level and is judged under three
@@ -403,13 +409,18 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             written.push(format!(r#""priority":{{"max":{most}}}"#));
         }
         // An entry for the band of the run's requests, inside the cap and
-        // under the wait that the admission states below. And one for the
+        // under the wait that the admission states below. Where it ages,
+        // its threshold stands under its own wait. And one for the
         // band over it, which reserves a quarter of every load limit: the
         // requests' band reads the rest. Or that one for the band under
         // it: the requests' band reads the whole.
         let mut entries = Vec::new();
         if run.bands {
-            entries.push(r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500}"#);
+            entries.push(if run.ages {
+                r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500,"starvation_threshold_ms":400}"#
+            } else {
+                r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500}"#
+            });
         }
         match run.reserve {
             1 => entries.push(r#"{"priority":{"min":1,"max":1},"reserved_share":0.25}"#),
@@ -595,7 +606,11 @@ pub(super) fn word(run: &Run) -> String {
         Some(false) => " admission=unheld",
         None => "",
     };
-    let bands = if run.bands { " bands=1" } else { "" };
+    let bands = match (run.bands, run.ages) {
+        (true, true) => " bands=2",
+        (true, false) => " bands=1",
+        (false, _) => "",
+    };
     let reserve = match run.reserve {
         0 => "",
         1 => " reserve=1",

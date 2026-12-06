@@ -2,7 +2,9 @@
 //! ticket: the entry of an admission's `bands` that names a request's band
 //! states the wait its ticket is told and the cap that sheds the next, and
 //! an entry's reserve keeps its share of every load limit from the bands
-//! under it.
+//! under it, until a ticket of theirs is starved.
+
+use std::time::Duration;
 
 use super::*;
 
@@ -131,6 +133,66 @@ async fn a_band_under_a_reserve_waits_while_the_reserve_takes_the_band_over_it()
     assert_eq!(held(engine).0, [2.0], "the turn books the ticket's part");
     let placed = place(-100, Some(ticket)).expect("its turn came");
     drop((placed, low));
+}
+
+/// A starved ticket is tried against each load limit's whole ceiling: no
+/// reserve holds it back. A request over its band's ceiling and under the
+/// load limit's fits nowhere by its band's ceiling, so it takes a ticket
+/// while nothing uses the load limit. At its entry's threshold the
+/// upkeep's pass gives it its turn, into the reserve. The next request of
+/// the band finds the load limit crossed for its band, and its ticket
+/// takes the rest of the reserve the same way.
+#[tokio::test]
+async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
+    // One worker of two sends: the load limit's ceiling is two. The bands
+    // from -10 to -1 reserve three quarters of it, so the bands under them
+    // read half a send. The band -100 ages at a tenth of a second.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let mut document = holding(stock("round_robin"), 1, load_limits, 3);
+    let entries = json!([
+        { "priority": { "min": -10, "max": -1 }, "reserved_share": 0.75 },
+        { "priority": { "min": -100, "max": -100 }, "starvation_threshold_ms": 100 },
+    ]);
+    let batch = document.admissions.get_mut("batch");
+    batch.expect("the admission").bands = serde_json::from_value(entries).expect("two entries");
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(1));
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    // A ticket of the band, between an instant ahead of its issue and one
+    // behind it.
+    let issue = || {
+        let ahead = Instant::now();
+        let waits = place(None).map(|_| ());
+        let Err(Unplaced::Held(ticket)) = waits else {
+            panic!("one send is over its band's ceiling: {waits:?}");
+        };
+        (ticket, ahead, Instant::now())
+    };
+    let age = Duration::from_millis(100);
+
+    // A pass that finds the ticket under its threshold: the reserve stays
+    // free, though nothing uses the load limit.
+    let (first, ahead, behind) = issue();
+    engine.sweep(ahead);
+    assert_eq!(held(engine).0, [0.0], "no turn by its band's ceiling");
+    // Starved, it books under the whole ceiling.
+    engine.sweep(behind + age);
+    assert_eq!(engine.turn(first).await, Turn::Now);
+    assert_eq!(held(engine).0, [1.0], "into the reserve");
+    let placed = place(Some(first)).expect("its turn came");
+
+    // The use stands over the band's ceiling now, and the next ticket's
+    // turn comes at its threshold all the same.
+    let (next, _, later) = issue();
+    assert_eq!(held(engine).0, [1.0], "crossed for its band");
+    engine.sweep(later + age);
+    assert_eq!(engine.turn(next).await, Turn::Now);
+    assert_eq!(held(engine).0, [2.0], "the rest of the reserve");
+    let taken = place(Some(next)).expect("its turn came");
+    drop((placed, taken));
 }
 
 /// Under `count-only` a reserve holds nothing and is counted: a request of

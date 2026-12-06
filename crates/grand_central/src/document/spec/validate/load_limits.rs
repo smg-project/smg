@@ -220,13 +220,15 @@ pub(super) fn admitted_of(
             let queue_timeout_ms = admission.queue_timeout_ms.unwrap_or(0);
             let queue_size = admission.queue_size.unwrap_or(0);
             // An entry of `bands` reads the admission's word where it
-            // states none of its own.
+            // states none of its own. The admission states no age: an
+            // entry that states none does not age.
             let entry = |entry: &AdmissionBand| BandTerms {
                 bands: (
                     entry.priority.min.unwrap_or(i32::MIN),
                     entry.priority.max.unwrap_or(i32::MAX),
                 ),
                 queue_timeout_ms: entry.queue_timeout_ms.unwrap_or(queue_timeout_ms),
+                starvation_threshold_ms: entry.starvation_threshold_ms.unwrap_or(0),
                 queue_size: entry.queue_size.unwrap_or(queue_size),
                 reserved_share: entry.reserved_share,
             };

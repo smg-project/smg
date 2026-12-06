@@ -97,7 +97,7 @@ const TENANT_CUTS: Family = Family {
 
 /// The ends of a ticket, as [`TICKETS`] labels them, in the order the
 /// engine counts them by ([`admission::TicketEnd`]).
-const ENDS: [&str; admission::ENDS] = ["turn", "waited", "closed", "client", "abandoned"];
+const ENDS: [&str; admission::ENDS] = ["turn", "waited", "closed", "client", "abandoned", "aged"];
 
 /// The upper bounds of the wait's buckets in seconds, as [`WAIT`] labels
 /// them: the engine's own, one for one ([`WAIT_BOUNDS_MICROS`]). The last
@@ -232,12 +232,21 @@ impl Text {
     /// Under `count-only` no ticket is issued, so the rows count nothing
     /// more there: they read zero where the admission's name never held a
     /// request, and what the name counted where it did.
+    ///
+    /// The end `aged` is an ageing admission's ([`TicketCounts::ages`]).
+    /// An admission whose document states no such word writes the rows it
+    /// wrote without it, and that end only where its name counted one
+    /// under an earlier document.
     fn tickets(&mut self, tickets: &TicketCounts<'_>, waiting: u32) {
         let admission = escaped(tickets.admission);
         let name = TICKETS.name;
         for (band, ended) in tickets.ended.iter().flatten() {
             let band = band_label(*band);
-            for (end, count) in ENDS.iter().zip(ended) {
+            for (at, (end, count)) in ENDS.iter().zip(ended).enumerate() {
+                let aged = at == admission::TicketEnd::Aged as usize;
+                if aged && !tickets.ages && *count == 0 {
+                    continue;
+                }
                 let _ = writeln!(
                     self.tickets,
                     "{name}{{admission=\"{admission}\",band=\"{band}\",end=\"{end}\"}} {count}"

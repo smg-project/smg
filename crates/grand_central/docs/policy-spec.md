@@ -463,6 +463,9 @@ A band at its entry's cap is shed the same way, while the other bands still take
 An entry's `reserved_share` keeps that share of every load limit free of the bands under the entry.
 Such a band is held at its own ceiling, while a request of the entry's bands is still placed.
 
+An entry may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band where it fits.
+No reserve holds such a ticket back: it is tried against each load limit's whole ceiling.
+
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
 Such a gateway asks the controller again at the turn the controller tells, with the ticket.
@@ -526,6 +529,7 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 | `queue_size` | The most tickets of those bands in one host, from 1 to the admission's `queue_size`. | The admission's |
 | `queue_timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | The admission's |
 | `reserved_share` | The share of every load limit's ceiling that the bands under the entry leave free, from 0 to under 1. Above 0 only where a held band lies under it. | `0` |
+| `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under their longest wait. | Unset: no ageing |
 
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
@@ -570,7 +574,7 @@ An entry of `bands` states what the hold keeps for a range of its bands:
   Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
 
 - A request larger than its band's ceiling does not fit, though the load limit's whole ceiling could take it.
-  Under `enforce` it waits for a larger pool or its ticket's end, and under `count-only` it is placed and counted `would-hold`.
+  Under `enforce` it waits for a larger pool, its entry's threshold or its ticket's end, and under `count-only` it counts as `would-hold`.
   So keep each band's ceiling over its largest request.
 
 - Under a controller a band's ceiling is one number for the fleet.
@@ -579,6 +583,20 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 - A pushed spec that changes `bands` puts no ticket out, and each ticket keeps the wait it was told.
   The later entries count the tickets that wait, each by its band.
   A band over its later `queue_size` takes no new ticket until enough of them leave.
+
+- Once the first ticket of an entry's bands has waited the entry's `starvation_threshold_ms`, it is starved.
+  Only that ticket is asked its age: a ticket behind it in the entry waits.
+  Where room opens, the starved tickets are tried first, the lowest band's before the others.
+
+- A starved ticket that fits takes its turn ahead of every higher band, and ahead of a request that arrives.
+  Where none fits, the order goes on without them.
+  A starved turn that is taken up counts as `aged` among the tickets' ends.
+
+- A starved ticket is tried against each load limit's whole ceiling: no `reserved_share` holds it back.
+  So a request larger than its band's ceiling gets its turn once it is starved, where the whole ceiling takes it.
+
+- An entry that states no threshold does not age, and neither does a band that no entry names.
+  A threshold stands under the longest wait of its entry's bands, since a ticket ends at that wait.
 
 - A limit states one amount at least, of the five.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.

@@ -1570,6 +1570,16 @@
           "format": "double",
           "minimum": 0,
           "exclusiveMaximum": 1
+        },
+        "starvation_threshold_ms": {
+          "description": "The age, in milliseconds, at which the first waiting ticket of the\nentry's bands is starved: where room opens, it is tried ahead of\nevery higher band. From 1 to under the entry's longest wait: its\nown `queue_timeout_ms`, or the admission's. Left out, the entry's\ntickets do not age.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 3599998
         }
       },
       "additionalProperties": false,

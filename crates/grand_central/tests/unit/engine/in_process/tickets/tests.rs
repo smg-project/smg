@@ -20,6 +20,7 @@ use crate::{
     tracking::lease::{LeaseId, ReleaseReason},
 };
 
+mod aged;
 mod bands;
 mod estimate;
 mod gateways;
@@ -47,11 +48,13 @@ const PART: Part = Part {
 
 /// Room may have opened in `admission`'s load limits for `model`: a case wakes
 /// one order by the file's own call. The engine wakes every order that
-/// holds a ticket ([`Tickets::reported`], [`Tickets::sweep`]).
+/// holds a ticket ([`Tickets::reported`], [`Tickets::sweep`]). It reads
+/// the word of the room's entries for the call, as the file's callers do.
 fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: Instant) {
     let mut file = tickets.file.lock();
     let lent = file.under;
-    file.wake(admission, model, room, lent, now);
+    let ages = room.entries().ages();
+    file.wake(admission, model, room, ages, lent, now);
 }
 
 /// The rooms the cases made so far: the next one's number.
@@ -65,6 +68,9 @@ static ROOMS: AtomicU64 = AtomicU64::new(0);
 struct Pool {
     free: Cell<u32>,
     booked: Cell<u32>,
+    /// The most tokens a part may state and still fit: every part's, but
+    /// in the cases of a ticket that room opens for and that does not fit.
+    largest: Cell<u32>,
     unstaffed: Cell<bool>,
     /// The word that no list of the pool stands: taken at its read.
     unlisted: Cell<bool>,
@@ -84,6 +90,7 @@ impl Pool {
         Self {
             free: Cell::new(free),
             booked: Cell::new(0),
+            largest: Cell::new(u32::MAX),
             unstaffed: Cell::new(false),
             unlisted: Cell::new(false),
             waits: Cell::new(false),
@@ -101,12 +108,13 @@ impl Room for Pool {
         (self.floor..0).contains(&band)
     }
 
-    fn book(&self, _: Part, _: u8, band: i32) -> bool {
+    fn book(&self, part: Part, _: u8, band: i32) -> bool {
         // A band's own ceiling: the room, less the reserves of the entries
         // over the band.
         let level = self.entries.level_of(band);
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
-        let fits = f64::from(self.booked.get()) < ceiling;
+        let room = f64::from(self.booked.get()) < ceiling;
+        let fits = room && part.tokens <= self.largest.get();
         if fits {
             self.booked.set(self.booked.get() + 1);
         }

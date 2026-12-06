@@ -6,9 +6,12 @@
 //! admission counts with the admission step
 //! (tests/unit/engine/in_process/admitted).
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use serde_json::json;
+use serde_json::{json, Value};
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
 use crate::{
@@ -59,6 +62,12 @@ fn engine(admitting: bool) -> &'static InProcess {
 /// `mode`, holding every band under zero by one load limit, one send a worker,
 /// and at most eight tickets.
 fn admitted_under(number: u64, mode: &str) -> AppliedSpec {
+    banded_under(number, mode, json!([]))
+}
+
+/// [`admitted_under`], with the entries `bands` under the admission's
+/// `bands`.
+fn banded_under(number: u64, mode: &str, bands: Value) -> AppliedSpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let written = json!({
         "enabled": true,
@@ -67,6 +76,7 @@ fn admitted_under(number: u64, mode: &str) -> AppliedSpec {
         "queue_timeout_ms": 1000,
         "queue_size": 8,
         "retry_after_s": { "min": 1, "max": 2 },
+        "bands": bands,
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed one");
     document.generation = number;
@@ -223,6 +233,65 @@ async fn a_page_shows_the_tickets_of_an_admission_that_holds_requests() {
     let placed = place(Some(turned)).expect("its turn came");
     shows(0, 1, 1);
     drop(placed);
+}
+
+/// An entry of `bands` that states a threshold ages its band, from the
+/// document to the page. A ticket of that band that waited the threshold
+/// is starved: where room opens for one, it takes its turn ahead of a
+/// higher band's ticket. Once its request is placed with it, the page
+/// shows it under the end `aged`, and under no turn. Such an admission
+/// shows that end for each band it holds: two bands under six ends.
+#[tokio::test]
+async fn a_page_shows_a_starved_tickets_turn_as_aged() {
+    let entry = json!({
+        "priority": { "min": -100, "max": -100 },
+        "starvation_threshold_ms": 1,
+    });
+    let ageing = banded_under(1, "enforce", json!([entry]));
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(ageing)));
+    // Two workers of one send each: the load limit's ceiling is two.
+    let list: Arc<[Arc<dyn Worker>]> = (0..2).map(|at| ready_worker(&url(at), MODEL)).collect();
+    let members = PublishedList::new(list);
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = PlaceRequest {
+            priority,
+            ticket,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request)
+    };
+    let mut fitted: Vec<_> = (0..2).map(|_| place(-100, None).expect("room")).collect();
+    let held = |priority: i32| {
+        let waits = place(priority, None).map(|_| ());
+        let Err(Unplaced::Held(ticket)) = waits else {
+            panic!("the load limit is full: {waits:?}");
+        };
+        ticket
+    };
+    let low = held(-100);
+    held(-50);
+
+    // Room opens for one, and the upkeep's pass comes past the threshold:
+    // it finds the low band's ticket starved.
+    drop(fitted.pop());
+    engine.sweep(Instant::now() + Duration::from_millis(5));
+    assert_eq!(engine.turn(low).await, Turn::Now);
+    let placed = place(-100, Some(low)).expect("its turn came");
+
+    let told = appended(engine);
+    let labels = r#"{admission="batch",band="-100","#;
+    for row in [
+        format!(r#"smg_policy_admission_tickets_total{labels}end="aged"}} 1"#),
+        format!(r#"smg_policy_admission_tickets_total{labels}end="turn"}} 0"#),
+        r#"smg_policy_admission_held{admission="batch"} 1"#.to_owned(),
+        r#"smg_policy_admission_wait_seconds_count{admission="batch"} 1"#.to_owned(),
+    ] {
+        assert_eq!(times(&told, &row), 1, "{row}: {told}");
+    }
+    let tickets = |row: &&str| row.starts_with("smg_policy_admission_tickets_total{");
+    let rows = told.lines().filter(tickets).count();
+    assert_eq!(rows, 12, "two bands under six ends: {told}");
+    drop((placed, fitted));
 }
 
 /// A spec that turns an admission from `enforce` to `count-only` ends its
