@@ -519,6 +519,29 @@ pub(crate) async fn encode_blocking_in_batch(
     }
 }
 
+/// Decode one list of `ids` of a call's sequence as
+/// [`encode_blocking_in_batch`] encodes a text, the call's [`InPlaceBudget`]
+/// placing it at four bytes an id, as [`decode_ids_blocking`] counts a list:
+/// in place, in place once the call has yielded the worker, or on the pool,
+/// which takes the list itself.
+pub(crate) async fn decode_blocking_in_batch(
+    tokenizer: Arc<dyn Tokenizer>,
+    ids: Vec<u32>,
+    skip_special_tokens: bool,
+    budget: &mut InPlaceBudget,
+) -> anyhow::Result<String> {
+    let len = ids.len() * size_of::<u32>();
+    match budget.place(len) {
+        Placement::InPlace => tokenizer.decode(&ids, skip_special_tokens),
+        Placement::AfterYield => {
+            yield_now().await;
+            budget.next_share(len);
+            tokenizer.decode(&ids, skip_special_tokens)
+        }
+        Placement::Pool => pool(move || tokenizer.decode(&ids, skip_special_tokens)).await,
+    }
+}
+
 /// Tokenize a call's `texts` as one pass over them: each is placed once by
 /// the call's [`InPlaceBudget`]; the texts in place are encoded one after
 /// another on the calling thread, the call yielding the worker once per spent
