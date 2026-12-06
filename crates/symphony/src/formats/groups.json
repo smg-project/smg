@@ -125,6 +125,8 @@
   {"model": "FreedomIntelligence/HuatuoGPT-3-8B", "also": [], "table": "qwen3", "opener": null, "after": null},
   {"model": "FreedomIntelligence/HuatuoGPT-3-9B", "also": [], "table": "qwen3_tagged", "opener": null, "after": null},
   {"model": "tencent/Hy-Memory-30B-A3B", "also": ["Hy-Memory-30B-A3B-FP8"], "table": "hy_v3", "opener": null, "after": null},
+  {"model": "tencent/Hy4", "also": [], "table": "hy4", "opener": null, "after": null},
+  {"model": "tencent/Hy4-flash", "also": [], "table": "hy4", "opener": null, "after": null},
   {"model": "tencent/Hy4-preview", "also": [], "table": "hy4", "opener": null, "after": null},
   {"model": "thu-coai/IF-CRITIC-14B", "also": ["IF-CRITIC-Checklist-Generator-14B", "xlangai/AgentTrek-1.0-32B"], "table": "qwen2.5", "opener": null, "after": null},
   {"model": "thinkingmachines/Inkling", "also": ["Inkling-Small", "Inkling-NVFP4"], "table": "inkling", "opener": null, "after": null},
