@@ -76,7 +76,7 @@ use std::{
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use super::{
-    place::Made,
+    made::Made,
     single::{self, Stepped, WholeDecision},
     InProcess, Loaded, PoolMembers,
 };

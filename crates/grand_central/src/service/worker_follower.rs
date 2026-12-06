@@ -178,6 +178,10 @@ pub struct WorkerFollowerSettings {
     pub gateway_id: String,
 }
 
+/// [`WorkerFollowerSettings`] under its keeper's name. The older name stays
+/// readable for one release.
+pub use self::WorkerFollowerSettings as LinkKeeperSettings;
+
 /// The TLS files of a keeper's dial.
 ///
 /// The record gains fields: code outside this crate makes one by

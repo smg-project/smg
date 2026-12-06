@@ -41,7 +41,9 @@
 //! can mend the cause: one that states a ticket its controller issued,
 //! and a first ask of a band the host's own document holds. That ticket
 //! of the host's own keeps the first ask while it is out. Its frame states
-//! the admission's longest wait, and the request's next ask sends no frame:
+//! the longest wait of the request's band, which is the admission's but
+//! for a band that an entry of its `bands` names, and the request's next
+//! ask sends no frame:
 //! it waits for the first frame's answer. Where no ask is out, the next
 //! ask sends a new frame. A
 //! controller's shed and its queue are the request's answer, but for an
@@ -91,18 +93,16 @@ use smg_worker::{
     registry::Generation,
 };
 
-use super::{
-    admitted, picked, ready_by, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced,
-};
+use super::{admitted, picked, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
-        decision::{Decision, Pick, Target},
+        decision::{Decision, Pick, Target, ADMISSION_LIMIT},
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         framework::{EncodeItems, EncodePlaced},
         in_process::{
-            document::InForce, encode::EncodeLists, lists::LentList, pair::PairLists, InProcess,
-            WorkerLists,
+            document::InForce, encode::EncodeLists, lists::LentList, made::ready_by,
+            pair::PairLists, tickets, InProcess, WorkerLists,
         },
         records::worker_id,
         view::{fingerprint, WorkerId},
@@ -310,7 +310,7 @@ impl InProcess {
     /// One ask is kept behind `wait`: the first ask of a request whose
     /// band the host's own document holds under `enforce`. With no
     /// answer its host places no such request, so its frame states the
-    /// longest wait of the band's admission, where that is longer than
+    /// band's longest wait under its admission, where that is longer than
     /// `wait`. The call still waits `wait` at most. With no answer by
     /// then the ask stays out, and the request's ticket of the host's own
     /// keeps it ([`Asked::place`]). The request's next ask states that
@@ -529,11 +529,12 @@ impl InProcess {
 
 /// The road of a held band's first ask, apart from its call's future
 /// ([`Ask::Apart`]). `None` for a request this host's own document does
-/// not hold so, and where the band's admission holds a request no longer
-/// than `wait`: such a request asks by its frame, as every other.
+/// not hold so, and where the band's admission holds a request of the
+/// band no longer than `wait`: such a request asks by its frame, as every
+/// other.
 ///
-/// The frame is made as any first ask's, and states the longest wait of
-/// the band's admission. A frame that cannot leave is the call's own
+/// The frame is made as any first ask's, and states the band's longest
+/// wait under its admission. A frame that cannot leave is the call's own
 /// refusal, as on the other road. The road waits `wait` for the answer.
 /// With none by then it answers the cause, and beside it the ask's end,
 /// kept ([`KeptAsk`]).
@@ -739,6 +740,27 @@ fn decided_counted<'a, G: Generation>(
 /// is given up ([`decided_itself`]). `counted` is the ticket that the
 /// request states to that engine where its own followed one the host
 /// minted itself ([`decided_counted`]).
+///
+/// `picks` says that the answer given up is a pick: one held past its
+/// lease's dispatch deadline, or one none of whose targets the host
+/// holds. Its controller judged that request, passed it and charged it.
+/// So the engine takes it as an ask made again that states no ticket
+/// ([`PlaceRequest::asked_again`]): it charges no limit a second time,
+/// judges and counts the request against no admission, and holds it
+/// nowhere. It keeps no word of a charge for the request either
+/// ([`PlaceRequest::passed`]): no limit of tokens takes anything of it at
+/// its end. A ticket the request stated ended with the answer
+/// ([`InProcess::asked_decided`]), and the engine is handed none.
+///
+/// One ticket did not end there: a ticket of the engine's own file, which
+/// its request states at its turn ([`tickets::engines`]). No word of the
+/// file of a controller's tickets names it, and the engine's hold takes it
+/// at that turn. Such a request is asked of the engine as it stands,
+/// behind a pick too: that engine charged and judged it when it issued the
+/// ticket.
+///
+/// No controller passed a shed or a queue that is given up: the engine is
+/// asked of such a request as it stands.
 #[inline(always)]
 fn decided_behind<'a, G: Generation>(
     engine: &'static InProcess,
@@ -747,7 +769,18 @@ fn decided_behind<'a, G: Generation>(
     request: &PlaceRequest<'a>,
     named: &[u8],
     counted: Option<Ticket>,
+    picks: bool,
 ) -> Result<Placement<'a>, Unplaced> {
+    let engines = |stated: Ticket| tickets::engines(stated.id);
+    if picks && !request.ticket.is_some_and(engines) {
+        let judged = PlaceRequest {
+            ticket: None,
+            asked_again: true,
+            passed: true,
+            ..*request
+        };
+        return decided_itself(engine, link, objects, &judged, named);
+    }
     match counted {
         Some(minted) => decided_counted(engine, link, objects, request, named, minted, true),
         None => decided_itself(engine, link, objects, request, named),
@@ -1020,7 +1053,11 @@ fn named_places<'m>(
     if base.key_place_of(profiles) {
         return made;
     }
-    match engine.named_under(document, request, name) {
+    // No frame carries an estimate: the count beside the name is none here.
+    match engine
+        .named_under(document, request, name)
+        .map(|(named, _)| named)
+    {
         Ok(None | Some((None, _))) if base.head_rule_of(profiles).is_some() => made,
         Ok(Some((Some(deciding), _))) => {
             // A pair whose sides read the ring by two words has no one
@@ -1735,7 +1772,10 @@ impl<G: Generation> Asked<'_, G> {
     /// is the controller's own word for a lease whose dispatch nobody
     /// named in time, and as a commit that failed where no target holds.
     /// [`Self::place_saying`] is this call with a word for those two
-    /// beside its answer ([`GivenUp`]). No target
+    /// beside its answer ([`GivenUp`]). The engine takes a pick given up
+    /// so as one its controller judged ([`PlaceRequest::asked_again`]):
+    /// it charges no limit a second time, and holds the request under no
+    /// admission. No target
     /// holds for an encode request stated again with items beside facts or
     /// classes of another length than their list, whatever the answer
     /// says: a shed and a queue are given up for it too, and the engine
@@ -1747,17 +1787,18 @@ impl<G: Generation> Asked<'_, G> {
     /// admission that every binding of the request's model names, under
     /// `enforce`, for the request's band. A first ask of such a band that
     /// gets no answer is answered a ticket of the host's own
-    /// ([`Unplaced::Held`]), whatever the admission's lines read. No
+    /// ([`Unplaced::Held`]), whatever the admission's load limits read. No
     /// controller tells that ticket's turn: the request asks again as
     /// one that kept its ticket, and no word of the ticket crosses the
-    /// wire. Its wait ends at the admission's longest wait, with the
+    /// wire. Its wait ends at its band's longest wait, with the
     /// admission's retry hint, or at the host's close
     /// ([`InProcess::turn`]). The ticket keeps the request's first ask
     /// where that ask is out still: its turn then comes at once, and the
     /// ask that states it waits for the first frame's answer, with no
     /// second frame ([`InProcess::place_asked`]). The admission's cap
     /// bounds those tickets in
-    /// one host, and a request over it is shed under the admission's
+    /// one host, and the cap of an entry of its `bands` those of the
+    /// entry's bands: a request over either is shed under the admission's
     /// name. The host's engine counts such a request and its ticket in
     /// the admission's series ([`InProcess::render_series`]), and its
     /// controller counts the request once a frame: again where a new
@@ -1925,7 +1966,10 @@ impl<G: Generation> Asked<'_, G> {
         // One of the host's own is counted as a turn: the answer took its
         // place. A controller's ticket that followed one gives way to a
         // number of that mint, which the request states to the host's own
-        // engine where the answer is given up.
+        // engine where a shed or a queue is given up. A pick given up
+        // states that engine none of them ([`decided_behind`]). A ticket
+        // of the engine's own file is none of this file's: no word here
+        // ends it, and its request states it to that engine still.
         let mut counted = None;
         if let Some(stated) = request.ticket {
             if !matches!(held.decision(), Decision::Queue(_)) {
@@ -1940,7 +1984,7 @@ impl<G: Generation> Asked<'_, G> {
         if let Some((_, now)) = read.filter(|(due, now)| due <= now) {
             held.released(ReleaseReason::Abandoned, now);
             *gave_up = Some(GivenUp::PastDeadline);
-            return decided_behind(engine, link, objects, request, &named, counted);
+            return decided_behind(engine, link, objects, request, &named, counted, true);
         }
         let no_item = |taken| (taken, Encoders::default());
         let pick = picked(held.decision());
@@ -1967,8 +2011,8 @@ impl<G: Generation> Asked<'_, G> {
                     // host that lent the request a cell for it. A shed of
                     // a controller older than the wire's field names none,
                     // and the cell then reads none.
-                    refused @ Decision::Shed(shed) if shed.emptied_by == super::ADMISSION_LIMIT => {
-                        super::names_amount(request, refused);
+                    refused @ Decision::Shed(shed) if shed.emptied_by == ADMISSION_LIMIT => {
+                        super::single::names_amount(request, refused);
                         unplaced
                     }
                     _ => unplaced,
@@ -2003,14 +2047,14 @@ impl<G: Generation> Asked<'_, G> {
                 engine.asked_declined(link, request.ticket, queue);
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);
-            return decided_behind(engine, link, objects, request, &named, counted);
+            return decided_behind(engine, link, objects, request, &named, counted, picks);
         };
         held.hosted_by(engine);
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
             // The pick held no target at the place its own read found a
             // line above: no target of it was taken.
             *gave_up = Some(GivenUp::NoTargetHeld);
-            return decided_behind(engine, link, objects, request, &named, counted);
+            return decided_behind(engine, link, objects, request, &named, counted, true);
         };
         placement.encoders = encoders;
         // The items of an encode request go out from here, ahead of its
@@ -2034,7 +2078,8 @@ impl<G: Generation> Asked<'_, G> {
             // decided by that one. A name that document cannot number is
             // kept nowhere, and the call then states none. No later call
             // of a single request reads its name.
-            let binding = engine.naming_binding(&document, request).ok().flatten();
+            let binding = engine.naming_binding(&document, request).ok();
+            let binding = binding.and_then(|(binding, _)| binding);
             let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
             placement.named = binding.and_then(numbered);
         }

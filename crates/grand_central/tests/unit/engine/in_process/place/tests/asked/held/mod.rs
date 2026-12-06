@@ -12,7 +12,8 @@
 //! counts of that ticket. They cover the first ask that ticket keeps,
 //! and each way that ask ends. They cover the tickets a link remembers
 //! as let go, which no ticket of the host's own enters, and the word a
-//! host reads ahead of that ticket.
+//! host reads ahead of that ticket. They cover the wait and the cap that
+//! an entry of the admission's `bands` states for that ticket's band.
 
 use serde_json::json;
 
@@ -29,7 +30,9 @@ use crate::{
 };
 
 mod asked_again;
+mod given_up;
 mod kept_asks;
+mod own_bands;
 mod own_counts;
 mod own_ticket;
 mod pauses;
@@ -63,7 +66,7 @@ fn admitting(mode: &str) -> PolicySpec {
         "enabled": true,
         "mode": mode,
         "priority": { "max": TOP },
-        "lines": [{ "used": { "sent.requests": 1 }, "capacity": 64 }],
+        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 64 }],
         "queue_timeout_ms": 1000,
         "queue_size": 8,
         "retry_after_s": { "min": HINT, "max": HINT },

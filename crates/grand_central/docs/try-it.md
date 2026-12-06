@@ -78,7 +78,7 @@ A *profile* is one way to choose a worker, in three steps:
 | `score` | none | Rates the workers that are left. Round robin rates nothing. |
 | `pick` | `round-robin` | Chooses one worker: here, the next in turn. |
 
-A *binding* says which requests use which profile; this one sends every request that takes one worker to `round_robin`, whatever its model (`'*'`).
+A *binding* says which requests use which profile; this one sends every request that one worker answers alone to `round_robin`, whatever its model (`'*'`).
 
 ## 3. Ask the spec to keep its decisions
 
@@ -108,7 +108,7 @@ Adding the two Grand Central flags to it fails:
 error: the argument '--policy <POLICY>' cannot be used with '--policy-spec <FILE>'
 ```
 
-Do not add them to the print line of step 2 either: it fails the same way, and its `> policy.yaml` leaves the file empty.
+Do not add the two Grand Central flags to the print line of step 2 either: it fails the same way, and its `> policy.yaml` leaves the file empty.
 The spec replaces the routing flags, so `--policy` must leave the line.
 In the third terminal, start the gateway with this line:
 
@@ -118,9 +118,10 @@ In the third terminal, start the gateway with this line:
   --grand-central on --policy-spec policy.yaml
 ```
 
-About 100 lines come out at once, and none names Grand Central.
-The line `Policy: document policy.yaml` names your file, and comes out before the gateway reads it.
-A start that refuses the spec prints that line too, then an `Error:` line that holds `Grand Central:` and the reason.
+About 100 lines come out at once.
+Look for the one that ends `Grand Central decides in process, by the policy spec policy.yaml`: the gateway has read your spec and taken it.
+A start that refuses the spec never prints that line: it ends with an `Error:` line that holds `Grand Central:` and the reason.
+
 Three other lines look wrong but are not:
 
 - "Workers initialized: 0 total, 0 healthy" comes before the workers register.
@@ -130,6 +131,7 @@ Three other lines look wrong but are not:
   Add `--prometheus-host 127.0.0.1` to keep it on that address.
 
 Wait for both "Activated" lines before you send a request: a request sent sooner meets only one worker.
+
 The gateway reads the spec once, at the start, so every edit needs a restart.
 The path `policy.yaml` is relative to the folder you start the gateway in.
 
@@ -173,7 +175,7 @@ Its main fields, shortened:
 | `decision.trace.top` | The scored workers. Round robin scores nothing, so it lists the chosen one at 0. |
 | `profile_name`, `picker_name`, `scorer_names` | The profile that decided, in the spec's own names. |
 
-Four more requests went to 39411, 39412, 39411 and 39412: round robin takes turns.
+Send the same request four more times, and read each one's decision the same way: they go to 39411, 39412, 39411 and 39412, because round robin takes turns.
 
 ## 6. Change one rule, and watch the decision change
 
@@ -222,7 +224,9 @@ explain:
   sample: 1
 ```
 
-The `consistent-hash` scorer favours the worker that owns the key, and `best` picks the highest score.
+The `consistent-hash` scorer hashes each key to one worker, which *owns* that key, and scores the owner highest.
+The `best` picker takes the highest score.
+
 The `routing_key` block says where the key comes from, and it is needed.
 Without it the gateway starts with no complaint, but every score is 0 and a key keeps no worker.
 The profile keeps its old name, `round_robin`, only to keep the edit small.

@@ -241,7 +241,7 @@ impl Targets {
     }
 
     /// Says that the request's part stands booked on its admission's
-    /// pressure lines: the lines end the booking by the words of the
+    /// load limits: the load limits end the booking by the words of the
     /// pick's lease. The word is on no lease, so the pick alone carries
     /// it, in the byte of its placing, beside the word of who placed it.
     /// A pick kept from the profile takes the word too: no count of sends
@@ -422,7 +422,7 @@ pub enum ShedReason {
     Deadline,
 }
 
-/// An amount of a limit: what a budget of an admission's `limits` counts.
+/// An amount of a limit: what a budget of an admission's `rate_limits` counts.
 /// A refusal names the first amount that had no room for its request
 /// ([`Shed::amount`]), in the order of the variants: a limit tests its
 /// amounts in that order.
@@ -939,8 +939,8 @@ pub(crate) enum Placing {
     Rule = 1,
     RuleUntold = 2,
     /// [`Self::Stages`] of a pick whose request's part stands booked on
-    /// its admission's pressure lines ([`Targets::book`]): the word reads
-    /// as the stages' to every reader but the lines. The engine over
+    /// its admission's load limits ([`Targets::book`]): the word reads
+    /// as the stages' to every reader but the load limits. The engine over
     /// worker lists alone books. The word is a list's own, written behind
     /// its request's issue: it reaches no pair's byte
     /// ([`Targets::pair_under`]).
@@ -950,7 +950,7 @@ pub(crate) enum Placing {
     #[cfg(feature = "in-process")]
     RuleBooked = 1 | Self::BOOKED,
     /// [`Self::RuleUntold`] of such a pick: the word reads as kept from
-    /// the profile to every reader but the lines.
+    /// the profile to every reader but the load limits.
     #[cfg(feature = "in-process")]
     RuleUntoldBooked = 2 | Self::BOOKED,
 }
@@ -1395,7 +1395,7 @@ pub const ADMISSION_CLOSED: &str = "admission-closed";
 
 /// The name a request is shed under ([`ShedReason::FlowLimit`]) where a
 /// limit of its admission refuses it: an admission states its limits in
-/// the list `limits`, and one in `enforce` refuses a request its budget
+/// the list `rate_limits`, and one in `enforce` refuses a request its budget
 /// has no room for. A caller that reads the name answers that the request
 /// is over a rate limit, with the retry hint. A hint of zero says that no
 /// retry helps ([`Shed::retry_after_secs`]). A request is judged at its

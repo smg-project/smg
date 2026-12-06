@@ -113,7 +113,7 @@ fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     ]);
     let written = serde_json::json!({
         "enabled": true,
-        "lines": lines,
+        "load_limits": lines,
         "queue_timeout_ms": 1000,
         "queue_size": 8,
         "retry_after_s": { "min": 1, "max": 2 },

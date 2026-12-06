@@ -1001,49 +1001,48 @@ impl MemoryStore {
     /// the load lock, as a membership write does: a writer's wait, never a
     /// decision's.
     ///
-    /// In a build with the `in-process` feature the store keeps one
-    /// engine for its life and the generation is put in force on it, by
-    /// the call a host that decides in its own process makes
-    /// (`InProcess::apply`). The session table and its pins, the records
-    /// of sent prefixes and the stage objects of each profile that did not
-    /// change stand across the apply, as that call rules. A build without
-    /// that feature keeps nothing: every stage is built new. That call
-    /// runs under both locks, behind the last word that may refuse the
-    /// generation: a generation the store does not publish is never in
-    /// force on the engine. A number that does not rise is refused behind
-    /// that word too, by the number alone, and keeps nothing. The stages
-    /// it built new are then told every member once, by id
-    /// ([`Membership::Snapshot`]), under the workers lock and with the load
-    /// lock let go: they start empty, and a stage kept heard each member as
-    /// it came. Each membership write after it is told behind the same
-    /// lock, in its order. A count of sends stands where the standing
-    /// generation holds one under the same settings, whether a profile
-    /// that reads it is kept or not: a profile built new reads that
-    /// count. One thing built new does not start empty: a count of sends
-    /// under settings that no standing count has. It takes a copy of the
-    /// sends that generation's counts hold, before the publication
+    /// In a build with the `in-process` feature the store keeps one engine
+    /// for its life and the generation is put in force on it, by the call a
+    /// host that decides in its own process makes (`InProcess::apply`). The
+    /// session table and its pins, the records of sent prefixes and the
+    /// stage objects of each profile that did not change stand across the
+    /// apply, as that call rules. A build without that feature keeps
+    /// nothing: every stage is built new. That call runs under both locks,
+    /// behind the last word that may refuse the generation: a generation
+    /// the store does not publish is never in force on the engine. A number
+    /// that does not rise is refused behind that word too, by the number
+    /// alone, and keeps nothing. The stages it built new are then told
+    /// every member once, by id ([`Membership::Snapshot`]), under the
+    /// workers lock and with the load lock let go: they start empty, and a
+    /// stage kept heard each member as it came. Each membership write after
+    /// it is told behind the same lock, in its order. A count of sends
+    /// stands where the standing generation holds one under the same
+    /// settings, whether a profile that reads it is kept or not: a profile
+    /// built new reads that count. One thing built new does not start
+    /// empty: a count of sends under settings that no standing count has.
+    /// It takes a copy of the sends that generation's counts hold, before
+    /// the publication
     /// ([`Engine::succeed`](crate::engine::Engine::succeed)). One such
     /// count takes no copy, where both generations state an admission's
-    /// line: a line's count under another report delay and no time
-    /// limit. It goes on with a standing count under no time limit that
-    /// counts each send whole, and reads that count's entries by its
-    /// own delay: the one its line read, where the generation leaves
-    /// that one behind or a count that no line reads keeps its
-    /// settings, else one that the generation leaves behind. In the
-    /// second place the count that keeps those settings does not
-    /// stand: it is built new and takes such a copy, and each profile
-    /// that reads it is built new. Where a second line's count holds
-    /// the count its line read, the line's count takes a copy of that
-    /// one, and is told each word that the standing generation's
-    /// engine is told from the copy's read on. A build without the
-    /// `in-process` feature keeps no count: one built new takes over
-    /// the standing generation's count under the same settings, or
-    /// else such a copy. The take-over is a step of the
-    /// call that puts the generation in place of the standing one, under
-    /// the workers lock and the load lock. A copy takes as long as the
-    /// sends it copies, and a taker of the load lock alone waits for it
-    /// too. A send told behind a copy and ahead of the publication enters
-    /// the standing generation's counts: it is in no copy.
+    /// load limit: a load limit's count under another report delay and no
+    /// time limit. It goes on with a standing count under no time limit
+    /// that counts each send whole, and reads that count's entries by its
+    /// own delay: the one its load limit read, where the generation leaves
+    /// that one behind or a count that no load limit reads keeps its
+    /// settings, else one that the generation leaves behind. In the second
+    /// place the count that keeps those settings does not stand: it is
+    /// built new and takes such a copy, and each profile that reads it is
+    /// built new. Where a second load limit's count holds the count its
+    /// load limit read, the load limit's count takes a copy of that one,
+    /// and is told each word that the standing generation's engine is told
+    /// from the copy's read on. A build without the `in-process` feature
+    /// keeps no count: one built new takes over the standing generation's
+    /// count under the same settings, or else such a copy. The take-over is
+    /// a step of the call that puts the generation in place of the standing
+    /// one, under the workers lock and the load lock. A copy takes as long
+    /// as the sends it copies, and a taker of the load lock alone waits for
+    /// it too. A send told behind a copy and ahead of the publication
+    /// enters the standing generation's counts: it is in no copy.
     ///
     /// A decision that read its world ahead of the apply ends under that
     /// world's generation: its list's value, its lease and the stages told
@@ -3829,6 +3828,12 @@ impl Leases {
                         side.target = target;
                     }
                     side.target_index = dispatch.target_index;
+                } else {
+                    // No target of the side's pick: the file's teller is
+                    // lent nothing of this dispatch, and the side's own
+                    // record says that no count took the send.
+                    #[cfg(feature = "controller")]
+                    side.untaken_at(dispatch.target_index);
                 }
             }
             Side::Decode if decode.side.state.is_chosen() => {

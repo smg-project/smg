@@ -3,7 +3,9 @@
 //! states the request's tokens takes it and trues the limits up, and a
 //! word that gives that side up takes it untrued. A pair whose decode
 //! stands chosen keeps its word apart until the side goes, and its
-//! prefill's last word takes it there. The cases of a charge
+//! prefill's last word takes it there. A controller's filing keeps a
+//! single request's word under the number of the lease that it files, and
+//! that lease's words find it there. The cases of a charge
 //! beside a booking stand with the hold's
 //! (tests/unit/engine/in_process/hold), and the arithmetic's with the
 //! counters' (tests/unit/engine/framework/limits).
@@ -12,7 +14,7 @@ use std::thread;
 
 use super::Admitted;
 use crate::{
-    document::spec::LimitBy,
+    document::spec::RateLimitBy,
     engine::{
         decision::{Decision, Pick, Target, Targets, Trace},
         decision_engine::{HeldDecision, HeldDecode},
@@ -36,7 +38,7 @@ const MINUTE: u64 = 60_000_000;
 /// tokens a minute by admission, counted alone.
 fn limited(tokens: u32) -> Admitted {
     let mut admitted = Admitted::new(1, u64::MAX);
-    let limit = Limit::new(LimitBy::Admission, None, Some(tokens), 1.0);
+    let limit = Limit::new(RateLimitBy::Admission, None, Some(tokens), 1.0);
     admitted.limit("budget", vec![limit], [0]);
     admitted
 }
@@ -301,12 +303,97 @@ fn a_decode_call_that_takes_no_decode_leaves_the_word_chosen_again() {
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(500.0), 0));
 }
 
+/// A controller's filing keeps a single request's word under the number
+/// of the lease that it files: the word waited with its deciding thread,
+/// and no seed kept one. The file tells that lease's words under no seed:
+/// an end told
+/// by the seed finds no word, and the lease's good end trues the limit
+/// up, once. A second request that states the same seed keeps its own
+/// word under its own lease, whichever of the two is filed first, and its
+/// lease's end trues it up.
+#[cfg(feature = "controller")]
+#[test]
+fn a_filing_keeps_the_word_under_its_leases_number() {
+    let admitted = limited(1_000);
+    // Two requests of the seed 7, charged in turn: the second is filed
+    // first, and each filing keeps its own request's word.
+    let first = charged(&admitted, 100);
+    let second = charged(&admitted, 300);
+    admitted.charged(Key::Lease(42), second);
+    admitted.charged(Key::Lease(41), first);
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(400.0), 2));
+    // A prompt of 120 tokens and an answer of 30: fifty beyond the first
+    // request's charge.
+    let ended = good(Side::Single, 120, 30);
+    let single = leased(Side::Single, 41);
+    lent(7, &single, |held| admitted.settled(held, &ended, || MINUTE));
+    assert_eq!(
+        (spent(&admitted), kept(&admitted)),
+        (Some(400.0), 2),
+        "an end told by the seed finds no word"
+    );
+    admitted.settled_under(Key::Lease(41), &ended, || MINUTE);
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(450.0), 1));
+    admitted.settled_under(Key::Lease(41), &ended, || MINUTE);
+    assert_eq!(spent(&admitted), Some(450.0), "an end settles once");
+    // A prompt of 100 tokens and an answer of 50: a hundred and fifty
+    // under the second request's charge.
+    let short = good(Side::Single, 100, 50);
+    admitted.settled_under(Key::Lease(42), &short, || MINUTE);
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(300.0), 0));
+}
+
+/// A release ends a filed lease's word under the lease's number, untrued,
+/// and so does an end that failed: each keeps the charge, and no later end
+/// finds the word. A filing that moves a booking from its seed moves no
+/// word with it: a word under a seed is a host's own request's, and the
+/// words of a controller's lease never reach it. A lease whose own number
+/// keeps a word already keeps that one.
+#[cfg(feature = "controller")]
+#[test]
+fn a_word_ends_untrued_under_the_key_it_stands_under() {
+    let admitted = limited(1_000);
+    let late = good(Side::Single, 120, 30);
+    admitted.charged(Key::Lease(42), charged(&admitted, 100));
+    admitted.given_up_under(Key::Lease(42));
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(100.0), 0));
+    admitted.settled_under(Key::Lease(42), &late, || MINUTE);
+    assert_eq!(spent(&admitted), Some(100.0), "the release took the word");
+
+    admitted.charged(Key::Lease(43), charged(&admitted, 100));
+    let failed = Outcome {
+        tokens_in: 120,
+        tokens_out: 30,
+        ..Outcome::reported(500, TransportClass::ServerError)
+    };
+    admitted.settled_under(Key::Lease(43), &failed, || MINUTE);
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(200.0), 0));
+
+    // A word under the seed 10 stays there at a filing of that seed: the
+    // end told by the lease's number finds none, and trues nothing up.
+    admitted.charged(Key::Seed(10), charged(&admitted, 50));
+    admitted.rekey(10, 44);
+    admitted.settled_under(Key::Lease(44), &late, || MINUTE);
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(250.0), 1));
+    admitted.given_up_under(Key::Seed(10));
+    assert_eq!(kept(&admitted), 0);
+
+    // The lease's number keeps a word of 100 tokens already: a word of 50
+    // that is kept there behind it is dropped, and the end trues up the
+    // one that stood, by the fifty its request used beyond it.
+    admitted.charged(Key::Lease(45), charged(&admitted, 100));
+    admitted.charged(Key::Lease(45), charged(&admitted, 50));
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(400.0), 1));
+    admitted.settled_under(Key::Lease(45), &late, || MINUTE);
+    assert_eq!((spent(&admitted), kept(&admitted)), (Some(450.0), 0));
+}
+
 /// An engine none of whose limits counts tokens keeps no word: a request's
 /// charge there is the word of no limit, which is kept nowhere.
 #[test]
 fn an_engine_with_no_limit_of_tokens_keeps_no_word() {
     let mut admitted = Admitted::new(1, u64::MAX);
-    let requests = Limit::new(LimitBy::Admission, Some(10), None, 1.0);
+    let requests = Limit::new(RateLimitBy::Admission, Some(10), None, 1.0);
     admitted.limit("budget", vec![requests], [0]);
     assert!(!admitted.trues_up());
     let word = charged(&admitted, 100);

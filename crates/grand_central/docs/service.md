@@ -1620,9 +1620,9 @@ let placement = asked.place(&request)?;
   A late answer then means that the ticket's wait is over, and the request is refused with its retry hint.
 
 - One more request waits: a first ask with no answer, of a band the host's own spec holds under `enforce`.
-  `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits the admission's longest wait at most.
+  `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits its band's longest wait at most.
 
-- That first frame states the admission's longest wait, and the ticket keeps the ask where no answer came inside the host's wait.
+- That first frame states the band's longest wait, and the ticket keeps the ask where no answer came inside the host's wait.
   The ticket's wait counts from that frame, so the two are one wait.
 
 - The ticket's turn then comes at once, and the ask that states it sends no frame: it waits for the first frame's answer.
@@ -1801,10 +1801,15 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
 - `Watcher::new(store, objects)` takes the store and the host's `Objects`, and the watcher writes each row through them.
   So a change's worker object stands when the event that told it returns, and a snapshot's rows stand when its last page does.
 
-- A snapshot that names a worker's address under another id hands the address over at that row's write: the old object leaves as the new one is put.
-  So a model of two workers or more keeps one in the host's registry through the snapshot of a controller started anew.
+- A snapshot that names a worker's address under another id lays the new row's object in the standing one's place, where the host dials that worker.
+  Its registry replaces the object and removes nothing, so every model keeps its workers through the snapshot of a controller started anew.
 
-- A model of one worker stands with none between that worker's two writes of the registry.
+- The object laid so takes the standing one's running state: a request in flight at the address still counts on its worker.
+  Its status is of that state: where the snapshot tells another, the registry tells the change behind the replacement.
+
+- A drain's mark that the snapshot does not tell does not pass on: the object laid so starts `Pending`, and no event tells that.
+
+- One change that tells a worker's next life still ends the old object first: a model of one worker stands with none between that worker's two writes of the registry.
 
 - Use `Watcher::open_on(&link)` to take the snapshot and the changes that follow it over the link's channel.
 

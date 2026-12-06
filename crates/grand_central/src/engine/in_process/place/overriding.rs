@@ -15,7 +15,7 @@
 //!
 //! [`InForce::named`]: crate::engine::in_process::document::InForce::named
 
-use super::{declined, placed_under, Made, PlaceRequest, Unplaced};
+use super::{declined, encode, pair, placed_under, single, Call, Made, PlaceRequest, Unplaced};
 use crate::{
     engine::{
         decision::PROFILE_OVERRIDE,
@@ -23,7 +23,9 @@ use crate::{
         in_process::{
             document::{InForce, Nameable},
             lists::LentList,
+            Loaded,
         },
+        prompt_hashes::PromptHashes,
         InProcess, WorkerLists,
     },
     tracking::Placement,
@@ -117,7 +119,7 @@ impl InProcess {
             return self.place(request);
         }
         let document = self.in_force();
-        let named = self.named_under(&document, request, profile)?;
+        let (named, held) = self.named_under(&document, request, profile)?;
         let (decides, kept) = match named {
             // No binding takes the request, or its binding is locked: the
             // document read above decides it, by the road [`Self::place`]
@@ -146,8 +148,14 @@ impl InProcess {
             }
         };
         // What the document that decides has a single request over a list
-        // asked first is its own word, and the road reads it there.
-        let mut placement = placed_under(self.under(decides), request)?;
+        // asked first is its own word, and the road reads it there. A
+        // request whose binding was found by its estimated uncached tokens
+        // is placed by the count that lookup took.
+        let own = self.under(decides);
+        let mut placement = match held {
+            None => placed_under(own, request),
+            Some(held) => placed_by_count(own, request, held),
+        }?;
         placement.named = kept;
         Ok(placement)
     }
@@ -159,6 +167,8 @@ impl InProcess {
     /// `document` decides and the name counts for nothing: no binding
     /// takes the request, or its binding is locked. The binding whose word
     /// counts is the one that takes the request ([`Self::naming_binding`]).
+    /// Beside it stands the count that binding's lookup took for the
+    /// request's estimated uncached tokens, where it took one.
     ///
     /// # Errors
     ///
@@ -171,12 +181,12 @@ impl InProcess {
         document: &'d InForce,
         request: &PlaceRequest<'_>,
         profile: &[u8],
-    ) -> Result<Option<Nameable<'d>>, Unplaced> {
-        let binding = self.naming_binding(document, request)?;
+    ) -> Result<(Option<Nameable<'d>>, Option<u16>), Unplaced> {
+        let (binding, held) = self.naming_binding(document, request)?;
         match binding.map(|binding| document.named(binding, profile)) {
-            Some(Ok(named)) => Ok(named),
+            Some(Ok(named)) => Ok((named, held)),
             Some(Err(_)) => Err(declined(PROFILE_OVERRIDE)),
-            None => Ok(None),
+            None => Ok((None, held)),
         }
     }
 
@@ -187,19 +197,21 @@ impl InProcess {
     /// among them ([`InForce::named`]). Where no one binding answers for the
     /// request's model, the binding is found by the request's facts
     /// ([`Self::taker_of`]). That lookup is made only under a document that
-    /// matches by a fact of a request and lets one name its profile.
+    /// matches by a fact of a request and lets one name its profile, and
+    /// the count it took for the request's estimated uncached tokens
+    /// stands beside the place: none where no such lookup ran.
     #[inline]
     pub(super) fn naming_binding(
         &'static self,
         document: &InForce,
         request: &PlaceRequest<'_>,
-    ) -> Result<Option<u32>, Unplaced> {
+    ) -> Result<(Option<u32>, Option<u16>), Unplaced> {
         let engine = document.spec.engine();
         match engine.binding_position(request.model, request.phase()) {
             None if engine.names_any() && engine.matches_requests() => {
                 self.taker_of(document, request)
             }
-            found => Ok(found),
+            found => Ok((found, None)),
         }
     }
 
@@ -237,6 +249,14 @@ impl InProcess {
     /// prompt's size, the tenant, the band and a header of the view, none
     /// of which a profile makes.
     ///
+    /// A match by the request's estimated uncached tokens reads more: the
+    /// model's index, which moves between two lookups, by a depth of
+    /// hashes that is each document's own. So the count this lookup took
+    /// for the estimate is answered beside the place, and the request's
+    /// placing states it and takes none ([`placed_by_count`]): one
+    /// estimate a call. None where the lookup took none: under a document
+    /// that matches by no estimate, and for a request estimated whole.
+    ///
     /// [`Engine::binding_position_of`]: crate::engine::framework::Engine::binding_position_of
     #[cold]
     #[inline(never)]
@@ -244,10 +264,11 @@ impl InProcess {
         &'static self,
         document: &InForce,
         request: &PlaceRequest<'_>,
-    ) -> Result<Option<u32>, Unplaced> {
+    ) -> Result<(Option<u32>, Option<u16>), Unplaced> {
         let maker = Made::new(self, request, &[]);
-        let found = self.taker_by(document, &maker);
-        found.map_err(Unplaced::Refused)
+        let found = self.taker_by(document, &maker).map_err(Unplaced::Refused)?;
+        let held = maker.hashes.get().and_then(PromptHashes::held_blocks);
+        Ok((found, held))
     }
 
     /// [`Self::taker_of`] for a call that holds its request's maker: the
@@ -264,5 +285,72 @@ impl InProcess {
             let engine = document.spec.engine();
             Ok(engine.binding_position_of(&facts, facts.phase))
         })
+    }
+}
+
+/// [`placed_under`] for a request whose binding the lookup of its name
+/// found by the request's estimated uncached tokens
+/// ([`InProcess::taker_of`]): `held` is the count that lookup took. The
+/// placing reads `own`, which may be the document held for the name, and
+/// would estimate the request a second time: later, and by that
+/// document's own depth of hashes. Two estimates could find two bindings.
+///
+/// So the call's one value of the prompt's hashes is made here, as the
+/// estimate itself makes it under `own` ([`Made::estimated`]), and keeps
+/// `held`. Every statement of the call then reads that count and asks no
+/// list ([`Made::held_blocks`]): the facts stated with no request made,
+/// the making, a later ask, a ticket's issue and a pair's guard.
+///
+/// A pair is asked its decision over its two lists, as [`placed_under`]
+/// asks every pair, and an encode request over its three
+/// ([`encode::three_in`]). A single request is asked its decision over its
+/// one list ([`single`]), whatever `own` asks a single request first. That
+/// word is of the places a pick, a draw or a key's word decides ahead of a
+/// request's making, and it is the document's, of its single places alone:
+/// a document of pairs says it of none. No such ask answers this request.
+/// No one binding takes its model's every request, so its model names no
+/// place, and each of those asks hands such a request on to its decision.
+///
+/// A document that names a target source reads a named worker first:
+/// [`placed_under`] answers under it, and the validator takes no such
+/// source beside a match by a fact. A request over no list is
+/// [`placed_under`]'s too: no estimate is taken of it.
+///
+/// Under a document that states a tenant's highest band the call goes on
+/// with the request's copy in its cut band, as [`placed_under`]'s does
+/// (`Loaded::cut_copy`): this road hands a request over its lists to
+/// its decision by itself. The copy keeps `held`.
+///
+/// Out of line and cold: a request that names no profile, and one whose
+/// binding no estimate found, run none of it.
+///
+/// [`single`]: fn@single
+#[cold]
+#[inline(never)]
+fn placed_by_count<'a>(
+    own: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    held: u16,
+) -> Result<Placement<'a>, Unplaced> {
+    if own.cuts_bands() && !request.band_cut {
+        return placed_by_count(own, &own.cut_copy(request, true), held);
+    }
+    let spec = &own.document.spec;
+    let listed = !matches!(request.lists, WorkerLists::None);
+    if !listed || spec.names_target() {
+        return placed_under(own, request);
+    }
+    let mut call = Call::default();
+    let kept = own.caught(|| {
+        let maker = Made::asked(own, request, &call);
+        maker.hashes_of_call(spec, false).keep_held_blocks(held);
+        Ok(())
+    });
+    kept.map_err(Unplaced::Refused)?;
+    match request.lists {
+        WorkerLists::Single(list) => single(own, request, Some(list), &mut call),
+        WorkerLists::Pair(ref lists) => pair::place(own, request, lists, &mut call),
+        WorkerLists::Encode(ref lists) => encode::three_in(own, request, lists, &mut call),
+        WorkerLists::None => placed_under(own, request),
     }
 }

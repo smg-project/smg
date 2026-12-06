@@ -53,7 +53,7 @@ pub use explain::{
     DecisionNames, DecisionRecord,
 };
 #[cfg(feature = "in-process")]
-pub use framework::admission::{AdmissionCount, AdmissionLineUse, AdmissionResult};
+pub use framework::admission::{AdmissionCount, AdmissionLoadLimitUse, AdmissionResult};
 pub use framework::{
     encode_classes::{hands_to, EncodeClasses, EncodeMember},
     pair_classes::PartnerClasses,
@@ -61,7 +61,6 @@ pub use framework::{
     EncoderFacts, Engine, Filter, FirstPartners, FirstPartnersError, InTheWay, NotAlone, PairPools,
     PairTable, PairTableError, Picker, Place, Plan, PoolRows, PoolWord, Profile, ScoreFront,
     ScoreSpread, Scorer, Scratch, Shortlist, TieBand, WeightedScorer, DRAW_BOUND, DRAW_FROM,
-    RANK_FROM,
 };
 #[cfg(feature = "in-process")]
 pub use in_process::encode::EncodeLists;
@@ -76,11 +75,9 @@ pub use in_process::overlap::{self, Affinity, CacheIndex, CacheIndexes, PoolAffi
 #[cfg(feature = "in-process")]
 pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
 #[cfg(feature = "in-process")]
-pub use in_process::place::Declined;
+pub use in_process::place::Asked;
 #[cfg(feature = "follower")]
 pub use in_process::place::DecodeAsked;
-#[cfg(feature = "in-process")]
-pub use in_process::place::{Asked, GivenUp, Refusal, Turn, Unplaced};
 #[cfg(feature = "in-process")]
 pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
 #[cfg(feature = "in-process")]
@@ -94,6 +91,8 @@ pub use in_process::request_hold::RequestHold;
 #[cfg(feature = "in-process")]
 pub use in_process::start::WorkerData;
 #[cfg(feature = "in-process")]
+pub use in_process::unplaced::{Declined, GivenUp, Refusal, Turn, Unplaced};
+#[cfg(feature = "in-process")]
 pub use in_process::{
     InProcess, LendsLists, SpecHandle, WorkerLists, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
     POLICY_FAULT_KINDS,
@@ -103,7 +102,7 @@ pub use prompt_hashes::{HashSeeds, PromptHashes};
 pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords};
 pub use sticky_sessions::{
     DecodeVerdict, SessionExpiry, SessionPins, SessionRule, SessionSides, SessionTable,
-    SessionVerdict, ABSENT_WORKER_PIN_TTL_MICROS,
+    SessionVerdict,
 };
 pub use view::{
     fingerprint, key_of_session, permille, AffinityFacts, AffinityHolder, AffinityRows, Candidate,

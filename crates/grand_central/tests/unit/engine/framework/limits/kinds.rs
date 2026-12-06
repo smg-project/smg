@@ -14,7 +14,7 @@ const A_MICRO: u32 = 60_000_000;
 /// A limit by `by` in `enforce` that states `requests` and `tokens` for a
 /// minute, and for the kinds what `kinds` states: the output's tokens,
 /// the uncached input's and the cached input's.
-fn by_kind(by: LimitBy, plain: (Option<u32>, Option<u32>), kinds: [Option<u32>; 3]) -> Limit {
+fn by_kind(by: RateLimitBy, plain: (Option<u32>, Option<u32>), kinds: [Option<u32>; 3]) -> Limit {
     let (requests, tokens) = plain;
     let limit = Limit::new(by, requests, tokens, 1.0);
     limit.with_kinds(kinds, 1.0).enforcing(true)
@@ -64,7 +64,7 @@ const fn out_of(amount: LimitAmount, secs: u16) -> NoRoom {
 fn a_decision_charges_the_whole_body_as_uncached_and_no_other_kind() {
     // Thirty tokens of output a minute, a hundred uncached, fifty cached.
     let limits = [by_kind(
-        LimitBy::Admission,
+        RateLimitBy::Admission,
         (None, None),
         [Some(30), Some(100), Some(50)],
     )];
@@ -102,7 +102,7 @@ fn a_decision_charges_the_whole_body_as_uncached_and_no_other_kind() {
 #[test]
 fn a_good_end_corrects_each_kinds_budget_and_tells_its_tokens() {
     let limits = [by_kind(
-        LimitBy::Admission,
+        RateLimitBy::Admission,
         (None, Some(1_000)),
         [Some(300), Some(1_000), Some(500)],
     )];
@@ -123,7 +123,7 @@ fn a_good_end_corrects_each_kinds_budget_and_tells_its_tokens() {
 #[test]
 fn an_end_that_states_its_output_alone_moves_no_input_budget() {
     let limits = [by_kind(
-        LimitBy::Admission,
+        RateLimitBy::Admission,
         (None, Some(1_000)),
         [Some(300), Some(1_000), Some(500)],
     )];
@@ -150,7 +150,7 @@ fn an_end_that_states_its_output_alone_moves_no_input_budget() {
 #[test]
 fn a_cached_count_is_held_to_the_prompts_and_a_give_back_stops_at_full() {
     let limits = [by_kind(
-        LimitBy::Admission,
+        RateLimitBy::Admission,
         (None, None),
         [None, Some(1_000), Some(500)],
     )];
@@ -176,7 +176,7 @@ fn a_cached_count_is_held_to_the_prompts_and_a_give_back_stops_at_full() {
 #[test]
 fn a_budget_in_debt_has_no_room_until_the_refill_has_paid() {
     let limits = [by_kind(
-        LimitBy::Admission,
+        RateLimitBy::Admission,
         (None, None),
         [Some(A_MICRO), None, None],
     )];
@@ -204,7 +204,7 @@ fn a_budget_in_debt_has_no_room_until_the_refill_has_paid() {
 #[test]
 fn a_cached_budget_in_debt_refuses_under_its_own_amount() {
     let limits = [by_kind(
-        LimitBy::Admission,
+        RateLimitBy::Admission,
         (None, None),
         [None, None, Some(A_MICRO)],
     )];
@@ -304,8 +304,8 @@ fn a_slot_by_kind_takes_fifty_six_bytes_and_one_with_no_kind_thirty_two() {
 /// none keeps its two numbers and tells none. A read makes no state.
 #[test]
 fn a_limit_keeps_the_slot_that_its_amounts_ask_for() {
-    let plain = Limit::new(LimitBy::Tenant, Some(1), Some(10), 1.0);
-    let with_none = Limit::new(LimitBy::Tenant, Some(1), None, 1.0).with_kinds([None; 3], 1.0);
+    let plain = Limit::new(RateLimitBy::Tenant, Some(1), Some(10), 1.0);
+    let with_none = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0).with_kinds([None; 3], 1.0);
     for limit in [&plain, &with_none] {
         assert!(!limit.counts_by_kind());
         assert_eq!(limit.read().told, None);
@@ -318,7 +318,7 @@ fn a_limit_keeps_the_slot_that_its_amounts_ask_for() {
         [None, Some(5), None],
         [None, None, Some(5)],
     ] {
-        let limit = Limit::new(LimitBy::Tenant, Some(1), None, 1.0).with_kinds(kinds, 1.0);
+        let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0).with_kinds(kinds, 1.0);
         assert!(limit.counts_by_kind() && limit.counts_tokens(), "{kinds:?}");
         assert_eq!(limit.read().told, Some([0, 0, 0]), "its rows of zero");
         assert!(limit.state.get().is_none(), "a read makes no state");
@@ -336,7 +336,7 @@ fn a_limit_keeps_the_slot_that_its_amounts_ask_for() {
 #[test]
 fn a_limit_by_tenant_corrects_each_tenant_and_tells_every_end() {
     let limits = [by_kind(
-        LimitBy::Tenant,
+        RateLimitBy::Tenant,
         (None, None),
         [Some(300), Some(1_000), Some(500)],
     )];
@@ -384,9 +384,9 @@ fn a_limit_by_tenant_corrects_each_tenant_and_tells_every_end() {
 #[test]
 fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
     let limits = [
-        Limit::new(LimitBy::Admission, None, Some(1_000), 1.0),
+        Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0),
         by_kind(
-            LimitBy::Admission,
+            RateLimitBy::Admission,
             (None, None),
             [None, Some(1_000), Some(1_000)],
         ),
@@ -407,9 +407,9 @@ fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
     };
     assert_eq!(lock.lock().2, [0; KINDS.len()]);
     let by_tenant = [
-        Limit::new(LimitBy::Tenant, None, Some(1_000), 1.0),
+        Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0),
         by_kind(
-            LimitBy::Admission,
+            RateLimitBy::Admission,
             (None, None),
             [None, Some(1_000), Some(1_000)],
         ),
@@ -422,7 +422,7 @@ fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
     };
     assert_eq!(table.shard(7).0.lock().told, [0; KINDS.len()]);
 
-    let plain = [Limit::new(LimitBy::Admission, None, Some(1_000), 1.0)];
+    let plain = [Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0)];
     let word = charged(&plain, NOBODY, 100, MINUTE);
     let no_clock = || -> u64 { panic!("an end that moves nothing reads no clock") };
     let counts = EndCounts {
@@ -439,7 +439,7 @@ fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
 /// those of the amounts it states.
 #[test]
 fn a_limit_by_kind_that_does_not_enforce_counts_what_it_would_refuse_by_kind() {
-    let limit = Limit::new(LimitBy::Admission, Some(9), None, 1.0);
+    let limit = Limit::new(RateLimitBy::Admission, Some(9), None, 1.0);
     let limit = limit.with_kinds([None, Some(100), None], 1.0);
     assert_eq!(limit.charge(NOBODY, 60, MINUTE), Answer::Passed);
     assert_eq!(limit.charge(NOBODY, 60, MINUTE), Answer::WouldRefuse);
@@ -465,7 +465,7 @@ fn a_limit_by_kind_that_does_not_enforce_counts_what_it_would_refuse_by_kind() {
 /// what was counted.
 #[test]
 fn a_limit_that_changes_its_slot_starts_full_and_one_that_keeps_it_goes_on() {
-    let plain = || Limit::new(LimitBy::Admission, Some(2), None, 1.0);
+    let plain = || Limit::new(RateLimitBy::Admission, Some(2), None, 1.0);
     // The requests the limit would refuse, as its series tell them.
     let counted = |limit: &Limit| limit.read().would_refuse[0];
     let standing = plain();
@@ -492,7 +492,7 @@ fn a_limit_that_changes_its_slot_starts_full_and_one_that_keeps_it_goes_on() {
 #[test]
 fn a_word_made_again_takes_and_gives_nothing_back_where_a_tenant_passed_uncounted() {
     let limits = [by_kind(
-        LimitBy::Tenant,
+        RateLimitBy::Tenant,
         (None, None),
         [Some(300), Some(1_000), Some(500)],
     )];
@@ -525,7 +525,7 @@ fn a_word_made_again_takes_and_gives_nothing_back_where_a_tenant_passed_uncounte
 #[test]
 fn a_word_that_takes_alone_takes_each_kinds_part_and_gives_none_back() {
     let limits = [by_kind(
-        LimitBy::Admission,
+        RateLimitBy::Admission,
         (None, Some(1_000)),
         [Some(300), Some(1_000), Some(500)],
     )];
@@ -551,7 +551,7 @@ fn a_word_that_takes_alone_takes_each_kinds_part_and_gives_none_back() {
 #[test]
 fn the_tokens_told_sum_over_every_lock_at_many_threads() {
     let limits = [by_kind(
-        LimitBy::Tenant,
+        RateLimitBy::Tenant,
         (None, None),
         [Some(u32::MAX), None, None],
     )];

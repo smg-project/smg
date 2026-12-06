@@ -1,10 +1,10 @@
-//! The cases of a send's end on a controller's line. A line counts a
-//! request from its send on, and lets it go where the lease it was sent
-//! under ends: at its gateway's `Completed` frame, or at a release that
-//! finds the lease dispatched. Each case files its leases as a deciding
-//! thread does ([`filed`]), tells their words through the file, and reads
-//! the line behind the engine's upkeep ([`swept`]): an end restates
-//! nothing by itself.
+//! The cases of a send's end on a controller's load limit. A load limit
+//! counts a request from its send on, and lets it go where the lease it was
+//! sent under ends: at its gateway's `Completed` frame, or at a release
+//! that finds the lease dispatched. Each case files its leases as a
+//! deciding thread does ([`filed`]), tells their words through the file,
+//! and reads the load limit behind the engine's upkeep ([`swept`]): an end
+//! restates nothing by itself.
 
 use super::*;
 use crate::service::controller::hello_pages::{
@@ -25,18 +25,19 @@ fn in_flight(bed: &Bed, hand: &Hand, id: u8) -> Lease {
     lease
 }
 
-/// What the line reads behind the engine's upkeep, which a controller's
+/// What the load limit reads behind the engine's upkeep, which a controller's
 /// tick runs: it restates each worker's part.
 fn swept(store: &MemoryStore) -> (Vec<f64>, usize) {
     store.with_snapshot(|world| world.applied().sweep(Instant::now()));
     booked_on(store)
 }
 
-/// A send leaves a controller's line at its lease's end. The line counts
-/// the request from its `Dispatched` frame. Its `Completed` frame restates
-/// nothing, and the upkeep behind it reads the line less that send.
+/// A send leaves a controller's load limit at its lease's end. The load
+/// limit counts the request from its `Dispatched` frame. Its `Completed`
+/// frame restates nothing, and the upkeep behind it reads the load limit
+/// less that send.
 #[test]
-fn a_send_leaves_the_line_at_its_leases_end() {
+fn a_send_leaves_the_load_limit_at_its_leases_end() {
     let bed = holding();
     let store = &bed.0;
     let hand = open(store, GATEWAY);
@@ -49,7 +50,7 @@ fn a_send_leaves_the_line_at_its_leases_end() {
 }
 
 /// A held request passes at the end of the request ahead, with no report
-/// between. Two requests fill the line and are sent. A third takes a
+/// between. Two requests fill the load limit and are sent. A third takes a
 /// ticket, which waits on behind an upkeep. The first lease's `Completed`
 /// frame and one upkeep later, the same ticket is answered a pick.
 #[test]
@@ -155,10 +156,43 @@ fn a_release_behind_a_dispatch_that_named_no_target_ends_no_send() {
     assert_eq!(swept(store), (vec![1.0], 0), "no send ended with them");
 }
 
+/// Neither does a completion end a send behind such a dispatch. The
+/// file lends that end with the lease's own target, and the lease stands
+/// dispatched: its teller answers the rule that no count took the send
+/// of the request. So the send another request holds on its worker
+/// stays.
+#[test]
+fn an_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let (first, second) = (in_flight(&bed, &hand, 1), in_flight(&bed, &hand, 2));
+    lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
+    assert_eq!(swept(store), (vec![1.0], 0), "the second request's send");
+
+    // One request on each worker is sent under an index its pick holds no
+    // target at, and then ends: on the worker that holds the second
+    // request's send too.
+    let mut stood = Vec::new();
+    for id in 3..=4 {
+        let unnamed = filed(&bed, id, 1).expect("the store files the lease");
+        let unnamed = unnamed.expect("a pick");
+        let mut frame = a_dispatched(unnamed.id.0);
+        frame.target_index = 7;
+        lifecycle::dispatched(store, &hand, &frame, Instant::now()).expect("the frame reads");
+        assert_eq!(swept(store), (vec![1.0], 0), "no count took its send");
+        let frame = a_completed(unnamed.id.0, unnamed.booked);
+        completed(store, &hand, &frame).expect("the frame reads");
+        stood.push(unnamed.booked);
+    }
+    assert!(stood.contains(&second.booked), "{stood:?}");
+    assert_eq!(swept(store), (vec![1.0], 0), "no send ended with them");
+}
+
 /// A gateway that says `Hello` again lists the leases it holds. A lease
 /// on file that stands dispatched and that its pages do not list is
 /// released by the controller: its gateway holds the request no more, and
-/// its send leaves the line with it. The send of a lease the pages list
+/// its send leaves the load limit with it. The send of a lease the pages list
 /// stays.
 #[test]
 fn a_hello_that_lists_no_such_lease_ends_its_send() {
@@ -173,7 +207,7 @@ fn a_hello_that_lists_no_such_lease_ends_its_send() {
         .page(&page(vec![listed], true))
         .expect("the page reads");
 
-    release_unlisted(store, &hand, &pages);
+    release_unlisted(store, &hand, &pages, || false);
     let state = |lease: &Lease| {
         let record = MemoryStore::get(store, GATEWAY, lease.id);
         record.map(|record| record.state)
@@ -185,10 +219,10 @@ fn a_hello_that_lists_no_such_lease_ends_its_send() {
 
 /// A frame under a gateway's own id names no lease on file: the gateway
 /// placed that request itself, and told its controller no send of it. A
-/// `Completed` or a `Released` under such an id moves no line, though the
+/// `Completed` or a `Released` under such an id moves no load limit, though the
 /// id reads as a filed lease's beside its own bit.
 #[test]
-fn an_end_under_a_gateways_own_id_moves_no_line() {
+fn an_end_under_a_gateways_own_id_moves_no_load_limit() {
     let bed = holding();
     let store = &bed.0;
     let hand = open(store, GATEWAY);

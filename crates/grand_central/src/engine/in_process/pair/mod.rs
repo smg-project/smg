@@ -156,9 +156,8 @@ use super::{
     admitted,
     document::PairBeside,
     hold::{self, Step},
-    overlap,
-    place::Made,
-    signals, single, InProcess, Loaded, PoolMembers,
+    made::Made,
+    overlap, signals, single, InProcess, Loaded, PoolMembers,
 };
 // What a decision's room holds ahead of its decision is the engine's own
 // value: a pair's decision is written into a room that its caller lends
@@ -848,6 +847,10 @@ impl<'a> PairLists<'a> {
     /// The call writes the widest budget into the facts of a request that
     /// states none: a decision in process is unbounded
     /// ([`Request::facts`]), and a stage reads the number as the time left.
+    ///
+    /// Under a document that states a tenant's highest band (`tenants`)
+    /// the call cuts the band in the request's facts to it, ahead of the
+    /// admission's judge. A first decision whose band it lowers is counted.
     pub fn decide(
         &self,
         engine: &InProcess,
@@ -858,6 +861,9 @@ impl<'a> PairLists<'a> {
     ) -> Decision {
         let document = engine.in_force();
         let engine = engine.under(&document);
+        if engine.cuts_bands() {
+            engine.cut_made(request, held.is_none());
+        }
         let sides = (
             engine.members_of(self.prefill),
             engine.members_of(self.decode),
@@ -2329,7 +2335,7 @@ fn issue_decode_caught(
 /// document one of whose admissions keeps a booking every lease comes
 /// here. The issue behind that document's own lease is told as ever, and
 /// where it issues a side its stages hear of, the pair's booking ends on
-/// the decodes' lines ([`hold::decode_taken`]): a count of sends took
+/// the decodes' load limits ([`hold::decode_taken`]): a count of sends took
 /// the decode at that issue. A side its sessions rule keeps from the
 /// profile books on to its send ([`hold::decode_kept`]). Under a document
 /// that states a limit of tokens the call says too that it issued the
@@ -2476,7 +2482,7 @@ pub(super) fn unanswered() -> DecideOutcome {
 /// admission on pays too. No call says here that it decides again, so
 /// each first decision is judged ([`admitted::pair_unleased`]). The judge
 /// counts for an admission that keeps no booking. A pair whose admission
-/// keeps one under `log-only` is counted against the room that the kept
+/// keeps one under `count-only` is counted against the room that the kept
 /// bookings leave, and its own part ends there: no lease is issued here
 /// whose word would end it. A request whose admission holds requests is
 /// the hold's, at the entries that ask it ([`decided_holding`]). `wires`

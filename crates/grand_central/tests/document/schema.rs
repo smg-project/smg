@@ -262,6 +262,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "plugins",
         "profiles",
         "admissions",
+        "tenants",
         "plans",
         "bindings",
         "explain",
@@ -299,10 +300,11 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "CanarySpec",
         "NamedPlugin",
         "Admission",
-        "AdmissionLine",
-        "AdmissionLimit",
-        "LimitBy",
+        "AdmissionLoadLimit",
+        "AdmissionRateLimit",
+        "RateLimitBy",
         "BindingAdmission",
+        "TenantSpec",
     ] {
         assert!(defs.contains_key(name), "{name} missing from $defs");
     }
@@ -416,30 +418,47 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         admissions["propertyNames"]["pattern"],
         "^[a-z][a-z0-9_]{0,62}$"
     );
-    // The ranges of an admission's fields, of a line's and of a limit's. No
-    // field of an admission is required where it is read: the validator
-    // refuses one with a line that states no longest wait, no cap or no
-    // retry range, and a limit that states no amount.
+    // The ids of `tenants`: 1,024 at the most beside the key `"*"`, each
+    // of one character or more. An entry's one field is a band, and it is
+    // not required.
+    let tenants = &root["properties"]["tenants"];
+    assert_eq!(tenants["maxProperties"], 1_025);
+    assert_eq!(tenants["propertyNames"]["minLength"], 1);
+    assert_eq!(defs["TenantSpec"].get("required"), None);
+    assert_eq!(field("TenantSpec", "max_priority")["format"], "int32");
+    // The ranges of an admission's fields, of a load limit's and of a rate
+    // limit's. No field of an admission is required where it is read: the
+    // validator refuses one with a load limit that states no longest wait,
+    // no cap or no retry range, and a rate limit that states no amount.
     assert_eq!(defs["Admission"].get("required"), None);
-    assert_eq!(defs["AdmissionLimit"].get("required"), None);
-    assert_eq!(field("Admission", "lines")["maxItems"], 4);
-    assert_eq!(field("Admission", "limits")["maxItems"], 4);
-    assert_eq!(field("AdmissionLimit", "requests_per_minute")["minimum"], 1);
-    assert_eq!(field("AdmissionLimit", "tokens_per_minute")["minimum"], 1);
+    assert_eq!(defs["AdmissionRateLimit"].get("required"), None);
+    assert_eq!(field("Admission", "load_limits")["maxItems"], 4);
+    assert_eq!(field("Admission", "rate_limits")["maxItems"], 4);
+    assert_eq!(
+        field("AdmissionRateLimit", "requests_per_minute")["minimum"],
+        1
+    );
+    assert_eq!(
+        field("AdmissionRateLimit", "tokens_per_minute")["minimum"],
+        1
+    );
     for kind in ["uncached", "cached", "output"] {
         let word = format!("{kind}_tokens_per_minute");
-        assert_eq!(field("AdmissionLimit", &word)["minimum"], 1, "{word}");
+        assert_eq!(field("AdmissionRateLimit", &word)["minimum"], 1, "{word}");
     }
     assert_eq!(field("Admission", "queue_timeout_ms")["minimum"], 1);
     assert_eq!(field("Admission", "queue_timeout_ms")["maximum"], 3_599_999);
     assert_eq!(field("Admission", "queue_size")["minimum"], 1);
     assert_eq!(field("Admission", "share")["exclusiveMinimum"], 0);
     assert_eq!(field("Admission", "share")["maximum"], 1);
-    assert_eq!(field("AdmissionLine", "used")["minProperties"], 1);
-    assert_eq!(field("AdmissionLine", "headroom")["minimum"], 0);
-    assert_eq!(field("AdmissionLine", "headroom")["exclusiveMaximum"], 1);
-    assert_eq!(field("AdmissionLine", "reopen")["exclusiveMinimum"], 0);
-    assert_eq!(field("AdmissionLine", "reopen")["maximum"], 1);
+    assert_eq!(field("AdmissionLoadLimit", "used")["minProperties"], 1);
+    assert_eq!(field("AdmissionLoadLimit", "headroom")["minimum"], 0);
+    assert_eq!(
+        field("AdmissionLoadLimit", "headroom")["exclusiveMaximum"],
+        1
+    );
+    assert_eq!(field("AdmissionLoadLimit", "reopen")["exclusiveMinimum"], 0);
+    assert_eq!(field("AdmissionLoadLimit", "reopen")["maximum"], 1);
     // A binding names an admission, or writes the block v1 reserved.
     let forms = defs["BindingAdmission"]["anyOf"].as_array();
     let forms = forms.expect("the two forms");

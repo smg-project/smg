@@ -688,7 +688,9 @@ fn a_requests_profile_is_read_by_the_header_its_host_names() {
 /// alone, a single request needs the ring and a pair's two phases need
 /// none: a ring that another phase's profile alone needs is not read for
 /// them. A request of several phases needs it where one of them does. The
-/// word is the document's in force, and turns where one is applied.
+/// word is the document's in force. An engine says it as the document it
+/// was made with says it, and it turns each way where one is applied. A
+/// refused apply leaves the word.
 #[test]
 fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
     use crate::engine::view::Phase;
@@ -705,17 +707,32 @@ fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
 
     // A ring picker under the single phase alone, ahead of a plain
     // binding of every phase.
-    let mut ringed = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
-    let mut rest = plain();
-    ringed.profiles.append(&mut rest.profiles);
-    ringed.bindings[0].matcher.phase = vec![Phase::Single];
-    ringed.bindings.append(&mut rest.bindings);
-    let applied = engine.apply(checked(ringed, 2));
+    let ringed = || {
+        let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+        let mut rest = plain();
+        document.profiles.append(&mut rest.profiles);
+        document.bindings[0].matcher.phase = vec![Phase::Single];
+        document.bindings.append(&mut rest.bindings);
+        document
+    };
+    let applied = engine.apply(checked(ringed(), 2));
     applied.expect("a number above the standing one");
     assert!(engine.needs_ring(&single), "the single phase's picker");
     assert!(!engine.needs_ring(&pair), "another phase's ring");
     assert!(engine.needs_ring(&[Phase::Prefill, Phase::Single]));
     assert!(!engine.needs_ring(&[]), "no phase");
+
+    // The word turns back where a document with no ring picker is put in
+    // force, and a refused apply leaves it.
+    let applied = engine.apply(checked(plain(), 3));
+    applied.expect("a number above the standing one");
+    assert!(!engine.needs_ring(&single), "no ring picker again");
+    let refused = engine.apply(checked(ringed(), 3));
+    assert!(refused.is_err(), "a number not above the standing one");
+    assert!(!engine.needs_ring(&single), "what stood");
+    let made = InProcess::new(checked(ringed(), 1));
+    assert!(made.needs_ring(&single), "made under the word");
+    assert!(!made.needs_ring(&pair), "another phase's ring");
 }
 
 /// A word of a lease issued under a document that was replaced since is

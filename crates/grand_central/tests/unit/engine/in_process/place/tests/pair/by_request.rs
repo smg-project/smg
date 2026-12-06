@@ -2,9 +2,9 @@
 //! fact of the request. The call makes the request, and the binding the
 //! request takes decides the pair's first decision and names its kept
 //! record. A decode decided again on the placement finds the binding of
-//! the request it is handed, and reads that binding's sessions rule. Where
-//! that call reads another key than the first call read, the request's
-//! count follows the key.
+//! the request it is handed, and reads that binding's sessions rule and
+//! its routing key. Where that call reads another key than the first call
+//! read, the request's count follows the key.
 
 use smg_worker::identity::basic::WorkerLoadGuard;
 
@@ -848,4 +848,170 @@ fn a_spec_put_in_force_between_a_pairs_two_calls_moves_the_count_with_the_key() 
     assert!(moved.is_some() && guard.counts(&lists.decodes[1]));
     let counted = [&lists.decodes[0], &lists.decodes[1]].map(counts);
     assert_eq!(counted, [(1, 0), (1, 1)]);
+}
+
+/// [`sized_pairs`] with a routing key on each binding, read by the headers
+/// `x-talk` and `x-chat`, in a host that keys a request by its own
+/// binding. A long prompt's key is the value of `x-talk`. Every other
+/// request's is the value of `x-chat`, else the request's own id. With a
+/// `rule`, the short prompts' binding states it beside its key: a sessions
+/// rule that names no header pins the binding's key.
+fn keyed_pairs(rule: Option<&str>) -> &'static InProcess {
+    let mut document = sized_pairs();
+    document.view.headers = vec!["x-talk".to_owned(), "x-chat".to_owned()];
+    let blocks = [
+        r#"{"sources":[{"header":"x-talk"}]}"#,
+        r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#,
+    ];
+    for (binding, block) in document.bindings.iter_mut().zip(blocks) {
+        let block = serde_json::from_str(block).expect("a routing key");
+        binding.routing_key = Some(block);
+    }
+    if let Some(rule) = rule {
+        let rule = serde_json::from_str(rule).expect("a sessions rule");
+        document.bindings[1].sessions = Some(rule);
+    }
+    let catalog = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(spec.expect("the document validates")))
+}
+
+/// A value under each binding's header, and one under each header alone.
+const BOTH: [(&str, &str); 2] = [("x-talk", "t-1"), ("x-chat", "c-1")];
+const TALK_ALONE: [(&str, &str); 1] = [("x-talk", "t-1")];
+const CHAT_ALONE: [(&str, &str); 1] = [("x-chat", "c-1")];
+
+/// A pair's routing key is read off the sources of the binding that takes
+/// its request, at each of its two calls. The first decision names the key
+/// its own binding's sources read, in their order. The other binding's
+/// header is no key of the request, and a short prompt with no `x-chat` is
+/// keyed by its own id. A decode decided again reads by the binding its
+/// own call's request takes. A call that states the request as the first
+/// call did reads the same key, and names none. A call that states a
+/// prompt of the other binding names that binding's key, where the first
+/// call read another or none.
+#[test]
+fn a_pairs_two_calls_read_the_routing_key_of_the_binding_each_request_takes() {
+    // The request's id and its headers, the prompt each call states, the
+    // key and the binding of the first call, and the key the decode call
+    // names.
+    type Case = (
+        &'static str,
+        &'static dyn HeaderRead,
+        [&'static [u32]; 2],
+        Option<&'static str>,
+        u32,
+        Option<&'static str>,
+    );
+    let engine = keyed_pairs(None);
+    let lists = Lists::of(1, 2);
+    let classes = lists.every();
+    let stated = |tokens: &'static [u32], headers: &'static dyn HeaderRead, id: &'static str| {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        request.headers = headers;
+        request.request_id = Some(id);
+        request.decode_again = true;
+        request
+    };
+    let cases: [Case; 7] = [
+        ("long", &BOTH, [LONG, LONG], Some("t-1"), 0, None),
+        ("short", &BOTH, [SHORT, SHORT], Some("c-1"), 1, None),
+        ("plain", &CHAT_ALONE, [LONG, LONG], None, 0, None),
+        (
+            "own-id",
+            &TALK_ALONE,
+            [SHORT, SHORT],
+            Some("own-id"),
+            1,
+            None,
+        ),
+        ("cut", &BOTH, [LONG, SHORT], Some("t-1"), 0, Some("c-1")),
+        ("grown", &BOTH, [SHORT, LONG], Some("c-1"), 1, Some("t-1")),
+        (
+            "keyed-late",
+            &CHAT_ALONE,
+            [LONG, SHORT],
+            None,
+            0,
+            Some("c-1"),
+        ),
+    ];
+    for (id, headers, [first, again], key, binding, later) in cases {
+        let asked = stated(first, headers, id);
+        let mut placement = engine.place(&asked).expect("a placement");
+        assert_eq!(placement.routing_key, key, "{id}");
+        let record = engine.explained(id.as_bytes());
+        let record = record.expect("the decision is kept");
+        assert_eq!(record.binding, Some(binding), "{id}");
+        placement.sent(Side::Prefill);
+        let keyed = placement.decode_again_keyed(&stated(again, headers, id));
+        assert_eq!(keyed, Ok(later), "{id}");
+    }
+}
+
+/// A sessions rule pins the key a pair's binding reads by its routing key,
+/// at each of the pair's two calls. Here the short prompts' binding states
+/// a rule that names no header beside its key, and the long prompts'
+/// binding states none. A session's first short request is sent on both
+/// sides, and pins its key there. Its second one asks its decode again
+/// behind the prefill's send, when the other decode holds the fewest
+/// requests: the key's pin answers the call, and the decode stays. A short
+/// request that carries the session's value under the long prompts' header
+/// alone is no request of the session, and neither is a long request of
+/// the session's headers. The decode call of each takes the decode that
+/// holds the fewest requests.
+#[test]
+fn a_rule_pins_a_pairs_routing_key_at_both_of_its_calls() {
+    const MISNAMED: [(&str, &str); 1] = [("x-talk", "c-1")];
+    // What the request is, its prompt and its headers, and the pair it
+    // stands on behind its decode call.
+    type Case = (
+        &'static str,
+        &'static [u32],
+        &'static dyn HeaderRead,
+        (usize, usize),
+    );
+    // The rule states no cap: the session's first request is not ended.
+    let engine = keyed_pairs(Some(r#"{"inflight_cap":65535}"#));
+    let lists = Lists::of(1, 2);
+    let classes = lists.every();
+    let sized = |tokens: &'static [u32], headers: &'static dyn HeaderRead, again: bool| {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        request.headers = headers;
+        request.decode_again = again;
+        request
+    };
+    let (named, other) = (&lists.decodes[0], &lists.decodes[1]);
+    // The session's first request: the second decode holds a request, so
+    // the first is picked, and each side's send pins the key.
+    other.increment_load();
+    let first = engine.place(&sized(SHORT, &BOTH, false));
+    let mut first = first.expect("a placement");
+    assert_eq!(lists.places(&first), (0, 0));
+    first.sent(Side::Prefill);
+    first.sent(Side::Decode);
+    other.decrement_load();
+    let cases: [Case; 3] = [
+        ("the session's", SHORT, &BOTH, (0, 0)),
+        ("under the other header", SHORT, &MISNAMED, (0, 1)),
+        ("a long prompt's", LONG, &BOTH, (0, 1)),
+    ];
+    for (what, tokens, headers, later) in cases {
+        let request = sized(tokens, headers, true);
+        // At the first call the second decode holds a request. Behind the
+        // prefill's send the two change places.
+        other.increment_load();
+        let mut placement = engine.place(&request).expect("a placement");
+        assert_eq!(lists.places(&placement), (0, 0), "{what}");
+        placement.sent(Side::Prefill);
+        other.decrement_load();
+        named.increment_load();
+        assert_eq!(placement.decode_again(&request), Ok(()), "{what}");
+        assert_eq!(lists.places(&placement), later, "{what}");
+        named.decrement_load();
+    }
 }

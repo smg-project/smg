@@ -46,7 +46,7 @@ A hold queues low-priority requests while the workers are too busy.
 It applies only to a request whose priority band the admission holds, and by default those are the bands below 0.
 A request that states no priority is in band 0, so by default it is never held.
 A held request waits for its turn, then goes on to step 4 like any other.
-The hold acts only when the admission is on and its mode is `enforce`; in `log-only` mode it only counts.
+The hold acts only when the admission is on and its mode is `enforce`; in `count-only` mode it only counts.
 
 A gateway holds requests only with its priority scheduler (`--priority-scheduler-enabled`) off, and with it on the gateway refuses `enforce`.
 Under a standalone service the service keeps the queue: the request waits at its gateway, and the gateway asks the service again at the request's turn.
@@ -119,8 +119,8 @@ The docs and the metrics call a refusal a *shed*.
 A refusal names its reason and, as a rule, the stage or check that stopped the decision.
 The gateway's answers:
 
-- A request no worker can take answers 503 `no_available_workers`, or the overload refusal's 503.
-- A full hold answers 429 `policy_hold_full`, and a wait that ran out answers 429 `policy_hold_timeout`.
+- A request no worker can take answers 503 `no_available_workers`, or the overload refusal's 503 `worker_overload_protection_shed`.
+- A full hold answers 429 `policy_hold_full`, as does a band at its own cap under `bands`, and a wait that ran out answers 429 `policy_hold_timeout`.
   Both carry `Retry-After`.
 - A request over a rate limit answers 429 `policy_rate_limit_exceeded`, with `Retry-After`.
   A request that asks more than a whole budget gets no `Retry-After`: no retry helps it.
@@ -136,7 +136,7 @@ Some names a refusal can carry:
 | `binding-labels` | No worker carries the labels the binding asks for. |
 | `target-worker` | The request named a worker by number, and that worker cannot take it. |
 | `profile-override` | The request named a profile that its binding cannot take. |
-| `admission` | The admission's hold is full. |
+| `admission` | The admission's hold is full, or the request's band is at its own cap under `bands`. |
 | `admission-limit` | The request is over a rate limit. |
 
 When the profile itself removes every worker, the refusal as a rule names the filter that removed the last one.
@@ -184,8 +184,8 @@ A request in a band that an enforced hold covers waits on a ticket instead: the 
 | turn | The moment a held request may go on to its profile. |
 | priority band | A request's priority: 200, 100, 0 or -100; 0 when the request states none. |
 | admission | A named block of the spec that holds rate limits, a hold, or both. |
-| `lines` | An admission's pressure checks: each compares the summed load of one pool of workers with a capacity. |
-| `limits` | An admission's rate limits: budgets of requests or tokens a minute. |
+| `load_limits` | An admission's load limits: each compares the summed load of one pool of workers with its ceiling, the pool's capacity less its headroom. |
+| `rate_limits` | An admission's rate limits: budgets of requests or tokens a minute. |
 | overload veto | The check that keeps an overloaded worker out of the filters' result. |
 | fallback | Running the filters again with the overload check, then the liveness check, ignored. |
 | decision record | What Grand Central kept of one decision, read at `/policy/explain/{id}`. |

@@ -781,7 +781,7 @@ impl Placement<'_> {
     /// `owes` is asked where the answer carries no lease, and of no answer
     /// that is leased: the encoders of the placement, for the worker and
     /// the rank of the target taken. Under a document whose counts of sends
-    /// take a lease's word, alone or with an admission's lines
+    /// take a lease's word, alone or with an admission's load limits
     /// ([`Engine::owes_sends_unadmitted`](crate::engine::Engine::owes_sends_unadmitted)),
     /// the call answers the send the placement owes ([`Encoders::owing`]):
     /// the door, that rank and what the call states of the send
@@ -1241,7 +1241,7 @@ impl Placement<'_> {
     ///   decision's decode stands chosen as before the call, and the
     ///   caller may also ask again, stating what it tried. Under an
     ///   admission that keeps a booking, the part the pair booked on the
-    ///   decodes' lines stands there again, as before the call.
+    ///   decodes' load limits stands there again, as before the call.
     /// - [`Unplaced::Refused`] with [`DecisionRefused::Decode`]: the call
     ///   came out of turn, and no decision was made. The guard refuses by
     ///   name, in this order ([`DecisionGuard::decide_decode`]). A single

@@ -965,7 +965,7 @@ fn a_profile_found_ahead_is_the_one_a_decisions_lookup_finds() {
 
 /// `document`, of two bindings, with each thing a binding asks of a
 /// request beside its match, on either binding: a shadow, a canary, a
-/// label, and an admission that is on, of a line and of a limit.
+/// label, and an admission that is on, of a load limit and of a rate limit.
 #[cfg(feature = "in-process")]
 fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
     let mut turned = Vec::new();
@@ -986,18 +986,21 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
         labelled.view.labels = vec!["tier=gold".to_owned()];
         labelled.bindings[at].matcher.labels = vec!["tier=gold".to_owned()];
         turned.push((format!("a label on binding {at}"), labelled));
-        let line = serde_json::json!({
+        let load_limit = serde_json::json!({
             "enabled": true,
-            "lines": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
+            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
             "queue_timeout_ms": 1000,
             "queue_size": 8,
             "retry_after_s": { "min": 1, "max": 2 },
         });
         let limit = serde_json::json!({
             "enabled": true,
-            "limits": [{ "by": "admission", "requests_per_minute": 3 }],
+            "rate_limits": [{ "by": "admission", "requests_per_minute": 3 }],
         });
-        for (what, written) in [("an admission's line", line), ("a limit", limit)] {
+        for (what, written) in [
+            ("an admission's load limit", load_limit),
+            ("a limit", limit),
+        ] {
             let mut admitted = document.clone();
             let admission = serde_json::from_value(written);
             let admission = admission.expect("a well-formed admission");

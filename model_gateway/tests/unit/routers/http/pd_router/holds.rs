@@ -45,7 +45,7 @@ fn ahead_of(router: &PDRouter) -> Placed {
         PlacementInputs::default(),
         placement::Stated::nothing,
     )
-    .expect("the line has room")
+    .expect("the load limit has room")
 }
 
 /// One count on `router`, for a tenant that states no band.
@@ -122,7 +122,7 @@ async fn pair_ahead_of(router: &PDRouter) -> (PdPair, PdLoadGuards) {
         placement::Stated::nothing,
         || None,
     );
-    selecting.await.expect("the line has room")
+    selecting.await.expect("the load limit has room")
 }
 
 /// One generate request on `router`, for a tenant that states no band.

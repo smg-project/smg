@@ -7,9 +7,13 @@
 //!
 //! The engine makes its own request of these and decides it in the placing
 //! call ([`InProcess::place`]). The making stands with that call, since it
-//! reads the lists the deciders keep. What the call reads of a request
-//! beyond its public names is open to the engine's modules beside this
-//! one, and the placing call alone reads it.
+//! reads the lists the deciders keep. Two reads that need no request made
+//! stand here: the facts a binding's match reads ([`matched_of`]) and the
+//! test of a plain request ([`plain_of`]).
+//!
+//! What the engine reads of a request beyond its public names is open to
+//! its modules beside this one. The placing call reads it, and so does the
+//! request the call makes ([`super::made`]).
 //!
 //! [`InProcess::place`]: super::InProcess::place
 
@@ -28,11 +32,11 @@ use crate::{
     },
     engine::{
         decision::LimitAmount,
-        decision_engine::{TextKey, TokenKey},
+        decision_engine::{Plain, TextKey, TokenKey},
         demands::Demands,
         framework::EncodeItems,
-        prompt_hashes::HashSeeds,
-        view::{Header, MediaCounts, Phase, WorkerId},
+        prompt_hashes::{prompt_bytes_of, prompt_tokens_of, HashSeeds},
+        view::{Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId},
     },
     policies::consistent_hashing::LentRing,
 };
@@ -393,7 +397,7 @@ pub struct PlaceRequest<'a> {
     /// to the prefills of a rule that takes no decode, the call answers
     /// the rule's own shed.
     ///
-    /// [`Unplaced::PrefillsFull`]: super::place::Unplaced::PrefillsFull
+    /// [`Unplaced::PrefillsFull`]: super::unplaced::Unplaced::PrefillsFull
     pub budget_micros: u32,
     /// Whether the request's host asks it again at one [`Self::attempt`]
     /// with no [`Self::ticket`], as behind a wait of its own for a
@@ -624,7 +628,7 @@ pub struct PlaceRequest<'a> {
     /// ([`RequestHold::stated`](super::request_hold::RequestHold::stated)).
     ///
     /// [`InProcess::turn`]: super::InProcess::turn
-    /// [`Unplaced::Held`]: super::place::Unplaced::Held
+    /// [`Unplaced::Held`]: super::unplaced::Unplaced::Held
     pub ticket: Option<Ticket>,
     /// The cell the host lends for the amount that a limit's refusal of
     /// the request's placing call names ([`Self::refusal_amount`]). The
@@ -632,6 +636,22 @@ pub struct PlaceRequest<'a> {
     /// limit refuses pays nothing for it. `None`, as a request is made:
     /// the call then writes the amount nowhere, and the host reads none.
     pub refusal_amount_kept: Option<&'a Cell<Option<LimitAmount>>>,
+    /// Whether [`Self::priority`] is cut to the highest band of the
+    /// request's tenant already: the engine's own word, on the copy of a
+    /// request that a placing call goes on with under a document that
+    /// states such a band (`Loaded::cut_copy`). A caller's request
+    /// says no.
+    pub(crate) band_cut: bool,
+    /// Whether the call that asks a controller hands the request to this
+    /// engine behind a pick that it gave up ([`InProcess::place_asked`]):
+    /// its controller judged that request, passed it and charged it. The
+    /// engine keeps no word of a charge for it, so no limit of tokens
+    /// takes anything of it at its end
+    /// ([`charge_keeping`](super::admitted::charge_keeping)). The crate's
+    /// own word: a host states none.
+    ///
+    /// [`InProcess::place_asked`]: super::InProcess::place_asked
+    pub(crate) passed: bool,
 }
 
 impl<'a> PlaceRequest<'a> {
@@ -671,6 +691,8 @@ impl<'a> PlaceRequest<'a> {
             admits_kept: None,
             ticket: None,
             refusal_amount_kept: None,
+            band_cut: false,
+            passed: false,
         }
     }
 
@@ -690,8 +712,8 @@ impl<'a> PlaceRequest<'a> {
     /// amount its message states (`Shed.amount`): `None` under a controller
     /// older than that field.
     ///
-    /// [`Unplaced::refusal`]: super::place::Unplaced::refusal
-    /// [`Refusal::Limit`]: super::place::Refusal::Limit
+    /// [`Unplaced::refusal`]: super::unplaced::Unplaced::refusal
+    /// [`Refusal::Limit`]: super::unplaced::Refusal::Limit
     #[must_use]
     pub fn refusal_amount(&self) -> Option<LimitAmount> {
         self.refusal_amount_kept.and_then(Cell::get)
@@ -716,6 +738,92 @@ impl<'a> PlaceRequest<'a> {
     }
 }
 
+/// The tenant `request` is of, as its facts state it: the text where its
+/// caller hands it, else the fingerprint it states. Zero is the absent
+/// key's.
+pub(super) fn tenant_of<'a>(request: &PlaceRequest<'a>) -> Identity<'a> {
+    let hashed = || Identity::hashed(request.tenant_hash);
+    request.tenant.map_or_else(hashed, Identity::plain)
+}
+
+/// What a binding's match reads of `request` but for the headers a view
+/// shows, in facts that hold nothing else: its model, its phase, its
+/// tenant, its priority band and the prompt's size. Each is stated as the
+/// request's making states it ([`RequestMaker::make`]): the size is the
+/// count of the prompt's token ids, else its text's length in bytes. No
+/// block is hashed and no character of a text is counted: no match reads
+/// either.
+///
+/// The one statement of them. A request made states the view's headers
+/// beside these ([`Made::matched`]), and a debug build holds its made
+/// facts to the same binding ([`Made::found_alike`]). A draw ahead of a
+/// making reads these alone, under a view that shows no header
+/// (`drawn_ahead`), and so does a pick ahead of one
+/// (`picked_by_request`). Neither stands under a document a binding of
+/// which matches by a request's estimated uncached tokens: that fact is
+/// stated of a hashed prompt, beside these ([`Made::estimated`]).
+///
+/// The band is the request's as it stands. Under a document that states a
+/// tenant's highest band a placing call reads these of its copy of the
+/// request, whose band is cut (`Loaded::cut_copy`). A binding's match
+/// cuts the band it reads of any facts, these too (`ByModel::walked`).
+///
+/// [`RequestMaker::make`]: crate::engine::decision_engine::RequestMaker::make
+/// [`Made::matched`]: super::made::Made::matched
+/// [`Made::found_alike`]: super::made::Made::found_alike
+/// [`Made::estimated`]: super::made::Made::estimated
+#[inline]
+pub(super) fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
+    let prompt = request.prompt;
+    RequestFacts {
+        model: request.model,
+        phase: request.phase(),
+        tenant: request
+            .tenant
+            .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
+        priority: request.priority,
+        prompt_tokens: prompt_tokens_of(prompt.tokens),
+        prompt_bytes: prompt_bytes_of(prompt.tokens, prompt.text),
+        ..RequestFacts::default()
+    }
+}
+
+/// What `request` states where one ask of its call finds it plain
+/// ([`RequestMaker::plain`]), and `None` where it does not. `missed` are the
+/// targets the call's earlier asks could not send to, and `places` the
+/// places of its list the ask is held to ([`Call::admitted`]).
+///
+/// A first attempt that names nothing tried or missed, is held to no place
+/// of its list, demands nothing, carries no encode item and asks no decode
+/// again ([`PlaceRequest::asks_decode_again`]) is plain. Its size is the
+/// one the request made would state.
+///
+/// The one test of it: the request made answers by it ([`Made`]), and so
+/// does the ask that picks a place ahead of a making (`place_ahead`). A
+/// request held ahead to the workers its route's rule takes is asked it
+/// with no places: what it states but for them ([`Made::held`]).
+///
+/// [`RequestMaker::plain`]: crate::engine::decision_engine::RequestMaker::plain
+/// [`Call::admitted`]: super::call::Call::admitted
+/// [`Made`]: super::made::Made
+/// [`Made::held`]: super::made::Made::held
+#[inline]
+pub(super) fn plain_of(
+    request: &PlaceRequest<'_>,
+    missed: &[WorkerId],
+    places: Option<&[u32]>,
+) -> Option<Plain> {
+    let first = request.attempt == 0 && request.tried.is_empty() && missed.is_empty();
+    let first = first && places.is_none();
+    let again = request.asks_decode_again();
+    let asks_more = !request.demands.is_none() || request.encode.is_some() || again;
+    (first && !asks_more).then(|| Plain {
+        phase: request.phase(),
+        wires: WireModes::NONE,
+        prompt_tokens: prompt_tokens_of(request.prompt.tokens),
+    })
+}
+
 /// A held request's place in its admission's order. The engine issues it
 /// with [`Unplaced::Held`], and its host hands it back: to wait for its
 /// turn ([`InProcess::turn`]), to place the request at that turn
@@ -725,7 +833,7 @@ impl<'a> PlaceRequest<'a> {
 ///
 /// [`InProcess::turn`]: super::InProcess::turn
 /// [`InProcess::give_up`]: super::InProcess::give_up
-/// [`Unplaced::Held`]: super::place::Unplaced::Held
+/// [`Unplaced::Held`]: super::unplaced::Unplaced::Held
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Ticket {

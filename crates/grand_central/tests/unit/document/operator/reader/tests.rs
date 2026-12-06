@@ -492,7 +492,7 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
 fn an_admissions_key_is_unknown(key: &str) {
     let refusal_of = |key: &str| {
         let document = format!(
-            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    lines:\n    - used: {{sent.requests: 1}}\n      capacity: 4\n    queue_timeout_ms: 60000\n    queue_size: 500\n    retry_after_s: {{min: 10, max: 30}}\n    {key}: 1\n"
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    load_limits:\n    - used: {{sent.requests: 1}}\n      capacity: 4\n    queue_timeout_ms: 60000\n    queue_size: 500\n    retry_after_s: {{min: 10, max: 30}}\n    {key}: 1\n"
         );
         refusal(Format::Yaml, document.as_bytes())
     };
@@ -566,6 +566,54 @@ fn a_view_that_writes_engines_beside_runtimes_is_refused_by_both_names() {
     assert_eq!(
         refusal(Format::Json, json),
         format!("not a policy spec in json: {TOLD}")
+    );
+}
+
+/// `load_limits` was written `lines`, and `rate_limits` was written
+/// `limits`. The read refuses each old key at its path, by a text that
+/// names the key a writer writes now, in both forms.
+#[test]
+fn an_admission_that_writes_a_list_under_its_old_key_is_told_the_new_one() {
+    for (old, new) in [("lines", "load_limits"), ("limits", "rate_limits")] {
+        let yaml = format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    {old}: []\n"
+        );
+        assert_eq!(
+            refusal(Format::Yaml, yaml.as_bytes()),
+            format!("not a policy spec in yaml: admissions.batch.{old}: the key `{old}` is written `{new}`")
+        );
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"default":{{"pick":"random"}}}},"admissions":{{"batch":{{"{old}":[]}}}}}}"#
+        );
+        assert_eq!(
+            refusal(Format::Json, json.as_bytes()),
+            format!("not a policy spec in json: admissions.batch.{old}: the key `{old}` is written `{new}`")
+        );
+    }
+    // A key of that name anywhere else is a key the read does not know.
+    let elsewhere = "apiVersion: smg.policy/v1\nprofiles:\n  default: {pick: random}\nlines: []\n";
+    let refused = refusal(Format::Yaml, elsewhere.as_bytes());
+    assert!(
+        refused.starts_with("not a policy spec in yaml: lines: unknown field `lines`"),
+        "{refused}"
+    );
+}
+
+/// `mode: count-only` was written with another word. The read refuses the
+/// old word as a mode it does not know, at the mode's path, by a text that
+/// names the word a writer writes now.
+#[test]
+fn an_admission_that_writes_the_old_word_of_its_mode_is_told_the_modes_words() {
+    let old = ["log", "only"].join("-");
+    let yaml = format!(
+        "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    mode: {old}\n"
+    );
+    let refused = refusal(Format::Yaml, yaml.as_bytes());
+    let begins =
+        format!("not a policy spec in yaml: admissions.batch.mode: unknown variant `{old}`");
+    assert!(
+        refused.starts_with(&begins) && refused.contains("`count-only`"),
+        "{refused}"
     );
 }
 

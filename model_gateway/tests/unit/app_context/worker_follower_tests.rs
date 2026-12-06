@@ -83,7 +83,7 @@ use crate::{
             pair_index::PdWire,
             placement::{
                 self,
-                hold::{holding_spec, holding_spec_by},
+                hold::{banded_spec, holding_spec, holding_spec_by},
                 select_pair, PlacementFailure, PlacementInputs, Stated,
             },
             snapshot::{RoutingPool, WorkerRegistryExt},
@@ -94,6 +94,8 @@ use crate::{
     },
     tenant::{RouteRequestMeta, TenantKey},
 };
+
+mod limit_trued_up;
 
 pub(crate) const MODEL: &str = "sample-model";
 /// The path a worker answers a transcription on.
@@ -2579,11 +2581,11 @@ fn put_as_pushed(app: &AppContext, settings: &RouterConfig, mut spec: PolicySpec
 }
 
 /// With no answer of its controller, a gateway places no request of a held
-/// band: only the controller places one, and the gateway reads no line for
-/// it. The line of this spec reads a load report. The request of `kind`
-/// takes a ticket of the gateway's own, whose turn no controller tells: it
-/// waits its whole wait in its route, is answered the hold's 429, and its
-/// worker is sent nothing.
+/// band: only the controller places one, and the gateway reads no load
+/// limit for it. The load limit of this spec reads a load report. The
+/// request of `kind` takes a ticket of the gateway's own, whose turn no
+/// controller tells: it waits its whole wait in its route, is answered the
+/// hold's 429, and its worker is sent nothing.
 async fn a_request_no_controller_answers_waits_its_whole_wait(kind: Sent) {
     // No body is kept for a retry, so a request with a length streams.
     let settings = RouterConfig {
@@ -2622,12 +2624,12 @@ async fn a_transcription_no_controller_answers_waits_its_whole_wait() {
     Box::pin(a_request_no_controller_answers_waits_its_whole_wait(kind)).await;
 }
 
-/// Under a line of sends alone the line has room, and still the gateway
-/// places no request where its controller gives no answer: only the
-/// controller places a request of a held band, whatever a line reads. The
-/// request takes a ticket of the gateway's own, whose turn no controller
-/// tells. It waits its whole wait in its route, is answered the hold's
-/// 429, and no byte of it reaches the worker.
+/// Under a load limit of sends alone the load limit has room, and still the
+/// gateway places no request where its controller gives no answer: only the
+/// controller places a request of a held band, whatever a load limit reads.
+/// The request takes a ticket of the gateway's own, whose turn no
+/// controller tells. It waits its whole wait in its route, is answered the
+/// hold's 429, and no byte of it reaches the worker.
 #[tokio::test]
 async fn a_request_no_controller_answers_waits_though_its_line_has_room() {
     let spec = holding_spec(300, false);
@@ -2642,6 +2644,108 @@ async fn a_request_no_controller_answers_waits_though_its_line_has_room() {
     assert!(waited >= Duration::from_millis(300), "{waited:?}");
     let reached = sent.load(Ordering::SeqCst);
     assert_eq!(reached, 0, "a held request is sent nowhere");
+}
+
+/// An entry of an admission's `bands` gives its band its own longest wait
+/// under a controller's address too. The spec holds every band up to zero
+/// for a minute, and its entry gives the band -100 three tenths of a
+/// second ([`banded_spec`]). No controller answers, so a request of the
+/// class `bulk`, that band, takes a ticket of the gateway's own. It waits
+/// the entry's time in its route and is answered 429 under the wait's own
+/// code, with the admission's hint. A request of no class, the band zero,
+/// still waits a second later: no entry names its band. No byte of either
+/// reaches the worker.
+#[tokio::test]
+async fn a_request_no_controller_answers_waits_its_bands_own_wait() {
+    let spec = banded_spec(serde_json::json!({ "queue_timeout_ms": 300 }));
+    let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
+    let (url, sent) = counting_worker().await;
+    hold_here(&app, &url);
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let asked = Instant::now();
+    let refusal = generate_asking(&router, "bulk").await;
+    let waited = asked.elapsed();
+    let limit = StatusCode::TOO_MANY_REQUESTS;
+    let late = (limit, placement::HOLD_TIMEOUT_CODE, Some("3"));
+    assert_eq!(placement::hold::read(&refusal), late);
+    let at_its_time = (Duration::from_millis(300)..WITHIN).contains(&waited);
+    assert!(at_its_time, "the band's own wait: {waited:?}");
+    let other = tokio::time::timeout(Duration::from_secs(1), generate(&router)).await;
+    assert!(other.is_err(), "the band zero waits on");
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a held request is sent nowhere");
+}
+
+/// An entry of an admission's `bands` gives its band its own cap under a
+/// controller's address too. The spec keeps two tickets for a minute, and
+/// its entry gives the band -100 one ([`banded_spec`]). No controller
+/// answers, so each request takes a ticket of the gateway's own. The first
+/// request of the class `bulk` waits. The next one of that class is
+/// refused: its route answers 429 under the full hold's own code, with the
+/// admission's hint. A request of no class, the band zero, still takes a
+/// ticket and waits. No byte of the three reaches the worker.
+#[tokio::test]
+async fn a_request_no_controller_answers_is_refused_at_its_bands_own_cap() {
+    let spec = banded_spec(serde_json::json!({ "queue_size": 1 }));
+    let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
+    let (url, sent) = counting_worker().await;
+    hold_here(&app, &url);
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let mut first = Box::pin(generate_asking(&router, "bulk"));
+    let waits = tokio::time::timeout(HELD, &mut first).await;
+    assert!(waits.is_err(), "the band's first request is held");
+    let next = tokio::time::timeout(WITHIN, generate_asking(&router, "bulk")).await;
+    let refusal = next.expect("the band's next request is answered");
+    let limit = StatusCode::TOO_MANY_REQUESTS;
+    let full = (limit, placement::HOLD_FULL_CODE, Some("3"));
+    assert_eq!(placement::hold::read(&refusal), full);
+    let other = tokio::time::timeout(HELD, generate(&router)).await;
+    assert!(other.is_err(), "a band that no entry names takes a ticket");
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a held request is sent nowhere");
+}
+
+/// A request its controller holds waits its band's own longest wait. The
+/// controller's spec holds every band up to zero for a minute, and its
+/// entry of `bands` gives the band -100 one second ([`banded_spec`]). The
+/// gateway takes that spec. A placement ahead keeps the worker's one send,
+/// so a request of the class `bulk` takes a ticket and waits on it: the
+/// controller's, or one of the gateway's own where the controller's
+/// answer came late. Either states the entry's time. At that time the
+/// request's route answers 429 under the wait's own code, with the
+/// admission's hint, and no byte of it reaches the worker.
+#[tokio::test]
+async fn a_request_its_controller_holds_waits_its_bands_own_wait() {
+    let spec = banded_spec(serde_json::json!({ "queue_timeout_ms": 1_000 }));
+    let pushed = spec.digest().expect("the spec's digest");
+    // The file's reader takes JSON as it takes YAML.
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    let apart = Apart::serving(written).await;
+    let (url, sent) = counting_worker().await;
+    tell(&apart.store, &apart.holder, &url, Role::Single, MODEL);
+    let app = gateway_of(RouterConfig::default(), apart.address, &url).await;
+    let engine = app.policy_registry.engine().expect("the engine runs");
+    let taken = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", taken).await;
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let ahead = kept_by_the_controller(&app).await;
+    let through = || {
+        let asked = Instant::now();
+        let answered = generate_asking(&router, "bulk");
+        Box::pin(async move { (answered.await, asked.elapsed()) })
+    };
+    let (_, held) = until_one_waits(through).await;
+    let answered = tokio::time::timeout(WITHIN, held).await;
+    let (refusal, waited) = answered.expect("the band's wait ends");
+    let limit = StatusCode::TOO_MANY_REQUESTS;
+    let late = (limit, placement::HOLD_TIMEOUT_CODE, Some("3"));
+    assert_eq!(placement::hold::read(&refusal), late);
+    let at_its_time = (Duration::from_secs(1)..WITHIN).contains(&waited);
+    assert!(at_its_time, "the band's own wait: {waited:?}");
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a held request is sent nowhere");
+    drop(ahead);
+    apart.stopped().await;
 }
 
 /// A spec that holds comes into force between a route's making of its
@@ -2667,7 +2771,7 @@ async fn a_hold_made_ahead_of_a_push_that_holds_keeps_the_requests_ticket() {
     let hold = placement::RequestHold::default();
     put_as_pushed(&app, &settings, holding_spec(60_000, false));
     let ahead = placed_stating(&app, Stated::nothing().of_caller(0, 1)).await;
-    let (_ahead, by_controller) = ahead.expect("the line has room");
+    let (_ahead, by_controller) = ahead.expect("the load limit has room");
     assert!(!by_controller, "nobody answers the ask");
     let placer = placement::OwnPlacer(policies.engine());
     let placement::Decider::Controller(asking) = placer.decider(policies) else {
@@ -2857,18 +2961,18 @@ async fn a_request_its_controller_holds_waits_where_this_gateways_spec_holds_not
     .await;
 }
 
-/// [`holding_spec`] behind a line of two sends a worker, at a `share` of
+/// [`holding_spec`] behind a load limit of two sends a worker, at a `share` of
 /// one half: a host that reads the share may use half of that room, one
 /// send.
 fn holding_spec_at_half_a_share() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
-    batch["lines"][0]["capacity"] = 2.into();
+    batch["load_limits"][0]["capacity"] = 2.into();
     batch["share"] = 0.5.into();
     serde_json::from_value(text).expect("a policy spec")
 }
 
-/// A controller judges an admission's line at the whole `share`, whatever
+/// A controller judges an admission's load limit at the whole `share`, whatever
 /// its spec states: it keeps one room for every gateway. Its spec holds a
 /// request behind two sends on a worker at a `share` of one half
 /// ([`holding_spec_at_half_a_share`]), and the gateway takes that spec. A
@@ -2927,8 +3031,8 @@ async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
         let taken = || engine.spec().digest() == Some(pushed);
         until("the controller's spec in force", taken).await;
         let router = Router::new(&app).await.expect("the HTTP router");
-        // The line's whole room: two placements of the controller's, whose
-        // leases stand on its file together.
+        // The load limit's whole room: two placements of the controller's,
+        // whose leases stand on its file together.
         let first = kept_by_the_controller(&app).await;
         let second = kept_by_the_controller(&app).await;
         let both = |rows: &[LeaseRow]| (rows.len() >= 2).then_some(());
@@ -2960,11 +3064,11 @@ fn fleet_spec() -> PolicySpec {
     serde_json::from_value(text).expect("a policy spec")
 }
 
-/// The status of one `/generate` request of [`MODEL`] that asks the class
-/// `interactive`, through the gateway's regular HTTP router.
-async fn generate_in_a_higher_band(router: &Router) -> StatusCode {
+/// The answer to one `/generate` request of [`MODEL`] that asks the class
+/// `class`, through the gateway's regular HTTP router.
+async fn generate_asking(router: &Router, class: &'static str) -> Response {
     let mut headers = HeaderMap::new();
-    let class = HeaderValue::from_static("interactive");
+    let class = HeaderValue::from_static(class);
     headers.insert(PRIORITY_HEADER, class);
     let caller = RouteRequestMeta::new(TenantKey::new("auth:fleet"));
     let request: GenerateRequest =
@@ -2973,7 +3077,11 @@ async fn generate_in_a_higher_band(router: &Router) -> StatusCode {
     router
         .route_typed_request(Some(&headers), Some(&caller), request, "/generate", MODEL)
         .await
-        .status()
+}
+
+/// The status of one such request that asks the class `interactive`.
+async fn generate_in_a_higher_band(router: &Router) -> StatusCode {
+    generate_asking(router, "interactive").await.status()
 }
 
 /// A fleet of four gateways under one controller, each bounded at 256
@@ -2981,7 +3089,7 @@ async fn generate_in_a_higher_band(router: &Router) -> StatusCode {
 /// a queue of 512 tickets ([`fleet_spec`]): the fleet's cap, which no
 /// gateway's own bound reads. So each gateway takes that spec and states
 /// its requests' bands, and a request of the band 100 is held by nothing:
-/// its worker answers it while a send ahead keeps the admission's line
+/// its worker answers it while a send ahead keeps the admission's load limit
 /// crossed. Each gateway sends eight, since an ask of that band with no
 /// answer in time is the gateway's own engine's and says nothing of the
 /// controller's.
@@ -3062,6 +3170,188 @@ async fn a_fleets_queue_over_each_gateways_bound_holds_no_request_of_a_higher_ba
     served.expect("the controller stops clean");
 }
 
+/// One address ahead of a controller's gateway listener that a case can
+/// end. Each connection it takes is carried to `behind`, byte for byte,
+/// until the case says the word (`send_replace(true)`). Every carried
+/// connection ends then, and each later one is dropped as it is taken,
+/// with no byte carried. So a gateway that dials this address reads to
+/// its controller as a process that is gone: its streams end with no word
+/// of it, and it does not come back.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn front_that_ends(behind: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the port's address");
+    let (end, ended) = watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((mut taken, _)) = listener.accept().await {
+            let mut ended = ended.clone();
+            tokio::spawn(async move {
+                if *ended.borrow() {
+                    return;
+                }
+                let Ok(mut dialed) = tokio::net::TcpStream::connect(behind).await else {
+                    return;
+                };
+                let carried = tokio::io::copy_bidirectional(&mut taken, &mut dialed);
+                // The word is asked first: no byte crosses behind it.
+                let gone = ended.wait_for(|ended| *ended);
+                select(Box::pin(gone), Box::pin(carried)).await;
+            });
+        }
+    });
+    (address, end)
+}
+
+/// A gateway that starts again under its name gives its controller's load
+/// limit back the send that the process before left. The controller's spec
+/// holds a request behind one send on a worker ([`holding_spec`]). A first
+/// gateway's request runs: its worker holds its answer, and the controller
+/// holds its lease, dispatched. A second gateway's request then waits on
+/// the controller's ticket, behind that send.
+///
+/// The first gateway goes with no word: the address it dialed ends its
+/// streams ([`front_that_ends`]), so the controller hears no end of its
+/// request. Inside the grace period a link keeper says `Hello` under the
+/// name the first gateway stated, as that gateway's start would once its
+/// process started again. It holds nothing, and its `Hello` says so. The
+/// controller releases the lease that the process before left, which ends
+/// its send. The request that waited is told its turn and reaches the
+/// worker, and its lease stands alone on the controller's file.
+///
+/// The case shows no second whole gateway under the first one's name. A
+/// gateway makes its name of its host's name and its port, so no case
+/// starts two whole ones under one name. The process that starts again is
+/// a keeper, the part of a gateway that says its `Hello`, and the request
+/// that passes is another gateway's.
+#[tokio::test]
+async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() {
+    let spec = holding_spec(60_000, false);
+    let pushed = spec.digest().expect("the spec's digest");
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    std::fs::write(file.path(), written).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let addresses = controller.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let control = addresses
+        .of(Scope::Control)
+        .expect("the control scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateways = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, taken, let_go) = holding_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let took = |app: &AppContext| {
+            let engine = app.policy_registry.engine().expect("the engine runs");
+            engine.spec().digest() == Some(pushed)
+        };
+        let at_the_worker = || taken.load(Ordering::SeqCst);
+        // The id of the one lease on the controller's file, once that
+        // lease stands dispatched.
+        let dispatched = |rows: &[LeaseRow]| match rows {
+            [row] if row.dispatched => row.lease.as_ref().map(|lease| lease.id),
+            _ => None,
+        };
+
+        // The process before: its request runs on the worker, and the
+        // controller holds the request's lease, dispatched.
+        let (front, end) = front_that_ends(address).await;
+        let before = gateway_following(front, &url).await;
+        until("the spec at the first gateway", || took(&before)).await;
+        let name = before.stated_name.clone().expect("the name it stated");
+        let router = Router::new(&before).await.expect("the HTTP router");
+        let mut running = Box::pin(generate(&router));
+        let sent = until("the request at its worker", || at_the_worker() == 1);
+        let Either::Right(_) = select(running.as_mut(), Box::pin(sent)).await else {
+            panic!("the worker holds its answer");
+        };
+        let left = leases_the_controller_holds(control, "the running lease", dispatched).await;
+
+        // Another gateway's request waits behind that send. Under port 0
+        // that gateway states a name of its own.
+        let settings = RouterConfig {
+            port: 0,
+            ..RouterConfig::default()
+        };
+        let other = gateway_of(settings, address, &url).await;
+        until("the spec at the second gateway", || took(&other)).await;
+        let asked = Router::new(&other).await.expect("the HTTP router");
+        let through = || Box::pin(generate(&asked));
+        let (ahead, mut held) = until_one_waits(through).await;
+        assert!(
+            ahead.is_empty(),
+            "no request passes the load limit: {ahead:?}"
+        );
+        assert_eq!(at_the_worker(), 1, "the worker is sent nothing more");
+
+        // The first gateway goes with no word. Inside the grace period a
+        // keeper says `Hello` under its name, and holds nothing.
+        end.send_replace(true);
+        let under_its_name = WorkerFollowerSettings::of(address.to_string(), None, name);
+        let registry = Arc::new(WorkerRegistry::new());
+        let again = LinkKeeper::start(
+            under_its_name,
+            Arc::new(MemoryStore::new()),
+            Arc::new(Objects::new(registry)),
+            || {},
+        );
+        until("the session under the first one's name", || {
+            again.link().stands()
+        })
+        .await;
+        assert_eq!(again.link().welcome().leases_restored, 0);
+
+        // The controller released the lease that the process before left,
+        // and its send ended there: the request that waited is told its
+        // turn and reaches the worker, and its lease stands alone on file.
+        // That request asks again as its own future runs.
+        let passed = until("the request that waited, at its worker", || {
+            at_the_worker() == 2
+        });
+        let Either::Right(_) = select(held.as_mut(), Box::pin(passed)).await else {
+            panic!("the worker holds this answer too");
+        };
+        let later = leases_the_controller_holds(control, "the later lease", dispatched).await;
+        assert_ne!(later, left, "the lease of the process before is gone");
+
+        // The worker answers both.
+        let_go.notify_one();
+        let_go.notify_one();
+        let both = async { (running.await, held.await) };
+        let answered = tokio::time::timeout(WITHIN, both).await;
+        let answered = answered.expect("the worker's two answers");
+        assert_eq!(answered, (StatusCode::OK, StatusCode::OK));
+        again.stop().await;
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateways);
+    served.expect("the controller stops clean");
+}
+
 /// The application the gateway of `context` serves, with bodies up to
 /// `size`: its front door bounds the requests in flight, with no queue
 /// behind the bound.
@@ -3107,7 +3397,7 @@ async fn generate_at_the_front_door(app: &axum::Router, class: Option<&'static s
 /// A gateway bounded at two requests in flight keeps one of the two places
 /// for a request no admission holds. Its controller's spec holds the bands
 /// up to zero behind one send ([`holding_spec`]), and a send ahead keeps
-/// that line crossed. A request of band zero comes through the front
+/// that load limit crossed. A request of band zero comes through the front
 /// door, the bound's own layer, and waits: the gateway keeps one held
 /// request. The next request, of the band 100, finds the other place at
 /// the front door, reaches its route and is answered by its worker.
@@ -3391,21 +3681,21 @@ async fn a_streamed_request_that_waited_is_answered_where_it_misses() {
     apart.stopped().await;
 }
 
-/// A spec whose admission holds every band up to zero behind a line that
+/// A spec whose admission holds every band up to zero behind a load limit that
 /// reads a worker's queue beside its sends. A ticket waits three tenths of
 /// a second at the longest.
 const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "view":{"max_report_age_ms":15000},
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{"enabled":true,"mode":"enforce","priority":{"max":0},
-        "lines":[{"used":{"load.queued":1,"sent.requests":1},"capacity":4}],
+        "load_limits":[{"used":{"load.queued":1,"sent.requests":1},"capacity":4}],
         "queue_timeout_ms":300,"queue_size":1,
         "retry_after_s":{"min":3,"max":3}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
 /// With no answer of its controller, a gateway places no request of a
 /// band that its own spec holds. The request takes a ticket of the
-/// gateway's own, whatever the admission's lines read, and no controller
+/// gateway's own, whatever the admission's load limits read, and no controller
 /// tells its turn: it waits its whole wait in its route and is answered
 /// the hold's 429, and its worker is sent nothing. The controller is
 /// stopped here, so the ask finds no answer.
@@ -5046,7 +5336,7 @@ pub(crate) fn counted_here(app: &AppContext, result: &str) -> Option<u64> {
 /// limit states.
 fn limit_rows(page: &str, result: &str) -> Option<u64> {
     let row = format!(
-        r#"smg_policy_admission_limit_requests_total{{admission="batch",limit="0",result="{result}""#
+        r#"smg_policy_admission_rate_limit_requests_total{{admission="batch",rate_limit="0",result="{result}""#
     );
     let count = |line: &str| -> u64 {
         let (_, count) = line.rsplit_once(' ').expect("a row's count");

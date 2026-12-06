@@ -124,7 +124,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
 
 - Under a hash index a single request decided inside a placement map its host lends states nothing.
-  Under `spill.uncached_credit`, or an admission's line of `sent.uncached_tokens`, its pick of a worker the request's head names states the head in tokens (`OverlapSource::Map`).
+  Under `spill.uncached_credit`, or an admission's load limit of `sent.uncached_tokens`, its pick of a worker the request's head names states the head in tokens (`OverlapSource::Map`).
   A host observes no cache series from that source.
 
 - The word on the prefix margin stays `false`.
@@ -510,7 +510,7 @@ A placement made by a controller's answer asks that decode again over the link i
 An admission under `mode: enforce` can make a request of a held band wait.
 A host is handed such a spec only where its catalog says `StageRegistry::holding_requests`.
 That word promises the four steps below.
-A line that reads a `load.` name is fed by the engine's own task: a host that holds requests under such a line spawns it.
+A load limit that reads a `load.` name is fed by the engine's own task: a host that holds requests under such a load limit spawns it.
 
 1. `InProcess::place` answers `Unplaced::Held(ticket)`.
    The host keeps the request and its connection, and sends its client nothing.
@@ -562,15 +562,15 @@ So for a request that states its ticket the asked call waits as long as the tick
 A pick that comes more than a lease's dispatch deadline behind its ask is not placed all the same.
 
 The first ask of a band that the host's own spec holds under `enforce` is kept behind the host's wait, while it is out.
-Its frame states the admission's longest wait, and the call still returns at the host's wait, with the host's own ticket.
+Its frame states its band's longest wait, and the call still returns at the host's wait, with the host's own ticket.
 That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
 So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
 The link's credit and the admission's `queue_size` bound the asks that tickets keep.
 
-A request that passes books its part on the admission's lines until its send is counted.
+A request that passes books its part on the admission's load limits until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
-Such a request is in no line from that decision to its send.
+Such a request is in no load limit from that decision to its send.
 
 The placing calls alone take a ticket back.
 A request that a host decides by its own lists passes the same hold, and that call hands no ticket back.
@@ -830,7 +830,7 @@ The lists below take the rows in that order.
 - A kept write is written on only where its thread comes to a record's write again, whether or not the pick there adds a placement.
 
 - Which record names a request's holders, this one or the model's KV tables, is by the kind of index, by the profile's stages and by the request.
-  [The cache records](design.md#45-the-cache-records) in the design has the rule.
+  [The cache records](design-worker-data.md#45-the-cache-records) in the design has the rule.
 
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 
@@ -842,7 +842,7 @@ The lists below take the rows in that order.
 - A frame that holds no whole block names none, and neither does a text frame whose window is no whole number of four bytes.
 
 - The controller holds the tree to the index's `max_size` every `sweep_s` seconds, and takes a worker that left out of it.
-  [The cache records](design.md#45-the-cache-records) has the rules and what the tree does not do.
+  [The cache records](design-worker-data.md#45-the-cache-records) has the rules and what the tree does not do.
 
 - Under an accounting time a placement names its worker for that many milliseconds after its last send.
   Behind the time it is passed over, not forgotten: it stays until the record's bound takes it.
@@ -874,7 +874,7 @@ The lists below take the rows in that order.
 
 - On a pair's side a controller keys a prompt by the blocks its gateway hashed, where the classic policy reads the configured page.
   Where the two sizes differ the two can answer apart.
-  [The cache records](design.md#45-the-cache-records) has the limit.
+  [The cache records](design-worker-data.md#45-the-cache-records) has the limit.
 
 - Readers of the record wait for a writer.
   Under many callers that never pause, a fleet whose requests mostly grow decides slower than one that reads no record.

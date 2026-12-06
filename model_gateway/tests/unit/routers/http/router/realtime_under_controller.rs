@@ -600,13 +600,13 @@ async fn an_asked_set_up_is_taken_by_the_binding_its_caller_names() {
     under_a_controller(&binding_the_tenant_alone("auth:acme"), case).await;
 }
 
-/// A set-up that an admission holds waits in its route under a
-/// controller's address too. Nobody serves the address here, so the ask
-/// finds no answer and the gateway's own engine decides the set-up, lent
-/// its hold. The spec's line reads a load report, and none reaches a
-/// gateway under a controller: the line stands crossed. The set-up takes a
-/// ticket of the gateway's own, whose turn never comes, waits its whole
-/// wait and is answered the hold's 429 with the admission's retry hint.
+/// A set-up that an admission holds waits in its route under a controller's
+/// address too. Nobody serves the address here, so the ask finds no answer
+/// and the gateway's own engine decides the set-up, lent its hold. The
+/// spec's load limit reads a load report, and none reaches a gateway under
+/// a controller: the load limit stands crossed. The set-up takes a ticket
+/// of the gateway's own, whose turn never comes, waits its whole wait and
+/// is answered the hold's 429 with the admission's retry hint.
 #[tokio::test]
 async fn a_set_up_no_controller_answers_waits_its_whole_wait() {
     let spec = holding_spec_by(true, 300, false);
@@ -682,7 +682,7 @@ async fn a_set_up_asked_of_a_controller_is_issued_no_session_id() {
 /// the controller tells. The controller's catalog says that it holds
 /// requests, and its spec holds a request behind one send on a worker
 /// ([`holding_spec`]). A placement ahead keeps that send, unsent: its
-/// lease books the line's one place. The first set-up is answered the
+/// lease books the load limit's one place. The first set-up is answered the
 /// controller's ticket and waits on it. Once the placement ahead is let go
 /// the controller tells the turn, and the set-up that waited is placed.
 ///

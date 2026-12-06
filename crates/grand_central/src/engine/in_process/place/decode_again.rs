@@ -163,7 +163,7 @@ impl InProcess {
         };
         // A call that takes no decode leaves the pair as before the call,
         // its decode chosen again: a part its request booked on an
-        // admission's lines stands there again. One test of the pick's
+        // admission's load limits stands there again. One test of the pick's
         // word for a pair that booked none.
         let stands_again = |held: &HeldDecision<'_>| {
             if let Some(key) = lease_events::booked(held.decision, held.lease) {
@@ -189,7 +189,7 @@ impl InProcess {
     }
 
     /// Behind a decode call of a placement that took no decode: the part
-    /// the pair booked under `key` stands on its admission's lines again
+    /// the pair booked under `key` stands on its admission's load limits again
     /// ([`hold::decode_stands_again`]), by the document in force. Out of
     /// line and cold: a call that takes its decode runs none of it, and
     /// neither does a pair that booked no part.
@@ -245,7 +245,7 @@ impl InProcess {
             if lent.is_none_or(|lent| Arc::ptr_eq(lent, sent)) {
                 return Ok(None);
             }
-            let request = own.made(maker);
+            let request = own.made(maker, false, false);
             let gone = single::shed(own, &request, ShedReason::NoEndpoints, PREFILL_GONE);
             let gone = gone.of_side(PairSide::Prefill);
             Ok(Some(single::issued(own, gone, &request, now)))
@@ -314,7 +314,7 @@ impl InProcess {
             Some(Err(_)) => {
                 let own = self.under(&document);
                 self.caught(|| {
-                    let request = own.made(maker);
+                    let request = own.made(maker, false, false);
                     let declined = single::declined(own, &request, PROFILE_OVERRIDE);
                     Ok(single::issued(own, declined, &request, now))
                 })

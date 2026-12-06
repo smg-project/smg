@@ -120,11 +120,11 @@ fn every_routing_default_means_the_plain_document_but_the_policy() {
 }
 
 #[test]
-fn the_banner_names_the_document_where_one_decides() {
+fn the_banner_names_the_spec_where_one_decides() {
     for (flags, line) in [
         (
             &["--policy-spec", "routing.yaml"][..],
-            "Policy: document routing.yaml",
+            "Policy: spec routing.yaml",
         ),
         (&[][..], "Policy: cache_aware"),
     ] {

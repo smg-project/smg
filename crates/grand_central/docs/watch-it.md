@@ -26,6 +26,7 @@ curl -s http://GATEWAY/policy/explain/REQUEST_ID | python3 -m json.tool
 ```
 
 The request's id is the `x-request-id` header of its response.
+A refusal's response carries that header too.
 Where a request's body sets `rid` and its route reads the body, the decision is kept under that value instead.
 So for a request with a `rid`, ask by the `rid` first, and then by the header's id.
 The answer is the *decision record*:
@@ -86,6 +87,9 @@ Under a spec of your own, `smg_worker_selection_total` counts a request under it
 The four `smg_*_policy_branch_total` series and `smg_kv_index_lookup_seconds` are not written under Grand Central.
 [Run Grand Central inside the gateway](run-in-the-gateway.md#what-changes-for-your-metrics) lists all eight families that stop.
 
+To compare a spec with the built-in policies, read the request series, which keep their names: `smg_router_request_errors_total` and `smg_router_request_duration_seconds`.
+The first token has two series: the gRPC routers write `smg_router_ttft_seconds`, for streamed answers alone, and the HTTP pair route writes `smg_pd_ttft_seconds`.
+
 ## Series of the controller
 
 The controller serves `/metrics` over HTTP on its admin listener (`--admin-listen`, port 30103 by default).
@@ -119,23 +123,29 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 |---|---|
 | `smg_policy_faults_total` rises. | Grand Central caught a panic: a decision, an event or its upkeep failed. |
 | No controller shows `leader` in `smg_grand_central_state`. | No controller decides. Each gateway decides by itself, except for the low-priority requests an admission holds under `enforce`: those wait, and get a 429 at their longest wait. |
-| `smg_grand_central_replication_synced` is 0 on a standby. | That standby cannot serve gateways their worker list, and a planned hand-over waits for a standby in sync. |
+| `smg_grand_central_replication_synced` is 0 on a standby, where standbys copy their leader's worker list. A standby that copies nothing, as under TLS, reads 0 for good. | That standby cannot serve gateways their worker list, and a planned hand-over waits for a standby in sync. |
+| On a gateway under a controller, the share of `smg_worker_selection_total` under `policy="controller"` falls, leaving out `worker_type="encode"`. | That gateway decides by itself: its controller is late or away, or has no spec. An encoder never counts under `controller`. |
 | `smg_grand_central_decide_busy_total` rises fast. | Gateways are deciding by themselves, without the controller's fleet-wide counts, or keeping held requests waiting and asking again. |
 | `smg_grand_central_decide_no_decision_total{cause="document_awaited"}` rises. | The controller has no spec. |
 | `smg_policy_spec_apply_total{result="rejected"}` rises. | A spec change was refused, and the old spec still runs. |
 | `smg_grand_central_load_poll_failures_total` or `smg_grand_central_load_scrape_failures_total` rises. | Load reports stop arriving: [the section below](#when-load-reports-stop) says what follows. |
-| `smg_policy_admission_line_workers` is 0 while `smg_policy_admission_line_use_ratio` is 1. An `encode` line that knows no encode worker reads 0 in both, and holds nothing. | A *pressure line*, one check of an admission's `lines`, counts no worker, so it reads as over its limit: under `enforce`, the admission holds its low-priority requests. |
-| `smg_policy_admission_limit_requests_total{result="refused"}` rises. | A rate limit refuses requests. The label `amount` says which amount had no room. |
+| `smg_policy_admission_load_limit_workers` is 0 while `smg_policy_admission_load_limit_use_ratio` is 1: the controller's series, where there is one. An `encode` load limit that knows no encode worker reads 0 in both, and holds nothing. | A *load limit*, one check of an admission's `load_limits`, counts no worker, so it reads as over its ceiling: under `enforce`, the admission holds its low-priority requests. |
+| `smg_policy_admission_rate_limit_requests_total{result="refused"}` rises. | A rate limit refuses requests. The label `amount` says which amount had no room. |
 
 ### When load reports stop
 
 - With no `view.max_report_age_ms` in the spec, a report counts at any age: scorers keep reading each worker's last report.
 - With it, an older report no longer counts: `least-load`, for one, then scores by counts of requests in flight.
-- A pressure line counts only the workers with a fresh report, so with none left it reads as over its limit.
+- A load limit counts only the workers with a fresh report, so with none left it reads as over its ceiling.
 - [The age of a load report](policy-spec.md#the-age-of-a-load-report) lists the stages that follow the limit.
 
 ## Log entries
 
+- A gateway warns once for each refusal that it answers 503 `no_available_workers`, 503 `no_media_ref_capable_worker`, 501 `no_policy_plan_for_model` or 404 `model_not_found`.
+  The line holds the request's id, the model, the pools' state and the refusal's reason, where it names one.
+- Each of the four answers writes at most 10 such lines a second for one model, and 10 for every unknown model name together.
+  A line past that is counted, and the next one written carries the count as `suppressed`.
+- A 429 of a hold or of a rate limit gets no such line: the admission series count it.
 - The controller warns once in a gateway's session when the failed requests that gateway decided by itself reach their cap for one worker.
   The warning names the gateway and the worker.
 - That cap is one failure fewer than the controller's own circuit breaker for the worker needs to open: four in a row by default.

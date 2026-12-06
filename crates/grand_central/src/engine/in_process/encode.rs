@@ -291,6 +291,11 @@ impl EncodeLists<'_> {
     /// that it decides again, so each call is charged and judged once. A
     /// request that a limit in `enforce` refuses is answered with the
     /// limits' shed, and `placed` is left empty.
+    ///
+    /// Under a document that states a tenant's highest band (`tenants`)
+    /// the call cuts the band in the request's facts to it, ahead of that
+    /// ask, as a pair's lists do ([`PairLists::decide`]). Each call whose
+    /// band it lowers is counted, on a first attempt.
     pub fn decide(
         &self,
         engine: &InProcess,
@@ -302,6 +307,9 @@ impl EncodeLists<'_> {
     ) -> Decision {
         let document = engine.in_force();
         let engine = engine.under(&document);
+        if engine.cuts_bands() {
+            engine.cut_made(request, true);
+        }
         // The decision below asks no admission, and declines no request
         // ahead of its pass: the ask stands here.
         if engine.document.admits {
@@ -1117,6 +1125,8 @@ impl Loaded<'_, '_> {
         #[cfg(test)]
         let maker = &super::Handed(maker);
         self.over_three(maker, None, placed, |lists, request, loads, placed| {
+            // A controller's frame is cut here, ahead of its admission.
+            self.cut_asked(request, asker);
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
             let token_key = |page| maker.token_key(page);
@@ -1187,10 +1197,15 @@ impl Loaded<'_, '_> {
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
-        late: Option<&super::place::Made<'_, '_>>,
+        late: Option<&super::made::Made<'_, '_>>,
         whole: &mut Option<(DecideOutcome, bool)>,
     ) -> Result<(), DecisionRefused> {
         self.over_three(maker, late, placed, |lists, request, loads, placed| {
+            // A maker's request is cut here: the engine's own call makes
+            // its request of a cut copy.
+            if late.is_none() && self.cuts_bands() {
+                self.cut_made(request, true);
+            }
             let later = request.constraints.decode_later;
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
@@ -1227,14 +1242,14 @@ impl Loaded<'_, '_> {
     ///
     /// `late` is the request as the engine's own call made it, which is
     /// the maker itself: it lends its lists where they stand
-    /// ([`super::place::Made::lists`]), as it lends a pair's. A maker
+    /// ([`super::made::Made::lists`]), as it lends a pair's. A maker
     /// asked for them hands them by value, and the three are read where
     /// that answer stands. Bound by value, the lists' whole record was
     /// copied into the pass once more.
     fn over_three<R>(
         self,
         maker: &impl LendsLists,
-        late: Option<&super::place::Made<'_, '_>>,
+        late: Option<&super::made::Made<'_, '_>>,
         placed: &mut EncodePlaced,
         decide: impl FnOnce(
             &EncodeLists<'_>,
@@ -1244,7 +1259,9 @@ impl Loaded<'_, '_> {
         ) -> R,
     ) -> Result<R, DecisionRefused> {
         let decided = self.caught(|| {
-            let mut request = self.made(maker);
+            // Each caller cuts the request's band by its own word of the
+            // request's first decision, where it decides the request.
+            let mut request = self.made(maker, true, false);
             let own;
             let lent = match late {
                 Some(made) => made.lists(),
@@ -1497,10 +1514,10 @@ enum Entry {
 /// ([`decide`]): the lists' own decision declines nobody so.
 ///
 /// A request whose binding is of another plan is asked all the same. The
-/// ask reads the admission by the request's model and phase, whatever
-/// plan the binding states, as a pair's ask does. Its limits charge such
-/// a request and its `log-only` lines count it. Lines under `enforce`
-/// take no step for it, so no hold takes it: the ask that keeps a
+/// ask reads the admission by the request's model and phase, whatever plan
+/// the binding states, as a pair's ask does. Its rate limits charge such a
+/// request and its `count-only` load limits count it. Load limits under
+/// `enforce` take no step for it, so no hold takes it: the ask that keeps a
 /// booking holds a request whose own binding states the plan `epd`, and
 /// asks any other as an entry with no lease behind it does
 /// ([`admitted::leased`](super::admitted::leased)). Its decision then
@@ -1515,11 +1532,11 @@ enum Entry {
 /// placing call has three lists with no item. So a request with no item
 /// counts the same by every entry.
 ///
-/// The encoders' list is asked under a document a line of which reads
+/// The encoders' list is asked under a document a load limit of which reads
 /// their pool
-/// ([`InForce::lines_encoders`](super::document::InForce::lines_encoders)),
-/// for a request whose own model's lines may read it: its prefills' list
-/// says so in one byte ([`PoolMembers::may_gate_encoders`]). That road
+/// ([`InForce::load_limits_encoders`](super::document::InForce::load_limits_encoders)),
+/// for a request whose own model's load limits may read it: its prefills'
+/// list says so in one byte ([`PoolMembers::may_gate_encoders`]). That road
 /// stands out of line ([`asked_with_encoders`]). Every other request is
 /// asked here over its pair's two lists, and no list of the encoders is
 /// asked for it: it pays the document's test, and under such a document
@@ -1531,16 +1548,16 @@ enum Entry {
 /// asked.
 ///
 /// Then the judge ([`admitted::judge`](super::admitted::judge)). Under
-/// `log-only` at the whole `share` the request is judged and counted, and
-/// is decided at once whatever the answer. A line of the encoders only
+/// `count-only` at the whole `share` the request is judged and counted, and
+/// is decided at once whatever the answer. A load limit of the encoders only
 /// gates. No count takes an encoder's send, so the request adds no part
 /// to it.
 ///
 /// An admission that keeps a booking, one under `enforce` or at a `share`
-/// under 1, is not judged by that call: the judge answers its lines, and
+/// under 1, is not judged by that call: the judge answers its load limits, and
 /// the request takes the pair's step. At the entry that issues a lease
 /// ([`Entry::Leased`]) it takes that step by its own road
-/// ([`admitted::leased`](super::admitted::leased)): it books on the lines
+/// ([`admitted::leased`](super::admitted::leased)): it books on the load limits
 /// of its prefills and of its decodes, and with an item its road holds
 /// its encoders' pool too. A ticket or a refusal is the request's answer,
 /// as a pair's is: no lease, and no encoder placed. A part that books is
@@ -1555,13 +1572,13 @@ enum Entry {
 /// lease. A ticket or a refusal is its answer. A part that books is
 /// handed back, and that entry keeps it under the request's seed until
 /// the controller files the pair's lease ([`decided_unfiled`]). A
-/// controller's engine is built at the whole `share`: under `log-only`
+/// controller's engine is built at the whole `share`: under `count-only`
 /// the judge counts its request, which takes no step.
 ///
 /// An entry that hands no asker's word has no lease behind it: the lists'
 /// own decision, and a caller that is no controller. The request is asked
 /// there in the one body of a pair's ask at such an entry
-/// ([`admitted::unleased`](super::admitted::unleased)). Under `log-only`
+/// ([`admitted::unleased`](super::admitted::unleased)). Under `count-only`
 /// it takes the step and its booking ends at once: it is counted against
 /// the room that the kept bookings leave, and no part of it stays booked.
 /// Under `enforce` it takes no step there.
@@ -1573,7 +1590,7 @@ enum Entry {
 ///
 /// The size a limit of tokens charges is the placing call's own where
 /// `late` is that call's request
-/// ([`body_tokens`](super::place::body_tokens)). Elsewhere it is the size
+/// ([`body_tokens`](super::made::body_tokens)). Elsewhere it is the size
 /// that `asker` states: a controller's deciding thread hands its frame's
 /// (`DecideRequest.body_tokens`) beside the ticket that the frame states,
 /// and the lists' own decision hands no word. So a controller charges an
@@ -1593,23 +1610,23 @@ fn asked_of_its_admission<'m>(
     request: &Request<'_>,
     (items, by): (&EncodeItems<'_>, Entry),
     loads: Option<&Arc<LoadSnapshot>>,
-    late: Option<&super::place::Made<'_, '_>>,
+    late: Option<&super::made::Made<'_, '_>>,
     asker: Option<&super::hold::Asker>,
     now: Instant,
 ) -> Step<'m> {
     let cx = &request.constraints;
-    if !super::place::first_ask(late) {
+    if !super::made::first_ask(late) {
         return Step::Go;
     }
     let facts = &request.facts;
-    // Whether a line of the document reads the encoders' pool. Under a
+    // Whether a load limit of the document reads the encoders' pool. Under a
     // document with none no list of theirs is asked.
-    let lined = own.document.lines_encoders;
+    let load_limited = own.document.load_limits_encoders;
     if left_to_its_pair(cx) {
         // The pair's own decision asks its two lists alone: the encoders'
         // list is asked its word here, by the snapshot this request reads,
-        // where the lines of the request's own model may read their pool.
-        if lined && own.members_of(lists.pair.prefill).may_gate_encoders() {
+        // where the load limits of the request's own model may read their pool.
+        if load_limited && own.members_of(lists.pair.prefill).may_gate_encoders() {
             let encoders = own.members_of(lists.encoders);
             let place = (facts.model, facts.phase);
             super::admitted::encoders_asked_over(own, encoders, place, loads, now);
@@ -1625,11 +1642,11 @@ fn asked_of_its_admission<'m>(
         }
     }
     let (pair, entry) = ([prefill, decode], (late, asker, by == Entry::Leased));
-    // The encoders' road, where the lines of the request's own model may
+    // The encoders' road, where the load limits of the request's own model may
     // read their pool: its prefills' list says so, in one byte. A request
-    // whose lines read no such pool has no list of theirs asked, whatever
+    // whose load limits read no such pool has no list of theirs asked, whatever
     // another admission of the document writes.
-    if lined && prefill.may_gate_encoders() {
+    if load_limited && prefill.may_gate_encoders() {
         let item = !items.keys.is_empty();
         return asked_with_encoders(own, lists, facts, (&pair, item), loads, entry, now);
     }
@@ -1637,7 +1654,7 @@ fn asked_of_its_admission<'m>(
 }
 
 /// The encoders' road of an encode request's ask
-/// ([`asked_of_its_admission`]): the request's own model's lines may read
+/// ([`asked_of_its_admission`]): the request's own model's load limits may read
 /// the encoders' pool, so the encoders' list is asked its word. `pair` are
 /// the request's prefills and decodes, and `item` says that it states an
 /// item. `entry` is the ask's own word of the request and of its entry,
@@ -1649,11 +1666,11 @@ fn asked_of_its_admission<'m>(
 /// asked its word, and the request is asked over its pair's two lists, as
 /// the placing call has three lists with no item.
 ///
-/// Out of line, so that a request that reads no line of the encoders pays
-/// the document's test, and under a document that writes such a line the
+/// Out of line, so that a request that reads no load limit of the encoders pays
+/// the document's test, and under a document that writes such a load limit the
 /// list's byte, and no more. In the ask's own body behind those two tests,
 /// this road cost such a request 8 instructions, counted with Callgrind.
-/// A request whose lines read the encoders' pool pays for the call.
+/// A request whose load limits read the encoders' pool pays for the call.
 #[inline(never)]
 fn asked_with_encoders<'m>(
     own: Loaded<'_, '_>,
@@ -1662,7 +1679,7 @@ fn asked_with_encoders<'m>(
     (pair, item): (&[&'m PoolMembers; 2], bool),
     loads: Option<&Arc<LoadSnapshot>>,
     entry: (
-        Option<&super::place::Made<'_, '_>>,
+        Option<&super::made::Made<'_, '_>>,
         Option<&super::hold::Asker>,
         bool,
     ),
@@ -1694,7 +1711,7 @@ fn asked_over<'m, const N: usize>(
     facts: &RequestFacts<'_>,
     pools: &[&'m PoolMembers; N],
     (late, asker, leased): (
-        Option<&super::place::Made<'_, '_>>,
+        Option<&super::made::Made<'_, '_>>,
         Option<&super::hold::Asker>,
         bool,
     ),
@@ -1733,7 +1750,7 @@ fn asked_beside<'m, const N: usize>(
     facts: &RequestFacts<'_>,
     pools: &[&'m PoolMembers; N],
     (late, asker): (
-        Option<&super::place::Made<'_, '_>>,
+        Option<&super::made::Made<'_, '_>>,
         Option<&super::hold::Asker>,
     ),
     loads: Option<&Arc<LoadSnapshot>>,
@@ -1920,7 +1937,7 @@ pub(super) fn decided<'p>(
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
-    late: Option<&super::place::Made<'_, '_>>,
+    late: Option<&super::made::Made<'_, '_>>,
     answer: &mut DecideOutcome,
 ) {
     if own.document.admits {

@@ -12,8 +12,9 @@
 //! The last cases hold the shapes an `epd` binding takes beside a match: a
 //! decode profile for each binding with a profile a request names, an
 //! encode profile for each binding, a shadow for each side of a binding's
-//! pair, and labels of a binding's own. Each spec is checked as the first
-//! two are, and requests are placed under it.
+//! pair, labels of a binding's own, and a routing key of a binding's own.
+//! Each spec is checked as the first two are, and requests are placed
+//! under it.
 
 use axum::http::StatusCode;
 use smg_grand_central::{document::PolicySpec, engine::Scorer, stages::StageRegistry};
@@ -593,5 +594,103 @@ async fn an_encode_request_is_held_to_the_labels_of_its_own_binding() {
         role.sort_unstable();
         role.dedup();
         assert_eq!(role.len(), 2, "another request takes both in turn");
+    }
+}
+
+/// [`stage_over`] two encoders, two prefills and two decodes of [`MODEL`],
+/// each fit for an EPD set, under a spec whose two `epd` bindings state a
+/// routing key each. A request of [`OWN_TENANT`] is keyed by the header
+/// `x-talk`, and every other request by `x-chat`. Both bindings state a
+/// sessions rule that names no header beside the key, so the rule pins the
+/// binding's key. Every profile takes turns.
+fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let registry = ec_registry(
+        MODEL,
+        &[
+            (9180, WorkerType::Encode, "ECCPUConnector"),
+            (9181, WorkerType::Encode, "ECCPUConnector"),
+            (9182, WorkerType::Prefill, "ECCPUConnector"),
+            (9183, WorkerType::Prefill, "ECCPUConnector"),
+            (9184, WorkerType::Decode, "ECCPUConnector"),
+            (9185, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    let sides = |header: &str| {
+        format!(
+            r#""plan":"epd","profiles":{{"encode":"items","prefill":"first","decode":"later"}},
+               "routing_key":{{"sources":[{{"header":"{header}"}}]}},
+               "sessions":{{"inflight_cap":65535}}"#
+        )
+    };
+    let bindings = format!(
+        r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
+           {{"match":{{"model":"*"}},{rest}}}"#,
+        own = sides("x-talk"),
+        rest = sides("x-chat"),
+    );
+    let view = r#""view":{"headers":["x-talk","x-chat"]},"#;
+    let turns = ["items", "first", "later"];
+    let (stage, registry, _) = stage_over(registry, view, &[], &turns, &bindings);
+    (stage, registry)
+}
+
+/// The encoder, the prefill and the decode that four requests of `tenant`
+/// take, one after another, each of one item. Every request carries `own`
+/// under the header `kept`, and a value of its own under `varied`.
+async fn placed_four(
+    stage: &WorkerSelectionStage,
+    registry: &Arc<WorkerRegistry>,
+    tenant: &str,
+    (kept, own): (&'static str, &'static str),
+    varied: &'static str,
+) -> Vec<[String; 3]> {
+    let mut placed = Vec::new();
+    for turn in 0..4 {
+        let mut ctx = encode_ctx(registry, Some(tenant), None, true);
+        let mut headers = HeaderMap::new();
+        headers.insert(kept, HeaderValue::from_static(own));
+        let other = format!("{own}-{turn}");
+        headers.insert(varied, other.parse().expect("a header value"));
+        ctx.input.headers = Some(headers);
+        stage.execute(&mut ctx).await.expect("a placement");
+        placed.push(placed_of(&ctx));
+    }
+    placed
+}
+
+/// A routing key that an `epd` binding states beside a match on the request
+/// is read off the request's own binding, through the stage. A tenant's
+/// four requests carry one value under `x-talk` and four under `x-chat`:
+/// the key is the first header's, so the rule's pins hold them to the pair
+/// their first one took. Another caller's four requests are keyed by
+/// `x-chat` so, whatever they carry under `x-talk`. Four requests that
+/// carry four values under their own binding's header are four keys: their
+/// prefills and their decodes come in turn. The key places no item: the
+/// encoders of every four come in turn.
+#[tokio::test]
+async fn an_encode_requests_pair_follows_the_key_of_its_own_binding() {
+    let (stage, registry) = keyed_stage();
+    let taken = |placed: &[[String; 3]], role: usize| {
+        let mut took: Vec<&str> = placed.iter().map(|row| row[role].as_str()).collect();
+        took.sort_unstable();
+        took.dedup();
+        took.len()
+    };
+    let callers = [
+        (OWN_TENANT, "x-talk", "x-chat"),
+        ("auth:other", "x-chat", "x-talk"),
+    ];
+    for (tenant, own, other) in callers {
+        // One key under the binding's own header: one pair, by its pins.
+        let key = if own == "x-talk" { "talk-1" } else { "chat-1" };
+        let pinned = placed_four(&stage, &registry, tenant, (own, key), other).await;
+        assert_eq!(taken(&pinned, 1), 1, "{tenant}, the prefills: {pinned:?}");
+        assert_eq!(taken(&pinned, 2), 1, "{tenant}, the decodes: {pinned:?}");
+        assert_eq!(taken(&pinned, 0), 2, "{tenant}, the encoders: {pinned:?}");
+        // Four keys under it: each is its key's first, placed in turn.
+        let fresh = if own == "x-talk" { "talk-2" } else { "chat-2" };
+        let turned = placed_four(&stage, &registry, tenant, (other, fresh), own).await;
+        assert_eq!(taken(&turned, 1), 2, "{tenant}, four keys: {turned:?}");
+        assert_eq!(taken(&turned, 2), 2, "{tenant}, four keys: {turned:?}");
     }
 }

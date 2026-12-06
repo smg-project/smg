@@ -785,3 +785,100 @@ fn a_shadow_no_lone_request_reaches_is_refused_over_a_host_that_says_so() {
     let pair = r#"{"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},"shadow":{"prefill":"q","decode":"q"}}"#;
     assert_eq!(answered(pair), None);
 }
+
+/// A document whose `tenants` is the JSON object `section`.
+fn bounding(section: &str) -> PolicySpec {
+    doc(&format!(
+        r#"{{"apiVersion":"smg.policy/v1","tenants":{section},"profiles":{{"p":{{"pick":"best"}}}}}}"#
+    ))
+}
+
+/// A document that states a tenant's highest band (`tenants`) is taken by
+/// a host that states each request's tenant and its band, in a build with
+/// the engine over worker lists. Under a host that says one of the two
+/// words, or neither, the section is told as not in this build, by its
+/// path. A section with no entry asks nothing of a host. A fault of the
+/// section's shape outranks what the build lacks: an empty id, and more
+/// than 1,024 ids. The key `"*"` stands beside the ids and is not counted.
+#[test]
+fn a_tenants_section_is_taken_by_a_host_that_states_tenants_and_bands() {
+    let section = bounding(r#"{"acme":{"max_priority":-1},"*":{"max_priority":0}}"#);
+    let lacks = || SpecError::NotInBuild {
+        path: "tenants".to_owned(),
+        what: "a tenant's highest band",
+    };
+    let stock = StageRegistry::builtin;
+    for host in [
+        stock(),
+        stock().stating_tenants(),
+        stock().stating_priorities(),
+    ] {
+        assert_eq!(section.validate_in(&host, &[]).err(), Some(lacks()));
+        let empty = bounding("{}").validate_in(&host, &[]);
+        assert!(empty.is_ok(), "a section with no entry asks nothing");
+    }
+    let said = "tenants: a tenant's highest band is not in this build";
+    assert_eq!(lacks().to_string(), said);
+    let both = stock().stating_tenants().stating_priorities();
+    // The section reads a request's tenant and its band: its host states
+    // both of each request under it.
+    #[cfg(feature = "in-process")]
+    {
+        let taken = section.validate_in(&both, &[]).expect("the section");
+        assert_eq!(taken.asks_of_callers(), (true, true));
+        let unread = bounding("{}").validate_in(&both, &[]).expect("none");
+        assert_eq!(unread.asks_of_callers(), (false, false));
+    }
+    #[cfg(not(feature = "in-process"))]
+    assert_eq!(section.validate_in(&both, &[]).err(), Some(lacks()));
+
+    // An empty id is refused, under a host that would not take the section.
+    let unnamed = bounding(r#"{"":{"max_priority":0}}"#);
+    let refusal = unnamed.validate_in(&stock(), &[]).err();
+    assert_eq!(refusal, Some(refused("tenants", "\"\"", "a tenant id")));
+    let said = refusal.map(|refusal| refusal.to_string());
+    assert_eq!(said.as_deref(), Some(r#"tenants = "" is not a tenant id"#));
+
+    // The most ids stand beside the key `"*"`, and one more is refused by
+    // the section's path.
+    let listing = |ids: usize| {
+        let ids = (0..ids).map(|at| format!(r#""tenant-{at}":{{}}"#));
+        let entries: Vec<String> = ids.chain([r#""*":{}"#.to_owned()]).collect();
+        bounding(&format!("{{{}}}", entries.join(",")))
+    };
+    #[cfg(feature = "in-process")]
+    assert!(listing(1_024).validate_in(&both, &[]).is_ok());
+    let over = SpecError::TooManyListed {
+        path: "tenants",
+        count: 1_025,
+        max: 1_024,
+    };
+    assert_eq!(listing(1_025).validate_in(&stock(), &[]).err(), Some(over));
+}
+
+/// A test host none of whose requests is of a tenant but `acme`.
+struct AcmeAlone;
+
+impl Callers for AcmeAlone {
+    fn tenant(&self, id: &str) -> Option<&'static str> {
+        (id != "acme").then_some(NO_TENANT)
+    }
+}
+
+/// Over a catalog whose host says what a caller of its requests can be,
+/// each id of the section is asked of the host's rule for a tenant, as a
+/// binding's `match.tenant` is. An id that no request of the host has is
+/// refused by the section's path, with the id and the host's reason. The
+/// key `"*"` names no tenant, and the host is not asked of it.
+#[test]
+fn a_tenant_no_request_of_the_host_is_of_is_refused_at_the_section() {
+    let resolving = stating().resolving_callers(AcmeAlone);
+    let answered = |section: &str| bounding(section).validate_in(&resolving, &[]).err();
+    let refusal = answered(r#"{"acme":{},"nobody":{"max_priority":0},"*":{}}"#);
+    assert_eq!(refusal, Some(refused("tenants", "nobody", NO_TENANT)));
+    let said = refusal.map(|refusal| refusal.to_string());
+    let reads = "tenants = nobody is not a tenant a request of this host is of";
+    assert_eq!(said.as_deref(), Some(reads));
+    #[cfg(feature = "in-process")]
+    assert_eq!(answered(r#"{"acme":{},"*":{"max_priority":0}}"#), None);
+}

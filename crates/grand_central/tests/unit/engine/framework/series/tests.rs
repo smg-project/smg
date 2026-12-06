@@ -1,11 +1,10 @@
 //! The cases of the engine's series as text: what a scrape's page holds of
-//! an engine's counts and lines, row for row. Each case hands the text the
-//! rows the engine's own readers tell (`Admitted::counts`,
+//! an engine's counts and load limits, row for row. Each case hands the
+//! text the rows the engine's own readers tell (`Admitted::counts`,
 //! `Admitted::tickets`, `Admitted::uses`), so the text is held apart from
-//! what an engine counts.
-//! The cases of the counts themselves stand with the engine's own
-//! (tests/unit/engine/in_process/admitted), and so does the case that an
-//! engine with no admission on leaves a page as it was.
+//! what an engine counts. The cases of the counts themselves stand with the
+//! engine's own (tests/unit/engine/in_process/admitted), and so does the
+//! case that an engine with no admission on leaves a page as it was.
 //!
 //! No classic policy keeps an admission, so these series have no classic
 //! reference: the page is held to the design's table of series, name for
@@ -30,10 +29,10 @@ fn count(
     }
 }
 
-/// One line as the engine tells it: the line at `.2` of the admission
-/// `.0` in the pool of the model `.1`, what its workers hold over what
-/// they can hold, and the workers it counts.
-type Line<'a> = ((&'a str, &'a str, usize), (f64, f64), u32);
+/// One load limit as the engine tells it: the load limit at `.2` of the
+/// admission `.0` in the pool of the model `.1`, what its workers hold over
+/// what they can hold, and the workers it counts.
+type LoadLimit<'a> = ((&'a str, &'a str, usize), (f64, f64), u32);
 
 /// The tickets of `admission` as the engine tells them where none ended:
 /// each of `bands` at zero, the contract's four by number and the others
@@ -49,12 +48,12 @@ fn no_ticket<'a>(admission: &'a str, bands: &[Option<i32>]) -> TicketCounts<'a> 
 }
 
 /// The page of `counts`, of `tickets`, each with the tickets its admission
-/// holds now, and of `lines`, told in that order behind an earlier
+/// holds now, and of `load_limits`, told in that order behind an earlier
 /// family's text: what the writer appends.
 fn page(
     counts: &[AdmissionCount<'_>],
     tickets: &[(TicketCounts<'_>, u32)],
-    lines: &[Line<'_>],
+    load_limits: &[LoadLimit<'_>],
 ) -> String {
     let earlier = "# an earlier family's last line\n";
     let mut text = Text::default();
@@ -62,8 +61,8 @@ fn page(
     for (told, waiting) in tickets {
         text.tickets(told, *waiting);
     }
-    for (names, (used, limit), workers) in lines {
-        text.line(*names, ratio(*used, *limit), *workers);
+    for (names, (used, limit), workers) in load_limits {
+        text.load_limit(*names, ratio(*used, *limit), *workers);
     }
     let mut out = String::from(earlier);
     text.write(&mut out);
@@ -84,9 +83,9 @@ fn nothing_told_writes_nothing() {
 }
 
 /// One admission that holds one of the contract's bands and every other
-/// band as one, with one line: the whole text. Each of the six families
+/// band as one, with one load limit: the whole text. Each of the six families
 /// stands once, under its help and its type. A count is written as told,
-/// a zero too. No ticket is issued under log-only, so each band reads
+/// a zero too. No ticket is issued under count-only, so each band reads
 /// zero under each end of a ticket, and the admission reads zero tickets
 /// held and an empty histogram of the wait, under each of its bounds.
 #[test]
@@ -98,7 +97,7 @@ fn a_page_holds_each_family_once_with_its_rows() {
         count("low", None, AdmissionResult::WouldHold, 0),
     ];
     let tickets = [(no_ticket("low", &[Some(-100), None]), 0)];
-    let lines = [(("low", "sample-model", 0), (3.0, 12.0), 4)];
+    let load_limits = [(("low", "sample-model", 0), (3.0, 12.0), 4)];
     let expected = "\
 # HELP smg_policy_admission_requests_total Requests of a held band by their first answer.
 # TYPE smg_policy_admission_requests_total counter
@@ -138,20 +137,20 @@ smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"3600\"} 0
 smg_policy_admission_wait_seconds_bucket{admission=\"low\",le=\"+Inf\"} 0
 smg_policy_admission_wait_seconds_sum{admission=\"low\"} 0
 smg_policy_admission_wait_seconds_count{admission=\"low\"} 0
-# HELP smg_policy_admission_line_use_ratio A line's use over its limit. At 1 the line is crossed. An encoders' line with no list that holds a worker reads 0.
-# TYPE smg_policy_admission_line_use_ratio gauge
-smg_policy_admission_line_use_ratio{admission=\"low\",model=\"sample-model\",line=\"0\"} 0.25
-# HELP smg_policy_admission_line_workers The workers a line counts. Zero says its reports are stale.
-# TYPE smg_policy_admission_line_workers gauge
-smg_policy_admission_line_workers{admission=\"low\",model=\"sample-model\",line=\"0\"} 4
+# HELP smg_policy_admission_load_limit_use_ratio A load limit's use over its ceiling. At 1 the load limit is crossed. An encoders' load limit with no list that holds a worker reads 0.
+# TYPE smg_policy_admission_load_limit_use_ratio gauge
+smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"sample-model\",load_limit=\"0\"} 0.25
+# HELP smg_policy_admission_load_limit_workers The workers a load limit counts. Zero says its reports are stale.
+# TYPE smg_policy_admission_load_limit_workers gauge
+smg_policy_admission_load_limit_workers{admission=\"low\",model=\"sample-model\",load_limit=\"0\"} 4
 ";
-    assert_eq!(page(&counts, &tickets, &lines), expected);
+    assert_eq!(page(&counts, &tickets, &load_limits), expected);
 }
 
-/// Two admissions, the second's counts told between two bands of the
-/// first: each has its own rows once, in the order its tickets are told.
-/// An admission with no line yet has its counts and no row of a line, and
-/// a page with no line holds four families.
+/// Two admissions, the second's counts told between two bands of the first:
+/// each has its own rows once, in the order its tickets are told. An
+/// admission with no load limit yet has its counts and no row of a load
+/// limit, and a page with no load limit holds four families.
 #[test]
 fn each_admission_has_its_own_rows_once() {
     let counts = [
@@ -184,7 +183,7 @@ fn each_admission_has_its_own_rows_once() {
     // Three bands were told, each under the five ends of a ticket.
     assert_eq!(of("smg_policy_admission_tickets_total").len(), 15);
     assert_eq!(told.matches("# TYPE ").count(), 4, "{told}");
-    assert!(!told.contains("smg_policy_admission_line_"), "{told}");
+    assert!(!told.contains("smg_policy_admission_load_limit_"), "{told}");
 }
 
 /// An admission that holds requests answers by four names, and each
@@ -252,23 +251,23 @@ fn a_bound_of_the_wait_is_labelled_by_the_seconds_it_is_counted_by() {
     }
 }
 
-/// A line that counts no worker has no limit to stand under. Its pool has
-/// no room, so its ratio reads 1, where a crossed line begins, and its
-/// workers read zero: the alarm of stale reports. A line over its limit
-/// reads above 1.
+/// A load limit that counts no worker has no ceiling to stand under. Its
+/// pool has no room, so its ratio reads 1, where a crossed load limit
+/// begins, and its workers read zero: the alarm of stale reports. A load
+/// limit over its ceiling reads above 1.
 #[test]
 fn a_line_with_no_worker_reads_a_crossed_line() {
-    let lines = [
+    let load_limits = [
         (("low", "m", 0), (0.0, 0.0), 0),
         (("low", "m", 1), (9.0, 6.0), 3),
     ];
     assert_eq!(
-        rows(&page(&[], &[], &lines)),
+        rows(&page(&[], &[], &load_limits)),
         [
-            "smg_policy_admission_line_use_ratio{admission=\"low\",model=\"m\",line=\"0\"} 1",
-            "smg_policy_admission_line_use_ratio{admission=\"low\",model=\"m\",line=\"1\"} 1.5",
-            "smg_policy_admission_line_workers{admission=\"low\",model=\"m\",line=\"0\"} 0",
-            "smg_policy_admission_line_workers{admission=\"low\",model=\"m\",line=\"1\"} 3",
+            "smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"m\",load_limit=\"0\"} 1",
+            "smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"m\",load_limit=\"1\"} 1.5",
+            "smg_policy_admission_load_limit_workers{admission=\"low\",model=\"m\",load_limit=\"0\"} 0",
+            "smg_policy_admission_load_limit_workers{admission=\"low\",model=\"m\",load_limit=\"1\"} 3",
         ]
     );
 }
@@ -279,9 +278,9 @@ fn a_line_with_no_worker_reads_a_crossed_line() {
 #[test]
 fn a_label_value_is_escaped() {
     let odd = "a\"b\\c\nd";
-    let lines = [((odd, odd, 0), (1.0, 2.0), 1)];
+    let load_limits = [((odd, odd, 0), (1.0, 2.0), 1)];
     let counts = [count(odd, None, AdmissionResult::WouldHold, 1)];
-    let told = page(&counts, &[(no_ticket(odd, &[None]), 0)], &lines);
+    let told = page(&counts, &[(no_ticket(odd, &[None]), 0)], &load_limits);
     let wait = |row: &&str| row.starts_with("smg_policy_admission_wait_seconds");
     let name = "admission=\"a\\\"b\\\\c\\nd\"";
     assert_eq!(rows(&told).into_iter().filter(wait).count(), 15);
@@ -299,8 +298,8 @@ fn a_label_value_is_escaped() {
             "smg_policy_admission_tickets_total{admission=\"a\\\"b\\\\c\\nd\",band=\"other\",end=\"client\"} 0",
             "smg_policy_admission_tickets_total{admission=\"a\\\"b\\\\c\\nd\",band=\"other\",end=\"abandoned\"} 0",
             "smg_policy_admission_held{admission=\"a\\\"b\\\\c\\nd\"} 0",
-            "smg_policy_admission_line_use_ratio{admission=\"a\\\"b\\\\c\\nd\",model=\"a\\\"b\\\\c\\nd\",line=\"0\"} 0.5",
-            "smg_policy_admission_line_workers{admission=\"a\\\"b\\\\c\\nd\",model=\"a\\\"b\\\\c\\nd\",line=\"0\"} 1",
+            "smg_policy_admission_load_limit_use_ratio{admission=\"a\\\"b\\\\c\\nd\",model=\"a\\\"b\\\\c\\nd\",load_limit=\"0\"} 0.5",
+            "smg_policy_admission_load_limit_workers{admission=\"a\\\"b\\\\c\\nd\",model=\"a\\\"b\\\\c\\nd\",load_limit=\"0\"} 1",
         ]
     );
     assert_eq!(escaped("plain-model"), "plain-model");

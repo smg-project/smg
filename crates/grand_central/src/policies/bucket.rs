@@ -144,14 +144,14 @@ const fn sized_by(tokens: u32, chars: u32) -> u32 {
 
 /// The absolute part of the balance rule, in booked tokens, when the
 /// document names none.
-pub const DEFAULT_ABS_THRESHOLD: u32 = 64;
+pub(crate) const DEFAULT_ABS_THRESHOLD: u32 = 64;
 
 /// The relative part of the balance rule when the document names none.
-pub const DEFAULT_REL_THRESHOLD: f32 = 1.5;
+pub(crate) const DEFAULT_REL_THRESHOLD: f32 = 1.5;
 
 /// The bookings' window and the cut's cadence, in seconds, when the document
 /// names none.
-pub const DEFAULT_ADJUST_INTERVAL_S: u32 = 5;
+pub(crate) const DEFAULT_ADJUST_INTERVAL_S: u32 = 5;
 
 /// The bucket scorer: the owner of the request's size first and every other
 /// survivor at zero, or the least booked survivor first when the balance

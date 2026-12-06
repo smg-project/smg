@@ -1031,8 +1031,13 @@ impl Deciding {
 
     /// Counts a decision that panicked, and writes one line for a streak
     /// of them: the decider's own catch and the engine's alike.
+    ///
+    /// The frame's filing may not have run. The word of a charge that its
+    /// decision left with this thread ends here, untrued
+    /// ([`frame_decision::faulted`]): no filing of a later frame finds it.
     fn fault_said(&self) {
         self.reads.counts.faults.fetch_add(1, Ordering::Relaxed);
+        frame_decision::faulted();
         if !self.faulted {
             error!(
                 decider = thread::current().name().unwrap_or_default(),

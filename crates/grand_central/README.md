@@ -1,6 +1,6 @@
 # Grand Central
 
-Grand Central chooses the worker that serves each request.
+Grand Central chooses the worker that serves each request: a *worker* is one model server that can answer requests.
 You write its rules in a *policy spec*, a YAML or JSON file.
 It runs inside the SMG gateway, in a standalone controller that several gateways ask, or inside a Rust program of your own.
 
@@ -29,7 +29,7 @@ profiles:
 
 A *profile* is one way to choose a worker.
 A *binding* says which requests use which profile.
-This spec has no bindings, so its one profile serves every request that takes one worker, whatever its model.
+This spec has no bindings, so its one profile serves every request that one worker answers alone, whatever its model.
 [Write a policy spec](docs/write-a-spec.md) covers the file's shape, and how to check a spec before it runs.
 
 ## How a decision works
@@ -38,11 +38,13 @@ A profile runs three steps over the workers that serve the request's model:
 
 1. **Filter.** Each filter drops workers that should not take the request.
 2. **Score.** Each scorer rates the workers that are left, from 0 to 1.
-3. **Pick.** One picker chooses from the scores: one worker, and up to three alternates.
+3. **Pick.** One picker chooses from the scores: one worker, and up to three alternates in case that worker cannot take the request.
 
 A decision that finds no worker is a *shed*: a refusal that names its reason and, usually, the stage or check that stopped the decision.
-By default a `single` decision does not shed at once: it runs its filters again with the overload check lifted.
-If that still leaves no worker, it runs them once more and lets in workers that only look unresponsive.
+A *stage* is one filter, scorer or picker.
+
+By default, a request that one worker answers alone is not refused at once: its filters run again, and `not-overloaded` drops nobody.
+If that still leaves no worker, the filters run once more and let in workers that only look unresponsive.
 [How a decision works](docs/how-a-decision-works.md) follows one request through each step.
 
 ## Where to go next
@@ -88,4 +90,4 @@ cargo run -p smg-grand-central --features in-process --example in_process
 
 [What works where](docs/what-works-where.md) sets each feature against the four programs that run a spec.
 The reference lists each case that this build refuses: [What is not built yet](REFERENCE.md#what-is-not-built-yet).
-It still calls the policy spec "the policy document".
+The reference calls the policy spec "the policy document".

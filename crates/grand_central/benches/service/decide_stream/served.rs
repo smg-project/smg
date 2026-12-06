@@ -32,6 +32,9 @@ const PRESET: &str = "least_load";
 /// The document of a row of hashed prompts: the preset that reads sent
 /// prefixes.
 const HASHED_PRESET: &str = "cache_aware";
+/// The budget of tokens a minute that a limited row's admission states: no
+/// run spends it, so no request of the row is refused.
+const BUDGET: u32 = u32::MAX;
 
 /// The pair plan of the pair count cell: the plan of the engine's own
 /// pair cells (`pair_classes`), least load on each side.
@@ -272,6 +275,9 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
             document.bindings[0].shadow = named;
         }
     }
+    if shape.road.limited() {
+        document = limited(&document);
+    }
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     store.apply(spec).expect("above the unbound start");
     // The first model's members of each side, read off the holder's cut.
@@ -291,6 +297,23 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
             break;
         }
     }
+}
+
+/// `document` under a limit of tokens: its first binding names an admission
+/// that is on, with one limit of [`BUDGET`] tokens a minute for the
+/// admission, in `enforce`. The admission states no load limit, so it holds no
+/// request: every decision of the row is charged and placed.
+fn limited(document: &PolicySpec) -> PolicySpec {
+    let mut written = serde_json::to_value(document).expect("the document serializes");
+    let limit = serde_json::json!({
+        "by": "admission",
+        "tokens_per_minute": BUDGET,
+        "mode": "enforce",
+    });
+    written["admissions"] =
+        serde_json::json!({ "batch": { "enabled": true, "rate_limits": [limit] } });
+    written["bindings"][0]["admission"] = "batch".into();
+    serde_json::from_value(written).expect("a well-formed document")
 }
 
 /// Serves a controller over the shape's fleet; returns once it leads.

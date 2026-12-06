@@ -2,6 +2,8 @@
 //! of a gateway's own process to the engine's one text writer
 //! ([`Engine::render_series`](crate::engine::Engine::render_series)).
 
+use std::sync::atomic::Ordering;
+
 use super::InProcess;
 
 impl InProcess {
@@ -17,16 +19,18 @@ impl InProcess {
     /// - `smg_policy_admission_requests_total{admission,band,result}`, a
     ///   counter: what [`Self::admission_counts`] tells, a count of zero
     ///   too. `band` is one of the contract's four numbers, or `other`.
-    ///   `result` is `passed` or `would-hold` under `log-only`, and
+    ///   `result` is `passed` or `would-hold` under `count-only`, and
     ///   `passed`, `held`, `full` or `closed` under an admission that
     ///   holds requests.
-    /// - `smg_policy_admission_line_use_ratio{admission,model,line}` and
-    ///   `smg_policy_admission_line_workers{admission,model,line}`, two
-    ///   gauges: what [`Self::admission_lines`] tells. `line` is the
-    ///   line's place in its admission's list, from zero. A line that
-    ///   counts no worker reads a ratio of 1: its pool has no room. A
-    ///   line of the encoders whose pool holds no list with a worker
-    ///   reads 0: it closes nothing.
+    /// -
+    ///   `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}`
+    ///   and
+    ///   `smg_policy_admission_load_limit_workers{admission,model,load_limit}`,
+    ///   two gauges: what [`Self::admission_load_limits`] tells.
+    ///   `load_limit` is the load limit's place in its admission's list,
+    ///   from zero. A load limit that counts no worker reads a ratio of 1:
+    ///   its pool has no room. A load limit of the encoders whose pool
+    ///   holds no list with a worker reads 0: it closes nothing.
     /// - `smg_policy_admission_tickets_total{admission,band,end}`, a
     ///   counter: the tickets that ended, one end a ticket. `end` is
     ///   `turn` where the ask that followed the ticket's turn took it up,
@@ -46,10 +50,10 @@ impl InProcess {
     ///   10, 30, 60, 300, 900 and 3600 seconds, with `+Inf` behind them,
     ///   and its count is the sum of the tickets' rows.
     ///
-    ///   No ticket is issued under `log-only`, so the three count nothing
+    ///   No ticket is issued under `count-only`, so the three count nothing
     ///   more there. They read zero where the admission's name never held
     ///   a request. A spec that turns an admission from `enforce` to
-    ///   `log-only` keeps what the name counted, and each ticket it frees
+    ///   `count-only` keeps what the name counted, and each ticket it frees
     ///   counts as a `turn`.
     ///
     ///   A host under a controller holds a request whose first ask got no
@@ -69,7 +73,7 @@ impl InProcess {
     ///   place, or one that follows that ticket. A controller's ticket
     ///   that takes the place of a ticket the engine issued keeps
     ///   nothing: the engine counts that request again where it later
-    ///   decides it. A spec that turns the admission to `log-only` while
+    ///   decides it. A spec that turns the admission to `count-only` while
     ///   the own ticket waits counts the request by its own mode, as it
     ///   counts one on the engine's own ticket. The own ticket is never
     ///   `abandoned`. Its controller counts the request once a frame:
@@ -78,16 +82,17 @@ impl InProcess {
     /// A limit's three, under a document whose admission that is on states
     /// a limit:
     ///
-    /// - `smg_policy_admission_limit_requests_total{admission,limit,result,amount}`,
+    /// -
+    ///   `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`,
     ///   a counter: the requests at their first decision by the limit's
-    ///   answer, a count of zero too. `limit` is the limit's place in its
-    ///   admission's list, from zero. `result` is `passed`, `refused`,
+    ///   answer, a count of zero too. `rate_limit` is the limit's place in
+    ///   its admission's list, from zero. `result` is `passed`, `refused`,
     ///   `would-refuse`, `no-tenant` or `past-bound`. No limit refuses a
-    ///   request under `log-only`, so `refused` reads zero. A count goes
-    ///   on across an applied document where the limit at that place of
-    ///   the admission's list counts by the same key, and states a kind
-    ///   of token as it did or none as it did. A limit that gains its
-    ///   first kind, or loses its last, counts from zero.
+    ///   request under `count-only`, so `refused` reads zero. A count goes on
+    ///   across an applied document where the limit at that place of the
+    ///   admission's list counts by the same key, and states a kind of
+    ///   token as it did or none as it did. A limit that gains its first
+    ///   kind, or loses its last, counts from zero.
     ///
     ///   `amount` names the first amount that had no room for the
     ///   request, under `refused` and `would-refuse`: `requests`,
@@ -95,18 +100,32 @@ impl InProcess {
     ///   a row for each amount the limit states, and for one that it
     ///   counted under a document before. Their sum is the
     ///   result's count. A row of another result bears no such label.
-    /// - `smg_policy_admission_limit_counters{admission,limit}`, a gauge:
-    ///   the counters the limit holds now. A limit by admission holds
-    ///   one, and a limit by tenant one for each tenant whose budget is
-    ///   not full again, 65,536 at the most.
-    /// - `smg_policy_admission_limit_tokens_total{admission,limit,kind}`,
-    ///   a counter: the tokens of the requests the limit charged, as
-    ///   their good ends told them. `kind` is `uncached`, `cached` or
-    ///   `output`. A limit that states a kind of token has the three
-    ///   rows, a count of zero too, and a limit that states none has no
-    ///   row. An end that states no count adds nothing, and an end that
-    ///   states its output alone adds to `output`. A count goes on across
-    ///   an applied document as the limit's counters do.
+    /// - `smg_policy_admission_rate_limit_counters{admission,rate_limit}`,
+    ///   a gauge: the counters the limit holds now. A limit by admission
+    ///   holds one, and a limit by tenant one for each tenant whose budget
+    ///   is not full again, 65,536 at the most.
+    /// -
+    ///   `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}`,
+    ///   a counter: the tokens of the requests the limit charged, as their
+    ///   good ends told them. `kind` is `uncached`, `cached` or `output`. A
+    ///   limit that states a kind of token has the three rows, a count of
+    ///   zero too, and a limit that states none has no row. An end that
+    ///   states no count adds nothing, and an end that states its output
+    ///   alone adds to `output`. A count goes on across an applied document
+    ///   as the limit's counters do.
+    ///
+    /// One more, under a document that states a tenant's highest band
+    /// (`tenants`), with an admission or with none:
+    ///
+    /// - `smg_policy_tenant_priority_cut_total`, a counter with no label:
+    ///   the requests whose stated band stood over the highest band of
+    ///   their tenant, a count of zero too. A request is counted once, at
+    ///   its first decision: a retry, a request that states a ticket, an
+    ///   ask made again and a pair's decode decided again count nothing.
+    ///   The count is the engine's own, for its life, so it goes on
+    ///   across the documents put in force. A host under a controller
+    ///   counts the requests it decides or holds itself, and its
+    ///   controller counts each first frame it decides.
     ///
     /// Each family is written once, with its `# HELP` and its `# TYPE`
     /// line ahead of its rows, and a family with no row is not written.
@@ -120,6 +139,7 @@ impl InProcess {
     pub fn render_series(&self, out: &mut String) {
         let document = self.in_force();
         let engine = document.spec.engine();
+        engine.render_tenant_cuts(self.band_cuts.load(Ordering::Relaxed), out);
         if engine.admitted().is_none() {
             return;
         }

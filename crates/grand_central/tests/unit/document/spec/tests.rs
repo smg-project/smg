@@ -158,10 +158,10 @@ pub(in crate::document) fn doc(text: &str) -> PolicySpec {
     serde_json::from_str(text).expect("a well-formed document")
 }
 
-/// An admission that writes its required fields alone: one line, the
+/// An admission that writes its required fields alone: one load limit, the
 /// longest wait, the cap and the retry range.
 pub(in crate::document) fn least_admission() -> Admission {
-    let written = r#"{"lines":[{"used":{"sent.requests":1},"capacity":4}],
+    let written = r#"{"load_limits":[{"used":{"sent.requests":1},"capacity":4}],
         "queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{"min":1,"max":2}}"#;
     serde_json::from_str(written).expect("a well-formed admission")
 }
@@ -626,14 +626,18 @@ fn a_kind_with_no_value_reads_as_left_out() {
 }
 
 /// A key written twice in one of the document's maps is refused by name
-/// where it is read: the profiles, the index and a binding's profiles.
-/// A JSON document ran the last of the two before.
+/// where it is read: the profiles, the index, the tenants and a binding's
+/// profiles. A JSON document ran the last of the two before.
 #[test]
 fn a_map_key_written_twice_is_refused_by_name() {
     let documents = [
         (
             r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"random"},"p":{"pick":"round-robin"}}}"#,
             "p",
+        ),
+        (
+            r#"{"apiVersion":"smg.policy/v1","tenants":{"acme":{},"acme":{"max_priority":1}},"profiles":{"p":{"pick":"random"}}}"#,
+            "acme",
         ),
         (
             r#"{"apiVersion":"smg.policy/v1","index":{"a*":{},"a*":{"ttl_s":1}},"profiles":{"p":{"pick":"random"}}}"#,
@@ -660,7 +664,7 @@ fn a_map_key_written_twice_is_refused_by_name() {
     assert_eq!(read.bindings[0].profiles["single"], "p");
 }
 
-/// The YAML form of the three maps is refused in the same words: its
+/// The YAML form of the four maps is refused in the same words: its
 /// reader hands a key written twice to the map's own read, which kept
 /// the last of the two before.
 #[test]
@@ -669,6 +673,10 @@ fn a_map_key_written_twice_in_yaml_is_refused_by_name() {
         (
             "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\n  p: {pick: round-robin}\n",
             "p",
+        ),
+        (
+            "apiVersion: smg.policy/v1\ntenants:\n  acme: {}\n  acme: {max_priority: 1}\nprofiles:\n  p: {pick: random}\n",
+            "acme",
         ),
         (
             "apiVersion: smg.policy/v1\nindex:\n  \"a*\": {}\n  \"a*\": {ttl_s: 1}\nprofiles:\n  p: {pick: random}\n",

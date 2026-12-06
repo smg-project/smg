@@ -2,7 +2,8 @@
 //! asked for an entry, a tree's page beside the request's blocks,
 //! conversations alike past the blocks a host hashes, a partition's marker,
 //! many callers at once, the one tree the host and the engine read and
-//! write, and a tree lent for a side's phase.
+//! write, the workers at one address beside a holder that is no worker of
+//! the list, and a tree lent for a side's phase.
 
 use super::*;
 
@@ -277,6 +278,32 @@ fn the_host_and_the_engine_read_and_write_one_tree() {
     let found = tree.match_prefix_with_counts(&longer);
     assert_eq!(found.matched_token_count, longer.len());
     assert_eq!(&*found.tenant, address(0));
+}
+
+/// A tree names a worker by its address, and the table finds the rows at an
+/// address by a word of it, each held to the address itself. Workers that
+/// share an address are each named, in the order of their rows. A holder
+/// whose address is no worker's of the list names nobody: a worker of
+/// another list of the model, or one that left, though its address begins
+/// as a worker's does.
+#[test]
+fn a_tree_names_every_worker_at_an_address_and_nobody_at_a_strangers() {
+    let (affinity, tree) = lending(false);
+    let mut bed = Bed::new(affinity, preset("cache_aware"), 4);
+    // The worker at 3 stands at the address of the worker at 1.
+    bed.workers[3] = ready_worker(&address(1), MODEL);
+    let asked = tokens(1_000, 4);
+    assert!(bed.keyed(&asked, 0, Some(1)).is_empty());
+    assert_eq!(bed.keyed(&asked, 0, None), [(1, 0, 4), (3, 0, 4)]);
+    // The host stored another prompt for two workers that have no row here.
+    let other = tokens(5_000, 4);
+    for stranger in [
+        format!("{}0", address(2)),
+        "http://elsewhere:8000".to_owned(),
+    ] {
+        tree.match_and_insert_with(&other, |_| Some(stranger.as_str()));
+        assert!(bed.keyed(&other, 0, None).is_empty(), "{stranger}");
+    }
 }
 
 /// The host is asked for the entry once a decision, with the tree's page,

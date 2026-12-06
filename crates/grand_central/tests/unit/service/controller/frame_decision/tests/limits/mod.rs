@@ -3,8 +3,8 @@
 //! its binding's admission, by the size the frame states of its request's
 //! body. A limit in `enforce` refuses a frame over its budget: a single
 //! request's, a pair's and an encode request's. The controller builds each
-//! budget with the limit's whole amount, and its catalog takes limits
-//! beside a line under either mode. A frame that names its worker is
+//! budget with the rate limit's whole amount, and its catalog takes rate limits
+//! beside a load limit under either mode. A frame that names its worker is
 //! charged the same on each road its number takes.
 
 use serde_json::{json, Value};
@@ -18,6 +18,8 @@ use crate::{
         Controller,
     },
 };
+
+mod trued;
 
 /// The document of generation `generation` whose first binding names the
 /// admission `batch`, written as `admission`: a single request's document
@@ -53,10 +55,10 @@ fn admitting(pair: bool, generation: u64, admission: &Value) -> PolicySpec {
     serde_json::from_value(written).expect("a well-formed document")
 }
 
-/// [`admitting`] under an admission that is on with no line: `limits`, at
+/// [`admitting`] under an admission that is on with no load limit: `limits`, at
 /// `share`.
 fn limiting(pair: bool, generation: u64, share: f64, limits: &Value) -> PolicySpec {
-    let admission = json!({ "enabled": true, "share": share, "limits": limits });
+    let admission = json!({ "enabled": true, "share": share, "rate_limits": limits });
     admitting(pair, generation, &admission)
 }
 
@@ -91,8 +93,8 @@ fn series_of(store: &MemoryStore) -> String {
 /// admission `batch`: its one row, or the sum of its rows by amount, which
 /// a refusal's two results are told by.
 fn counted(page: &str, place: usize, result: &str) -> u64 {
-    let name = "smg_policy_admission_limit_requests_total";
-    let row = format!(r#"{name}{{admission="batch",limit="{place}",result="{result}""#);
+    let name = "smg_policy_admission_rate_limit_requests_total";
+    let row = format!(r#"{name}{{admission="batch",rate_limit="{place}",result="{result}""#);
     let rows: Vec<&str> = page.lines().filter(|line| line.starts_with(&row)).collect();
     assert!(!rows.is_empty(), "no row {row} on the page:\n{page}");
     let count = |line: &&str| -> u64 {
@@ -159,10 +161,10 @@ fn a_frame_is_charged_at_its_controller_by_the_size_it_states() {
         served(&store, &objects, frame, GATEWAY, (now, now), None)
     };
     let page = series_of(&store);
-    assert!(page.contains("# TYPE smg_policy_admission_limit_requests_total counter\n"));
-    assert!(
-        page.contains("smg_policy_admission_limit_counters{admission=\"batch\",limit=\"0\"} 1\n")
-    );
+    assert!(page.contains("# TYPE smg_policy_admission_rate_limit_requests_total counter\n"));
+    assert!(page.contains(
+        "smg_policy_admission_rate_limit_counters{admission=\"batch\",rate_limit=\"0\"} 1\n"
+    ));
     assert_eq!(counted(&page, 0, "passed"), 0, "nothing charged yet");
 
     // Thirty tokens twice leave forty of the hundred.
@@ -290,8 +292,8 @@ fn a_pairs_frame_is_charged_and_refused_at_its_controller() {
     assert_eq!(requests, [2, 1]);
 }
 
-/// The catalog a controller serves takes an admission's limits, alone and
-/// beside a line under either mode. It takes the admission's `enforce`,
+/// The catalog a controller serves takes an admission's rate limits, alone and
+/// beside a load limit under either mode. It takes the admission's `enforce`,
 /// limits and all: a controller holds requests, for the gateways that say
 /// they do. It refuses a limit in `enforce` whose amount times `share` is
 /// under 1 as a gateway's does, by the limit's path: the document is one
@@ -305,28 +307,35 @@ fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 5 }]);
     let alone = judged(&limiting(false, 1, 0.25, &limits));
     assert!(alone.is_ok(), "limits alone are taken");
-    // The same limits beside a line: under `log-only` both halves run.
+    // The same rate limits beside a load limit: under `count-only` both
+    // halves run.
     let lined = |mode: &str| {
         json!({
             "enabled": true,
             "mode": mode,
-            "lines": [{ "used": { "sent.requests": 1.0 }, "capacity": 4.0 }],
+            "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity": 4.0 }],
             "queue_timeout_ms": 1000,
             "queue_size": 8,
             "retry_after_s": { "min": 1, "max": 2 },
-            "limits": limits
+            "rate_limits": limits
         })
     };
-    let counted = judged(&admitting(false, 1, &lined("log-only")));
-    assert!(counted.is_ok(), "limits beside a line under log-only");
+    let counted = judged(&admitting(false, 1, &lined("count-only")));
+    assert!(
+        counted.is_ok(),
+        "rate limits beside a load limit under count-only"
+    );
     // A controller holds requests: the hold's `enforce` is taken too.
     let held = judged(&admitting(false, 1, &lined("enforce")));
-    assert!(held.is_ok(), "limits beside a line under enforce");
+    assert!(
+        held.is_ok(),
+        "rate limits beside a load limit under enforce"
+    );
     // Nine tokens at a share of a tenth are under one token at a gateway.
     let starved = json!([{ "by": "admission", "tokens_per_minute": 9, "mode": "enforce" }]);
     let told = lacks(
-        "admissions.batch.limits[0].mode",
-        "a limit in `enforce` whose amount times `share` is under 1",
+        "admissions.batch.rate_limits[0].mode",
+        "a rate limit in `enforce` whose amount times `share` is under 1",
     );
     assert_eq!(refused(&limiting(false, 1, 0.1, &starved)), told);
     // Only counted, the same amount is taken.
@@ -341,13 +350,13 @@ fn naming(mut frame: proto::DecideRequest, number: u32) -> proto::DecideRequest 
 }
 
 /// The stock document `stock` as generation 1, with its first binding
-/// under the admission `batch`: on, with no line, and one limit that
+/// under the admission `batch`: on, with no load limit, and one rate limit that
 /// counts ten tokens a minute for the admission.
 fn counting(stock: &PolicySpec) -> PolicySpec {
     let mut written = serde_json::to_value(stock).expect("the document serializes");
     written["generation"] = json!(1);
     let limit = json!({ "by": "admission", "tokens_per_minute": 10 });
-    written["admissions"] = json!({ "batch": { "enabled": true, "limits": [limit] } });
+    written["admissions"] = json!({ "batch": { "enabled": true, "rate_limits": [limit] } });
     written["bindings"][0]["admission"] = json!("batch");
     serde_json::from_value(written).expect("a well-formed document")
 }
@@ -445,7 +454,7 @@ fn a_pairs_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
 }
 
 /// The encode plan's document of generation `generation` whose binding
-/// names the admission `batch`: on, with no line, `limits` at a whole
+/// names the admission `batch`: on, with no load limit, `limits` at a whole
 /// share.
 fn encoding(generation: u64, limits: &Value) -> PolicySpec {
     let sides = json!({ "encode": "encoders", "prefill": "prefills", "decode": "decodes" });
@@ -457,7 +466,7 @@ fn encoding(generation: u64, limits: &Value) -> PolicySpec {
             "prefills": { "filter": ["healthy"], "pick": "random" },
             "decodes": { "filter": ["healthy"], "pick": "random" }
         },
-        "admissions": { "batch": { "enabled": true, "limits": limits } },
+        "admissions": { "batch": { "enabled": true, "rate_limits": limits } },
         "bindings": [{ "plan": "epd", "profiles": sides, "admission": "batch" }]
     });
     serde_json::from_value(written).expect("a well-formed document")

@@ -16,7 +16,7 @@
 //! `docs/run-in-the-gateway.md` is the page of the gateway's three flags
 //! and its start, held as the try-it page is. Each page `docs/` gains beside
 //! these is held the same way with no row of its own here: a walk of the
-//! folder finds it, the design's three pages aside, and its own mark states
+//! folder finds it, the design's pages aside, and its own mark states
 //! the documents it shows running. A refused document on such a page still
 //! raises the one count of refusals here.
 //! `REFERENCE.md` holds the rest of the detail. Seventeen things are read:
@@ -213,9 +213,34 @@ const DECISION_DOCUMENTS: usize = 0;
 /// Its two commands are fenced as `sh` and its refusal as text.
 const IN_GATEWAY_DOCUMENTS: usize = 0;
 
-/// The design's pages under `docs/`: each is held to one sentence a row,
-/// and no other walk of this file reads it.
-const DESIGN: [&str; 3] = ["admission.md", "design.md", "rate-limit.md"];
+/// The design's pages under `docs/`. Each is held to one sentence a row, as
+/// every page there is, and to links that resolve. No other walk of this
+/// file reads a page of this list, and each name of the list is a page: the
+/// case of the links refuses a name that `docs/` does not hold.
+const DESIGN: [&str; 13] = [
+    "admission.md",
+    "design-controller.md",
+    "design-decisions.md",
+    "design-document.md",
+    "design-engine.md",
+    "design-gateway.md",
+    "design-hosts.md",
+    "design-lease-and-policies.md",
+    "design-proof.md",
+    "design-status.md",
+    "design-worker-data.md",
+    "design.md",
+    "rate-limit.md",
+];
+
+/// The design's pages, each by its name and its path under `docs/`.
+fn design() -> Vec<(&'static str, PathBuf)> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    DESIGN
+        .iter()
+        .map(|name| (*name, folder.join(name)))
+        .collect()
+}
 
 /// The mark by which a page the folder gained states the documents it
 /// shows running, up to the count. A page without the mark shows none.
@@ -226,9 +251,9 @@ const SHOWS: &str = "<!-- documents: ";
 /// gateway does, and the stock catalog refuses it at the limit's `by`.
 const TENANTS: &str = "<!-- a host that states tenants -->";
 
-/// The documents the pages show under that mark: the worked example of the
-/// page of a rate limit by tenant.
-const TENANT_DOCUMENTS: usize = 1;
+/// The documents the pages show under that mark: the two worked examples of
+/// the page of a rate limit by tenant.
+const TENANT_DOCUMENTS: usize = 2;
 
 /// The mark on the line before a document that turns on a hold. It runs
 /// under a host that states each request's priority band and says that it
@@ -592,7 +617,7 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
             let words = refusal(&block.body);
             assert!(
                 words.as_deref().is_some_and(|words| words.ends_with(
-                    ".by: a limit by tenant, under a host that states no tenant is not in this build"
+                    ".by: a rate limit by tenant, under a host that states no tenant is not in this build"
                 )),
                 "the stock catalog on a document by tenant of the {name} says {words:?}"
             );
@@ -603,7 +628,8 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
                 .err()
                 .map(|error| error.to_string());
             // The engine over worker lists counts a limit. A build without
-            // it refuses a limit of an admission that is on, at its `limits`.
+            // it refuses a limit of an admission that is on, at its
+            // `rate_limits`.
             #[cfg(feature = "in-process")]
             assert_eq!(
                 refused, None,
@@ -612,14 +638,14 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
             #[cfg(not(feature = "in-process"))]
             assert!(
                 refused.as_deref().is_some_and(|words| words
-                    .ends_with(".limits: a limit of an admission that is on is not in this build")),
+                    .ends_with(".rate_limits: a rate limit of an admission that is on is not in this build")),
                 "a document by tenant of the {name}, in a build without the engine over worker lists, says {refused:?}"
             );
         }
     }
     assert_eq!(
         shown, TENANT_DOCUMENTS,
-        "the pages show {TENANT_DOCUMENTS} document by tenant: a mark was lost, or a new one raises the count"
+        "the pages show {TENANT_DOCUMENTS} documents by tenant: a mark was lost, or a new one raises the count"
     );
 }
 

@@ -3,7 +3,7 @@
 //! generation that enters states its word on the holder. The uncached
 //! credit: a document that writes it passes, on every pass of the door.
 //! An admission that is on: the catalog a controller serves takes it
-//! under `log-only` and under `enforce`.
+//! under `count-only` and under `enforce`.
 
 use std::sync::Arc;
 
@@ -126,8 +126,8 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
 }
 
 /// A controller's door takes a document with an admission that is on
-/// under `log-only`, by the catalog a controller validates over: its
-/// engine is told each publication of its load monitor, so its lines are
+/// under `count-only`, by the catalog a controller validates over: its
+/// engine is told each publication of its load monitor, so its load limits are
 /// restated. The same admission under `enforce` is taken too: the
 /// catalog a controller serves says that it holds requests. A dry run
 /// answers what the apply would and applies nothing, and the apply then
@@ -137,7 +137,7 @@ fn a_controllers_door_takes_an_admission_under_log_only_and_under_enforce() {
     let admitting = |mode: &str| {
         let head = "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n";
         let on = format!("    enabled: true\n    mode: {mode}\n");
-        let lines = "    lines:\n      - used: { sent.requests: 1 }\n        capacity: 4\n";
+        let lines = "    load_limits:\n      - used: { sent.requests: 1 }\n        capacity: 4\n";
         let rest =
             "    queue_timeout_ms: 60000\n    queue_size: 8\n    retry_after_s: { min: 1, max: 2 }\n";
         let bindings = "bindings:\n  - profile: p\n    admission: batch\n";
@@ -146,7 +146,7 @@ fn a_controllers_door_takes_an_admission_under_log_only_and_under_enforce() {
     let store = Arc::new(MemoryStore::new());
     let served = Controller::served_catalog(StageRegistry::builtin());
     let door = Generations::new(Arc::clone(&store), Arc::new(served));
-    yaml(&door, admitting("log-only")).expect("an admission under log-only");
+    yaml(&door, admitting("count-only")).expect("an admission under count-only");
     let own = standing(&store);
 
     let dry = door.dry_run("", admitting("enforce").as_bytes(), Format::Yaml);

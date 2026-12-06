@@ -59,7 +59,7 @@ mod kv_feed;
 mod lease_words;
 mod lifecycle;
 mod membership;
-pub mod metrics;
+pub(crate) mod metrics;
 mod principal;
 pub(crate) mod readiness;
 mod replication;
@@ -93,8 +93,9 @@ use tonic::transport::{server::TcpIncoming, Server};
 use tonic_health::{server::HealthReporter, ServingStatus};
 use tracing::{error, info, warn};
 
+pub(crate) use self::admin::VERSION;
 pub use self::{
-    admin::{Version, VERSION},
+    admin::Version,
     config::{Config, ConfigError, DiscoverySettings, Listener, Scope, Tls},
     election::{ElectionConfig, LeaseError, LeasePlace},
     readiness::{Readiness, State},
@@ -125,7 +126,7 @@ use crate::{
 };
 
 /// The protobuf package of the controller's API.
-pub const PROTOCOL_PACKAGE: &str = "smg.policy.v1";
+pub(crate) const PROTOCOL_PACKAGE: &str = "smg.policy.v1";
 
 /// The gRPC service every scope is a part of (design 8: one service, four
 /// credentialed scopes), as the health service names it. Every listener
@@ -1248,7 +1249,7 @@ impl Controller {
             Ok(())
         });
         // The store's engine runs no task of its own, so this one tells it
-        // each publication of the load monitor: the lines of an admission
+        // each publication of the load monitor: the load limits of an admission
         // that is on read it (`frame_loads::tell_engine`).
         let (published, told_stop) = (shared.loads.clone(), stop.subscribe());
         let told = frame_loads::tell_engine(Arc::clone(&store), published, told_stop);

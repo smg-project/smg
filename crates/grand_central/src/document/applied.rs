@@ -20,7 +20,7 @@ use crate::engine::sticky_sessions::SessionTable;
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
-        Admission, AdmissionLimit, DecodePick, Digest, HashDepth, HashDepths, Needs,
+        Admission, AdmissionRateLimit, DecodePick, Digest, HashDepth, HashDepths, Needs,
         OverloadSwitch, Pairing, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
     },
     engine::{
@@ -463,7 +463,7 @@ impl AppliedSpec {
     ///
     /// Each one's document takes this generation's admissions as well
     /// ([`Engine::share_admitted`]): a request that names its profile is
-    /// judged over the lines every request of its binding reads, and is
+    /// judged over the load limits every request of its binding reads, and is
     /// held by them.
     ///
     /// A document that kept another object for a profile is let go, and a
@@ -958,8 +958,8 @@ impl AppliedSpec {
 /// Whether one of `admissions` is on and states a limit of tokens: a limit
 /// that writes `tokens_per_minute`, or the budget of one kind of token.
 fn limits_tokens<'a>(mut admissions: impl Iterator<Item = &'a Admission>) -> bool {
-    let of_tokens = AdmissionLimit::counts_tokens;
-    admissions.any(|admission| admission.enabled && admission.limits.iter().any(of_tokens))
+    let of_tokens = AdmissionRateLimit::counts_tokens;
+    admissions.any(|admission| admission.enabled && admission.rate_limits.iter().any(of_tokens))
 }
 
 #[cfg(test)]

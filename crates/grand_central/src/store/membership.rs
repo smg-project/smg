@@ -366,7 +366,7 @@ pub(crate) fn blank(name: &str) -> bool {
 
 /// The low bits of a life's number hold the store's epoch, counted from the
 /// door's base; the leader's term stands above them.
-pub const EPOCH_BITS: u32 = 40;
+pub(crate) const EPOCH_BITS: u32 = 40;
 
 /// The bound of a base and of an epoch, each: their sum and one stay inside
 /// the low bits.

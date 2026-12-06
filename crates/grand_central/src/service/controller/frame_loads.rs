@@ -10,7 +10,7 @@
 //! for no poll.
 //!
 //! One task of the serve holds the channel too ([`tell_engine`]). It tells
-//! the store's engine each publication, so the lines of an admission that
+//! the store's engine each publication, so the load limits of an admission that
 //! is on restate each worker by its new report.
 
 use std::{sync::Arc, time::Instant};
@@ -54,7 +54,7 @@ impl FrameLoads {
 }
 
 /// Tells the engine of `store` each publication on `channel`, until
-/// `stop`. The lines of an admission that is on read the snapshot
+/// `stop`. The load limits of an admission that is on read the snapshot
 /// ([`Applied::reported`](crate::store::applied::Applied::reported)), and
 /// restate each worker whose report is new in it. That engine runs no
 /// task of its own, which reads its host's channel in a gateway's

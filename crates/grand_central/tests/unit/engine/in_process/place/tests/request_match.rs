@@ -10,6 +10,7 @@ use kv_index::ChainIndex;
 use super::*;
 use crate::engine::{framework::InTheWay, view::fingerprint};
 
+mod by_name;
 mod held;
 mod keys;
 mod rings;
@@ -87,6 +88,29 @@ impl CacheIndexes for Hands {
     }
 
     fn block_size(&self, _: &str) -> Option<u32> {
+        None
+    }
+}
+
+/// A request's headers that carry none, and that have a worker's cache
+/// events store a prompt at their second read: the index learns the prompt
+/// inside a call, between the lookup of a name's binding and the placing
+/// behind it.
+pub(super) struct StoresAtItsSecondRead<'a> {
+    pub(super) engine: &'static InProcess,
+    pub(super) index: &'a ChainIndex,
+    pub(super) holder: &'a dyn Worker,
+    pub(super) tokens: &'a [u32],
+    pub(super) reads: Cell<u32>,
+}
+
+impl HeaderRead for StoresAtItsSecondRead<'_> {
+    fn header(&self, _: &str) -> Option<&[u8]> {
+        let read = self.reads.get();
+        self.reads.set(read + 1);
+        if read == 1 {
+            prompt_entry::stores(self.engine, self.index, self.holder, self.tokens);
+        }
         None
     }
 }
