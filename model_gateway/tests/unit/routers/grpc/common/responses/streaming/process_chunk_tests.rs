@@ -707,3 +707,41 @@ async fn tool_calls_of_any_index_order_keep_their_own_events_and_output() {
         assert_eq!(event["item"], output[at]);
     }
 }
+
+#[tokio::test]
+async fn closed_items_keep_the_text_they_gathered_not_a_copy() {
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    emitter.set_original_request(
+        serde_json::from_value(json!({"model": "test-model", "input": "hi"})).unwrap(),
+    );
+    let (tx, _rx) = mpsc::channel(256);
+
+    emitter
+        .process_chunk(&chunk(json!({"reasoning_content": "why"}), None), &tx)
+        .await
+        .unwrap();
+    let reasoning = emitter.reasoning_item.as_ref().unwrap().text.as_ptr();
+    emitter.close_reasoning_item(&tx).await.unwrap();
+    emitter
+        .process_chunk(&chunk(json!({"content": "Hello"}), None), &tx)
+        .await
+        .unwrap();
+    let answer = emitter.accumulated_text.as_ptr();
+    emitter.close_message_item(&tx).await.unwrap();
+
+    // The texts move into the kept items: a copy would allocate each whole
+    // text once more at its close.
+    let kept: Vec<_> = emitter
+        .output_items
+        .iter()
+        .map(|tracked| {
+            let item = tracked.item_data.as_ref().unwrap();
+            item["content"][0]["text"].as_str().unwrap().as_ptr()
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [reasoning, answer],
+        "each item holds the text it gathered, not a copy"
+    );
+}
