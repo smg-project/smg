@@ -116,9 +116,10 @@ async fn the_snapshot_call_restores_no_standby() {
         // leader's term, with no load row and no place of the log. No
         // standby starts from this answer.
         let slice = |slice: proto::snapshot_request::Slice| {
-            stated(proto::SnapshotRequest {
-                slices: vec![slice.into()],
-                ..proto::SnapshotRequest::default()
+            stated({
+                let mut snapshot_request = proto::SnapshotRequest::default();
+                snapshot_request.slices = vec![slice.into()];
+                snapshot_request
             })
         };
         let mut operator = client(leader.control).await;

@@ -85,17 +85,17 @@ async fn hello(addr: SocketAddr) -> (mpsc::Sender<GatewayFrame>, Streaming<Contr
         .await
         .expect("the stream opens")
         .into_inner();
-    let hello = Hello {
-        gateway_id: GATEWAY.to_owned(),
-        protocol_min: 2,
-        protocol_max: 2,
-        ..Hello::default()
-    };
+    let mut hello = Hello::default();
+    GATEWAY.clone_into(&mut hello.gateway_id);
+    hello.protocol_min = 2;
+    hello.protocol_max = 2;
     frames
-        .send(GatewayFrame {
-            seq: 0,
-            term_floor: 0,
-            frame: Some(Frame::Hello(hello)),
+        .send({
+            let mut gateway_frame = GatewayFrame::default();
+            gateway_frame.seq = 0;
+            gateway_frame.term_floor = 0;
+            gateway_frame.frame = Some(Frame::Hello(hello));
+            gateway_frame
         })
         .await
         .expect("the stream takes the Hello");
@@ -346,28 +346,28 @@ fn request(id: u64, models: &[String], road: Road, call: Option<u64>) -> DecideR
         }
         _ => Default::default(),
     };
-    DecideRequest {
-        request_id: match call {
-            None => key.to_vec(),
-            Some(_) => [key.as_slice(), [1].as_slice()].concat(),
-        },
-        facts: Some(WireFacts {
-            model: name.clone(),
-            seed: id,
-            budget_micros: BUDGET_MICROS,
-            phase: phase.into(),
-            block_hashes,
-            prompt_tokens,
-            hash_kind,
-            block_size,
-            ..WireFacts::default()
-        }),
-        constraints: None,
-        again: false,
-        decode_later: road.later(),
-        decode_of: call,
-        ..Default::default()
-    }
+    let mut decide_request = DecideRequest::default();
+    decide_request.request_id = match call {
+        None => key.to_vec(),
+        Some(_) => [key.as_slice(), [1].as_slice()].concat(),
+    };
+    decide_request.facts = Some({
+        let mut wire_facts = WireFacts::default();
+        wire_facts.model.clone_from(name);
+        wire_facts.seed = id;
+        wire_facts.budget_micros = BUDGET_MICROS;
+        wire_facts.phase = phase.into();
+        wire_facts.block_hashes = block_hashes;
+        wire_facts.prompt_tokens = prompt_tokens;
+        wire_facts.hash_kind = hash_kind;
+        wire_facts.block_size = block_size;
+        wire_facts
+    });
+    decide_request.constraints = None;
+    decide_request.again = false;
+    decide_request.decode_later = road.later();
+    decide_request.decode_of = call;
+    decide_request
 }
 
 /// The number of the request an answer's id names: the eight bytes its
@@ -452,7 +452,7 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
                 tally.busy += 1;
                 None
             }
-            Some(Answer::Credit(_)) | None => continue,
+            _ => continue,
         };
         // A pair's first pick on the road of a decode call, by its id of
         // eight bytes: the row's decision is the answer to its call. An
@@ -594,7 +594,7 @@ pub(super) async fn offer(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Ta
                 credit += u64::from(grant.window);
                 continue;
             }
-            None => continue,
+            _ => continue,
         };
         if let Some(pick) = &pick {
             ends.over(gateway, pick).await;
@@ -651,27 +651,26 @@ pub(super) fn session(
                 let mut seq = 0;
                 while let Some(together) = over.recv().await {
                     for Over { lease, served } in together {
-                        let dispatched = Dispatched {
-                            lease_id: lease,
-                            target_index: 0,
-                            side: Side::Single.into(),
-                            since_decision_micros: 0,
-                        };
-                        let completed = Completed {
-                            lease_id: lease,
-                            side: Side::Single.into(),
-                            served,
-                            status: 200,
-                            class: Class::Ok.into(),
-                            ..Completed::default()
-                        };
+                        let mut dispatched = Dispatched::default();
+                        dispatched.lease_id = lease;
+                        dispatched.target_index = 0;
+                        dispatched.side = Side::Single.into();
+                        dispatched.since_decision_micros = 0;
+                        let mut completed = Completed::default();
+                        completed.lease_id = lease;
+                        completed.side = Side::Single.into();
+                        completed.served = served;
+                        completed.status = 200;
+                        completed.class = Class::Ok.into();
                         for frame in [Frame::Dispatched(dispatched), Frame::Completed(completed)] {
                             seq += 1;
                             let taken = frames
-                                .send(GatewayFrame {
-                                    seq,
-                                    term_floor: 0,
-                                    frame: Some(frame),
+                                .send({
+                                    let mut gateway_frame = GatewayFrame::default();
+                                    gateway_frame.seq = seq;
+                                    gateway_frame.term_floor = 0;
+                                    gateway_frame.frame = Some(frame);
+                                    gateway_frame
                                 })
                                 .await;
                             // A session the controller ended takes no

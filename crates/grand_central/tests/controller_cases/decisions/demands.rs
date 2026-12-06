@@ -14,17 +14,19 @@ async fn demanded(
     demands: Option<proto::Demands>,
 ) -> Result<Named, String> {
     requests
-        .send(DecideRequest {
-            request_id: n.to_be_bytes().to_vec(),
-            facts: Some(RequestFacts {
-                model: model.to_owned(),
-                phase: phase.into(),
-                seed: u64::from(n),
-                budget_micros: 5_000_000,
-                ..RequestFacts::default()
-            }),
-            demands,
-            ..Default::default()
+        .send({
+            let mut decide_request = DecideRequest::default();
+            decide_request.request_id = n.to_be_bytes().to_vec();
+            decide_request.facts = Some({
+                let mut request_facts = RequestFacts::default();
+                model.clone_into(&mut request_facts.model);
+                request_facts.phase = phase.into();
+                request_facts.seed = u64::from(n);
+                request_facts.budget_micros = 5_000_000;
+                request_facts
+            });
+            decide_request.demands = demands;
+            decide_request
         })
         .await
         .map_err(|_| "the stream takes no request".to_owned())?;
@@ -43,23 +45,28 @@ async fn encoded(
 ) -> Result<Named, String> {
     use smg_grand_central::service::proto::{identity::Form, EncodeItems, Identity, Phase};
     requests
-        .send(DecideRequest {
-            request_id: n.to_be_bytes().to_vec(),
-            facts: Some(RequestFacts {
-                model: model.to_owned(),
-                seed: u64::from(n),
-                budget_micros: 5_000_000,
-                phase: Phase::Encode as i32,
-                ..RequestFacts::default()
-            }),
-            encode: Some(EncodeItems {
-                keys: vec![Identity {
-                    form: Some(Form::Hash(u64::from(n))),
-                }],
-                ..EncodeItems::default()
-            }),
-            demands,
-            ..Default::default()
+        .send({
+            let mut decide_request = DecideRequest::default();
+            decide_request.request_id = n.to_be_bytes().to_vec();
+            decide_request.facts = Some({
+                let mut request_facts = RequestFacts::default();
+                model.clone_into(&mut request_facts.model);
+                request_facts.seed = u64::from(n);
+                request_facts.budget_micros = 5_000_000;
+                request_facts.phase = Phase::Encode as i32;
+                request_facts
+            });
+            decide_request.encode = Some({
+                let mut encode_items = EncodeItems::default();
+                encode_items.keys = vec![{
+                    let mut identity = Identity::default();
+                    identity.form = Some(Form::Hash(u64::from(n)));
+                    identity
+                }];
+                encode_items
+            });
+            decide_request.demands = demands;
+            decide_request
         })
         .await
         .map_err(|_| "the stream takes no request".to_owned())?;
@@ -154,17 +161,17 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
             .await
             .expect("the stream opens")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor: 0,
-                frame: Some(gateway_frame::Frame::Hello(hello)),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = 0;
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .expect("the stream takes the Hello");
@@ -191,30 +198,35 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
 
         // Five workers whose policy turns their probes off: each call's
         // connect signal readies its worker.
-        let on = |runtime: u32| DemandFacts {
-            runtime,
-            ..DemandFacts::default()
+        let on = |runtime: u32| {
+            let mut demand_facts = DemandFacts::default();
+            demand_facts.runtime = runtime;
+            demand_facts
         };
         let (single, prefill) = (proto::Role::Single, proto::Role::Prefill);
         let stated = [
             (
                 single,
-                Some(DemandFacts {
-                    runtime: 7,
-                    references: true,
-                    host_pipeline: true,
-                    window: 4_096,
-                    decoding: 3,
+                Some({
+                    let mut demand_facts = DemandFacts::default();
+                    demand_facts.runtime = 7;
+                    demand_facts.references = true;
+                    demand_facts.host_pipeline = true;
+                    demand_facts.window = 4_096;
+                    demand_facts.decoding = 3;
+                    demand_facts
                 }),
             ),
             (
                 single,
-                Some(DemandFacts {
-                    runtime: 8,
-                    references: true,
-                    host_pipeline: false,
-                    window: 0,
-                    decoding: 4,
+                Some({
+                    let mut demand_facts = DemandFacts::default();
+                    demand_facts.runtime = 8;
+                    demand_facts.references = true;
+                    demand_facts.host_pipeline = false;
+                    demand_facts.window = 0;
+                    demand_facts.decoding = 4;
+                    demand_facts
                 }),
             ),
             (single, None),
@@ -223,22 +235,23 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         ];
         let mut ids = Vec::with_capacity(stated.len());
         for (i, (role, block)) in stated.into_iter().enumerate() {
-            let request = RegisterWorkerRequest {
-                spec: Some(WorkerSpec {
-                    url: format!("http://d{i}.fleet:8000"),
-                    wire: WireMode::Grpc as i32,
-                    role: role as i32,
-                    models: vec![MODEL.to_owned()],
-                    health_policy: Some(proto::HealthPolicy {
-                        disabled: true,
-                        ..Default::default()
-                    }),
-                    demand_facts: block,
-                    ..WorkerSpec::default()
-                }),
-                mode: Mode::Add as i32,
-                wait_ready: false,
-            };
+            let mut request = RegisterWorkerRequest::default();
+            request.spec = Some({
+                let mut worker_spec = WorkerSpec::default();
+                worker_spec.url = format!("http://d{i}.fleet:8000");
+                worker_spec.wire = WireMode::Grpc as i32;
+                worker_spec.role = role as i32;
+                worker_spec.models = vec![MODEL.to_owned()];
+                worker_spec.health_policy = Some({
+                    let mut health_policy = proto::HealthPolicy::default();
+                    health_policy.disabled = true;
+                    health_policy
+                });
+                worker_spec.demand_facts = block;
+                worker_spec
+            });
+            request.mode = Mode::Add as i32;
+            request.wait_ready = false;
             let added = operator
                 .register_worker(stating(Some("operator-d"), request))
                 .await
@@ -276,21 +289,30 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         }
 
         let none = Demands::default();
-        let at = |references: References| Demands {
-            references: references.into(),
-            ..none
+        let at = |references: References| {
+            let mut demands = none;
+            demands.references = references.into();
+            demands
         };
         let both = BTreeSet::from([first, second]);
         let wide = BTreeSet::from([second, third]);
         let picks = [
             (
                 "a runtime",
-                Demands { runtime: 7, ..none },
+                {
+                    let mut demands = none;
+                    demands.runtime = 7;
+                    demands
+                },
                 BTreeSet::from([first]),
             ),
             (
                 "the other runtime",
-                Demands { runtime: 8, ..none },
+                {
+                    let mut demands = none;
+                    demands.runtime = 8;
+                    demands
+                },
                 BTreeSet::from([second]),
             ),
             ("media by reference", at(References::Any), both.clone()),
@@ -306,41 +328,46 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
             ),
             (
                 "an input its window holds",
-                Demands {
-                    input_window: 4_096,
-                    ..none
+                {
+                    let mut demands = none;
+                    demands.input_window = 4_096;
+                    demands
                 },
                 all.clone(),
             ),
             (
                 "an input past a window",
-                Demands {
-                    input_window: 4_097,
-                    ..none
+                {
+                    let mut demands = none;
+                    demands.input_window = 4_097;
+                    demands
                 },
                 wide.clone(),
             ),
             (
                 "an output past a window",
-                Demands {
-                    output_window: 4_097,
-                    ..none
+                {
+                    let mut demands = none;
+                    demands.output_window = 4_097;
+                    demands
                 },
                 wide,
             ),
             (
                 "a way to decide",
-                Demands {
-                    decoding: 3,
-                    ..none
+                {
+                    let mut demands = none;
+                    demands.decoding = 3;
+                    demands
                 },
                 BTreeSet::from([first]),
             ),
             (
                 "a runtime and media by reference",
-                Demands {
-                    runtime: 8,
-                    ..at(References::Any)
+                {
+                    let mut demands = at(References::Any);
+                    demands.runtime = 8;
+                    demands
                 },
                 BTreeSet::from([second]),
             ),
@@ -350,14 +377,19 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         let sides = [
             (
                 "a prefill's runtime",
-                Demands { runtime: 7, ..none },
+                {
+                    let mut demands = none;
+                    demands.runtime = 7;
+                    demands
+                },
                 BTreeSet::from([ahead]),
             ),
             (
                 "a way no prefill is held to",
-                Demands {
-                    decoding: 5,
-                    ..none
+                {
+                    let mut demands = none;
+                    demands.decoding = 5;
+                    demands
                 },
                 BTreeSet::from([ahead, beside]),
             ),
@@ -378,30 +410,37 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         let sheds = [
             (
                 "a runtime none states",
-                Demands { runtime: 9, ..none },
+                {
+                    let mut demands = none;
+                    demands.runtime = 9;
+                    demands
+                },
                 "wires",
             ),
             (
                 "a way none states",
-                Demands {
-                    decoding: 5,
-                    ..none
+                {
+                    let mut demands = none;
+                    demands.decoding = 5;
+                    demands
                 },
                 "decoding",
             ),
             (
                 "vision",
-                Demands {
-                    vision: true,
-                    ..none
+                {
+                    let mut demands = none;
+                    demands.vision = true;
+                    demands
                 },
                 "vision",
             ),
             (
                 "a realtime session none takes",
-                Demands {
-                    realtime: true,
-                    ..none
+                {
+                    let mut demands = none;
+                    demands.realtime = true;
+                    demands
                 },
                 "realtime",
             ),
@@ -417,22 +456,23 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         // Its answer tells the bit, and a frame that demands vision is then
         // answered that worker and no other. The case's five workers stand
         // at d0 to d4.
-        let request = RegisterWorkerRequest {
-            spec: Some(WorkerSpec {
-                url: "http://d5.fleet:8000".to_owned(),
-                wire: WireMode::Grpc as i32,
-                role: proto::Role::Single as i32,
-                models: vec![MODEL.to_owned()],
-                health_policy: Some(proto::HealthPolicy {
-                    disabled: true,
-                    ..Default::default()
-                }),
-                vision: Some(true),
-                ..WorkerSpec::default()
-            }),
-            mode: Mode::Add as i32,
-            wait_ready: false,
-        };
+        let mut request = RegisterWorkerRequest::default();
+        request.spec = Some({
+            let mut worker_spec = WorkerSpec::default();
+            worker_spec.url = "http://d5.fleet:8000".to_owned();
+            worker_spec.wire = WireMode::Grpc as i32;
+            worker_spec.role = proto::Role::Single as i32;
+            worker_spec.models = vec![MODEL.to_owned()];
+            worker_spec.health_policy = Some({
+                let mut health_policy = proto::HealthPolicy::default();
+                health_policy.disabled = true;
+                health_policy
+            });
+            worker_spec.vision = Some(true);
+            worker_spec
+        });
+        request.mode = Mode::Add as i32;
+        request.wait_ready = false;
         let added = operator
             .register_worker(stating(Some("operator-d"), request))
             .await
@@ -442,9 +482,10 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
             panic!("a registration's answer: {:?}", added.event);
         };
         assert!(seeing.vision, "the answer tells the bit");
-        let vision = Demands {
-            vision: true,
-            ..none
+        let vision = {
+            let mut demands = none;
+            demands.vision = true;
+            demands
         };
         // The registration is acknowledged, so the first frame behind it
         // reads the fleet it left.
@@ -462,22 +503,23 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         // that: the controller asks the worker's object. A frame that
         // demands a realtime session is then answered that worker and no
         // other. The case's six workers stand at d0 to d5.
-        let request = RegisterWorkerRequest {
-            spec: Some(WorkerSpec {
-                url: "http://d6.fleet:8000".to_owned(),
-                wire: WireMode::Grpc as i32,
-                role: proto::Role::Single as i32,
-                models: vec![MODEL.to_owned()],
-                health_policy: Some(proto::HealthPolicy {
-                    disabled: true,
-                    ..Default::default()
-                }),
-                labels: [("realtime".to_owned(), "true".to_owned())].into(),
-                ..WorkerSpec::default()
-            }),
-            mode: Mode::Add as i32,
-            wait_ready: false,
-        };
+        let mut request = RegisterWorkerRequest::default();
+        request.spec = Some({
+            let mut worker_spec = WorkerSpec::default();
+            worker_spec.url = "http://d6.fleet:8000".to_owned();
+            worker_spec.wire = WireMode::Grpc as i32;
+            worker_spec.role = proto::Role::Single as i32;
+            worker_spec.models = vec![MODEL.to_owned()];
+            worker_spec.health_policy = Some({
+                let mut health_policy = proto::HealthPolicy::default();
+                health_policy.disabled = true;
+                health_policy
+            });
+            worker_spec.labels = [("realtime".to_owned(), "true".to_owned())].into();
+            worker_spec
+        });
+        request.mode = Mode::Add as i32;
+        request.wait_ready = false;
         let added = operator
             .register_worker(stating(Some("operator-d"), request))
             .await
@@ -487,9 +529,10 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
             panic!("a registration's answer: {:?}", added.event);
         };
         assert_eq!(live.demand_facts, None, "no block states the fact");
-        let realtime = Demands {
-            realtime: true,
-            ..none
+        let realtime = {
+            let mut demands = none;
+            demands.realtime = true;
+            demands
         };
         let mut named = BTreeSet::new();
         for _ in 0..ASKS {
@@ -504,16 +547,22 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         // states no list of items, so it has no decision: it is answered
         // `Busy` with no reason, and the stream stands.
         requests
-            .send(DecideRequest {
-                request_id: vec![0xe],
-                facts: Some(RequestFacts {
-                    model: MODEL.to_owned(),
-                    phase: proto::Phase::Encode.into(),
-                    budget_micros: 5_000_000,
-                    ..RequestFacts::default()
-                }),
-                demands: Some(Demands { runtime: 7, ..none }),
-                ..Default::default()
+            .send({
+                let mut decide_request = DecideRequest::default();
+                decide_request.request_id = vec![0xe];
+                decide_request.facts = Some({
+                    let mut request_facts = RequestFacts::default();
+                    request_facts.model = MODEL.to_owned();
+                    request_facts.phase = proto::Phase::Encode.into();
+                    request_facts.budget_micros = 5_000_000;
+                    request_facts
+                });
+                decide_request.demands = Some({
+                    let mut demands = none;
+                    demands.runtime = 7;
+                    demands
+                });
+                decide_request
             })
             .await
             .expect("the stream takes the request");
@@ -535,18 +584,21 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         // A way to decide a constraint past the engine's byte is out of
         // range by its part's name, and its frame's stream ends.
         requests
-            .send(DecideRequest {
-                request_id: vec![0xd],
-                facts: Some(RequestFacts {
-                    model: MODEL.to_owned(),
-                    budget_micros: 5_000_000,
-                    ..RequestFacts::default()
-                }),
-                demands: Some(Demands {
-                    decoding: 256,
-                    ..none
-                }),
-                ..Default::default()
+            .send({
+                let mut decide_request = DecideRequest::default();
+                decide_request.request_id = vec![0xd];
+                decide_request.facts = Some({
+                    let mut request_facts = RequestFacts::default();
+                    request_facts.model = MODEL.to_owned();
+                    request_facts.budget_micros = 5_000_000;
+                    request_facts
+                });
+                decide_request.demands = Some({
+                    let mut demands = none;
+                    demands.decoding = 256;
+                    demands
+                });
+                decide_request
             })
             .await
             .expect("the stream takes the request");
@@ -636,17 +688,17 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
             .await
             .expect("the stream opens")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 1,
-            protocol_max: 2,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 1;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor: 0,
-                frame: Some(gateway_frame::Frame::Hello(hello)),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = 0;
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .expect("the stream takes the Hello");
@@ -668,34 +720,37 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
 
         // Three workers of one runtime whose policy turns their probes off:
         // each call's connect signal readies its worker.
-        let worker = |name: &str, role: proto::Role, encode: Option<EncodeOffer>| WorkerSpec {
-            url: format!("http://{name}.fleet:8000"),
-            wire: WireMode::Http as i32,
-            role: role as i32,
-            runtime: "one".to_owned(),
-            models: vec![MODEL.to_owned()],
-            health_policy: Some(proto::HealthPolicy {
-                disabled: true,
-                ..Default::default()
-            }),
-            encode,
-            ..WorkerSpec::default()
+        let worker = |name: &str, role: proto::Role, encode: Option<EncodeOffer>| {
+            let mut worker_spec = WorkerSpec::default();
+            worker_spec.url = format!("http://{name}.fleet:8000");
+            worker_spec.wire = WireMode::Http as i32;
+            worker_spec.role = role as i32;
+            worker_spec.runtime = "one".to_owned();
+            worker_spec.models = vec![MODEL.to_owned()];
+            worker_spec.health_policy = Some({
+                let mut health_policy = proto::HealthPolicy::default();
+                health_policy.disabled = true;
+                health_policy
+            });
+            worker_spec.encode = encode;
+            worker_spec
         };
-        let pushing = |producer: bool| EncodeOffer {
-            handoff: EncodeHandoff::Push as i32,
-            producer,
-            consumer: !producer,
-            connector: CONNECTOR.to_owned(),
-            references: false,
-            contract: String::new(),
+        let pushing = |producer: bool| {
+            let mut encode_offer = EncodeOffer::default();
+            encode_offer.handoff = EncodeHandoff::Push as i32;
+            encode_offer.producer = producer;
+            encode_offer.consumer = !producer;
+            encode_offer.connector = CONNECTOR.to_owned();
+            encode_offer.references = false;
+            encode_offer.contract = String::new();
+            encode_offer
         };
         let register = |spec: WorkerSpec, mode: Mode| {
             let mut operator = operator.clone();
-            let request = RegisterWorkerRequest {
-                spec: Some(spec),
-                mode: mode as i32,
-                wait_ready: false,
-            };
+            let mut request = RegisterWorkerRequest::default();
+            request.spec = Some(spec);
+            request.mode = mode as i32;
+            request.wait_ready = false;
             async move {
                 operator
                     .register_worker(stating(Some("operator-e"), request))
@@ -785,10 +840,8 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
         // A frame that demands vision holds its item's encoder to it. This
         // encoder states that it takes no image: the frame is shed under
         // the encode pass's own stage for vision.
-        let pixels = proto::Demands {
-            vision: true,
-            ..proto::Demands::default()
-        };
+        let mut pixels = proto::Demands::default();
+        pixels.vision = true;
         asked += 1;
         match encoded(&requests, &mut answers, asked, MODEL, Some(pixels)).await {
             Ok(Err(stage)) => assert_eq!(stage, "encode-vision", "frame {asked}"),
@@ -800,10 +853,8 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
         // takes images. The add is acknowledged, so each frame behind it
         // that demands vision reads the fleet it left: its item goes to
         // that encoder and to no other.
-        let spec = WorkerSpec {
-            vision: Some(true),
-            ..worker("e1", proto::Role::Encode, producing.clone())
-        };
+        let mut spec = worker("e1", proto::Role::Encode, producing.clone());
+        spec.vision = Some(true);
         let added = register(spec, Mode::Add)
             .await
             .expect("the add is taken")
