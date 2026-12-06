@@ -69,6 +69,10 @@ def test_product_images_build_on_github_hosted_runners(name):
     runner = workflow(name)["jobs"]["build-and-push"]["runs-on"]
     if name == "_build-engine-image.yml":
         assert runner == "${{ vars.SMG_RUNNER_DOCKER_ENGINE || 'ubuntu-latest' }}"
+        cleanup = next(
+            step for step in steps(name) if step.get("name") == "Free disk space for Docker layers"
+        )
+        assert cleanup["if"] == "runner.environment == 'github-hosted'"
     else:
         assert runner == "ubuntu-latest"
 
@@ -119,6 +123,12 @@ def test_gateway_backfill_builds_the_tagged_source_and_publishes_only_its_versio
     ]:
         result = run_step(by_id["version"], tmp_path, **(env | incompatible))
         assert result.returncode != 0
+
+    # Mirror writes tags independently of buildx. Reject a dry-run mirror even without a backfill.
+    mirror = dict(env, GATEWAY_RELEASE_TAG="", DRY_RUN="true", MIRROR_EXISTING="true")
+    result = run_step(by_id["version"], tmp_path, **mirror)
+    assert result.returncode != 0
+    assert "cannot mirror" in result.stdout
 
 
 @pytest.mark.parametrize("version", ["1.16.0", "1.16.0-rc.1", "1.17.0-dev"])
