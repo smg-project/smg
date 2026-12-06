@@ -2909,6 +2909,45 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     assert_eq!(converted.0, "ny");
 }
 
+/// An entry of a message that owns its JSON converts at its first read, by a
+/// key or by a walk of the pairs, to the value the serializer makes of it,
+/// whatever its kind: the same value, kind, safe flag and text.
+#[test]
+fn an_entry_of_a_message_that_owns_its_json_converts_as_the_serializer_does() {
+    let message = serde_json::json!({
+        "short": "Be brief.",
+        "empty": "",
+        "long": "lorem ipsum ".repeat(40),
+        "wide": "\u{4f60}\u{597d} \u{1f600}",
+        "negative": -3,
+        "positive": 7,
+        "float": 1.5,
+        "flag": true,
+        "none": null,
+        "list": ["a", 1],
+        "map": {"key": "value"},
+    });
+    let fields = message.as_object().unwrap();
+    let read = OwnedMessage::value(message.clone());
+    let walked: Vec<(Value, Value)> = OwnedMessage::value(message.clone())
+        .as_object()
+        .unwrap()
+        .try_iter_pairs()
+        .unwrap()
+        .collect();
+    assert_eq!(walked.len(), fields.len());
+    for ((key, json), (walked_key, walked_value)) in fields.iter().zip(walked) {
+        assert_eq!(walked_key.as_str(), Some(key.as_str()));
+        let expected = Value::from_serialize(json);
+        for value in [read.get_attr(key).unwrap(), walked_value] {
+            assert_eq!(value, expected, "{key}");
+            assert_eq!(value.kind(), expected.kind(), "{key}");
+            assert_eq!(value.is_safe(), expected.is_safe(), "{key}");
+            assert_eq!(value.to_string(), expected.to_string(), "{key}");
+        }
+    }
+}
+
 /// Messages handed over render the prompt of the borrowed slice whichever
 /// rewrite the render makes first: none, string content wrapped as text
 /// parts, a root or a developer message turned into the system message, a
