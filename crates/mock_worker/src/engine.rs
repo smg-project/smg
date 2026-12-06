@@ -1981,7 +1981,8 @@ async fn run(
             mirror.extend(step.inserted.iter().copied());
         }
         let admitted_at = SystemTime::now();
-        for admitted in step.admitted {
+        let mut admits = step.admitted;
+        for admitted in admits.drain(..) {
             push_record(RequestRecord {
                 seq: 0,
                 request_id: admitted.request_id,
@@ -1996,6 +1997,8 @@ async fn run(
                 admitted_unix_ms: unix_ms(admitted_at),
             });
         }
+        // The emptied vector goes back for the next pass to fill.
+        state.spare_admitted = admits;
         if let Some(batch) = step.batch {
             // One batch for the replay buffer and every transport. The buffer
             // lets go of the batch it drops at its bound after the lock, as it
@@ -2468,6 +2471,10 @@ struct SchedulerState {
     prefill_tp: Option<(Instant, f64)>,
     cache_hit_ewma: f64,
     preemptions: u64,
+    /// The admitted vector of the last pass, emptied and handed back by the
+    /// engine loop: the next pass fills it, so a pass that admits allocates
+    /// no new vector.
+    spare_admitted: Vec<Admitted>,
     /// A reset was requested; the next pass clears the cache and says so.
     reset_pending: bool,
     /// The longest prompt any pass has run: the shapes the engine has built
@@ -2538,6 +2545,7 @@ impl SchedulerState {
             prefill_tp: None,
             cache_hit_ewma: 0.0,
             preemptions: 0,
+            spare_admitted: Vec::new(),
             reset_pending: false,
             longest_run: 0,
         }
@@ -2774,7 +2782,7 @@ impl SchedulerState {
         let mut inserted: Vec<u64> = Vec::new();
         let mut evicted: Vec<u64> = Vec::new();
         let mut sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)> = Vec::new();
-        let mut admitted: Vec<Admitted> = Vec::new();
+        let mut admitted = std::mem::take(&mut self.spare_admitted);
         let bs = p.block_size.max(1);
 
         // ---- 0. Reset (an engine restart, from the index's point of view) ----
