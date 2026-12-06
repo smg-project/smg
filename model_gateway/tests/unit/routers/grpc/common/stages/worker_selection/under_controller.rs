@@ -98,6 +98,8 @@ use crate::{
     tenant::TenantKey,
 };
 
+mod count_only_by_tenant;
+
 const MODEL: &str = "sample-model";
 /// How long a step of another task may take: far more than a busy machine
 /// needs.

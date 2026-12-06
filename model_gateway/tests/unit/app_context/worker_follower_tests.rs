@@ -95,6 +95,7 @@ use crate::{
     tenant::{RouteRequestMeta, TenantKey},
 };
 
+mod limit_count_only;
 mod limit_trued_up;
 
 pub(crate) const MODEL: &str = "sample-model";
