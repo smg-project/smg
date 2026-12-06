@@ -1177,7 +1177,7 @@ fn generation(event: &proto::ReplicationEvent) -> proto::GenerationEvent {
 
 #[test]
 fn a_stream_sends_a_generation_with_the_document_its_door_holds() {
-    use crate::service::controller::generations::{
+    use crate::service::controller::policy::generations::{
         tests::{LEAST_LOAD, RANDOM},
         Format,
     };
@@ -1201,7 +1201,7 @@ fn a_stream_sends_a_generation_with_the_document_its_door_holds() {
 
 #[test]
 fn a_snapshots_first_part_states_the_generation_that_stands_at_its_send() {
-    use crate::service::controller::generations::{tests::LEAST_LOAD, Format};
+    use crate::service::controller::policy::generations::{tests::LEAST_LOAD, Format};
 
     let leader = Leader::leading();
     let documents = door(&leader);
@@ -1254,7 +1254,7 @@ fn first_copy(leader: &Leader, objects: &Objects<Members>) -> (Position, Vec<Wor
 /// place.
 #[test]
 fn a_copy_behind_a_generations_apply_holds_every_row_at_the_new_place() {
-    use crate::service::controller::generations::{tests::LEAST_LOAD, Format};
+    use crate::service::controller::policy::generations::{tests::LEAST_LOAD, Format};
 
     let leader = Leader::leading();
     leader.writes_a_page_and_one();

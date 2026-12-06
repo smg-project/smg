@@ -519,5 +519,5 @@ impl SpecFile {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/service/controller/spec_file/tests.rs"]
+#[path = "../../../../tests/unit/service/controller/policy/spec_file/tests.rs"]
 pub(crate) mod tests;

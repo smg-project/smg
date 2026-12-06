@@ -19,7 +19,7 @@ use crate::{
         spec::{AppliedSpec, Digest, PolicySpec, SpecError},
     },
     service::{
-        controller::generations::tests::{
+        controller::policy::generations::tests::{
             bound_to, election, election_under, faulting, long_text_under_aliases, padded,
             with_line, LEAST_LOAD, RANDOM,
         },
@@ -250,7 +250,7 @@ fn an_open_takes_no_terminal() {
         pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags},
     };
 
-    const NAME: &str = "service::controller::spec_file::tests::an_open_takes_no_terminal";
+    const NAME: &str = "service::controller::policy::spec_file::tests::an_open_takes_no_terminal";
     const LEADS: &str = "SMG_POLICY_SPEC_LEADS_A_SESSION";
 
     if env::var_os(LEADS).is_none() {
