@@ -830,7 +830,7 @@ The lists below take the rows in that order.
 - A kept write is written on only where its thread comes to a record's write again, whether or not the pick there adds a placement.
 
 - Which record names a request's holders, this one or the model's KV tables, is by the kind of index, by the profile's stages and by the request.
-  [The cache records](design.md#45-the-cache-records) in the design has the rule.
+  [The cache records](design-worker-data.md#45-the-cache-records) in the design has the rule.
 
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 
@@ -842,7 +842,7 @@ The lists below take the rows in that order.
 - A frame that holds no whole block names none, and neither does a text frame whose window is no whole number of four bytes.
 
 - The controller holds the tree to the index's `max_size` every `sweep_s` seconds, and takes a worker that left out of it.
-  [The cache records](design.md#45-the-cache-records) has the rules and what the tree does not do.
+  [The cache records](design-worker-data.md#45-the-cache-records) has the rules and what the tree does not do.
 
 - Under an accounting time a placement names its worker for that many milliseconds after its last send.
   Behind the time it is passed over, not forgotten: it stays until the record's bound takes it.
@@ -874,7 +874,7 @@ The lists below take the rows in that order.
 
 - On a pair's side a controller keys a prompt by the blocks its gateway hashed, where the classic policy reads the configured page.
   Where the two sizes differ the two can answer apart.
-  [The cache records](design.md#45-the-cache-records) has the limit.
+  [The cache records](design-worker-data.md#45-the-cache-records) has the limit.
 
 - Readers of the record wait for a writer.
   Under many callers that never pause, a fleet whose requests mostly grow decides slower than one that reads no record.
