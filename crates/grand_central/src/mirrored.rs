@@ -16,9 +16,9 @@
 
 use crate::{
     engine::{
-        AffinityFacts, Candidate, Constraints, HashKind, Health, LiftedVeto, LoadRow, MediaCounts,
-        OverloadRegime, Pair, PoolFacts, Queue, RequestFacts, Shed, SignalSource, Target, Trace,
-        ZoneCapacity,
+        AffinityFacts, Candidate, Constraints, HashKind, Health, LiftedVeto, LimitAmount, LoadRow,
+        MediaCounts, OverloadRegime, Pair, PoolFacts, Queue, RequestFacts, Shed, SignalSource,
+        Target, Trace, ZoneCapacity,
     },
     tracking::{Lease, LeaseKind, Membership, Outcome, ReleaseReason, Signal, TransportClass},
 };
@@ -412,6 +412,21 @@ pub fn shed() -> &'static [&'static str] {
             amount,
             side,
             trace
+        }
+    )
+}
+
+/// The cases of [`LimitAmount`].
+#[must_use]
+pub fn limit_amount() -> &'static [&'static str] {
+    cases!(
+        LimitAmount,
+        LimitAmount {
+            Requests,
+            Tokens,
+            OutputTokens,
+            UncachedTokens,
+            CachedTokens
         }
     )
 }

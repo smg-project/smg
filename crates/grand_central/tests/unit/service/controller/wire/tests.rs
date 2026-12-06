@@ -1278,6 +1278,7 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
                 emptied_by: "healthy".to_owned(),
                 retry_after_secs: 7,
                 wait_allowed: true,
+                amount: proto::LimitAmount::Unspecified.into(),
             }),
             "{record:?}"
         );
@@ -1302,6 +1303,7 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
             emptied_by: decision::ADMISSION_LIMIT.to_owned(),
             retry_after_secs: 0,
             wait_allowed: false,
+            amount: proto::LimitAmount::Unspecified.into(),
         })
     );
     let queue = Decision::Queue(Queue {
@@ -1318,6 +1320,54 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
         })
     );
     assert_eq!((trace, leases), (Some(wire_trace()), 0));
+}
+
+/// A limit's shed crosses with the amount that had no room, each amount
+/// under its own value. A shed that names none writes the field's zero
+/// ([`a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait`]).
+#[test]
+fn a_limits_shed_names_the_amount_with_no_room() {
+    for (amount, wire) in [
+        (
+            decision::LimitAmount::Requests,
+            proto::LimitAmount::Requests,
+        ),
+        (decision::LimitAmount::Tokens, proto::LimitAmount::Tokens),
+        (
+            decision::LimitAmount::OutputTokens,
+            proto::LimitAmount::OutputTokens,
+        ),
+        (
+            decision::LimitAmount::UncachedTokens,
+            proto::LimitAmount::UncachedTokens,
+        ),
+        (
+            decision::LimitAmount::CachedTokens,
+            proto::LimitAmount::CachedTokens,
+        ),
+    ] {
+        let limited = Decision::Shed(Shed {
+            reason: ShedReason::FlowLimit,
+            emptied_by: decision::ADMISSION_LIMIT,
+            retry_after_secs: 9,
+            wait_allowed: false,
+            amount: Some(amount),
+            side: None,
+            trace: traced(),
+        });
+        let (outcome, _, _) = carried(decided(Vec::new(), 1, &limited, None, None));
+        assert_eq!(
+            outcome,
+            Outcome::Shed(proto::Shed {
+                reason: proto::ShedReason::FlowLimit.into(),
+                emptied_by: decision::ADMISSION_LIMIT.to_owned(),
+                retry_after_secs: 9,
+                wait_allowed: false,
+                amount: wire.into(),
+            }),
+            "{amount:?}"
+        );
+    }
 }
 
 #[test]

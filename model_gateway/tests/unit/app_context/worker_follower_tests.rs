@@ -4840,8 +4840,12 @@ pub(crate) type Refusal = (StatusCode, String, Option<String>);
 
 /// What one `/generate` request of [`MODEL`] through the gateway's regular
 /// HTTP router is answered: its status, the code of a refusal, and its
-/// `Retry-After`. The request is `caller`'s, or states no caller.
-async fn generate_read_as(router: &Router, caller: Option<&RouteRequestMeta>) -> Refusal {
+/// `Retry-After`, with the message an error's body says beside them. The
+/// request is `caller`'s, or states no caller.
+async fn generate_read_as(
+    router: &Router,
+    caller: Option<&RouteRequestMeta>,
+) -> (Refusal, Option<String>) {
     use crate::routers::error::extract_error_code_from_response;
 
     let request: GenerateRequest =
@@ -4852,12 +4856,20 @@ async fn generate_read_as(router: &Router, caller: Option<&RouteRequestMeta>) ->
     let code = extract_error_code_from_response(&answer).to_owned();
     let hint = answer.headers().get(http::header::RETRY_AFTER);
     let hint = hint.map(|sent| sent.to_str().expect("a number").to_owned());
-    (answer.status(), code, hint)
+    let refusal = (answer.status(), code, hint);
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+    let body = serde_json::from_slice::<serde_json::Value>(&body.expect("the answer's body"));
+    let said = body.ok().and_then(|body| {
+        let message = body["error"]["message"].as_str();
+        message.map(str::to_owned)
+    });
+    (refusal, said)
 }
 
 /// Asks `/generate` requests of `caller` ([`generate_read_as`]) until the
 /// gateway's controller refuses one, [`WITHIN`] at most. Answers that
-/// refusal and how many requests were answered ahead of it.
+/// refusal with the message it says, and how many requests were answered
+/// ahead of it.
 ///
 /// The gateway's own engine counts what it decides alone, a request whose
 /// answer came behind the wait, against a budget of its own. That is no
@@ -4870,13 +4882,13 @@ async fn generated_until_refused(
     router: &Router,
     app: &AppContext,
     caller: Option<&RouteRequestMeta>,
-) -> (Refusal, u64) {
+) -> ((Refusal, Option<String>), u64) {
     let (mut answered, mut passed_over): (u64, u32) = (0, 0);
     let asked = async {
         loop {
             let refused_here = counted_here(app, "refused");
             match generate_read_as(router, caller).await {
-                (StatusCode::OK, ..) => answered += 1,
+                ((StatusCode::OK, ..), _) => answered += 1,
                 // Decided here behind the wait, and refused by this
                 // engine's own budget.
                 _ if counted_here(app, "refused") != refused_here => {
@@ -4985,7 +4997,7 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
         let _recording = metrics::set_default_local_recorder(&recorder);
         let series = recorder.handle();
 
-        let (refusal, answered) = generated_until_refused(&router, &app, None).await;
+        let ((refusal, _), answered) = generated_until_refused(&router, &app, None).await;
         limits_refusal(refusal);
 
         // The controller passed its budget and no ask more, and the worker
@@ -4999,6 +5011,42 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
         assert!(by_controller <= budget, "and no ask more: {by_controller}");
         let reached = u64::try_from(sent.load(Ordering::SeqCst)).ok();
         assert_eq!(reached, Some(answered), "a refused request is sent nowhere");
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// The refusal of a limit its controller counts says the amount that had
+/// no room. The controller's engine names that amount in the shed that
+/// answers the ask, the wire carries it (`Shed.amount`), and the gateway
+/// writes it in its 429 by the word a limit's series labels the amount by,
+/// as it does where its own engine refuses. The controller's spec takes
+/// one request a minute by admission, in `enforce`, and the refusal the
+/// case reads is the controller's ([`generated_until_refused`]).
+#[tokio::test]
+async fn a_refusal_of_a_limit_its_controller_counts_says_the_amount_with_no_room() {
+    let spec = limited_to("requests_per_minute", 1);
+    let (controller, [address, _], _file) = controller_limiting(&spec).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, _) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let (app, router) = gateway_under_the_limit(address, &url).await;
+
+        let ((refusal, said), _) = generated_until_refused(&router, &app, None).await;
+        limits_refusal(refusal);
+        let named = "A rate limit of the policy spec in force refused this request: \
+                     no room in its requests";
+        assert_eq!(said.as_deref(), Some(named));
 
         stop.send(()).expect("the controller still serves");
     };
@@ -5045,7 +5093,7 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
         // every ask of that tenant by then: it passed the tenant's budget
         // and no ask more. The worker was sent the requests that were
         // answered and no other.
-        let (refusal, answered) = generated_until_refused(&router, &app, Some(&acme)).await;
+        let ((refusal, _), answered) = generated_until_refused(&router, &app, Some(&acme)).await;
         limits_refusal(refusal);
         let budget = u64::from(BUDGET);
         assert!(

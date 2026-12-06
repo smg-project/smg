@@ -30,7 +30,7 @@ The two differ like this:
 | What it protects | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
 | Whose number | The pool's, against what its workers report. | Yours: no report moves it. |
 | A request over it | Waits, where its priority is one that may wait. | Is refused, with the time to try again. |
-| What frees it | Work that ends, once a report says so. | Time: the whole budget refills in a minute. Where a request's end corrects its count of tokens, it can give some back. |
+| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. Where a gateway decides by itself, a request that succeeds can give a limit of tokens some back. |
 | Counted over | One model's pool. | Every model that the admission's bindings match. |
 
 ## A worked example
@@ -132,7 +132,8 @@ retry-after: 1
 ```
 
 The message ends with the amount that had no room: `requests`, or `tokens`.
-Where a controller refused the request, the message names no amount and ends at `request`.
+Where a controller refused the request, the message names the amount too.
+A controller older than the wire's field for the amount names none, and the message then ends at `request`.
 
 `Retry-After` is the wait until every limit that refused has room for the request, rounded up to a whole second.
 Where no retry can help, because the request asks more than a whole budget, the gateway sends no `Retry-After`.

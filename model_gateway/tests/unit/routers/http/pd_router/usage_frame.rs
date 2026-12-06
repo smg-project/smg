@@ -19,7 +19,10 @@ use super::{
 use crate::{
     routers::{
         common::place_request::callers::limiting_tokens_on,
-        http::router::usage_frame::{stream_of, streaming_worker, Writes},
+        http::{
+            router::usage_frame::{stream_of, streaming_worker, Writes},
+            usage::CHAT_COMPLETIONS_ROUTE,
+        },
     },
     tenant::TenantKey,
 };
@@ -29,11 +32,18 @@ use crate::{
 const HANDOFF: &str =
     r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#;
 
-/// One streamed chat through `router`, whose `stream_options` are
-/// `options` where it states them: what the client reads.
-async fn chat_stream(router: &PDRouter, options: Option<Value>) -> String {
+/// One streamed chat through `router` under the model id `routed`, whose
+/// `stream_options` are `options` where it states them: what the client
+/// reads. The request names that model, and `m` where the id is the
+/// unknown one.
+pub(super) async fn chat_stream(router: &PDRouter, routed: &str, options: Option<Value>) -> String {
+    let model = if routed == UNKNOWN_MODEL_ID {
+        "m"
+    } else {
+        routed
+    };
     let mut written = json!({
-        "model": "m",
+        "model": model,
         "stream": true,
         "messages": [{"role": "user", "content": "hi"}],
     });
@@ -43,7 +53,7 @@ async fn chat_stream(router: &PDRouter, options: Option<Value>) -> String {
     let request: ChatCompletionRequest = serde_json::from_value(written).expect("a chat request");
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let response = router
-        .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
+        .route_chat(None, &tenant, Arc::new(request), routed)
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
@@ -52,11 +62,11 @@ async fn chat_stream(router: &PDRouter, options: Option<Value>) -> String {
 
 /// The `stream_options` of the chat a prefill worker was sent last: `None`
 /// where that body states none.
-fn prefill_options(sent: &Mutex<Vec<(String, Value)>>) -> Option<Value> {
+pub(super) fn prefill_options(sent: &Mutex<Vec<(String, Value)>>) -> Option<Value> {
     let sent = sent.lock().expect("the sent bodies");
     let mut chats = sent
         .iter()
-        .filter(|(path, _)| path == "/v1/chat/completions");
+        .filter(|(path, _)| path == CHAT_COMPLETIONS_ROUTE);
     let (_, body) = chats.next_back().expect("a chat reached the prefill");
     body.get("stream_options").cloned()
 }
@@ -90,15 +100,17 @@ async fn a_pairs_decode_is_asked_for_the_usage_frame_under_a_limit_of_tokens() {
             body.get("stream_options").cloned()
         };
 
-        assert_eq!(chat_stream(&router, None).await, unasked, "{shape:?}");
+        let chat = |options| chat_stream(&router, UNKNOWN_MODEL_ID, options);
+
+        assert_eq!(chat(None).await, unasked, "{shape:?}");
         assert_eq!(decode_options(), None, "{shape:?}");
 
         limiting_tokens_on(&router.policy_registry);
-        assert_eq!(chat_stream(&router, None).await, unasked, "{shape:?}");
+        assert_eq!(chat(None).await, unasked, "{shape:?}");
         assert_eq!(decode_options(), Some(asked.clone()), "{shape:?}");
         assert_eq!(prefill_options(&prefill_sent), None, "{shape:?}");
 
-        let read = chat_stream(&router, Some(asked.clone())).await;
+        let read = chat(Some(asked.clone())).await;
         assert_eq!(read, stream_of(writes, true), "{shape:?}");
         assert_eq!(decode_options(), Some(asked.clone()), "{shape:?}");
     }

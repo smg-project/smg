@@ -758,6 +758,7 @@ fn declined(reason: proto::ShedReason, stage: &str) -> Outcome {
         emptied_by: stage.to_owned(),
         retry_after_secs: 1,
         wait_allowed: false,
+        amount: proto::LimitAmount::Unspecified.into(),
     })
 }
 
