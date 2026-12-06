@@ -103,11 +103,12 @@ Some facts about the file:
 
 Three signs show that Grand Central places the gateway's requests.
 At the start, one log line begins `Grand Central decides in process`.
-While the gateway runs, `/policy/explain/{id}` answers any id with a record, or with a 404 whose code is not `GRAND_CENTRAL_OFF`.
+While the gateway runs, `/policy/explain/{id}` answers each caller it admits with a record, or with a 404 whose code is not `GRAND_CENTRAL_OFF`.
+[Reading a decision](#reading-a-decision) says whom the route answers.
 Under your own spec, the `policy` label of `smg_worker_selection_total` holds a profile's name.
 
 A restart reads the spec again.
-At the stop signal the gateway fails `/readiness`, and still takes new connections for five seconds (`--shutdown-settle-secs`).
+At the stop signal the gateway fails `/readiness`, and still takes new connections for five seconds by default (`--shutdown-settle-secs`), and never for more than half of `--shutdown-grace-period-secs`.
 Requests in flight then get the rest of `--shutdown-grace-period-secs` to finish: 180 seconds by default, counted from the signal.
 A request that the spec holds in a queue is refused at once: a 503 with the code `server_shutting_down`.
 
