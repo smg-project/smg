@@ -268,6 +268,17 @@ mod tests {
             ),
             // A header that names no channel.
             ("<|message|>Plain.".into(), None, Some("Plain."), vec![]),
+            // A channel the table does not name: its body is the answer.
+            ("<|channel|>notes<|message|>Plain.".into(), None, Some("Plain."), vec![]),
+            // A call whose body is no JSON value: the body as written is its arguments.
+            (
+                "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>\
+                 city=Paris"
+                    .into(),
+                None,
+                None,
+                vec![("get_weather", "city=Paris")],
+            ),
         ];
         // The model's own tools, under either order of the header and on every channel.
         for tool in ["python", "browser", "container"] {
