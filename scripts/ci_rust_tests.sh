@@ -11,7 +11,8 @@
 #   ci_rust_tests.sh build <shard>         compile the shard's tests (cargo test --no-run)
 #   ci_rust_tests.sh run <shard>           run the shard's tests
 #   ci_rust_tests.sh lint <leg>            one lint configuration: all-features (clippy with every feature, then
-#                                          the workspace's rustdoc under -D warnings), self-hosted, anthropic-only,
+#                                          Grand Central's rustdoc with its private items and the workspace's,
+#                                          both under -D warnings), self-hosted, anthropic-only,
 #                                          default-build (the default feature set compiles without OpenCV)
 #   ci_rust_tests.sh check                 verify shard ownership of workspace packages and gateway test binaries
 #
@@ -214,6 +215,8 @@ lint() {
     case "$1" in
         all-features)
             (set -x; cargo clippy --all-targets --all-features -- -D warnings)
+            # Grand Central's docs with its private items: a link in a private item's page is read here alone.
+            (set -x; RUSTDOCFLAGS='-D warnings' cargo doc -p smg-grand-central --no-deps --all-features --document-private-items)
             # The workspace's public documentation, every feature on, builds without a warning,
             # so a moved or renamed item cannot leave a dangling or private link behind.
             (set -x; RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features) ;;
