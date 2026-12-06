@@ -71,10 +71,10 @@ use super::{document::InForce, place::Turn, InProcess};
 use crate::tracking::lease::ReleaseReason;
 use crate::{
     engine::{
-        framework::admission::{Lines, Part, TicketEnd, DECODES},
+        framework::admission::{booked::Left, Lines, Part, TicketEnd, DECODES},
         view::Phase,
     },
-    store::GatewayId,
+    store::{membership, GatewayId},
     tracking::lease::{LeaseId, DISPATCH_TTL},
 };
 
@@ -154,6 +154,12 @@ impl Room for Lines {
     }
 
     fn book(&self, part: Part, pools: u8) -> bool {
+        // The lines say which kind of part a ticket's is. One that lines
+        // of another term issued, kept across a pushed document, states
+        // no tokens left to prefill: such lines count it whole.
+        if self.sized() {
+            return Self::book(self, Left(part), pools);
+        }
         Self::book(self, part, pools)
     }
 
@@ -275,20 +281,54 @@ pub(crate) struct Asked<'a> {
     /// its gateway's: no other gateway's request passes on it, and no
     /// other gives it up.
     pub gateway: GatewayId,
+    /// The leading blocks of its prompt that a worker held where its call
+    /// took the estimate of its uncached tokens, as its facts state them
+    /// ([`RequestFacts::held_blocks`](crate::engine::view::RequestFacts::held_blocks)):
+    /// the count that a ticket it takes keeps for the ask at its turn
+    /// ([`Tickets::held_blocks`]). Zero where its call took no estimate.
+    pub held_blocks: u16,
 }
 
 /// The number of a ticket minted under `word`, the `issued`-th its file
-/// issues. A host's own word keeps every bit below it for the count. A
-/// controller's term stands in the half over the count, as in a lease's
-/// id ([`LeaseId::MINTED_UNDER`]). So the count keeps its low half: a term
-/// mints 2^32 numbers before one repeats. A term is 1 or more, so no
-/// number is 0.
-const fn number(word: u64, issued: u64) -> u64 {
+/// issues. A host's own word keeps every bit below it for the count, from
+/// one. A controller's term stands in the half over the count, as in a
+/// lease's id ([`LeaseId::MINTED_UNDER`]), and its count starts behind
+/// `base`, the draw of the file's run ([`File::base`]). So the count keeps
+/// its low half: a term mints 2^32 numbers before one repeats. A term is 1
+/// or more, so no number is 0.
+const fn number(word: u64, issued: u64, base: u64) -> u64 {
     if word == LeaseId::OWN {
         word | issued
     } else {
-        word | (issued & ((1 << LeaseId::MINTED_UNDER) - 1))
+        word | (base.wrapping_add(issued) & COUNT)
     }
+}
+
+/// The half of a number under a controller's term: its count.
+const COUNT: u64 = (1 << LeaseId::MINTED_UNDER) - 1;
+
+/// The bit, under the bit of a host's own ids, of a number that a host
+/// under a controller mints itself: the ticket of a request whose first
+/// ask got no answer. The engine's own file counts its numbers below it.
+pub(super) const UNANSWERED: u64 = 1 << 62;
+
+/// Whether `id` is a number a host minted so: one of a host's own ids
+/// that bears [`UNANSWERED`]. The engine's own file never issued it, and
+/// its host counted the request `held` at that mint. A request whose
+/// controller's ticket followed such a ticket states a number of the
+/// kind that names no ticket, and that mint counted it too.
+pub(super) const fn unanswered(id: u64) -> bool {
+    let both = LeaseId::OWN | UNANSWERED;
+    id & both == both
+}
+
+/// Whether an older leader minted the number `id`, as the leader that
+/// mints under `word` reads it: a term of 1 or more stands over the
+/// number's count, under that leader's own. A host's own word is no
+/// leader's, and a number that bears the bit of a gateway's own ids is
+/// over every term.
+const fn of_an_older_term(id: u64, word: u64) -> bool {
+    word & LeaseId::OWN == 0 && id >> LeaseId::MINTED_UNDER != 0 && id < word
 }
 
 /// What the file answers a request of a held band.
@@ -306,7 +346,8 @@ pub(crate) enum Admitted {
     /// The profile decides a new arrival: a request that states no ticket,
     /// or one that is not its own here. `booked` is the request's own part
     /// and the pools it stands on, and its caller ends that booking. The
-    /// hold counts this pass, whatever ticket the request stated.
+    /// hold counts this pass, whatever ticket the request stated but one
+    /// its host minted itself ([`unanswered`]).
     Arrived {
         /// The part booked and its pools: `None` at a pool with no worker.
         booked: Option<(Part, u8)>,
@@ -317,6 +358,12 @@ pub(crate) enum Admitted {
         id: u64,
         /// The longest wait left to it, in microseconds.
         max_wait_micros: u32,
+        /// Whether the file filed the ticket at this ask: a new arrival's,
+        /// under a number of its own or one an older leader minted. The
+        /// hold counts a held request by this word. `false` for the
+        /// request's own ticket, which waits on and was counted where it
+        /// was filed.
+        filed: bool,
     },
     /// The admission holds its `queue_size` tickets.
     Full {
@@ -542,9 +589,16 @@ struct Ticket {
     stands: Stands,
     /// When it was issued: its wait runs from here.
     issued: Instant,
+    /// The number of the document it was issued under ([`Rooms::number`]):
+    /// that document's limits charged its request.
+    under: u64,
     /// Its end was counted while it stayed on file: at the close, or where
     /// a later document held it no more. No later end of it counts.
     counted: bool,
+    /// The count its request stated at its issue ([`Asked::held_blocks`]).
+    /// The ask that hands the ticket back reads it
+    /// ([`Tickets::held_blocks`]), and it leaves the file with the ticket.
+    held_blocks: u16,
     waiter: Arc<Waiter>,
 }
 
@@ -605,6 +659,17 @@ struct File {
     /// The tickets issued so far: the next one's number, under the word
     /// its request states ([`Asked::minted_under`]).
     issued: u64,
+    /// Where the count of a controller's term starts: the draw of the
+    /// file's run ([`Tickets::under`]), in the count's lower half. A
+    /// controller that runs alone leads the same term behind every start.
+    /// Two of its runs that counted from one start would mint the same
+    /// numbers, and a request held across the restart would state the
+    /// number of another request's ticket. Behind the draw such a number
+    /// names no ticket of this file, and its request is a new arrival.
+    /// It is no proof: two draws can meet, at odds of the numbers in use
+    /// over 2^31. The first 2^31 numbers of a file stand in the order of
+    /// their issue: the count wraps behind them at the soonest.
+    base: u64,
     /// Every ticket on file, by its number.
     tickets: FxHashMap<u64, Ticket>,
     /// The waiting tickets, by admission.
@@ -767,10 +832,14 @@ pub(crate) struct Tickets {
 
 impl Tickets {
     /// A file that holds no ticket, under the document that lends
-    /// `rooms`: its engine's first ([`File::under`]).
+    /// `rooms`: its engine's first ([`File::under`]). It draws where its
+    /// count of a controller's term starts ([`File::base`]), as a run
+    /// draws where its count of lives starts
+    /// ([`membership::base`]).
     pub(crate) fn under(rooms: &impl Rooms) -> Self {
         let file = File {
             under: rooms.number(),
+            base: membership::base() & (COUNT >> 1),
             ..File::default()
         };
         Self {
@@ -816,15 +885,28 @@ impl Tickets {
     /// ([`Asked::holds`]) is refused where it would take a ticket, as at
     /// the cap.
     ///
+    /// Under a controller a new arrival may state a ticket that an older
+    /// leader minted ([`of_an_older_term`]), of which this file holds no
+    /// ticket. It keeps that number: where it waits it is filed under
+    /// it, so it stands in its band ahead of every ticket this leader
+    /// mints, and it passes where it fits and no ticket ahead of that
+    /// number waits. A number of this leader's own term, of a later one,
+    /// or of a gateway's own ids is kept by no leader. Neither is a number
+    /// this file holds a ticket under: a ticket that leaves the file at
+    /// the ask gives up its number, and its request takes a new one.
+    ///
     /// A request decided under an earlier document than the file last
     /// heard put in force is that document's alone: it passes with
     /// nothing booked, takes no ticket, and no ticket on file is its own.
     ///
     /// A new arrival's pass is answered apart ([`Admitted::Arrived`]), and
-    /// the hold counts it, whatever ticket the request stated. A pass at
+    /// the hold counts it, whatever ticket the request stated but one its
+    /// host minted itself: that request was counted there. A pass at
     /// the stated ticket's turn is the ticket's, which was counted where
     /// it was issued. So is the pass of an earlier document's request
-    /// that states a ticket.
+    /// that states a ticket. A ticket's answer says whether the file
+    /// filed it at this ask ([`Admitted::Held`]): the hold counts a held
+    /// request there, under a number it kept as under a new one.
     ///
     /// Out of line: a request that fits with no lock runs none of it, and
     /// its step holds none of this body.
@@ -851,12 +933,18 @@ impl Tickets {
             let named = *ticket.admission == *asked.admission;
             theirs.then_some((id, plan, named, ticket.waiter.deadline, ticket.stands))
         });
+        // The number the request keeps as a new arrival: one an older
+        // leader minted, of which this file holds no ticket.
+        let older = |id: &u64| of_an_older_term(*id, asked.minted_under);
+        let kept = asked.ticket.filter(older);
+        let kept = kept.filter(|id| !file.tickets.contains_key(id));
         match stated {
             Some((id, true, true, deadline, Stands::Waiting)) => {
                 let left = deadline.saturating_duration_since(now);
                 return Admitted::Held {
                     id,
                     max_wait_micros: u32::try_from(left.as_micros()).unwrap_or(u32::MAX),
+                    filed: false,
                 };
             }
             // Its own at its turn, or a ticket that is not its own.
@@ -906,7 +994,12 @@ impl Tickets {
             .and_then(|held| held.orders.get(asked.model))
             .and_then(BTreeSet::first)
             .copied();
-        let ahead = first.is_some_and(|(Reverse(band), _)| band >= asked.band);
+        // A kept number stands where its order has it: behind a higher
+        // band, and behind an older number of its own.
+        let ahead = first.is_some_and(|(Reverse(band), id)| match kept {
+            Some(kept) => (Reverse(band), id) < (Reverse(asked.band), kept),
+            None => band >= asked.band,
+        });
         // The word first: a report that opens room behind the test below
         // reads it and wakes the order.
         room.waits(true);
@@ -925,8 +1018,10 @@ impl Tickets {
                 Admitted::Full { retry_after_secs }
             };
         }
-        file.issued += 1;
-        let id = number(asked.minted_under, file.issued);
+        let id = kept.unwrap_or_else(|| {
+            file.issued += 1;
+            number(asked.minted_under, file.issued, file.base)
+        });
         let admission = match file.held.get_key_value(asked.admission) {
             Some((admission, _)) => Arc::clone(admission),
             None => Arc::from(asked.admission),
@@ -962,13 +1057,16 @@ impl Tickets {
                 gateway: asked.gateway,
                 stands: Stands::Waiting,
                 issued: now,
+                under: rooms.number(),
                 counted: false,
+                held_blocks: asked.held_blocks,
                 waiter,
             },
         );
         Admitted::Held {
             id,
             max_wait_micros: u32::try_from(wait.as_micros()).unwrap_or(u32::MAX),
+            filed: true,
         }
     }
 
@@ -995,12 +1093,22 @@ impl Tickets {
     /// that had its turn behind an apply that names its admission otherwise
     /// is held by no admission again, and is charged by none again.
     pub(crate) fn turned_for(&self, id: u64, model: &str, pools: u8) -> bool {
+        self.turned_under(id, model, pools).is_some()
+    }
+
+    /// [`Self::turned_for`], answered by the number of the document that
+    /// issued the ticket ([`Rooms::number`]): the limits of that document
+    /// charged its request. The limits' step that keeps the word of a
+    /// charge asks it. A turn under the document that issued the ticket
+    /// is trued up both ways, and a turn behind a pushed document takes
+    /// alone: a limit may have begun to count tokens since the charge.
+    pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
         let file = self.file.lock();
-        file.tickets.get(&id).is_some_and(|ticket| {
-            matches!(ticket.stands, Stands::Turned(..))
-                && *ticket.model == *model
-                && ticket.pools == pools
-        })
+        let ticket = file.tickets.get(&id)?;
+        let own = matches!(ticket.stands, Stands::Turned(..))
+            && *ticket.model == *model
+            && ticket.pools == pools;
+        own.then_some(ticket.under)
     }
 
     /// Whether ticket `id` is the own ticket of a request that `gateway`
@@ -1038,6 +1146,27 @@ impl Tickets {
             };
             ticket.gateway == gateway && plan && stands
         })
+    }
+
+    /// The count that ticket `id` keeps of its request's first call
+    /// ([`Asked::held_blocks`]), for the ask that hands the ticket back.
+    /// That ask states the count in the place of an estimate of its own,
+    /// so its match finds the binding that the first call found. The count
+    /// is read ahead of the request's binding, with nothing taken, where
+    /// the ticket is the request's word as [`Self::admit`] reads one:
+    /// `gateway` holds it, the close did not end it, and it is of the
+    /// request's `model`. Its pools and its admission are a binding's to
+    /// say, and the ask has found none yet.
+    ///
+    /// A ticket whose own call took no estimate keeps zero: its request
+    /// reads as uncached whole at its turn, where a document put in force
+    /// since matches by the estimate. `None` for any other ticket and for
+    /// one on file no more: the ask then takes an estimate of its own.
+    pub(crate) fn held_blocks(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u16> {
+        let file = self.file.lock();
+        let ticket = file.tickets.get(&id)?;
+        let theirs = ticket.gateway == gateway && ticket.stands != Stands::Closed;
+        (theirs && *ticket.model == *model).then_some(ticket.held_blocks)
     }
 
     /// The host gives ticket `id` up, whatever its state: its client left,

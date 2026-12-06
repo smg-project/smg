@@ -83,7 +83,7 @@ if [ "$*" = 'pip show flashinfer-python' ]; then echo 'Version: 0.7.0'; fi
             "flashinfer-jit-cache": "0.7.0",
             "nixl": "1.3.0",
             "nixl-cu13": "1.3.0",
-            "mooncake-transfer-engine-cuda13": "0.3.11.post1",
+            "mooncake-transfer-engine-cuda13": "0.3.14",
         }.items():
             self.metadata(name, version)
         for name in ("vllm", "sglang", "torchcodec"):
@@ -301,7 +301,7 @@ os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])
         self.assertIn("https://astral.sh/uv/0.12.5/install.sh", self.commands())
         self.assertIn("--torch-backend=auto", self.commands())
         self.assertIn("UV_CUDA_DRIVER_VERSION=580", self.commands())
-        self.assertIn("mooncake-transfer-engine-cuda13==0.3.11.post1", self.commands())
+        self.assertIn("mooncake-transfer-engine-cuda13==0.3.14", self.commands())
         self.assertNotIn("pip install -e ", self.commands())
         self.assertTrue(self.job.joinpath(".venv/.smg-ci-recipe").is_file())
 

@@ -352,8 +352,9 @@ fn presized_body_capacity_stays_within_slack_of_len() {
 
 #[test]
 fn dp_aware_worker_edits_keep_the_value_pipeline_field_order() {
-    // The rank is appended after the model rewrite and the strip
-    // swap-removes after it, the sequence the Value pipeline runs.
+    // The rank is appended and the strip swap-removes after it, the
+    // sequence the Value pipeline runs; the model swap, in place, commutes
+    // with both.
     let worker = dp_worker();
     let req = generate_request(json!({
         "ignore_eos": false,
@@ -431,6 +432,39 @@ fn a_dp_rank_alone_allocates_only_the_direct_bytes() {
     });
 
     assert_eq!(routed, direct);
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn an_aliased_model_is_swapped_inside_the_direct_bytes() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let worker = worker();
+    let req = generate_request(json!({"text": "word ".repeat(16 << 10)}));
+    let raw_len = Some(serde_json::to_vec(&req).unwrap().len());
+
+    let body = serialize_request_body(&req, Some("canonical-model"), &worker, raw_len).unwrap();
+    assert_eq!(
+        body,
+        value_path_bytes(&req, Some("canonical-model"), &worker)
+    );
+
+    let direct = bytes_allocated_during(|| {
+        serialize_json_sized(&req, raw_len).unwrap();
+    });
+    let routed = bytes_allocated_during(|| {
+        serialize_request_body(&req, Some("canonical-model"), &worker, raw_len).unwrap();
+    });
+
+    // The swap takes the field list and the new id, never a second body.
+    assert!(
+        routed < direct + body.len() as u64,
+        "{routed} bytes allocated against {direct} for the body alone"
+    );
 }
 
 #[test]
@@ -698,4 +732,105 @@ fn preserving_fields_retains_extensions_through_custom_prepare() {
             "data_parallel_rank": 3
         })
     );
+}
+
+/// A streamed chat body as its route serializes it, with `options` as its
+/// `stream_options` member where it states one.
+fn streamed(options: Option<Value>) -> Vec<u8> {
+    let mut body = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": true
+    });
+    if let Some(options) = options {
+        body["stream_options"] = options;
+    }
+    serde_json::to_vec(&body).unwrap()
+}
+
+/// The member that asks a stream's worker for its usage frame, as the
+/// last field of a body that stated no stream option.
+const ASKED_LAST: &[u8] = br#","stream_options":{"include_usage":true}}"#;
+
+/// A stream's body that states no stream option takes the ask as its last
+/// field, in the bytes it holds: nothing of it is parsed. So does a body
+/// that only names the member's word inside a text, which the raw editor
+/// reads. A request that asks for the frame itself is left as it was, and
+/// the answer says that the gateway wrote nothing.
+#[test]
+fn a_streams_body_asks_its_worker_for_the_usage_frame() {
+    let mut body = streamed(None);
+    let mut wanted = body[..body.len() - 1].to_vec();
+    wanted.extend_from_slice(ASKED_LAST);
+    body.reserve(ASKED_LAST.len());
+    let held = body.as_ptr();
+    assert!(ask_usage_frame(&mut body).unwrap());
+    assert_eq!(body, wanted);
+    assert_eq!(body.as_ptr(), held, "laid in the buffer's own room");
+
+    let mut named = serde_json::to_vec(&json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "what is stream_options?"}],
+        "stream": true
+    }))
+    .unwrap();
+    let mut wanted = named[..named.len() - 1].to_vec();
+    wanted.extend_from_slice(ASKED_LAST);
+    assert!(ask_usage_frame(&mut named).unwrap());
+    assert_eq!(named, wanted);
+
+    for asked in [
+        json!({"include_usage": true}),
+        json!({"include_usage": true, "continuous_usage_stats": true}),
+    ] {
+        let mut body = streamed(Some(asked.clone()));
+        let before = body.clone();
+        assert!(!ask_usage_frame(&mut body).unwrap(), "{asked}");
+        assert_eq!(body, before, "{asked}");
+        let mut raw = RawBody::parse(&before).unwrap();
+        assert!(!raw.ask_usage_frame().unwrap(), "{asked}");
+        assert!(!raw.mutated(), "{asked}");
+    }
+}
+
+/// A body that states stream options without the frame keeps them where
+/// they stand, and the frame is asked beside them. The continuous counts a
+/// client set without the frame are not sent on: beside the frame they
+/// would put usage on every chunk. The bytes are those of the same edit of
+/// a `Value`, by the free function and by the raw editor alike.
+#[test]
+fn the_ask_keeps_a_clients_other_stream_options() {
+    for stated in [
+        json!(null),
+        json!({}),
+        json!({"include_usage": false}),
+        json!({"include_usage": null, "continuous_usage_stats": true}),
+        json!({"include_obfuscation": false}),
+        json!({"continuous_usage_stats": true, "include_obfuscation": false}),
+    ] {
+        let before = streamed(Some(stated.clone()));
+        let mut oracle: Value = serde_json::from_slice(&before).unwrap();
+        let mut options = stated.as_object().cloned().unwrap_or_default();
+        options.insert("include_usage".to_owned(), json!(true));
+        options.remove("continuous_usage_stats");
+        assert_eq!(options.get("include_usage"), Some(&json!(true)), "{stated}");
+        assert!(!options.contains_key("continuous_usage_stats"), "{stated}");
+        oracle["stream_options"] = Value::Object(options);
+        let wanted = serde_json::to_vec(&oracle).unwrap();
+
+        let mut body = before.clone();
+        assert!(ask_usage_frame(&mut body).unwrap(), "{stated}");
+        assert_eq!(body, wanted, "{stated}");
+
+        let mut raw = RawBody::parse(&before).unwrap();
+        assert!(raw.ask_usage_frame().unwrap(), "{stated}");
+        assert!(raw.mutated(), "{stated}");
+        assert_eq!(raw.to_bytes(None).unwrap(), wanted, "{stated}");
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            sent["stream_options"].get("include_obfuscation"),
+            stated.get("include_obfuscation"),
+            "{stated}"
+        );
+    }
 }

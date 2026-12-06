@@ -217,9 +217,9 @@ fn a_base_past_its_bits_is_asserted_in_a_debug_build() {
 fn a_run_draws_its_base_below_the_bound_and_apart_from_another_runs() {
     let drawn: Vec<u64> = (0..64)
         .map(|_| {
-            let (store, feed) = journaled(&LeasePlace::Process, 1);
+            let (store, log, _) = journaled(&LeasePlace::Process, 1);
             let objects = holder(&store);
-            MembershipCalls::new(store, feed.log, objects).base
+            MembershipCalls::new(store, log, objects).base
         })
         .collect();
     assert!(drawn.iter().all(|&base| base < BOUND), "{drawn:?}");
@@ -234,9 +234,9 @@ fn two_runs_under_one_term_number_a_urls_lives_apart() {
     // A controller with no shared lease leads under term one at every
     // start: each run's door draws where its count starts.
     let run = || {
-        let (store, feed) = journaled(&LeasePlace::Process, 1);
+        let (store, log, _) = journaled(&LeasePlace::Process, 1);
         MemoryStore::set_term(store.as_ref(), 1);
-        let door = MembershipCalls::new(Arc::clone(&store), feed.log, holder(&store));
+        let door = MembershipCalls::new(Arc::clone(&store), log, holder(&store));
         let first = row_of(
             &door
                 .register(&operator(), under(1), &ask(spec(URL), Mode::Add))

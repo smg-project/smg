@@ -84,6 +84,9 @@ pub enum MediaError {
     /// saturated or unreachable; the Router re-selects a worker
     /// (`UNAVAILABLE`).
     Unavailable(String),
+    /// This worker's media budget is spent for now (its CPU or its input
+    /// bytes): a refusal, not a failure (`RESOURCE_EXHAUSTED`).
+    ResourceExhausted(String),
     /// A processor failure (`INTERNAL`).
     Internal(String),
     /// The media the request names failed, by whose fault: the request's
@@ -109,6 +112,7 @@ impl MediaError {
         match self {
             Self::Invalid(message) => Status::invalid_argument(message),
             Self::Unavailable(message) => Status::unavailable(message),
+            Self::ResourceExhausted(message) => Status::resource_exhausted(message),
             Self::Internal(message) => Status::internal(message),
             Self::Media {
                 fault,
@@ -230,6 +234,7 @@ fn outcome_of(error: &MediaError) -> MediaOutcome {
     match error {
         MediaError::Invalid(_) => MediaOutcome::Invalid,
         MediaError::Unavailable(_) => MediaOutcome::Unavailable,
+        MediaError::ResourceExhausted(_) => MediaOutcome::Refused,
         MediaError::Internal(_) => MediaOutcome::Internal,
         MediaError::Media {
             fault: WorkerMediaFault::Client,

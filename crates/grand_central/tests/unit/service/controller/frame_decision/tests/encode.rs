@@ -44,6 +44,7 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
+mod admitted;
 mod canary;
 mod labelled;
 mod sessions;
@@ -1043,7 +1044,7 @@ fn an_encode_request_is_decided_over_rows_that_state_demand_facts_as_over_rows_t
 /// `an_encode_request_that_states_a_demand_is_held_to_it_a_list_at_a_time`
 /// and
 /// `a_list_the_demand_leaves_nobody_sheds_an_encode_request_under_that_demands_stage`
-/// of `engine/in_process/encode/tests/mod.rs`.
+/// of `engine/in_process/encode/tests/demands.rs`.
 #[test]
 fn an_encode_requests_frame_that_states_a_demand_is_held_to_it_a_list_at_a_time() {
     use super::{demanding, together};

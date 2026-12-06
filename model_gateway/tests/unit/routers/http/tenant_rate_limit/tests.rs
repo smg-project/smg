@@ -231,7 +231,7 @@ fn usage_that_cannot_be_read_whole_is_none() {
 
 const TEN_WORDS: &str = "one two three four five six seven eight nine ten";
 
-fn request<T: serde::de::DeserializeOwned>(body: Value) -> T {
+fn request<T: de::DeserializeOwned>(body: Value) -> T {
     serde_json::from_value(body).unwrap()
 }
 
@@ -628,4 +628,68 @@ fn an_estimate_reads_the_same_with_or_without_the_routing_text() {
         "max_tokens": 8,
         "messages": [{"role": "user", "content": TEN_WORDS}],
     })));
+}
+
+/// A call's arguments count the words of the value they parse to: a key
+/// the object repeats once, with its last value, and an object keyed by
+/// serde_json's raw value token as the JSON text it holds. Arguments that do
+/// not parse count their runs.
+#[test]
+fn call_arguments_count_the_words_of_the_value_they_parse_to() {
+    for arguments in [
+        r#"{"city":"Paris","days":3,"units":"metric"}"#,
+        r#"{"city":"Paris","days":3,"city":"Lyon and Nice"}"#,
+        r#"{"a":{"b":1,"b":[1,2,3]},"a":"x y"}"#,
+        r#"{"city":1,"city":"two words"}"#,
+        r#"{"$serde_json::private::RawValue":"[1, \"two words\"]"}"#,
+        r#"{"x":1,"$serde_json::private::RawValue":"[1, 2]"}"#,
+        r#"[true, null, -1.5e3, "a,b", {}]"#,
+        r#""tab\tsplit""#,
+    ] {
+        let value: Value = serde_json::from_str(arguments).unwrap();
+        assert_eq!(argument_words(arguments), json_words(&value), "{arguments}");
+    }
+    for (arguments, runs) in [
+        (r#"{"city":"Paris","days":3,"uni"#, 5),
+        (r#"{"$serde_json::private::RawValue":"[1]","b":2}"#, 6),
+        (r#"{"a":1e400}"#, 2),
+        ("", 0),
+    ] {
+        assert!(
+            serde_json::from_str::<Value>(arguments).is_err(),
+            "{arguments}"
+        );
+        assert_eq!(argument_words(arguments), runs, "{arguments}");
+    }
+}
+
+/// The words of a call's arguments are counted as the parser reads them,
+/// without the strings, lists and maps of a parsed value.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn call_arguments_are_counted_without_building_their_value() {
+    use std::hint::black_box;
+
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let arguments = json!({
+        "path": "src/main.rs",
+        "content": "one two three four ".repeat(100),
+        "options": {"create": true, "mode": "overwrite", "tags": ["a", "b"]},
+    })
+    .to_string();
+    let parsed = bytes_allocated_during(|| {
+        black_box(serde_json::from_str::<Value>(black_box(&arguments)).unwrap());
+    });
+    let counted = bytes_allocated_during(|| {
+        black_box(argument_words(black_box(&arguments)));
+    });
+    assert!(
+        counted * 4 < parsed,
+        "{counted} bytes allocated to count against {parsed} to parse"
+    );
 }

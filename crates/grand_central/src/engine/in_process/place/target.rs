@@ -233,6 +233,7 @@ pub(crate) fn held_answer(decision: Decision) -> Decision {
             emptied_by: TARGET_WORKER,
             retry_after_secs: 1,
             wait_allowed: false,
+            amount: None,
             side,
             trace,
         }),

@@ -49,8 +49,8 @@ use uuid::Uuid;
 use super::{
     common::{
         build_next_request, convert_mcp_tools_to_chat_tools, dispatch_arguments,
-        extract_all_tool_calls_from_chat, has_unfinished_mcp_call, partition_tool_calls,
-        prepare_tool_choice, record_mcp_call, thought_key_beside_calls, ExtractedToolCall,
+        has_unfinished_mcp_call, partition_tool_calls, prepare_tool_choice, record_mcp_call,
+        take_all_tool_calls_from_chat, thought_key_beside_calls, ExtractedToolCall,
         McpToolCallLimit, ResponsesCallContext, ToolLoopState,
     },
     conversions,
@@ -1145,7 +1145,7 @@ async fn execute_tool_loop_streaming_internal(
         emitter.set_finish_reason(None);
         // Convert chat stream to Responses API events while accumulating for tool call detection
         // Stream text naturally - it only appears on final iteration (tool iterations have empty content)
-        let accumulated_response =
+        let mut accumulated_response =
             match convert_and_accumulate_stream(response.into_body(), &mut emitter, &tx, |name| {
                 session.has_exposed_tool(name)
             })
@@ -1175,12 +1175,17 @@ async fn execute_tool_loop_streaming_internal(
 
         // The turn's thought rides ahead of the first call recorded below,
         // where the model's table names a key for it (as the plain loop).
-        state.keep_turn_thought(&accumulated_response, || {
+        // The answer is read no more: its thought and its calls move out.
+        let thought = accumulated_response
+            .choices
+            .first_mut()
+            .and_then(|choice| choice.message.reasoning_content.take());
+        state.keep_turn_thought(thought, || {
             thought_key_beside_calls(&ctx.components, &params, &current_request.model)
         });
 
         // Check for tool calls (extract all of them for parallel execution)
-        let tool_calls = extract_all_tool_calls_from_chat(&accumulated_response);
+        let tool_calls = take_all_tool_calls_from_chat(accumulated_response);
         // Neither can a server call the generation did not finish.
         if has_unfinished_mcp_call(&tool_calls, &session) {
             break Turns::Done;
@@ -1396,11 +1401,13 @@ async fn convert_and_accumulate_stream(
     Ok(accumulator.finalize())
 }
 
-/// Accumulates chat streaming chunks into complete ChatCompletionResponse
+/// Accumulates chat streaming chunks into complete ChatCompletionResponse,
+/// all but the text: the loop reads of the answer its usage, its finish,
+/// its thought and its calls, and the text reaches the client and the
+/// stored response through the emitter alone.
 struct ChatResponseAccumulator {
     id: String,
     model: String,
-    content: String,
     reasoning_content: Option<String>,
     tool_calls: HashMap<usize, ToolCall>,
     finish_reason: Option<String>,
@@ -1412,7 +1419,6 @@ impl ChatResponseAccumulator {
         Self {
             id: String::new(),
             model: String::new(),
-            content: String::new(),
             reasoning_content: None,
             tool_calls: HashMap::new(),
             finish_reason: None,
@@ -1429,11 +1435,6 @@ impl ChatResponseAccumulator {
         }
 
         if let Some(choice) = chunk.choices.first() {
-            // Accumulate content
-            if let Some(content) = &choice.delta.content {
-                self.content.push_str(content);
-            }
-
             // Accumulate reasoning content
             if let Some(reasoning) = &choice.delta.reasoning_content {
                 self.reasoning_content
@@ -1492,11 +1493,7 @@ impl ChatResponseAccumulator {
                 index: 0,
                 message: ChatCompletionMessage {
                     role: "assistant".to_string(),
-                    content: if self.content.is_empty() {
-                        None
-                    } else {
-                        Some(self.content)
-                    },
+                    content: None,
                     refusal: None,
                     annotations: Vec::new(),
                     tool_calls: if tool_calls.is_empty() {

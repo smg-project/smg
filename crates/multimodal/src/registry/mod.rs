@@ -2,11 +2,13 @@ mod deepseek_v41;
 mod dots_ocr;
 mod gemma4;
 mod glm53_flash;
+mod hunyuan_vl;
 mod inkling;
 mod inkling2;
 mod kimi_k25;
 mod kimi_k3;
 mod layouts;
+mod lfm2_vl;
 mod llama4;
 mod llava;
 mod minimax_m3;
@@ -14,6 +16,7 @@ mod muse_spark;
 mod nemotron_omni;
 mod nemotron_transcribe;
 mod phi3_v;
+mod qwen2_5_omni;
 pub mod qwen3_asr;
 mod qwen3_omni;
 mod qwen3_vl;
@@ -27,10 +30,12 @@ pub use deepseek_v41::DEEPSEEK_V41_IMAGE_PLACEHOLDER;
 use dots_ocr::DotsOcrSpec;
 use gemma4::Gemma4Spec;
 use glm53_flash::Glm53FlashSpec;
+use hunyuan_vl::HunyuanVlSpec;
 use inkling::InklingSpec;
 use inkling2::Inkling2Spec;
 use kimi_k25::KimiK25VisionSpec;
 use kimi_k3::KimiK3VisionSpec;
+use lfm2_vl::Lfm2VlSpec;
 use llama4::Llama4Spec;
 use llava::{LlavaNextSpec, LlavaSpec};
 use minimax_m3::MiniMaxM3VisionSpec;
@@ -39,6 +44,7 @@ use nemotron_omni::NemotronOmniSpec;
 use nemotron_transcribe::NemotronTranscribeSpec;
 use once_cell::sync::Lazy;
 use phi3_v::Phi3VisionSpec;
+use qwen2_5_omni::Qwen25OmniSpec;
 use qwen3_asr::Qwen3AsrSpec;
 use qwen3_omni::Qwen3OmniSpec;
 use qwen3_vl::Qwen3VLVisionSpec;
@@ -66,6 +72,8 @@ impl ModelRegistry {
                 // Gemma 4 matches its own model_type / id only.
                 LazySpec::new(|| Box::new(Gemma4Spec)),
                 LazySpec::new(|| Box::new(Glm53FlashSpec)),
+                // hunyuan_vl matches its own model_type only.
+                LazySpec::new(|| Box::new(HunyuanVlSpec)),
                 LazySpec::new(|| Box::new(Inkling2Spec)),
                 LazySpec::new(|| Box::new(InklingSpec)),
                 // Kimi-K3 must be registered before Kimi-K2.5: the two families
@@ -82,6 +90,8 @@ impl ModelRegistry {
                 // LlavaNext must be registered before Llava so "llava_next" model_type matches first.
                 LazySpec::new(|| Box::new(LlavaNextSpec)),
                 LazySpec::new(|| Box::new(LlavaSpec)),
+                // Qwen2.5-Omni matches its own model_type only.
+                LazySpec::new(|| Box::new(Qwen25OmniSpec)),
                 LazySpec::new(|| Box::new(Qwen3AsrSpec)),
                 LazySpec::new(|| Box::new(Qwen3OmniSpec)),
                 // Qwen3-VL must be registered before QwenVL so "qwen3" matches first.
@@ -90,6 +100,8 @@ impl ModelRegistry {
                 LazySpec::new(|| Box::new(Phi3VisionSpec)),
                 // Step3-VL matches its own model types only.
                 LazySpec::new(|| Box::new(Step3VLVisionSpec)),
+                // lfm2_vl matches its own model_type only.
+                LazySpec::new(|| Box::new(Lfm2VlSpec)),
             ],
         }
     }
@@ -374,6 +386,13 @@ mod tests {
                 "qwen2-vl",
                 None,
             ),
+            (
+                "/models/checkpoint",
+                "hunyuan_vl",
+                "hunyuan_vl",
+                "hunyuan_vl",
+                None,
+            ),
             // A LLaVA config under an id that names a LLaVA-NeXT release.
             ("org/llava-v1.6-vicuna-7b", "llava", "llava", "llava", None),
             (
@@ -392,11 +411,19 @@ mod tests {
             ),
             (
                 "/models/checkpoint",
+                "qwen2_5_omni",
+                "qwen2_5_omni",
+                "qwen2-vl",
+                Some("qwen2-vl"),
+            ),
+            (
+                "/models/checkpoint",
                 "qwen3_vl",
                 "qwen3_vl",
                 "qwen3-vl",
                 Some("qwen3-vl"),
             ),
+            ("/models/checkpoint", "lfm2_vl", "lfm2_vl", "lfm2_vl", None),
         ] {
             let config = json!({ "model_type": model_type });
             let metadata = ModelMetadata {

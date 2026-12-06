@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::engine::{
-    decision::{Decision, Shed, ShedReason, Trace},
+    decision::{Decision, LimitAmount, Shed, ShedReason, Trace},
+    framework::limits::NoRoom,
     in_process::{admitted::limited, place::Unplaced},
 };
 
@@ -22,19 +23,28 @@ fn shed(retry_after_secs: u16) -> Unplaced {
 
 /// A limit's shed says the reason of a flow limit under the limits' name,
 /// with the hint it is handed: a count of seconds, or zero where no retry
-/// helps. It names no side, lets no host hold the request, and its trace
-/// bears the request's seed and the generation in force, and nothing
-/// more.
+/// helps. It names the amount it is handed, no side, lets no host hold
+/// the request, and its trace bears the request's seed and the generation
+/// in force, and nothing more.
 #[test]
 fn a_limits_shed_says_its_name_and_the_hint_it_is_handed() {
-    for hint in [0_u16, 1, 37, u16::MAX] {
+    let amounts = [LimitAmount::Requests, LimitAmount::Tokens];
+    for (hint, amount) in [0_u16, 1, 37, u16::MAX]
+        .into_iter()
+        .zip(amounts.into_iter().cycle())
+    {
+        let no_room = NoRoom {
+            retry_after_secs: hint,
+            amount: Some(amount),
+        };
         assert_eq!(
-            limited(hint, 11, 4),
+            limited(no_room, None, 11, 4),
             Decision::Shed(Shed {
                 reason: ShedReason::FlowLimit,
                 emptied_by: "admission-limit",
                 retry_after_secs: hint,
                 wait_allowed: false,
+                amount: Some(amount),
                 side: None,
                 trace: Trace {
                     seed: 11,
@@ -138,12 +148,14 @@ fn a_request_over_a_whole_budget_is_shed_with_no_retry_under_each_stock_profile(
 ///
 /// So it is beside a place of another kind, where the charge stands
 /// inside the decision's pass: the limit's shed is that decision's answer.
+/// And so it is beside a place whose stage takes a word on a lease.
 #[test]
 fn a_request_that_a_limit_refuses_ahead_of_its_pick_takes_no_turn() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
     let alone = limiting(stock("round_robin"), 1, limits.clone());
     refused_ahead(&alone, SingleFirst::Place);
-    refused_ahead(&mixed(limits), SingleFirst::Decision);
+    refused_ahead(&mixed(limits.clone()), SingleFirst::Decision);
+    refused_ahead(&heard(limits), SingleFirst::Decision);
 }
 
 /// The requests of that case under `document`, whose call asks `first`.

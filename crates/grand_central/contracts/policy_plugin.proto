@@ -346,16 +346,30 @@ message RequestFacts {
   // plugin's frame carries false under every exposure.
   bool session_key_from_rid = 21;
   // The request's places on its host's hash ring, the first the one a ring
-  // stage reads. This version states one place: where the text of the value
-  // a plain ring places the request by stands, its routing key's, else its
-  // client's value's. A host states it where its own document places the
-  // request by a ring that reads that text, and its own ring then gives the
-  // request the worker a controller's does. A controller reads the list
-  // under such a profile of its own document, and under no other: it
-  // places the request on the ring below, laid over the workers of the
-  // request's model. An absent or empty list states no place: the
-  // controller's own ring places the request by its key, as it places the
-  // frame of a host older than the field.
+  // stage reads first. Under a profile whose ring places a request by its
+  // routing value's own text the list is one place: where that text
+  // stands, the routing key's, else the client's value's. Under a profile
+  // of the prefix form it is the places of the prompt's heads, the deepest
+  // head's first, or the one place of a routing key that leads the prompt.
+  // A host states the list where its own document places the request by
+  // such a ring, and its own ring then gives the request the worker a
+  // controller's does. A controller reads the list under such a profile of
+  // its own document, and under no other: it places the request on the
+  // ring below, laid over the workers of the request's model, from the
+  // first place. Under a bounded-load rule it tries the places in their
+  // order. An absent or empty list states no place: the controller's own
+  // ring places the request, as it places the frame of a host older than
+  // the field. A host and a controller that read two generations of a
+  // document may hold two words for one request: the controller then reads
+  // the first place by its own word. A request that names its profile
+  // (`DecideRequest.named_profile`) is decided under that profile, whose
+  // word may be another than its host's document's. Where the host's own
+  // document places the request by its routing value's own text, the host
+  // states that place alone, and a controller reads the list of such a
+  // request under a profile that places by that text and under no other.
+  // Under any other document the host states the list of the profile that
+  // decides the request, and a controller reads it by that profile's word.
+  // An older host states no list there.
   //
   // The ring: 150 points a worker. Point n of a worker, n from 0 to 149,
   // stands at the position of the text made of the worker's
@@ -376,9 +390,17 @@ message RequestFacts {
   // as any other: 0xa6a1f9f5b94913af, and its walk asks the first, the third
   // and the second.
   //
+  // A head's place is where the host's own ring looks the head up. This
+  // repository's gateway hashes the head's bytes with XXH3, 64 bits wide,
+  // writes the hash as sixteen lowercase hexadecimal digits and takes that
+  // text's position. A head of token ids is each id's four bytes in the
+  // host's byte order, a head of text the text's bytes, and a routing key's
+  // head the key's whole text.
+  //
   // The list holds 64 places at most: a frame that states more is out of the
-  // field's range. A sender whose list is longer states its first 64. Host
-  // to controller alone: a plugin's frame carries none under every exposure.
+  // field's range. A sender whose list is longer states its first 64, the
+  // deepest heads'. Host to controller alone: a plugin's frame carries none
+  // under every exposure.
   repeated fixed64 ring_positions = 22 [packed = true];
 }
 

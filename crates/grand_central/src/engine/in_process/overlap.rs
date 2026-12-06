@@ -97,6 +97,12 @@
 //! guard is held while its holders are named, and let go ahead of the
 //! pass's test of them and of the decision.
 //!
+//! One decision takes a lock of another module inside the naming: a held
+//! request that its admission's lines size by its estimate takes its
+//! admission step there (`deepest`, the module `hold`), and that step may
+//! take the lock of the file of tickets. It is taken under no lock of
+//! this module, by the paragraph above, and the file takes none of these.
+//!
 //! [`WarmUpRule`]: crate::engine::WarmUpRule
 
 use std::{
@@ -125,7 +131,7 @@ use crate::{
         affinity_feed::Feed,
         decision::{Decision, Overlap, Target},
         decision_engine::{TextKey, TokenKey},
-        framework::NamedBy,
+        framework::{undecided, NamedBy},
         lease_events,
         prompt_hashes::PromptHashes,
         view::{
@@ -1627,7 +1633,15 @@ impl Table {
         };
         // A list of no worker names no holder and writes no prefix, and its
         // model would be the request's own word: nothing is read for it.
-        let Some(first) = workers.first().filter(|_| reads) else {
+        // Under a document a binding of which matches by a request's
+        // estimated uncached tokens the list's own table of a single
+        // request's place is read all the same: the estimate asks it for
+        // the deepest prefix a worker of the list holds
+        // ([`Self::deepest_held`]), whatever the place's stages read. A
+        // decision still passes such a table by ([`Self::decide`]), and a
+        // pair's side fills its column from another, its own phase's.
+        let estimates = !LATER && phase == Phase::Single && engine.matches_by_estimate();
+        let Some(first) = workers.first().filter(|_| reads || estimates) else {
             return table;
         };
         // The index is its workers' model's, by the id they registered
@@ -1878,6 +1892,38 @@ impl Table {
         };
         index.holds_a_block() == self.holds
             && (!self.holds || index.numbers_reused() == self.reused)
+    }
+
+    /// The deepest prefix of the request a worker of the list holds by the
+    /// index, in blocks ([`deepest_held`]): the leading blocks of the
+    /// index's one deepest holder among the rows it speaks for, each of
+    /// the size the request's blocks were counted with. `0` for a request
+    /// hashed by its text and for one that states no block, under a table
+    /// whose index speaks for no row, and behind a lookup under which a
+    /// number of the index changed hands ([`Self::numbered`]).
+    fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u16 {
+        let tokens = !facts.block_hashes.is_empty() && facts.hash_kind == HashKind::Token;
+        let index = self.index.as_deref();
+        let Some(index) = index.filter(|_| tokens && self.heard_any) else {
+            return 0;
+        };
+        // One holder is asked for, the deepest. No draw is made among the
+        // holders of that depth: each of them holds the same blocks.
+        index.deepest_into(
+            facts.block_hashes,
+            facts.block_size,
+            &self.within,
+            1,
+            &mut |_| 0,
+            kept,
+        );
+        if !self.numbered() {
+            return 0;
+        }
+        // A request states 8,190 block hashes at the most
+        // (`MAX_BLOCK_HASHES`), so the count fits the facts' two bytes.
+        let blocks = kept.first().map_or(0, |&(_, blocks)| blocks);
+        u16::try_from(blocks).unwrap_or(u16::MAX)
     }
 
     /// Whom the record of sent prefixes speaks for on a request hashed by
@@ -3310,7 +3356,7 @@ struct Asked<'a> {
 ///
 /// A request decided inside a tree's match states the match's own two
 /// numbers for a worker named among its holders: the match's size and the
-/// request's, in the tree's unit, tokens or chars
+/// request's, in the tree's unit, tokens or UTF-8 bytes
 /// ([`OverlapSource::Tree`](crate::engine::OverlapSource::Tree)). Any
 /// other worker is a miss of the request's blocks. A gateway's classic
 /// cache-aware policy observes the same two numbers of such a request,
@@ -3536,6 +3582,42 @@ pub(super) fn decide_behind<'p, 'h>(
     )
 }
 
+/// The deepest prefix of a single request that a worker of its list holds
+/// by the model's index of cache events, in blocks of the request: what
+/// the estimate of a request's uncached tokens takes off its prompt's size
+/// ([`RequestFacts::held_blocks`], [`RequestFacts::uncached_tokens`]). `0`
+/// where the index names no worker of the list for the request, and where
+/// the list's table holds no index: its host hands none for the model, or
+/// the table took a placement map.
+///
+/// The list's own table is asked, whichever profile's rows a decision of
+/// the request is named from: the index is the model's, one for every
+/// profile of it. The parameters are [`decide`]'s, and `facts` hold the
+/// request's block hashes and its instant. Nothing is allocated once the
+/// calling thread's buffers have grown, but where a table is read.
+pub(super) fn deepest_held(
+    affinity: &Affinity,
+    pool: &PoolAffinity,
+    spec: &AppliedSpec,
+    workers: &[Arc<dyn Worker>],
+    ids: &[WorkerId],
+    facts: &RequestFacts<'_>,
+) -> u16 {
+    debug_assert_eq!(workers.len(), ids.len(), "one id a worker of the list");
+    let asked = Asked {
+        affinity,
+        spec,
+        workers,
+        ids,
+        model: facts.model,
+        phase: facts.phase,
+        now: facts.now_micros,
+    };
+    with_buffers(|buffers| {
+        pool.with_table(&asked, |table| table.deepest_held(facts, &mut buffers.kept))
+    })
+}
+
 /// One list's column for a decision that reads a column in the rows' place:
 /// each side of the engine's pair decision, by the side's own list and
 /// `phase` ([`decide_by_columns`]).
@@ -3743,7 +3825,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
-    mut decide: impl FnMut(&mut S, &[AffinityFacts], &[AffinityFacts]) -> Decision,
+    mut decide: impl FnMut(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
     mut turn: impl FnMut(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
 ) -> Decision {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
@@ -3807,9 +3889,12 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
             Some(decode_workers.get(at)?.url())
         };
         // The decision's scratch goes to the decision and then to what its
-        // caller turns behind it, as on the other road.
+        // caller turns behind it, as on the other road. The decision is
+        // made in a room of this walk, as on the columns' road it is made
+        // in the caller's ([`decide_by_columns`]).
         let mut decide_over = |prefills: &[AffinityFacts], decodes: &[AffinityFacts]| {
-            let mut decision = decide(scratch, prefills, decodes);
+            let mut decision = undecided();
+            decide(scratch, prefills, decodes, &mut decision);
             turn(scratch, &mut decision, prefills, decodes);
             decision
         };
@@ -3904,10 +3989,11 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 /// read at the side's phase and by the side's own profile's word of the
 /// record ([`column()`]), which the list's table read. A side whose phase
 /// reads none pays one test and is shown an empty column ([`Column::rest`]).
-/// `decide` is the decision over the two columns. It is written into
-/// `room`, which the caller lends: the decision is read here, and by its
-/// caller, where it was written. Answered as a value, it was copied out of
-/// this function and out of each one that handed it on.
+/// `decide` is the decision over the two columns. It writes the decision
+/// into `room`, which the caller lends: the decision is read here, and by
+/// its caller, where it was written. Answered as a value, it was copied
+/// out of `decide`, out of this function and out of each one that handed
+/// it on.
 ///
 /// `turn` is what the caller turns in the decision where it stands, by
 /// the two columns and ahead of each side's word and write: a pair
@@ -3954,7 +4040,7 @@ pub(super) fn decide_by_columns<'a, S>(
     columns: &mut [Column; 2],
     scratch: &mut S,
     sends_to: impl Fn(&Target) -> bool,
-    decide: impl FnOnce(&mut S, &[AffinityFacts], &[AffinityFacts]) -> Decision,
+    decide: impl FnOnce(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
     turn: impl FnOnce(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
     room: &mut Decision,
 ) {
@@ -3977,7 +4063,7 @@ pub(super) fn decide_by_columns<'a, S>(
         None
     };
     let (prefill_column, decode_column) = (prefill_column.rows(), decode_column.rows());
-    *room = decide(scratch, prefill_column, decode_column);
+    decide(scratch, prefill_column, decode_column, room);
     turn(scratch, room, prefill_column, decode_column);
     let decision = &*room;
     let told = |side| lease_events::stages_hear(decision, side);
@@ -4045,6 +4131,45 @@ pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFact
     if let Decision::Pick(pick) = decision {
         pick.targets.state(stated);
     }
+}
+
+/// What the deepest holder of a request holds of it, among the workers the
+/// request can go to, ahead of its pick: the most that a pick of this
+/// decision could state of its first target ([`state`], [`state_head`]),
+/// read off the same `feed` by the same rule. `places` are the request's
+/// own, and `request_blocks` its size in blocks. Rows that a tree's match
+/// or a map's head named hold that match, each alike. Any other row holds
+/// its entry's larger reading. Nothing where nobody is named among the
+/// places.
+///
+/// An admission's line that reads the tokens left to prefill sizes a held
+/// request by it ([`super::hold`]): the pick may be another worker, and
+/// its send then counts more than the request booked.
+pub(super) fn deepest(feed: Feed<'_>, places: Option<&[u32]>, request_blocks: u32) -> Overlap {
+    let depth = |entry: &AffinityFacts| entry.overlap_blocks.max(entry.predicted_blocks);
+    let entry = match feed {
+        Feed::Named(named) => {
+            let mut held = named
+                .holders
+                .iter()
+                .filter(|holder| among(places, holder.row));
+            if let Some(tree) = named.tree {
+                return match held.next() {
+                    Some(_) => Overlap::in_tree(tree.matched, tree.of, false),
+                    None => Overlap::NONE,
+                };
+            }
+            held.map(|holder| holder.facts()).max_by_key(depth)
+        }
+        Feed::Column(column) => match places {
+            Some(places) => {
+                let at = |&place: &u32| column.get(place as usize).copied();
+                places.iter().filter_map(at).max_by_key(depth)
+            }
+            None => column.iter().copied().max_by_key(depth),
+        },
+    };
+    entry.map_or(Overlap::NONE, |entry| Overlap::held(entry, request_blocks))
 }
 
 /// States in a pick made inside a lent placement map the head its first
@@ -4366,10 +4491,10 @@ type Over<'a, 'w> = dyn FnMut(&[TenantId], TreeMatch, u32) -> Option<&'w str> + 
 /// The bytes of the leading `matched` chars of `text` that lie behind its
 /// first `marker` chars: what a string tree's match holds of a prompt whose
 /// key begins with a partition's marker. A string tree counts chars, and a
-/// request of text is sized in bytes. One pass over the matched chars,
-/// which its caller makes only for a key of several bytes a char. A
-/// holder's entry alone reads it, for the request's whole windows: the
-/// decision divides the match's chars by the request's.
+/// request of text is sized in UTF-8 bytes
+/// ([`TEXT_BYTES_PER_TOKEN`](crate::engine::TEXT_BYTES_PER_TOKEN)). One
+/// pass over the matched chars, which its caller makes only for a partial
+/// match on a key of several bytes a char.
 fn bytes_behind(text: &str, marker: usize, matched: usize) -> usize {
     let matched = text.chars().take(matched);
     matched.skip(marker).map(char::len_utf8).sum()
@@ -4452,17 +4577,29 @@ impl Table {
             let walk = |over: &mut Over<'_, '_>| {
                 sent.match_and_insert_with(&key.text, |found| {
                     // The match and the key count the marker's chars too.
+                    // Size both counts in UTF-8 bytes so multi-byte scripts
+                    // (e.g. CJK) match `TEXT_BYTES_PER_TOKEN` and the classic
+                    // gateway's `select_worker_with_text`.
+                    let ascii = found.input_char_count == key.text.len();
+                    let marker_bytes = if key.marker == 0 {
+                        0
+                    } else if ascii {
+                        key.marker
+                    } else {
+                        key.text.chars().take(key.marker).map(char::len_utf8).sum()
+                    };
+                    let of_bytes = key.text.len().saturating_sub(marker_bytes);
                     let chars = found.matched_char_count.saturating_sub(key.marker);
-                    let of = found.input_char_count.saturating_sub(key.marker);
-                    let tree = TreeMatch::new(count(chars), count(of));
-                    // A key of as many bytes as chars holds one byte a
-                    // char: its chars are its bytes, and no pass is made
-                    // over it.
-                    let bytes = if found.input_char_count == key.text.len() {
+                    let bytes = if chars == 0 {
+                        0
+                    } else if found.matched_char_count == found.input_char_count {
+                        of_bytes
+                    } else if ascii {
                         chars
                     } else {
                         bytes_behind(&key.text, key.marker, found.matched_char_count)
                     };
+                    let tree = TreeMatch::new(count(bytes), count(of_bytes));
                     over(
                         &found.matched_tenants,
                         tree,

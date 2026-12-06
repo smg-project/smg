@@ -453,6 +453,44 @@ impl Entry {
         self.recovery = rule.recovery;
     }
 
+    /// Takes a gateway's stated pin on `worker` by the rule of
+    /// [`SessionTable::restored`], and answers whether the key holds
+    /// `worker` behind it. `read` is the instant of the request the pin
+    /// was stated for, and `ends` the end that call counted for it.
+    #[cfg(feature = "controller")]
+    fn restored(&mut self, worker: WorkerId, read: u64, ends: u64, now_micros: u64) -> bool {
+        let stands = self.expires_at_micros > now_micros;
+        // An end of 0 is an entry a dispatch made, and no end that passed:
+        // a claim written there holds it until a read starts the key over.
+        let claimed = self.claim != WorkerId(0) && (stands || self.expires_at_micros == 0);
+        // A pin stated or read at least as late as this one. Two requests
+        // older than the clock both read at its start: the later end tells
+        // the later one.
+        let touched = self.touched_at_micros;
+        let later =
+            touched > read || (touched == read && (read != 0 || self.expires_at_micros >= ends));
+        // A life a decision began stands too.
+        let kept = stands && (self.oldest_reader_micros != 0 || later);
+        if claimed || kept {
+            return stands && self.holds(worker);
+        }
+        if stands && self.holds(worker) {
+            // The same pin, stated for a later request: its dates move.
+            self.touched_at_micros = read;
+            self.expires_at_micros = self.expires_at_micros.max(ends);
+            return true;
+        }
+        *self = Self {
+            pins: [worker, WorkerId(0)],
+            expires_at_micros: ends,
+            touched_at_micros: read,
+            // Its readers leave no date: the entry gives no room back.
+            shared: true,
+            ..Self::default()
+        };
+        true
+    }
+
     /// Whether `id` is one of the key's two slots as written. The empty id
     /// is one where a slot is free: a write that names no worker asks so
     /// ([`SessionTable::move_claim`]).
@@ -2220,36 +2258,7 @@ impl SessionTable {
         // page's id ahead of this lock, and the worker may have been
         // registered again since.
         let worker = self.stands(entry, worker);
-        let stands = entry.expires_at_micros > now_micros;
-        // An end of 0 is an entry a dispatch made, and no end that passed:
-        // a claim written there holds it until a read starts the key over.
-        let claimed = entry.claim != WorkerId(0) && (stands || entry.expires_at_micros == 0);
-        // A pin stated or read at least as late as this one. Two requests
-        // older than the clock both read at its start: the later end tells
-        // the later one.
-        let touched = entry.touched_at_micros;
-        let later =
-            touched > read || (touched == read && (read != 0 || entry.expires_at_micros >= ends));
-        // A life a decision began stands too.
-        let kept = stands && (entry.oldest_reader_micros != 0 || later);
-        if claimed || kept {
-            return stands && entry.holds(worker);
-        }
-        if stands && entry.holds(worker) {
-            // The same pin, stated for a later request: its dates move.
-            entry.touched_at_micros = read;
-            entry.expires_at_micros = entry.expires_at_micros.max(ends);
-            return true;
-        }
-        *entry = Entry {
-            pins: [worker, WorkerId(0)],
-            expires_at_micros: ends,
-            touched_at_micros: read,
-            // Its readers leave no date: the entry gives no room back.
-            shared: true,
-            ..Entry::default()
-        };
-        true
+        entry.restored(worker, read, ends, now_micros)
     }
 
     /// The pins of `key` for a decision at `now_micros` that follows one of

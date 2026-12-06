@@ -14,6 +14,10 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 
 - Validate a `PolicySpec` to get an `Engine`.
 
+- A host that reads a spec file of its own asks `PolicySpec::writes_no_audit_profile` ahead of the validator, which does not ask it.
+  The prefix `audit/` is kept for the profiles an audit adds.
+  A spec that a controller pushes is not asked: an audit's own spec writes such profiles.
+
 - A host with a check of its own hands it to its stage catalog (`StageRegistry::judged_by`).
   The validator asks it first, at every door that validates over the catalog.
   [A host's own check of a spec](extending.md#a-hosts-own-check-of-a-spec) has its rules.
@@ -120,7 +124,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
 
 - Under a hash index a single request decided inside a placement map its host lends states nothing.
-  Under `spill.uncached_credit` its pick of a worker the request's head names states the head in tokens (`OverlapSource::Map`).
+  Under `spill.uncached_credit`, or an admission's line of `sent.uncached_tokens`, its pick of a worker the request's head names states the head in tokens (`OverlapSource::Map`).
   A host observes no cache series from that source.
 
 - The word on the prefix margin stays `false`.
@@ -131,7 +135,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 
 - A request decided inside a tree its host lends is given the rows the tree's match names, and the match's own two numbers.
 
-- The two are the match's size and the request's, in the tree's unit: tokens or characters.
+- The two are the match's size and the request's, in the tree's unit: tokens or UTF-8 bytes.
 
 - A pick of a worker named among the match's holders states those two numbers, and names the tree as their source (`OverlapSource::Tree`).
 
@@ -551,6 +555,12 @@ An answer that comes behind its ask's wait is not taken: a pick's lease is given
 So for a request that states its ticket the asked call waits as long as the ticket has left, where the host's wait is shorter and not zero.
 A pick that comes more than a lease's dispatch deadline behind its ask is not placed all the same.
 
+The first ask of a band that the host's own spec holds under `enforce` is kept behind the host's wait, while it is out.
+Its frame states the admission's longest wait, and the call still returns at the host's wait, with the host's own ticket.
+That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
+So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
+The link's credit and the admission's `queue_size` bound the asks that tickets keep.
+
 A request that passes books its part on the admission's lines until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
@@ -925,6 +935,11 @@ These calls belong to a host's own code, not to a spec.
 
 - An answer a host keeps hands its load guard to the decode call (`Placed::decode_again`).
   The call reads its first decode without the request under the key that guard counts under: the engine's key, or the route's own where the first decision named none.
+
+- A pair's later decode is held to the worker object its placement names as the prefill.
+  Where the prefill list holds another object in its stead, as after the worker registered again, the call is shed `prefill-gone`.
+  The host sends the first decode.
+  Its lists hold each worker once.
 
 - A host derives the client's key with `KeySources::derive_client` and states it as `RequestFacts::client_key`.
 

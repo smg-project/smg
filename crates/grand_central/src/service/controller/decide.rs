@@ -266,6 +266,23 @@ impl Asked {
     fn left_pending(&mut self) {
         self.slept = has_budget_remaining();
     }
+
+    /// The side is asked now, or its poll was ready: it is not left
+    /// pending, and the next poll asks it again.
+    ///
+    /// In line, as the context below it: the stream's poll holds the lines
+    /// it held.
+    #[inline(always)]
+    fn not_pending(&mut self) {
+        self.slept = false;
+    }
+
+    /// The context the side is polled under: its own waker's, so the side
+    /// marks itself where it wakes the stream.
+    #[inline(always)]
+    fn context(&self) -> Context<'_> {
+        Context::from_waker(&self.waker)
+    }
 }
 
 /// The stream a `Decide` call answers on, and the call's reader: it is
@@ -602,12 +619,12 @@ where
         // stream, where a poll left it with a frame unread, or where the
         // runtime's budget refused it.
         if this.inbound.is_some() && this.frames.due() {
-            this.frames.slept = false;
+            this.frames.not_pending();
             while this.own.is_none() {
                 let Some(inbound) = this.inbound.as_mut() else {
                     break;
                 };
-                let mut side = Context::from_waker(&this.frames.waker);
+                let mut side = this.frames.context();
                 match Pin::new(inbound).poll_next(&mut side) {
                     Poll::Pending => {
                         this.frames.left_pending();
@@ -632,16 +649,16 @@ where
         // asked where its side woke the stream, where its last poll found
         // an answer, or where the runtime's budget refused it.
         if this.answers.due() {
-            let mut side = Context::from_waker(&this.answers.waker);
+            let mut side = this.answers.context();
             match this.decided.poll_recv(&mut side) {
                 Poll::Ready(Some(decided)) => {
-                    this.answers.slept = false;
+                    this.answers.not_pending();
                     this.deciding -= 1;
                     let answer = this.fenced(decided);
                     return this.leave(answer, true);
                 }
                 // The stream holds a sender of its own: the queue has no end.
-                Poll::Ready(None) => this.answers.slept = false,
+                Poll::Ready(None) => this.answers.not_pending(),
                 Poll::Pending => this.answers.left_pending(),
             }
         }

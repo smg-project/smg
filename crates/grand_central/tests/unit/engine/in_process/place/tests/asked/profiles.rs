@@ -7,7 +7,10 @@ use super::{
     super::overriding::{naming, spec, DECLINED},
     *,
 };
-use crate::service::protocol::frame_ranges::MAX_NAMED_PROFILE;
+use crate::{
+    document::spec::{Bounds, Override},
+    service::protocol::frame_ranges::MAX_NAMED_PROFILE,
+};
 
 /// A host whose one binding lets a request name its profile. `first`, the
 /// binding's own, takes the first worker of the list, and `turns` the next
@@ -209,5 +212,172 @@ async fn a_pairs_decode_call_states_the_name_its_placement_kept() {
             "{next:?} {turn}: the decode call"
         );
         placement.decode_placed(asked, &request).expect("a decode");
+    }
+}
+
+/// The stock `prefix_hash` preset with the plain ring's profile and the
+/// rotation's beside its own, under a binding whose own profile is `own`
+/// and that lets a request name its profile.
+fn rings_allowed(own: &str) -> PolicySpec {
+    let mut document = PolicySpec::preset("prefix_hash").expect("a built-in preset");
+    document.generation = 1;
+    for other in ["consistent_hashing", "round_robin"] {
+        let other = PolicySpec::preset(other).expect("a built-in preset");
+        document.profiles.extend(other.profiles);
+    }
+    let binding = &mut document.bindings[0];
+    binding.profile = Some(own.to_owned());
+    binding.profile_override = Override::Allowed;
+    document
+}
+
+/// The frame of a request that names its profile states the one list of
+/// the document that decides the request, where the document in force
+/// places no routing value by its own text. Under the prefix form in
+/// force, the binding's own profile named decides as that document does:
+/// the frame states the heads an unnamed request's states. The plain ring
+/// named states the routing value's own place, and no place for a prompt
+/// that bears none. Under a rotation in force, the prefix form named
+/// states the prompt's heads and the plain ring named the value's place.
+///
+/// Under the plain ring in force every frame states the value's own
+/// place, as it did, whatever it names: a controller reads such a frame
+/// by the value's word, and a prompt named to the prefix form states no
+/// head there.
+#[tokio::test(start_paused = true)]
+async fn the_frame_of_a_request_that_names_its_profile_states_the_deciding_documents_list() {
+    // A window of twenty: no ask of the case is answered.
+    let mut peer = Peer::speaking(20, 3);
+    peer.read_hello().await;
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let tokens: Vec<u32> = (0..64).collect();
+    let mut asks = 0_u8;
+    // The frame's places for a request that names `name`, under a
+    // binding whose own profile is `own`.
+    let mut places = |own: &str, headers: &dyn HeaderRead, name: &str| {
+        let host = Host::of(naming(&rings_allowed(own)), 3, &peer);
+        // Each ask under an id of its own: an earlier one's stays taken.
+        asks += 1;
+        let id = char::from(asks).to_string();
+        let ring: &dyn LentRing = &ByLength;
+        let request = PlaceRequest {
+            request_id: Some(&id),
+            prompt: Prompt {
+                tokens: Some(&tokens),
+                ..Prompt::NONE
+            },
+            headers,
+            ring: Some(ring),
+            ..host.request()
+        };
+        let sent = frame_naming(&host, &mut peer, &request, name.as_bytes());
+        assert_eq!(sent.named_profile, name.as_bytes(), "the name crosses");
+        sent.facts.expect("the request's facts").ring_positions
+    };
+    let text = "conv-1".len() as u64;
+    let (prefix, plain, turns) = ("prefix_hash", "consistent_hashing", "round_robin");
+    let heads = places(prefix, &(), "");
+    assert!(!heads.is_empty(), "the prompt's heads");
+    assert_eq!(places(prefix, &keyed, ""), [2_000 + text], "the key's head");
+    // The binding's own profile, named.
+    assert_eq!(places(prefix, &(), prefix), heads, "its own: the heads");
+    assert_eq!(places(prefix, &keyed, prefix), [2_000 + text], "its own");
+    // Another document decides: its word cuts the list.
+    assert!(places(prefix, &(), plain).is_empty(), "no value, no place");
+    assert_eq!(places(prefix, &keyed, plain), [text], "the value's place");
+    assert_eq!(places(turns, &(), prefix), heads, "the named form's heads");
+    assert_eq!(places(turns, &keyed, prefix), [2_000 + text], "its head");
+    assert_eq!(places(turns, &keyed, plain), [text], "the value's place");
+    for name in ["", turns] {
+        assert!(places(turns, &keyed, name).is_empty(), "{name}: no ring");
+    }
+    // The plain ring in force: the value's own place alone, as it was.
+    for name in ["", plain, prefix] {
+        assert_eq!(places(plain, &keyed, name), [text], "{name}: the value");
+        assert!(places(plain, &(), name).is_empty(), "{name}: no value");
+    }
+}
+
+/// [`rings_allowed`]'s two profiles under two bindings told apart by a
+/// prompt's size. Prompts of 32 token ids or more are the first binding's,
+/// whose own profile is `long`, and every other request is the second's,
+/// under `short`. Both let a request name its profile.
+fn two_rings_allowed(long: &str, short: &str) -> PolicySpec {
+    let mut document = rings_allowed(short);
+    let mut first = document.bindings[0].clone();
+    first.profile = Some(long.to_owned());
+    first.matcher.prompt_tokens = Some(Bounds {
+        min: Some(32),
+        max: None,
+    });
+    document.bindings.insert(0, first);
+    document
+}
+
+/// A frame's places are asked by its request's own binding where the
+/// request names its profile too, under a document whose two bindings read
+/// a hash ring by two rules for one model. The case's request is short:
+/// the prefix ring's binding takes it with the plain ring on the long
+/// prompts, and the plain ring's binding with the prefix ring there. Under
+/// the prefix ring's binding its frame states the value's place as a head,
+/// named to that binding's own profile too. Named to the plain ring there,
+/// it states the value's own place: the list is the deciding document's.
+/// Under the plain ring's binding its frame states the value's own place,
+/// named or not. Asked of the model's first profile that reads a ring, the
+/// request named to the plain ring would state its head with the plain
+/// ring first, and the one named to the prefix ring would state a head
+/// with the prefix ring first.
+#[tokio::test(start_paused = true)]
+async fn a_named_requests_frame_is_asked_by_its_own_binding_under_two_ring_rules() {
+    // A window of six: no ask of the case is answered.
+    let mut peer = Peer::speaking(6, 3);
+    peer.read_hello().await;
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let tokens: Vec<u32> = (0..24).collect();
+    let text = "conv-1".len() as u64;
+    let (prefix, plain) = ("prefix_hash", "consistent_hashing");
+    let mut asks = 0_u8;
+    for (long, short) in [(plain, prefix), (prefix, plain)] {
+        // A gateway's catalog: it lends its ring, asks by the placing
+        // calls, which key by the request's binding, and names profiles.
+        let catalog = StageRegistry::builtin()
+            .lending_rings()
+            .asking_by_placing_calls()
+            .naming_profiles();
+        let spec = AppliedSpec::validate_in(&two_rings_allowed(long, short), &catalog, &[]);
+        let host = Host::of(
+            InProcess::new(spec.expect("the document validates")),
+            3,
+            &peer,
+        );
+        // The frame's places for the short request that names `name`. Each
+        // ask goes under an id of its own: an earlier one's stays taken.
+        let mut places = |name: &str| {
+            asks += 1;
+            let id = char::from(asks).to_string();
+            let ring: &dyn LentRing = &ByLength;
+            let request = PlaceRequest {
+                request_id: Some(&id),
+                prompt: Prompt {
+                    tokens: Some(&tokens),
+                    ..Prompt::NONE
+                },
+                headers: &keyed,
+                ring: Some(ring),
+                ..host.request()
+            };
+            let sent = frame_naming(&host, &mut peer, &request, name.as_bytes());
+            sent.facts.expect("the request's facts").ring_positions
+        };
+        if short == prefix {
+            for name in ["", prefix] {
+                assert_eq!(places(name), [2_000 + text], "{long}: {name}: the head");
+            }
+            assert_eq!(places(plain), [text], "{long}: {plain}: the value");
+        } else {
+            for name in ["", plain, prefix] {
+                assert_eq!(places(name), [text], "{long}: {name}: the value");
+            }
+        }
     }
 }

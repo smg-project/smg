@@ -607,17 +607,16 @@ pub struct AffinityRows<'a> {
 /// workers its match found, and the request's size. Both are counted in the
 /// tree's own unit, a host's marker in neither. A reader tells the unit by
 /// the request ([`RequestFacts::hash_kind`]): tokens for a request hashed
-/// by its token ids, which its host's token tree matched, and characters
+/// by its token ids, which its host's token tree matched, and UTF-8 bytes
 /// for a request hashed by its text, which its string tree matched. No
 /// count is rounded to a block: a match that ends inside a block is larger
 /// than its whole blocks say.
 ///
 /// A host that holds no text names a request hashed by its text in its
 /// token tree, by the hashes of its windows, as a controller does. That
-/// match states bytes, and a reader cannot tell them from characters by
-/// the request alone. Under such a host both counts are of the hashed
-/// head its entry names: whole windows, and no more of the request than
-/// its host hashed.
+/// match states UTF-8 bytes as well. Under such a host both counts are of
+/// the hashed head its entry names: whole windows, and no more of the
+/// request than its host hashed.
 ///
 /// A placement map a host lends names its rows by the same record: the
 /// head of the request whose live holders are named, and the request's
@@ -629,7 +628,7 @@ pub struct AffinityRows<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TreeMatch {
-    /// The request's leading tokens, characters or bytes the tree holds.
+    /// The request's leading tokens, or UTF-8 bytes, the tree holds.
     pub matched: u32,
     /// The request's size, in the same unit.
     pub of: u32,
@@ -1333,7 +1332,8 @@ pub struct RequestFacts<'a> {
     /// stage places by its own. A controller lends its own lay of its
     /// gateways' ring, by the wire contract's recipe, to a request whose
     /// frame states a place ([`Self::ring_positions`]), under a profile
-    /// that places a routing value by its own text. Both sides of a pair take
+    /// that places a routing value by its own text or a request by its
+    /// heads. Both sides of a pair take
     /// the one ring, each over its own list: a side takes a worker of the
     /// ring only where its list keeps that worker, and a key no kept
     /// worker of the side takes goes by the same rule over that side's
@@ -1363,11 +1363,12 @@ pub struct RequestFacts<'a> {
     /// places of its own ([`Self::decode_ring_positions`]) this is the
     /// prefill side's list.
     ///
-    /// A frame carries a routing value's own entry to a controller
+    /// A frame carries the list to a controller
     /// (`RequestFacts.ring_positions` of the wire contract), where the
-    /// asking host's document places the request by that value's text. No
-    /// frame carries a head's entry: a controller's stage places a request
-    /// of the prefix form by its own ring. A plugin's frame carries none.
+    /// asking host's document places the request by one list: a routing
+    /// value's own entry, or the heads' entries, the first 64 of a longer
+    /// list. A pair's two lists cross in no frame: a controller's stages
+    /// place such a pair by their own rings. A plugin's frame carries none.
     pub ring_positions: &'a [u64],
     /// Where the request stands on the lent ring for a pair's decode side,
     /// where the pair's two sides read that ring by two words: one places
@@ -1384,6 +1385,19 @@ pub struct RequestFacts<'a> {
     /// [`Self::ring_positions`] and `None` here. In-process only: no
     /// frame carries it.
     pub decode_ring_positions: Option<&'a [u64]>,
+    /// The leading blocks of the prompt that a worker of the request's
+    /// list holds by the model's index of cache events, the deepest such
+    /// prefix and as deep as the request's block hashes read, each block
+    /// [`Self::block_size`] tokens. What the request's estimated uncached
+    /// tokens take off its size ([`Self::uncached_tokens`]). The engine's
+    /// own placing call states it, once a call, under a document a binding
+    /// of which matches by that estimate (`match.uncached_tokens`). `0`
+    /// under every other document, for a request no call of the engine
+    /// made, and where the index names no worker of the list for the
+    /// prompt. A count of blocks, since it fills the two bytes the facts
+    /// had spare: a count of tokens would grow them. In-process only: no
+    /// frame carries it.
+    pub(crate) held_blocks: u16,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.
@@ -1437,6 +1451,21 @@ impl<'a> RequestFacts<'a> {
     #[must_use]
     pub const fn prompt_size(&self) -> u32 {
         tokens_or_text(self.prompt_tokens, self.prompt_bytes)
+    }
+
+    /// The request's estimated uncached tokens: its size
+    /// ([`Self::prompt_size`]) less the deepest prefix of it that a
+    /// worker of the request's list holds by the model's index of cache
+    /// events ([`Self::held_blocks`], each block [`Self::block_size`]
+    /// tokens, as the placing call that states them counted). An
+    /// estimate, taken ahead of the answer and once a call. The whole
+    /// prompt where no estimate was taken and where the index names no
+    /// worker of the list for the prompt. A binding's match is its one
+    /// reader (`match.uncached_tokens`).
+    #[inline]
+    pub(crate) fn uncached_tokens(&self) -> u32 {
+        let held = u32::from(self.held_blocks).saturating_mul(self.block_size);
+        self.prompt_size().saturating_sub(held)
     }
 
     /// The rows the host named, where they answer: beside an empty column.

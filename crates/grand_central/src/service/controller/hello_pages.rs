@@ -40,8 +40,9 @@
 //! names no prefill worker, and the decode's own dispatch files it. A
 //! prefill listed alone is read and not restored, and so is a decode
 //! stated dispatched beside a prefill that waits: no host sends a pair so.
-//! A page states no canary: a decode decided again on a restored pair runs
-//! under its binding's own profiles, whichever decided the pair first.
+//! A page states no canary and no word of a prefill's row. So a decode call
+//! on a pair laid from one takes no worker, whichever decided the pair
+//! first, and the pair keeps the decode its first decision chose.
 //!
 //! **How a lease returns.** A listed lease that is on file stays as its
 //! file holds it, and the engine hears nothing of it: a gateway that says

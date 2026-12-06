@@ -8,7 +8,8 @@
 //! ([`TokenSpeedEncoder`]): its `Encode` takes a request's one media item
 //! with its rendezvous room, and its `Generate` is refused as the wrong pool.
 //! A prefill worker checks the rooms a request's `encode_bootstrap_info`
-//! hands it against the request's media items.
+//! hands it against the request's media items, and under
+//! `--encode-ms-per-item` answers behind the encode of each room.
 //! The admin fan-out's flush and profile RPCs are answered by the core, the
 //! same on every wire.
 
@@ -16,7 +17,7 @@ use std::{collections::BTreeMap, pin::Pin};
 
 use enc::token_speed_encoder_server::{TokenSpeedEncoder, TokenSpeedEncoderServer};
 use engine_zmq_adapter::{tensor_dtype_width, wire_tensor_tokenspeed};
-use futures::{Stream, StreamExt};
+use futures::{future::try_join_all, Stream, StreamExt};
 use prost::Message;
 use smg_grpc_client::{
     common_proto as common, tokenspeed_encoder_proto as enc,
@@ -33,6 +34,7 @@ use super::{
     MockScheduler, Rendezvous, Shaping, TokenizerStream,
 };
 use crate::{
+    bootstrap::await_encode_room,
     config::Role,
     drain::InFlight,
     engine::KvEventStream,
@@ -153,6 +155,18 @@ impl TokenSpeedScheduler for MockScheduler {
         }
         check_encode_bootstrap(&req)?;
         check_mm_inputs(&req, self.cfg.role)?;
+        if self.cfg.role == Some(Role::Prefill) {
+            if let Some(info) = &req.encode_bootstrap_info {
+                let _awaiting = InFlight::enter_on(&self.in_flight);
+                let mut stopped = self.stopped.clone();
+                tokio::select! {
+                    res = await_encode_bootstrap(info) => res?,
+                    _ = stopped.wait_for(|stop| *stop) => {
+                        return Err(Status::unavailable("mock-worker: stopping"));
+                    }
+                }
+            }
+        }
         let asked = script::recorded().then(|| asked(&req));
         // An item's content hash, with its modality, keys each of the item's
         // placeholder spans.
@@ -181,6 +195,10 @@ impl TokenSpeedScheduler for MockScheduler {
                 port: info.bootstrap_port,
                 room: info.bootstrap_room,
             });
+        let encode_items = req
+            .encode_bootstrap_info
+            .as_ref()
+            .map_or(0, |info| info.items.len());
         let frames = self
             .generate_frames(GenerateInput {
                 request_id: req.request_id.clone(),
@@ -198,6 +216,7 @@ impl TokenSpeedScheduler for MockScheduler {
                 named_score_ids: req.token_ids_logprob.clone(),
                 pin: req.data_parallel_rank,
                 rendezvous,
+                encode_items,
                 media: Box::new(move || media),
                 asked,
             })
@@ -489,6 +508,22 @@ fn check_encode_bootstrap(req: &ts::GenerateRequest) -> Result<(), Status> {
         )));
     }
     Ok(())
+}
+
+/// Wait for each item's `bootstrap_room` on the mock encode worker's bootstrap
+/// server so mock prefill does not complete before the concurrent `Encode` RPC
+/// reaches the encode worker.
+async fn await_encode_bootstrap(info: &ts::EncodeBootstrapInfo) -> Result<(), Status> {
+    try_join_all(info.items.iter().map(|entry| async move {
+        let Ok(port) = u16::try_from(entry.bootstrap_port) else {
+            return Ok(());
+        };
+        await_encode_room(&entry.bootstrap_host, port, entry.bootstrap_room)
+            .await
+            .map_err(Status::unavailable)
+    }))
+    .await
+    .map(|_| ())
 }
 
 /// A request's media items against the shape the engine requires before it
@@ -790,6 +825,13 @@ impl TokenSpeedEncoder for MockScheduler {
         if let Some(item) = item.filter(|_| !finish_error) {
             self.encode_media(rank, &[(media_of(item.modality()), 1)])
                 .await;
+        }
+        if !finish_error {
+            if let Some(rooms) = &self.encode_rooms {
+                for item in &req.items {
+                    rooms.record(item.bootstrap_room);
+                }
+            }
         }
         Ok(Response::new(enc::EncodeResponse {
             accepted: !finish_error,
@@ -1160,6 +1202,94 @@ mod tests {
             .generate(Request::new(req))
             .await
             .expect("the roomed item is accepted without its feature");
+    }
+
+    /// A prefill worker given `--encode-ms-per-item` holds a request whose
+    /// `encode_bootstrap_info` names a room that long before it answers, as
+    /// the engine's prefill waits on the embedding the room brings, the
+    /// request counted on its rank meanwhile; a request with no room answers
+    /// at once.
+    #[tokio::test]
+    async fn a_prefill_answers_behind_the_encode_of_its_room() {
+        prefill_behind_the_encode_of_its_room(false, 65_477, "ts-enc-wait").await;
+    }
+
+    /// The same on a prefill worker that runs its engine: the request waits
+    /// after its admission and before its engine takes it, counted once on
+    /// its rank.
+    #[tokio::test]
+    async fn a_prefill_on_its_engine_answers_behind_the_encode_of_its_room() {
+        prefill_behind_the_encode_of_its_room(true, 65_479, "ts-enc-wait-engine").await;
+    }
+
+    async fn prefill_behind_the_encode_of_its_room(prefill_engine: bool, port: u16, id: &str) {
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                grpc_dp_size: 2,
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::TokenSpeed,
+                bootstrap_base_port: Some(8998),
+                encode_ms_per_item: 60_000,
+                prefill_engine,
+                engine: crate::engine::EngineParams {
+                    timing: crate::engine::TimingModel::linear(),
+                    ..Default::default()
+                },
+                ..Config::default()
+            },
+            port,
+        );
+        let held = |service: &MockScheduler| -> usize {
+            service
+                .ranks
+                .iter()
+                .map(|rank| rank.in_flight.load(Ordering::Relaxed))
+                .sum()
+        };
+        let disaggregated = |mut req: ts::GenerateRequest| {
+            req.kv_bootstrap_info = Some(ts::KvBootstrapInfo {
+                bootstrap_host: "127.0.0.1".to_string(),
+                bootstrap_port: 8998,
+                bootstrap_room: 7,
+            });
+            req
+        };
+        let mut roomed = disaggregated(with_items(request(id, &PROMPT), vec![image_item(1, 2)]));
+        roomed.encode_bootstrap_info = Some(ts::EncodeBootstrapInfo {
+            items: vec![ts::EncodeItemBootstrapInfo {
+                item_index: 0,
+                bootstrap_host: "127.0.0.1".to_string(),
+                bootstrap_port: 8999,
+                bootstrap_room: 11,
+            }],
+        });
+        let mut answer = Box::pin(prefill.generate(Request::new(roomed)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), answer.as_mut())
+                .await
+                .is_err(),
+            "the room holds the answer one encode long"
+        );
+        assert_eq!(held(&prefill), 1, "the held request counts on its rank");
+        assert!(
+            !crate::engine::records_since(0, usize::MAX)
+                .iter()
+                .any(|record| record.request_id == id),
+            "the engine takes the request only behind its encode"
+        );
+        let plain = disaggregated(request("ts-enc-none", &PROMPT));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            prefill.generate(Request::new(plain)),
+        )
+        .await
+        .expect("a request with no room is not held")
+        .expect("the plain prefill request is accepted");
+        drop(answer);
+        assert_eq!(held(&prefill), 0, "a dropped request leaves its rank");
     }
 
     /// The gateway's decode side is the request's pixel-free clone (every

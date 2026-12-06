@@ -462,6 +462,62 @@ fn a_schema_keeps_a_reference_whose_target_it_carries() {
     );
 }
 
+/// A target that many references reach is compared once, whichever spelling of it each pointer
+/// takes, so the check compares each target once as the references grow, and it answers as a
+/// check of every reference does.
+#[test]
+fn a_target_many_references_reach_is_compared_once() {
+    // `count` properties that each refer to one definition, half by `~0` for the `~` of its
+    // name and half by the `~` itself, which a pointer reads alike, and one property that
+    // refers to another definition.
+    let referring = |count: usize| {
+        let mut properties: serde_json::Map<String, Value> = (0..count)
+            .map(|index| {
+                let reference = if index % 2 == 0 {
+                    "#/$defs/a~0b"
+                } else {
+                    "#/$defs/a~b"
+                };
+                (format!("p{index}"), json!({"$ref": reference}))
+            })
+            .collect();
+        properties.insert("other".to_string(), json!({"$ref": "#/$defs/b"}));
+        json!({
+            "type": "object",
+            "properties": properties,
+            "$defs": {"a~b": {"type": "string"}, "b": {"type": "boolean"}},
+        })
+    };
+    let tool = |parameters: &Value| -> Tool {
+        serde_json::from_value(json!({
+            "type": "function",
+            "function": {"name": "lookup", "parameters": parameters},
+        }))
+        .expect("a tool")
+    };
+    for count in [10, 1_000] {
+        let parameters = referring(count);
+        assert_eq!(
+            references_in(&parameters).len(),
+            2,
+            "{count} references to one target and one to another"
+        );
+        let tools = [tool(&parameters)];
+        assert!(
+            keeps_references(&ToolConstraint::JsonSchema(parameters.to_string()), &tools),
+            "{count} references: the schema carries both targets"
+        );
+        for name in ["a~b", "b"] {
+            let mut other = parameters.clone();
+            other["$defs"][name] = json!({"type": "integer"});
+            assert!(
+                !keeps_references(&ToolConstraint::JsonSchema(other.to_string()), &tools),
+                "{count} references: another value under {name}"
+            );
+        }
+    }
+}
+
 /// A forced or required call on a table whose calls are given as data with JSON arguments
 /// takes the table's tag and the table reads the answer: the request is not handed to the
 /// older path. Under the older registry's JSON-schema constraint the table reads the answer

@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod enforced;
+mod trued;
 
 /// `document` as [`holding`] makes it, whose admission states one limit
 /// by admission too, of an amount no case reaches.
@@ -41,7 +42,7 @@ fn charged(engine: &InProcess) -> u64 {
     let mut passed = 0;
     admitted
         .expect("an admission is on")
-        .limit_counts(|_, _, counts, _| passed += counts[0]);
+        .limit_counts(|_, _, counts| passed += counts.results[0]);
     passed
 }
 

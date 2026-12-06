@@ -82,7 +82,7 @@ use smg_worker::{identity::basic::Worker, load::state::TestFeed, worker::WorkerT
 use tokio::runtime::Builder;
 
 use super::{
-    labelled, measure, mix,
+    end_tokens, labelled, measure, mix,
     pair::{self, typed, Open},
     place, published, reports, ruled, signals, Cell, Host, ListOrder, Run, Shadowed, Stated, MODEL,
 };
@@ -150,7 +150,7 @@ fn keys(seed: u64) -> [Identity<'static>; ITEMS] {
 /// The end of a served side, as its host says it.
 fn end(side: Side, served: WorkerId) -> Outcome {
     let mut end = Outcome::reported(200, TransportClass::Ok).with_served(side, served);
-    end.tokens_in = 1_024;
+    end.tokens_in = end_tokens();
     end
 }
 
@@ -421,10 +421,8 @@ pub(super) fn runs(run: &Run) -> bool {
         !elsewhere,
         "an encode cell lists a label at its first binding"
     );
-    // No admission holds a request under the plan `epd`: the validator
-    // refuses the two words of `enforced` there. The cell's requests state
-    // no tenant, and none is counted for a budget that refuses.
-    assert!(!run.enforced, "an encode cell's admission holds no request");
+    // The cell's requests state no tenant, and none is counted for a
+    // budget that refuses.
     assert!(
         !super::admitted::states_tenants(run) && !super::admitted::refuses(run),
         "an encode cell's requests state no tenant, and each is placed"

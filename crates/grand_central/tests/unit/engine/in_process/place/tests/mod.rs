@@ -397,6 +397,7 @@ fn a_decision_that_placed_nothing_says_why() {
             emptied_by: "has-capacity",
             retry_after_secs: 7,
             wait_allowed: false,
+            amount: None,
             side,
             trace: Trace::default(),
         };

@@ -26,20 +26,21 @@ use std::{
 
 use schemars::{JsonSchema, Schema};
 use serde::{
-    de::{self, MapAccess, Visitor},
+    de::{self, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
 
 // The crate's own paths through this module still name the type here.
 pub(crate) use crate::document::applied::AppliedSpec;
 use crate::{
-    document::routing_key::KeySources,
+    document::spec::routing_key::KeySources,
     engine::view::{Phase, MAX_LOAD_REPORT_AGE_MS},
     stages::{registry::StageRegistry, scorers::LeastCost},
 };
 
 mod digest;
 mod presets;
+pub(crate) mod routing_key;
 mod stages;
 mod validate;
 mod view_lists;
@@ -653,11 +654,16 @@ impl Default for IndexSpec {
 
 /// How strictly a prefill pairs with a decode on their KV-transfer
 /// descriptor. A descriptor component an engine does not report is unknown.
+/// A prepared-input contract is no such component and is judged in every
+/// mode: two workers pair only where both state the same contract or
+/// neither states one, under `off` too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[expect(clippy::exhaustive_enums, reason = "a caller answers every case")]
 pub enum Pairing {
-    /// Pair on nothing, as if no descriptor existed.
+    /// Compare nothing of the KV handoff, as if no worker reported any of
+    /// it. Two workers still do not pair where they state different
+    /// prepared-input contracts, or where one alone states a contract.
     Off,
     /// A known difference in runtime, transport or KV layout refuses the
     /// pair; unknown components pair with anything.
@@ -748,6 +754,67 @@ where
     }
 
     deserializer.deserialize_map(Once(PhantomData))
+}
+
+/// The size bound of a document in bytes, 128 KiB. The operator's reader
+/// publishes it as `MAX_DOCUMENT_BYTES` and says what sets it. It stands
+/// here because a document's type is built where no reader is.
+pub(crate) const DOCUMENT_BYTES: u64 = 128 << 10;
+
+/// The most bindings a document of the size bound writes: the shortest
+/// binding a file writes takes three bytes, `{},` or an alias as `*b,`.
+const BINDINGS_A_DOCUMENT: usize = DOCUMENT_BYTES as usize / 3;
+
+/// The first block the library's own read of a list takes for bindings: a
+/// mebibyte of them.
+const BINDINGS_FIRST: usize = (1 << 20) / size_of::<BindingSpec>();
+
+/// The document's bindings, read into a block of the length their list
+/// states. The library's own read takes its first block and doubles it as
+/// the list grows, so a long list ends in a block of up to twice its
+/// length, and a binding is wide.
+///
+/// The first block here is the library's too, whatever length the list
+/// states. In the moment that block is full, one reserve takes the rest of
+/// the stated length, held to [`BINDINGS_A_DOCUMENT`]. So a stated length
+/// alone takes no more than the library takes. The values a file is read
+/// into state their length exactly, and their list ends in one block of
+/// it. A list that ends short of that reserve gives the rest back. One
+/// longer than it stated, or than the bound, grows as any list does: no
+/// list is refused here for its length. A list that states no length is
+/// read as the library reads it.
+fn bindings_by_their_length<'de, D>(deserializer: D) -> Result<Vec<BindingSpec>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Bindings;
+
+    impl<'de> Visitor<'de> for Bindings {
+        type Value = Vec<BindingSpec>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a sequence")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let stated = seq.size_hint().unwrap_or(0).min(BINDINGS_A_DOCUMENT);
+            let mut read = Vec::with_capacity(stated.min(BINDINGS_FIRST));
+            let mut reserved = false;
+            while let Some(binding) = seq.next_element()? {
+                if !reserved && read.len() == read.capacity() && read.len() < stated {
+                    reserved = true;
+                    read.reserve_exact(stated - read.len());
+                }
+                read.push(binding);
+            }
+            if reserved && read.len() < read.capacity() {
+                read.shrink_to_fit();
+            }
+            Ok(read)
+        }
+    }
+
+    deserializer.deserialize_seq(Bindings)
 }
 
 /// The built-in pickers a document writes with parameters: the keys the
@@ -873,6 +940,15 @@ pub struct Match {
     /// four.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<Bounds<u32>>,
+    /// The request's estimated uncached tokens, as a closed range: its
+    /// prompt size less the deepest prefix of the prompt that a worker of
+    /// the request's list holds by the model's index of cache events. The
+    /// whole prompt where the index names no worker of the list for it.
+    /// The index is read as deep as a request's block hashes
+    /// (`view.max_block_hashes`): what lies deeper counts as uncached. An
+    /// estimate, taken once a call, ahead of the request's binding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncached_tokens: Option<Bounds<u32>>,
     /// Registration labels the binding is restricted to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("uniqueItems" = true))]
@@ -888,6 +964,7 @@ impl Default for Match {
             priority: None,
             header: None,
             prompt_tokens: None,
+            uncached_tokens: None,
             labels: Vec::new(),
         }
     }
@@ -908,6 +985,7 @@ impl Match {
             priority,
             header,
             prompt_tokens,
+            uncached_tokens,
             labels: _,
         } = self;
         model == "*"
@@ -915,6 +993,7 @@ impl Match {
             && priority.is_none()
             && header.is_none()
             && prompt_tokens.is_none()
+            && uncached_tokens.is_none()
     }
 }
 
@@ -1512,7 +1591,9 @@ pub struct AdmissionLine {
     /// What the pool holds: named values and their coefficients, summed
     /// as `has-room` sums them. No value of a request or of a candidate
     /// is read, no coefficient is zero, and none is under zero on a
-    /// `sent.` term.
+    /// `sent.` term. A line of the `single` side takes one name more,
+    /// `sent.uncached_tokens`: a send counts there at the prompt left to
+    /// prefill, and a request at its estimate of that.
     #[serde(deserialize_with = "keyed_once")]
     #[schemars(extend(
         "minProperties" = 1,
@@ -1544,6 +1625,15 @@ impl AdmissionLine {
     /// The share of its limit at which a line clears where the document
     /// writes none.
     const REOPEN: f64 = 0.9;
+
+    /// The one name of a line's sum that no stage's rule takes: the
+    /// prompt tokens of the side's sends that their workers still have to
+    /// prefill. A send counts at its tokens less what its decision says
+    /// its worker holds, never under the mean prefill of the profile that
+    /// the side's first binding names and never over the whole prompt. A
+    /// request of a held band is sized by the same rule, against the
+    /// deepest holding its decision is named.
+    pub(crate) const UNCACHED_TOKENS: &'static str = "sent.uncached_tokens";
 
     const fn default_reopen() -> f64 {
         Self::REOPEN
@@ -2079,9 +2169,10 @@ pub struct PolicySpec {
     /// The plans' rules.
     #[serde(default, skip_serializing_if = "is_default")]
     pub plans: PlansSpec,
-    /// The bindings in order; the first match wins. Empty binds the first
-    /// profile to everything.
-    #[serde(default)]
+    /// The bindings in order; the first match wins. Empty binds the spec's one
+    /// profile to every request that takes one worker, and to no pair or
+    /// encode request. A spec of several profiles needs bindings.
+    #[serde(default, deserialize_with = "bindings_by_their_length")]
     pub bindings: Vec<BindingSpec>,
     /// The sampling rate for explain.
     #[serde(default, skip_serializing_if = "is_default")]
@@ -2429,9 +2520,19 @@ impl HashDepths {
     }
 }
 
+/// What the name of each profile an audit adds begins with: `audit/` and
+/// then the profile's name in the audited spec. No document an operator
+/// hands over writes a profile under it
+/// ([`PolicySpec::writes_no_audit_profile`]).
+pub(crate) const AUDIT_PREFIX: &str = "audit/";
+
+const KEPT_NAME: &str =
+    "a profile name under `audit/` is kept for the profiles an audit adds: write another name";
+
 impl PolicySpec {
     /// A document of this version with the given profiles and nothing else
-    /// written: one profile binds to everything, more need bindings.
+    /// written: one profile binds to every request that takes one worker,
+    /// more need bindings.
     #[must_use]
     pub fn new(profiles: BTreeMap<String, ProfileSpec>) -> Self {
         Self {
@@ -2546,6 +2647,35 @@ impl PolicySpec {
             return Err(SpecError::NotInBuild { path, what });
         }
         Ok(())
+    }
+
+    /// Whether this document writes no profile under the prefix an audit
+    /// keeps for the profiles it adds (`audit/`). Every document an
+    /// operator hands over passes here. At the operator's door that is a
+    /// file's, an apply's in each mode and a dry run's. At a host that
+    /// reads a document of its own it is that host's start. A document the
+    /// door composed does not pass here, nor one a record states: a spec
+    /// store's at a start, a rollback's, a followed generation's and a
+    /// pushed one's.
+    ///
+    /// The validator does not ask it: an audit's composed document writes
+    /// such profiles, and it passes the validator as every document does.
+    ///
+    /// # Errors
+    ///
+    /// [`SpecError::Reserved`], by the path of the first such profile.
+    pub fn writes_no_audit_profile(&self) -> Result<(), SpecError> {
+        let kept = self
+            .profiles
+            .keys()
+            .find(|name| name.starts_with(AUDIT_PREFIX));
+        match kept {
+            Some(name) => Err(SpecError::Reserved {
+                path: format!("profiles.{name}"),
+                reason: KEPT_NAME,
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Each binding of this document whose sessions rule issues a session

@@ -76,7 +76,7 @@
       "$ref": "#/$defs/PlansSpec"
     },
     "bindings": {
-      "description": "The bindings in order; the first match wins. Empty binds the first\nprofile to everything.",
+      "description": "The bindings in order; the first match wins. Empty binds the spec's one\nprofile to every request that takes one worker, and to no pair or\nencode request. A spec of several profiles needs bindings.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/BindingSpec"
@@ -1439,7 +1439,7 @@
           ]
         },
         "used": {
-          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term.",
+          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term. A line of the `single` side takes one name more,\n`sent.uncached_tokens`: a send counts there at the prompt left to\nprefill, and a request at its estimate of that.",
           "type": "object",
           "additionalProperties": {
             "type": "number",
@@ -1579,10 +1579,10 @@
       "additionalProperties": false
     },
     "Pairing": {
-      "description": "How strictly a prefill pairs with a decode on their KV-transfer\ndescriptor. A descriptor component an engine does not report is unknown.",
+      "description": "How strictly a prefill pairs with a decode on their KV-transfer\ndescriptor. A descriptor component an engine does not report is unknown.\nA prepared-input contract is no such component and is judged in every\nmode: two workers pair only where both state the same contract or\nneither states one, under `off` too.",
       "oneOf": [
         {
-          "description": "Pair on nothing, as if no descriptor existed.",
+          "description": "Compare nothing of the KV handoff, as if no worker reported any of\nit. Two workers still do not pair where they state different\nprepared-input contracts, or where one alone states a contract.",
           "type": "string",
           "const": "off"
         },
@@ -1772,6 +1772,17 @@
         },
         "prompt_tokens": {
           "description": "The request's prompt size, as a closed range: the count of its\ntoken ids, and for a request of text alone its text's bytes over\nfour.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Bounds_for_uint32"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "uncached_tokens": {
+          "description": "The request's estimated uncached tokens, as a closed range: its\nprompt size less the deepest prefix of the prompt that a worker of\nthe request's list holds by the model's index of cache events. The\nwhole prompt where the index names no worker of the list for it.\nThe index is read as deep as a request's block hashes\n(`view.max_block_hashes`): what lies deeper counts as uncached. An\nestimate, taken once a call, ahead of the request's binding.",
           "anyOf": [
             {
               "$ref": "#/$defs/Bounds_for_uint32"

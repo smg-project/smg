@@ -78,7 +78,7 @@ A *profile* is one way to choose a worker, in three steps:
 | `score` | none | Rates the workers that are left. Round robin rates nothing. |
 | `pick` | `round-robin` | Chooses one worker: here, the next in turn. |
 
-A *binding* says which requests use which profile; this one sends every model (`'*'`) to `round_robin`.
+A *binding* says which requests use which profile; this one sends every request that takes one worker to `round_robin`, whatever its model (`'*'`).
 
 ## 3. Ask the spec to keep its decisions
 

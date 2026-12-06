@@ -39,10 +39,10 @@ impl LeaseBackend for SeesStanding {
 /// follows the term and the store's own term rises to it, where a restart
 /// of the log alone leaves the store's term to the take.
 fn followed_as_a_standby(term: u64) -> Arc<MemoryStore> {
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     let at = Position { seq: 1, term };
     {
-        let _place = feed.log.adopt(at).expect("a place the log takes");
+        let _place = log.adopt(at).expect("a place the log takes");
         store.follow_term(at);
     }
     assert_eq!((store.term(), store.followed()), (term, Some(term)));

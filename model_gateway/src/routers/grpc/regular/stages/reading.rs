@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use ::symphony::formats::json::required_calls_schema;
+use ::symphony::formats::{json::required_calls_schema, table_for, table_for_card, Table};
 use axum::response::Response;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
@@ -429,6 +429,35 @@ pub(crate) fn needs_tool_descriptions(
         Some(Reading::Table(format, _)) => format.needs_tool_descriptions(),
         Some(Reading::Legacy | Reading::Fallback(_)) | None => false,
     }
+}
+
+/// The table that reads `model` by its name alone, for a caller that holds no
+/// worker's cards (the public render functions the bindings call): the table
+/// a part of the name marks (`symphony::formats::table_for_card` with the id
+/// alone, as the gateway reads a worker's card first), else the registry's
+/// table for the name (`symphony::formats::table_for`).
+fn table_of_model(model: &str) -> Option<Table> {
+    table_for_card::<&str>(&[], None, model).or_else(|| table_for(model))
+}
+
+/// [`call_turns`] for a caller that holds no worker's cards, by the table
+/// that reads the model's name alone ([`table_of_model`]). The default for a
+/// model no table reads.
+pub(crate) fn call_turns_of_model(model: &str) -> CallTurns {
+    table_of_model(model).map_or_else(CallTurns::default, |table| {
+        let format = table.shared();
+        CallTurns {
+            thought_key: format.thought_key_beside_calls(),
+            one_call_a_message: format.one_call_a_message(),
+        }
+    })
+}
+
+/// [`needs_tool_descriptions`] for a caller that holds no worker's cards, by
+/// the table that reads the model's name alone ([`table_of_model`]). `false`
+/// for a model no table reads.
+pub(crate) fn needs_tool_descriptions_of_model(model: &str) -> bool {
+    table_of_model(model).is_some_and(|table| table.shared().needs_tool_descriptions())
 }
 
 /// Whether the rendered prompt leaves the model inside its thought, as the

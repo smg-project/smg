@@ -174,6 +174,10 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("qwen3-0.6b", GenerationPrompt::ModelWritesTheThought),
     ("qwen3-235b-a22b", GenerationPrompt::ModelWritesTheThought),
     ("qwen3-30b-a3b", GenerationPrompt::ModelWritesTheThought),
+    (
+        "qwen3-nemotron-235b-a22b-genrm",
+        GenerationPrompt::ModelWritesTheThought,
+    ),
     // The 2507 line, Qwen3-Next and Qwen3-VL split into instruct, with no thought, and thinking,
     // whose template always opens the thought in the prompt.
     ("qwen3-4b-instruct-2507", GenerationPrompt::Plain),
@@ -191,6 +195,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
         "qwen3-235b-a22b-thinking-2507",
         GenerationPrompt::AlwaysOpensTheThought,
     ),
+    ("pacore-8b", GenerationPrompt::AlwaysOpensTheThought),
     ("qwen3-next-80b-a3b-instruct", GenerationPrompt::Plain),
     (
         "qwen3-next-80b-a3b-thinking",
@@ -581,7 +586,13 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("audio-flamingo-3-hf", GenerationPrompt::Plain),
     ("bar-2x7b-base", GenerationPrompt::Plain),
     ("bitcpm-cann-3b-unquantized", GenerationPrompt::Plain),
+    ("minicpm4-8b-marlin-vllm", GenerationPrompt::Plain),
+    (
+        "minicpm4-8b-eagle-frspec-qat-cpmcu",
+        GenerationPrompt::Plain,
+    ),
     ("caprl-internvl3.5-8b", GenerationPrompt::Plain),
+    ("internvl3-5-8b-hf", GenerationPrompt::Plain),
     ("cogalign-llava-ov-0-5b", GenerationPrompt::Plain),
     (
         "deep-ignorance-unfiltered-instruct-test",
@@ -790,6 +801,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // GLM 4.5's keyed spelling (a newline after the name, each key and each value); the model
     // writes its own `<think>`, closed in the prompt when thinking is off.
     ("glm-4.5v", GenerationPrompt::ModelWritesTheThought),
+    ("glyph", GenerationPrompt::ModelWritesTheThought),
     ("glm-4.6v", GenerationPrompt::ModelWritesTheThought),
     ("glm-4.6v-flash", GenerationPrompt::ModelWritesTheThought),
     // GLM's compact keyed spelling; the prompt opens the thought, or closes it when the request
@@ -876,6 +888,17 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ),
     ("caller", GenerationPrompt::Plain),
     ("caprl-3b", GenerationPrompt::Plain),
+    ("zerogui-osworld-7b", GenerationPrompt::Plain),
+    ("videochat-r1-7b-caption", GenerationPrompt::Plain),
+    ("ui-venus-navi-72b", GenerationPrompt::Plain),
+    ("ui-venus-ground-72b", GenerationPrompt::Plain),
+    ("ui-tars-2b-sft", GenerationPrompt::Plain),
+    ("thyme-rl", GenerationPrompt::Plain),
+    ("scalecua-32b", GenerationPrompt::Plain),
+    ("olmocr-2-7b-1025", GenerationPrompt::Plain),
+    ("jedi-7b-1080p", GenerationPrompt::Plain),
+    ("evisrag-7b", GenerationPrompt::Plain),
+    ("cosmos-reason1-7b", GenerationPrompt::Plain),
     ("caprl-eval-3b", GenerationPrompt::Plain),
     ("cogalign-internvl2-5-mpo-4b", GenerationPrompt::Plain),
     ("crispers-7b-v1", GenerationPrompt::Plain),
@@ -927,6 +950,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // FunctionGemma: Gemma's calls between `<start_function_call>` and `<end_function_call>`,
     // `<escape>` around a string and `None` for a null; the template has no thought.
     ("functiongemma-270m-it", GenerationPrompt::Plain),
+    ("beam-1.0-501b-a23b", GenerationPrompt::ModelDecides),
 ];
 
 /// What the replay knows about a table beyond the registry: the spelling of its thought's
@@ -957,6 +981,7 @@ impl Recorded for Table {
             Self::LongCat => ("<longcat_think>", "</longcat_think>"),
             Self::Command => ("<|START_THINKING|>", "<|END_THINKING|>"),
             Self::MistralV13 => ("[THINK]", "[/THINK]"),
+            Self::Beam => ("<|channel|>analysis<|message|>", "<|end|>"),
             _ => ("<think>", "</think>"),
         }
     }
@@ -999,7 +1024,7 @@ impl Recorded for Table {
             Self::Qwen3 | Self::Qwen2_5 | Self::Ripple => KNOWN_DIFFERENCES,
             Self::Qwen3Tagged | Self::Qwen3TaggedDirect | Self::Step5 => KNOWN_TAGGED_DIFFERENCES,
             // Seed-OSS, Hy4, Olmo 3, Llama 4, xLAM, the json table, Kimi K3, Muse Spark, K2-Horizon,
-            // Inkling, Gemma 4, LongCat, gpt-oss, Ergo and the plain table read neither of the
+            // Inkling, Gemma 4, LongCat, gpt-oss, Ergo, Beam and the plain table read neither of the
             // probes' Qwen markers: `</think>` stays reasoning text and the fenced `<tool_call>`
             // block stays content, as the reference says.
             Self::SeedOss
@@ -1021,6 +1046,7 @@ impl Recorded for Table {
             | Self::LongCat
             | Self::GptOss
             | Self::Ergo
+            | Self::Beam
             | Self::Plain => &[],
             // Ling and GLM read `<tool_call>` and `</think>`, so their two probes are the
             // tagged ones' (no call comes of the fence); IQuest, Hy V3 (whose `<tool_call>` opens a
@@ -1471,8 +1497,18 @@ fn every_recorded_models_text_after_the_thoughts_close_is_the_registrys() {
         // says nothing about the call; the next source is read instead. The first close decides:
         // every later close's rest is a suffix of the first one's, so a tag after a later close
         // is a tag after the first.
+        // A close that stands before the thought's opener ends an earlier message, not the
+        // thought (Beam's `<|end|>` closes the system's and the developer's messages too): there
+        // the close is read behind the opener.
+        let opener = Table::named(format.name()).map_or("<think>", |table| table.think_markers().0);
         let Some((source, rendered, at)) = texts.iter().find_map(|(source, text)| {
-            text.find(close)
+            let from = text
+                .find(opener)
+                .filter(|&open| text.find(close).is_some_and(|first| first < open))
+                .unwrap_or(0);
+            text[from..]
+                .find(close)
+                .map(|at| from + at)
                 .filter(|at| text[at + close.len()..].contains('<'))
                 .map(|at| (*source, text, at))
         }) else {
@@ -2097,6 +2133,8 @@ const REFUSED_PROBES: &[(&str, &str)] = &[
     ("glm-5", "parse/reasoning-with-marker-text"),
     ("glm-5.1", "parse/reasoning-with-marker-text"),
     ("glm-5.2", "parse/reasoning-with-marker-text"),
+    // The template of glm-4.5v: its recorded set holds the fence probe and not the reasoning probe.
+    ("glyph", "parse/reasoning-with-marker-text"),
     // Its template renders no `reasoning_content`, so bellwether refused the reasoning probe's
     // request (the recorded common set holds the fence probe and ten more, not it).
     (

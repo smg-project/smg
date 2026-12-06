@@ -33,7 +33,7 @@ use openai_protocol::{
 };
 use smg_grand_central::{
     document::{DecodePick, PolicySpec},
-    engine::WorkerId,
+    engine::{Role, WireModes, WorkerId},
     service::controller::{Controller, Scope, State},
     store::{MemoryStore, Registrant},
     worker_host::{self, Members, Objects},
@@ -46,7 +46,9 @@ use super::{
 };
 use crate::{
     app_context::{
-        worker_follower_tests::{controller_config, gateway_no_controller_answers},
+        worker_follower_tests::{
+            controller_config, gateway_no_controller_answers, tell_over, until_one_waits, Refusal,
+        },
         AppContext,
     },
     config::{RouterConfig, RoutingMode},
@@ -1864,4 +1866,395 @@ async fn a_single_request_no_controller_answers_waits_past_the_queue_bound() {
     let code = error::extract_error_code_from_response(&late);
     assert_eq!(code, HOLD_TIMEOUT_CODE);
     assert!(held.state.workers.is_none());
+}
+
+/// One turn of `stage` for a generate request of [`MODEL`] that carries no
+/// item, accepted now: its context behind the turn, and whether the stage
+/// placed it. A context that is kept keeps its placement's send.
+async fn one_turn(stage: &WorkerSelectionStage, app: &AppContext) -> (RequestContext, bool) {
+    let mut ctx = accepted_now(app);
+    let placed = stage.execute(&mut ctx).await.is_ok();
+    (ctx, placed)
+}
+
+/// A request its controller's admission holds waits in a stage of `mode`,
+/// and is asked of the controller again at the turn the controller tells.
+/// The controller's catalog says that it holds requests, and its spec
+/// holds a request behind one send on a worker ([`holding_spec`]): a
+/// single request's worker, or a pair's prefill. The requests placed ahead
+/// keep that send. The next request is answered the controller's ticket
+/// and waits on it two seconds, past the stage's queue bound of one. The
+/// stage moves the request's acceptance on by the wait, so a ticket's time
+/// is no part of the bound: in the single mode too, behind the answer of
+/// the ask at its turn. Once the requests ahead are let go the controller
+/// tells the turn, and the request that waited is placed.
+async fn a_request_its_controller_holds_waits_past_the_bound(mode: WorkerSelectionMode) {
+    const FIRST: &str = "grpc://127.0.0.1:8431";
+    const DECODE: &str = "grpc://127.0.0.1:8432";
+    let pair = !matches!(mode, WorkerSelectionMode::Regular);
+    let spec = holding_spec(60_000, pair);
+    let pushed = spec.digest().expect("the spec's digest");
+    // The file's reader takes JSON as it takes YAML.
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), written).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let tell = |url, role| tell_over(&store, &holder, url, role, MODEL, WireModes::GRPC);
+        if pair {
+            tell(FIRST, Role::Prefill);
+            tell(DECODE, Role::Decode);
+        } else {
+            tell(FIRST, Role::Single);
+        }
+        let told = if pair { 2 } else { 1 };
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            ..RouterConfig::default()
+        };
+        let app = AppContext::from_config(config, 60, None, None).await;
+        let app = app.expect("the gateway starts");
+        let followed = || {
+            let workers = app.worker_registry.get_all();
+            workers.len() == told && workers.iter().all(|worker| worker.is_healthy())
+        };
+        until("the workers the controller told", followed).await;
+        until("the session with the controller", || stands(&app)).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        let taken = || engine.spec().digest() == Some(pushed);
+        until("the controller's spec in force", taken).await;
+        let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+        let stage =
+            WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
+        let stage = stage.with_queue_timeout(Duration::from_secs(1));
+        let turn = || Box::pin(one_turn(&stage, &app));
+        let (ahead, held) = until_one_waits(turn).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(ahead);
+        let turned = tokio::time::timeout(WITHIN, held).await;
+        let (ctx, placed) = turned.expect("the controller tells the turn");
+        assert!(placed, "the request is placed at its turn");
+        assert!(ctx.state.workers.is_some(), "the stage placed it");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+#[tokio::test]
+async fn a_single_request_its_controller_holds_waits_past_the_queue_bound() {
+    let mode = WorkerSelectionMode::Regular;
+    Box::pin(a_request_its_controller_holds_waits_past_the_bound(mode)).await;
+}
+
+#[tokio::test]
+async fn a_pair_its_controller_holds_waits_past_the_queue_bound() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(a_request_its_controller_holds_waits_past_the_bound(mode)).await;
+}
+
+#[tokio::test]
+async fn a_pair_of_the_encode_mode_its_controller_holds_waits_past_the_queue_bound() {
+    let mode = WorkerSelectionMode::EncodePrefillDecode;
+    Box::pin(a_request_its_controller_holds_waits_past_the_bound(mode)).await;
+}
+
+/// A gateway under the controller `served`, which is told one regular gRPC
+/// worker of [`MODEL`] at `url`: the gateway follows that worker, its
+/// session stands, and its own engine runs the controller's spec, whose
+/// limit that engine's page shows (`worker_follower_tests::counted_here`).
+/// With it a stage of the single mode over the gateway's own registries.
+async fn single_under(served: &Served, url: &str) -> (Arc<AppContext>, WorkerSelectionStage) {
+    use crate::app_context::worker_follower_tests::{counted_here, gateway_following};
+
+    let (store, holder) = (&served.store, &served.holder);
+    tell_over(store, holder, url, Role::Single, MODEL, WireModes::GRPC);
+    let app = gateway_following(served.address, url).await;
+    until("the controller's spec in force", || {
+        counted_here(&app, "passed").is_some()
+    })
+    .await;
+    let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+    let mode = WorkerSelectionMode::Regular;
+    let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
+    (app, stage)
+}
+
+/// One turn of the single stage for a generate request of [`MODEL`], a
+/// tenant's request of three token ids ([`accepted_now`]). A request that
+/// is `sized` carries the tenant limiter's cell, so its ask states its
+/// body's size under a limit of tokens: the count of those ids. For a
+/// request the stage placed the answer is whether its controller's answer
+/// placed it, as the selection series counts it. For one the stage refused
+/// it is the refusal, and the request holds no worker.
+async fn single_turn(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    sized: bool,
+) -> Result<bool, Refusal> {
+    use crate::routers::common::rate_limit_cell::RateLimitCell;
+
+    let mut ctx = accepted_now(app);
+    if sized {
+        ctx.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
+    }
+    // The stage counts where it selects, behind its wait: each poll runs
+    // under the turn's own recorder.
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let executed = {
+        let executed = stage.execute(&mut ctx);
+        let mut executed = std::pin::pin!(executed);
+        let polled = std::future::poll_fn(|context| {
+            metrics::with_local_recorder(&recorder, || executed.as_mut().poll(context))
+        });
+        polled.await
+    };
+    if let Err(refusal) = executed {
+        assert!(ctx.state.workers.is_none(), "a refusal takes no worker");
+        let code = error::extract_error_code_from_response(&refusal).to_owned();
+        let hint = refusal.headers().get(RETRY_AFTER);
+        let hint = hint.map(|sent| sent.to_str().expect("a number").to_owned());
+        return Err((refusal.status(), code, hint));
+    }
+    let placed = ctx.state.workers.take();
+    let single = matches!(placed, Some(WorkerSelection::Single { .. }));
+    assert!(single, "a single worker");
+    let counted = recorder.handle().render();
+    let mut selections = counted
+        .lines()
+        .filter(|line| line.starts_with("smg_worker_selection_total{"));
+    Ok(selections.any(|line| line.contains("policy=\"controller\"")))
+}
+
+/// Asks turns of the single stage ([`single_turn`]) until its controller
+/// refuses one, [`WITHIN`] at most, each request `sized` or stating no
+/// size. Answers that refusal, how many requests were placed ahead of it,
+/// and how many of those the controller's answer placed.
+///
+/// A request whose answer came behind the wait is decided by the gateway's
+/// own engine, against that engine's own budget, which is no fault. Its
+/// placement is counted with the others. Its refusal moves that engine's
+/// own count (`worker_follower_tests::counted_here`), and is passed over:
+/// the case waits a moment and asks on, since a turn that asks nobody never
+/// waits. So the refusal this answers moved no count of the gateway's own
+/// engine: it is the controller's. A wait that runs out says its counts.
+async fn asked_until_refused(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    sized: bool,
+) -> (Refusal, u32, u32) {
+    use crate::app_context::worker_follower_tests::counted_here;
+
+    let (mut placed, mut by_controller, mut passed_over): (u32, u32, u32) = (0, 0, 0);
+    let asked = async {
+        loop {
+            let refused_here = counted_here(app, "refused");
+            match single_turn(stage, app, sized).await {
+                Ok(controllers) => {
+                    placed += 1;
+                    by_controller += u32::from(controllers);
+                }
+                // Decided here behind the wait, and refused by this
+                // engine's own budget.
+                Err(_) if counted_here(app, "refused") != refused_here => {
+                    passed_over += 1;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(refusal) => break refusal,
+            }
+        }
+    };
+    let refusal = tokio::time::timeout(WITHIN, asked).await;
+    let refusal = refusal.unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for the limit's refusal: {placed} placed, \
+             {by_controller} by the controller, {passed_over} refused here"
+        )
+    });
+    (refusal, placed, by_controller)
+}
+
+/// A limit its controller counts refuses a gRPC single request. The
+/// controller's spec takes three requests a minute by admission, in
+/// `enforce`, and the controller charges every ask of the gateway. So its
+/// answers place three requests at the most, and an ask behind its budget
+/// is refused: the stage answers the limit's 429 under the limit's own
+/// code, with the seconds until the limit has room as its `Retry-After`,
+/// and the request takes no worker. That refusal moved no count of the
+/// gateway's own engine ([`asked_until_refused`]): it is the controller's.
+#[tokio::test]
+async fn a_grpc_single_request_over_a_limit_its_controller_counts_is_answered_429() {
+    use crate::app_context::worker_follower_tests::{limited_to, limits_refusal};
+
+    const BUDGET: u32 = 3;
+    let served = served_under(limited_to("requests_per_minute", BUDGET)).await;
+    let (app, stage) = single_under(&served, "grpc://127.0.0.1:8441").await;
+
+    let (refusal, placed, by_controller) = asked_until_refused(&stage, &app, false).await;
+    limits_refusal(refusal);
+    assert!(
+        placed >= BUDGET,
+        "the controller passed its budget: {placed}"
+    );
+    assert!(by_controller <= BUDGET, "and no ask more: {by_controller}");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// A limit of tokens its controller counts charges a gRPC request the size
+/// its frame states. A request the tenant limiter charges states its
+/// body's size, the count of its token ids: three for the request of these
+/// cases. The controller's spec takes seven tokens a minute, in `enforce`,
+/// so its answers place two such requests at the most, and an ask behind
+/// them is over the budget. A frame that stated no size would be charged
+/// no token, and its controller would refuse no ask.
+#[tokio::test]
+async fn a_limit_of_tokens_its_controller_counts_charges_the_size_a_grpc_frame_states() {
+    use crate::app_context::worker_follower_tests::{limited_to, limits_refusal};
+
+    const SIZE: u32 = 3;
+    const FIT: u32 = 2;
+    let served = served_under(limited_to("tokens_per_minute", FIT * SIZE + 1)).await;
+    let (app, stage) = single_under(&served, "grpc://127.0.0.1:8442").await;
+
+    let (refusal, placed, by_controller) = asked_until_refused(&stage, &app, true).await;
+    limits_refusal(refusal);
+    assert!(placed >= FIT, "the controller passed two sizes: {placed}");
+    assert!(by_controller <= FIT, "and no ask more: {by_controller}");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// An encode request is charged once in a limit its controller counts: at
+/// its first ask. The controller's spec picks the pair's decode behind its
+/// prefill ([`picking_the_decode_later`]), under one limit of its
+/// admission's requests in `enforce` with room for far more requests than
+/// the case asks. The request carries one image. The stage then asks its
+/// controller twice for it: for its encoder and its pair, and for its
+/// decode again behind the prefill's send. The controller's admin page
+/// tells what the limit passed (`worker_follower_tests::limit_counted`).
+///
+/// Each ask for a request is counted there once, whether its answer comes
+/// in time or late, so the count stands between the requests the controller
+/// placed and the requests the case asked for. The decode's call, by which
+/// the controller issues the decode it counts the request on, moves the
+/// count nowhere.
+///
+/// A selection whose answer came late is the gateway's own, and a call that
+/// took no decode leaves the first one: both are passed over, and the next
+/// request asked.
+#[tokio::test]
+async fn an_encode_request_is_charged_once_in_a_limit_its_controller_counts() {
+    use crate::app_context::worker_follower_tests::limit_counted;
+
+    let limits =
+        serde_json::json!([{ "by": "admission", "requests_per_minute": 64, "mode": "enforce" }]);
+    let document = placement::hold::limited_spec(picking_the_decode_later(), limits);
+    let served = served_under(document).await;
+    let encoder = fit(9190, WorkerType::Encode);
+    let prefill = fit(9191, WorkerType::Prefill);
+    let decodes = [heard_decode().await, heard_decode().await];
+    served.tell(encoder.as_ref());
+    let rows = [&prefill, &decodes[0], &decodes[1]].map(|worker| served.tell(worker.as_ref()));
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    following_later(&app, 4).await;
+    // The gateway's own objects of the two decodes, and a client for each.
+    let own = [&decodes[0], &decodes[1]].map(|decode| {
+        let own = app.worker_registry.get_by_url(decode.url());
+        own.expect("the gateway follows the decode")
+    });
+    for decode in &own {
+        let client = get_backend_client(decode.as_ref()).await;
+        assert!(
+            matches!(client, Ok(Some(_))),
+            "the decode's client connects"
+        );
+    }
+    let asking = asking(&stage);
+    let routing = routing_of("conversation-12_t1");
+    let ledger = AttemptLedger::default();
+    // The controller's counts on the prefill and on each decode.
+    let read = || rows.map(|row| served.counted_on(row));
+
+    let start = limit_counted(served.admin, "passed").await;
+    // The requests the case asked for, and those the controller placed.
+    let (mut asked, mut placed) = (0, 0);
+    let turn = async {
+        loop {
+            until("the controller's counts to stand at none", || {
+                read() == [0, 0, 0]
+            })
+            .await;
+            asked += 1;
+            let selected = select_held(&stage, &[vec![7]], one_image(None), None).await;
+            let Ok((selected, held)) = selected else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            };
+            if selected.placed.0 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            placed += 1;
+            let charged = limit_counted(served.admin, "passed").await;
+            assert!(
+                (start + placed..=start + asked).contains(&charged),
+                "each request is charged once: {charged} of {placed} placed and {asked} asked"
+            );
+            let (workers, prefill) = turn_of(held);
+            let first = chosen_decode(&workers);
+            let request = request_again(&routing, &ledger, wire_of(&workers));
+            let _sent = prefill.sent();
+            let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
+            let wait = stage.ask_decode(&asking, &request, first);
+            let answered = wait.expect("a decode that stands chosen is owed a call");
+            let answered = answered.await;
+            let issued = read();
+            guards.map_decode(|ahead| {
+                let (_, guard) = stage.decode_placed(&asking, &request, first, ahead, answered);
+                guard
+            });
+            // The decode the controller issued by the call, where it issued
+            // one.
+            if !issued[1..].contains(&1) {
+                continue;
+            }
+            let behind = limit_counted(served.admin, "passed").await;
+            assert_eq!(behind, charged, "the decode's call is charged nowhere");
+            break;
+        }
+    };
+    let turn = tokio::time::timeout(WITHIN, turn).await;
+    turn.unwrap_or_else(|_| panic!("timed out waiting for a turn its controller decides"));
+    until("the request's end to leave the controller's counts", || {
+        read() == [0, 0, 0]
+    })
+    .await;
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
 }

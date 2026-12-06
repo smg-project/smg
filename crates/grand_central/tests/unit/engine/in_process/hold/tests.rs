@@ -27,6 +27,7 @@ use crate::{
             lists::PublishedList,
             single::tests::{decided, request as stated, Asks},
             task::tests::{url, MODEL},
+            tickets::UNANSWERED,
             Asker, InProcess, WorkerLists,
         },
         view::{Candidate, Phase, RequestFacts},
@@ -43,6 +44,7 @@ use crate::{
 mod decode_call;
 mod limits;
 mod signals;
+mod sized;
 
 /// `document` under the generation `number`, whose first binding names
 /// the admission `batch`: on, under `enforce`, holding every band under
@@ -481,6 +483,67 @@ async fn a_pass_under_a_ticket_not_on_file_is_counted_as_a_new_arrivals() {
     drop((turned, again));
 }
 
+/// A request of a host's own process that states a ticket its host minted
+/// itself, for a first ask its controller gave no answer, was counted
+/// `held` at that mint. The file judges and books it as a new arrival,
+/// and the hold counts no answer to it: a pass, a ticket, a refusal at
+/// the cap or one behind the close. A controller's ask that states the
+/// same number counts as any new arrival's: the word is a host's own.
+#[test]
+fn no_answer_is_counted_to_a_request_on_a_ticket_its_host_minted_itself() {
+    // Two workers of one send each: the line's limit is two.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let document = holding(stock("round_robin"), 1, lines, 1);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(2));
+    let minted = LeaseId::OWN | UNANSWERED | 1;
+    let ticket = Ticket {
+        id: minted,
+        max_wait_micros: 1_000_000,
+    };
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let counts = |engine: &InProcess| {
+        use AdmissionResult::{Closed, Full, Held, Passed};
+        [Passed, Held, Full, Closed].map(|result| counted(engine, result))
+    };
+    let first = place(Some(ticket)).expect("room");
+    assert_eq!(held(engine), (vec![1.0], 1), "judged, and booked");
+    let second = place(None).expect("room");
+    assert_eq!(counts(engine), [1, 0, 0, 0], "the one with no ticket");
+    let waits = place(Some(ticket)).map(|_| ());
+    assert!(matches!(waits, Err(Unplaced::Held(_))), "{waits:?}");
+    let full = place(Some(ticket)).map(|_| ());
+    assert!(matches!(full, Err(Unplaced::Shed { .. })), "{full:?}");
+    engine.close_admission();
+    let closed = place(Some(ticket)).map(|_| ());
+    assert!(matches!(closed, Err(Unplaced::Shed { .. })), "{closed:?}");
+    assert_eq!(counts(engine), [1, 0, 0, 0], "no answer to it is counted");
+    drop((first, second));
+
+    // A controller states its term's word beside the ask: the number is
+    // no word of the kind there.
+    let served = hosted(&document);
+    let asker = Asker {
+        ticket: Some(minted),
+        wait_left: None,
+        minted_under: 3 << LeaseId::MINTED_UNDER,
+        holds: true,
+        gateway: GatewayId(7),
+        body_tokens: 0,
+    };
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    let in_force = served.in_force();
+    let front = served.under(&in_force);
+    let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
+    let decision = decided.expect("a decision").0;
+    assert!(decision.pick().is_some(), "room: {decision:?}");
+    assert_eq!(counts(served), [1, 0, 0, 0], "a new arrival's pass");
+}
+
 /// A turn books the part its ticket was issued for, and that part is what
 /// ends behind the request's send, where the request states another size
 /// at its turn: an estimate at first, a count then. The line then reads
@@ -625,7 +688,11 @@ fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() 
         panic!("the line is full: {waits:?}");
     };
     let ticket = queue.ticket;
-    assert_eq!(ticket, term | 1, "the term over the file's count");
+    assert_eq!(
+        ticket >> LeaseId::MINTED_UNDER,
+        term >> LeaseId::MINTED_UNDER,
+        "the term over the file's count"
+    );
     let again = ask(1, Some(ticket), true);
     let Decision::Queue(queue) = &again else {
         panic!("the ticket still waits: {again:?}");
@@ -656,6 +723,61 @@ fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() 
         2,
         "the two placed: a turn is not counted again"
     );
+}
+
+/// A new leader counts the hold of a request that states an older leader's
+/// ticket. Its file holds no ticket of that number, so the request is a
+/// new arrival there: with no room it is filed under the number it states,
+/// and the hold is counted once, as for a ticket this leader mints. Asked
+/// again with the ticket while it waits, it is answered the same ticket
+/// and counted no more.
+#[test]
+fn a_new_leader_counts_the_hold_of_an_older_leaders_ticket() {
+    // Two workers of one send each: the line's limit is two.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&holding(stock("round_robin"), 1, lines, 8));
+    let members = PublishedList::new(pool(2));
+    let term = 3 << LeaseId::MINTED_UNDER;
+    let older = (2 << LeaseId::MINTED_UNDER) | 5;
+    let ask = || {
+        let asker = Asker {
+            ticket: Some(older),
+            wait_left: None,
+            minted_under: term,
+            holds: true,
+            gateway: GatewayId(7),
+            body_tokens: 0,
+        };
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.request.facts.priority = -100;
+        asks.request.facts.seed = 1;
+        let document = engine.in_force();
+        let front = engine.under(&document);
+        let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
+        decided.expect("a decision").0
+    };
+    let fitted: Vec<_> = (0..2)
+        .map(|_| {
+            let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+            engine.place(&request).expect("room")
+        })
+        .collect();
+
+    let waits = ask();
+    let Decision::Queue(queue) = &waits else {
+        panic!("the line is full: {waits:?}");
+    };
+    assert_eq!(queue.ticket, older, "the number an older leader minted");
+    let filed = counted(engine, AdmissionResult::Held);
+    assert_eq!(filed, 1, "filed here, so counted here");
+    let again = ask();
+    let Decision::Queue(queue) = &again else {
+        panic!("the ticket still waits: {again:?}");
+    };
+    assert_eq!(queue.ticket, older, "the same ticket");
+    let once = counted(engine, AdmissionResult::Held);
+    assert_eq!(once, 1, "a ticket that waits on is counted once");
+    drop(fitted);
 }
 
 /// The admission of a pair's caller in these cases: every worker is

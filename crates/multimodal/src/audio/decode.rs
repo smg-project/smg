@@ -28,7 +28,10 @@ use tracing::debug;
 
 use crate::{
     error::{MediaConnectorError, TransformError},
-    media::{external_decode_failed, read_decoder_text, read_pipe, VIDEO_COMMAND_TEXT_BYTES},
+    media::{
+        external_decode_failed, ffmpeg_input_command, ffprobe_command, read_decoder_text,
+        read_pipe, VIDEO_COMMAND_TEXT_BYTES,
+    },
 };
 
 const DEFAULT_AUDIO_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -228,10 +231,15 @@ fn decode_audio_mono_f32_symphonia_with_limits(
                 "failed to reserve {additional_samples} decoded audio samples: {error}"
             ))
         })?;
-        interleaved.resize(interleaved_samples, 0.0);
-        audio_buf.copy_to_slice_interleaved(&mut interleaved);
-        for frame in interleaved.chunks_exact(channels) {
-            mono.push(frame.iter().copied().sum::<f32>() / channels as f32);
+        if channels == 1 {
+            // One channel is the mono clip itself: copied straight into place.
+            let start = mono.len();
+            mono.resize(start + additional_samples, 0.0);
+            audio_buf.copy_to_slice_interleaved(&mut mono[start..]);
+        } else {
+            interleaved.resize(interleaved_samples, 0.0);
+            audio_buf.copy_to_slice_interleaved(&mut interleaved);
+            mix_to_mono(&mut mono, &interleaved, channels);
         }
     }
 
@@ -239,6 +247,24 @@ fn decode_audio_mono_f32_symphonia_with_limits(
         TransformError::ShapeError("decoded audio is missing sample rate".to_string())
     })?;
     finish_decoded_audio(mono, sample_rate)
+}
+
+/// Appends the mean of each frame of `interleaved` to `mono`, in one pass. Two
+/// channels take their halved sum, the value the sum over the count gives
+/// (one half is exact, so both forms round the same quotient); a frame of
+/// more channels divides its sum by the count.
+fn mix_to_mono(mono: &mut Vec<f32>, interleaved: &[f32], channels: usize) {
+    if channels == 2 {
+        let (frames, _) = interleaved.as_chunks::<2>();
+        mono.extend(frames.iter().map(|&[left, right]| (left + right) * 0.5));
+    } else {
+        let count = channels as f32;
+        mono.extend(
+            interleaved
+                .chunks_exact(channels)
+                .map(|frame| frame.iter().copied().sum::<f32>() / count),
+        );
+    }
 }
 
 async fn decode_audio_with_ffmpeg(bytes: Bytes) -> Result<DecodedAudio, MediaConnectorError> {
@@ -250,24 +276,24 @@ async fn decode_audio_with_ffmpeg(bytes: Bytes) -> Result<DecodedAudio, MediaCon
         .saturating_add(size_of::<f32>())
         .to_string();
 
-    let mut command = Command::new("ffmpeg");
-    command
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
-        .arg(input_file.path())
-        .args([
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-ac",
-            "1",
-            "-fs",
-            &output_limit,
-            "-f",
-            "f32le",
-            "-sample_fmt",
-            "flt",
-            "pipe:1",
-        ]);
+    let mut command = ffmpeg_input_command(
+        &["-hide_banner", "-loglevel", "error", "-nostdin"],
+        input_file.path(),
+    );
+    command.args([
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-ac",
+        "1",
+        "-fs",
+        &output_limit,
+        "-f",
+        "f32le",
+        "-sample_fmt",
+        "flt",
+        "pipe:1",
+    ]);
     let pcm_limit = audio_max_decoded_bytes().saturating_add(size_of::<f32>());
     let output = run_audio_command_checked(command, "ffmpeg", pcm_limit).await?;
     ensure_decoded_byte_limit(output.stdout.len(), audio_max_decoded_bytes())
@@ -374,9 +400,8 @@ fn ensure_sample_rate_within_bounds(sample_rate: usize) -> Result<(), TransformE
 }
 
 async fn probe_audio_sample_rate(input_path: &Path) -> Result<usize, MediaConnectorError> {
-    let mut command = Command::new("ffprobe");
-    command
-        .args([
+    let command = ffprobe_command(
+        &[
             "-v",
             "error",
             "-select_streams",
@@ -385,8 +410,9 @@ async fn probe_audio_sample_rate(input_path: &Path) -> Result<usize, MediaConnec
             "stream=sample_rate",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(input_path);
+        ],
+        input_path,
+    );
     let output = run_audio_command_checked(command, "ffprobe", VIDEO_COMMAND_TEXT_BYTES).await?;
     parse_probed_sample_rate(&String::from_utf8_lossy(&output.stdout)).map_err(audio_decode)
 }
@@ -654,6 +680,83 @@ mod tests {
         assert!(decoded.samples[0].abs() < 1e-6);
         assert!((decoded.samples[1] - 0.5).abs() < 1e-4);
         assert!((decoded.samples[2] + 0.5).abs() < 1e-4);
+    }
+
+    /// A 32-bit float WAV (format 3) of interleaved `samples`.
+    fn wav_f32(sample_rate: u32, channels: u16, samples: &[f32]) -> Vec<u8> {
+        let block_align = channels * 4;
+        let data_bytes = samples.len() as u32 * 4;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(38 + data_bytes).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&18_u32.to_le_bytes());
+        bytes.extend_from_slice(&3_u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&32_u16.to_le_bytes());
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn each_frame_decodes_to_the_mean_of_its_channels_bit_for_bit() {
+        let values = [
+            0.0_f32,
+            -0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            0.1,
+            -0.3,
+            1.0 / 3.0,
+            1.0,
+            -1.0,
+            f32::MAX,
+            -f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for channels in 1..=3_u16 {
+            let mut frames = vec![Vec::new()];
+            for _ in 0..channels {
+                frames = frames
+                    .iter()
+                    .flat_map(|frame| {
+                        values.iter().map(move |&value| {
+                            let mut next = frame.clone();
+                            next.push(value);
+                            next
+                        })
+                    })
+                    .collect();
+            }
+            let samples: Vec<f32> = frames.concat();
+            let decoded =
+                decode_audio_mono_f32_symphonia(Bytes::from(wav_f32(16_000, channels, &samples)))
+                    .unwrap();
+            assert_eq!(decoded.samples.len(), frames.len(), "{channels} channels");
+            for (frame, sample) in frames.iter().zip(&decoded.samples) {
+                let mean =
+                    frame.iter().fold(-0.0_f32, |sum, &value| sum + value) / f32::from(channels);
+                if mean.is_nan() {
+                    assert!(sample.is_nan(), "{channels} channels, {frame:?}: {sample}");
+                } else {
+                    assert_eq!(
+                        sample.to_bits(),
+                        mean.to_bits(),
+                        "{channels} channels, {frame:?}: {sample} against {mean}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

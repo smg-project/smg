@@ -43,9 +43,9 @@ use crate::{
         },
         rgb_runs,
         transforms::{
-            par_threads, pil_to_filter, resize, resize_bicubic_torch_aa,
+            buffer_over_decoder_limit, par_threads, pil_to_filter, resize, resize_bicubic_torch_aa,
             resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes, round_half_to_even,
-            ClipBicubic, TransformError,
+            ClipBicubic, TransformError, TENSOR_PIXEL_BYTES,
         },
     },
 };
@@ -800,6 +800,22 @@ impl QwenVLProcessorBase {
         h_bar = h_bar.max(factor);
         w_bar = w_bar.max(factor);
 
+        // The resized image is held to the allocation limit of the image
+        // decoder by the largest buffer it becomes, the float patch tensor of
+        // the image laid over the whole temporal patch: a pixel budget that
+        // plans past it is refused here, before any buffer is built.
+        let pixel_bytes = TENSOR_PIXEL_BYTES.saturating_mul(self.config.temporal_patch_size as u64);
+        if let Some((bytes, limit)) =
+            buffer_over_decoder_limit(w_bar as u64, h_bar as u64, pixel_bytes)
+        {
+            return Err(TransformError::InvalidShape {
+                expected: format!(
+                    "a resized image whose float tensor is at most {limit} bytes (the image decoder's limit for one decoded image), not {h_bar}x{w_bar} of {bytes} bytes"
+                ),
+                actual: vec![height, width],
+            });
+        }
+
         Ok((h_bar, w_bar))
     }
 
@@ -924,6 +940,20 @@ impl QwenVLProcessorBase {
         // above never fires. Every other side stands at the factor or above.
         h_bar = h_bar.max(factor);
         w_bar = w_bar.max(factor);
+
+        // Every frame is held to the allocation limit of the image decoder by
+        // its share of the float patch tensor, as the image plan holds its
+        // image: a pixel budget that plans past it is refused here, before
+        // any frame buffer is built, as a shape error, so the gateway answers
+        // the clip once and runs no second pass of this plan.
+        if let Some((bytes, limit)) =
+            buffer_over_decoder_limit(w_bar as u64, h_bar as u64, TENSOR_PIXEL_BYTES)
+        {
+            let [given_h, given_w] = given;
+            return Err(TransformError::ShapeError(format!(
+                "a {given_w}x{given_h} frame resizes to {w_bar}x{h_bar} with a float tensor of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
+            )));
+        }
 
         Ok((h_bar, w_bar))
     }

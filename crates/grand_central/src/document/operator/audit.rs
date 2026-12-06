@@ -26,12 +26,13 @@
 //! The composed document is its own mark ([`marked`]): it is an audit's
 //! where a binding's shadow names a profile under the audit's prefix. No
 //! document an operator hands this build writes a profile under that
-//! prefix ([`kept_names`]). A record of an older build may: a spec store's
-//! file whose binding names such a profile as its shadow bears the mark
-//! from this build's start on, until another spec is enforced, and the
-//! next audit replaces that shadow. An audit over a standing audit starts
-//! from the standing spec less the first audit ([`base`]): its shadows,
-//! its profiles, and the `plugins` entries they alone named.
+//! prefix ([`PolicySpec::writes_no_audit_profile`]). A record of an older
+//! build may: a spec store's file whose binding names such a profile as
+//! its shadow bears the mark from this build's start on, until another
+//! spec is enforced, and the next audit replaces that shadow. An audit
+//! over a standing audit starts from the standing spec less the first
+//! audit ([`base`]): its shadows, its profiles, and the `plugins` entries
+//! they alone named.
 //!
 //! That base is the document a file holds where an audit runs beside the
 //! file's own. Every pass of a composed document takes the base by its
@@ -47,14 +48,10 @@ use std::{borrow::Cow, collections::BTreeMap};
 use serde_json::{Map, Value};
 
 use super::{reader::over_bound, SpecRejected};
-use crate::document::spec::{BindingSpec, Digest, PolicySpec, ProfileSpec, ShadowSpec, SpecError};
+use crate::document::spec::{
+    BindingSpec, Digest, PolicySpec, ProfileSpec, ShadowSpec, SpecError, AUDIT_PREFIX,
+};
 
-/// What the name of each profile an audit adds begins with: `audit/` and
-/// then the profile's name in the audited spec.
-const AUDIT_PREFIX: &str = "audit/";
-
-const KEPT_NAME: &str =
-    "a profile name under `audit/` is kept for the profiles an audit adds: write another name";
 const BLOCK: &str =
     "an audit runs beside the standing spec's own blocks: write this one as the standing spec states it";
 const PLACES: &str =
@@ -76,25 +73,6 @@ fn refused(path: impl Into<String>, reason: &'static str) -> SpecRejected {
     SpecRejected::Audit {
         path: path.into(),
         reason,
-    }
-}
-
-/// Refuses `spec` by the first profile it writes under the audit's prefix
-/// ([`AUDIT_PREFIX`]). Every document an operator hands over passes here:
-/// a file's, an apply's in each mode and a dry run's. A document this door
-/// composed does not, nor one a record states: a start's, a rollback's, a
-/// followed generation's and a pushed one's.
-pub(super) fn kept_names(spec: &PolicySpec) -> Result<(), SpecError> {
-    let kept = spec
-        .profiles
-        .keys()
-        .find(|name| name.starts_with(AUDIT_PREFIX));
-    match kept {
-        Some(name) => Err(SpecError::Reserved {
-            path: format!("profiles.{name}"),
-            reason: KEPT_NAME,
-        }),
-        None => Ok(()),
     }
 }
 
@@ -140,7 +118,8 @@ fn base(standing: &PolicySpec) -> PolicySpec {
 }
 
 /// The binding a spec of one profile decides by where it writes none: that
-/// profile bound to every request, as its validator builds it.
+/// profile bound to every request that takes one worker, as its validator
+/// builds it.
 fn built(spec: &PolicySpec) -> BindingSpec {
     BindingSpec {
         profile: spec.profiles.keys().next().cloned(),

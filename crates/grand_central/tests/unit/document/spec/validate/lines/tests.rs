@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 
-use super::{ON_UNDER_EPD, SECOND_TALLY};
+use super::SECOND_TALLY;
 use crate::{
     document::spec::{
         AcrossRanks, Admission, AdmissionMode, AppliedSpec, BindingAdmission, PolicySpec,
@@ -126,11 +126,11 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
 /// An admission on a binding of the plan `epd` is taken under `log-only`.
 /// Its lines read the pool of the binding's prefills and of its decodes,
 /// as a pair's do, and the engine keeps them. One that holds requests is
-/// refused there by the binding's path, as a thing that is not in this
-/// build, under a host that holds requests too: an encode request's road
-/// issues no ticket.
+/// taken under a host that holds requests, and the engine keeps the words
+/// of its hold. A host that holds none is refused `enforce` by the
+/// admission's `mode`, as under any plan.
 #[test]
-fn an_epd_bindings_admission_is_taken_unless_it_holds_requests() {
+fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let sides = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
@@ -149,16 +149,20 @@ fn an_epd_bindings_admission_is_taken_unless_it_holds_requests() {
     let holds = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();
-    let Err(refused) = AppliedSpec::validate_in(&enforce, &holds, &[]) else {
-        panic!("an admission that holds requests is taken under `epd`");
+    let held = AppliedSpec::validate_in(&enforce, &holds, &[]);
+    let held = held.expect("a host that holds requests");
+    let admitted = held.engine().admitted().expect("an admission is on");
+    assert!(admitted.has_lines() && admitted.holds());
+
+    // A host that holds no request is refused `enforce` by the
+    // admission's `mode`, as under any plan.
+    let Err(refused) = validated(&enforce) else {
+        panic!("a host that holds no request takes `enforce`");
     };
-    let SpecError::NotInBuild { path, what } = refused else {
+    let SpecError::NotInBuild { path, .. } = refused else {
         panic!("another refusal: {refused}");
     };
-    assert_eq!(
-        (path.as_str(), what),
-        ("bindings[0].admission", ON_UNDER_EPD)
-    );
+    assert_eq!(path, "admissions.batch.mode");
 }
 
 /// A line of the `encode` side is taken on a binding of the plan `epd`
@@ -440,4 +444,47 @@ fn a_line_that_counts_sends_builds_the_admissions_own_count_of_them() {
     ]);
     let pair = admitting(presets.expect("the pair presets"), sides);
     assert_eq!(own_counts(&keeps(pair, 0)), 2, "one count a pool");
+}
+
+/// A line that names the tokens left to prefill has the engine keep a
+/// count of its side's sends under a floor: the mean prefill of the
+/// profile that the side's first binding names, and that parameter's
+/// default where the profile writes none. The lines size a request and a
+/// send by it. The document asks its host for the load reports and for
+/// each request's size, as a line that prices its sends by their tokens
+/// does, and its sends are told with what their workers hold. A line of
+/// `sent.tokens` sizes nothing.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_line_of_the_tokens_left_to_prefill_is_built_with_its_sides_floor() {
+    let left = || json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 4000 }]);
+    let lines_of = |applied: &AppliedSpec| {
+        let admitted = applied.engine().admitted();
+        let admitted = admitted.expect("an admission is on");
+        admitted.lines(0, "a-model").expect("the admission's lines")
+    };
+    let sized = validated(&admitting(single(), left())).expect("in this build");
+    assert!(sized.needs().loads && sized.needs().prompt_size);
+    assert!(sized.engine().credits_a_remainder(), "a send's holding");
+    let lines = lines_of(&sized);
+    assert!(lines.sized());
+    assert_eq!(lines.left(4_096, 4_096), 1_024, "never under the floor");
+    assert_eq!(lines.left(4_096, 1_000), 3_096, "less the holding");
+    assert_eq!(lines.left(500, 0), 500, "never over the prompt");
+
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": {
+            "p": { "score": [{ "least-load": { "mean_prefill_tokens": 2048 } }], "pick": "best" }
+        },
+        "bindings": [{ "profile": "p" }]
+    });
+    let written: PolicySpec = serde_json::from_value(written).expect("a well-formed document");
+    let floored = validated(&admitting(written, left())).expect("in this build");
+    assert_eq!(lines_of(&floored).left(4_096, 4_096), 2_048, "its own");
+
+    let by_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity": 4000 }]);
+    let whole = validated(&admitting(single(), by_tokens)).expect("in this build");
+    assert!(!lines_of(&whole).sized());
+    assert!(!whole.engine().credits_a_remainder());
 }

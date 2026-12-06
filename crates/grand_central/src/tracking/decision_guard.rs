@@ -107,7 +107,7 @@ use crate::{
         GivenUp,
     },
     service::{
-        client::{reads_demands, wire, DecisionUnavailable, Error, Link},
+        client::{reads_demands, wire, DecisionUnavailable, Error, Kept, Link},
         proto,
     },
 };
@@ -230,9 +230,10 @@ pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
     /// chosen. A decode that owes a dispatch or an end was then picked by
     /// a decode call, and was issued with its prefill otherwise.
     later: bool,
-    /// Whether a stage of the document the decision was made under takes
-    /// an end, as the call that placed the request stated it
-    /// ([`Self::set_takes_end`]). `false` where no call stated it.
+    /// Whether the document the decision was made under takes an end, for
+    /// a stage, a limit of tokens or a line's count of sends, as the call
+    /// that placed the request stated it ([`Self::set_takes_end`]).
+    /// `false` where no call stated it.
     #[cfg(feature = "in-process")]
     takes_end: bool,
     /// The three sizes the decode side's words state: the lease's own, and
@@ -678,8 +679,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.later && !self.owes()
     }
 
-    /// States whether a stage of the document the decision was made under
-    /// takes an end. The call that places a request states it of the
+    /// States whether the document the decision was made under takes an
+    /// end: a stage of it does, a limit of tokens, or a count of sends
+    /// under a line. The call that places a request states it of the
     /// document it decided under, and the split of the placement reads it
     /// ([`Self::takes_end`]).
     #[cfg(feature = "in-process")]
@@ -687,8 +689,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.takes_end = takes;
     }
 
-    /// Whether a stage of the document the decision was made under takes
-    /// an end ([`Self::set_takes_end`]). A document put in force since the
+    /// Whether the document the decision was made under takes an end
+    /// ([`Self::set_takes_end`]). A document put in force since the
     /// decision changes nothing here: a word of the handle's lease goes to
     /// the stages that stood at its issue.
     #[cfg(feature = "in-process")]
@@ -1048,6 +1050,34 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             }
         }
         Owed::Nothing
+    }
+}
+
+/// An ask kept behind the wait its asker gave it
+/// ([`DecisionGuard::answered_keeping`]): the link's record of it, the
+/// instant its frame left, and what that frame asked. Dropped unwaited, it
+/// lets the ask go: the link gives a later answer back.
+#[cfg(feature = "follower")]
+#[derive(Debug)]
+pub(crate) struct KeptAsk {
+    end: Kept,
+    left: Instant,
+    asks: wire::Asks,
+}
+
+#[cfg(feature = "follower")]
+impl KeptAsk {
+    /// The instant the kept ask's frame left.
+    pub(crate) const fn left(&self) -> Instant {
+        self.left
+    }
+
+    /// Holds the kept ask to `left` from this call, where the time its
+    /// frame states ends later: the ticket that keeps the ask has no
+    /// longer, and the link takes no answer for it behind that
+    /// ([`Kept::held_to`]).
+    pub(crate) fn held_to(&mut self, left: Duration) {
+        self.end.held_to(left);
     }
 }
 
@@ -1416,7 +1446,66 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         } else {
             wire::Asks::Whole
         };
-        let (told, encode) = link.ask_cut(asked, left_out, budget).await?;
+        let told = link.ask_cut(asked, left_out, budget).await?;
+        Self::told(link, told, now, asks, beside)
+    }
+
+    /// [`Self::answered`] for a frame whose answer its asker may take
+    /// behind the first of `waits`: the frame states the second, and its
+    /// ask stays out that long ([`Link::ask_keeping`]). With no answer
+    /// inside the first, the ask is written to `kept` beside the cause
+    /// ([`KeptAsk`]): its holder waits on it again
+    /// ([`Self::answered_kept`]), or drops it, which lets the ask go.
+    pub(crate) async fn answered_keeping(
+        link: &Link,
+        (asked, left_out): (proto::DecideRequest, usize),
+        now: Instant,
+        waits: (Duration, Duration),
+        beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
+        kept: &mut Option<Box<KeptAsk>>,
+    ) -> Result<Self, DecisionUnavailable> {
+        // The frame's later decode, as [`Self::answered`] reads it.
+        let asks = if asked.decode_later {
+            wire::Asks::Later
+        } else {
+            wire::Asks::Whole
+        };
+        let mut end = None;
+        let told = link.ask_keeping(asked, left_out, waits, &mut end).await;
+        // The frame left at `now`: its answer is read by that instant.
+        let left = now;
+        *kept = end.map(|end| Box::new(KeptAsk { end, left, asks }));
+        Self::told(link, told?, now, asks, beside)
+    }
+
+    /// The answer of a kept ask, waited for to the end of the time its
+    /// frame states, or of the wait its holder held it to
+    /// ([`KeptAsk::held_to`]), and held. It is read as that frame's, by
+    /// the instant the frame left ([`Self::answered_keeping`]). No frame
+    /// is sent.
+    pub(crate) async fn answered_kept(
+        link: &Link,
+        kept: KeptAsk,
+        beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
+    ) -> Result<Self, DecisionUnavailable> {
+        let KeptAsk { end, left, asks } = kept;
+        let told = end.wait().await?;
+        Self::told(link, told, left, asks, beside)
+    }
+
+    /// The answer `told` over `link` to a frame that left at `now` and
+    /// asked `asks`, held. `beside` reads what the answer carries beside
+    /// its decision. An answer that it, or the handle, cannot read has its
+    /// leases released as late. Each road of an ask reads its answer by
+    /// this body in its own: an answered ask pays no call for a kept one.
+    #[inline(always)]
+    fn told(
+        link: &Link,
+        (told, encode): (proto::Decision, Option<proto::EncodePlaced>),
+        now: Instant,
+        asks: wire::Asks,
+        beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
+    ) -> Result<Self, DecisionUnavailable> {
         let read = wire::decided_asking(&told, now, asks).and_then(|(decided, later)| {
             beside(encode.as_ref(), &decided.decision).map(|()| (decided, later))
         });

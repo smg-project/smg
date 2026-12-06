@@ -6,18 +6,28 @@
 //! One case ahead of the last asks an encode request with an item of its
 //! `epd` binding's limit in `enforce`.
 //!
-//! The last case is of a pair that waits in the stage for a prefill's slot
+//! One case is of a pair that waits in the stage for a prefill's slot
 //! under an admission's limit in `enforce`.
+//!
+//! A request with an item waits the same way under an admission of an
+//! `epd` binding, and the engine is asked for it once ahead of its turn.
 
 use axum::http::StatusCode;
-use smg_grand_central::document::{AppliedSpec, BindingAdmission, PolicySpec};
+use smg_grand_central::{
+    document::{AppliedSpec, PolicySpec},
+    engine::{AdmissionResult, Members, WorkerData},
+};
 
 use super::{
+    pair_callers::side_shadows,
     tests::{prepared_ctx_of, register_pd_workers, round_robin_pd_stage},
     *,
 };
-use crate::routers::common::placement::{
-    hold::holding_engine, tests::engine_on, HOLD_TIMEOUT_CODE, POLICY_RATE_LIMIT_CODE,
+use crate::{
+    config::RouterConfig,
+    routers::common::placement::{
+        hold::holding_engine, tests::engine_on, HOLD_TIMEOUT_CODE, POLICY_RATE_LIMIT_CODE,
+    },
 };
 
 const MODEL: &str = "test-model";
@@ -182,14 +192,11 @@ fn limiting_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let mut stage = round_robin_pd_stage(Arc::clone(&registry));
     let wait = Duration::from_secs(5);
     stage.prefill_admission = Some(Arc::new(PrefillAdmission::new(1, 1, wait)));
-    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let limits = serde_json::json!({
-        "enabled": true,
-        "limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }],
-    });
-    let limits = serde_json::from_value(limits).expect("an admission");
-    document.admissions.insert("batch".to_owned(), limits);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin");
+    let limits = serde_json::json!([
+        { "by": "admission", "requests_per_minute": 2, "mode": "enforce" }
+    ]);
+    let document = placement::hold::limited_spec(presets.expect("presets"), limits);
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     engine_on(&stage.policy_registry, spec);
     (stage, registry)
@@ -230,4 +237,106 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     assert_eq!(code, POLICY_RATE_LIMIT_CODE);
     assert!(refused.headers().contains_key(RETRY_AFTER));
     assert!(late.state.workers.is_none());
+}
+
+/// An encode stage over one encoder, one prefill and one decode of
+/// [`MODEL`], whose engine holds a request behind one send on the prefill
+/// under a binding of the plan `epd`. The gateway's own check takes the
+/// spec over its own table, as its start does, and the engine's task runs
+/// on the case's runtime, so a turn comes at its upkeep
+/// ([`holding_engine`]). The admission keeps four tickets, each for a
+/// minute at the longest. The binding names a shadow for each side of its
+/// pair: every decision asks each once, so their counts read the decisions.
+fn holding_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let registry = tests::ec_registry(
+        MODEL,
+        &[
+            (9170, WorkerType::Encode, "ECCPUConnector"),
+            (9171, WorkerType::Prefill, "ECCPUConnector"),
+            (9172, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"},
+                    "twin":{"pick":"round-robin"}},
+        "admissions":{"batch":{"enabled":true,"mode":"enforce","priority":{"max":0},
+            "lines":[{"pool":"prefill","used":{"sent.requests":1},"capacity":1}],
+            "queue_timeout_ms":60000,"queue_size":4,
+            "retry_after_s":{"min":3,"max":3}}},
+        "bindings":[{"match":{"model":"*"},"plan":"epd",
+            "profiles":{"encode":"p","prefill":"p","decode":"p"},
+            "shadow":{"prefill":"twin","decode":"twin"},"admission":"batch"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    let config = RouterConfig::default();
+    let spec = config.hosted_policy(&document, &config.stage_table(None));
+    let spec = spec.expect("the gateway's table takes a hold under the plan `epd`");
+    let members = Arc::clone(&registry) as Arc<dyn Members>;
+    let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "A case's engine: its task ends with the case's runtime"
+    )]
+    let _upkeep = tokio::spawn(task);
+    let mut stage = round_robin_pd_stage(Arc::clone(&registry));
+    stage.mode = WorkerSelectionMode::EncodePrefillDecode;
+    stage.policy_registry.set_engine(engine);
+    (stage, registry)
+}
+
+/// A request with an item that an admission of an `epd` binding holds
+/// waits in the stage and is placed at its turn, with its item's encoder.
+/// The engine is asked for it once ahead of that turn: no classic line and
+/// no second ask follow the miss. Of three requests two pass at once: the
+/// one that keeps the prefill's one send, and one behind the held one's
+/// end. The held one takes one ticket.
+///
+/// An ask made once more ahead of the turn states no ticket, so the
+/// engine reads it as judged already and decides the request there. The
+/// stage would throw that decision away and wait on. The binding's
+/// shadows show that none is made: three requests are decided three
+/// times.
+#[tokio::test(start_paused = true)]
+async fn a_held_request_with_an_item_is_asked_once_ahead_of_its_turn() {
+    let (stage, registry) = holding_encode_stage();
+    let mut first = accepted_now(&registry);
+    let placed = stage.execute(&mut first).await;
+    assert!(placed.is_ok(), "the line has room");
+    let mut held = accepted_now(&registry);
+    held.state.multimodal_intermediate = Some(tests::image_intermediate(None));
+    {
+        let waiting = stage.execute(&mut held);
+        tokio::pin!(waiting);
+        let waits = tokio::time::timeout(Duration::from_secs(5), &mut waiting).await;
+        assert!(waits.is_err(), "the request waits for its turn");
+        drop(first);
+        let placed = waiting.await;
+        assert!(placed.is_ok(), "the request is placed at its turn");
+    }
+    let Some(WorkerSelection::Disaggregated {
+        encode_assignments, ..
+    }) = held.state.workers.as_ref()
+    else {
+        panic!("the stage placed the request on a pair");
+    };
+    let encoders = encode_assignments.as_ref().map(Vec::len);
+    assert_eq!(encoders, Some(1), "its item's encoder");
+    drop(held);
+    let mut third = accepted_now(&registry);
+    let placed = stage.execute(&mut third).await;
+    assert!(placed.is_ok(), "the line has room again");
+    let engine = stage.policy_registry.engine();
+    let (mut passes, mut tickets) = (0, 0);
+    engine
+        .expect("the stage's engine")
+        .admission_counts(|row| match row.result {
+            AdmissionResult::Passed => passes += row.count,
+            AdmissionResult::Held => tickets += row.count,
+            _ => {}
+        });
+    assert_eq!((passes, tickets), (2, 1), "one ticket, and its turn");
+    // Each decision asks each side's shadow once. A fourth would be the
+    // held request's, made ahead of its turn and thrown away.
+    for [agreed, other, rest] in side_shadows(&stage, 0) {
+        assert_eq!((agreed + other, rest), (3, 0), "one decision a request");
+    }
 }

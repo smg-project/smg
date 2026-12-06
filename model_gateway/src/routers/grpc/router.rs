@@ -41,7 +41,8 @@ use super::{
     multimodal::{mm_settings, MultimodalComponents},
     pipeline::{Endpoint, PipelineDeps, RequestPipeline},
     regular::{
-        responses, stages::decisions::supports_worker as supports_decisions_worker,
+        responses,
+        stages::{decisions::supports_worker as supports_decisions_worker, reading},
         streaming::StreamingProcessor,
     },
     spec::MessagesTools,
@@ -743,6 +744,7 @@ impl GrpcRouter {
         match self
             .count_prompt_tokens(
                 &model_id,
+                &body.model,
                 message_utils::MessagesPrompt::from(body),
                 &body.chat_tools(),
                 body.tool_choice.as_ref(),
@@ -775,6 +777,7 @@ impl GrpcRouter {
     async fn count_prompt_tokens(
         &self,
         model_id: &str,
+        model: &str,
         prompt: message_utils::MessagesPrompt<'_>,
         chat_tools: &[ChatTool],
         tool_choice: Option<&ToolChoice>,
@@ -807,12 +810,17 @@ impl GrpcRouter {
             !tools.is_empty(),
         )
         .await?;
+        // The askers of the Messages preparation, for a request that names no
+        // parser: the count route reads no header.
+        let parser = Some(self.shared_components.parser);
         message_utils::count_input_tokens(
             prompt,
             tokenizer,
             &tools,
             media.placeholders(),
             media.media_order,
+            &|| reading::call_turns(&self.shared_components, parser, model_id, model),
+            &|| reading::needs_tool_descriptions(&self.shared_components, parser, model_id, model),
         )
         .await
         .map_err(|e| match e {
@@ -863,6 +871,7 @@ impl GrpcRouter {
         let input_tokens = match self
             .count_prompt_tokens(
                 model_id,
+                &body.model,
                 message_utils::MessagesPrompt::from(&*body),
                 &tools.chat_tools,
                 body.tool_choice.as_ref(),

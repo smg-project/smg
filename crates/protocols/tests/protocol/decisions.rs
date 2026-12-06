@@ -187,6 +187,26 @@ fn validates_data_urls_and_request_wide_image_limit() {
 }
 
 #[test]
+fn the_questions_of_a_request_are_bounded_as_a_batch_of_prompts() {
+    let question = json!({"type": "predicate", "instructions": "Is this positive?"});
+    let mut raw = request(json!("text"));
+    raw["questions"] = json!(vec![question.clone(); 2_048]);
+    let parsed: DecisionsRequest = serde_json::from_value(raw.clone()).unwrap();
+    parsed.validate().unwrap();
+
+    raw["questions"] = json!(vec![question; 2_049]);
+    let parsed: DecisionsRequest = serde_json::from_value(raw).unwrap();
+    let errors = parsed.validate().expect_err("2,049 questions are refused");
+    let error = &errors.field_errors()["questions"][0];
+    assert_eq!(error.code, "array_above_max_length");
+    let message = error.message.as_deref().unwrap_or_default();
+    assert!(
+        message.contains("'questions'") && message.contains("maximum length 2048"),
+        "{message}"
+    );
+}
+
+#[test]
 fn accepts_all_image_details_and_nullable_safety_identifier() {
     for detail in [
         json!("low"),
@@ -324,6 +344,18 @@ fn validates_documented_text_field_maxima() {
         .unwrap()
         .validate()
         .unwrap();
+}
+
+#[test]
+fn validates_the_input_text_maximum_in_every_text_form() {
+    let maximum = "x".repeat(10_485_760);
+    let too_long = format!("{maximum}x");
+    for (text, valid) in [(&maximum, true), (&too_long, false)] {
+        for input in [json!(text), json!([{"role": "user", "content": text}])] {
+            let parsed: DecisionsRequest = serde_json::from_value(request(input)).unwrap();
+            assert_eq!(parsed.validate().is_ok(), valid);
+        }
+    }
 }
 
 #[test]

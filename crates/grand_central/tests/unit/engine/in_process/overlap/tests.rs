@@ -33,14 +33,18 @@ mod index;
 mod kept_writes;
 mod keying;
 mod leaves;
+#[path = "lent/placement_map.rs"]
 mod placement_map;
+#[path = "lent/places.rs"]
 mod places;
 mod record;
 mod request_match;
 mod standing;
 mod stated;
+#[path = "lent/string_tree.rs"]
 mod string_tree;
 mod table;
+#[path = "lent/token_tree.rs"]
 mod token_tree;
 
 impl Affinity {
@@ -492,6 +496,7 @@ fn shed() -> Decision {
         emptied_by: "a case",
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: Trace::default(),
     })
@@ -3715,13 +3720,14 @@ fn a_pick_made_inside_a_hosts_token_tree_states_the_matchs_tokens() {
 /// A request of text decided inside its host's string tree states the
 /// match's own two numbers, as one decided inside the token tree does
 /// ([`a_pick_made_inside_a_hosts_token_tree_states_the_matchs_tokens`]): a
-/// miss while the tree holds the text for nobody, then the chars the tree
-/// holds of the text and the text's chars. A longer text that begins with
-/// it states the chars the two share, of its own. A text of several bytes
-/// a char states its chars, where its holder's row counts its windows in
-/// bytes. A pick that is none of the match's holders states a miss.
+/// miss while the tree holds the text for nobody, then the UTF-8 bytes the
+/// tree holds of the text and the text's UTF-8 bytes. A longer text that
+/// begins with it states the bytes the two share, of its own. A text of
+/// several bytes a char states its UTF-8 bytes too, matching its holder's
+/// windows and `TEXT_BYTES_PER_TOKEN`. A pick that is none of the match's
+/// holders states a miss.
 #[test]
-fn a_pick_made_inside_a_hosts_string_tree_states_the_matchs_chars() {
+fn a_pick_made_inside_a_hosts_string_tree_states_the_matchs_bytes() {
     let (affinity, _tree) = lending_text(false);
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     let stated = |key: &str, row: u32| {
@@ -3734,9 +3740,9 @@ fn a_pick_made_inside_a_hosts_string_tree_states_the_matchs_chars() {
         bed.stated_entered(&request(&hashes, 7, NOW), (None, Some(entry)), answer)
     };
     let miss = holds(0, 4, OverlapSource::None);
-    // A window is sixty-four chars of one byte, and twenty-four where its
-    // fill is a char of three.
-    for (first, fill, window) in [(1_000, '.', 64), (2_000, '語', 24)] {
+    // Every window is sixty-four UTF-8 bytes regardless of character width.
+    let window = WINDOW as u16;
+    for (first, fill) in [(1_000, '.'), (2_000, '語')] {
         let asked = text_of(first, 4, fill);
         assert_eq!(stated(&asked, 1), miss, "{fill}");
         // That pick wrote the text for its worker, and the match names it.

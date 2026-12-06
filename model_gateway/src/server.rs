@@ -245,58 +245,69 @@ async fn get_model_info(State(state): State<Arc<AppState>>, req: Request) -> Res
     state.router.get_model_info(req).await
 }
 
-async fn generate(
+fn generate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Extension(tenant_meta): Extension<middleware::TenantRequestMeta>,
     cancel: middleware::scheduler::PreemptionGuard,
     ValidatedJson(body): ValidatedJson<GenerateRequest>,
-) -> Response {
+) -> impl Future<Output = Response> {
+    // A plain fn, not an async fn: an async fn would keep the request
+    // argument and its binding both in the future axum boxes for every call.
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_generate(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    async move {
+        cancel
+            .guard(
+                state
+                    .router
+                    .route_generate(Some(&headers), &tenant_meta, body, &model),
+            )
+            .await
+    }
 }
 
-async fn v1_chat_completions(
+fn v1_chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Extension(tenant_meta): Extension<middleware::TenantRequestMeta>,
     cancel: middleware::scheduler::PreemptionGuard,
     ValidatedJson(body): ValidatedJson<ChatCompletionRequest>,
-) -> Response {
+) -> impl Future<Output = Response> {
     let model = body.model.clone();
     // One allocation holds the parsed request from here on: the router
-    // layers below move its pointer, not the 1 KiB request.
+    // layers below move its pointer, not the 1 KiB request. It is made
+    // before the future is: an async fn would keep the request and its
+    // binding in the future axum boxes for every call.
     let body = Arc::new(body);
-    cancel
-        .guard(
-            state
-                .router
-                .route_chat(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    async move {
+        cancel
+            .guard(
+                state
+                    .router
+                    .route_chat(Some(&headers), &tenant_meta, body, &model),
+            )
+            .await
+    }
 }
 
-async fn v1_completions(
+fn v1_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Extension(tenant_meta): Extension<middleware::TenantRequestMeta>,
     cancel: middleware::scheduler::PreemptionGuard,
     ValidatedJson(body): ValidatedJson<CompletionRequest>,
-) -> Response {
+) -> impl Future<Output = Response> {
+    // A plain fn, not an async fn, as in generate.
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_completion(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    async move {
+        cancel
+            .guard(
+                state
+                    .router
+                    .route_completion(Some(&headers), &tenant_meta, body, &model),
+            )
+            .await
+    }
 }
 
 /// The native rerank route: `RerankRequest`, its `model` required and the
@@ -345,39 +356,45 @@ async fn v1_rerank(
         .await
 }
 
-async fn v1_responses(
+fn v1_responses(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Extension(tenant_meta): Extension<middleware::TenantRequestMeta>,
     cancel: middleware::scheduler::PreemptionGuard,
     ValidatedJson(body): ValidatedJson<ResponsesRequest>,
-) -> Response {
+) -> impl Future<Output = Response> {
+    // A plain fn, not an async fn, as in generate.
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_responses(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    async move {
+        cancel
+            .guard(
+                state
+                    .router
+                    .route_responses(Some(&headers), &tenant_meta, body, &model),
+            )
+            .await
+    }
 }
 
-async fn v1_interactions(
+fn v1_interactions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Extension(tenant_meta): Extension<middleware::TenantRequestMeta>,
     cancel: middleware::scheduler::PreemptionGuard,
     ValidatedJson(body): ValidatedJson<InteractionsRequest>,
-) -> Response {
+) -> impl Future<Output = Response> {
+    // A plain fn, not an async fn, as in generate.
     let model_id = body.model.clone().or_else(|| body.agent.clone());
-    cancel
-        .guard(state.router.route_interactions(
-            Some(&headers),
-            &tenant_meta,
-            body,
-            model_id.as_deref(),
-        ))
-        .await
+    async move {
+        cancel
+            .guard(state.router.route_interactions(
+                Some(&headers),
+                &tenant_meta,
+                body,
+                model_id.as_deref(),
+            ))
+            .await
+    }
 }
 
 async fn v1_decisions(
@@ -4294,6 +4311,70 @@ mod tests {
     use super::*;
     use crate::config::TenantApiKeyEntry;
 
+    /// The bytes of the future a handler returns, read from its type: axum
+    /// keeps that future in the box it makes of every call. A handler that
+    /// is a plain fn returning its async block holds its request there once;
+    /// an async fn holds the request argument and its binding.
+    fn future_size<F, A, B, C, D, E, R>(_: &F) -> usize
+    where
+        F: FnOnce(A, B, C, D, E) -> R,
+    {
+        size_of::<R>()
+    }
+
+    /// The chat handler puts its request in the request's one allocation
+    /// before it builds its future, so the future, which axum keeps in the
+    /// box it makes of every call, holds the pointer and not the request.
+    #[test]
+    fn the_chat_handler_future_is_smaller_than_one_request() {
+        let future = future_size(&v1_chat_completions);
+        let request = size_of::<ChatCompletionRequest>();
+        assert!(
+            future < request,
+            "the chat handler future takes {future} bytes, one request {request}"
+        );
+    }
+
+    #[test]
+    fn the_generate_handler_future_holds_its_request_once() {
+        let future = future_size(&generate);
+        let request = size_of::<GenerateRequest>();
+        assert!(
+            future < 2 * request,
+            "the generate handler future takes {future} bytes, one request {request}"
+        );
+    }
+
+    #[test]
+    fn the_completions_handler_future_holds_its_request_once() {
+        let future = future_size(&v1_completions);
+        let request = size_of::<CompletionRequest>();
+        assert!(
+            future < 2 * request,
+            "the completions handler future takes {future} bytes, one request {request}"
+        );
+    }
+
+    #[test]
+    fn the_responses_handler_future_holds_its_request_once() {
+        let future = future_size(&v1_responses);
+        let request = size_of::<ResponsesRequest>();
+        assert!(
+            future < 2 * request,
+            "the responses handler future takes {future} bytes, one request {request}"
+        );
+    }
+
+    #[test]
+    fn the_interactions_handler_future_holds_its_request_once() {
+        let future = future_size(&v1_interactions);
+        let request = size_of::<InteractionsRequest>();
+        assert!(
+            future < 2 * request,
+            "the interactions handler future takes {future} bytes, one request {request}"
+        );
+    }
+
     /// The gateway's start hands its metrics endpoint the Grand Central it
     /// started. A scrape of a gateway whose policy document names a shadow
     /// holds that binding's shadow series, at zero before any request.
@@ -6511,10 +6592,11 @@ mod tests {
         let addr = listeners.data.local_addr().expect("its address");
         // Nothing accepts: a connection past the queue waits on the kernel's
         // retries and is never queued. The bound is one connect's, not the
-        // loop's: a loaded host may drop the first packet of a connection it
-        // would queue, and the kernel sends it again after one second and
-        // after three. A slow host makes this test slow, not red.
-        let bound = Duration::from_secs(5);
+        // loop's, and outlasts four resends: a loaded host may drop the first
+        // packets of a connection it would queue, and the kernel sends a
+        // dropped one again after one second, then three, seven and fifteen.
+        // A slow host makes this test slow, not red.
+        let bound = Duration::from_secs(30);
         let wanted = allowed.min(256);
         let mut held = Vec::with_capacity(wanted);
         for nth in 1..=wanted {

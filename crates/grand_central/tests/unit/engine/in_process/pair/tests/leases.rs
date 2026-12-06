@@ -1429,14 +1429,14 @@ fn a_decode_asked_again_behind_a_document_that_kept_its_stages_tells_them_its_is
 #[test]
 fn a_pairs_older_send_is_counted_by_the_counts_in_force() {
     // The stock pair document whose sides count their sends. Under a
-    // later number its filters stand in another order: built new.
+    // later number its profiles write a report delay: a count built new.
     let counting = |number: u64| {
         let document = PolicySpec::pair_presets("least_load", "least_load");
         let mut document = document.expect("the pair presets");
         document.generation = number;
         if number > 3 {
             for profile in document.profiles.values_mut() {
-                profile.filter.reverse();
+                profile.sent_report_delay_ms = Some(60_000);
             }
         }
         AppliedSpec::validate(&document).expect("a valid document")
@@ -1982,4 +1982,25 @@ impl Picker for StopsAt {
     ) {
         Best.pick(facts, rows, kept, scores, band, out);
     }
+}
+
+/// The value a room holds ahead of its decision is no decision's: the
+/// check an answer's read makes in a debug build tells it from a shed a
+/// road wrote, the one that no stage named among them. A host's stage may
+/// bear the room's own word: its shed names the profile it ran under, and
+/// is told from the room's first value too.
+#[test]
+fn a_rooms_first_value_is_told_from_a_shed_a_road_wrote() {
+    use crate::engine::{decision::NO_STAGE, framework::UNWRITTEN};
+
+    assert!(!written(&undecided()));
+    assert!(!written(&unanswered().decision));
+    assert!(written(&shed(ShedReason::PolicyDeclined, NO_STAGE, 0, 0)));
+    let Decision::Shed(first) = undecided() else {
+        panic!("a room's first value is a shed");
+    };
+    assert_eq!(first.emptied_by, UNWRITTEN);
+    let mut by_a_stage = first;
+    by_a_stage.trace.profile = 0;
+    assert!(written(&Decision::Shed(by_a_stage)));
 }

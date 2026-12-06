@@ -2112,7 +2112,9 @@ impl ExecutionResult {
     /// ([`ProtoStream::report_through`]). A pair's decode stream tells the
     /// decode's end the same way: the handle is the decode's
     /// ([`WorkerSelection::decode_end`]). The pair's prefill tells its own end
-    /// through its load. The streams of a batch share
+    /// through its load, and its stream notes the pair's cached part for
+    /// the decode's end ([`ProtoStream::report_pair_through`]). The
+    /// streams of a batch share
     /// its one placement's end ([`SharedEnd`]): the first failure one of them
     /// meets stands, and the worker's 200 is told once every stream ended well.
     /// A batch of pairs shares it among its decode streams. An embedding is its
@@ -2124,7 +2126,9 @@ impl ExecutionResult {
     pub(crate) fn report_through(&mut self, end: RequestEnd) {
         match self {
             Self::Single { stream, .. } => stream.report_through(end),
-            Self::PrefillDecode { decode, .. } => decode.report_through(end),
+            Self::PrefillDecode {
+                prefill, decode, ..
+            } => ProtoStream::report_pair_through(prefill, decode, end),
             Self::Embedding { responses } => {
                 if !responses.is_empty() {
                     let prompts = responses.iter().map(ProtoEmbedComplete::prompt_tokens);
@@ -2146,8 +2150,11 @@ impl ExecutionResult {
                         Self::Single { stream, .. } => {
                             stream.put_report_layer(RequestEnd::default(), shares.pop());
                         }
-                        Self::PrefillDecode { decode, .. } => {
-                            decode.put_report_layer(RequestEnd::default(), shares.pop());
+                        Self::PrefillDecode {
+                            prefill, decode, ..
+                        } => {
+                            let (end, share) = (RequestEnd::default(), shares.pop());
+                            ProtoStream::put_pair_layers(prefill, decode, end, share);
                         }
                         // A batch holds the streams of its sub-requests
                         // alone. A result of another kind takes no share

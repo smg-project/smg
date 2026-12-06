@@ -149,8 +149,11 @@ impl Engine {
     /// ([`Self::lend_of`]): the labels' road asks it, and states that
     /// place for the decision it makes next ([`Self::lend_binding`]). A
     /// request no binding takes is lent the place that names none.
+    // In line in the labels' road, which is built once for each word of a
+    // step: as a call it cost a decision of that road 33 instructions,
+    // counted with Callgrind.
     #[cfg(feature = "in-process")]
-    #[inline]
+    #[inline(always)]
     pub(crate) fn labels_lent(&self, facts: &RequestFacts<'_>) -> (u64, Option<usize>) {
         let (entry, at) = self.lend_of(facts, facts.phase);
         (entry.map_or(0, |entry| entry.labels), at)

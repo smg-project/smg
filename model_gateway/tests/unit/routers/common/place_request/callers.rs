@@ -190,9 +190,9 @@ fn read_off(text: &str, highest: Class) -> Callers {
 
 /// Sets by hand the word [`Callers::read_spec`] stores under a spec whose
 /// admission states a limit of tokens, beside what `callers` read already.
-/// No spec that validates states such a limit in an admission that is on
-/// yet ([`AppliedSpec::limits_tokens`]), so the cases of what a route
-/// states under one set it here.
+/// A spec sets it by an admission that is on and states such a limit
+/// ([`AppliedSpec::limits_tokens`]); the cases of what a route states
+/// under one set it here.
 fn limiting(callers: &Callers) {
     callers.asked.fetch_or(Callers::SIZES, Ordering::Release);
 }

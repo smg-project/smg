@@ -54,6 +54,7 @@ use crate::{
         },
         elector::{Elector, TickOutcome, TERM_CEILING},
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome},
+        replication::Log,
     },
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
@@ -74,12 +75,15 @@ impl DecisionSlots {
 }
 
 pub(crate) mod admitted;
+#[path = "deciders/busy.rs"]
 mod busy;
 pub(crate) mod encode;
+#[path = "deciders/faults.rs"]
 mod faults;
 mod fence;
 mod gateway;
 mod leases;
+#[path = "deciders/measured.rs"]
 mod measured;
 mod named;
 mod pair;
@@ -88,6 +92,7 @@ mod reports;
 mod ring;
 mod sessions;
 mod trees;
+#[path = "deciders/watches.rs"]
 mod watches;
 
 /// How long a case waits for a decider before it fails.
@@ -178,14 +183,20 @@ pub(crate) fn holder(store: &Arc<MemoryStore>) -> Arc<Objects<Members>> {
     WorkerObjects::new(Arc::clone(store)).holder()
 }
 
-/// A store and its feed with the holder of its worker objects and a
-/// load channel nobody publishes on, as the service's shared state takes
-/// the four.
+/// A store, its log and that log's feed with the holder of its worker
+/// objects and a load channel nobody publishes on, as the service's shared
+/// state takes the five.
 pub(crate) fn followed(
-    (store, feed): (Arc<MemoryStore>, Feed),
-) -> (Arc<MemoryStore>, Feed, Arc<Objects<Members>>, LoadReceiver) {
+    (store, log, feed): (Arc<MemoryStore>, Arc<Log>, Feed),
+) -> (
+    Arc<MemoryStore>,
+    Arc<Log>,
+    Feed,
+    Arc<Objects<Members>>,
+    LoadReceiver,
+) {
     let objects = holder(&store);
-    (store, feed, objects, frame_loads::tests::silent())
+    (store, log, feed, objects, frame_loads::tests::silent())
 }
 
 /// The four of a run loop's side, as the service's shared state takes
@@ -276,8 +287,7 @@ pub(crate) fn holding_with(
 /// its first binding names, over the stages of `catalog`. The admission
 /// has the lines `lines`, the share `share` of their room, a wait of a
 /// second and eight tickets at most. It is validated for a host that
-/// states bands and holds requests: the standalone service's own catalog
-/// refuses an admission under `enforce`.
+/// states bands and holds requests.
 pub(crate) fn holding_at(
     share: f64,
     mut document: PolicySpec,
@@ -436,7 +446,7 @@ fn bed(
 /// deciders, as the case left it: the fleet is written behind what the
 /// case did there.
 fn bed_over(
-    (store, feed): (Arc<MemoryStore>, Feed),
+    (store, log, _): (Arc<MemoryStore>, Arc<Log>, Feed),
     spec: Option<AppliedSpec>,
     leads: bool,
     (deciders, depth): (usize, usize),
@@ -480,7 +490,7 @@ fn bed_over(
             "10.0.0.7:30100".to_owned(),
             &elector,
             stood,
-            Arc::clone(&feed.log),
+            log,
         ),
         clock,
         counts: Arc::default(),
@@ -584,7 +594,7 @@ fn phased(mut frame: proto::DecideRequest, phase: proto::Phase) -> proto::Decide
     frame
 }
 
-fn checked(frame: proto::DecideRequest) -> Checked {
+fn checked(frame: proto::DecideRequest) -> Box<Checked> {
     Checked::new(frame).expect("a frame the record holds")
 }
 
@@ -1420,6 +1430,15 @@ fn a_request_for_a_decider_whose_thread_ended_comes_back_as_gone() {
         .submit(job)
         .map(|(refused, job)| (refused, job.request.into_id()));
     assert_eq!(back, Some((Refused::Gone, vec![1])));
+}
+
+/// A job is a few words, within one cache line: its frame's record lies
+/// on the heap and goes by its pointer. A queue's slot then holds no
+/// frame, and a hand that takes the job copies none.
+#[test]
+fn a_job_holds_its_frame_by_one_pointer() {
+    let (job, frame) = (size_of::<Job>(), size_of::<Checked>());
+    assert!(job <= 64, "a job of {job} bytes beside a frame of {frame}");
 }
 
 #[tokio::test]

@@ -54,8 +54,8 @@ use std::ops::Range;
 
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed, reason_of,
-    run_profile, shed, AllVetoed, Buffers, ClassBits, Engine, PairPools, PairSide, PairTable, Plan,
-    Profile, Scratch, Set, ShedOver,
+    run_profile, shed, undecided, written, AllVetoed, Buffers, ClassBits, Engine, PairPools,
+    PairSide, PairTable, Plan, Profile, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 use crate::{
     engine::{
@@ -1356,12 +1356,27 @@ impl Engine {
         scratch: &mut Scratch,
         placed: &mut EncodePlaced,
     ) -> Decision {
-        self.decide_encode_pair_judged(
-            facts, pool, pools, encode, items, cx, decode_cx, encode_cx, None, scratch, placed,
-        )
+        let mut decision = undecided();
+        self.decide_encode_pair_into(
+            facts,
+            pool,
+            pools,
+            encode,
+            items,
+            cx,
+            decode_cx,
+            encode_cx,
+            None,
+            scratch,
+            placed,
+            &mut decision,
+        );
+        debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
+        decision
     }
 
-    /// [`Self::decide_encode_pair`] for a caller that judged a hard demand
+    /// [`Self::decide_encode_pair`] into a room its caller lends, for a
+    /// caller that judged a hard demand
     /// of the pair's two sides ahead of this call, each among its own
     /// places. `unmet` is the demand that left a side nobody, and that
     /// side, where one did: a request with items is shed under its stage
@@ -1377,11 +1392,17 @@ impl Engine {
     /// waits behind a gap of the pair's membership. A
     /// request with no item reads no encoder: its caller sheds it ahead of
     /// this call, and `unmet` is not read for it.
+    ///
+    /// The call writes `room` on every road, whatever it held, and the
+    /// caller reads the decision where it was written. The pair's decision
+    /// is made there ([`Self::decide_pair_into`]), and it stays there where
+    /// every item is placed. Answered as a value, the decision was copied
+    /// out of the pass and again into its caller's room.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the pair entry's inputs and the encode side's"
+        reason = "the pair entry's inputs, the encode side's and the decision's room"
     )]
-    pub(crate) fn decide_encode_pair_judged(
+    pub(crate) fn decide_encode_pair_into(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
@@ -1394,7 +1415,8 @@ impl Engine {
         unmet: Option<(UnmetDemand, PairSide)>,
         scratch: &mut Scratch,
         placed: &mut EncodePlaced,
-    ) -> Decision {
+        room: &mut Decision,
+    ) {
         placed.clear();
         // The word of the list a shed is made over is this decision's: one
         // an earlier decision left goes here ([`Scratch::shed_over`]).
@@ -1406,20 +1428,19 @@ impl Engine {
         // Its word of the pair is this decision's too: one an earlier
         // decision left goes here.
         side.pair_under = None;
-        let decision = self.encode_pair(
+        self.encode_pair(
             facts, pool, pools, encode, items, cx, decode_cx, encode_cx, unmet, scratch, &mut side,
-            placed,
+            placed, room,
         );
         scratch.encode = Some(side);
-        if decision.pick().is_none() {
+        if room.pick().is_none() {
             placed.clear();
         }
-        decision
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "the pair entry's inputs and the encode side's"
+        reason = "the pair entry's inputs, the encode side's and the decision's room"
     )]
     fn encode_pair(
         &self,
@@ -1435,7 +1456,8 @@ impl Engine {
         scratch: &mut Scratch,
         side: &mut EncodeScratch,
         placed: &mut EncodePlaced,
-    ) -> Decision {
+        room: &mut Decision,
+    ) {
         let unbound = Trace {
             seed: facts.seed,
             generation: pool.generation,
@@ -1468,10 +1490,12 @@ impl Engine {
                 Plan::Single | Plan::PdPair => None,
             });
         let Some((index, vetoed)) = epd else {
-            return turned_away(ShedReason::PolicyDeclined, BINDING, unbound);
+            *room = turned_away(ShedReason::PolicyDeclined, BINDING, unbound);
+            return;
         };
         let Some(profile) = self.profiles.get(usize::from(index)) else {
-            return turned_away(ShedReason::PolicyDeclined, BINDING, unbound);
+            *room = turned_away(ShedReason::PolicyDeclined, BINDING, unbound);
+            return;
         };
         // The encode profile is resolved: a shed of the encode side below
         // is made under it, and its trace says so. A column of the pair's
@@ -1496,26 +1520,30 @@ impl Engine {
                 || (reads_entries(encode_cx.demands)
                     && !column_fits(encode.demands, encode.encoders)))
         {
-            return declined(ENCODE_COLUMN);
+            *room = declined(ENCODE_COLUMN);
+            return;
         }
         // The pair's columns are refused here, as the pair entry refuses
         // them: before a stage of the encode side is asked.
         if !column_fits(pools.prefill_affinity, pools.prefills)
             || !column_fits(pools.decode_affinity, pools.decodes)
         {
-            return turned_away(ShedReason::PolicyDeclined, AFFINITY_COLUMN, unbound);
+            *room = turned_away(ShedReason::PolicyDeclined, AFFINITY_COLUMN, unbound);
+            return;
         }
         // A column on the request, or rows named on it, name neither pool.
         // The pair entry refuses them: here they are refused before a stage
         // of the encode side is asked.
         if carries_a_column(facts) {
-            return turned_away(ShedReason::PolicyDeclined, AFFINITY_COLUMN, unbound);
+            *room = turned_away(ShedReason::PolicyDeclined, AFFINITY_COLUMN, unbound);
+            return;
         }
         // This entry counts no number: one on its decode side is declined.
         // A request's call holds an encode request to the pair it names by
         // places.
         if decode_cx.target_worker.is_some() {
-            return turned_away(ShedReason::PolicyDeclined, TARGET_WORKER, unbound);
+            *room = turned_away(ShedReason::PolicyDeclined, TARGET_WORKER, unbound);
+            return;
         }
         debug_assert_indexed(encode.encoders);
         debug_assert_cells(encode.signal_cells, encode.encoders);
@@ -1527,7 +1555,8 @@ impl Engine {
         // opened over the rows of one decision. None is opened over the
         // encoders offered to a key, so no stage of such a profile is asked.
         if needs && self.marks[usize::from(index)].scoped() {
-            return declined(ENCODE_SCOPE);
+            *room = declined(ENCODE_SCOPE);
+            return;
         }
         let pixels = facts.media.holds_pixels();
         let images = items.holds_decode_to_images(pixels);
@@ -1537,9 +1566,10 @@ impl Engine {
         if !items.lays_a_pass(pixels) {
             // Decided under the constraints as handed: no side is held.
             side.pair_under = Some([false; 2]);
-            return self.decide_pair(facts, pool, pools, cx, decode_cx, scratch);
+            self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
+            return;
         }
-        let encode_facts = RequestFacts {
+        let mut encode_facts = RequestFacts {
             phase: Phase::Encode,
             affinity: encode.affinity,
             // The encoders' own cells: the request's would be read by
@@ -1615,7 +1645,8 @@ impl Engine {
                 // the gap of encoders that are not ready.
                 let veto = saturation(profile, &encode_facts, encode_cx, &encode, &wanted);
                 let Some(stage) = veto else {
-                    return gap(encode_gap(&encode, &wanted, any_member));
+                    *room = gap(encode_gap(&encode, &wanted, any_member));
+                    return;
                 };
                 // Encoders the overload veto left none of are a saturated
                 // fleet where the binding sheds a pool the veto empties, and
@@ -1626,7 +1657,8 @@ impl Engine {
                     // The pair is not decided, and the decision says so to
                     // its caller.
                     scratch.shed_over = Some(ShedOver::Encoders);
-                    return turned_away(ShedReason::Saturated, stage, bare);
+                    *room = turned_away(ShedReason::Saturated, stage, bare);
+                    return;
                 }
                 // Where it steers, the items go to those encoders: they are
                 // read once more with the veto lifted, and each key's run
@@ -1644,7 +1676,8 @@ impl Engine {
                     |row| open(&lifted, row),
                 );
                 if !opened {
-                    return gap(encode_gap(&encode, &wanted, any_member));
+                    *room = gap(encode_gap(&encode, &wanted, any_member));
+                    return;
                 }
                 // A key's run reads no place, as above.
                 steered = Constraints {
@@ -1664,10 +1697,12 @@ impl Engine {
             if let Some((demand, lacking)) = unmet {
                 if pools.prefills.is_empty() || pools.decodes.is_empty() {
                     let prefills = !pools.prefills.is_empty();
-                    return self.decide_over_an_empty_list(facts, pool, prefills, cx, scratch);
+                    *room = self.decide_over_an_empty_list(facts, pool, prefills, cx, scratch);
+                    return;
                 }
                 let stage = demand.stage();
-                return turned_away(ShedReason::NoEndpoints, stage, unbound).of_side(lacking);
+                *room = turned_away(ShedReason::NoEndpoints, stage, unbound).of_side(lacking);
+                return;
             }
         }
         // What the pass over the encoders found, read below. A request with
@@ -1720,10 +1755,12 @@ impl Engine {
             }
         }
         if needs && any_pair && !any_served {
-            return gap(EC_COMPATIBLE);
+            *room = gap(EC_COMPATIBLE);
+            return;
         }
         if items.decode_images && any_served && !any_vision {
-            return gap(DECODE_VISION);
+            *room = gap(DECODE_VISION);
+            return;
         }
         // No gap of the pairs' membership stands, and the encoders' places
         // hold the request off every encoder that takes it. The decision
@@ -1731,7 +1768,8 @@ impl Engine {
         // the pair held off below bears the same name, and says no word.
         if held_off {
             scratch.shed_over = Some(ShedOver::Encoders);
-            return gap(PLACES);
+            *room = gap(PLACES);
+            return;
         }
         let vision = items.decode_images || (items.references && pixels && any_vision);
         // The rows the pair is picked among. Both lists go to the pair's
@@ -1757,7 +1795,8 @@ impl Engine {
             let whole = pools.prefills.len();
             let admitted = admitted_places(&mut side.prefill_places, whole, cx.places, serves);
             let Some(places) = admitted else {
-                return gap(PLACES);
+                *room = gap(PLACES);
+                return;
             };
             prefill_held = Constraints {
                 places: Some(places),
@@ -1771,7 +1810,8 @@ impl Engine {
             let (whole, stated) = (pools.decodes.len(), decode_cx.places);
             let admitted = admitted_places(&mut side.decode_places, whole, stated, sees);
             let Some(places) = admitted else {
-                return gap(PLACES);
+                *room = gap(PLACES);
+                return;
             };
             decode_held = Constraints {
                 places: Some(places),
@@ -1784,15 +1824,16 @@ impl Engine {
         // the pair's side shadows ([`Scratch::beside_encode_pair`]). No
         // line below writes the scratch that decision leaves.
         side.pair_under = Some([!every_prefill, !every_decode]);
-        // The pair's pick is read where its decision stands, and that
-        // decision is returned: taking the pick out and putting it back
-        // copies it twice.
-        let pair = self.decide_pair(facts, pool, pools, cx, decode_cx, scratch);
-        let Decision::Pick(pick) = &pair else {
-            return pair;
+        // The pair's entry writes its decision into the caller's room, and
+        // the pick is read there. The room holds the pass's answer from
+        // here on, but for a key that is turned away below. Made in a room
+        // of this pass, the decision was copied out of it.
+        self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
+        let Decision::Pick(pick) = &*room else {
+            return;
         };
         if !needs {
-            return pair;
+            return;
         }
         // The alternates of a pair keep its prefill, so the first target's
         // class is every target's.
@@ -1881,6 +1922,15 @@ impl Engine {
             // run, by the first item.
             runs = side.among.len().clamp(1, keys.len());
         }
+        // One record states every key: the encode side's facts, read no
+        // more by the passes over the encoders, over the encoders offered.
+        // A key writes its own key and its seed there. Made anew for each
+        // key, the whole record was written once a key.
+        let every_key = &mut encode_facts;
+        every_key.affinity = offered_affinity;
+        every_key.signal_cells = offered_cells;
+        // One room for every key's decision: each key's run writes it whole.
+        let mut of_key = undecided();
         'runs: loop {
             // The run's keys, and the encoders they may take where the
             // request is spread: the light ones no earlier chunk took.
@@ -1948,25 +1998,38 @@ impl Engine {
                         encode_cx = &held;
                     }
                 }
-                let key_facts = RequestFacts {
-                    session_key: *key,
-                    seed: seeds.next_u64(),
-                    affinity: offered_affinity,
-                    signal_cells: offered_cells,
-                    ring,
-                    ring_positions,
-                    ..encode_facts
+                // A key placed on the lent ring states its place there, which
+                // stands for its own run alone: its record is its own.
+                let ringed;
+                let key_facts = match ring {
+                    Some(_) => {
+                        ringed = RequestFacts {
+                            session_key: *key,
+                            seed: seeds.next_u64(),
+                            ring,
+                            ring_positions,
+                            ..*every_key
+                        };
+                        &ringed
+                    }
+                    None => {
+                        every_key.session_key = *key;
+                        every_key.seed = seeds.next_u64();
+                        &*every_key
+                    }
                 };
-                let of_key = run_profile(
+                run_profile(
                     profile,
                     index,
-                    &key_facts,
+                    key_facts,
                     pool,
                     Set::side(offered_rows, None, None),
                     encode_cx,
                     &mut side.run,
+                    &mut of_key,
                 );
-                // A key's pick is read where its decision stands.
+                // A key's pick is read where its decision stands: its run
+                // wrote it there.
                 let target = match &of_key {
                     Decision::Pick(of_key) => of_key.targets.first(),
                     Decision::Shed(_) | Decision::Queue(_) => None,
@@ -1989,10 +2052,11 @@ impl Engine {
                     // ([`Self::decide_pair`]). An item's queue names no pair
                     // to wait on, so its claims are taken back as at a shed.
                     self.withdraw(facts, pick);
-                    return match of_key {
+                    *room = match of_key {
                         Decision::Pick(_) => gap(ENCODERS),
                         answered => answered,
                     };
+                    return;
                 };
                 placed.encoders.push(Target {
                     position: offered.origin(target.position),
@@ -2008,7 +2072,6 @@ impl Engine {
             let taken = placed.encoders.last().map(|encoder| encoder.position);
             side.among.retain(|&at| Some(offered.origin(at)) != taken);
         }
-        pair
     }
 
     /// Takes back the claims a pair's pick made for the request's key, each

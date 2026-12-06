@@ -35,9 +35,9 @@ pub(crate) mod view;
 pub(crate) mod warm_up;
 
 pub use decision::{
-    refuses_under, Decision, DecodePlacing, LiftedVeto, Overlap, OverlapSource, Pair, PairSide,
-    Pick, PlacedBy, Queue, ShadowKind, Shed, ShedReason, Survivors, Target, Targets, Trace,
-    ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT, BINDING, MAX_TARGETS, PROFILE_OVERRIDE,
+    refuses_under, Decision, DecodePlacing, LiftedVeto, LimitAmount, Overlap, OverlapSource, Pair,
+    PairSide, Pick, PlacedBy, Queue, ShadowKind, Shed, ShedReason, Survivors, Target, Targets,
+    Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT, BINDING, MAX_TARGETS, PROFILE_OVERRIDE,
     TARGET_WORKER, TRACE_TOP,
 };
 pub use decision_engine::{
@@ -68,7 +68,7 @@ pub use in_process::encode::EncodeLists;
 #[cfg(feature = "in-process")]
 pub use in_process::lent_trees::{EngineCaches, LentTree, LentTrees, TreeHost, TreeWord};
 #[cfg(feature = "in-process")]
-pub use in_process::lists::{LentList, ListCell, ModelLists, PublishedList};
+pub use in_process::lists::{wire_number, LentList, ListCell, ModelLists, PublishedList};
 #[cfg(feature = "in-process")]
 pub use in_process::membership::Members;
 #[cfg(feature = "in-process")]

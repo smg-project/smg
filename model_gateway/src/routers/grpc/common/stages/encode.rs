@@ -423,8 +423,7 @@ fn build_plan(
     let encode_assignments = workers
         .encode_assignments()
         .filter(|assignments| !assignments.is_empty())
-        .ok_or_else(|| anyhow!("Encode planning requires EPD worker selection"))?
-        .to_vec();
+        .ok_or_else(|| anyhow!("Encode planning requires EPD worker selection"))?;
 
     if encode_assignments.len() != items.len() {
         return Err(anyhow!(
@@ -734,7 +733,7 @@ impl PreparedInputPlan {
         let mut encoders: Vec<Arc<dyn Worker>> = Vec::with_capacity(assignments.len());
         let mut encoder_receive_endpoints = Vec::with_capacity(assignments.len());
         for assignment in assignments {
-            if !seen_urls.insert(assignment.worker.url().to_owned()) {
+            if !seen_urls.insert(assignment.worker.url()) {
                 continue;
             }
             let e = assignment

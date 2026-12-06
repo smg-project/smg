@@ -239,6 +239,31 @@ async fn a_slow_but_moving_body_is_served() {
     assert_eq!(&body[..], b"xxxx");
 }
 
+/// A body read in many waits boxes one stall timer: the timer of its first
+/// wait is held through each frame and set again at the next wait, to a full
+/// stall timeout from the start of that wait.
+#[tokio::test(start_paused = true)]
+async fn a_body_read_in_many_waits_holds_one_stall_timer() {
+    let mut body = TimedBody::new(
+        trickle(4, Duration::from_secs(3)),
+        timeouts(5, 60),
+        Arc::new(AtomicU8::new(0)),
+    );
+    let mut frames = 0;
+    while let Some(frame) =
+        std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut body), cx)).await
+    {
+        assert!(frame.is_ok(), "a moving body reads each frame");
+        frames += 1;
+        let Some(timer) = body.stall_timer.as_ref() else {
+            panic!("the stall timer of a body that waited is held past its frame");
+        };
+        // The wait of this frame began 3 s ago, and its timer runs 5 s from then.
+        assert_eq!(timer.deadline(), Instant::now() + Duration::from_secs(2));
+    }
+    assert_eq!(frames, 4);
+}
+
 /// With the stall watchdog off (0), only the request timeout bounds the
 /// read.
 #[tokio::test(start_paused = true)]

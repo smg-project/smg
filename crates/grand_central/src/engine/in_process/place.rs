@@ -132,13 +132,15 @@ use super::{
 };
 use crate::{
     document::{
-        routing_key::{issued_under, KeptName, SourceRead},
-        spec::{AppliedSpec, DecodePick},
+        spec::{
+            routing_key::{issued_under, KeptName, SourceRead},
+            AppliedSpec, DecodePick,
+        },
         DerivedKey, DerivedKeys, KeySource, KeySources,
     },
     engine::{
         decision::{
-            Decision, PairSide, Pick, ShedReason, Target, ADMISSION, ADMISSION_CLOSED,
+            Decision, LimitAmount, PairSide, Pick, ShedReason, Target, ADMISSION, ADMISSION_CLOSED,
             ADMISSION_LIMIT, ADMITS, BINDING, BUDGET, ENCODE_ITEMS, MAX_TARGETS, PROFILE_OVERRIDE,
             TARGET_WORKER,
         },
@@ -740,6 +742,12 @@ pub struct PlaceRequest<'a> {
     /// the ticket, not the wait it was issued
     /// ([`RequestHold::stated`](super::request_hold::RequestHold::stated)).
     pub ticket: Option<Ticket>,
+    /// The cell the host lends for the amount that a limit's refusal of
+    /// the request's placing call names ([`Self::refusal_amount`]). The
+    /// call writes there at such a refusal alone, so a request that no
+    /// limit refuses pays nothing for it. `None`, as a request is made:
+    /// the call then writes the amount nowhere, and the host reads none.
+    pub refusal_amount_kept: Option<&'a Cell<Option<LimitAmount>>>,
 }
 
 impl<'a> PlaceRequest<'a> {
@@ -778,7 +786,27 @@ impl<'a> PlaceRequest<'a> {
             admits: None,
             admits_kept: None,
             ticket: None,
+            refusal_amount_kept: None,
         }
+    }
+
+    /// The amount that the refusal of this request's placing call names,
+    /// read in the cell the host lent ([`Self::refusal_amount_kept`]): the
+    /// first with no room. `None` where no limit refused the call, and
+    /// where the host lent no cell.
+    ///
+    /// A caller reads it beside the call's typed refusal, where that says
+    /// a limit's ([`Unplaced::refusal`], [`Refusal::Limit`]): the refusal
+    /// has no field for it. The order is the one a limit tests its
+    /// amounts in ([`LimitAmount`]), over every limit that refused.
+    ///
+    /// The call writes the cell at a limit's refusal alone, and nothing
+    /// clears it: a cell lent to a later call keeps the amount until a
+    /// limit refuses again. `None` too for a refusal that a controller
+    /// made: the protocol's message has no field for the amount.
+    #[must_use]
+    pub fn refusal_amount(&self) -> Option<LimitAmount> {
+        self.refusal_amount_kept.and_then(Cell::get)
     }
 
     /// The phase the request is decided at: a pair is asked at its
@@ -1298,11 +1326,162 @@ impl<'r, 'a> Made<'r, 'a> {
     /// facts made, with no request made for the lookup. A match reads no
     /// key and nothing a key changes, so the facts are stated ahead of the
     /// request's keys too ([`Self::sources_by_request`]).
+    ///
+    /// Under a document a binding of which matches by a request's
+    /// estimated uncached tokens the facts state what that estimate reads
+    /// too, the call's one ([`Self::estimated`]): the making states the
+    /// same numbers.
     fn matched(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
-        RequestFacts {
+        let mut facts = RequestFacts {
             headers: self.shown_unkeyed(spec),
             ..matched_of(self.request)
+        };
+        if spec.engine().matches_by_estimate() {
+            self.estimated(spec, &mut facts);
         }
+        facts
+    }
+
+    /// The call's one value of the prompt's block hashes, out of its cell:
+    /// the call's own cell where the maker stands in a placing call, else
+    /// this maker's. The cell's first reader makes the value of the
+    /// request's prompt, and every later one borrows it: by the block size
+    /// of the model the request's list registered under, and with no block
+    /// hashed where the lookup alone reads the list
+    /// ([`Self::leaves_hashes`]) or the request's caller's ring places it
+    /// (`placed`, [`Self::keyed_by_no_block`]).
+    ///
+    /// The request's making ([`RequestMaker::make`]) and the estimate
+    /// stated ahead of it ([`Self::estimated`]) both read the cell here,
+    /// so the value's maker stands once in the program: the making's cell
+    /// holds the code it held.
+    #[inline(always)]
+    fn hashes_of_call(&self, spec: &AppliedSpec, placed: bool) -> &PromptHashes {
+        let cell = self.of_call.map_or(&self.hashes, |call| &call.hashes);
+        cell.get_or_init(|| {
+            let request = self.request;
+            // By the id the list's workers registered under, as their table
+            // finds its index: a request may name the model by another.
+            let listed = match &request.lists {
+                WorkerLists::None => None,
+                WorkerLists::Single(list) => list.workers.first(),
+                WorkerLists::Pair(lists) => lists.prefill.workers.first(),
+                WorkerLists::Encode(lists) => lists.pair.prefill.workers.first(),
+            };
+            let model = listed.map_or(request.model, |worker| worker.model_id());
+            let size = self.engine.affinity.block_size(model);
+            let prompt = request.prompt;
+            // A list the lookup alone reads is hashed where it is read, and no
+            // stage reads the list of a request its caller's ring places.
+            if self.leaves_hashes(spec) || self.keyed_by_no_block(placed) {
+                PromptHashes::unhashed(spec, size, prompt.tokens, prompt.text, prompt.seeds)
+            } else {
+                PromptHashes::under_document(spec, size, prompt.tokens, prompt.text, prompt.seeds)
+            }
+        })
+    }
+
+    /// States in `facts`, the facts stated with no request made
+    /// ([`Self::matched`]), what the request's estimated uncached tokens
+    /// read under `spec`, a document a binding of which matches by them
+    /// ([`RequestFacts::uncached_tokens`]): the leading blocks of the
+    /// prompt that a worker of the request's list holds, the call's one
+    /// count ([`Self::held_blocks`]), and the size those blocks were
+    /// counted with. Where no making hashed the prompt yet it is hashed
+    /// here, into the call's one value and as its making hashes it: whole,
+    /// since the estimate itself reads the list under such a document, and
+    /// placed on no ring. The making behind this borrows the value and the
+    /// count kept with it.
+    ///
+    /// A request over a pair's lists, or over none, is estimated whole
+    /// with no block hashed: no list is asked for it, and the facts stay
+    /// as they are. So do those of a call that states no prompt, whose
+    /// estimate is zero.
+    ///
+    /// Out of line and cold: a request under any other document runs none
+    /// of it.
+    #[cold]
+    #[inline(never)]
+    fn estimated(&self, spec: &AppliedSpec, facts: &mut RequestFacts<'_>) {
+        let prompt = self.request.prompt;
+        let single = matches!(self.request.lists, WorkerLists::Single(_));
+        if single && (prompt.tokens.is_some() || prompt.text.is_some()) {
+            let hashes = self.hashes_of_call(spec, false);
+            facts.block_size = hashes.block_size();
+            facts.held_blocks = self.held_blocks(spec, hashes);
+        }
+    }
+
+    /// The leading blocks of the request's prompt that a worker of its
+    /// list holds by the model's index of cache events
+    /// ([`super::overlap::deepest_held`]): what the estimate of the
+    /// request's uncached tokens takes off its prompt's size
+    /// ([`RequestFacts::uncached_tokens`]). None where the index names no
+    /// worker for the request, and for a request over a pair's lists or
+    /// over none: such a request is estimated whole.
+    ///
+    /// One estimate a call. The first count taken is kept with the call's
+    /// value of the prompt's hashes (`hashes`), and every later statement
+    /// of the request reads that number: the facts stated with no request
+    /// made, the making, and a later ask of the call. A match that found
+    /// its binding by the number finds it again.
+    ///
+    /// A request that hands back a ticket of its own is asked no list: it
+    /// states the count its ticket keeps ([`Self::held_blocks_of_ticket`]),
+    /// the one its first call took and zero where that call took none,
+    /// whatever the index learned while the ticket waited. So the ask at a
+    /// ticket's turn finds the binding whose admission issued the ticket.
+    /// The count is of blocks, read by the size this call counts its own
+    /// with: the first call's size, but where the model's workers taught
+    /// its host another between the two.
+    ///
+    /// The lookup is dated here, on the engine's clock: the list's table
+    /// stands by that instant, as it does by a decision's.
+    ///
+    /// Out of line and cold: a request under a document no binding of
+    /// which matches by the estimate runs none of it.
+    #[cold]
+    #[inline(never)]
+    fn held_blocks(&self, spec: &AppliedSpec, hashes: &PromptHashes) -> u16 {
+        if let Some(taken) = hashes.held_blocks() {
+            return taken;
+        }
+        if let Some(kept) = self.held_blocks_of_ticket() {
+            hashes.keep_held_blocks(kept);
+            return kept;
+        }
+        let members = match &self.request.lists {
+            WorkerLists::Single(lent) => self.engine.members_under(spec, *lent),
+            _ => None,
+        };
+        let held = members.map_or(0, |members| {
+            let clock = self.engine.clock();
+            let mut facts = matched_of(self.request);
+            hashes.write_to(&mut facts);
+            facts.now_micros = clock.micros(Instant::now());
+            super::overlap::deepest_held(
+                &self.engine.affinity,
+                members.affinity(),
+                spec,
+                members.workers(),
+                members.records(spec, clock).ids(),
+                &facts,
+            )
+        });
+        hashes.keep_held_blocks(held);
+        held
+    }
+
+    /// The count that the request's ticket keeps of the call that took it
+    /// ([`Tickets::held_blocks`](super::tickets::Tickets::held_blocks)):
+    /// none for a request that hands no ticket back, and where the file
+    /// of tickets holds no ticket of the request's own under that number.
+    /// A placing call's request is its host's own, as its word of the
+    /// hold says ([`Asker::own`](super::hold::Asker::own)).
+    fn held_blocks_of_ticket(&self) -> Option<u16> {
+        let ticket = self.request.ticket?;
+        let (own, model) = (GatewayId::LOCAL, self.request.model);
+        self.engine.tickets.held_blocks(ticket.id, own, model)
     }
 
     /// The headers of `spec`'s view that the request carries, each read
@@ -1393,6 +1572,22 @@ impl<'r, 'a> Made<'r, 'a> {
         sources.derive_keys_from(session, headers, place)
     }
 
+    /// The profile the request is placed by on a lent ring where no one
+    /// binding answers for its model and the model's bindings read the
+    /// ring by two rules: that of the binding that takes the request,
+    /// found by what a match reads of it ([`Self::matched`]), as its key's
+    /// sources are found ([`Self::sources_by_request`]). The engine says
+    /// where that is, on the miss of the model's lookup
+    /// ([`Engine::ring_profiles_by`](crate::engine::Engine::ring_profiles_by)).
+    ///
+    /// Cold and out of line: a request of any other document runs none of
+    /// it, and its making holds none of these facts in its own frame.
+    #[cold]
+    #[inline(never)]
+    fn ring_by_request(&self, spec: &AppliedSpec, phase: Phase) -> Option<usize> {
+        spec.engine().asked_ring_of(&self.matched(spec), phase)
+    }
+
     /// The request's keys, the ring its decision is lent and where the
     /// request stands on it, by the word of the profile that decides the
     /// request. A stage that places a routing value by its own text
@@ -1411,7 +1606,12 @@ impl<'r, 'a> Made<'r, 'a> {
     /// fact of the request the word is the model's first profile that reads
     /// a ring ([`Engine::ring_profiles`](crate::engine::Engine::ring_profiles)):
     /// a request another profile decides is stated the same places, and
-    /// reads them by the same word or none of them. The lender is asked
+    /// reads them by the same word or none of them. Where two bindings of
+    /// such a model read the ring by two rules, the word is the request's
+    /// own binding's, found by what a match reads of the request
+    /// ([`Self::ring_by_request`]): the request is stated the
+    /// places of the profile that decides it.
+    /// The lender is asked
     /// at the first making
     /// of one ask of the call, and a later making of that ask borrows
     /// what it answered. A call that asks again makes its request anew,
@@ -1423,15 +1623,19 @@ impl<'r, 'a> Made<'r, 'a> {
     /// such a pair are derived here, once, as every other request's are,
     /// and the lender is asked with them for each word a side reads
     /// ([`Self::words_apart`]).
-    fn stated<'w>(&'w self, spec: &'w AppliedSpec) -> Stated<'a, 'w> {
+    ///
+    /// `ring` is the ring the request lends. A request that lends none
+    /// states no place where it is made ([`RequestMaker::make`]), and asks
+    /// nothing here.
+    fn stated<'w>(&'w self, spec: &'w AppliedSpec, ring: &'a dyn LentRing) -> Stated<'a, 'w> {
         let request = self.request;
         let (model, phase) = (request.model, request.phase());
-        let Some(ring) = request.ring else {
-            return (self.keys(spec, |_, _| None), None, &[], None);
-        };
-        // The two questions are asked of one lookup of the binding.
+        // The two questions are asked of one lookup of the binding. Under
+        // a document of two rules for one model that lookup's miss asks
+        // the request's own binding.
         let engine = spec.engine();
-        let profiles = engine.ring_profiles(model, phase);
+        let asked = move || self.ring_by_request(spec, phase);
+        let profiles = engine.ring_profiles_by(model, phase, asked);
         if engine.key_place_of(profiles) {
             return self.stated_key::<false>(spec, ring);
         }
@@ -1718,7 +1922,8 @@ const HEADS_INLINE: usize = 8;
 #[derive(Default)]
 struct Places {
     inline: [u64; HEADS_INLINE],
-    /// How many places `inline` holds, while `spilled` holds none.
+    /// How many places `inline` holds. `spilled` holds none before they
+    /// are eight: it takes those eight with each place behind them.
     len: usize,
     spilled: Vec<u64>,
     /// The lender places no head: this list states no place, and a
@@ -1746,12 +1951,16 @@ impl Places {
     ) -> Self {
         let mut places = Self::default();
         match key_at {
-            Some(answer) => places.state(answer),
+            Some(answer) => places.state(answer, 1),
             None => {
+                // A prompt has a head at each boundary it reaches, and one
+                // head where it reaches none: a prompt of more than one
+                // head has no more heads than the rule holds boundaries.
+                let most = rule.boundaries.len();
                 rule.heads(tokens, text, |head| {
                     // A lender that places no head is asked nothing more.
                     if !places.unplaced {
-                        places.state(ring.head_position(head));
+                        places.state(ring.head_position(head), most);
                     }
                 });
                 places.turn();
@@ -1760,21 +1969,41 @@ impl Places {
         places
     }
 
-    /// The lender's answer for one head, behind those stated so far.
-    fn state(&mut self, answer: Option<u64>) {
+    /// The lender's answer for one head, behind those stated so far, of a
+    /// list that holds `most` places at the most once it holds a second.
+    ///
+    /// Built into its caller, where a place the list holds itself is one
+    /// test and one write: `len` alone says the list holds it there.
+    #[inline(always)]
+    fn state(&mut self, answer: Option<u64>, most: usize) {
         let Some(place) = answer else {
             self.unplaced = true;
             return;
         };
-        if self.spilled.is_empty() && self.len < HEADS_INLINE {
+        if self.len < HEADS_INLINE {
             self.inline[self.len] = place;
             self.len += 1;
             return;
         }
         if self.spilled.is_empty() {
-            self.spilled.extend_from_slice(&self.inline);
+            self.leave(most);
         }
         self.spilled.push(place);
+    }
+
+    /// The list leaves for the heap with the eight places it holds itself:
+    /// once, at the size of the `most` places it can come to hold. One
+    /// that left at the size of those eight would grow again at each
+    /// doubling: three times more for a prompt of 64 heads.
+    ///
+    /// Out of line and cold: a prompt of eight heads and fewer runs none of
+    /// it.
+    #[cold]
+    #[inline(never)]
+    fn leave(&mut self, most: usize) {
+        debug_assert!(most > HEADS_INLINE, "a ninth place of {most}");
+        self.spilled.reserve_exact(most);
+        self.spilled.extend_from_slice(&self.inline);
     }
 
     /// The list turned round: its heads were stated the shallowest first.
@@ -1811,7 +2040,9 @@ impl Places {
 /// facts to the same binding ([`Made::found_alike`]). A draw ahead of a
 /// making reads these alone, under a view that shows no header
 /// ([`drawn_ahead`]), and so does a pick ahead of one
-/// ([`picked_by_request`]).
+/// ([`picked_by_request`]). Neither stands under a document a binding of
+/// which matches by a request's estimated uncached tokens: that fact is
+/// stated of a hashed prompt, beside these ([`Made::estimated`]).
 #[inline]
 fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
     let prompt = request.prompt;
@@ -1938,16 +2169,15 @@ fn placed_owing<'a, const RULE: bool>(
     Ok(placement)
 }
 
-impl RequestMaker for Made<'_, '_> {
-    fn model(&self) -> &str {
-        self.request.model
-    }
-
-    fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w> {
+impl<'a> Made<'_, 'a> {
+    /// [`RequestMaker::make`] behind what the request states of a lent
+    /// ring (`stated`): the request's facts and its constraints. In line
+    /// in its two callers: the making of a request that lends no ring, and
+    /// of one that lends a ring.
+    #[inline(always)]
+    fn request_of<'w>(&'w self, spec: &'w AppliedSpec, stated: Stated<'a, 'w>) -> Request<'w> {
         let request = self.request;
-        // The request's place is taken at the first making: a later one
-        // asks the ring nothing, and nothing is hashed again.
-        let (keys, ring, places, decode_places) = self.stated(spec);
+        let (keys, ring, places, decode_places) = stated;
         let session_key = keys.session.map_or(Identity::NONE, |derived| derived.key);
         self.key.set(session_key.plain);
         // The headers the document's view shows a stage, each named by its
@@ -2038,30 +2268,17 @@ impl RequestMaker for Made<'_, '_> {
                 && !places.is_empty()
                 && decode_places.is_none_or(|places| !places.is_empty());
             // Under the decision's own document, as the keys are.
-            let cell = self.of_call.map_or(&self.hashes, |call| &call.hashes);
-            let hashes = cell.get_or_init(|| {
-                // By the id the list's workers registered under, as their
-                // table finds its index: a request may name the model by
-                // another.
-                let listed = match &request.lists {
-                    WorkerLists::None => None,
-                    WorkerLists::Single(list) => list.workers.first(),
-                    WorkerLists::Pair(lists) => lists.prefill.workers.first(),
-                    WorkerLists::Encode(lists) => lists.pair.prefill.workers.first(),
-                };
-                let model = listed.map_or(request.model, |worker| worker.model_id());
-                let size = self.engine.affinity.block_size(model);
-                let seeds = request.prompt.seeds;
-                // A list the lookup alone reads is hashed where it is read,
-                // and no stage reads the list of a request its caller's
-                // ring places.
-                if self.leaves_hashes(spec) || self.keyed_by_no_block(placed) {
-                    PromptHashes::unhashed(spec, size, tokens, text, seeds)
-                } else {
-                    PromptHashes::under_document(spec, size, tokens, text, seeds)
-                }
-            });
+            let hashes = self.hashes_of_call(spec, placed);
             hashes.write_to(&mut facts);
+            // Under a document a binding of which matches by a request's
+            // estimated uncached tokens, what a worker holds of the hashes
+            // just written is stated beside them, out of line: the call's
+            // one count, taken here where no statement of the request took
+            // it yet. A request hashed under any other document pays this
+            // one test of the engine's word.
+            if spec.engine().matches_by_estimate() {
+                facts.held_blocks = self.held_blocks(spec, hashes);
+            }
         }
         // The document's word, like the keys: read from the generation
         // that decides. A request over one list, or over none, states no
@@ -2103,6 +2320,23 @@ impl RequestMaker for Made<'_, '_> {
                 target_worker: self.named_decode,
                 ..Constraints::default()
             },
+        }
+    }
+}
+
+impl RequestMaker for Made<'_, '_> {
+    fn model(&self) -> &str {
+        self.request.model
+    }
+
+    fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w> {
+        // The request's place is taken at the first making: a later one
+        // asks the ring nothing, and nothing is hashed again. A request
+        // that lends no ring states no place, and it is made apart from
+        // one that lends a ring: no statement of a ring meets its making.
+        match self.request.ring {
+            None => self.request_of(spec, (self.keys(spec, |_, _| None), None, &[], None)),
+            Some(ring) => self.request_of(spec, self.stated(spec, ring)),
         }
     }
 
@@ -2303,6 +2537,28 @@ impl Made<'_, '_> {
     /// turn ([`PlaceRequest::ticket`]).
     pub(super) fn ticket(&self) -> Option<Ticket> {
         self.request.ticket
+    }
+
+    /// Whether the call's first ask was its request's first: the request
+    /// states neither a ticket ([`PlaceRequest::ticket`]) nor an ask made
+    /// again ([`PlaceRequest::asked_again`]). Either says that another
+    /// call asked the request first, under a document that this call
+    /// cannot name.
+    pub(super) fn arrived(&self) -> bool {
+        self.request.ticket.is_none() && !self.request.asked_again
+    }
+
+    /// Writes `amount` in the cell that the call's request lends, as the
+    /// amount that a limit's refusal of it names
+    /// ([`PlaceRequest::refusal_amount_kept`]). The limits' step says it where
+    /// it refuses a made request
+    /// ([`admitted::charge`](super::admitted::charge)). A request that the
+    /// step refuses ahead of a making takes the amount from the step's
+    /// shed ([`names_amount`]).
+    pub(super) fn refused_for(&self, amount: Option<LimitAmount>) {
+        if let Some(kept) = self.request.refusal_amount_kept {
+            kept.set(amount);
+        }
     }
 
     /// Whether the call sends to the worker at `place` of `list`, one
@@ -3314,7 +3570,8 @@ const ASKS: usize = 3;
 /// the word is clear there.
 ///
 /// A charged pick that kept nobody sets it too ([`behind_pick`],
-/// [`charged_then`]): the decision behind that pick charges nothing more
+/// [`charged_then`]), and so does one that the pass could not note
+/// ([`unnoted`]): the decision behind that pick charges nothing more
 /// ([`first_ask`]). So that decision is not read as its call's first, and
 /// it names four targets where a first ask may be named fewer
 /// ([`Made::reads_first_target_alone`]).
@@ -3502,10 +3759,11 @@ pub(super) struct Call {
 /// states no ticket. A ticket handed back is the hold's to take at its
 /// turn, so its request is asked as every ticket's is.
 ///
-/// Nor is the decision behind a charged pick that kept nobody, whose road
-/// set the call's word ([`behind_pick`], [`charged_then`]): its request
-/// was charged ahead of that pick, at a place whose admission states no
-/// line to judge it against.
+/// Nor is the decision behind a charged pick that kept nobody, or that
+/// the pass could not note, whose road set the call's word
+/// ([`behind_pick`], [`charged_then`], [`unnoted`]): its request was
+/// charged ahead of that pick, at a place whose admission states no line
+/// to judge it against.
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
     let again = |call: &Call| call.spent.get() & ASKED_AGAIN != 0;
     let stated = |request: &PlaceRequest<'_>| request.asked_again && request.ticket.is_none();
@@ -3791,9 +4049,11 @@ fn owing_ahead<'a>(
 /// No charge stands ahead of this decision, as one stands behind a pick
 /// ([`charged_ahead`]). The document's counts of sends take a lease's
 /// dispatch, and under a lease's event no place is charged ahead of its
-/// pick
-/// ([`InForce::picks_charged`](super::document::InForce::picks_charged)):
-/// the decision charges its own request.
+/// pick here
+/// ([`InForce::picks_charged`](super::document::InForce::picks_charged)).
+/// A charged place's pick stands inside a decision's pass there
+/// ([`InForce::notes_charged`](super::document::InForce::notes_charged)),
+/// and this decision asks its pass no pick: it charges its own request.
 ///
 /// Out of line, behind [`owing_ahead`].
 #[inline(never)]
@@ -4034,6 +4294,11 @@ fn behind_pick<'a>(
 /// whole decision charges nothing more. Or it carries a ticket, or no
 /// call made it: nothing was charged.
 ///
+/// Under a document that takes a word on a lease and keeps no sample
+/// ([`InForce::notes_charged`](super::document::InForce::notes_charged))
+/// the pass asks it too, and answers the pick as it answers a pick of no
+/// limit there: its place, or the pick noted with its lease.
+///
 /// Out of line and cold: a request of any other place runs none of it.
 #[cold]
 #[inline(never)]
@@ -4054,10 +4319,12 @@ pub(super) fn charged_made(
 
 /// [`charged_made`] at a labelled place under a limit: the charge, and
 /// then the pick among the workers that carry the binding's labels, by
-/// the labelled pick's own body ([`single::labelled`](super::single::labelled)).
+/// the labelled pick's own body
+/// ([`single::labelled_charged`](super::single::labelled_charged)).
 /// The decision's pass asks it behind a labelled pick that named nobody,
 /// under a document that names such a place, and the list's word of such
-/// a place says whether this is one.
+/// a place says whether this is one. The word is read once: the pick
+/// takes it from here.
 ///
 /// `None` charges nothing where the word names no such place, and for a
 /// request that states a wire a worker of the list is not dialed on: the
@@ -4076,10 +4343,9 @@ pub(super) fn labelled_made(
     if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
         return None;
     }
-    let model = made.request.model;
-    members.labelled_charged(&engine.document.spec, model)?;
+    let word = members.labelled_charged(&engine.document.spec, made.request.model)?;
     charged_then(engine, made, whole, || {
-        super::single::labelled::<true>(engine, model, plain, members)
+        super::single::labelled_charged(engine, word, members)
     })
 }
 
@@ -4110,6 +4376,24 @@ fn charged_then(
         call.spent.set(call.spent.get() | ASKED_AGAIN);
     }
     pick.map(Some)
+}
+
+/// A charged pick that the pass could not note ([`Loaded::placed_or`]):
+/// the list holds no worker at the place picked, and the request is made.
+/// It was charged ahead of the pick ([`charged_made`]), so its call is
+/// marked as one that asked again ([`ASKED_AGAIN`]), as behind a charged
+/// pick that kept nobody: the whole decision charges nothing more. The
+/// list's word says whether the place is a charged one, and a pick of any
+/// other place marks nothing.
+///
+/// Out of line and cold: a pick that is noted runs none of it.
+#[cold]
+#[inline(never)]
+pub(super) fn unnoted(engine: Loaded<'_, '_>, made: &Made<'_, '_>, members: &super::PoolMembers) {
+    let word = members.alone(&engine.document.spec, made.request.model);
+    if let (Some((_, AloneAsks::Charged)), Some(call)) = (word, made.of_call) {
+        call.spent.set(call.spent.get() | ASKED_AGAIN);
+    }
 }
 
 /// What [`charged_ahead`] answers of a call's plain request.
@@ -4170,6 +4454,7 @@ fn charged_ahead(
             let refused = super::admitted::charge(engine, &facts, size, FIRST, None, None, now);
             if let Some(refused) = refused {
                 // The limit's shed, as a whole decision answers it.
+                names_amount(request, &refused);
                 return Ok(picked(&refused).map(|_| Charged::Nobody));
             }
         }
@@ -4177,6 +4462,17 @@ fn charged_ahead(
         Ok(Ok(pick.map_or(Charged::Nobody, Charged::Picked)))
     });
     charged.map_err(Unplaced::Refused)?
+}
+
+/// Writes in the cell that `request` lends the amount that `refused`
+/// names, a limit's shed ([`PlaceRequest::refusal_amount_kept`]): the word of a
+/// request that the limits' step refused ahead of a making. No made
+/// request stood there for the step to write the amount by
+/// ([`Made::refused_for`]), and the shed it answered carries it.
+fn names_amount(request: &PlaceRequest<'_>, refused: &Decision) {
+    if let (Some(kept), Decision::Shed(shed)) = (request.refusal_amount_kept, refused) {
+        kept.set(shed.amount);
+    }
 }
 
 /// The charge of a call's plain request at a place whose draw is charged,
@@ -4231,6 +4527,7 @@ fn charge_ahead_of_draw(
         let refused = super::admitted::charge(engine, facts, size, FIRST, None, None, now);
         if let Some(refused) = refused {
             // The limit's shed, as a whole decision answers it.
+            names_amount(request, &refused);
             if let Err(shed) = picked(&refused) {
                 return ChargedDraw::Refused((Err(shed), profile, now));
             }

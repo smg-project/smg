@@ -43,7 +43,7 @@ use smg_worker::{
 use tracing::warn;
 
 #[cfg(feature = "in-process")]
-use super::found::pairing_descriptor;
+use super::found::left_to_object;
 #[cfg(feature = "in-process")]
 use super::members::{EncodeColumns, Members, MembersRing, Stated};
 #[cfg(feature = "in-process")]
@@ -150,6 +150,20 @@ pub(crate) enum HeldRows {
     /// registration's number that another worker of the list is read by
     /// too.
     NoNumber,
+}
+
+/// What a lent list's worker says of its row ([`Objects::row_lent`]).
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowLent {
+    /// The list lends no worker under the id.
+    Absent,
+    /// Another object stands for the row by now, or none: the row was
+    /// written again behind the list, and is no more the row the list's
+    /// pair classes were derived from.
+    Moved,
+    /// The revision of the row the lent object was built from.
+    At(u64),
 }
 
 /// What stands, by each of its keys.
@@ -975,6 +989,32 @@ impl<G: Generation> Objects<G> {
             .get(id)
             .filter(|laid| Arc::ptr_eq(&laid.object, object))
             .map(|laid| laid.remainder.standing)
+    }
+
+    /// What the worker `list` lends under the row id `id` says of its row
+    /// ([`RowLent`]): what a pair's lease keeps of its prefill's row, read
+    /// of the object a decision's own generation lends. `place` is where
+    /// the caller holds that worker to stand in the list. The list's facts
+    /// are asked the id at that place, and walked only where the place
+    /// states none or another worker's. Then comes one read of the entry
+    /// under its read lock.
+    #[cfg(feature = "controller")]
+    pub(crate) fn row_lent(&self, list: LentList<'_>, id: WorkerId, place: Option<u32>) -> RowLent {
+        let facts = list.facts.unwrap_or_default();
+        let lent = |fact: &FixedFacts| fact.id == Some(id);
+        let stated = place.map(|place| place as usize);
+        let stated = stated.filter(|&place| facts.get(place).is_some_and(lent));
+        let place = stated.or_else(|| facts.iter().position(lent));
+        let Some(worker) = place.and_then(|place| list.workers.get(place)) else {
+            return RowLent::Absent;
+        };
+        let held = self.held.read();
+        match held.objects.get(&id) {
+            Some((_, laid)) if Arc::ptr_eq(&laid.object, worker) => {
+                RowLent::At(laid.remainder.standing.revision)
+            }
+            _ => RowLent::Moved,
+        }
     }
 
     /// The row the holder holds this very `object` for, found by the
@@ -2048,15 +2088,22 @@ impl Objects<Members> {
     /// ([`PairClasses::derive`]), over one member for each lent worker,
     /// made of what the worker's row states: its wires, its engine kind and
     /// its pairing descriptor. A row that states no descriptor is read by
-    /// what its worker object offers a partner ([`pairing_descriptor`]):
-    /// the object was built of the row, so those are the pairing facts of
-    /// the row's labels and engine kind, as a gateway reads them of its
-    /// own worker. A controller's door lays no descriptor in a row, so its
-    /// workers pair by their labels. A lent worker whose row's object was
-    /// replaced or ended before a set is derived pairs with nobody in that
-    /// set: class `0`. A set that stands is not derived again for a worker
-    /// that goes later. The generation is the registry's old one by then,
-    /// and its classes stand as its lists do.
+    /// what its worker object offers a partner
+    /// ([`pairing_descriptor`](super::pairing_descriptor)): the object was
+    /// built of the row, so those are the pairing facts of the row's labels
+    /// and engine kind, as a gateway reads them of its own worker. A
+    /// descriptor a row states is read whole, with one exception. The
+    /// prepared-input contract is read of the worker object alone: where
+    /// the object states none the worker has none, whatever its row's
+    /// descriptor states. So a descriptor can neither hide, replace nor
+    /// outlive the contract its worker states. A controller's door lays
+    /// no descriptor in a row, so its workers pair by their labels.
+    ///
+    /// A lent worker whose row's object was replaced or ended before a set
+    /// is derived pairs with nobody in that set: class `0`. A set that
+    /// stands is not derived again for a worker that goes later. The
+    /// generation is the registry's old one by then, and its classes stand
+    /// as its lists do.
     ///
     /// The rule is handed a row's engine kind as the worker crate reads
     /// the name, and as the row wrote it where that crate does not know
@@ -2088,14 +2135,15 @@ impl Objects<Members> {
     /// object stands, no member is made and the rule does not run, and
     /// every worker of both lists takes class `0`.
     fn derive_pairs(&self, generation: &Members, mode: Pairing) -> PartnerClasses {
-        /// A row as the rule reads it: by the descriptor it states, else by
-        /// `own`, what its worker object offers a partner, and by its engine
-        /// kind as [`runtime`] hands it.
+        /// A row as the rule reads it: by `own`, what the rule reads of the
+        /// row's worker object in place of the descriptor the row states,
+        /// else by that descriptor, and by its engine kind as [`runtime`]
+        /// hands it.
         fn member<'a>(
             row: &'a Arc<RowRemainder>,
             own: Option<&'a PairingDescriptor>,
         ) -> Member<'a> {
-            let descriptor = row.pairing.as_deref().or(own);
+            let descriptor = own.or(row.pairing.as_deref());
             Member::new(
                 row.standing.row,
                 row.wire_modes,
@@ -2114,18 +2162,17 @@ impl Objects<Members> {
                 Default::default(),
             );
         }
-        // What each lent worker offers by itself, where its row states no
-        // descriptor. The object was built of the row, so these are the
-        // row's labels and engine kind under the worker's own rule.
+        // What the rule reads of each lent worker where a pairing fact is
+        // its object's to state: every fact of a row that states no
+        // descriptor, and the prepared-input contract of every row. The
+        // object was built of the row, so these are the row's labels and
+        // engine kind under the worker's own rule.
         let own = [0, 1].map(|side| {
-            let offered = |(worker, row): (&Arc<dyn Worker>, &Option<Arc<RowRemainder>>)| {
-                let silent = row.as_ref().is_some_and(|row| row.pairing.is_none());
-                silent
-                    .then(|| pairing_descriptor(worker.as_ref()))
-                    .flatten()
+            let read = |(worker, row): (&Arc<dyn Worker>, &Option<Arc<RowRemainder>>)| {
+                left_to_object(row.as_ref()?.pairing.as_deref(), worker.as_ref())
             };
             let side = lists[side].workers.iter().zip(&stated[side]);
-            side.map(offered).collect::<Vec<_>>()
+            side.map(read).collect::<Vec<_>>()
         });
         let members = [0, 1].map(|side| {
             let rows = stated[side].iter().zip(&own[side]);

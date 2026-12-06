@@ -112,7 +112,7 @@ use kv_index::{
 use parking_lot::RwLock;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use smg_grand_central::engine::CacheIndex;
+use smg_grand_central::engine::{CacheIndex, TEXT_BYTES_PER_TOKEN};
 use smg_worker::{
     health::liveness,
     identity::{basic::Worker, endpoint::Endpoint},
@@ -127,7 +127,6 @@ use super::{
         self, CandidateInputs, OptimisticAccounting, Pick, RequestInputs, WorkerSelectionPolicy,
     },
     normalize_model_key,
-    prefix_hash::CHARS_PER_TOKEN,
     utils::PeriodicTask,
     CacheAwareConfig, CacheNamespace, LeastLoadPolicy, LoadBalancingPolicy, NamedList,
     SelectWorkerInfo, WorkerRole,
@@ -188,21 +187,22 @@ const POOL_TABLES_KEPT: usize = 8;
 const MIN_ABSOLUTE_MARGIN: f64 = 4.0;
 
 /// What a decision's prefix lengths count: the token tree and the event
-/// index count tokens, the string tree characters. The spill gate prices a
-/// held prefix in tokens.
+/// index count tokens, while the string tree sizes matches in UTF-8 bytes so
+/// multi-byte scripts (such as CJK) align with [`TEXT_BYTES_PER_TOKEN`]. The
+/// spill gate prices a held prefix in tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrefixUnit {
     Tokens,
-    Chars,
+    Bytes,
 }
 
 impl PrefixUnit {
-    /// `units` of this kind in tokens: characters at [`CHARS_PER_TOKEN`] a
-    /// token, as the prefix-hash policy hashes untokenized text.
+    /// `units` of this kind in tokens: UTF-8 bytes at [`TEXT_BYTES_PER_TOKEN`]
+    /// a token, matching `smg_grand_central`'s untokenized text sizing.
     fn tokens(self, units: f64) -> f64 {
         match self {
             Self::Tokens => units,
-            Self::Chars => units / CHARS_PER_TOKEN as f64,
+            Self::Bytes => units / f64::from(TEXT_BYTES_PER_TOKEN),
         }
     }
 }
@@ -3501,10 +3501,26 @@ impl CacheAwarePolicy {
         let path_hash =
             (self.mesh_attached() && !keyed.is_empty()).then(|| kv_index::hash_node_path(keyed));
 
+        // Unpartitioned keys strip leading marker delimiters; size the exact
+        // text slice the tree matched against.
+        let body = if marker_len == 0 { keyed } else { text };
+        let input_bytes = body.len();
+        let mut matched_bytes_out = 0usize;
         let mut selected_idx: Option<usize> = None;
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
-            let matched = result.matched_char_count.saturating_sub(marker_len);
-            let input = result.input_char_count.saturating_sub(marker_len);
+            let matched_chars = result.matched_char_count.saturating_sub(marker_len);
+            // Fast paths avoid scanning `body` on misses, full hits, and pure-ASCII inputs.
+            let matched = if matched_chars == 0 {
+                0
+            } else if result.matched_char_count == result.input_char_count {
+                input_bytes
+            } else if result.input_char_count.saturating_sub(marker_len) == input_bytes {
+                matched_chars
+            } else {
+                body.chars().take(matched_chars).map(char::len_utf8).sum()
+            };
+            matched_bytes_out = matched;
+            let input = input_bytes;
             let match_rate = if input == 0 {
                 0.0
             } else {
@@ -3518,7 +3534,7 @@ impl CacheAwarePolicy {
                     &result.matched_tenants,
                     matched,
                     &request,
-                    PrefixUnit::Chars,
+                    PrefixUnit::Bytes,
                     info,
                 )
             } else {
@@ -3527,7 +3543,7 @@ impl CacheAwarePolicy {
                     healthy_indices,
                     &[],
                     &request,
-                    PrefixUnit::Chars,
+                    PrefixUnit::Bytes,
                     avg_load,
                     info,
                 )
@@ -3538,8 +3554,8 @@ impl CacheAwarePolicy {
         self.log_tree_decision(
             selected_idx.map(|idx| workers[idx].url()),
             healthy_indices.first().map(|&idx| workers[idx].url()),
-            result.matched_char_count.saturating_sub(marker_len),
-            result.input_char_count.saturating_sub(marker_len),
+            matched_bytes_out,
+            input_bytes,
             &result.matched_tenants,
             model_id,
         );

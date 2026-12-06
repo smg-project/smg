@@ -8,11 +8,10 @@
 //!
 //! **What a guard lends.** A guard lends its engine one view of the
 //! decision it holds, with each word and with a pair's decode call
-//! ([`HeldDecision`]): the pick, the lease as issued, the target its host
-//! took and that target's place in the pick. An engine with a file of its
-//! leases finds its record by the lease's id and reads nothing else. An
-//! engine with none needs no table to find one: every fact a stage is told
-//! of a request is in the view.
+//! ([`HeldDecision`]). An engine with a file of its leases finds its
+//! record by the lease's id and reads nothing else. An engine with none
+//! needs no table to find one: every fact a stage is told of a request is
+//! in the view.
 //!
 //! **What an engine holds to**, whatever it decides over:
 //!
@@ -51,9 +50,9 @@ use crate::{
 };
 
 /// A request its host makes under the document a decision is made under.
-/// What the host reads of the applied document to state the request, the
-/// sources of its routing key for one ([`AppliedSpec::key_sources_for`]),
-/// is then of the same generation as the engine that decides.
+/// What the host reads of the applied document to state the request is then
+/// of the same generation as the engine that decides. The sources of its
+/// routing key are one such read ([`AppliedSpec::key_sources_for`]).
 ///
 /// Under a document that matches by a fact of the request, a maker asks
 /// [`AppliedSpec::key_sources_of`] with the request's facts. For a model
@@ -74,7 +73,7 @@ pub trait RequestMaker {
     fn model(&self) -> &str;
 
     /// The request, made under the document its decision is made under. An
-    /// engine that keeps a seat makes it inside its hold of the seat: a
+    /// engine that keeps a seat makes it inside its hold of the seat. A
     /// maker that waits holds up the seat's other requests, and one that
     /// asks the engine again can wait on the seat it holds.
     fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w>;
@@ -83,31 +82,31 @@ pub trait RequestMaker {
     /// the request stands on it, by the word of that profile alone: the
     /// profile `shadow` of the document. `None` from a maker that does not
     /// say, where the request is lent no ring and where it has no place
-    /// on it: the shadow profile then reads the request as
+    /// on it. The shadow profile then reads the request as
     /// [`RequestMaker::make`] made it.
     ///
     /// An engine that runs a shadow asks this inside the shadow's own
-    /// run, behind the live decision of that ask, and only where the
+    /// run, behind the live decision of that ask. It asks only where the
     /// shadow profile reads a ring, the profile that decides the request
     /// reads none and a worker stands to be placed. Under a pair's binding
     /// it asks this for a side's shadow profile, inside that side's run,
     /// where neither side's profile reads a ring and the shadow's filters
-    /// kept a worker: one decision may ask a maker for its two sides' shadow
-    /// profiles, which may read the ring by two words (a key's text and
-    /// heads, or the heads of two rules): a maker answers each by the
+    /// kept a worker. One decision may ask a maker for its two sides'
+    /// shadow profiles. They may read the ring by two words: a key's text
+    /// and heads, or the heads of two rules. A maker answers each by the
     /// profile it names, and what it keeps of one answer is no answer for
-    /// the other. A panic here is the shadow's fault, and the time it
-    /// takes is the shadow's: spent, like the rest of a shadow's run,
-    /// ahead of a later ask of the same call.
+    /// the other. A panic here is the shadow's fault, and the time it takes
+    /// is the shadow's. It is spent, like the rest of a shadow's run, ahead
+    /// of a later ask of the same call.
     ///
     /// There, for a side's shadow profile one of whose filters declares
     /// the ring need ([`Needs::ring`](crate::document::spec::Needs::ring)),
-    /// it asks this ahead of the shadow's filters, which read the answer:
-    /// it asks whether or not they keep a worker, and once a decision.
+    /// it asks this ahead of the shadow's filters, which read the answer.
+    /// It asks whether or not they keep a worker, and once a decision.
     /// Beside a pair the pair's default made, the decode's shadow makes no
-    /// run of its own and follows the default's step: the engine asks
-    /// this for such a profile there, and the filters that step asks read
-    /// the answer.
+    /// run of its own and follows the default's step. The engine asks this
+    /// for such a profile there, and the filters that step asks read the
+    /// answer.
     fn shadow_ring<'w>(
         &'w self,
         spec: &'w AppliedSpec,
@@ -123,7 +122,7 @@ pub trait RequestMaker {
     /// An engine that decides over its host's lists asks this ahead of
     /// [`RequestMaker::make`], at its entry that issues a pick's lease. A
     /// place one pick of a picker decides reads no fact of a request, so a
-    /// plain request of such a place is decided with none made: its routing
+    /// plain request of such a place is decided with none made. Its routing
     /// key is not derived and no seed is drawn for it. The answer is cheap:
     /// it reads the document nowhere. That engine's entry that issues no
     /// lease never asks: it makes every request.
@@ -133,9 +132,7 @@ pub trait RequestMaker {
     /// plain: that pick reads no constraint. A maker that states places
     /// answers `None` here. A retry is not plain either, by its number
     /// ([`RequestFacts::attempt`](super::view::RequestFacts::attempt)) or
-    /// by a worker it names as tried: a pick that takes turns takes the
-    /// list's turn there, and a retry takes none. A maker answers `None`
-    /// for one.
+    /// by a worker it names as tried. A maker answers `None` for one.
     fn plain(&self) -> Option<Plain> {
         None
     }
@@ -147,23 +144,22 @@ pub trait RequestMaker {
     ///
     /// An engine that decides over its host's lists asks this ahead of
     /// [`RequestMaker::make`], with the document, for a plain single
-    /// request of a place whose sessions rule's assignment decides a
-    /// request with no key by one pick, and of a place one pick decides
-    /// under a rule that places no request without a key. It asks it of a
-    /// place whose one scorer is the hash ring keyed by a key's own text
-    /// too ([`RequestMaker::states_client_key`]), and nowhere else. A request
-    /// that states no key is then decided by that pick where the pick
-    /// finds its worker, with none made, as a plain request of a place one
-    /// pick of a picker decides is: a pick that finds none leaves the
-    /// request to its whole decision, which makes it. One that states a
-    /// key, and one whose maker does not say, is made and decided as
-    /// before.
+    /// request of three kinds of place, and nowhere else. The first is a
+    /// place whose sessions rule's assignment decides a request with no key
+    /// by one pick. The second is a place one pick decides under a rule
+    /// that places no request without a key. The third is a place whose one
+    /// scorer is the hash ring keyed by a key's own text
+    /// ([`RequestMaker::states_client_key`]). A request that states no key
+    /// is then decided by that pick where the pick finds its worker, with
+    /// none made. A pick that finds none leaves the request to its whole
+    /// decision, which makes it. One that states a key, and one whose maker
+    /// does not say, is left to its whole decision too.
     ///
     /// The answer is the making's own. A maker that reads the key of the
     /// document's sources answers by the rule that derives it
-    /// ([`KeySources::derive`](crate::document::KeySources::derive)): a
-    /// request answered `false` here and made with a key would have
-    /// stepped past its pin.
+    /// ([`KeySources::derive`](crate::document::KeySources::derive)). A
+    /// request answered `false` here and made with a key would have stepped
+    /// past its pin.
     fn states_session_key(&self, spec: &AppliedSpec) -> bool {
         let _ = spec;
         true
@@ -177,20 +173,21 @@ pub trait RequestMaker {
     /// one.
     ///
     /// An engine that decides over its host's lists asks this ahead of
-    /// [`RequestMaker::make`], with the document, for a plain single
-    /// request of a place whose one scorer is the hash ring keyed by a
-    /// key's own text, behind a [`RequestMaker::states_session_key`] that
-    /// said the request states none, and nowhere else. The ring ranks no
-    /// row for a request that states neither, and its picker draws such a
-    /// request a worker among the ones the filters keep. So that request
-    /// is decided by one pick where the pick finds its worker, with none
-    /// made. One that states either value, and one whose maker does not
-    /// say, is made and placed by the ring as before.
+    /// [`RequestMaker::make`], with the document. It asks for a plain
+    /// single request of a place whose one scorer is the hash ring keyed by
+    /// a key's own text. It asks behind a
+    /// [`RequestMaker::states_session_key`] that said the request states
+    /// none, and nowhere else. The ring ranks no row for a request that
+    /// states neither, and its picker draws such a request a worker among
+    /// the ones the filters keep. So that request is decided by one pick
+    /// where the pick finds its worker, with none made. One that states
+    /// either value, and one whose maker does not say, is made and placed
+    /// by the ring.
     ///
     /// The answer is the making's own. A maker that reads the value of the
     /// document's sources answers by the rule that derives it
-    /// ([`KeySources::derive_client`](crate::document::KeySources::derive_client)):
-    /// a request answered `false` here and made with a client's key would
+    /// ([`KeySources::derive_client`](crate::document::KeySources::derive_client)).
+    /// A request answered `false` here and made with a client's key would
     /// have left the worker the ring places it on.
     fn states_client_key(&self, spec: &AppliedSpec) -> bool {
         let _ = spec;
@@ -199,9 +196,9 @@ pub trait RequestMaker {
 
     /// The length of the request's text in characters, as the request made
     /// would state it
-    /// ([`RequestFacts::prompt_chars`](super::view::RequestFacts::prompt_chars)):
-    /// zero for a request of token ids or of no text, and from a maker
-    /// that does not say.
+    /// ([`RequestFacts::prompt_chars`](super::view::RequestFacts::prompt_chars)).
+    /// Zero for a request of token ids or of no text, and from a maker that
+    /// does not say.
     ///
     /// An engine that decides over its host's lists asks this where it
     /// issues the lease of a plain request's pick, which states the
@@ -214,10 +211,10 @@ pub trait RequestMaker {
 
     /// The length of the request's text in bytes, as the request made
     /// would state it
-    /// ([`RequestFacts::prompt_bytes`](super::view::RequestFacts::prompt_bytes)):
-    /// zero for a request of token ids or of no text, and from a maker
-    /// that does not say. Asked where [`RequestMaker::prompt_chars`] is,
-    /// for the same lease. It costs no pass over the text.
+    /// ([`RequestFacts::prompt_bytes`](super::view::RequestFacts::prompt_bytes)).
+    /// Zero for a request of token ids or of no text, and from a maker that
+    /// does not say. Asked where [`RequestMaker::prompt_chars`] is, for the
+    /// same lease. It costs no pass over the text.
     fn prompt_bytes(&self) -> u32 {
         0
     }
@@ -226,12 +223,12 @@ pub trait RequestMaker {
     /// ([`Request::id`]): empty for a request that states none.
     ///
     /// An engine that decides over its host's lists asks this under a
-    /// document that keeps a sample of its decisions (`explain.sample`),
-    /// for a plain request one pick decided, and under no other document.
-    /// A kept decision is found by its request's id. A request that states
-    /// none is found by the id its host states for it
-    /// ([`Self::explain_id`]), and is not counted and not kept where it
-    /// has neither.
+    /// document that keeps a sample of its decisions (`explain.sample`). It
+    /// asks for a plain request one pick decided, and under no other
+    /// document. A kept decision is found by its request's id. A request
+    /// that states none is found by the id its host states for it
+    /// ([`Self::explain_id`]), and is not counted and not kept where it has
+    /// neither.
     ///
     /// The trait's answer makes the request to read its id. A maker that
     /// holds the id answers with no making, as the call that places a
@@ -246,10 +243,10 @@ pub trait RequestMaker {
     /// request's own.
     ///
     /// It is no id of the request made. An id of the request made is a
-    /// source of its routing value and stands on its lease, so a host's
-    /// name stated there would key a request that states no id. Asked
-    /// under a document that keeps a sample, of a request that states no
-    /// id of its own, and nowhere else.
+    /// source of its routing value and stands on its lease. So a host's
+    /// name stated there would key a request that states no id. Asked under
+    /// a document that keeps a sample, of a request that states no id of
+    /// its own, and nowhere else.
     fn explain_id(&self) -> &[u8] {
         &[]
     }
@@ -262,8 +259,8 @@ pub trait RequestMaker {
     ///
     /// An engine that decides over its host's lists asks this for a
     /// document with a stage that reads the count
-    /// ([`Needs::session_in_flight`](crate::document::spec::Needs::session_in_flight)),
-    /// and reads each worker's count under the name it gives
+    /// ([`Needs::session_in_flight`](crate::document::spec::Needs::session_in_flight)).
+    /// It reads each worker's count under the name the answer gives
     /// ([`SessionCountedUnder::name`]). It asks under no other document.
     fn session_counted_under(&self) -> SessionCountedUnder {
         SessionCountedUnder::KeyText
@@ -279,11 +276,11 @@ pub trait RequestMaker {
     /// ([`Needs::signal_cells`](crate::document::spec::Needs::signal_cells)),
     /// whose values the same reports state. Where it hands none, a decision
     /// reads the newest snapshot the engine's own task keeps at hand
-    /// ([`InProcess::run`](super::in_process::InProcess::run));
-    /// under no snapshot a record carries no report and a signal reads no
-    /// value. A host whose document holds a stage that keeps load reports
+    /// ([`InProcess::run`](super::in_process::InProcess::run)). Under no
+    /// snapshot a record carries no report and a signal reads no value. A
+    /// host whose document holds a stage that keeps load reports
     /// ([`Lifecycle::keeps_loads`](crate::stages::Lifecycle::keeps_loads))
-    /// hands none: the task tells such a stage a report ahead of the
+    /// hands none. The task tells such a stage a report ahead of the
     /// snapshot it keeps, and a snapshot handed here is outside that order.
     #[cfg(feature = "in-process")]
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
@@ -292,23 +289,23 @@ pub trait RequestMaker {
 
     /// The entry of the request's prompt in the host's token tree of sent
     /// prefixes ([`CacheIndexes::token_tree`]), as its host names it
-    /// ([`TokenKey`]): `None` from a host that names the prompt no entry,
-    /// and from a maker that does not say. A host that holds no token id
-    /// of the prompt can still name one, by ids of its own making
-    /// ([`TokenKey::tokens`]). `page` is the tree's page in ids, which
-    /// the marker of a cache partition fills whole.
+    /// ([`TokenKey`]). `None` from a host that names the prompt no entry,
+    /// and from a maker that does not say. A host that holds no token id of
+    /// the prompt can still name one, by ids of its own making
+    /// ([`TokenKey::tokens`]). `page` is the tree's page in ids, which the
+    /// marker of a cache partition fills whole.
     ///
     /// Under a hash index it is the request's entry in the placement map
     /// the host lends ([`CacheIndexes::placement_map`]), asked for at a
-    /// page of one token: the marker is then the partition's two ids.
+    /// page of one token. The marker is then the partition's two ids.
     ///
     /// Asked at most once a decision, and only where the host lends the
-    /// request's place such a tree or map: never by a place one pick
-    /// decides, and never by an engine that reads its own rows. A pair's
-    /// decision asks once for its two sides, by the page of the first
-    /// side whose list holds a tree, the prefills' ahead of the decodes':
-    /// the other side walks its tree by the same entry where its page is
-    /// the same.
+    /// request's place such a tree or map. It is never asked by a place one
+    /// pick decides, and never by an engine that reads its own rows. A
+    /// pair's decision asks once for its two sides, by the page of the
+    /// first side whose list holds a tree, the prefills' ahead of the
+    /// decodes'. The other side walks its tree by the same entry where its
+    /// page is the same.
     ///
     /// [`CacheIndexes::token_tree`]: crate::engine::CacheIndexes::token_tree
     /// [`CacheIndexes::placement_map`]: crate::engine::CacheIndexes::placement_map
@@ -320,9 +317,9 @@ pub trait RequestMaker {
 
     /// The entry of the request's prompt in the host's string tree of sent
     /// prefixes ([`CacheIndexes::string_tree`]), as its host names it
-    /// ([`TextKey`]): `None` from a host that holds the prompt's token ids,
-    /// whose request is decided by them, from one that holds no text of it,
-    /// and from a maker that does not say.
+    /// ([`TextKey`]). `None` from a host that holds the prompt's token ids,
+    /// whose request is decided by them, and from one that holds no text of
+    /// it. `None` from a maker that does not say.
     ///
     /// Asked at most once a decision, of a request hashed by its text, and
     /// only where the host lends the request's place such a tree. A host
@@ -336,12 +333,12 @@ pub trait RequestMaker {
     }
 
     /// Whether the request's caller sends it to `target`, a target of the
-    /// decision's pick. A decision that stores where its prompt went, in
-    /// the host's token tree or placement map ([`Self::token_key`]), in
-    /// its string tree ([`Self::text_key`]) or in the engine's record of
-    /// sent prefixes, asks it of the pick's targets, best first,
-    /// and stores the prompt for the first one answered `true`: for none
-    /// where each is answered `false`, so neither names a worker the
+    /// decision's pick. A decision that stores where its prompt went asks
+    /// it of the pick's targets, best first. It stores in the host's token
+    /// tree or placement map ([`Self::token_key`]), in its string tree
+    /// ([`Self::text_key`]) or in the engine's record of sent prefixes. It
+    /// stores the prompt for the first target answered `true`, and for none
+    /// where each is answered `false`. So no store names a worker the
     /// request was not sent to. A pair's decode decided again asks it of
     /// each target, and its maker answers for the target's decode alone:
     /// the prefill a target names was sent already.
@@ -364,8 +361,8 @@ pub trait RequestMaker {
     /// its encoders' list, one an encode request's decision placed an item
     /// on. A caller that cannot send to such an encoder sends the request
     /// to no target of that pick. So a decision that stores where its
-    /// prompt went asks it of the placed encoders first, a place once, and
-    /// stores the prompt for no target where one is answered `false`: it
+    /// prompt went asks it of the placed encoders first, a place once. It
+    /// stores the prompt for no target where one is answered `false`, and
     /// asks of no encoder behind that answer.
     ///
     /// It is asked where [`Self::sends_to`] is, ahead of that question:
@@ -439,16 +436,16 @@ impl RequestMaker for Request<'_> {
 /// which reads no fact of a request still needs of it.
 ///
 /// A request is plain where it is a first attempt that asks nothing beyond
-/// a worker of its list: it states no attempt past its first
-/// ([`RequestFacts::attempt`](super::view::RequestFacts::attempt)), names
-/// no worker tried or just missed, states no subset hint, no hard demand,
-/// no later decode and no places of its list, lifts no veto, and no
-/// standing veto of its host masks a row. A retry is not plain by either
-/// of its signs, its number or a worker it names as tried: a pick that
+/// a worker of its list. It states no attempt past its first
+/// ([`RequestFacts::attempt`](super::view::RequestFacts::attempt)) and
+/// names no worker tried or just missed. It states no subset hint, no hard
+/// demand, no later decode and no places of its list. It lifts no veto, and
+/// no standing veto of its host masks a row. A retry is not plain by either
+/// of its signs, its number or a worker it names as tried. A pick that
 /// takes turns gives a retry no turn of its list.
 ///
 /// A lease issued for a plain request that was never made states no
-/// session: a place one pick decides has no sessions rule, or its request
+/// session. A place one pick decides has no sessions rule, or its request
 /// states no key of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -469,11 +466,11 @@ pub struct Plain {
 
 impl Plain {
     /// A plain request's phase, its wires and its prompt's size in tokens. It
-    /// takes every field whose silence would change an answer with no word, as
-    /// a size left out would be told to the stages as zero, and a later field
-    /// with a true neutral value joins by assignment. It checks nothing. Code
-    /// outside this crate starts here: the record gains fields, so no literal
-    /// of it builds there.
+    /// takes every field whose silence would change an answer with no word:
+    /// a size left out would be told to the stages as zero. A later field
+    /// with a true neutral value joins by assignment. It checks nothing.
+    /// Code outside this crate starts here: the record gains fields, so no
+    /// literal of it builds there.
     #[inline]
     #[must_use]
     pub const fn of(phase: Phase, wires: WireModes, prompt_tokens: u32) -> Self {
@@ -491,7 +488,7 @@ impl Plain {
 /// The naming is the host's, as it is for a prompt's hashes
 /// ([`HashSeeds`]). A host that partitions its workers' caches hands the
 /// prompt's ids behind a marker of the partition, so two partitions part
-/// within the marker, and says how long the marker is. The engine keeps two
+/// within the marker. It says how long the marker is. The engine keeps two
 /// partitions apart exactly as well as these ids do.
 ///
 /// Under a hash index it is the prompt's entry in the placement map the
@@ -511,13 +508,8 @@ pub struct TokenKey<'a> {
     /// The ids the tree is matched and written by, or the placement map
     /// read and written by: the prompt's token ids, behind the partition's
     /// marker where the request has one. A host that holds no token id of
-    /// the prompt can name it by ids of its own making, and says how many
-    /// tokens a page of them stands for ([`Self::page_tokens`]). The
-    /// crate's controller writes each block's hash as one page, behind one
-    /// page of the partition's seed that it states as the marker, and
-    /// states the block's size as the unit. A match then holds the whole
-    /// blocks two prompts share from their start, and no block more. It
-    /// names a request hashed by its text the same way, a page a window.
+    /// the prompt can name it by ids of its own making. It says how many
+    /// tokens a page of them stands for ([`Self::page_tokens`]).
     pub tokens: Cow<'a, [u32]>,
     /// How many of the leading ids are the marker and no part of the
     /// prompt: a match's length has them taken off. Zero with no partition.
@@ -526,10 +518,10 @@ pub struct TokenKey<'a> {
     /// whose ids are no token ids. Zero says that an id is a token.
     ///
     /// Under a unit the engine counts a match by the tree's whole pages
-    /// behind the marker, each as this many tokens, and the entry's size
-    /// by the same rule: the pages its ids fill, less the marker's. The
-    /// marker is then a whole number of pages: one that ends inside a page
-    /// takes that page off with it. A last page the entry's ids do not
+    /// behind the marker, each as this many tokens. It counts the entry's
+    /// size by the same rule: the pages its ids fill, less the marker's.
+    /// The marker is then a whole number of pages: one that ends inside a
+    /// page takes that page off with it. A last page the entry's ids do not
     /// fill is no page: the tree holds none of it. A count past what 32
     /// bits hold is read as the most they hold.
     ///
@@ -547,13 +539,13 @@ pub struct TokenKey<'a> {
 #[cfg(feature = "in-process")]
 impl<'a> TokenKey<'a> {
     /// An entry's ids and its marker's length. It takes every field whose
-    /// silence would change an answer with no word, as a marker left out would
-    /// move a match's length, and a later field with a true neutral value
-    /// joins by assignment. A host with no partition states the marker zero.
-    /// The unit of a page is such a later field ([`Self::page_tokens`]):
-    /// zero from here, an id a token.
-    /// It checks nothing. Code outside this crate starts here: the record
-    /// gains fields, so no literal of it builds there.
+    /// silence would change an answer with no word: a marker left out would
+    /// move a match's length. A later field with a true neutral value joins
+    /// by assignment. A host with no partition states the marker zero. The
+    /// unit of a page is such a later field ([`Self::page_tokens`]): zero
+    /// from here, an id a token. It checks nothing. Code outside this crate
+    /// starts here: the record gains fields, so no literal of it builds
+    /// there.
     #[inline]
     #[must_use]
     pub const fn of(tokens: Cow<'a, [u32]>, marker: usize) -> Self {
@@ -577,13 +569,13 @@ impl fmt::Debug for TokenKey<'_> {
 }
 
 /// The entry of a request's prompt in its host's string tree of sent
-/// prefixes, named by the request's host ([`RequestMaker::text_key`]): the
-/// text's counterpart of [`TokenKey`], for a request that holds no token
-/// ids.
+/// prefixes, named by the request's host ([`RequestMaker::text_key`]). It
+/// is the text's counterpart of [`TokenKey`], for a request that holds no
+/// token ids.
 ///
 /// The naming is the host's. A host that partitions its workers' caches
-/// hands the prompt's text behind a marker of the partition and says how
-/// long the marker is, in characters, the unit its tree matches by.
+/// hands the prompt's text behind a marker of the partition. It says how
+/// long the marker is in characters, the unit its tree matches by.
 ///
 /// It is never a field of a request's facts: no stage, trace or kept
 /// sample holds a client's text. Its `Debug` prints sizes alone.
@@ -602,11 +594,11 @@ pub struct TextKey<'a> {
 #[cfg(feature = "in-process")]
 impl<'a> TextKey<'a> {
     /// An entry's text and its marker's length in characters. It takes every
-    /// field whose silence would change an answer with no word, as a marker
-    /// left out would move a match's length, and a later field with a true
-    /// neutral value joins by assignment. A host with no partition states the
-    /// marker zero. It checks nothing. Code outside this crate starts here:
-    /// the record gains fields, so no literal of it builds there.
+    /// field whose silence would change an answer with no word: a marker
+    /// left out would move a match's length. A later field with a true
+    /// neutral value joins by assignment. A host with no partition states
+    /// the marker zero. It checks nothing. Code outside this crate starts
+    /// here: the record gains fields, so no literal of it builds there.
     #[inline]
     #[must_use]
     pub const fn of(text: Cow<'a, str>, marker: usize) -> Self {
@@ -630,18 +622,19 @@ impl fmt::Debug for TextKey<'_> {
 /// moves the guard.
 ///
 /// An engine that keeps no file of its leases tells its stages of a request
-/// from this alone, by one rule: a side's later word is told under the
-/// lease that side was issued under, field for field, but for the two a
-/// dispatch moves, its `target_index` and the worker it books. The lease
-/// here is a single's or the prefill side's. The decode side's differs
-/// from it in its side, in the worker it books (the decode of the pick's
-/// first target where the side was issued with its prefill, the decode of
-/// the target taken where it stood chosen), in its session
-/// ([`HeldDecode::session`]) and, behind a decode call, in its three sizes
-/// ([`HeldDecode::tokens`], [`HeldDecode::chars`] and
-/// [`HeldDecode::bytes`]). A decode issued later is dated at its
-/// issue, the decode call's instant or its dispatch's, and its later words
-/// bear the first decision's instant, which is this lease's
+/// from this alone, by one rule. A side's later word is told under the
+/// lease that side was issued under, field for field. Two fields are the
+/// exception, the two a dispatch moves: its `target_index` and the worker
+/// it books. The lease here is a single's or the prefill side's. The decode
+/// side's differs from it in its side, in the worker it books and in its
+/// session ([`HeldDecode::session`]). Behind a decode call it differs in
+/// its three sizes too ([`HeldDecode::tokens`], [`HeldDecode::chars`] and
+/// [`HeldDecode::bytes`]). The worker it books is the decode of the pick's
+/// first target where the side was issued with its prefill. It is the
+/// decode of the target taken where the side stood chosen. A decode issued
+/// later is dated at its issue, the decode call's instant or its
+/// dispatch's, and its later words bear the first decision's instant, which
+/// is this lease's
 /// ([`Lifecycle::on_decision_issued`](crate::stages::Lifecycle::on_decision_issued)).
 ///
 /// The record gains fields: this crate alone builds it, in a guard and for a
@@ -657,8 +650,8 @@ pub struct HeldDecision<'a> {
     pub lease: &'a Lease,
     /// The place in the pick of the target taken. An end and a release
     /// carry no index of their own. Behind a decode call that picked, it is
-    /// the place in that call's pick, for the prefill's later words too:
-    /// the guard keeps one index for both sides, and the worker a side
+    /// the place in that call's pick, for the prefill's later words too.
+    /// The guard keeps one index for both sides, and the worker a side
     /// books stands.
     pub index: u8,
     /// The target its host took: the pick's first, or the one a take moved
@@ -671,8 +664,8 @@ pub struct HeldDecision<'a> {
     pub decode: HeldDecode,
 }
 
-/// What a guard holds of a pair's decode side ([`HeldDecision::decode`]):
-/// what that side's lease does not share with the prefill side's, and
+/// What a guard holds of a pair's decode side ([`HeldDecision::decode`]).
+/// It is what that side's lease does not share with the prefill side's, and
 /// where the side stands as the word finds it.
 ///
 /// The record gains fields: this crate alone builds it, in a guard and for a
@@ -705,8 +698,7 @@ pub struct HeldDecode {
 /// What the one entry answers its host ([`Decides::decide_under`]).
 ///
 /// The answer is written where its host reads it and matched at once: it
-/// is not kept, so the two forms differ in size freely. A whole decision in
-/// a box would be an allocation a decision.
+/// is not kept, so the two forms differ in size freely.
 ///
 /// The enum is closed: a `match` that covers these two forms needs no arm
 /// for the rest, and a third form would be a breaking change. Where a host
@@ -776,10 +768,10 @@ pub struct AlonePick {
 
 impl AlonePick {
     /// The pick as a decision that names its one worker, by `id` and
-    /// `dp_rank`: what a lease is issued for where a stage takes a word,
-    /// and what a host's trace of the pick shows. The trace is a drawn
-    /// pick's: no pass over the pool ran, so it counts no survivor, and no
-    /// seed was drawn for it.
+    /// `dp_rank`. It is what a lease is issued for where a stage takes a
+    /// word, and what a host's trace of the pick shows. The trace is a
+    /// drawn pick's: no pass over the pool ran, so it counts no survivor,
+    /// and no seed was drawn for it.
     #[must_use]
     pub fn decision(self, id: WorkerId, dp_rank: u16) -> Decision {
         let mut targets = Targets::new();
@@ -853,7 +845,7 @@ pub trait Decides<M: RequestMaker>: DecisionEngine {
     /// The answer is whole ([`Decided::Whole`]) or a place alone
     /// ([`Decided::Alone`]). A whole pick comes with its lease where a
     /// stage of the document takes a word on one, issued before the answer
-    /// leaves: the stages that take the issue have heard of the request,
+    /// leaves. The stages that take the issue have heard of the request,
     /// and its booking stands on the first target. The flag beside it says
     /// whether the request the maker made stated the later decode
     /// ([`Constraints::decode_later`](super::view::Constraints::decode_later)).
@@ -932,8 +924,9 @@ pub struct DecideOutcome {
     pub decision: Decision,
     /// The lease issued for a pick, with the target index it books. For
     /// a pair this is the prefill side. `None` for a decision that
-    /// picks no worker, and for a pick that takes no lease: a single
-    /// request's, or a pair's first, of which the engine is owed no word.
+    /// picks no worker, and for a pick that takes no lease. Such a pick is
+    /// a single request's, or a pair's first, of which the engine is owed
+    /// no word.
     pub lease: Option<Leased>,
     /// A pair's session under the decode phase: the decode side's lease
     /// carries it, and it cannot be told from the prefill side's. A guard
@@ -958,11 +951,10 @@ impl DecideOutcome {
     /// holds it elsewhere: the value is then written once, into the place
     /// that holds it.
     ///
-    /// The copy carries the same lease. One guard at most is made of an
-    /// outcome: taken by value an outcome had one owner, and a second
-    /// guard of it did not compile. The room a guard was made from is read
-    /// as a value alone from then on: a second guard of it would say the
-    /// lease's words twice.
+    /// The copy carries the same lease, and no type holds a caller to one
+    /// guard of it. One guard at most is made of an outcome. The room a
+    /// guard was made from is read as a value alone from then on: a second
+    /// guard of it would say the lease's words twice.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) const fn copied(&self) -> Self {

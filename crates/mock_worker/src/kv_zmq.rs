@@ -1211,7 +1211,7 @@ mod tests {
         }
         fn item(at: f64, place: Place, dropped: bool) -> Published {
             Published {
-                batch: batch(at),
+                batch: std::sync::Arc::new(batch(at)),
                 spans: Vec::new(),
                 dropped,
                 generation: 0,

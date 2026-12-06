@@ -163,7 +163,7 @@ A fraction's range includes its ends unless its line says otherwise.
 
 - A predicted hit must exceed `threshold`.
 
-- For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or characters over the request's.
+- For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or UTF-8 bytes over the request's.
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 
@@ -249,7 +249,8 @@ Under `spill.uncached_credit: true` a send to a worker that holds the request's 
 
 - A decode's send, a send that states no size and a send whose decision states no holding count whole.
 
-- Every reader of the tally reads the remainder: `least-load`, the `sent.` terms of `least-cost`, `resident-work`, `has-room` and a registered stage.
+- Every reader of the tally reads the remainder: `least-load`, the `sent.` terms of `least-cost` and of `has-room`, and a stage that a host [registers](extending.md#register-a-rust-stage).
+  `resident-work` keeps a tally of its own, which counts each send whole.
 
 - Two profiles that differ in the word, or in that mean prefill, keep two tallies.
 

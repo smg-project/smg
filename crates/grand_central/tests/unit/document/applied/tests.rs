@@ -311,10 +311,11 @@ fn the_lists_read_a_worker_by_position_and_by_bit() {
 
 /// A later spec keeps the stage objects of each profile whose name and
 /// text did not change, and builds every other profile's anew. A count
-/// of sends stands where a profile that reads it is kept, whichever of
-/// its other readers changed, left or came. A spec that changes
-/// `signals` builds every profile anew, and so does one that changes
-/// the view's age limit of load reports.
+/// of sends stands wherever the standing spec holds one under its
+/// settings: whichever of its readers changed, left or came, and where
+/// every profile is built anew. A spec that changes `signals` builds
+/// every profile anew, and so does one that changes the view's age
+/// limit of load reports.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_later_spec_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
@@ -366,8 +367,8 @@ fn a_later_spec_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
         (without_p, [false, true, true], true),
         (without_q, [true, false, true], true),
         (with_s, [true; 3], true),
-        (view, [false; 3], false),
-        (signals, [false; 3], false),
+        (view, [false; 3], true),
+        (signals, [false; 3], true),
     ];
     for (at, (edit, profiles, count)) in cases.into_iter().enumerate() {
         let mut later = doc(KEPT);
@@ -427,8 +428,9 @@ fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
             edit(&mut other.view);
             let mut next = applied(&other);
             next.keep_from(&standing);
-            let none = ([false; 3], false);
-            assert_eq!(kept(&next, &standing), none, "field {at} beside {later:?}");
+            // Every profile anew: the count of sends goes on.
+            let anew = ([false; 3], true);
+            assert_eq!(kept(&next, &standing), anew, "field {at} beside {later:?}");
         }
     }
     // A list that keeps its count and changes a name builds anew too: each
@@ -452,7 +454,7 @@ fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
     for (at, swap) in swaps.into_iter().enumerate() {
         let mut next = applied(&full(swap));
         next.keep_from(&standing);
-        assert_eq!(kept(&next, &standing), ([false; 3], false), "swap {at}");
+        assert_eq!(kept(&next, &standing), ([false; 3], true), "swap {at}");
     }
 }
 
@@ -481,8 +483,9 @@ fn kept(next: &AppliedSpec, standing: &AppliedSpec) -> ([bool; 3], bool) {
 
 /// The keep stands between two specs validated over the stock table,
 /// or over one table of a host's own as it stood at both validations.
-/// Two tables of a host that hold the same names keep nothing, and
-/// neither does one table that took a stage between the two.
+/// Two tables of a host that hold the same names keep no stage, and
+/// neither does one table that took a stage between the two. The count
+/// of sends goes on across each: no stage builds it.
 #[cfg(feature = "in-process")]
 #[test]
 fn stages_are_kept_over_the_stock_table_or_one_table_as_it_stood() {
@@ -497,7 +500,7 @@ fn stages_are_kept_over_the_stock_table_or_one_table_as_it_stood() {
         spec.expect("a valid document")
     };
     let all = ([true; 3], true);
-    let none = ([false; 3], false);
+    let none = ([false; 3], true);
     let keeps = |standing: &AppliedSpec, stages: &StageRegistry| {
         let mut next = over(stages);
         next.keep_from(standing);
@@ -552,9 +555,10 @@ fn a_judge_leaves_a_table_under_the_number_it_had() {
 }
 
 /// Each of a table's six adders puts the table under a number of its
-/// own. So a table that took a stage by any of them keeps nothing
+/// own. So a table that took a stage by any of them keeps no stage
 /// behind the stock table, behind another table under the same names,
-/// or behind itself as it stood before a later stage.
+/// or behind itself as it stood before a later stage. The count of
+/// sends goes on.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_table_goes_under_a_number_of_its_own_by_each_of_its_six_adders() {
@@ -589,7 +593,7 @@ fn a_table_goes_under_a_number_of_its_own_by_each_of_its_six_adders() {
         let spec = AppliedSpec::validate_in(&doc(KEPT), stages, &[]);
         spec.expect("a valid document")
     };
-    let (all, none) = (([true; 3], true), ([false; 3], false));
+    let (all, none) = (([true; 3], true), ([false; 3], true));
     let keeps = |standing: &AppliedSpec, stages: &StageRegistry| {
         let mut next = over(stages);
         next.keep_from(standing);

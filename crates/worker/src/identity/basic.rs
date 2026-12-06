@@ -2098,7 +2098,8 @@ impl Worker for BasicWorker {
         if self.is_capacity_status(status_code) {
             return;
         }
-        self.record_circuit_breaker_outcome(!self.is_breaker_failure(status_code));
+        // Past the capacity return, a breaker failure is a retryable status.
+        self.record_circuit_breaker_outcome(!self.is_retryable_status(status_code));
     }
 
     // The reading of the default method, each set asked of its table.

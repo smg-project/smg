@@ -422,6 +422,42 @@ pub enum ShedReason {
     Deadline,
 }
 
+/// An amount of a limit: what a budget of an admission's `limits` counts.
+/// A refusal names the first amount that had no room for its request
+/// ([`Shed::amount`]), in the order of the variants: a limit tests its
+/// amounts in that order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum LimitAmount {
+    /// The count of requests: `requests_per_minute`.
+    Requests,
+    /// The tokens of every kind together: `tokens_per_minute`.
+    Tokens,
+    /// The tokens of the answers: a budget of output tokens.
+    OutputTokens,
+    /// The part of the prompts that a worker computes: a budget of
+    /// uncached input tokens.
+    UncachedTokens,
+    /// The part of the prompts that a worker takes from a cache: a budget
+    /// of cached input tokens.
+    CachedTokens,
+}
+
+impl LimitAmount {
+    /// The amount's word, as a series labels it and a log line says it:
+    /// the limit's own word for it, less `_per_minute`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+            Self::OutputTokens => "output_tokens",
+            Self::UncachedTokens => "uncached_tokens",
+            Self::CachedTokens => "cached_tokens",
+        }
+    }
+}
+
 /// How many candidates the filters left, where the decision counted them. A
 /// decision that drew first ([`Trace::drew_first`]) asked the filters about
 /// the rows it drew alone and holds no count of the pool: [`Survivors::get`]
@@ -638,9 +674,9 @@ pub enum OverlapSource {
     Predictor,
     /// The match of a tree the host lends: the match's size of the
     /// request's, in the tree's own unit and not in blocks. The unit is
-    /// tokens for a request hashed by its token ids and characters for one
-    /// hashed by its text, a host's marker in neither. It is bytes for a
-    /// request of text that a token tree matched by its hashed windows.
+    /// tokens for a request hashed by its token ids and UTF-8 bytes for one
+    /// hashed by its text, a host's marker in neither. It is bytes too for
+    /// a request of text that a token tree matched by its hashed windows.
     Tree,
     /// The head of the request a placement map its host lends holds for
     /// the worker, under a hash index: the head's tokens of the request's
@@ -756,6 +792,18 @@ impl Overlap {
         source: OverlapSource::None,
         margin_held: false,
     };
+
+    /// The share of the prompt this states ([`Share`]): what a pick
+    /// states of its first target ([`Pick::share_at`]), and what a
+    /// request's deepest holder states ahead of its pick.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) const fn share(self) -> Share {
+        Share {
+            blocks: self.blocks,
+            of: self.of,
+        }
+    }
 
     /// `blocks` held of a request of `request_blocks` blocks, read from the
     /// index where `indexed` and else from the predictor, with a margin's
@@ -1029,10 +1077,7 @@ impl Pick {
         if index != 0 {
             return Share { blocks: 0, of: 0 };
         }
-        Share {
-            blocks: self.targets.overlap.blocks,
-            of: self.targets.overlap.of,
-        }
+        self.targets.overlap.share()
     }
 
     /// Who placed the pick ([`PlacedBy`]): the profile's stages, unless the
@@ -1103,6 +1148,12 @@ pub struct Shed {
     pub retry_after_secs: u16,
     /// The binding's scale-from-zero budget lets the host hold the request.
     pub wait_allowed: bool,
+    /// The amount that had no room for the request, under
+    /// [`ADMISSION_LIMIT`]: the first in the order of [`LimitAmount`],
+    /// among the limits that refused. `None` under every other name, and
+    /// for a refusal that came over a link: the protocol's message has no
+    /// field for it.
+    pub amount: Option<LimitAmount>,
     /// The side of a pair this refusal is for: the role the gateway's own
     /// pair selection names in the same refusal, for which a host
     /// answers. The prefill side where the prefill's own run declined,
@@ -1598,6 +1649,7 @@ pub(crate) fn shed(
         emptied_by,
         retry_after_secs: 1,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: Trace {
             seed,

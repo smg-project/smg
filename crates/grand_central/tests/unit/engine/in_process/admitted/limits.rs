@@ -11,7 +11,7 @@
 use std::{
     cell::Cell,
     collections::BTreeSet,
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -39,10 +39,13 @@ use crate::{
         PairAdmission, PairLists, PartnerClasses, PlaceRequest, Prompt, Unplaced,
     },
     stages::registry::StageRegistry,
+    tracking::lease::Side,
 };
 
+mod amount;
 mod drawn;
 mod enforced;
+mod trued;
 
 /// The prompt of each request of these cases: four token ids.
 const PROMPT: [u32; 4] = [7; 4];
@@ -73,6 +76,16 @@ fn mixed(limits: Value) -> PolicySpec {
     first.profile = Some("two".into());
     first.admission = None;
     document.bindings.insert(0, first);
+    document
+}
+
+/// [`mixed`] with the place of the model `whole` under the stock
+/// `least_load`: a stage of the spec takes a word on a lease, and the spec
+/// keeps no sample.
+fn heard(limits: Value) -> PolicySpec {
+    let mut document = mixed(limits);
+    document.profiles.extend(stock("least_load").profiles);
+    document.bindings[0].profile = Some("least_load".into());
     document
 }
 
@@ -107,9 +120,9 @@ fn limits_of(engine: &InProcess) -> Vec<([u64; 5], usize)> {
     let mut limits = Vec::new();
     admitted
         .expect("an admission is on")
-        .limit_counts(|admission, place, counts, counters| {
+        .limit_counts(|admission, place, counts| {
             assert_eq!((admission, place), ("batch", limits.len()));
-            limits.push((counts, counters));
+            limits.push((counts.results, counts.counters));
         });
     limits
 }
@@ -711,11 +724,20 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     assert!(document.picks_charged && !asked.singles_alone());
     assert_eq!(document.single_first, SingleFirst::Decision);
     // Beside a place whose stage takes a word on a lease, no pick is the
-    // whole of an answer: the charged place's request is made, as before.
-    let mut heard = mixed(by("admission"));
-    heard.profiles.extend(stock("least_load").profiles);
-    heard.bindings[0].profile = Some("least_load".into());
-    assert!(!hosted(&heard).in_force().picks_charged);
+    // whole of an answer, by the first word. The second says that the
+    // charged place's pick goes on as a pick of no limit does. So it is
+    // where the charged place's own stage takes that word. Under a spec
+    // that keeps a sample its request is made, as before.
+    let words = |document: &PolicySpec| {
+        let document = hosted(document).in_force();
+        (document.picks_charged, document.notes_charged)
+    };
+    assert_eq!(words(&heard(by("admission"))), (false, true));
+    let bucket = limiting(stock("bucket"), 1, by("admission"));
+    assert_eq!(words(&bucket), (false, true));
+    let mut sampled = heard(by("admission"));
+    sampled.explain.sample = 1;
+    assert_eq!(words(&sampled), (false, false));
 }
 
 /// A plain single request of a place that one pick decides but for a
@@ -734,15 +756,24 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
 /// So it is under a spec that mixes such a place with a place of another
 /// kind. Its call asks a decision first, and the charge and the pick
 /// stand inside that decision's pass, ahead of the request's making.
+///
+/// And so it is beside a place whose stage takes a word on a lease: the
+/// pick then goes on as a pick of no limit does there, and no request is
+/// made for it.
+///
+/// The limits state requests alone. Under a limit of tokens the place's
+/// request takes its whole decision and a lease, whose end trues it up
+/// (`limits/trued.rs`).
 #[test]
 fn a_plain_request_under_a_limit_alone_is_picked_and_charged() {
     let limits = json!([
         { "by": "admission", "requests_per_minute": 600 },
-        { "by": "tenant", "tokens_per_minute": 600 },
+        { "by": "tenant", "requests_per_minute": 600 },
     ]);
     let alone = limiting(stock("round_robin"), 1, limits.clone());
     picked_and_charged(&alone, SingleFirst::Place);
-    picked_and_charged(&mixed(limits), SingleFirst::Decision);
+    picked_and_charged(&mixed(limits.clone()), SingleFirst::Decision);
+    picked_and_charged(&heard(limits), SingleFirst::Decision);
 }
 
 /// The requests of that case under `document`, whose call asks `first`.
@@ -795,12 +826,162 @@ fn picked_and_charged(document: &PolicySpec, first: SingleFirst) {
 /// A request whose pick keeps nobody is charged once: ahead of the pick.
 /// It is then made, and its whole decision names its shed and charges
 /// nothing more. So it is beside a place of another kind, whose own
-/// request is charged nothing.
+/// request is charged nothing, and beside one whose stage takes a word on
+/// a lease.
 #[test]
 fn a_request_whose_pick_keeps_nobody_is_charged_once() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
     charged_once(&limiting(stock("round_robin"), 1, limits.clone()), None);
-    charged_once(&mixed(limits), Some("whole"));
+    charged_once(&mixed(limits.clone()), Some("whole"));
+    charged_once(&heard(limits), Some("whole"));
+}
+
+/// A charged place whose own stage takes a word on a lease: under the
+/// stock `bucket` beneath a limit, a plain request is charged and picked,
+/// and the pick is noted as under no limit. Its placement owes the lease's
+/// words, and no whole decision ran over the list.
+#[test]
+fn a_charged_pick_is_noted_where_its_own_stage_takes_a_lease() {
+    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let engine = hosted(&limiting(stock("bucket"), 1, limits));
+    assert_eq!(engine.in_force().single_first, SingleFirst::Decision);
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = WorkerLists::Single(members.lent());
+    for _ in 0..3 {
+        let placed = engine.place(&asked(Some("a"), 0, lists));
+        let placed = placed.expect("a placement");
+        assert!(placed.owes_events(), "the pick's lease is the placement's");
+    }
+    assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 1)], "one charge");
+    let own = engine.loaded().members_of(members.lent());
+    assert!(own.lines[0].get().is_none(), "no whole decision ran");
+}
+
+/// A charged place where a count of sends is all that takes a word on a
+/// lease: another binding's admission states a line over sends, and the
+/// model `plain` is bound under an admission of limits alone. A plain
+/// request of that place is charged once and picked, and it holds no
+/// lease: it takes no id of the engine's counter, and its placement owes
+/// its send. That send is counted to the other binding's line by its
+/// worker, as a dispatch is.
+#[test]
+fn a_charged_pick_beside_a_line_over_sends_holds_no_lease_and_its_send_is_in_the_line() {
+    let engine = hosted(&capped_beside_a_line());
+    let in_force = engine.loaded().document;
+    assert!(in_force.owes_sends_unadmitted && !in_force.owes_sends_alone);
+    assert_eq!(
+        (in_force.picks_charged, in_force.notes_charged),
+        (false, true),
+        "the count of sends takes a word on a lease"
+    );
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = || WorkerLists::Single(members.lent());
+    let ids = || engine.leases.0.load(Ordering::Relaxed);
+    let before = ids();
+    let plain = || {
+        let request = PlaceRequest::of("plain", lists());
+        let placement = engine.place(&request).expect("a placement");
+        assert!(placement.owes_events(), "a send is owed");
+        placement
+    };
+    let mut early = [plain(), plain()];
+    assert_eq!(ids(), before, "neither takes an id");
+    let own = engine.loaded().members_of(members.lent());
+    assert!(own.lines[0].get().is_none(), "no whole decision ran");
+    let twice = [("capped".to_owned(), 0, [2, 0, 0, 0, 0], 1)];
+    assert_eq!(capped_of(engine), twice, "one charge a pick");
+    // A request of the lined binding is judged: its list staffs the lines.
+    let judged = engine.place(&super::request(-100, 0, lists()));
+    let mut judged = judged.expect("a placement");
+    assert!(ids() > before, "the line's own binding is leased");
+    assert_eq!(super::lines_of(engine), [(0.0, 200.0, 2)]);
+    let mut sent = 0.0;
+    for placement in &mut early {
+        placement.sent(Side::Single);
+        sent += 1.0;
+        let line = [(sent, 200.0, 2)];
+        assert_eq!(super::lines_of(engine), line, "its worker's line");
+    }
+    judged.sent(Side::Single);
+    let three = [(3.0, 200.0, 2)];
+    assert_eq!(super::lines_of(engine), three, "a dispatch beside them");
+}
+
+/// The spec of that case: the stock rotation's, whose binding's admission
+/// states a line over sends, with a binding of the model `plain` ahead of
+/// it under the admission `capped`, of limits alone.
+fn capped_beside_a_line() -> PolicySpec {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let lined = admitting(stock("round_robin"), 1, lines);
+    let mut document = super::beside_a_plain_model(lined);
+    let capped = json!({
+        "enabled": true,
+        "limits": [{ "by": "admission", "requests_per_minute": 600 }],
+    });
+    let capped: Admission = serde_json::from_value(capped).expect("a well-formed admission");
+    document.admissions.insert("capped".to_owned(), capped);
+    document.bindings[0].admission = Some(BindingAdmission::Named("capped".to_owned()));
+    document
+}
+
+/// What each limit counted under the document `engine` runs: its
+/// admission, its place in that admission's list, its counts by the
+/// series' five results, and the counters it holds.
+fn capped_of(engine: &InProcess) -> Vec<(String, usize, [u64; 5], usize)> {
+    let standing = engine.in_force();
+    let admitted = standing.spec.engine().admitted();
+    let mut charged = Vec::new();
+    admitted
+        .expect("an admission is on")
+        .limit_counts(|admission, place, counts| {
+            charged.push((admission.to_owned(), place, counts.results, counts.counters));
+        });
+    charged
+}
+
+/// That spec with a third binding, of the model `free`, which names no
+/// admission: one pick decides its place for every request, so the placing
+/// call asks first for a place that owes its send. A request of `free` is
+/// picked there, ahead of its maker, and charged nothing. The list of the
+/// charged place keeps a word that names no pick by itself, so its request
+/// is asked its decision behind that word, and the decision's pass is
+/// asked no pick: the request is made, charged once and leased, as before.
+#[test]
+fn a_charged_request_is_made_where_the_call_asks_first_for_a_place_that_owes_its_send() {
+    let mut document = capped_beside_a_line();
+    let mut free = document.bindings[0].clone();
+    free.admission = None;
+    "free".clone_into(&mut free.matcher.model);
+    document.bindings.insert(0, free);
+    let engine = hosted(&document);
+    let in_force = engine.loaded().document;
+    assert_eq!(in_force.single_first, SingleFirst::Owing);
+    let charged = (in_force.picks_charged, in_force.notes_charged);
+    assert_eq!(charged, (false, true), "as with no third binding");
+    let list = pool(2);
+    let ids = || engine.leases.0.load(Ordering::Relaxed);
+    let before = ids();
+    let free = PublishedList::new(Arc::clone(&list));
+    let request = PlaceRequest::of("free", WorkerLists::Single(free.lent()));
+    let picked = engine.place(&request).expect("a placement");
+    assert!(picked.owes_events(), "a send is owed");
+    assert_eq!(ids(), before, "the pick takes no id");
+    let none = [("capped".to_owned(), 0, [0; 5], 1)];
+    assert_eq!(capped_of(engine), none, "no charge");
+    // The first request finds the list's word, and the second reads it.
+    let capped = PublishedList::new(Arc::clone(&list));
+    for requests in 1..=2 {
+        let request = PlaceRequest::of("plain", WorkerLists::Single(capped.lent()));
+        let placed = engine.place(&request).expect("a placement");
+        assert!(placed.owes_events(), "its lease's words are owed");
+        let once = [("capped".to_owned(), 0, [requests, 0, 0, 0, 0], 1)];
+        assert_eq!(capped_of(engine), once, "one charge a request");
+    }
+    assert!(ids() > before, "each decision is leased");
+    let own = engine.loaded().members_of(capped.lent());
+    assert!(own.lines[0].get().is_some(), "a whole decision ran");
 }
 
 /// The requests of that case under `document`, behind one of the model
@@ -943,8 +1124,12 @@ fn a_page_shows_what_each_limit_counted() {
     let counters = "smg_policy_admission_limit_counters";
     for row in [
         format!(r#"{requests}{{admission="batch",limit="0",result="passed"}} 1"#),
-        format!(r#"{requests}{{admission="batch",limit="0",result="refused"}} 0"#),
-        format!(r#"{requests}{{admission="batch",limit="0",result="would-refuse"}} 2"#),
+        format!(
+            r#"{requests}{{admission="batch",limit="0",result="refused",amount="requests"}} 0"#
+        ),
+        format!(
+            r#"{requests}{{admission="batch",limit="0",result="would-refuse",amount="requests"}} 2"#
+        ),
         format!(r#"{requests}{{admission="batch",limit="1",result="passed"}} 2"#),
         format!(r#"{requests}{{admission="batch",limit="1",result="no-tenant"}} 1"#),
         format!(r#"{requests}{{admission="batch",limit="1",result="past-bound"}} 0"#),
@@ -978,15 +1163,21 @@ fn carrying(place: usize, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
 /// under the crate's own rotation and names an admission of `limits`
 /// alone, with a list whose second worker alone carries the label.
 fn labelled_under(limits: &str) -> (&'static InProcess, Arc<[Arc<dyn Worker>]>) {
+    labelled_picked(r#""pick":"round-robin""#, limits)
+}
+
+/// [`labelled_under`] for a profile that picks as `pick` writes, the
+/// rows of its profile behind its filter.
+fn labelled_picked(pick: &str, limits: &str) -> (&'static InProcess, Arc<[Arc<dyn Worker>]>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
         "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
-          "pick":"round-robin"}},
+          PICK}},
         "admissions":{"batch":{"enabled":true,"limits":[LIMITS]}},
         "bindings":[
           {"match":{"model":"*","labels":["tier=gold"]},"profile":"gold",
            "admission":"batch"}]}"#;
-    let text = text.replace("LIMITS", limits);
+    let text = text.replace("PICK", pick).replace("LIMITS", limits);
     let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
     let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -1056,4 +1247,62 @@ fn a_labelled_request_is_refused_ahead_of_its_pick_and_charged_once() {
     let request = asked(None, 0, WorkerLists::Single(members.lent()));
     assert!(engine.place(&request).is_err(), "no worker can be sent to");
     assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
+}
+
+/// Each of the crate's own pickers that pick among a part of a list
+/// decides a labelled place under a limit by one pick: its request is
+/// charged once, ahead of the pick, and none is made. A request whose pick
+/// keeps nobody is made, and its whole decision charges nothing more.
+#[test]
+fn a_labelled_place_is_charged_ahead_of_its_pick_under_each_own_picker() {
+    for pick in ["round-robin", "random", "passthrough"] {
+        let picked = format!(r#""pick":"{pick}""#);
+        let limit = r#"{"by":"admission","requests_per_minute":2}"#;
+        let (engine, list) = labelled_picked(&picked, limit);
+        let members = PublishedList::new(Arc::clone(&list));
+        for _ in 0..3 {
+            let request = asked(None, 0, WorkerLists::Single(members.lent()));
+            let placement = engine.place(&request).expect("a placement");
+            let carries = Arc::ptr_eq(&placement.worker, &list[1]);
+            assert!(carries, "{pick}: the worker that carries the label");
+        }
+        assert_eq!(limits_of(engine), [([2, 0, 1, 0, 0], 1)], "{pick}");
+        let document = engine.in_force();
+        assert!(document.picks_labelled && document.charges_labelled);
+        let own = engine.loaded().members_of(members.lent());
+        let whole = own.lines[0].get().is_some();
+        assert!(!whole, "{pick}: no whole decision ran");
+        assert!(own.labelled(&document.spec, MODEL).is_none(), "{pick}");
+        let word = own.labelled_charged(&document.spec, MODEL);
+        assert!(word.is_some(), "{pick}: charged ahead of its pick");
+
+        let limit = r#"{"by":"admission","requests_per_minute":9}"#;
+        let (engine, list) = labelled_picked(&picked, limit);
+        let members = PublishedList::new(Arc::clone(&list));
+        list[1].set_status(WorkerStatus::NotReady);
+        let request = asked(None, 0, WorkerLists::Single(members.lent()));
+        assert!(engine.place(&request).is_err(), "{pick}: nobody to send to");
+        assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "{pick}");
+    }
+}
+
+/// A labelled place under a limit whose profile's picker is none of those
+/// three keeps its whole decision, which charges its request once.
+#[test]
+fn a_labelled_place_under_another_picker_is_decided_whole_under_a_limit() {
+    let limit = r#"{"by":"admission","requests_per_minute":2}"#;
+    let ranked = r#""score":["least-requests"],"pick":"best""#;
+    let (engine, list) = labelled_picked(ranked, limit);
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = asked(None, 0, WorkerLists::Single(members.lent()));
+    let placement = engine.place(&request).expect("a placement");
+    let carries = Arc::ptr_eq(&placement.worker, &list[1]);
+    assert!(carries, "the worker that carries the label");
+    assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
+    let document = engine.in_force();
+    assert!(!document.spec.engine().charges_labelled());
+    assert!(!document.charges_labelled);
+    let own = engine.loaded().members_of(members.lent());
+    assert!(own.lines[0].get().is_some(), "a whole decision ran");
+    assert!(own.labelled_charged(&document.spec, MODEL).is_none());
 }

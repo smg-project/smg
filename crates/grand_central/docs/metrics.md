@@ -232,7 +232,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_cache_aware_prefix_margin_held_total` | — | Open. An embedded successor requires the scorer to report whether the margin held without an extra read. Otherwise the counter ends with classic routing. |
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
-| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_line_use_ratio{admission,model,line}`, `smg_policy_admission_line_workers{admission,model,line}`, `smg_policy_admission_limit_requests_total{admission,limit,result}`, `smg_policy_admission_limit_counters{admission,limit}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
+| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_line_use_ratio{admission,model,line}`, `smg_policy_admission_line_workers{admission,model,line}`, `smg_policy_admission_limit_requests_total{admission,limit,result,amount}`, `smg_policy_admission_limit_counters{admission,limit}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
 | — | — | Planned additions. Embedded writers are pending for `smg_policy_leases{kind,state}`, `smg_policy_spec_generation`, and `smg_policy_spec_apply_total{result}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
@@ -259,6 +259,8 @@ An untraced request has none, nor has a decode picked behind its prefill.
   Neither name is counted there.
 
 - Under a supplied policy document a single request and a pair's side are counted under their profile's own name.
+
+- A request that a controller placed is counted under `controller`, and so is each side of a pair it placed, under any policy document.
 
 - An encoder of an encode request is counted under the name the settings give the encode side's policy, under any policy document.
 
@@ -289,7 +291,7 @@ Under the engine `smg_cache_aware_match_ratio` is observed from the overlap a pi
 - Under a hash index a single request decided inside the placement map the gateway lends states no share.
   So the gateway observes nothing for it, as a classic hash decision observes none.
 
-- Under `spill.uncached_credit` such a request's pick of a holder states the head the map names, for the tally of sends (`OverlapSource::Map`).
+- Under `spill.uncached_credit`, or an admission's line of `sent.uncached_tokens`, such a request's pick of a holder states the head the map names, for the tally of sends (`OverlapSource::Map`).
   The gateway observes nothing from that source.
 
 - A pair under a hash index is lent no map.
@@ -311,7 +313,7 @@ These still differ there, among others:
 
 - A scorer that weighs every holder is named each one, so its pick is never a holder left out.
 
-- Past 65,535 tokens or characters both counts are halved together, as often as it takes the request's to fit 16 bits.
+- Past 65,535 tokens or bytes both counts are halved together, as often as it takes the request's to fit 16 bits.
   A count past 4,294,967,295 is cut to that number first.
 
 ### The tree sizes
@@ -400,9 +402,10 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - `smg_policy_admission_line_use_ratio{admission,model,line}` is a line's use over its limit in one model's pool.
   At 1 the line is crossed.
   A line that counts no worker reads 1.
+  An encoders' line whose pool has no list that holds a worker reads 0: it closes nothing.
 
 - `smg_policy_admission_line_workers{admission,model,line}` is the workers the line counts.
-  Zero says its reports are stale.
+  Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
 
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
   `end` is `turn`, `waited`, `closed`, `client` or `abandoned`.
@@ -415,7 +418,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - A ticket that a later spec holds no more gets its turn at once, and counts as `turn` there, under its admission's name.
 
-- `smg_policy_admission_held{admission}` is the tickets that wait now: the count that `queue_size` bounds.
+- `smg_policy_admission_held{admission}` is the tickets that wait now: the count that `queue_size` bounds, or two such counts in a gateway under a controller, as below.
   A ticket whose turn came is not in it, taken up or not.
 
 - The histogram `smg_policy_admission_wait_seconds{admission}` holds one wait a ticket, from its issue to the instant its waiting ended.
@@ -426,16 +429,45 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - Under `log-only` no ticket is issued, so the three families count nothing more there.
   They read zero where the admission never held a request.
 
-- A gateway under a controller counts no request that it holds on a ticket of its own, in any admission family.
-  Its first ask got no answer, and its shed names the admission.
+- A gateway under a controller counts a request that it holds on a ticket of its own: one whose first ask got no answer.
+  The request counts as `held` when the ticket is issued, and as `full` or `closed` where it is shed there.
 
-- `smg_policy_admission_limit_requests_total{admission,limit,result}` counts the requests at their first decision by a limit's answer.
+- Such a ticket has one end, by its wait: from its issue, or from its request's first frame where the ticket keeps that ask.
+  The end is `turn` where its controller's answer takes its place: a pick, a shed, or a ticket of the controller's.
+
+- It is `turn` too where the gateway's own engine decides the request, because no later ask would reach the controller.
+  Else it is `waited`, `closed` or `client` as above, and never `abandoned`.
+
+- Under `enforce` the gateway's own engine counts no second answer of that request: where it decides it there, and behind a controller's answer that the gateway gives up.
+  A ticket that the engine then issues counts as a ticket alone: its end, its wait and the gauge.
+
+- A spec that turns the admission to `log-only` while such a ticket waits counts its request by its own mode, where the gateway's own engine decides it.
+  It counts a request on the engine's own ticket so.
+
+- A controller's ticket that takes the own ticket's place keeps the request counted.
+  Under `enforce` the gateway's own engine counts nothing more among the requests where it later decides that request, behind that ticket or one that follows it.
+
+- A controller's ticket that takes the place of a ticket that the gateway's own engine issued keeps nothing.
+  The engine counts that request again where it later decides it.
+
+- `smg_policy_admission_held` counts such a ticket while it waits, with the tickets that the gateway's own engine issued.
+  `queue_size` bounds each of the two counts, so the gauge can read up to twice that.
+
+- The controller counts that request once a frame: the ticket keeps an ask still out, and a new frame leaves where none left or that ask ends with nothing decided.
+  So one request may show on two pages: `held` on its gateway's, and by its controller's answer on the controller's.
+
+- `smg_policy_admission_limit_requests_total{admission,limit,result,amount}` counts the requests at their first decision by a limit's answer.
   `result` is `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
   A limit in `enforce` counts `refused` for a request that it keeps out, and a limit in `log-only` counts `would-refuse`.
+  An end that trues a request up counts no answer.
+
+- `amount` names the first amount that had no room, `requests` or `tokens`, under `refused` and `would-refuse`.
+  Each of those two results has a row for each amount that the limit states or has counted, and their sum is the result's count.
+  Any other result's row bears no label.
 
 - `smg_policy_admission_limit_counters{admission,limit}` is the counters the limit holds now.
   A limit by admission holds one.
-  A limit by tenant holds one for each tenant whose budget is not full again, a minute behind its last charge at the most.
+  A limit by tenant holds one for each tenant whose budget is not full again: it spent within the last minute, or an end left it in debt.
 
 - `admission` is the admission's name.
   `band` is `200`, `100`, `0`, `-100` or `other`.
@@ -462,6 +494,8 @@ It warns where a line counts no worker, and says where it counts one again.
 Such a line stands crossed from the warning until its clearing is said.
 It says where a line crosses and where it clears, with the use and the limit.
 It warns where a limit by tenant passes requests uncounted, once a spec for each cause: a request that states no tenant, and a new tenant past the limit's 65,536.
+
+An encoders' line with no list that holds a worker gets a warning of its own: it closes nothing.
 
 A request that finds a line at its limit leaves the telling to the next restate, within a second.
 A crossing that is gone at that restate leaves no line.

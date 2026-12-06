@@ -517,7 +517,7 @@ fn standing_by_over(
     // lease is one another replica can take.
     let place = LeasePlace::File("shared".into());
     let journal = journaled(&place, 1);
-    let own = (Arc::clone(&journal.0), Arc::clone(&journal.1.log));
+    let own = (Arc::clone(&journal.0), Arc::clone(&journal.1));
     let (id, address) = ("standby-0".to_owned(), "127.0.0.1:1".to_owned());
     let catalog = Arc::new(crate::stages::StageRegistry::builtin());
     let journal = followed(journal);
@@ -663,7 +663,7 @@ async fn a_head_stated_at_the_number_of_the_standbys_own_row_moves_no_sync() {
     // own. This leader's start there.
     let drawn = standby.follower.log.head();
     let above = journaled_from(&LeasePlace::File("shared".into()), drawn.seq + 1);
-    let leader: Replica = (above.0, above.1.log);
+    let leader: Replica = (above.0, above.1);
     leader.0.set_term(1);
     leader.0.upsert(facts("http://a:8000", 1));
     let now = Instant::now();

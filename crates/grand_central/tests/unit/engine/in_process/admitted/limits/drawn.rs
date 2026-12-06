@@ -67,11 +67,15 @@ fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
 /// A request that its host says it asks again is drawn too, and charged
 /// nothing. A retry is a request made, as before: its whole decision
 /// charges nothing.
+///
+/// The limits state requests alone. Under a limit of tokens the place's
+/// request takes its whole decision and a lease, whose end trues it up
+/// (`limits/trued.rs`).
 #[test]
 fn a_plain_request_under_a_limit_alone_is_charged_and_drawn() {
     let limits = json!([
         { "by": "admission", "requests_per_minute": 600 },
-        { "by": "tenant", "tokens_per_minute": 600 },
+        { "by": "tenant", "requests_per_minute": 600 },
     ]);
     let engine = hosted(&limiting(stock("power_of_two"), 1, limits));
     assert_eq!(engine.in_force().single_first, SingleFirst::Drawn);

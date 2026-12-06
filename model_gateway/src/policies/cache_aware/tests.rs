@@ -1544,6 +1544,67 @@ fn the_string_tree_prices_a_held_prefix_at_four_characters_a_token() {
 }
 
 #[test]
+fn the_string_tree_prices_multibyte_utf8_prefixes_in_bytes() {
+    // 87,382 CJK chars = 262,146 UTF-8 bytes (~65,536 tokens at 4 bytes/token).
+    // With price=4,096 at 25/7 (mean=16, swing=8, excess=9), a 65,536-token
+    // prefix earns margin=16 > 9 and stays pinned on w1; char-counting would
+    // underprice it at 21,845 tokens (margin=6 < 9) and prematurely spill.
+    // Meanwhile 10,923 CJK chars = 32,769 bytes (~8,192 tokens, margin=2 <= 8)
+    // still spills, matching its 32,768-byte ASCII counterpart.
+    let cfg = CacheAwareConfig {
+        balance_prefix_margin_tokens: 4_096,
+        ..priced_defaults()
+    };
+    for (cjk_chars, expected) in [(87_382usize, 0usize), (10_923, 1)] {
+        let policy = CacheAwarePolicy::with_config(cfg.clone());
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let text = "語".repeat(cjk_chars);
+        seed_string_tenants(&policy, &workers, &text, &["http://w1:8000"]);
+        for _ in 0..25 {
+            workers[0].increment_load();
+        }
+        for _ in 0..7 {
+            workers[1].increment_load();
+        }
+        assert_eq!(
+            route_text(&policy, &workers, &text),
+            Some(expected),
+            "{cjk_chars} CJK chars"
+        );
+    }
+
+    // Mixed-script match ratio: 2,000 cached CJK chars (6,000 UTF-8 bytes)
+    // followed by 2,500 uncached ASCII chars (2,500 bytes) is 70.6% cached
+    // in UTF-8 bytes (> 0.5 threshold), whereas char counting sees 44.4% (< 0.5).
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        cache_threshold: 0.5,
+        ..launcher_defaults()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let prefix = "語".repeat(2_000);
+    seed_string_tenants(&policy, &workers, &prefix, &["http://w1:8000"]);
+    workers[0].increment_load();
+    let mixed = format!("{prefix}{}", "a".repeat(2_500));
+    assert_eq!(route_text(&policy, &workers, &mixed), Some(0));
+
+    // Unpartitioned text with leading marker delimiters (`\u{1}`): the tree
+    // matches the stripped key, so byte sizing must measure the stripped body.
+    // Prefix = 20 ASCII + 2 CJK = 22 chars / 26 UTF-8 bytes; suffix = 24 ASCII
+    // bytes -> 26 / 50 = 52% > 0.50 keeps w1. Sizing the unstripped text (with
+    // 4 leading `\u{1}` bytes) would scan 22 / 54 = 40.7% (< 0.50) and miss w1.
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        cache_threshold: 0.5,
+        ..launcher_defaults()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let stripped_prefix = format!("{}語語", "a".repeat(20));
+    seed_string_tenants(&policy, &workers, &stripped_prefix, &["http://w1:8000"]);
+    workers[0].increment_load();
+    let delimited = format!("\u{1}\u{1}\u{1}\u{1}{stripped_prefix}{}", "b".repeat(24));
+    assert_eq!(route_text(&policy, &workers, &delimited), Some(0));
+}
+
+#[test]
 fn an_event_index_holder_of_a_deep_prefix_keeps_it() {
     // The event-driven path prices the blocks a holder reports: 16,384
     // blocks of 4 tokens on w1 keep a 65,536-token prompt there at 25/7;

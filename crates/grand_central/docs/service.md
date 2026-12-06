@@ -59,7 +59,8 @@ Choose exactly one of `--spec-file` and `--spec-store`.
   Beside a shared lease the start is refused.
 
 - A store with no generation on file is a source too.
-  The controller starts, reads ready and declines every decision until the first apply.
+  The controller starts and reads ready.
+  Until the first apply it answers each request `Busy` with an unspecified reason, and the request's gateway decides it, or holds it and asks again.
 
 ### Listeners
 
@@ -561,8 +562,9 @@ The `client` feature turns on `follower` and `controller` together.
   The stage asks the service for it as the gRPC pair route asks for a pair, and the answer names no encoder.
   A pair the stage's own rules refuse is passed over.
 
+- An encode request with no item that names its worker is asked as its pair too.
+
 - Such a pair states its later decode as a gRPC pair does, and the stage asks for that decode again behind the prefill's answer.
-  A request with no item that names its worker is asked so too.
 
 - An encode request's ask states the caller as a pair's does, by the same call.
   Under a spec that matches on the request the service finds an encode request's binding by it, as it finds a pair's.
@@ -587,7 +589,7 @@ The `client` feature turns on `follower` and `controller` together.
   Until the first push it runs the spec its own flags mean.
 
 - A request that holds its controller's ticket is not decided so with no answer: it keeps the ticket and asks again.
-  Nor is a first ask of a band that the gateway's own spec holds: it waits on a ticket of the gateway's own, and asks again too.
+  Nor is a first ask of a band that the gateway's own spec holds: it waits on the gateway's own ticket, and asks again where no ask is out.
 
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)).
   With no session it tells nothing.
@@ -647,7 +649,20 @@ The `client` feature turns on `follower` and `controller` together.
 - That holds a single request, a pair's two sides and a decode asked again.
   An encode item whose key carries its text is placed by that text on the same ring.
 
-- Under `prefix_hash` the service places a prompt by its own ring, on another worker than the gateway's ring would.
+- A prompt under `prefix_hash` keeps the worker the gateway's own hash ring gives it.
+  The gateway's frame states where the prompt's heads stand on that ring, the deepest head's first and 64 at the most.
+  The service walks its own lay of the ring from the first of them.
+
+- That holds a pair whose two sides read the ring by the one word too, and a decode asked again.
+
+- A prompt whose request names its profile keeps that worker too: its frame states the places that the named profile reads.
+
+- One shape is still placed by the service's own ring: a prompt named to a `prefix_hash` profile under a binding whose own profile is the plain ring.
+  Its frame states its routing key's own place alone, which a profile of the plain ring reads.
+
+- A spec may name two ring rules for one model beside a match on the request.
+  Each frame then goes by the profile that decides its request.
+  A key ring's frame states its key's place, and a prefix ring's frame states its heads' places at that profile's depth.
 
 - A realtime session's set-up is asked as a `single` request of its model, with the same wait.
   Its lease is dispatched at the set-up and ends with the session, with no outcome.
@@ -870,6 +885,13 @@ The call takes no principal.
 
 - A decode call its lease refuses gives `Busy` under a reason of its own.
 
+- Under `plans.pd-pair.decode: after-prefill` the pair's lease keeps the revision of its prefill worker's row, as the first decision read it.
+  A decode call that finds the row at another revision is shed `NoEndpoints` under `prefill-gone`, and no stage is asked.
+  A status change moves no revision.
+
+- A lease restored from a gateway's page keeps no such revision.
+  Its decode call is shed the same way, and the pair keeps its first decode.
+
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`.
   No lease is issued for an encoder.
 
@@ -895,6 +917,9 @@ The call takes no principal.
 
 - The controller pushes such a spec too.
   A host whose catalog does not say `stating_tenants` or `stating_priorities` refuses the push by the field's path (`apply_pushes`), and its own engine keeps the spec it ran before.
+
+- No frame states a request's estimated uncached tokens.
+  The controller refuses a spec with a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens), by the field's path.
 
 - A request's session key is the one its frame states (`RequestFacts.session_key`).
   The controller derives none.
@@ -1597,8 +1622,14 @@ let placement = asked.place(&request)?;
 - One more request waits: a first ask with no answer, of a band the host's own spec holds under `enforce`.
   `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits the admission's longest wait at most.
 
-- Such a request asks again as one that kept its ticket, and its frame states no ticket.
-  No admission series counts it.
+- That first frame states the admission's longest wait, and the ticket keeps the ask where no answer came inside the host's wait.
+  The ticket's wait counts from that frame, so the two are one wait.
+
+- The ticket's turn then comes at once, and the ask that states it sends no frame: it waits for the first frame's answer.
+  So an answer behind the host's wait is placed, and the controller's limits charge the request once.
+
+- Where the kept ask ends with nothing decided, the request asks again by a new frame, which states no ticket.
+  The host's engine counts the request and its ticket in the admission's series, and the controller counts the request once a frame.
 
 - `Asked::unavailable` says why no answer came, and is read ahead of `place`.
   It answers the link's own `DecisionUnavailable`, a record that may grow.

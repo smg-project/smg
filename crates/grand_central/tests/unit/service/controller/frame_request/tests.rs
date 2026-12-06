@@ -90,7 +90,7 @@ impl PairAdmission for Open {
 }
 
 /// A frame that states its model and its seed, and what `edit` writes.
-fn frame_of(seed: u64, edit: impl FnOnce(&mut proto::DecideRequest)) -> Checked {
+fn frame_of(seed: u64, edit: impl FnOnce(&mut proto::DecideRequest)) -> Box<Checked> {
     let mut frame = proto::DecideRequest {
         request_id: vec![1],
         facts: Some(proto::RequestFacts {

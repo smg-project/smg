@@ -679,7 +679,7 @@ struct EngineShared {
     /// Hands a request's events to the delivery task with their release time
     /// (the per-request overhead); unused when the overhead is zero.
     deliver_tx: mpsc::UnboundedSender<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
-    kv_replay: Mutex<VecDeque<common::KvEventBatch>>,
+    kv_replay: Mutex<VecDeque<Arc<common::KvEventBatch>>>,
     prefix_cache: bool,
     block_size: u32,
     /// The engine's KV cache groups, for the prefix hit over the mirror.
@@ -699,6 +699,9 @@ struct EngineShared {
     cut_streams: watch::Sender<u64>,
     /// Wakes a paused actor.
     resume: Notify,
+    /// Wakes, at the resume, every answer the worker holds outside the actor
+    /// while the engine is paused ([`Engine::until_resumed`]).
+    resumed: Notify,
     /// The actor's last pass (or the dispatch onto an idle engine), in
     /// milliseconds on `output_clock`, and the requests it holds (running or
     /// queued): what a servicer's own bookkeeping knows about a frozen
@@ -933,7 +936,9 @@ pub(crate) struct CacheTruth {
 /// A batch as the publisher releases it to every transport.
 #[derive(Clone, Debug)]
 pub(crate) struct Published {
-    pub batch: common::KvEventBatch,
+    /// Shared with the replay buffer: a transport that needs its own copy
+    /// makes it.
+    pub batch: Arc<common::KvEventBatch>,
     /// The whole token span of each sparse cache-group store in `batch`, by
     /// event index: what the engine's `cache_full_blocks` writes as a
     /// masked group's `token_ids` (the step's full range) while the store's
@@ -1251,6 +1256,7 @@ impl Engine {
             faults: Faults::default(),
             cut_streams: watch::channel(0).0,
             resume: Notify::new(),
+            resumed: Notify::new(),
             output_clock: Instant::now(),
             last_output_ms: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
@@ -1493,6 +1499,22 @@ impl Engine {
     pub(crate) fn resume(&self) {
         self.shared.faults.paused.store(false, Ordering::Relaxed);
         self.shared.resume.notify_one();
+        self.shared.resumed.notify_waiters();
+    }
+
+    /// Returns once the engine is not paused: an answer the worker sends
+    /// without the actor (a scripted one) waits here, as a request queued on
+    /// the paused engine waits for its passes.
+    pub(crate) async fn until_resumed(&self) {
+        loop {
+            // Taken ahead of the read: a resume between the read and the
+            // wait still wakes it.
+            let resumed = self.shared.resumed.notified();
+            if !self.shared.faults.paused.load(Ordering::Relaxed) {
+                return;
+            }
+            resumed.await;
+        }
     }
 
     /// Answer every load poll of this engine with `status` instead of a
@@ -1817,25 +1839,30 @@ impl Engine {
     /// dedups any overlap by `sequence_number`).
     pub fn subscribe_kv(&self, start_seq: u64) -> KvEventStream {
         let live_rx = self.shared.kv_tx.subscribe();
-        let replay: Vec<common::KvEventBatch> = {
+        // Handles to the batches past `start_seq` (the buffer runs in sequence
+        // order) are taken under its lock; the stream copies a batch only
+        // while another holder keeps it.
+        let replay: Vec<Arc<common::KvEventBatch>> = {
             let buf = self
                 .shared
                 .kv_replay
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            buf.iter()
-                .filter(|b| b.sequence_number > start_seq)
-                .cloned()
-                .collect()
+            let first = buf.partition_point(|b| b.sequence_number <= start_seq);
+            buf.range(first..).cloned().collect()
         };
-        let replay_stream = stream::iter(replay.into_iter().map(Ok));
+        let replay_stream = stream::iter(
+            replay
+                .into_iter()
+                .map(|batch| Ok(Arc::unwrap_or_clone(batch))),
+        );
         let live_stream = stream::unfold(live_rx, |mut rx| async move {
             loop {
                 match rx.recv().await {
                     // A batch lost on the wire (drop hook) never reaches a live
                     // subscriber; it waits in the replay buffer.
                     Ok(item) if item.dropped => continue,
-                    Ok(item) => return Some((Ok(item.batch), rx)),
+                    Ok(item) => return Some((Ok(Arc::unwrap_or_clone(item.batch)), rx)),
                     // A lagged slow consumer leaves a gap; the gateway detects it
                     // and reconnects, replaying from the buffer. Skip and continue.
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1969,13 +1996,20 @@ async fn run(
             });
         }
         if let Some(batch) = step.batch {
-            {
+            // One batch for the replay buffer and every transport. The buffer
+            // lets go of the batch it drops at its bound after the lock, as it
+            // may hold the last handle.
+            let batch = Arc::new(batch);
+            let evicted = {
                 let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
-                buf.push_back(batch.clone());
+                buf.push_back(Arc::clone(&batch));
+                let mut evicted = None;
                 while buf.len() > params.kv_replay_capacity {
-                    buf.pop_front();
+                    evicted = buf.pop_front();
                 }
-            }
+                evicted
+            };
+            drop(evicted);
             let faults = &shared.faults;
             let dropped = faults
                 .drop_batches
@@ -2650,7 +2684,7 @@ impl SchedulerState {
     ) {
         let prompt_tokens = req.prompt_token_ids.len() as u32;
         let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
-        let (keys, rolling_hash, _) = prompt_blocks(ids, p.block_size as usize);
+        let (keys, rolling_hash) = prompt_blocks(ids, p.block_size as usize);
         let cached_blocks = if p.prefix_cache {
             self.pool.match_prefix(&keys, p)
         } else {
@@ -3022,8 +3056,8 @@ impl SchedulerState {
         }
 
         // ---- 4. Completion: release references, emit the terminal event ----
-        let mut still = Vec::with_capacity(self.running.len());
-        for r in std::mem::take(&mut self.running) {
+        let mut running = std::mem::take(&mut self.running);
+        running.retain(|r| {
             if r.finished() || r.events.is_closed() {
                 if r.finished() {
                     sends.push((
@@ -3036,13 +3070,14 @@ impl SchedulerState {
                         },
                     ));
                 }
-                self.release(&r, p);
+                self.release(r, p);
                 Self::forget(&mut self.held_ids, &r.request_id);
+                false
             } else {
-                still.push(r);
+                true
             }
-        }
-        self.running = still;
+        });
+        self.running = running;
         debug_assert_eq!(
             self.held_ids.values().sum::<usize>(),
             self.in_flight(),
@@ -3183,7 +3218,7 @@ impl SchedulerState {
             ids.extend_from_slice(output);
             ids
         });
-        let (keys, rolling_hash, _) = prompt_blocks(
+        let (keys, rolling_hash) = prompt_blocks(
             seq_key.as_deref().unwrap_or(&seq),
             p.block_size.max(1) as usize,
         );
@@ -3241,16 +3276,21 @@ impl SchedulerState {
         let r = &mut self.running[idx];
         let start = r.computed as usize;
         let end = start + chunk as usize;
-        r.pending.reserve(bs);
+        r.pending.reserve(bs.saturating_sub(r.pending.len()));
         for pos in start..end {
             r.pending.push(r.seq_prompt[pos]);
             if r.pending.len() == bs {
                 let index = r.held.len();
                 let key = r.seq_keys[index];
-                let tokens = std::mem::take(&mut r.pending);
                 r.held.push(key);
                 if p.prefix_cache && self.pool.register(key) {
+                    let tokens = std::mem::take(&mut r.pending);
                     stored.push(Completed { index, key, tokens });
+                    if pos + 1 < end {
+                        r.pending.reserve(bs);
+                    }
+                } else {
+                    r.pending.clear();
                 }
             }
         }
@@ -3279,15 +3319,17 @@ impl SchedulerState {
         r.generated += 1;
         r.output_ids.push(token_id);
         r.rolling_hash = fnv_step(r.rolling_hash, token_id);
-        r.pending.reserve(bs);
+        r.pending.reserve(bs.saturating_sub(r.pending.len()));
         r.pending.push(token_id);
         if r.pending.len() == bs {
             let index = r.held.len();
             let key = r.rolling_hash;
-            let tokens = std::mem::take(&mut r.pending);
             r.held.push(key);
             if p.prefix_cache && self.pool.register(key) {
+                let tokens = std::mem::take(&mut r.pending);
                 stored.push(Completed { index, key, tokens });
+            } else {
+                r.pending.clear();
             }
         }
         let r = &mut self.running[idx];
@@ -3602,22 +3644,23 @@ fn hit_over_groups(
 }
 
 /// Chunk `ids` into `block_size`-token blocks, returning each full block's
-/// cumulative-prefix content key, the rolling hash after all tokens, and the
-/// trailing partial block. The partial (< block_size) tail is never a block —
-/// matching real engines, which only cache full pages.
-fn prompt_blocks(ids: &[u32], block_size: usize) -> (Vec<u64>, u64, Vec<u32>) {
-    let mut h = FNV_OFFSET;
-    let mut keys = Vec::new();
-    let mut pending = Vec::new();
-    for &t in ids {
-        h = fnv_step(h, t);
-        pending.push(t);
-        if block_size > 0 && pending.len() == block_size {
-            keys.push(h);
-            pending.clear();
-        }
+/// cumulative-prefix content key and the rolling hash after all tokens. The
+/// partial (< block_size) tail is never a block — matching real engines,
+/// which only cache full pages.
+fn prompt_blocks(ids: &[u32], block_size: usize) -> (Vec<u64>, u64) {
+    let hash = |h: u64, tokens: &[u32]| tokens.iter().fold(h, |h, &t| fnv_step(h, t));
+    if block_size == 0 {
+        return (Vec::new(), hash(FNV_OFFSET, ids));
     }
-    (keys, h, pending)
+    let blocks = ids.chunks_exact(block_size);
+    let tail = blocks.remainder();
+    let mut keys = Vec::with_capacity(ids.len() / block_size);
+    let mut h = FNV_OFFSET;
+    for block in blocks {
+        h = hash(h, block);
+        keys.push(h);
+    }
+    (keys, hash(h, tail))
 }
 
 /// The synthetic output ids: the draw takes one of `OUTPUT_ID_COUNT` ids
@@ -3982,6 +4025,28 @@ mod tests {
             (rate - own).abs() < 1e-6,
             "{rate} vs the pass's own {own}: the first pass's {first} expired by the end"
         );
+    }
+
+    #[test]
+    fn the_requests_that_go_on_stay_in_their_vector_in_order() {
+        let p = EngineParams::default();
+        let mut st = SchedulerState::new();
+        let mut events = Vec::new();
+        for (id, max_new) in [("a", 8), ("b", 2), ("c", 8)] {
+            let (r, rx) = req(id, vec![7; 8], max_new);
+            st.enqueue(r, &p);
+            events.push(rx);
+        }
+        st.step(&p);
+        let buffer = st.running.as_ptr();
+        st.step(&p);
+        assert_eq!(
+            st.running.as_ptr(),
+            buffer,
+            "the requests that go on stay in their vector"
+        );
+        let ids: Vec<&str> = st.running.iter().map(|r| &*r.request_id).collect();
+        assert_eq!(ids, ["a", "c"], "b finished and left, the order held");
     }
 
     /// The snapshot's prefill rate: none before any pass prefilled, then
@@ -5039,7 +5104,7 @@ mod tests {
             admitted_later.is_empty(),
             "a queued request whose client left is never admitted: {admitted_later:?}"
         );
-        let (keys, _, _) = prompt_blocks(&second_prompt, p.block_size as usize);
+        let (keys, _) = prompt_blocks(&second_prompt, p.block_size as usize);
         assert_eq!(
             st.pool.match_prefix(&keys, &p),
             0,
@@ -5699,6 +5764,17 @@ mod tests {
     }
 
     #[test]
+    fn prompt_blocks_key_each_full_block_and_hash_the_partial_tail() {
+        let after = |tokens: &[u32]| tokens.iter().fold(FNV_OFFSET, |h, &t| fnv_step(h, t));
+        let ids = [7, 8, 9, 10, 11];
+        let keys = vec![after(&ids[..2]), after(&ids[..4])];
+        assert_eq!(prompt_blocks(&ids, 2), (keys.clone(), after(&ids)));
+        assert_eq!(prompt_blocks(&ids[..4], 2), (keys, after(&ids[..4])));
+        assert_eq!(prompt_blocks(&ids, 0), (vec![], after(&ids)));
+        assert_eq!(prompt_blocks(&[], 4), (vec![], FNV_OFFSET));
+    }
+
+    #[test]
     fn prompt_blocks_emit_one_chained_stored_event() {
         let p = EngineParams {
             block_size: 4,
@@ -5731,6 +5807,57 @@ mod tests {
         assert_eq!(stored[0].blocks.len(), 1, "only the third block is new");
         let second_key = Engine::block_keys(&(0..8).collect::<Vec<_>>(), 4)[1];
         assert_eq!(stored[0].parent_block_hash, Some(second_key as i64));
+    }
+
+    /// A filled block starts the next one empty: a stored block hands its
+    /// tokens on and leaves no room behind it (the next token makes the
+    /// room), and a block that is not stored is cleared in place, so a long
+    /// output keeps one block of room.
+    #[test]
+    fn a_filled_block_starts_the_next_one_empty() {
+        let on = EngineParams {
+            block_size: 4,
+            output_prefix: vec![50, 51, 52],
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("on", (0..6).collect(), 3);
+        st.enqueue(r, &on);
+        let batch = st.step(&on).batch.expect("the prompt block is stored");
+        assert_eq!(
+            stored_events(&batch)[0].blocks[0].token_ids,
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(st.running[0].pending, vec![4, 5, 50]);
+        let batch = st
+            .step(&on)
+            .batch
+            .expect("the first output block is stored");
+        assert_eq!(
+            stored_events(&batch)[0].blocks[0].token_ids,
+            vec![4, 5, 50, 51]
+        );
+        assert_eq!(
+            st.running[0].pending.capacity(),
+            0,
+            "no room behind a stored block"
+        );
+
+        let off = EngineParams {
+            prefix_cache: false,
+            ..on
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("off", (0..6).collect(), 9);
+        st.enqueue(r, &off);
+        for pass in 1..=8 {
+            st.step(&off);
+            let room = st.running[0].pending.capacity();
+            assert!(
+                (4..8).contains(&room),
+                "pass {pass}: one block of room, not {room}"
+            );
+        }
     }
 
     /// A hybrid engine's step stores one event per group, each naming the
@@ -6237,6 +6364,29 @@ mod tests {
         );
         let status = engine.fault_status();
         assert_eq!((status.drop_pending, status.dropped_total), (0, 1));
+    }
+
+    /// The replay buffer holds the published batch itself, not a copy.
+    #[tokio::test]
+    async fn a_published_batch_shares_its_events_with_its_replay_entry() {
+        let engine = live();
+        let mut published = engine.subscribe_published();
+        let _rx = submit(&engine, "a", vec![1; 64]);
+        let item = tokio::time::timeout(Duration::from_secs(5), published.next())
+            .await
+            .expect("a published batch")
+            .expect("the stream stays open");
+        assert!(!item.batch.events.is_empty(), "the batch stores blocks");
+        let replay = engine
+            .shared
+            .kv_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = replay
+            .iter()
+            .find(|entry| entry.sequence_number == item.batch.sequence_number)
+            .expect("the batch waits in the replay buffer");
+        assert_eq!(entry.events.as_ptr(), item.batch.events.as_ptr());
     }
 
     #[tokio::test]

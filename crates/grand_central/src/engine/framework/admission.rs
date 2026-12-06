@@ -9,10 +9,12 @@
 //!   its own worker's part alone.
 //! - **A send is counted** ([`Admitted::sent`]), on its request's road:
 //!   two adds a pool. It ends at its worker's next restate, where the
-//!   side's count of sends lets it go.
+//!   side's count of sends lets it go, or where its request has ended
+//!   and the count says so ([`DispatchCredit::send_ended`]).
 //!   The send of a pick that a sessions rule keeps from the profile is in
 //!   no side's count: the admissions keep a count of their own for it
 //!   ([`Admitted::untold_count`]), and a restate reads the two as one.
+//!   No end is told to that count.
 //! - **A worker joins or leaves** ([`Admitted::staffed`]). A pool is the
 //!   workers of the lists that stand for its model and side: under
 //!   bindings that hold their workers to labels, those of them that carry
@@ -50,6 +52,32 @@
 //! member's first restate. All four are sequentially consistent, so one
 //! side finds the other's word: the send adds to the member's sums, or
 //! the member's first part states it.
+//!
+//! **A send that ends.** The side's count of sends holds a send until a
+//! report of its worker states it. A line lets it go sooner, where its
+//! request ends. The engine hears that end by the word of the request's
+//! lease, and tells each profile's count that took the send
+//! ([`DispatchCredit::send_ended`]). The count keeps the ended sends of
+//! a rank on that rank's own row, beside its sends. So they go where the
+//! sends go: a push hands them on with the row, a row that a membership
+//! change drops takes them with it, and what the row's far bound lets go
+//! leaves them too. The count notes a membership change's instant beside
+//! its worker: the end of a send decided ahead of the change takes
+//! nothing of the row that stands for the worker behind it. An end moves
+//! no line's use. Each restate of the worker reads the row's sends less
+//! its ended ones ([`LineRule::part`]), at the upkeep's pass too. The
+//! count's release starts them anew, at the first read of a new report:
+//! it lets go the sends that report states, and their ends go with them.
+//! So between two reports a line reads what the last report states and
+//! the sends since it that are still in flight, and under a worker with
+//! no report the sends in flight. No count of sends changes its answer:
+//! a profile's stage reads every send until a report states it.
+//!
+//! A count with a time limit (`sent_ttl_ms`) takes no end: its line
+//! reads each send to that limit, as it did. A host that tells no end
+//! keeps that reading too. So does the send of a pick that a sessions
+//! rule keeps from the profile: the admissions' own count took it, and
+//! no end is told to that count.
 //!
 //! **The store that tightens goes first.** A request is judged under no
 //! lock, while a restate writes. Where a change takes two stores of one
@@ -117,6 +145,124 @@
 //!   worker is counted from the next snapshot.
 //! - *A list that falls between a pass's two reads of it* keeps its
 //!   members for that pass. The next whole pass lets them go.
+//! - *An end ahead of a report* is forgotten at the count's first
+//!   release through that report. A send the release leaves in the row,
+//!   one dated behind the report's sample or inside the count's report
+//!   delay, counts again from there until a later report states it: the
+//!   use reads high. So does a send whose worker's report was sampled
+//!   between its lease's issue and its dispatch: its end takes nothing.
+//!   Where no report follows, both stand to the worker's next membership
+//!   change.
+//! - *A send that a row's far bound let go* counts on across a report
+//!   that falls short of the newest such send, ended or not, until a
+//!   report reaches that send: the use reads high.
+//! - *A send decided ahead of a membership change that names its worker
+//!   and sent behind the change's removal of its rows*, as across a
+//!   leave and a return or a resize, is counted on the row that stands
+//!   again, and its end takes nothing there: the use reads one part
+//!   high, to the worker's next report or its next membership change.
+//! - *A push whose count reads its sends as ended.* Four pushes lay a
+//!   line's count so. One that turns the first line on, and one that
+//!   states a line again behind a document with none: no end reached
+//!   the count meanwhile, and which of its sends ended is known to
+//!   nobody. One that lifts the time limit of a line's count: a count
+//!   under a time limit took no end. One that states a line anew
+//!   beside lines that stood, under a report delay that no standing
+//!   count is read under: that line read no count ahead of the push.
+//!   Each of the last two lays the count so only where the push leaves
+//!   no whole count under no time limit behind: a line's count goes on
+//!   with one that is left ([`Engine::keep_from`]). In those two the
+//!   count's rows are a copy that no count tells on: a word told to
+//!   the engine that stood behind the copy's read reaches none of
+//!   them. A line's
+//!   count of whole sends stands under its time limit and its report
+//!   delay alone: the least a send to a holder counts is a setting of
+//!   a profile's own count, and of the count that a line's own term
+//!   reads ([`LineRule::left`]). A push that turns it moves no count
+//!   of whole sends. The term's count credits a remainder, so no
+//!   count that is left takes it on: under no time limit, a push that
+//!   leaves no standing count under its three settings lays it so too.
+//!   The count reads each send as ended, and takes the ends of the next
+//!   document's leases alone ([`DispatchCredit::ends_from`]). A send
+//!   under a lease that was decided ahead of the push and sent behind
+//!   it joins the ended sends at its dispatch. A send that no lease
+//!   states is recorded whole, whichever document decided it, and
+//!   counts to its worker's next report. So a line starts empty at
+//!   such a push and reads the sends decided from it on: the use reads
+//!   low by each earlier send, until that send ends or a release
+//!   through its worker's next report. Under `enforce` such a line may
+//!   pass up to its limit beside the earlier sends until then. The
+//!   other read, each send the count holds until a report states it,
+//!   would keep a send whose end the count never takes: one that ended
+//!   ahead of the line, or whose end a copy missed. Under a worker
+//!   that reports nothing that send would stand until the worker
+//!   leaves, and a line of sends alone would hold its requests by it.
+//!   The low read ends with the last earlier send.
+//!   A release through a report starts the row's ended sends anew: it
+//!   runs where the report is sampled at least the count's report
+//!   delay behind the oldest send the row holds. An earlier send that
+//!   it leaves in the row counts again from there, past its own end,
+//!   until a later report states it: the use reads high. Under a
+//!   worker with no report nothing starts anew. A count under a time
+//!   limit takes no end and reads none of its sends as ended: its line
+//!   starts with the sends it holds. Where the term's count is a copy
+//!   there, each send stands at the size the copied count gave it:
+//!   whole, where that count counts whole.
+//! - *A push that changes the report delay of a line's count alone*,
+//!   where both documents state a line and the count stands under no
+//!   time limit: the count goes on ([`Engine::keep_from`]), and the
+//!   line reads each earlier send until its end, by the next delay.
+//!   It goes on too where a profile that no line reads keeps the
+//!   settings before: that profile is built anew over a count of its
+//!   own, which takes a copy. A line that a later push states on that
+//!   copy reads its earlier sends as ended, as a line reads any copy.
+//!   A raised delay reads low by the sends that a read under the delay
+//!   before let go: those made between a report's sample less the next
+//!   delay and that sample less the delay before. The count let them
+//!   go ahead of the push, and a decision still running under the
+//!   document before lets go by its own delay once more. The end of
+//!   such a send takes nothing, and a report sampled the difference
+//!   later states it. A lowered delay opens nothing.
+//! - *A push that changes the report delay of one of two lines on a
+//!   count*, or of both to two delays, under no time limit. The
+//!   standing count stays with the line whose settings stand, or goes
+//!   on with the first of the two: two counts of a document share no
+//!   rows under two delays. The other line's count takes a copy of
+//!   that count with its ended sends, and the count hands it each word
+//!   that the standing engine tells it from the copy's read on
+//!   ([`DispatchCredit::copy_told`]). A row is read and marked under
+//!   one hold of its locks: a word is in the copy or is handed on, and
+//!   never both. So the line reads each earlier send until its end, by
+//!   the next delay, and a raised delay reads low as above. A pick
+//!   that a sessions rule keeps from its profile stands outside: the
+//!   admissions' own count takes a copy under a changed delay, and no
+//!   word is handed on to it. A count hands a word to each count that
+//!   descends from it itself: a copy that fell between takes nothing
+//!   with it. Each count reckons a word by its own cutoff. An entry of
+//!   a document with no line names no teller and hands nothing on: its
+//!   send would be born ended in the copy, which reads the same
+//!   without it.
+//! - *A word that races the store of a push.* A thread may enter under
+//!   the document that stood until the push's document and its number
+//!   both stand, and an entry that read that document speaks to its
+//!   engine to the entry's end. A count that goes on with a standing
+//!   count is that count itself ([`Engine::keep_from`]): a word told
+//!   to either engine reaches the one set of rows, and a send's end
+//!   finds the row that counted it.
+//!   Under a line the push has a count that starts taking ends read
+//!   its sends as ended once more as its last step, ahead of the store
+//!   that puts its document in force ([`Engine::succeed_again`]). A
+//!   send told to the engine that stood behind that step counts on:
+//!   one part high, to its worker's next report or its next
+//!   membership change. A copy that is told on takes such a word from
+//!   the count it was read of. Any other copy's lines read nothing of
+//!   it.
+//!   The admissions' own counts take over once more at that step too
+//!   ([`Admitted::succeed_untold`]). A pick kept from its profile that
+//!   is told to the engine that stood behind it lands in that engine's
+//!   count alone, where the push changes the count's settings or the
+//!   pick is its worker's first: the use reads low by it until its
+//!   request ends.
 //!
 //! **An admission's limits.** An admission that states limits has them
 //! kept here too, apart from its lines ([`Limited`]): one that states no
@@ -156,7 +302,7 @@ use crate::{
     },
     load::signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
     stages::cost_terms::Coefficients,
-    tracking::dispatch_credit::DispatchCredit,
+    tracking::dispatch_credit::{left, DispatchCredit, SentSettings},
 };
 
 pub(crate) mod booked;
@@ -192,20 +338,37 @@ pub(crate) const POOLS: usize = 3;
 
 /// What a request adds to a line's `sent.` terms: one request and its
 /// prompt's tokens, stated or estimated, as a count of sends takes them.
+/// A part is one request's, so it states no count of requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Part {
-    pub(crate) requests: u32,
     pub(crate) tokens: u32,
+    /// The tokens left to prefill, as lines that read them book the part
+    /// ([`Lines::sized`]): the request's estimate of them. Zero in a part
+    /// of any other lines.
+    pub(crate) uncached: u32,
 }
 
 impl Part {
     /// The part of the request `facts` state.
     pub(crate) const fn of(facts: &RequestFacts<'_>) -> Self {
         Self {
-            requests: 1,
             tokens: facts.prompt_size(),
+            uncached: 0,
         }
     }
+}
+
+/// The tokens left to prefill beside the three sums of the lines' first
+/// pool ([`Lines::since`], [`Lines::booked`], [`Lines::tried`]): what a
+/// send and a booked part add under lines that read them
+/// ([`Lines::sized`]). Each stands where its sum of whole tokens stands,
+/// moves behind it and is read behind it. Under any other lines the three
+/// stay at zero, and nobody reads them.
+#[derive(Debug, Default)]
+struct LeftSums {
+    since: AtomicI64,
+    booked: AtomicI64,
+    tried: AtomicI64,
 }
 
 /// Requests and their tokens that requests add and a restate takes.
@@ -221,7 +384,7 @@ impl Sums {
     /// ([`Self::take`]) finds it in the pool's, which took it first
     /// ([`Admitted::sent`]).
     fn add(&self, part: Part) {
-        self.requests.fetch_add(i64::from(part.requests), Release);
+        self.requests.fetch_add(1, Release);
         self.tokens.fetch_add(i64::from(part.tokens), Release);
     }
 
@@ -244,7 +407,7 @@ impl Sums {
     /// [`Self::less`] does: a read that finds a booked part gone finds
     /// the send that was counted ahead of that end ([`Lines::added`]).
     fn end(&self, part: Part) {
-        self.less((i64::from(part.requests), i64::from(part.tokens)));
+        self.less((1, i64::from(part.tokens)));
     }
 }
 
@@ -274,6 +437,16 @@ pub(crate) struct LineRule {
     /// settings wherever a term reads the sends, whatever the document's
     /// bindings say of such a rule. The line reads the two as one sum.
     pub(crate) untold: Option<Arc<DispatchCredit>>,
+    /// The coefficient of the line's own term, the tokens of the side's
+    /// sends that are left to prefill (`sent.uncached_tokens`), and zero
+    /// where the line names none.
+    pub(crate) uncached: f64,
+    /// The side's count of sends that credits a send's remainder, where
+    /// the line names its own term: a send stands there at the tokens
+    /// left to prefill, never under the count's floor. The admission's
+    /// own count beside it counts whole ([`Self::untold`]): no profile's
+    /// stage named what such a send's worker holds.
+    pub(crate) left: Option<Arc<DispatchCredit>>,
     /// The signals the sum names, each with its coefficient, as the rule
     /// of `has-room` holds them. Such a line counts a worker under a
     /// fresh value of each alone.
@@ -302,6 +475,15 @@ impl LineRule {
     /// sends: every send to the worker is counted, whichever rank took it.
     /// `cells` are the worker's named values, as its report states them:
     /// a line that names a signal reads them ([`Self::by_signals`]).
+    ///
+    /// The side's count, where it takes ends, is read as each rank's
+    /// sends less its ended ones, the sends in flight
+    /// ([`DispatchCreditPass::flying`]): the count holds an ended send
+    /// until the worker's next report. So is the count that the line's
+    /// own term reads ([`Self::left`]): an end gives back there what its
+    /// send put in, the remainder. A term never reads under zero.
+    ///
+    /// [`DispatchCreditPass::flying`]: crate::tracking::dispatch_credit::DispatchCreditPass::flying
     fn part(
         &self,
         id: WorkerId,
@@ -320,13 +502,26 @@ impl LineRule {
             used = self.terms.report_sum(row)?;
         }
         // The side's count and the admission's own, one sum: a send is in
-        // one of the two, by whether its pick's stages heard of it.
-        for sent in [&self.sent, &self.untold].into_iter().flatten() {
+        // one of the two, by whether its pick's stages heard of it. The
+        // line's own term reads the side's count that credits a remainder,
+        // and the admission's own, which counts each send whole. No end is
+        // told to the admission's own: each term reads every send it holds.
+        let own = self.uncached != 0.0;
+        let counts = [
+            (&self.sent, true, true, false),
+            (&self.left, true, false, true),
+            (&self.untold, false, true, own),
+        ];
+        for (sent, told, whole, left) in counts {
+            let Some(sent) = sent else {
+                continue;
+            };
             let facts = RequestFacts {
                 now_micros,
                 ..RequestFacts::default()
             };
             let pass = sent.pass(&facts);
+            let ends = told && sent.takes_ends();
             let mut row = Candidate {
                 id,
                 load: report.map(|(row, _)| *row),
@@ -336,7 +531,17 @@ impl LineRule {
             };
             for rank in ranks.0..ranks.0.saturating_add(ranks.1) {
                 row.dp_rank = rank;
-                self.terms.add_sent(&mut used, pass.counts(&row));
+                let counted = if ends {
+                    pass.flying(&row)
+                } else {
+                    pass.counts(&row)
+                };
+                if whole {
+                    self.terms.add_sent(&mut used, counted);
+                }
+                if left {
+                    used += counted.tokens as f64 * self.uncached;
+                }
             }
         }
         if !self.signals.is_empty() || self.capacity.is_some() {
@@ -378,8 +583,7 @@ impl LineRule {
 
     /// What `part` adds to the line's use.
     fn asked(&self, part: Part) -> f64 {
-        f64::from(part.requests) * self.terms.sent_requests
-            + f64::from(part.tokens) * self.terms.sent_tokens
+        self.terms.sent_requests + f64::from(part.tokens) * self.terms.sent_tokens
     }
 }
 
@@ -635,6 +839,13 @@ pub(crate) struct Lines {
     /// ([`Lines::unlisted`]). Lines none of whose pools was asked bear
     /// the bit over their zero.
     members: [AtomicU32; POOLS],
+    /// The floor of the count that the lines' own term reads
+    /// ([`LineRule::left`]): the least a send to a holder counts there,
+    /// and the least a request is sized at. Zero where no line names that
+    /// term ([`Self::sized`]).
+    floor: u32,
+    /// The tokens left to prefill beside the first pool's three sums.
+    left: LeftSums,
     /// What the admission's document says of the requests it holds.
     hold: Hold,
     /// The admission's name in its document: a ticket stays with it.
@@ -651,7 +862,9 @@ impl Lines {
     pub(crate) const ENCODERS: usize = 2;
 
     /// The lines of `rules` over pools that hold nobody yet: every line
-    /// is crossed until a worker is counted.
+    /// is crossed until a worker is counted. A line of the encoders is
+    /// the one that is not, from the lines' first pass on
+    /// ([`Self::encoders_absent`]).
     fn new(
         name: &str,
         bands: (i32, i32),
@@ -675,6 +888,11 @@ impl Lines {
             booked: Default::default(),
             tried: Default::default(),
             members: Default::default(),
+            floor: rules
+                .iter()
+                .find_map(|rule| rule.left.as_ref())
+                .map_or(0, |count| count.floor()),
+            left: LeftSums::default(),
             hold,
             name: name.into(),
             number: MADE.fetch_add(1, Relaxed) + 1,
@@ -691,9 +909,37 @@ impl Lines {
     /// neither. What the workers held and the limit are read as one
     /// restate left the two ([`LineSums::whole`]).
     fn used(&self, rule: &LineRule, sums: &LineSums) -> (f64, f64) {
-        let added = self.added(rule);
+        let added = self.added(rule) + self.added_left(rule);
         let (held, limit) = sums.whole();
         (held + added, limit)
+    }
+
+    /// What this host added to a line's own term since its workers'
+    /// restates, beside [`Self::added`]: the tokens left to prefill of
+    /// the parts booked, read first, and of the sends counted since.
+    /// Nothing on a line that names no such term.
+    fn added_left(&self, rule: &LineRule) -> f64 {
+        if rule.uncached == 0.0 {
+            return 0.0;
+        }
+        let left = self.left.booked.load(Acquire) + self.left.since.load(Acquire);
+        left as f64 * rule.uncached
+    }
+
+    /// Whether a line of these reads the tokens left to prefill
+    /// ([`LineRule::uncached`]): a request of such lines is sized by its
+    /// estimate of them, and each send to their first pool by what its
+    /// worker holds. Under any other lines no part states them.
+    pub(crate) const fn sized(&self) -> bool {
+        self.floor != 0
+    }
+
+    /// The tokens left to prefill of a prompt of `tokens` whose worker
+    /// holds `held` of them, as the lines' own term counts them: by the
+    /// rule of the count that term reads, under that count's floor
+    /// ([`left`]).
+    pub(crate) fn left(&self, tokens: u32, held: u32) -> u32 {
+        left(tokens, held, self.floor)
     }
 
     /// What this host added to a line since its workers' restates: the
@@ -737,10 +983,32 @@ impl Lines {
         &self.name
     }
 
+    /// Whether the encoders' pool holds no list with a worker: none of
+    /// its lists was asked yet, none stands, or the one that stands holds
+    /// no worker. A line of the encoders closes nothing then. No pass
+    /// closes the latch by it ([`Self::latched`]), no judge reads it
+    /// ([`Self::book`], [`Self::fits`]), and no ticket takes its turn by
+    /// it ([`Self::unstaffed`], [`Self::unlisted`]). A host lends the
+    /// encoders' list with a request that states an item. So until one
+    /// comes, and between two lists, a request of the held bands is
+    /// judged by its pair's lines alone.
+    ///
+    /// The state is the pool's count of members alone
+    /// ([`Self::members`]): zero, a list's count under the bit that says
+    /// no list stands, or the one of a list with no worker. Nobody takes
+    /// that bit of this pool at a read.
+    fn encoders_absent(&self) -> bool {
+        let members = self.members[Self::ENCODERS].load(Relaxed);
+        members < 2 || members & UNLISTED != 0
+    }
+
     /// Sets the latch by the lines as they stand: a line is crossed while
     /// it counts no worker, from the moment its use reaches its limit,
-    /// and until its use is at or under its reopen mark. Every restate
-    /// ends here. A request may mark a line while this pass runs
+    /// and until its use is at or under its reopen mark. A line of the
+    /// encoders is not crossed by the first of those while its pool holds
+    /// no list with a worker ([`Self::encoders_absent`]). Its flag clears
+    /// there, so it opens at its next list while its use is under its
+    /// limit. Every restate ends here. A request may mark a line while this pass runs
     /// ([`Self::book`]), and the pass writes neither word over a mark
     /// that set its flag. It stores a line's flag only where its own
     /// word differs from the flag it read: where the two agree it stores
@@ -755,12 +1023,16 @@ impl Lines {
             // this read stands.
             let was = sums.crossed.load(Relaxed);
             let (used, limit) = self.used(rule, sums);
-            let mut is = sums.workers.load(Relaxed) == 0
-                || if was {
-                    used > rule.reopen * limit
-                } else {
-                    used >= limit
-                };
+            let mut is = if sums.workers.load(Relaxed) == 0 {
+                // A line that counts no worker is crossed. A line of the
+                // encoders whose pool holds no list with a worker is not:
+                // it closes nothing, and its flag clears with its list.
+                !(rule.pool == Self::ENCODERS && self.encoders_absent())
+            } else if was {
+                used > rule.reopen * limit
+            } else {
+                used >= limit
+            };
             // Beside this pass a request alone writes the flag, and it only
             // sets it: the exchange fails only where the pass sets a flag
             // that a mark set first, and its arm changes nothing then. It
@@ -802,12 +1074,25 @@ struct Since {
     lines: Arc<Lines>,
     pool: usize,
     sums: Sums,
+    /// The tokens left to prefill of those sends, under lines that read
+    /// them ([`Lines::sized`]): the member's part of [`LeftSums::since`].
+    left: AtomicI64,
 }
 
 impl Since {
     /// Takes the sends added so far out of the pool's sum.
     fn settle(&self) {
         self.lines.since[self.pool].less(self.sums.take());
+        self.settle_left();
+    }
+
+    /// Takes the tokens left to prefill of the sends added so far out of
+    /// the lines' sum of them, behind the sends themselves.
+    fn settle_left(&self) {
+        if self.lines.sized() {
+            let taken = self.left.swap(0, Acquire);
+            self.lines.left.since.fetch_sub(taken, Release);
+        }
     }
 }
 
@@ -903,6 +1188,8 @@ impl Held {
             // between the two reads them twice, and never in neither.
             let taken = member.since.sums.take();
             let (lines, pool) = (&member.lines, member.pool);
+            // The tokens left to prefill of those sends go the same way.
+            let left = lines.sized().then(|| member.since.left.swap(0, Acquire));
             let rules = lines.rules.iter().zip(&lines.sums).zip(&mut member.parts);
             for ((rule, sums), part) in rules.filter(|((rule, _), _)| rule.pool == pool) {
                 let part_now = || {
@@ -918,6 +1205,9 @@ impl Held {
                 sums.restated(part, ready.then(part_now).flatten());
             }
             lines.since[pool].less(taken);
+            if let Some(left) = left {
+                lines.left.since.fetch_sub(left, Release);
+            }
         }
     }
 }
@@ -994,12 +1284,15 @@ pub(crate) struct Admitted {
     /// where that one is on and states a limit: its place in
     /// [`Self::limited`].
     limited_of_binding: Vec<Option<usize>>,
+    /// Whether a limit states an amount of tokens ([`Self::trues_up`]).
+    trues: bool,
     /// The age past which a report is stale (`view.max_report_age_ms`).
     max_age_micros: u64,
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
-    /// The parts that stand booked, by the key of each one's request
-    /// ([`Admitted::record`]).
+    /// What stands until a request's lease ends it, by the key of each
+    /// one's request: the part it booked ([`Admitted::record`]), and what
+    /// the limits charged it ([`Admitted::charged`]).
     bookings: booked::Bookings,
     /// The document's signals, where a line names one
     /// ([`Self::name_signals`]): none where no line does.
@@ -1007,6 +1300,9 @@ pub(crate) struct Admitted {
     /// The admissions' own counts of sends, each with its pool
     /// ([`Self::untold_count`]): one for a pool and a pair of settings.
     untold: Vec<(usize, Arc<DispatchCredit>)>,
+    /// Whether a line of an admission reads the tokens left to prefill
+    /// ([`LineRule::left`]): said once, where the admission is turned on.
+    sized: bool,
 }
 
 impl Admitted {
@@ -1018,13 +1314,24 @@ impl Admitted {
             of_binding: vec![None; bindings],
             limited: Vec::new(),
             limited_of_binding: vec![None; bindings],
+            trues: false,
             max_age_micros,
             senders: ArcSwap::default(),
             kept: Mutex::default(),
             bookings: booked::Bookings::default(),
             columns: Box::default(),
             untold: Vec::new(),
+            sized: false,
         }
+    }
+
+    /// Whether a line of an admission reads the tokens left to prefill:
+    /// the lines then take a send by the holding its decision states
+    /// ([`Self::sent_left`]). Under any other document a send reaches the
+    /// lines whole ([`Self::sent`]), and pays one test for this word where
+    /// a count of its profile credits a remainder.
+    pub(crate) const fn sized(&self) -> bool {
+        self.sized
     }
 
     /// Turns on the limits of the admission `name`, in its list's order,
@@ -1040,6 +1347,7 @@ impl Admitted {
                 *of = Some(self.limited.len());
             }
         }
+        self.trues |= limits.iter().any(Limit::counts_tokens);
         self.limited.push(Limited {
             name: name.into(),
             enforces: limits.iter().any(Limit::enforces),
@@ -1066,6 +1374,28 @@ impl Admitted {
         self.limited_of(at).map_or(&[], |(limits, ..)| limits)
     }
 
+    /// The place, among the admissions that state a limit, of the one the
+    /// binding at `at` names: what the word of a charge names its limits
+    /// by ([`Self::limits_at`]).
+    pub(crate) fn limited_place_of(&self, at: u32) -> Option<usize> {
+        self.limited_of_binding.get(at as usize).copied().flatten()
+    }
+
+    /// The limits of the admission at `place` among those that state a
+    /// limit ([`Self::limited_place_of`]): none past the last of them.
+    pub(crate) fn limits_at(&self, place: usize) -> &[Limit] {
+        let limited = self.limited.get(place);
+        limited.map_or(&[], |limited| &limited.limits)
+    }
+
+    /// Whether a limit states an amount of tokens. Such a document trues a
+    /// request up at its lease's end ([`limits::true_up`]): it takes that
+    /// end and the lease's release, and keeps what each request was
+    /// charged until then ([`Self::charged`]).
+    pub(crate) const fn trues_up(&self) -> bool {
+        self.trues
+    }
+
     /// Whether the binding at `at` names an admission that is on: one that
     /// states a line, or one that states a limit.
     pub(crate) fn named_at(&self, at: u32) -> bool {
@@ -1075,6 +1405,40 @@ impl Admitted {
     /// Whether an admission states a line: the lines read each send.
     pub(crate) fn has_lines(&self) -> bool {
         !self.admissions.is_empty()
+    }
+
+    /// Whether a line of an admission reads `count`, a count of sends
+    /// that its document's build made, as its count of whole sends
+    /// ([`LineRule::sent`]). The count that a line's own term reads
+    /// ([`LineRule::left`]) is not asked: it credits a remainder, and
+    /// goes on across a push under its own settings alone.
+    pub(crate) fn reads(&self, count: &Arc<DispatchCredit>) -> bool {
+        let mut rules = self.admissions.iter().flat_map(|of| &*of.rules);
+        let reads = |sent: &Arc<DispatchCredit>| Arc::ptr_eq(sent, count);
+        rules.any(|rule| rule.sent.as_ref().is_some_and(reads))
+    }
+
+    /// The count that `standing`'s line read in the place of a line of
+    /// this document that reads `count`: the line under the admission
+    /// of the same name, on the same pool. `None` where `standing`
+    /// states no such line that reads a count: the line is new at this
+    /// push, and read none before it. Both are counts of whole sends,
+    /// as [`Self::reads`] asks them.
+    pub(crate) fn read_before<'a>(
+        &self,
+        standing: &'a Self,
+        count: &Arc<DispatchCredit>,
+    ) -> Option<&'a DispatchCredit> {
+        let reads = |sent: &Arc<DispatchCredit>| Arc::ptr_eq(sent, count);
+        let read = |rule: &&LineRule| rule.sent.as_ref().is_some_and(reads);
+        self.admissions.iter().find_map(|own| {
+            let mut stood = standing.admissions.iter();
+            let stood = stood.find(|stood| stood.name == own.name)?;
+            own.rules.iter().filter(read).find_map(|rule| {
+                let mut before = stood.rules.iter().filter(|before| before.pool == rule.pool);
+                before.find_map(|before| before.sent.as_deref())
+            })
+        })
     }
 
     /// Whether an admission states a limit: a request is then charged
@@ -1106,19 +1470,26 @@ impl Admitted {
     /// from the profile ([`Self::dispatched_untold`]). It is a count of
     /// that kind under the same two settings, and lets a send go as that
     /// count does: at a report sampled at or after the send, at the time
-    /// limit, and with its row.
+    /// limit, and with its row. No end of a request is told to it
+    /// ([`Engine::send_ended`]): a line reads each of its sends until
+    /// one of the three. It counts every send whole, whatever `sent`
+    /// credits: no profile's stage named what such a send's worker
+    /// holds.
     pub(crate) fn untold_count(
         &mut self,
         pool: usize,
         sent: &DispatchCredit,
     ) -> Arc<DispatchCredit> {
-        let stands = |(of, count): &&(usize, Arc<DispatchCredit>)| {
-            *of == pool && count.settings == sent.settings
+        let settings = SentSettings {
+            uncached_floor: None,
+            ..sent.settings
         };
+        let stands =
+            |(of, count): &&(usize, Arc<DispatchCredit>)| *of == pool && count.settings == settings;
         if let Some((_, count)) = self.untold.iter().find(stands) {
             return Arc::clone(count);
         }
-        let count = Arc::new(DispatchCredit::new(sent.settings));
+        let count = Arc::new(DispatchCredit::new(settings));
         self.untold.push((pool, Arc::clone(&count)));
         count
     }
@@ -1139,6 +1510,7 @@ impl Admitted {
                 *of = Some(self.admissions.len());
             }
         }
+        self.sized |= rules.iter().any(|rule| rule.left.is_some());
         self.admissions.push(Admission {
             name: name.into(),
             bands,
@@ -1174,16 +1546,17 @@ impl Admitted {
     /// sends before it, so a line that counts sends needs the reports
     /// though it may read none. A line that prices the sends by their
     /// tokens needs each request's size counted, and so does a limit of
-    /// tokens, which charges that size.
+    /// tokens, which charges that size. A line that reads the tokens left
+    /// to prefill counts sends and prices them by their tokens.
     pub(crate) fn needs(&self) -> (bool, bool) {
         let rules = || {
             self.admissions
                 .iter()
                 .flat_map(|admission| admission.rules.iter())
         };
-        let loads = rules().any(|rule| rule.loads || rule.sent.is_some());
+        let loads = rules().any(|rule| rule.loads || rule.sent.is_some() || rule.left.is_some());
         let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
-        let sizes = rules().any(|rule| rule.terms.sizes_sends());
+        let sizes = rules().any(|rule| rule.terms.sizes_sends() || rule.left.is_some());
         (loads, sizes || limits.any(Limit::counts_tokens))
     }
 
@@ -1193,6 +1566,18 @@ impl Admitted {
     pub(crate) fn retry_range(&self, admission: usize) -> Option<(u16, u16)> {
         let of = self.admissions.get(admission)?;
         Some(of.hold.retry_after_s)
+    }
+
+    /// The longest wait of `admission` (`queue_timeout_ms`), where it
+    /// holds requests of the band `priority` under `enforce`: `None` for
+    /// any other band or mode, and for a place that holds no admission.
+    /// Read off the document's own table: no line is made for it, and no
+    /// lock taken ([`Self::lines`]).
+    #[cfg(feature = "follower")]
+    pub(crate) fn held_wait(&self, admission: usize, priority: i32) -> Option<Duration> {
+        let of = self.admissions.get(admission)?;
+        let holds = of.hold.enforce && of.bands.0 <= priority && priority <= of.bands.1;
+        holds.then(|| Duration::from_millis(of.hold.queue_timeout_ms.into()))
     }
 
     /// The lines of `admission` for `model`, made at the model's first
@@ -1276,6 +1661,7 @@ impl Admitted {
                     lines: Arc::clone(lines),
                     pool,
                     sums: Sums::default(),
+                    left: AtomicI64::new(0),
                 };
                 held.of.push(Member {
                     lines: Arc::clone(lines),
@@ -1476,6 +1862,25 @@ impl Admitted {
     /// a member it names may leave meanwhile, and its sums settle this
     /// send when the last table that names them falls ([`Since`]).
     pub(crate) fn sent(&self, worker: WorkerId, rank: u16, part: Part) {
+        self.sent_as(worker, rank, part, None);
+    }
+
+    /// [`Self::sent`] for a send whose decision states that its worker
+    /// holds `held` tokens of the prompt: the engine counts a send so
+    /// where one of its counts credits a remainder. Lines that read the
+    /// tokens left to prefill take the send at them too, by the rule and
+    /// the floor of the count they read ([`Lines::left`]): what that count
+    /// states of the send at its worker's next restate. A send that
+    /// states no holding counts whole there, as in that count.
+    pub(crate) fn sent_left(&self, worker: WorkerId, rank: u16, part: Part, held: u32) {
+        self.sent_as(worker, rank, part, Some(held));
+    }
+
+    /// The one body of [`Self::sent`] and [`Self::sent_left`], built once
+    /// for each: a send with no word of a holding moves the two sums of
+    /// each pool and nothing else, as before.
+    #[inline(always)]
+    fn sent_as(&self, worker: WorkerId, rank: u16, part: Part, held: Option<u32>) {
         if let Some(pools) = self.senders.load().get(&(worker, rank)) {
             #[cfg(test)]
             between();
@@ -1485,6 +1890,13 @@ impl Admitted {
                 // takes this part only once the pool has it.
                 since.lines.since[since.pool].add(part);
                 since.sums.add(part);
+                // The first pool's lines alone name their own term.
+                let lines = &since.lines;
+                if let Some(held) = held.filter(|_| since.pool == 0 && lines.sized()) {
+                    let left = i64::from(lines.left(part.tokens, held));
+                    lines.left.since.fetch_add(left, Release);
+                    since.left.fetch_add(left, Release);
+                }
             }
         }
     }
@@ -1556,11 +1968,8 @@ impl Admitted {
     /// document is spent under this one, as the standing limits settled
     /// it at the push ([`Self::settle`]).
     ///
-    /// The admissions' own counts of sends go on too, each as a count of
-    /// sends does ([`Engine::succeed`]): one takes over the entries of the
-    /// standing count of its pool under the same two settings, and one
-    /// that finds none takes a copy of the sends that pool's standing
-    /// counts hold.
+    /// The admissions' own counts of sends go on too
+    /// ([`Self::succeed_untold`]).
     pub(crate) fn succeed(&self, standing: &Self) {
         for own in &self.admissions {
             let mut stood = standing.admissions.iter();
@@ -1578,6 +1987,21 @@ impl Admitted {
                 own.succeed(stood);
             }
         }
+        self.succeed_untold(standing);
+    }
+
+    /// The admissions' own counts of sends go on from those of
+    /// `standing`, each as a count of sends does ([`Engine::succeed`]):
+    /// one takes over the entries of the standing count of its pool
+    /// under the same two settings, and one that finds none takes a copy
+    /// of the sends that pool's standing counts hold. A push runs it
+    /// twice, as it runs the counts of sends' part: where the engine
+    /// takes over, and once more as its last step
+    /// ([`Engine::succeed_again`]). The second run takes the same map
+    /// again, or makes the copy anew in the place of the first: a pick
+    /// that the standing engine was told ahead of either run is counted
+    /// once.
+    pub(crate) fn succeed_untold(&self, standing: &Self) {
         for (pool, count) in &self.untold {
             let of_pool = standing.untold.iter().filter(|(of, _)| of == pool);
             let prior: Vec<_> = of_pool.map(|(_, stood)| Arc::clone(stood)).collect();
@@ -1589,17 +2013,14 @@ impl Admitted {
     }
 
     /// Tells `each` every limit of each admission that states one: the
-    /// admission's name, the limit's place in its list, its counts in the
-    /// order of [`limits::RESULTS`], a count of zero too, and the counters
-    /// it holds now.
-    pub(crate) fn limit_counts(
-        &self,
-        mut each: impl FnMut(&str, usize, [u64; limits::RESULTS.len()], usize),
-    ) {
+    /// admission's name, the limit's place in its list, and what it has
+    /// counted ([`limits::Counts`]): its counts in the order of
+    /// [`limits::RESULTS`], a count of zero too, a refusal's two by the
+    /// first amount with no room, and the counters it holds now.
+    pub(crate) fn limit_counts(&self, mut each: impl FnMut(&str, usize, &limits::Counts)) {
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
-                let (counts, counters) = limit.read();
-                each(&limited.name, place, counts, counters);
+                each(&limited.name, place, &limit.read());
             }
         }
     }
@@ -1679,6 +2100,15 @@ impl Admitted {
     /// Tells `each` every line of each model that was asked: its use, its
     /// limit and the workers it counts.
     pub(crate) fn uses(&self, mut each: impl FnMut(AdmissionLineUse<'_>)) {
+        self.uses_told(|line, _| each(line));
+    }
+
+    /// [`Self::uses`], with the word of a line that closes nothing beside
+    /// each: a line of the encoders whose pool holds no list with a worker
+    /// ([`Lines::encoders_absent`]). The series' page reads that word:
+    /// such a line's ratio reads 0, where every other line that counts no
+    /// worker reads 1.
+    pub(crate) fn uses_told(&self, mut each: impl FnMut(AdmissionLineUse<'_>, bool)) {
         for known in &self.kept.lock().known {
             let Some(admission) = self.admissions.get(known.admission) else {
                 continue;
@@ -1686,14 +2116,17 @@ impl Admitted {
             let lines = &known.lines;
             for (line, (rule, sums)) in lines.rules.iter().zip(&lines.sums).enumerate() {
                 let (used, limit) = lines.used(rule, sums);
-                each(AdmissionLineUse {
+                let workers = sums.workers.load(Relaxed);
+                let idle = workers == 0 && rule.pool == Lines::ENCODERS && lines.encoders_absent();
+                let told = AdmissionLineUse {
                     admission: &admission.name,
                     model: &known.model,
                     line,
                     used,
                     limit,
-                    workers: sums.workers.load(Relaxed),
-                });
+                    workers,
+                };
+                each(told, idle);
             }
         }
     }
@@ -1712,7 +2145,9 @@ impl Engine {
     /// whose admissions state limits alone asks neither, and no band of a
     /// host. Its bindings that name one still take their requests to
     /// their whole decision, where each is charged
-    /// ([`Admitted::named_at`]).
+    /// ([`Admitted::named_at`]). A limit of tokens asks the lease all the
+    /// same, and no count out of line: the lease's end trues the request
+    /// up ([`Admitted::trues_up`]).
     pub(crate) fn admit(&mut self, admitted: Admitted) {
         if admitted.has_lines() {
             self.seat_flags |= ADMISSIONS;
@@ -1883,11 +2318,14 @@ pub struct AdmissionLineUse<'a> {
     pub model: &'a str,
     /// The line's place in the admission's list, from zero.
     pub line: usize,
-    /// What the line's workers hold. At `limit` the line is crossed.
+    /// What the line's workers hold. At `limit` the line is crossed. A
+    /// line of the encoders whose pool holds no list with a worker reads
+    /// zero of zero, and closes nothing.
     pub used: f64,
     /// What they can hold: each one's capacity less the headroom.
     pub limit: f64,
-    /// The workers the line counts. Zero says its reports are stale.
+    /// The workers the line counts. Zero says its reports are stale, or
+    /// that the encoders' pool holds no list with a worker.
     pub workers: u32,
 }
 

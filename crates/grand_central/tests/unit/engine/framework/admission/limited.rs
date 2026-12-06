@@ -26,11 +26,12 @@ fn requests(by: LimitBy, requests: u32) -> Limit {
 /// and the counters it holds.
 fn counted(admitted: &Admitted, name: &str) -> Vec<(u64, u64, usize)> {
     let mut limits = Vec::new();
-    admitted.limit_counts(|admission, place, counts, counters| {
+    admitted.limit_counts(|admission, place, counts| {
         if admission == name {
             assert_eq!(place, limits.len(), "the limits in the list's order");
-            let passed = counts[Answer::Passed as usize];
-            limits.push((passed, counts[Answer::WouldRefuse as usize], counters));
+            let [passed, would_refuse] =
+                [Answer::Passed, Answer::WouldRefuse].map(|answer| counts.results[answer as usize]);
+            limits.push((passed, would_refuse, counts.counters));
         }
     });
     limits

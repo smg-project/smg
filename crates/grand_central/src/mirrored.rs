@@ -226,6 +226,7 @@ pub fn request_facts() -> &'static [&'static str] {
             ring,
             ring_positions,
             decode_ring_positions,
+            held_blocks,
         }
     )
 }
@@ -408,6 +409,7 @@ pub fn shed() -> &'static [&'static str] {
             emptied_by,
             retry_after_secs,
             wait_allowed,
+            amount,
             side,
             trace
         }

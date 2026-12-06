@@ -80,12 +80,12 @@ fn door() -> (Arc<MemoryStore>, MembershipCalls) {
 /// The same under another term. The door decides over a holder of its
 /// own, built as the controller builds one.
 fn door_in(term: u64) -> (Arc<MemoryStore>, MembershipCalls) {
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     MemoryStore::set_term(store.as_ref(), term);
     let objects = holder(&store);
     (
         Arc::clone(&store),
-        MembershipCalls::based(store, feed.log, 0, objects),
+        MembershipCalls::based(store, log, 0, objects),
     )
 }
 
@@ -236,9 +236,9 @@ fn a_doors_patch_and_removal_are_decided_over_the_worker_objects() {
 
     use store::MembershipChange::{Relabelled, Removed};
 
-    let (_, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
     let journal = Arc::new(BehindAMembershipWrite {
-        log: Arc::clone(&feed.log),
+        log: Arc::clone(&log),
         told: Mutex::default(),
         owed: AtomicBool::new(false),
     });
@@ -246,7 +246,7 @@ fn a_doors_patch_and_removal_are_decided_over_the_worker_objects() {
     let store = Arc::new(MemoryStore::journaled(handed).with_decision_slots(1));
     MemoryStore::set_term(store.as_ref(), TERM);
     let objects = holder(&store);
-    let calls = MembershipCalls::based(Arc::clone(&store), feed.log, 0, Arc::clone(&objects));
+    let calls = MembershipCalls::based(Arc::clone(&store), log, 0, Arc::clone(&objects));
     let door = Arc::new(calls);
     // The membership changes `write` told the journal, and whether the
     // first release behind one came with the object of the row `gone`
@@ -502,14 +502,13 @@ fn lost_its_lead_at(
     MembershipCalls,
     Result<proto::WorkerEvent, Status>,
 ) {
-    let (_, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
     let journal = Arc::new(LosesTheLead {
-        log: Arc::clone(&feed.log),
+        log: Arc::clone(&log),
         holds: AtomicUsize::new(held),
     });
     let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(1));
     MemoryStore::set_term(store.as_ref(), TERM);
-    let log = Arc::clone(&feed.log);
     let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
     let answer = door.register(&operator(), under(TERM), request);
     (store, door, answer)
@@ -634,9 +633,9 @@ impl store::Journal for LeavesAtATelling {
 /// the telling of a status, once a case arms it: the store, the door and
 /// the journal.
 fn leaving() -> (Arc<MemoryStore>, MembershipCalls, Arc<LeavesAtATelling>) {
-    let (_, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
     let journal = Arc::new(LeavesAtATelling {
-        log: Arc::clone(&feed.log),
+        log: Arc::clone(&log),
         armed: AtomicUsize::new(0),
         at_a_row: AtomicBool::new(false),
         lets_by: AtomicUsize::new(0),
@@ -645,7 +644,6 @@ fn leaving() -> (Arc<MemoryStore>, MembershipCalls, Arc<LeavesAtATelling>) {
     let told: Arc<dyn store::Journal> = Arc::<LeavesAtATelling>::clone(&journal);
     let store = Arc::new(MemoryStore::journaled(told).with_decision_slots(1));
     MemoryStore::set_term(store.as_ref(), TERM);
-    let log = Arc::clone(&feed.log);
     let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
     (store, door, journal)
 }

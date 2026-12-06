@@ -468,15 +468,41 @@ impl Controller {
     /// blocks.
     ///
     /// It says of itself that its requests are made of frames. A frame
-    /// states one list of ring places, by the word of the binding's own
-    /// profile, and none by a canary profile's. A request that a `single`
+    /// states one list of ring places, by the word of the profile that
+    /// decides its request (its binding's own, or the one the request
+    /// names), and none by a canary profile's. A request that a `single`
     /// binding's canary takes would be decided over that list, and by the
     /// stage's own ring where the frame states none. A host's own process
     /// places it by the canary profile's own word, and may pick another
     /// worker. So the validator refuses through it a canary whose profile
-    /// reads a ring by a place of its own.
+    /// reads a ring by a place of its own. A decision made for a frame
+    /// takes no estimate of a request's uncached tokens yet either, so the
+    /// validator refuses through it a binding that matches by that
+    /// estimate (`match.uncached_tokens`).
+    ///
+    /// It takes through it two bindings of one model that read a ring by
+    /// two rules, in a document that matches by a fact of the request. A
+    /// frame's binding is found by the frame's own facts, where the frame
+    /// is made and where it is decided, and its one list is the deciding
+    /// profile's: that binding's, or the one the request names. So no
+    /// frame is decided over another profile's list, as a canary's would
+    /// be. The list is read by the deciding profile's word: a routing
+    /// value's own place, or the places of the prompt's heads. Under a
+    /// binding whose own profile places a routing value by its own text,
+    /// a frame that names a profile states that place alone.
+    ///
+    /// It holds requests, for the gateways that say they do. An ask that
+    /// says its host holds requests takes a queue ticket where an
+    /// admission under `enforce` holds it, and its turn is told on that
+    /// gateway's session. Any other ask is shed where it would be held,
+    /// as at the admission's cap. So the validator takes an admission
+    /// under `enforce` through it, over whatever catalog it is handed.
+    /// One with a line on a binding of the plan `epd` it refuses, by the
+    /// word of the frames: a frame with an item takes no step where it is
+    /// decided, and no hold would take it.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
+            .holding_requests()
             .stating_tenants()
             .stating_priorities()
             .holding_labels()
@@ -671,7 +697,7 @@ impl Controller {
         // No method of the shared state returns its store or the log that
         // store journals to: the run loop's handle of the store and the
         // readiness's handle of the log are taken here, ahead of it.
-        let (store, log) = (Arc::clone(&journal.0), Arc::clone(&journal.1.log));
+        let (store, log) = (Arc::clone(&journal.0), Arc::clone(&journal.1));
         // Under a lease another replica can take, the document door is
         // built under this replica's fence, with a spec source or with
         // none: its source writes while the replica leads, and its hook
@@ -681,7 +707,13 @@ impl Controller {
             address.unwrap_or_default(),
             &elector,
             (stood, stopped, led, Arc::clone(&lag)),
-            (journal.0, journal.1, workers.holder(), monitor.loads()),
+            (
+                journal.0,
+                journal.1,
+                journal.2,
+                workers.holder(),
+                monitor.loads(),
+            ),
             (Arc::clone(&catalog), &config.election.lease),
             config.decide_shards,
         )

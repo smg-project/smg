@@ -590,6 +590,38 @@ fn a_prompt_that_reaches_nine_boundaries_is_tried_at_the_ninth() {
     assert_eq!(places, [160, 144, 128, 112, 96, 80, 64, 48, 32, 16]);
 }
 
+/// The list of such a prompt's places stands on the heap, and it is made
+/// there once: at the size of the most heads its rule can cut, a head a
+/// boundary. A list that left at the size of the eight places it held
+/// would grow by doubling, and hold room for 32 at twenty heads. A prompt
+/// that reaches fewer of the rule's boundaries is given the rule's size
+/// too: the list is sized at its ninth head, which does not say how many
+/// follow. A prompt of eight heads and fewer has no list on the heap.
+#[test]
+fn a_list_of_many_heads_is_made_once_at_its_rules_size() {
+    let boundaries: Vec<u32> = (1..=20).map(|at| 16 * at).collect();
+    let rule = HeadRule::new(64, &boundaries);
+    let ring = ByDepth {
+        shallowest: String::new(),
+        deeper: String::new(),
+    };
+    let ids: Vec<u32> = (0..320).collect();
+    let deepest_first: Vec<u64> = (1..=20).rev().map(|at| 16 * at).collect();
+    let of = |reached: usize| {
+        let prompt = (Some(&ids[..16 * reached]), None);
+        Places::of_heads::<false>(&ring, rule, prompt, None)
+    };
+    let whole = of(20);
+    assert_eq!(whole.as_slice(), deepest_first);
+    assert_eq!(whole.spilled.capacity(), 20, "one list, of the rule's size");
+    let twelve = of(12);
+    assert_eq!(twelve.as_slice(), &deepest_first[8..]);
+    assert_eq!(twelve.spilled.capacity(), 20, "sized by its rule");
+    let eight = of(8);
+    assert_eq!(eight.as_slice(), &deepest_first[12..]);
+    assert_eq!(eight.spilled.capacity(), 0, "no list on the heap");
+}
+
 /// A scorer that scores every worker alike, and counts how often it is
 /// asked what it needs and how it places by heads.
 #[derive(Debug)]

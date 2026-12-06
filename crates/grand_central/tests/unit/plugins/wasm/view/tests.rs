@@ -554,6 +554,9 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         ring_positions: &[],
         decode_ring_positions: None,
         session_key_from_rid: false,
+        // Host-only too: the block carries none of what a worker holds of
+        // the prompt, which the estimate of its uncached tokens reads.
+        held_blocks: 6,
     };
     let exposure = Exposure {
         tenant: Reveal::Plain,

@@ -86,6 +86,7 @@ fn shadow_kind_compares_the_outcome_and_first_target() {
         emptied_by: "healthy",
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: Trace::default(),
     });
@@ -114,6 +115,7 @@ fn shadow_kind_compares_the_outcome_and_first_target() {
                 emptied_by: "not-overloaded",
                 retry_after_secs: 3,
                 wait_allowed: false,
+                amount: None,
                 side: None,
                 trace: Trace::default(),
             }),
@@ -179,6 +181,7 @@ fn the_side_of_a_pair_costs_the_refusal_no_byte() {
         emptied_by: "healthy",
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: Trace::default(),
     });
@@ -186,6 +189,29 @@ fn the_side_of_a_pair_costs_the_refusal_no_byte() {
     assert!(matches!(named, Decision::Shed(shed) if shed.side == Some(PairSide::Decode)));
     let pick = Decision::Pick(Pick::default());
     assert_eq!(pick.of_side(PairSide::Prefill), pick);
+}
+
+/// The amount that a limit's refusal names costs the refusal no byte: it
+/// stands in one the record had spare. The amounts stand in the order a
+/// refusal names them, each under the word its limit states it by, less
+/// `_per_minute`: the word a series labels it by.
+#[test]
+fn the_amount_of_a_limits_refusal_costs_the_refusal_no_byte() {
+    assert_eq!(size_of::<Option<LimitAmount>>(), 1);
+    assert_eq!(size_of::<Shed>(), 96);
+    let order = [
+        (LimitAmount::Requests, "requests"),
+        (LimitAmount::Tokens, "tokens"),
+        (LimitAmount::OutputTokens, "output_tokens"),
+        (LimitAmount::UncachedTokens, "uncached_tokens"),
+        (LimitAmount::CachedTokens, "cached_tokens"),
+    ];
+    for pair in order.windows(2) {
+        assert!(pair[0].0 < pair[1].0, "{pair:?}");
+    }
+    for (amount, word) in order {
+        assert_eq!(amount.as_str(), word);
+    }
 }
 
 /// The overlap costs the pick no byte: it shares the eight bytes the
@@ -597,6 +623,7 @@ fn every_outcome_carries_its_trace_and_only_a_pick_has_targets() {
         emptied_by: "healthy",
         retry_after_secs: 1,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace,
     });
@@ -929,15 +956,20 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 /// spells such a name there: a refusal reads a constant of the list or a
 /// stage's own name. A new word written at one of those places then enters
 /// by the list. No other file of the two folders declares a constant of
-/// one bare word but nine, none a name of the engine's own: the names of
-/// the stock filter `has-capacity`, of the stock pickers `round-robin`,
+/// one bare word but ten, none a name the engine refuses under: the names
+/// of the stock filter `has-capacity`, of the stock pickers `round-robin`,
 /// `manual`, `best` and `passthrough` and of the stock scorers
 /// `consistent-hash`, `bucket` and `least-cost`, which the stock table
-/// holds, and a header's name.
+/// holds, a header's name, and the word of a room that no road wrote,
+/// which no decision leaves the engine with.
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     // Each by its file and what the guard says of it behind the line.
-    const OTHER_WORDS: [(&str, &str); 9] = [
+    const OTHER_WORDS: [(&str, &str); 10] = [
+        (
+            "src/engine/framework.rs:",
+            ": the constant UNWRITTEN spells \"unwritten\"",
+        ),
         (
             "src/engine/framework.rs:",
             ": the constant TURNS_ITS_SET spells \"round-robin\"",

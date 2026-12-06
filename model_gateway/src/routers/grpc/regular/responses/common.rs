@@ -97,23 +97,21 @@ impl ToolLoopState {
         add_model_call_usage(&mut self.usage, usage);
     }
 
-    /// Keeps the thought of the turn `answer` ends for the first call the
-    /// loop records of it ([`Self::record_call`]), where `key` names a key
-    /// for the thought of a turn with calls. A turn without a thought asks
-    /// for no key, and a thought no recorded call took is dropped here at the
-    /// next turn.
+    /// Keeps `thought`, the thought of the turn the answer ends, for the
+    /// first call the loop records of it ([`Self::record_call`]), where `key`
+    /// names a key for the thought of a turn with calls. A turn without a
+    /// thought asks for no key, and a thought no recorded call took is
+    /// dropped here at the next turn. An owned thought is kept as it is; a
+    /// borrowed one is copied only where it is kept.
     pub fn keep_turn_thought(
         &mut self,
-        answer: &ChatCompletionResponse,
+        thought: Option<impl AsRef<str> + Into<String>>,
         key: impl FnOnce() -> Option<&'static str>,
     ) {
-        self.turn_thought = answer
-            .choices
-            .first()
-            .and_then(|choice| choice.message.reasoning_content.as_deref())
-            .filter(|thought| !thought.is_empty())
+        self.turn_thought = thought
+            .filter(|thought| !thought.as_ref().is_empty())
             .filter(|_| self.thought_key.get_or_insert_with(key).is_some())
-            .map(str::to_string);
+            .map(Into::into);
     }
 
     /// `tools` are the request's own tool definitions, read for the call's
@@ -215,6 +213,18 @@ pub(super) struct ExtractedToolCall {
     pub arguments: String,
 }
 
+impl ExtractedToolCall {
+    /// A call as the answer names it; a call with no arguments reads as an
+    /// empty object.
+    fn new(call_id: String, name: String, arguments: Option<String>) -> Self {
+        Self {
+            call_id,
+            name,
+            arguments: arguments.unwrap_or_else(|| "{}".to_string()),
+        }
+    }
+}
+
 /// One iteration's extracted tool calls, traced and split into the MCP
 /// calls (those the session exposes) and the function calls, the MCP calls
 /// capped to the request's remaining allowance (see
@@ -309,19 +319,39 @@ pub(super) fn extract_all_tool_calls_from_chat(
     if let Some(tool_calls) = &message.tool_calls {
         tool_calls
             .iter()
-            .map(|tool_call| ExtractedToolCall {
-                call_id: tool_call.id.clone(),
-                name: tool_call.function.name.clone(),
-                arguments: tool_call
-                    .function
-                    .arguments
-                    .clone()
-                    .unwrap_or_else(|| "{}".to_string()),
+            .map(|tool_call| {
+                ExtractedToolCall::new(
+                    tool_call.id.clone(),
+                    tool_call.function.name.clone(),
+                    tool_call.function.arguments.clone(),
+                )
             })
             .collect()
     } else {
         Vec::new()
     }
+}
+
+/// The tool calls of an answer nothing reads after them, moved out of it
+/// rather than copied.
+pub(super) fn take_all_tool_calls_from_chat(
+    response: ChatCompletionResponse,
+) -> Vec<ExtractedToolCall> {
+    response
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|choice| choice.message.tool_calls)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|tool_call| {
+            ExtractedToolCall::new(
+                tool_call.id,
+                tool_call.function.name,
+                tool_call.function.arguments,
+            )
+        })
+        .collect()
 }
 
 /// The model's argument payload as the object the hosted-tool merge needs,

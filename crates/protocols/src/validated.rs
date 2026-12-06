@@ -1056,46 +1056,60 @@ where
 {
     type Rejection = Response;
 
-    async fn from_request(mut req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        // A body under `gzip` alone is decoded as it is read below, see
-        // [`gunzipped`]; any other coding, or more than one, is the 415.
-        // The request is bound anew only here: a request without the
-        // header is not moved.
-        if undecodable_content_encoding(&req).is_some() {
-            req = gunzipped(req).map_err(|message| {
-                with_accept_encoding_identity(rejection(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "json_parse_error",
-                    None,
-                    message,
-                ))
-            })?;
-        }
-        // A body under the plain `application/json` content type is read and
-        // parsed once, directly; axum's extractor parses it a second time only
-        // when that fails, so that the rejection names the path of the failing
-        // field as before. (axum's extractor always parses with path tracking,
-        // a chain of allocations per nested value: 118 of a tool-heavy chat
-        // request's 2,652 allocation calls, measured 2026-10-21.) Any other
-        // content type goes to axum's extractor as a whole, which decides what
-        // it accepts and how it refuses.
-        let data = if has_plain_json_content_type(&req) {
-            let bytes = Bytes::from_request(req, state)
-                .await
-                .map_err(|err| json_rejection(JsonRejection::from(err)))?;
-            // A body long enough to hold this thread for milliseconds is
-            // read on the blocking pool; every other one here, as before.
-            if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
-                return read_on_pool(bytes).await;
+    // A plain fn that returns its block: the block holds the request once,
+    // where an async fn holds the request argument and its binding both, in
+    // the future axum allocates for every call.
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "an async fn keeps a by-value argument twice in its state machine (the captured argument and the rebound local); the async move block holds each once"
+    )]
+    fn from_request(
+        mut req: Request,
+        state: &S,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        async move {
+            // A body under `gzip` alone is decoded as it is read below, see
+            // [`gunzipped`]; any other coding, or more than one, is the 415.
+            // The request is bound anew only here: a request without the
+            // header is not moved.
+            if undecodable_content_encoding(&req).is_some() {
+                req = gunzipped(req).map_err(|message| {
+                    with_accept_encoding_identity(rejection(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "json_parse_error",
+                        None,
+                        message,
+                    ))
+                })?;
             }
-            typed(&bytes)?
-        } else {
-            let Json(data) = Json::<T>::from_request(req, state)
-                .await
-                .map_err(json_rejection)?;
-            data
-        };
-        checked(data)
+            // A body under the plain `application/json` content type is read
+            // and parsed once, directly; axum's extractor parses it a second
+            // time only when that fails, so that the rejection names the path
+            // of the failing field as before. (axum's extractor always parses
+            // with path tracking, a chain of allocations per nested value: 118
+            // of a tool-heavy chat request's 2,652 allocation calls, measured
+            // 2026-10-21.) Any other content type goes to axum's extractor as
+            // a whole, which decides what it accepts and how it refuses.
+            let data = if has_plain_json_content_type(&req) {
+                let bytes = Bytes::from_request(req, state)
+                    .await
+                    .map_err(|err| json_rejection(JsonRejection::from(err)))?;
+                // A body long enough to hold this thread for milliseconds is
+                // read on the blocking pool; every other one here, as before.
+                if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+                    return read_on_pool(bytes).await;
+                }
+                typed(&bytes)?
+            } else {
+                // Boxed: axum's extractor future is the largest of the three
+                // here, and only a body under another content type takes it.
+                let Json(data) = Box::pin(Json::<T>::from_request(req, state))
+                    .await
+                    .map_err(json_rejection)?;
+                data
+            };
+            checked(data)
+        }
     }
 }
 
@@ -1328,6 +1342,28 @@ mod tests {
 
     impl Normalizable for TestRequest {
         // Use default no-op implementation
+    }
+
+    #[test]
+    fn the_extractor_future_is_smaller_than_the_axum_json_future_it_falls_back_to() {
+        // axum allocates the future of every handler call, and this future
+        // is one state of it: the fallback for another content type is boxed,
+        // so its 896 bytes are paid on that branch alone.
+        let request = || {
+            Request::builder()
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .expect("the request builds")
+        };
+        let ours = size_of_val(&ValidatedJson::<ChatCompletionRequest>::from_request(
+            request(),
+            &(),
+        ));
+        let axums = size_of_val(&Json::<ChatCompletionRequest>::from_request(request(), &()));
+        assert!(
+            ours < axums,
+            "the extractor future holds {ours} bytes, the axum Json future {axums}"
+        );
     }
 
     #[tokio::test]

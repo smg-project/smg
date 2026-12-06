@@ -104,7 +104,7 @@ fn a_pair_that_names_no_profile_of_its_binding_is_answered_400_for_no_side() {
     let inputs = PlacementInputs::default();
     let declined = declined_name();
     let PairFailure { role, verdict } = *pair_unplaced(
-        &registry, &policies, MODEL, &pairs, None, &inputs, &declined, None, None,
+        &registry, &policies, MODEL, &pairs, None, &inputs, &declined, None, None, None,
     );
     assert_eq!(role, WorkerRole::Single);
     holds_the_400(verdict);

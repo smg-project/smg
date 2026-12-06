@@ -7,6 +7,8 @@
 //! text for every merged message, or lets the text of the evidence grow push
 //! by push, fails a test rather than moving a number inside a benchmark's
 //! noise.
+//! The drain of a part the transcription form does not read is pinned by
+//! the bytes it holds at its peak.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
@@ -38,6 +40,19 @@ use serde_json::{json, Value};
 thread_local! {
     /// Allocation and reallocation calls this thread made.
     static CALLS: Cell<usize> = const { Cell::new(0) };
+    /// Bytes this thread holds from the allocator.
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    /// The most [`LIVE`] reached since the last [`peak_held_during`] began.
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Moves [`LIVE`] by `delta` bytes and [`PEAK`] along when it rises past it.
+fn hold(delta: isize) {
+    let live = LIVE.with(|live| {
+        live.set(live.get() + delta);
+        live.get()
+    });
+    PEAK.with(|peak| peak.set(peak.get().max(live)));
 }
 
 struct Counting;
@@ -45,17 +60,20 @@ struct Counting;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         CALLS.with(|calls| calls.set(calls.get() + 1));
+        hold(layout.size() as isize);
         // SAFETY: the same layout contract as the caller's, forwarded to the system allocator.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        hold(-(layout.size() as isize));
         // SAFETY: `ptr` came from `alloc` with this layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         CALLS.with(|calls| calls.set(calls.get() + 1));
+        hold(new_size as isize - layout.size() as isize);
         // SAFETY: `ptr` came from `alloc` with this layout; the caller upholds `new_size`.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -69,6 +87,16 @@ fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = CALLS.with(Cell::get);
     let out = work();
     (out, CALLS.with(Cell::get) - before)
+}
+
+/// What `work` returns, and the most bytes this thread held during it
+/// beyond what it held when `work` began.
+#[cfg(feature = "axum")]
+fn peak_held_during<T>(work: impl FnOnce() -> T) -> (T, isize) {
+    let start = LIVE.with(Cell::get);
+    PEAK.with(|peak| peak.set(start));
+    let out = work();
+    (out, PEAK.with(Cell::get) - start)
 }
 
 /// An id is its prefix, an underscore and 50 lowercase hex digits, built in
@@ -417,4 +445,116 @@ fn reading_the_text_of_message_evidence_allocates_once() {
 
     let (none, calls) = read(json!([{"role": "user", "content": [image, empty]}]));
     assert_eq!((none.as_str(), calls), ("", 0), "no text, no buffer");
+}
+
+/// A part the transcription form does not read (here a file under another
+/// name) is drained one chunk at a time: while the body arrives frame by
+/// frame, a part sixteen times larger holds at most one frame more at the peak.
+#[cfg(feature = "axum")]
+#[test]
+fn draining_an_ignored_part_holds_a_chunk_not_the_part() {
+    use std::{
+        convert::Infallible,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use axum::{
+        body::Body,
+        extract::DefaultBodyLimit,
+        handler::Handler,
+        http::{Request, StatusCode},
+    };
+    use bytes::Bytes;
+    use openai_protocol::multipart::AudioTranscriptionMultipart;
+
+    const BOUNDARY: &str = "pinboundary";
+    const FRAME: usize = 64 << 10;
+
+    /// The form, its ignored part made frame by frame, each frame behind one
+    /// pending poll, as a body read from a connection.
+    struct Arriving {
+        head: Option<Bytes>,
+        left: usize,
+        tail: Option<Bytes>,
+        polled: bool,
+    }
+
+    impl http_body::Body for Arriving {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
+            if !self.polled {
+                self.polled = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.polled = false;
+            let frame = if let Some(head) = self.head.take() {
+                head
+            } else if self.left > 0 {
+                let len = self.left.min(FRAME);
+                self.left -= len;
+                Bytes::from(vec![b'x'; len])
+            } else if let Some(tail) = self.tail.take() {
+                tail
+            } else {
+                return Poll::Ready(None);
+            };
+            Poll::Ready(Some(Ok(http_body::Frame::data(frame))))
+        }
+    }
+
+    let form = |ignored: usize| {
+        let head = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n\
+             --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFFWAVE\r\n\
+             --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"extra\"; filename=\"x.bin\"\r\n\r\n"
+        );
+        let body = Arriving {
+            head: Some(Bytes::from(head)),
+            left: ignored,
+            tail: Some(Bytes::from(format!("\r\n--{BOUNDARY}--\r\n"))),
+            polled: false,
+        };
+        Request::builder()
+            .method("POST")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(Body::new(body))
+            .expect("the request builds")
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime of one thread");
+    let handler = (|form: AudioTranscriptionMultipart| async move {
+        assert_eq!(
+            form.audio.bytes.as_ref(),
+            b"RIFFWAVE",
+            "the audio part is read"
+        );
+        StatusCode::OK
+    })
+    .layer(DefaultBodyLimit::max(32 << 20));
+    let held = |ignored: usize| {
+        let request = form(ignored);
+        let (response, peak) =
+            peak_held_during(|| runtime.block_on(Handler::call(handler.clone(), request, ())));
+        assert_eq!(response.status(), StatusCode::OK);
+        peak
+    };
+    // Warm: what the first call of a thread sets up is not the pin's.
+    held(FRAME);
+    let (one, sixteen) = (held(1 << 20), held(16 << 20));
+    eprintln!("peak bytes held draining an ignored part of 1 MiB and 16 MiB: {one} and {sixteen}");
+    assert!(
+        sixteen <= one + FRAME as isize,
+        "a part sixteen times larger holds no more than one frame more: {sixteen} against {one}"
+    );
 }

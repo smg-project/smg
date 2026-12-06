@@ -8,7 +8,7 @@
 //! editor cannot parse (in practice: a non-object) takes the `Value` path,
 //! whose bytes every raw edit reproduces.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use serde::{
     de::{self, MapAccess, Visitor},
@@ -97,17 +97,11 @@ fn serialize_request_body_impl<T: Serialize>(
     // Edits only swap the model id, append the DP rank, or strip fields, so
     // the first pass plus the two inserted values bounds the reserialization.
     let mut extra = 0;
-    if let Some(model) = canonical_model {
-        let model = to_raw_value(model).map_err(RequestBodyError::Serialize)?;
-        extra += model.get().len();
-        body.set_model(model);
-    }
     // `Worker::prepare_request` on the raw slices, for the built-in edit
-    // (`Worker::uses_builtin_prepare_request`): the DP rank goes in after
-    // the model rewrite and before the strip, the order the Value pipeline
-    // runs, so the wire bytes are the same. A worker with its own
-    // `prepare_request` keeps the Value pipeline so its edits and errors
-    // still apply.
+    // (`Worker::uses_builtin_prepare_request`): the DP rank goes in before
+    // the strip, the order the Value pipeline runs, so the wire bytes are
+    // the same. A worker with its own `prepare_request` keeps the Value
+    // pipeline so its edits and errors still apply.
     if worker.mutates_request() {
         let rank = match worker.dp_rank() {
             Some(rank) if worker.uses_builtin_prepare_request() => rank,
@@ -127,6 +121,23 @@ fn serialize_request_body_impl<T: Serialize>(
     }
     if strip_defaults {
         body.strip_default_sglang_fields();
+    }
+    // The model swap goes last: it replaces, in place, the value of a field
+    // neither edit above touches, so the bytes are those of the Value
+    // pipeline, which swaps first. Where it is the only edit, the canonical
+    // id is laid over the old one in the first pass's own buffer, whose
+    // slack takes a longer id, instead of the whole body being written again.
+    if let Some(model) = canonical_model {
+        let model = to_raw_value(model).map_err(RequestBodyError::Serialize)?;
+        if !body.mutated() {
+            if let Some(range) = body.model_range(&bytes, &model) {
+                drop(body);
+                bytes.splice(range, model.get().bytes());
+                return Ok(bytes);
+            }
+        }
+        extra += model.get().len();
+        body.set_model(model);
     }
     if body.mutated() {
         let mut out = Vec::with_capacity(bytes.len() + extra);
@@ -159,6 +170,36 @@ fn append_last_field(
     body.extend_from_slice(b"\":");
     serde_json::to_writer(&mut *body, &value).map_err(RequestBodyError::Serialize)?;
     body.push(b'}');
+    Ok(true)
+}
+
+/// The member a stream's worker is asked for its usage frame by.
+const STREAM_OPTIONS: &str = "stream_options";
+
+/// Asks the worker of `body`, a streamed chat or completions request as
+/// its serialized object, for the stream's usage frame: the member
+/// `stream_options.include_usage` set to `true`. Answers whether the
+/// gateway wrote it: a request that asks for the frame itself is left.
+///
+/// A body that names no `stream_options` takes the member as its last
+/// field, in the buffer's own slack. Any other body is read by the raw
+/// editor, which rewrites that one member ([`RawBody::ask_usage_frame`]).
+pub(crate) fn ask_usage_frame(body: &mut Vec<u8>) -> serde_json::Result<bool> {
+    const LAST: &[u8] = br#","stream_options":{"include_usage":true}}"#;
+    let named = memchr::memmem::find(body, STREAM_OPTIONS.as_bytes()).is_some();
+    if !named && body.len() >= 3 && body.last() == Some(&b'}') {
+        body.pop();
+        body.extend_from_slice(LAST);
+        return Ok(true);
+    }
+    let asked = {
+        let mut raw = RawBody::parse(body)?;
+        if !raw.ask_usage_frame()? {
+            return Ok(false);
+        }
+        raw.to_bytes(Some(body.len() + LAST.len()))?
+    };
+    *body = asked;
     Ok(true)
 }
 
@@ -238,6 +279,21 @@ impl<'a> RawBody<'a> {
         }
     }
 
+    /// The bytes [`Self::set_model`] would replace with `canonical_model`,
+    /// as a range of `bytes`, the buffer the body was parsed from: `None`
+    /// where the body names no model, already names that one, or holds a
+    /// model value that is not a slice of `bytes`.
+    fn model_range(&self, bytes: &[u8], canonical_model: &RawValue) -> Option<Range<usize>> {
+        let (_, value) = self.fields.iter().find(|(name, _)| name == "model")?;
+        let old = value.get();
+        if old == canonical_model.get() {
+            return None;
+        }
+        let start = old.as_ptr().addr().checked_sub(bytes.as_ptr().addr())?;
+        let end = start.checked_add(old.len())?;
+        (end <= bytes.len()).then_some(start..end)
+    }
+
     /// `serde_json::Map::insert` under `preserve_order`: an existing field
     /// keeps its position, a new one goes last. A value equal to the one
     /// present changes nothing, so the body stays unmutated. `name` outlives
@@ -280,6 +336,25 @@ impl<'a> RawBody<'a> {
                 self.mutated = true;
             }
         }
+    }
+
+    /// Sets `stream_options.include_usage` to `true` where the request does
+    /// not ask for its stream's usage frame itself, and answers whether it
+    /// did so. The client's other stream options stay, but for
+    /// `continuous_usage_stats`: beside the frame the gateway asked for it
+    /// would put usage on every chunk, which that client did not read.
+    pub(crate) fn ask_usage_frame(&mut self) -> serde_json::Result<bool> {
+        let stated = self.get(STREAM_OPTIONS).map(RawValue::get);
+        let stated = stated.map(serde_json::from_str::<Option<serde_json::Map<String, _>>>);
+        let mut options = stated.transpose()?.flatten().unwrap_or_default();
+        let asks = |asked: &serde_json::Value| asked.as_bool() == Some(true);
+        if options.get("include_usage").is_some_and(asks) {
+            return Ok(false);
+        }
+        options.insert("include_usage".to_owned(), true.into());
+        options.remove("continuous_usage_stats");
+        self.insert(STREAM_OPTIONS, to_raw_value(&options)?);
+        Ok(true)
     }
 
     /// The wire bytes, into a buffer pre-sized from the incoming request

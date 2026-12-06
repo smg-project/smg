@@ -738,6 +738,7 @@ fn what_a_shadow_said_names_its_binding_its_kind_and_its_first_target() {
         None,
         now,
         word,
+        single::Unstepped,
     );
     // The shadow's picker takes the row behind the live pick's: the live
     // pick's alternate.

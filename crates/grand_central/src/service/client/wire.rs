@@ -111,7 +111,8 @@ pub(crate) fn request(
             session_key_from_rid: facts.session_key_from_rid,
             // The places the request states, as many as a frame carries.
             // What makes the request states them where the frame is to
-            // carry them: a value's own place, one entry.
+            // carry them: a value's own place, one entry, or the places
+            // of its heads, the deepest head's first.
             ring_positions: {
                 let places = facts.ring_positions;
                 places[..places.len().min(MAX_RING_POSITIONS)].to_vec()
@@ -367,7 +368,9 @@ pub(crate) fn decided_asking(
             emptied_by: emptied_by(&shed.emptied_by),
             retry_after_secs: narrow(shed.retry_after_secs, "shed.retry_after_secs")?,
             wait_allowed: shed.wait_allowed,
-            // The message has no field for the side of a pair.
+            // The message has no field for the amount a limit's refusal
+            // names, and none for the side of a pair.
+            amount: None,
             side: None,
             trace,
         }),

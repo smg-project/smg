@@ -37,7 +37,9 @@ use smg_grand_central::{
     tracking::{Outcome, Placement, Side, TransportClass},
 };
 
-use super::{by_answer, conversations, handed, pair, ruled, worded, Host, Run, MODEL, RING};
+use super::{
+    by_answer, conversations, end_tokens, handed, pair, ruled, worded, Host, Run, MODEL, RING,
+};
 
 /// The prompt a request by the one call states: 1,024 token ids, the size
 /// the plain request states.
@@ -294,7 +296,7 @@ pub(super) fn said(placement: &mut Placement<'_>) {
     placement.sent(Side::Single);
     let mut end =
         Outcome::reported(200, TransportClass::Ok).with_served(Side::Single, placement.id());
-    end.tokens_in = 1_024;
+    end.tokens_in = end_tokens();
     placement.ended(Side::Single, end);
 }
 

@@ -160,7 +160,7 @@ fn charged(engine: &InProcess) -> (u64, u64) {
     let mut counts = [0; 5];
     admitted
         .expect("an admission is on")
-        .limit_counts(|_, _, of_the_limit, _| counts = of_the_limit);
+        .limit_counts(|_, _, of_the_limit| counts = of_the_limit.results);
     (counts[0], counts[1])
 }
 
@@ -229,15 +229,17 @@ fn an_encode_request_is_asked_once_at_each_entry_of_its_decision() {
     assert_eq!(asked(), ((3, 0), (3, 3)), "refused, and not judged");
 }
 
-/// An admission under `log-only` at a `share` under 1 keeps a booking, and
-/// no lease that these entries issue ends one yet. So at each entry the
-/// request takes the admission's step and its booking ends at once, as a
-/// pair's does at an entry that issues no lease. It is counted against the
-/// room that the kept bookings leave, and no part of it stays booked.
-/// Three requests in a row pass at each entry, in a room of two: a part
-/// that stayed booked would leave the third none.
+/// An admission under `log-only` at a `share` under 1 keeps a booking. At
+/// an entry that issues no lease the request takes the admission's step
+/// and its booking ends at once, as a pair's does there. It is counted
+/// against the room that the kept bookings leave, and no part of it stays
+/// booked: three requests in a row pass at each such entry, in a room of
+/// two. The entry that issues a lease keeps the booking under the pair's
+/// lease, as a pair's is kept. So two requests pass there and book, and
+/// the third counts `would-hold` and is placed at once with no part
+/// booked.
 #[test]
-fn an_encode_request_under_a_share_is_counted_and_books_nothing() {
+fn an_encode_request_under_a_share_books_under_its_lease_alone() {
     // Two prefills of two sends each: this host's half of that room is two.
     let host = admitting_at(100, 2, 0.5);
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
@@ -279,6 +281,7 @@ fn an_encode_request_under_a_share_is_counted_and_books_nothing() {
         assert!(unleased.expect("a decision").pick().is_some());
     }
     assert_eq!(judged(entry), (6, 0), "a deciding thread's entry");
+    assert_eq!(booked(), [0.0], "no part stays booked");
     let mut leases = Vec::new();
     for _ in 0..3 {
         let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
@@ -286,8 +289,8 @@ fn an_encode_request_under_a_share_is_counted_and_books_nothing() {
         assert!(leased.lease.is_some(), "no lease: {:?}", leased.decision);
         leases.push(leased);
     }
-    assert_eq!(judged(entry), (9, 0), "the entry that issues a lease");
-    assert_eq!(booked(), [0.0], "no part stays booked");
+    assert_eq!(judged(entry), (8, 1), "the entry that issues a lease");
+    assert_eq!(booked(), [2.0], "two parts stay booked under their leases");
 }
 
 /// A request that its decision declines ahead of its pass is asked nothing
@@ -358,7 +361,9 @@ fn an_encode_request_declined_ahead_of_its_pass_is_asked_nothing() {
 /// and phase, whatever plan its binding states. At each entry the request
 /// is charged in the limit and judged over the line, and its decision then
 /// declines it under the binding's name. A limit in `enforce` with no room
-/// answers it the limits' shed ahead of that decline.
+/// answers it the limits' shed ahead of that decline. Lines that keep a
+/// booking hold no such request: at a `share` under 1 it is counted, and
+/// books nothing.
 #[test]
 fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
     let pair = PolicySpec::pair_presets("power_of_two", "power_of_two");
@@ -410,6 +415,72 @@ fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
     let (leased, _) = leased.expect("a decision");
     assert!(shed_by_its_limit(&leased.decision) && leased.lease.is_none());
     assert_eq!(asked(), ((3, 0), (3, 3)), "refused, and not judged");
+
+    // At a `share` under 1 the lines keep a booking, and no hold takes a
+    // request of a pair's binding. The entry that issues a lease counts it
+    // against the room, and its booking ends at once: three pass in a row
+    // in a room of two.
+    let pair = PolicySpec::pair_presets("power_of_two", "power_of_two");
+    let shared = admitting_under(pair.expect("the presets"), 100, 2, 0.5);
+    let (entry, asks) = (&shared.engine, Banded(shared.asks(said)));
+    for _ in 0..3 {
+        let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
+        let (leased, _) = leased.expect("a decision");
+        assert_eq!(declined_under(&leased.decision), Some(BINDING));
+    }
+    assert_eq!(judged(entry), (3, 0), "counted where a lease is issued");
+    let mut used = Vec::new();
+    entry.admission_lines(|line| used.push(line.used));
+    assert_eq!(used, [0.0], "no part stays booked");
+}
+
+/// An encode request with an item whose binding is a single's is asked of
+/// that binding's admission too. Under a line that reads the tokens left
+/// to prefill it has no estimate, and counts at its whole prompt. The
+/// step that judges it under `log-only` at the whole `share` writes no
+/// sum, and the one that books it at a `share` under 1 ends its booking
+/// at once, with what it moved in. So the line reads nothing behind it at
+/// either share, at the lists' own decision and at the entry that issues a
+/// lease: six requests in a row pass a line of three whole prompts.
+#[test]
+fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let lines = json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 6144 }]);
+    for share in [1.0, 0.5] {
+        let single = PolicySpec::preset("round_robin").expect("a built-in preset");
+        let host = admitting_over(single, lines.clone(), (100, share), 2);
+        let mut placed = EncodePlaced::new();
+        let (entry, now) = (&host.engine, Instant::now());
+        for _ in 0..3 {
+            let mut request = Request {
+                id: b"",
+                facts: RequestFacts {
+                    model: "model-a",
+                    phase: Phase::Prefill,
+                    priority: -100,
+                    prompt_tokens: 4_096,
+                    ..RequestFacts::default()
+                },
+                constraints: Constraints::default(),
+            };
+            let lists = host.lists(said);
+            let decided = lists.decide(entry, None, now, &mut request, items, &mut placed);
+            assert_eq!(declined_under(&decided), Some(BINDING), "{decided:?}");
+            let asks = Banded(host.asks(said));
+            let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
+            let (leased, _) = leased.expect("a decision");
+            assert_eq!(declined_under(&leased.decision), Some(BINDING));
+        }
+        assert_eq!(judged(entry), (6, 0), "share {share}: each one passes");
+        let mut used = Vec::new();
+        entry.admission_lines(|line| used.push(line.used));
+        assert_eq!(used, [0.0], "share {share}: nothing stays on the line");
+    }
 }
 
 /// A request with an item that states a mask of its own is left to its
@@ -451,14 +522,13 @@ fn a_request_left_to_its_pair_has_its_encoders_list_asked() {
     assert_eq!(counted, [2, 2], "each line counts its list's two workers");
 }
 
-/// A request with no item needs no encoder: their pool is off its road
-/// at each entry of an encode request, as it is by the placing call. A
-/// model with no encoder keeps its encoders' line crossed, so such a
-/// request counts `would-hold` at each entry, and is decided as its pair
-/// all the same. A request with an item has that pool on its road: it
-/// passes its admission, and its decision finds it no encoder.
+/// Under a model with no encoder the encoders' line counts no worker, and
+/// such a line closes nothing. So a request with no item passes at each
+/// entry of an encode request, by its pair's lines alone, as it does by
+/// the placing call, and is decided as its pair. A request with an item
+/// passes its admission too, and its decision finds it no encoder.
 #[test]
-fn a_request_with_no_item_passes_by_no_empty_pool_of_the_encoders() {
+fn a_model_with_no_encoder_holds_no_request_at_an_entry() {
     let host = admitting_by_its_encoders(0);
     let said = (&[][..], &[1, 1][..]);
     let keys = [Identity::plain("item")];
@@ -489,18 +559,22 @@ fn a_request_with_no_item_passes_by_no_empty_pool_of_the_encoders() {
 
     let decided = own(bare, &mut placed);
     assert!(decided.pick().is_some(), "decided as its pair: {decided:?}");
-    assert_eq!(judged(entry), (0, 1), "the lists' own decision");
+    assert_eq!(judged(entry), (1, 0), "the lists' own decision");
     let unleased = entry.decide_encode_without_lease(&asks, bare, &mut placed, now);
     assert!(unleased.expect("a decision").pick().is_some());
-    assert_eq!(judged(entry), (0, 2), "a deciding thread's entry");
+    assert_eq!(judged(entry), (2, 0), "a deciding thread's entry");
     let leased = entry.decide_encode_at(&asks, bare, &mut placed, || now);
     let (leased, _) = leased.expect("a decision");
     assert!(leased.lease.is_some(), "no lease: {:?}", leased.decision);
-    assert_eq!(judged(entry), (0, 3), "the entry that issues a lease");
+    assert_eq!(judged(entry), (3, 0), "the entry that issues a lease");
 
     let shed = own(item, &mut placed);
     assert!(shed.pick().is_none(), "no encoder for its item: {shed:?}");
-    assert_eq!(judged(entry), (1, 3), "an item's road holds that pool");
+    assert_eq!(
+        judged(entry),
+        (4, 0),
+        "it passes to the decision that sheds it"
+    );
 }
 
 /// A request with no item has its encoders' list asked its word at an

@@ -491,7 +491,7 @@ fn a_set_up_writes_no_row_of_the_selection_metric() {
 /// registry ahead of the case's first request, as a gateway's start lets
 /// it: a send told ahead of its worker's join leaves the count of sends at
 /// that join. A ticket waits `wait_ms` at the longest.
-async fn holding_on(router: &Router, wait_ms: u32) {
+pub(super) async fn holding_on(router: &Router, wait_ms: u32) {
     let engine = holding_engine(&router.worker_registry, wait_ms, false);
     router.policy_registry.set_engine(engine);
     tokio::task::yield_now().await;

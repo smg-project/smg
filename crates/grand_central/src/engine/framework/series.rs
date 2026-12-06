@@ -20,7 +20,7 @@ use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 
 use super::{
     admission::{self, AdmissionCount, AdmissionResult, TicketCounts, WAIT_BOUNDS_MICROS},
-    limits::RESULTS,
+    limits::{Counts, RESULTS},
     Engine,
 };
 
@@ -56,7 +56,7 @@ const WAIT: Family = Family {
 const LINE_USE: Family = Family {
     name: "smg_policy_admission_line_use_ratio",
     kind: "gauge",
-    help: "A line's use over its limit. At 1 the line is crossed.",
+    help: "A line's use over its limit. At 1 the line is crossed. An encoders' line with no list that holds a worker reads 0.",
 };
 /// The workers a line counts in that pool.
 const LINE_WORKERS: Family = Family {
@@ -65,7 +65,8 @@ const LINE_WORKERS: Family = Family {
     help: "The workers a line counts. Zero says its reports are stale.",
 };
 /// Requests at their first decision by a limit's answer, by `admission`,
-/// `limit` and `result`.
+/// `limit` and `result`, and under a refusal's two results by `amount`
+/// too: the first amount that had no room.
 const LIMIT_REQUESTS: Family = Family {
     name: "smg_policy_admission_limit_requests_total",
     kind: "counter",
@@ -125,22 +126,30 @@ impl Engine {
             text.tickets(&tickets, held.map_or(0, |(_, waiting)| *waiting));
         });
         let mut lines = Vec::new();
-        admitted.uses(|line| {
+        admitted.uses_told(|line, idle| {
             let names = (line.admission.to_owned(), line.model.to_owned());
-            lines.push((names, line.line, ratio(line.used, line.limit), line.workers));
+            // A line of the encoders that closes nothing reads 0.
+            let ratio = if idle {
+                0.0
+            } else {
+                ratio(line.used, line.limit)
+            };
+            lines.push((names, line.line, ratio, line.workers));
         });
         for ((admission, model), line, ratio, workers) in &lines {
             text.line((admission, model, *line), *ratio, *workers);
         }
-        admitted.limit_counts(|admission, limit, counts, counters| {
-            text.limit((admission, limit), counts, counters);
+        admitted.limit_counts(|admission, limit, counts| {
+            text.limit((admission, limit), counts);
         });
         text.write(out);
     }
 }
 
 /// A line's use over its limit. A line that counts no worker has no limit
-/// to stand under: it reads 1, the ratio a crossed line begins at.
+/// to stand under: it reads 1, the ratio a crossed line begins at. A line
+/// of the encoders that closes nothing is not read here: its caller
+/// writes 0 for it ([`Engine::render_series`]).
 fn ratio(used: f64, limit: f64) -> f64 {
     if limit > 0.0 {
         used / limit
@@ -238,20 +247,30 @@ impl Text {
     /// One limit as it stands, by its admission and its place in that
     /// one's list: a row of the requests for each result a limit counts,
     /// a count of zero too, and the counters it holds.
-    fn limit(
-        &mut self,
-        (admission, limit): (&str, usize),
-        counts: [u64; RESULTS.len()],
-        counters: usize,
-    ) {
+    ///
+    /// A refusal's two results, `refused` and `would-refuse`, are told by
+    /// the first amount that had no room: a row for each amount the limit
+    /// states or holds a count under, under the label `amount`
+    /// ([`Counts::by_amount`]). Every other result names no amount, and
+    /// its row bears no such label: a scrape reads a label that is not
+    /// written as an empty one.
+    fn limit(&mut self, (admission, limit): (&str, usize), counts: &Counts) {
         let admission = escaped(admission);
         let (requests, held) = (LIMIT_REQUESTS.name, LIMIT_COUNTERS.name);
-        for (result, count) in RESULTS.into_iter().zip(counts) {
-            let _ = writeln!(
-                self.limit_requests,
-                "{requests}{{admission=\"{admission}\",limit=\"{limit}\",result=\"{result}\"}} {count}"
+        for (place, (result, count)) in RESULTS.into_iter().zip(counts.results).enumerate() {
+            let row = format!(
+                "{requests}{{admission=\"{admission}\",limit=\"{limit}\",result=\"{result}\""
             );
+            let Some(by_amount) = counts.by_amount(place) else {
+                let _ = writeln!(self.limit_requests, "{row}}} {count}");
+                continue;
+            };
+            for (amount, count) in by_amount {
+                let amount = amount.as_str();
+                let _ = writeln!(self.limit_requests, "{row},amount=\"{amount}\"}} {count}");
+            }
         }
+        let counters = counts.counters;
         let _ = writeln!(
             self.limit_counters,
             "{held}{{admission=\"{admission}\",limit=\"{limit}\"}} {counters}"

@@ -7,6 +7,7 @@ use std::{
     collections::{hash_map::Entry, VecDeque},
     hash::{Hash, Hasher},
     mem,
+    ops::Deref,
     pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -523,6 +524,55 @@ impl Link {
         }
     }
 
+    /// [`Self::ask_cut`] for an ask whose answer its asker may take behind
+    /// `budget`. The ask is registered for `keep`, the time its frame
+    /// states, and waited for `budget`. With no answer by then the asker
+    /// has not left: the call answers [`DecisionUnavailable::Late`], and
+    /// writes its record of the ask to `kept` ([`Kept`]). An answer that
+    /// comes inside `keep` is delivered to that record, and one behind it
+    /// is released as late, as behind any ask's time. Every other cause
+    /// writes no record: no ask is out for it.
+    pub(crate) async fn ask_keeping(
+        &self,
+        mut request: DecideRequest,
+        left_out: usize,
+        (budget, keep): (Duration, Duration),
+        kept: &mut Option<Kept>,
+    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+        let cut = match fit(&mut request).and_then(|cut| in_range(&request).map(|()| cut)) {
+            Ok(cut) => cut,
+            Err(_) if !self.stands() => return Err(DecisionUnavailable::Ended),
+            Err(error) => return Err(DecisionUnavailable::Unsent(error)),
+        };
+        let now = Instant::now();
+        let (registered, cut) = (now.checked_add(keep), cut + left_out);
+        let (session, id, answer) = self.shared.queued(request, registered, cut)?;
+        // The asker does not leave at `budget`: its record holds the
+        // link's state by count and outlives this wait, which reads the
+        // record's end by reference.
+        let mut pending = Pending {
+            shared: Arc::clone(&self.shared),
+            session,
+            id,
+            deadline: registered,
+            answer,
+        };
+        let end = &mut pending.answer;
+        let answer = match now.checked_add(budget) {
+            Some(at) => timeout_at(at, end).await,
+            None => Ok(end.await),
+        };
+        match answer {
+            Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode)),
+            Ok(Ok(Answer::Busy(busy))) => Err(DecisionUnavailable::Busy(busy)),
+            Ok(Err(_)) => Err(DecisionUnavailable::Ended),
+            Err(_) => {
+                *kept = Some(Kept(pending));
+                Err(DecisionUnavailable::Late)
+            }
+        }
+    }
+
     /// Queues a report for the session that stands, without waiting for
     /// room. With no session to take it the report waits in the link's
     /// line, and the next session sends the line first, in its order.
@@ -834,21 +884,25 @@ impl Link {
         self.shared.lets_go(id);
     }
 
+    /// The ticket of number `id` ended at its host, and no controller
+    /// minted that number: the waiter filed under it goes, and the link
+    /// remembers nothing of the ticket. No controller tells a turn of
+    /// such a ticket, so no turn crosses its end. The tickets the link
+    /// remembers as let go are those of its controller
+    /// ([`Self::lets_go`]), and this one takes no place among them.
+    pub(crate) fn forgets(&self, id: u64) {
+        self.shared.state.lock().tickets.remove(&id);
+    }
+
     /// The keeper's word of one event its watch laid ([`Keys`]): the row
     /// `left` stands in its list of workers no more, and the row `laid`
     /// entered it, with the fingerprint of the registration key that row
     /// states. A replacement says both, a removal the first and a
     /// registration the second. One lock of the keys.
     pub(crate) fn key_row(&self, left: Option<WorkerId>, laid: Option<(WorkerId, u64)>) {
-        let mut keys = self.shared.keys.lock();
-        if let Some(left) = left {
-            if let Some(key) = keys.listed.remove(&left.0) {
-                keys.leaves(left.0, key);
-            }
-        }
-        if let Some((laid, key)) = laid {
-            keys.listed.insert(laid.0, key);
-        }
+        let left = left.map(|left| left.0);
+        let laid = laid.map(|(laid, key)| (laid.0, key));
+        self.shared.keys.lock().row(left, laid);
     }
 
     /// The keeper's word of a snapshot its watch laid ([`Keys`]): `rows`
@@ -858,13 +912,7 @@ impl Link {
     /// lock.
     pub(crate) fn key_rows(&self, rows: Vec<(WorkerId, u64)>) {
         let listed = rows.into_iter().map(|(row, key)| (row.0, key)).collect();
-        let mut keys = self.shared.keys.lock();
-        let before = mem::replace(&mut keys.listed, listed);
-        for (row, key) in before {
-            if !keys.listed.contains_key(&row) {
-                keys.leaves(row, key);
-            }
-        }
+        self.shared.keys.lock().rows(listed);
     }
 
     /// Whether a request of the host waits on the ticket of number `id`:
@@ -1130,6 +1178,32 @@ impl Keys {
         }
         young.insert(worker, key);
     }
+
+    /// One event of the keeper's watch ([`Link::key_row`]): the worker
+    /// `left` stands in the list no more, and the worker `laid` entered it
+    /// with its key. A worker the list did not hold leaves no key behind.
+    fn row(&mut self, left: Option<u64>, laid: Option<(u64, u64)>) {
+        if let Some(left) = left {
+            if let Some(key) = self.listed.remove(&left) {
+                self.leaves(left, key);
+            }
+        }
+        if let Some((laid, key)) = laid {
+            self.listed.insert(laid, key);
+        }
+    }
+
+    /// A snapshot of the keeper's watch ([`Link::key_rows`]): `listed` is
+    /// its list of workers whole. Every worker the keys listed that it
+    /// does not hold left the list.
+    fn rows(&mut self, listed: FxHashMap<u64, u64>) {
+        let before = mem::replace(&mut self.listed, listed);
+        for (worker, key) in before {
+            if !self.listed.contains_key(&worker) {
+                self.leaves(worker, key);
+            }
+        }
+    }
 }
 
 /// A request's id as the link keeps it: the key of its pending ask, its
@@ -1218,9 +1292,8 @@ impl Decode {
     /// that no dispatch named (`DecideRequest.again`): the side stands
     /// chosen again, on the decodes the first decision named.
     fn taken_back(&mut self) {
-        if let Some(named) = self.named.filter(|_| self.side.sent.is_none()) {
-            self.side.targets = named;
-            self.side.chosen = true;
+        if let Some(named) = self.named {
+            self.side.chosen_again(named);
         }
     }
 }
@@ -1334,6 +1407,46 @@ impl Held {
     /// first decision named, that no call issued and no dispatch booked.
     fn stands_chosen(&self) -> bool {
         self.chosen && self.sent.is_none()
+    }
+
+    /// The decodes a chosen side stands on, as its first decision named
+    /// them: `None` for a side that decision did not name so.
+    fn named(&self) -> Option<[(u64, u32); MAX_TARGETS]> {
+        self.chosen.then_some(self.targets)
+    }
+
+    /// The side stands chosen again on `named`, the decodes its first
+    /// decision named ([`Decode::taken_back`]). A side a dispatch was
+    /// reported of stays as it is.
+    fn chosen_again(&mut self, named: [(u64, u32); MAX_TARGETS]) {
+        if self.sent.is_none() {
+            self.targets = named;
+            self.chosen = true;
+        }
+    }
+
+    /// Whether the side is a single's lease.
+    fn single(&self) -> bool {
+        self.lease.side() == Side::Single
+    }
+
+    /// A pair's prefill left ([`State::left`]): its decode counts its span
+    /// from here, where no dispatch of it was reported. A dispatched side
+    /// keeps its date.
+    fn dated_anew(&mut self) {
+        if self.sent.is_none() {
+            self.made = Instant::now();
+        }
+    }
+
+    /// A `Dispatched` names the target at `index` of the side's pick
+    /// ([`Shared::report`]): the side is marked sent there. The answer is
+    /// the session key its lease states, and that target. `None`, and no
+    /// mark, where the pick holds no target at the index.
+    fn dispatched(&mut self, index: u32) -> Option<(u64, (u64, u32))> {
+        let target = self.target(index)?;
+        self.sent = Some(index);
+        Some((self.lease.session_key, target))
     }
 }
 
@@ -1500,7 +1613,7 @@ impl State {
         };
         self.leases.insert(lease, own);
         if let Some(side) = decode {
-            let named = side.chosen.then_some(side.targets);
+            let named = side.named();
             self.decodes.insert(lease, Decode { side, named });
         }
     }
@@ -1527,7 +1640,7 @@ impl State {
             }
             Side::Decode | Side::Encode => {
                 if let Entry::Occupied(own) = self.leases.entry(lease) {
-                    if own.get().lease.side() == Side::Single {
+                    if own.get().single() {
                         own.remove();
                     }
                 }
@@ -1546,8 +1659,8 @@ impl State {
                     let held = &mut decode.get_mut().side;
                     if held.stands_chosen() {
                         decode.remove();
-                    } else if held.sent.is_none() {
-                        held.made = Instant::now();
+                    } else {
+                        held.dated_anew();
                     }
                 }
             }
@@ -1647,6 +1760,12 @@ impl Unanswered {
         if self.ids.remove(id) {
             self.oldest_first.retain(|kept| kept.as_slice() != id);
         }
+    }
+
+    /// Whether a session's end left an ask under `id` with no answer
+    /// read: the next ask under it leaves with the word.
+    fn holds(&self, id: &Id) -> bool {
+        self.ids.contains(id)
     }
 }
 
@@ -2167,11 +2286,7 @@ impl Shared {
                 Side::Encode => None,
                 _ => state.leases.get_mut(&sent.lease_id),
             };
-            let named = held.and_then(|held| {
-                let target = held.target(sent.target_index)?;
-                held.sent = Some(sent.target_index);
-                Some((held.lease.session_key, target))
-            });
+            let named = held.and_then(|held| held.dispatched(sent.target_index));
             if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
                 state.pins.sent(key, target, Instant::now());
             }
@@ -2211,12 +2326,38 @@ impl Shared {
         }
     }
 
+    /// [`Self::queued`] for an ask that waits inside its call: its record
+    /// borrows this state. In line: the call is the registration's alone.
+    #[inline(always)]
     fn begin(
+        &self,
+        request: DecideRequest,
+        deadline: Option<Instant>,
+        cut: usize,
+    ) -> Result<Pending<&Self>, DecisionUnavailable> {
+        let (session, id, answer) = self.queued(request, deadline, cut)?;
+        Ok(Pending {
+            shared: self,
+            session,
+            id,
+            deadline,
+            answer,
+        })
+    }
+
+    /// Registers the ask of `request` under `deadline` and queues its
+    /// frame. It answers the session the ask went out on, its id and the
+    /// end its answer comes to. An asker's record keeps the three under
+    /// its own hold of this state ([`Pending`]): a borrow for an ask that
+    /// waits inside its call, and a count of the state for one that
+    /// outlives the call ([`Kept`]). So one body registers an ask under
+    /// either hold.
+    fn queued(
         &self,
         mut request: DecideRequest,
         deadline: Option<Instant>,
         mut cut: usize,
-    ) -> Result<Pending<'_>, DecisionUnavailable> {
+    ) -> Result<(u64, Id, oneshot::Receiver<Answer>), DecisionUnavailable> {
         let mut state = self.state.lock();
         let state = &mut *state;
         let protocol = state.welcome.protocol;
@@ -2251,7 +2392,7 @@ impl Shared {
         // The word of an ask sent again leaves with the frame queued under
         // its id, once. An ask refused above, or by a queue that is gone,
         // keeps the id for the next one.
-        let again = state.unanswered.ids.contains(&id);
+        let again = state.unanswered.holds(&id);
         if again && !request.again {
             request.again = true;
             // The frame was fitted without the word. Its two bytes can take
@@ -2283,13 +2424,7 @@ impl Shared {
         );
         // The cut of an ask is counted once the ask is queued.
         state.cut += cut;
-        Ok(Pending {
-            shared: self,
-            session: state.session,
-            id,
-            deadline,
-            answer,
-        })
+        Ok((state.session, id, answer))
     }
 
     #[expect(
@@ -2489,17 +2624,22 @@ impl Shared {
     }
 }
 
-struct Pending<'a> {
-    shared: &'a Shared,
+/// An asker's record of one ask that is out. `S` is its hold of the
+/// link's state: a borrow for an ask that waits inside its call, and a
+/// count of the state for one that outlives the call ([`Kept`]).
+#[derive(Debug)]
+struct Pending<S: Deref<Target = Shared>> {
+    shared: S,
     // The session the ask went out on.
     session: u64,
     id: Id,
-    // The deadline the ask was registered under.
+    // The deadline the ask was registered under, or the earlier one the
+    // asker of a kept ask held its wait to.
     deadline: Option<Instant>,
     answer: oneshot::Receiver<Answer>,
 }
 
-impl Pending<'_> {
+impl<S: Deref<Target = Shared>> Pending<S> {
     /// Waits for the ask's answer, to the deadline it was registered
     /// under. No answer by then is [`DecisionUnavailable::Late`]. A
     /// session's end that the wait sees first is
@@ -2520,7 +2660,7 @@ impl Pending<'_> {
     }
 }
 
-impl Drop for Pending<'_> {
+impl<S: Deref<Target = Shared>> Drop for Pending<S> {
     fn drop(&mut self) {
         self.answer.close();
         let mut state = self.shared.state.lock();
@@ -2541,6 +2681,54 @@ impl Drop for Pending<'_> {
         // A send that won the race with close may still be in the channel.
         if let Ok(Answer::Decision(decision, _)) = self.answer.try_recv() {
             self.shared.release(decision);
+        }
+    }
+}
+
+/// An asker's record of an ask that outlived the wait its asker gave it
+/// ([`Link::ask_keeping`]): the ask is out still, its id is taken, and
+/// its answer comes to this record. It holds the link's state by count
+/// and borrows nothing, so a request keeps it between two calls. Dropped
+/// ahead of its answer, the asker leaves as at any ask's end: the id
+/// stays taken until the answer arrives, and the link gives that answer
+/// back as late.
+#[derive(Debug)]
+pub(crate) struct Kept(Pending<Arc<Shared>>);
+
+impl Kept {
+    /// Holds the kept ask to `left` from this call, where the deadline it
+    /// was registered under comes later: its asker has no longer. The
+    /// wait ends there, and the link takes no answer for the asker behind
+    /// it: one that comes later is given back as late, as behind any
+    /// ask's time. The id stays taken until that answer arrives.
+    pub(crate) fn held_to(&mut self, left: Duration) {
+        let Some(by) = Instant::now().checked_add(left) else {
+            return;
+        };
+        let held = self.0.deadline.map_or(by, |at| at.min(by));
+        self.0.deadline = Some(held);
+        let mut state = self.0.shared.state.lock();
+        // A later session's table holds nothing of this ask.
+        let own = state.session == self.0.session;
+        let open = state.open.as_mut().filter(|_| own);
+        let waiting = open.and_then(|open| open.pending.get_mut(self.0.id.as_slice()));
+        if let Some(waiting) = waiting {
+            waiting.deadline = Some(held);
+        }
+    }
+
+    /// Waits for the kept ask's answer, to the deadline the ask was
+    /// registered under: the time its frame states, or the wait its
+    /// asker held it to ([`Self::held_to`]). No answer by then is
+    /// [`DecisionUnavailable::Late`], and a session's end that the wait
+    /// sees first is [`DecisionUnavailable::Ended`]. The asker leaves at
+    /// every end of the wait ([`Pending::wait`]).
+    pub(crate) async fn wait(
+        self,
+    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+        match self.0.wait().await? {
+            Answer::Decision(decision, encode) => Ok((decision, encode)),
+            Answer::Busy(busy) => Err(DecisionUnavailable::Busy(busy)),
         }
     }
 }

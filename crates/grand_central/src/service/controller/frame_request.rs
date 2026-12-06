@@ -23,9 +23,9 @@
 //! its key's requests are counted on each worker, and the maker says under
 //! what name ([`RequestMaker::session_counted_under`]): the session's
 //! number, by the decisions the controller holds on file. A frame that
-//! states its request's place on its gateway's hash ring is lent the
+//! states its request's places on its gateway's hash ring is lent the
 //! replica's own lay of that ring, under a document that places the
-//! request by it ([`FrameRequest::lending`]).
+//! request by them ([`FrameRequest::lending`]).
 //!
 //! **What the maker does not state.**
 //!
@@ -142,15 +142,25 @@ impl<'a> FrameRequest<'a> {
     /// one, its decision is stated the places the frame states on its
     /// gateway's ring ([`Checked::ring_places`]), and a ring stage places
     /// the request where the lent ring's walk reaches from the first: the
-    /// worker the gateway's own ring gives the request.
+    /// worker the gateway's own ring gives the request. Under a
+    /// bounded-load rule the stage tries the places in their order.
     ///
     /// The maker's caller lends it where the frame states a place and the
-    /// deciding document's word for the request is a value's own place
-    /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)).
-    /// The contract's recipe names that text alone: under any other word
-    /// the frame's places are not read, and the stage's own ring places
-    /// the request. A request made with no key states no place
-    /// ([`Self::unkeyed`]).
+    /// deciding document's word for the request is one list of places: a
+    /// value's own place
+    /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)),
+    /// or the places of the request's heads
+    /// ([`Engine::states_head_places`](crate::engine::Engine::states_head_places)).
+    /// A frame that names its profile states its heads' places where its
+    /// own binding in its gateway's document places no value by its own
+    /// text. Under any other word the frame's places are not read, and the
+    /// stage's own ring places the request.
+    ///
+    /// A request made with no key states no place, a head's either
+    /// ([`Self::unkeyed`]). Under the prefix form a frame's list is its
+    /// key's place as a head, or its prompt's heads', and the frame does
+    /// not say which. So the stage's own ring places such a request, where
+    /// a host's own engine places it by its prompt's heads.
     #[must_use]
     pub(crate) fn lending(self, ring: Option<&'a dyn LentRing>) -> Self {
         Self { ring, ..self }
@@ -311,8 +321,9 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> FrameRequest<'_, UNKEYED, NA
         };
         // The frame's places go beside the ring its replica lends: the
         // two together, or neither. A request made with no key states no
-        // place a key stands at. A request lent no ring pays 25 to 28
-        // instructions here for the two, counted with Callgrind.
+        // place: a frame's list may be its key's, and nothing says so. A
+        // request lent no ring pays 25 to 28 instructions here for the
+        // two, counted with Callgrind.
         let (ring, ring_positions) = match self.ring {
             Some(ring) if !UNKEYED => (Some(ring), frame.ring_places()),
             _ => (None, facts.ring_positions),

@@ -25,7 +25,7 @@ pub(super) const AUDIO_PAD_TOKEN: &str = "<|audio_pad|>";
 pub(super) struct Qwen3OmniSpec;
 
 impl Qwen3OmniSpec {
-    fn token_id(metadata: &ModelMetadata, field: &str) -> RegistryResult<TokenId> {
+    pub(super) fn token_id(metadata: &ModelMetadata, field: &str) -> RegistryResult<TokenId> {
         metadata
             .config_u32(&["thinker_config", field])
             .or_else(|| metadata.config_u32(&[field]))
@@ -35,7 +35,11 @@ impl Qwen3OmniSpec {
             })
     }
 
-    fn token(metadata: &ModelMetadata, field: &str, fallback: &str) -> RegistryResult<String> {
+    pub(super) fn token(
+        metadata: &ModelMetadata,
+        field: &str,
+        fallback: &str,
+    ) -> RegistryResult<String> {
         let token_id = Self::token_id(metadata, field)?;
         if let Some(token) = metadata.tokenizer.id_to_token(token_id as u32) {
             return Ok(token);
@@ -44,7 +48,7 @@ impl Qwen3OmniSpec {
         Ok(fallback.to_string())
     }
 
-    fn replacements(
+    pub(super) fn replacements(
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
         modality: Modality,

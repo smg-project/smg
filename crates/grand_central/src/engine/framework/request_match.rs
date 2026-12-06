@@ -43,7 +43,7 @@
 use std::cell::Cell;
 
 use super::{
-    paired, profile_index, slot, Binding, ByModel, Engine, Entry, HeadPlaces, Marks, NamedBy, Plan,
+    profile_index, slot, Binding, ByModel, Engine, Entry, HeadPlaces, Marks, NamedBy, Plan,
     Profile, RowTests, PAIR_SIDES, PHASES,
 };
 use crate::{
@@ -58,6 +58,12 @@ pub(crate) struct RequestMatch {
     /// The closed range the prompt's size lies in (`match.prompt_tokens`):
     /// its least size and its greatest.
     pub(crate) prompt_size: Option<(u32, u32)>,
+    /// The closed range the request's estimated uncached tokens lie in
+    /// (`match.uncached_tokens`): the least and the greatest. The estimate
+    /// is the one the engine's own placing call states
+    /// (`RequestFacts::uncached_tokens`), so the validator hands the range
+    /// over a catalog of that call alone.
+    pub(crate) uncached: Option<(u32, u32)>,
     /// The tenant the request is of (`match.tenant`).
     pub(crate) tenant: Option<Tenant>,
     /// The closed range the request's priority band lies in
@@ -137,43 +143,66 @@ impl RequestMatch {
     pub(crate) const fn asks_nothing(&self) -> bool {
         let Self {
             prompt_size,
+            uncached,
             tenant,
             priority,
             header,
         } = self;
-        prompt_size.is_none() && tenant.is_none() && priority.is_none() && header.is_none()
+        prompt_size.is_none()
+            && uncached.is_none()
+            && tenant.is_none()
+            && priority.is_none()
+            && header.is_none()
     }
 
     /// Whether every field holds for the request of `facts`. The prompt's
     /// size is the one every stage reads ([`RequestFacts::prompt_size`]):
-    /// the count of token ids, else the text's bytes over four.
+    /// the count of token ids, else the text's bytes over four. The
+    /// estimate is that size less what the placing call stated a worker
+    /// holds of the request, once a call
+    /// ([`RequestFacts::uncached_tokens`]): it is asked last, of a request
+    /// every other field holds for.
     ///
     /// Each fact read here is stated a second time where the placing call
     /// finds a binding with no request made (`Made::matched`, in the
     /// engine's `place` module): a field added here is stated there too.
     /// A debug build asserts at each making that the two find one binding.
-    fn holds(&self, facts: &RequestFacts<'_>) -> bool {
+    ///
+    /// `ESTIMATED` says whether a binding of the document asks the
+    /// estimate ([`ByModel::walk`]). Where none does the estimate is not
+    /// asked and not read: the walk of the bindings that asks it reads its
+    /// two facts once, ahead of the first binding, whatever each binding
+    /// asks.
+    fn holds<const ESTIMATED: bool>(&self, facts: &RequestFacts<'_>) -> bool {
         let Self {
             prompt_size,
+            uncached,
             tenant,
             priority,
             header,
         } = self;
         let sized = |(least, most): (u32, u32)| (least..=most).contains(&facts.prompt_size());
+        let left = |(least, most): (u32, u32)| (least..=most).contains(&facts.uncached_tokens());
         let banded = |(least, most): (i32, i32)| (least..=most).contains(&facts.priority);
         let (tenant, header) = (tenant.as_ref(), header.as_ref());
         prompt_size.is_none_or(sized)
             && priority.is_none_or(banded)
             && tenant.is_none_or(|tenant| tenant.is(facts.tenant))
             && header.is_none_or(|header| header.carried_by(facts))
+            && (!ESTIMATED || uncached.is_none_or(left))
     }
 
     /// What a host feeds a request so that the fields can be asked of it:
     /// the prompt's size and the headers of the view. A request states its
-    /// tenant and its priority band whatever the document reads.
+    /// tenant and its priority band whatever the document reads. The
+    /// estimate is taken of the prompt's size and of its block hashes of
+    /// either kind, so a binding that asks it declares the three.
     const fn needs(&self) -> Needs {
         let mut needs = Needs::NONE;
-        needs.prompt_size = self.prompt_size.is_some();
+        let estimated = self.uncached.is_some();
+        needs.prompt_size = self.prompt_size.is_some() || estimated;
+        needs.token_hashes = estimated;
+        needs.text_hashes = estimated;
         needs.headers = self.header.is_some();
         needs
     }
@@ -185,7 +214,13 @@ impl ByModel {
     /// `asked` says what each binding asks of a request, in the document's
     /// order.
     fn asking(asked: Box<[RequestMatch]>) -> Self {
+        let estimated = asked.iter().any(|asks| asks.uncached.is_some());
         Self {
+            walk: if estimated {
+                Self::walked::<true>
+            } else {
+                Self::walked::<false>
+            },
             asked,
             #[cfg(feature = "in-process")]
             decode_by_first: true,
@@ -222,17 +257,36 @@ impl ByModel {
     /// holds for `facts`. `None` where none does, and under a document
     /// that states no request field.
     ///
-    /// Cold and out of line, as [`Self::unasked`] is.
-    #[cold]
-    #[inline(never)]
+    /// The bindings are walked by the walk the table was made with
+    /// ([`Self::walk`]): with the estimate where a binding asks it, and
+    /// without it under every other document, whose request then reads
+    /// neither of the estimate's facts. The miss stays one call, through
+    /// that word.
+    #[inline(always)]
     pub(super) fn taker(
         &self,
         bindings: &[Entry],
         facts: &RequestFacts<'_>,
         phase: Phase,
     ) -> Option<usize> {
+        (self.walk)(self, bindings, facts, phase)
+    }
+
+    /// One walk of [`Self::taker`]: `ESTIMATED` says whether the bindings
+    /// are asked the estimate too ([`RequestMatch::holds`]).
+    ///
+    /// Cold and out of line, as [`Self::unasked`] is.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn walked<const ESTIMATED: bool>(
+        &self,
+        bindings: &[Entry],
+        facts: &RequestFacts<'_>,
+        phase: Phase,
+    ) -> Option<usize> {
         let takes = |(entry, asks): &(&Entry, &RequestMatch)| {
-            entry.binding.matches_as(&entry.glob, facts.model, phase) && asks.holds(facts)
+            entry.binding.matches_as(&entry.glob, facts.model, phase)
+                && asks.holds::<ESTIMATED>(facts)
         };
         // Under a document that states no request field the list is empty.
         bindings
@@ -629,14 +683,20 @@ impl<'a> BesideAPair<'a> {
     /// ([`Engine::allow_override`]). `canary` holds the places of each
     /// binding's canary profiles.
     ///
-    /// A host states a request's places on a lent ring by what it asks of
-    /// the request's model alone ([`Engine::asked_ring`]): the first
-    /// profile that reads a ring among the bindings the model's requests
-    /// can take. A request that another profile decides or asks is stated
-    /// the same places. So each two profiles that one binding's requests
-    /// reach, or two bindings' that share a request
-    /// ([`Self::share_a_request`]), read the ring alike
-    /// ([`RingRead::alike`]), or the validator refuses the later one.
+    /// It is the rule of a host that states a request's places on a lent
+    /// ring by what it asks of the request's model alone
+    /// ([`Engine::asked_ring`]): the first profile that reads a ring among
+    /// the bindings the model's requests can take. A request that another
+    /// profile decides or asks is stated the same places there. So each
+    /// two profiles that one binding's requests reach, or two bindings'
+    /// that share a request ([`Self::share_a_request`]), read the ring
+    /// alike ([`RingRead::alike`]), or the validator refuses the later
+    /// one.
+    ///
+    /// Under a host whose requests state the deciding profile's places
+    /// the walk refuses nothing. Its answer is the word the engine is told
+    /// (`Engine::rings_by_request`): what makes a request then asks its
+    /// ring profile of the request's own binding.
     ///
     /// A binding's canary profile is not held against the binding's own
     /// here. The canary's own check holds it to the place the binding's
@@ -851,11 +911,14 @@ impl HoldersNamed {
 /// engine's own word of it ([`HeadPlaces`]), or by the routing value's own
 /// text ([`Scorer::places_by_key_text`](super::Scorer::places_by_key_text)).
 ///
-/// A request states its places on the ring once, where it is made, by
-/// what is asked of its model alone. So the profiles one model's requests
-/// can be decided or asked by read the ring alike ([`Self::alike`]), or
-/// the validator refuses the later of two
-/// ([`BesideAPair::second_ring`]).
+/// A request states its places on the ring once, where it is made. Under
+/// a host that states them by what is asked of the request's model alone,
+/// the profiles one model's requests can be decided or asked by read the
+/// ring alike ([`Self::alike`]), or the validator refuses the later of
+/// two ([`BesideAPair::second_ring`]). Under a host whose requests state
+/// the deciding profile's places two such profiles stand, and the engine
+/// is told of them (`Engine::rings_by_request`). Two profiles on the
+/// sides of one binding read alike under that host too.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RingRead {
     /// Every scorer of the profile that reads a ring places by heads cut
@@ -889,7 +952,7 @@ impl RingRead {
 
     /// Whether a request states one list of places for the two profiles:
     /// both cut its heads by one rule, or both read its key's own text.
-    fn alike(&self, other: &Self) -> bool {
+    pub(crate) fn alike(&self, other: &Self) -> bool {
         *self != Self::Apart && self == other
     }
 }
@@ -973,6 +1036,9 @@ impl Engine {
         if asked.iter().all(RequestMatch::asks_nothing) {
             return;
         }
+        if asked.iter().any(|asks| asks.uncached.is_some()) {
+            self.seat_flags |= super::ESTIMATES;
+        }
         for phase in PHASES {
             let mut needs = self.phase_needs[slot(phase)];
             let mut keyed = self.keyed[slot(phase)];
@@ -993,11 +1059,13 @@ impl Engine {
             self.keyed[slot(phase)] = keyed;
         }
         // A pair's other sides are decided under the binding its prefill
-        // lookup resolves to: each side's slot holds them too. Whether a
-        // pair's decode profile itself reads a ring is kept for the
-        // question of a lent ring ([`Self::asked_ring`]).
-        let mut decode_rings = false;
-        for (entry, asks) in self.bindings.iter().zip(&asked) {
+        // lookup resolves to: each side's slot holds them too. A pair's
+        // decode profile that itself reads a ring is kept at its
+        // binding's place, for the question of a lent ring
+        // ([`Self::asked_ring`]).
+        let mut decode_rings = vec![None; self.bindings.len()];
+        let mut reads_one = false;
+        for (at, (entry, asks)) in self.bindings.iter().zip(&asked).enumerate() {
             let binding = &entry.binding;
             let pairs = matches!(binding.plan, Plan::PdPair | Plan::Epd { .. });
             if !pairs || !binding.covers(Phase::Prefill) {
@@ -1007,8 +1075,10 @@ impl Engine {
                 if let Some(index) = profile_index(binding, side) {
                     let (own, _) = self.place_reads(entry, index, side);
                     let profile = self.profile_needs.get(usize::from(index));
-                    decode_rings |=
-                        side == Phase::Decode && profile.is_some_and(|needs| needs.ring);
+                    if side == Phase::Decode && profile.is_some_and(|needs| needs.ring) {
+                        decode_rings[at] = Some(index);
+                        reads_one = true;
+                    }
                     let needs = &mut self.phase_needs[slot(side)];
                     *needs = needs.or(own).or(asks.needs());
                 }
@@ -1018,7 +1088,11 @@ impl Engine {
             all.or(self.phase_needs[slot(phase)])
         });
         let mut by_model = ByModel::asking(asked.into());
-        by_model.decode_rings = decode_rings;
+        // The list stays empty where no pair's decode profile reads a
+        // ring: one test of its length then stands ahead of the walk.
+        if reads_one {
+            by_model.decode_rings = decode_rings.into();
+        }
         self.by_model = Some(Box::new(by_model));
     }
 
@@ -1054,6 +1128,21 @@ impl Engine {
         if let Some(by_model) = self.by_model.as_deref_mut() {
             by_model.canary_decode_by_request = true;
         }
+    }
+
+    /// Says that the profiles of two bindings one model's requests can
+    /// take read a hash ring by two rules ([`BesideAPair::second_ring`]).
+    /// The validator calls it behind [`Self::match_requests`], as it calls
+    /// [`Self::decode_by_request`], under a host whose requests state the
+    /// places of the profile that decides them. What makes such a request
+    /// then asks its place on a lent ring of the request's own binding
+    /// ([`Self::asked_ring_of`]). An engine it is not called on answers
+    /// for a model by its first profile that reads a ring
+    /// ([`Self::asked_ring`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn rings_by_request(&mut self) {
+        debug_assert!(self.matches_requests(), "told what its bindings ask");
+        self.asks_ring_by_request = true;
     }
 
     /// What a decision of `phase` under `entry` reads, whose profile for
@@ -1269,6 +1358,18 @@ impl Engine {
                 bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))
             }
         }
+    }
+
+    /// Whether the request of `facts` resolves to a binding of the plan
+    /// `epd`, by its prefill's lookup ([`Self::entry_of`]). An encode
+    /// request's decision makes that lookup, and declines a request of
+    /// any other binding under the binding's name. No word that a pass
+    /// lent is read: the ask that calls here stands ahead of its
+    /// request's pass.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn binds_epd(&self, facts: &RequestFacts<'_>) -> bool {
+        let entry = self.entry_of(facts, Phase::Prefill);
+        entry.is_some_and(|entry| matches!(entry.binding.plan, Plan::Epd { .. }))
     }
 
     /// The first binding a request of `model` can take at `phase`: the
@@ -1569,22 +1670,28 @@ impl Engine {
     /// ([`Self::ring_profiles`]'s miss): the first profile that reads a
     /// ring among the bindings a request of the model can take
     /// ([`Self::takers`]), a pair's decode profile among them where the
-    /// pair is asked at its prefill. The validator holds the profiles one
-    /// model's requests can be decided or asked by to read a ring alike
-    /// ([`BesideAPair::second_ring`]), a pair's two sides among them:
+    /// pair is asked at its prefill. The validator holds the two sides of
+    /// one binding to read a ring alike ([`BesideAPair::second_ring`]):
     /// whichever side names the first, it is the one answer, and no decode
     /// profile stands beside it. One list of places is then both sides' of
-    /// a pair. It is the model's answer and no request's own: a request
-    /// another of those bindings takes is stated the same places, and its
-    /// profile reads them by the same word or reads none. Neither profile
-    /// where none of those bindings reads a ring,
+    /// a pair. It is the model's answer and no request's own. Under a host
+    /// that states a request's places by it, the validator holds every
+    /// profile the model's requests can be decided or asked by to read a
+    /// ring alike: a request another of those bindings takes is stated the
+    /// same places, and its profile reads them by the same word or reads
+    /// none. A host whose requests state the deciding profile's places
+    /// asks by the request, where two of those bindings read by two rules
+    /// (`Self::asked_ring_of`, in a build with the engine over worker
+    /// lists). Neither profile where none of those bindings reads a ring,
     /// under a document that states no request field, and for a model no
     /// binding names.
     ///
     /// A pair's decode profile is read only under a document where one
-    /// reads a ring, by a word of the document's build
+    /// reads a ring, by the words of the document's build
     /// ([`Self::match_requests`]): a request under any other document
-    /// pays one test for it, ahead of the walk.
+    /// pays one test for it, ahead of the walk. Under such a document
+    /// each binding the walk asks pays one test of its own word: the
+    /// build read the binding's decode profile, and the walk reads none.
     #[cold]
     #[inline(never)]
     pub(super) fn asked_ring(&self, model: &str, phase: Phase) -> super::RingProfiles {
@@ -1594,29 +1701,97 @@ impl Engine {
         if !self.matches_requests() {
             return (None, None);
         }
+        // A pair asked at its prefill is placed by its decode profile too,
+        // where the document's build found one that reads a ring: the
+        // build kept that profile at its binding's place. Under any other
+        // document the list is empty, and this one test stands ahead of
+        // the walk of the bindings' own profiles.
+        let decodes = self.decode_rings(phase);
+        let found = if decodes.is_empty() {
+            let mut takers = self.takers(model, phase);
+            takers.find_map(|(entry, _)| self.ring_profile_at(entry, phase, || None))
+        } else {
+            let mut takers = self.takers_placed(model, phase);
+            takers.find_map(|(at, entry, _)| {
+                self.ring_profile_at(entry, phase, || *decodes.get(at)?)
+            })
+        };
+        (found.map(usize::from), None)
+    }
+
+    /// The decode profiles the document's build kept at their bindings'
+    /// places ([`Self::match_requests`]), for a question asked at `phase`:
+    /// a pair is placed by its decode profile where it is asked at its
+    /// prefill, so the list is empty at every other phase. It is empty
+    /// too where no pair's decode profile reads a ring, and under a
+    /// document that states no request field.
+    #[inline(always)]
+    fn decode_rings(&self, phase: Phase) -> &[Option<u16>] {
+        match self.by_model.as_deref() {
+            Some(table) if phase == Phase::Prefill => &table.decode_rings,
+            _ => &[],
+        }
+    }
+
+    /// The profile a request under `entry` is placed by on a lent ring at
+    /// `phase`: the binding's own where that reads a ring, else its pair's
+    /// decode profile that reads one, which `decode` answers by the word
+    /// the build kept at the binding's place. It is one binding's rule,
+    /// for the model's answer ([`Self::asked_ring`]) and for a request's
+    /// own (`Self::asked_ring_of`, in a build with the engine over worker
+    /// lists): the two answers cannot part. Built into each caller, so a
+    /// walk that reads no decode profile holds no test of it.
+    #[inline(always)]
+    fn ring_profile_at(
+        &self,
+        entry: &Entry,
+        phase: Phase,
+        decode: impl FnOnce() -> Option<u16>,
+    ) -> Option<u16> {
         let reads = |index: &u16| {
             let needs = self.profile_needs.get(usize::from(*index));
             needs.is_some_and(|needs| needs.ring)
         };
-        let own = |entry: &Entry| profile_index(&entry.binding, phase).filter(reads);
-        // A pair asked at its prefill is placed by its decode profile too,
-        // where the document's build found one that reads a ring. Under
-        // any other document this one test stands ahead of the walk of
-        // the bindings' own profiles.
-        let table = self.by_model.as_deref();
-        let decodes = phase == Phase::Prefill && table.is_some_and(|table| table.decode_rings);
-        let mut takers = self.takers(model, phase);
-        let found = if decodes {
-            takers.find_map(|(entry, _)| {
-                own(entry).or_else(|| {
-                    let pair = paired(entry)?;
-                    profile_index(&pair.binding, Phase::Decode).filter(reads)
-                })
-            })
-        } else {
-            takers.find_map(|(entry, _)| own(entry))
+        let own = profile_index(&entry.binding, phase).filter(reads);
+        own.or_else(decode)
+    }
+
+    /// [`Self::asked_ring`] for one request, whose match facts are `facts`,
+    /// under a host whose requests state the places of the profile that
+    /// decides them, where the engine was told that two bindings one
+    /// model's requests can take read a ring by two rules
+    /// ([`Self::rings_by_request`]). The answer is the request's own
+    /// binding's: its profile where that reads a ring, or its pair's decode
+    /// profile. It is the one profile the model's answer names, and no
+    /// decode profile stands beside it there either. The validator holds
+    /// the sides of one binding to read a ring alike there, so one list of
+    /// places is still both sides' of a pair. A request whose binding reads
+    /// no ring is stated no place: under the model's answer it would be
+    /// stated another binding's.
+    ///
+    /// A request no binding takes is answered as its model is. A pair's
+    /// decode decided again runs under the first of the model's pair
+    /// bindings where none takes its call's request, and that binding is
+    /// the first the model's answer reads.
+    ///
+    /// It is asked on the miss of the model's lookup under that word alone
+    /// ([`Self::ring_profiles_by`]), with the facts its
+    /// caller states there: a request of any other document pays no find
+    /// of its binding ahead of its making. Cold and out of line: what
+    /// makes a request holds none of this in its own frame.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn asked_ring_of(&self, facts: &RequestFacts<'_>, phase: Phase) -> Option<usize> {
+        // The engine holds its table under this word, so the lookup
+        // states the binding's place: the decode profile the build kept
+        // there is read by it.
+        let (Some(entry), Some(at)) = self.lend_of(facts, phase) else {
+            return self.asked_ring(facts.model, phase).0;
         };
-        (found.map(usize::from), None)
+        let decodes = self.decode_rings(phase);
+        let found = self.ring_profile_at(entry, phase, || *decodes.get(at)?);
+        found.map(usize::from)
     }
 
     /// Whether the request of `facts` is named who holds its prompt, under
@@ -1761,6 +1936,17 @@ impl Engine {
     pub(crate) fn matches_requests(&self) -> bool {
         let by_model = self.by_model.as_deref();
         by_model.is_some_and(|table| !table.asked.is_empty())
+    }
+
+    /// Whether a binding of the document matches by a request's estimated
+    /// uncached tokens (`match.uncached_tokens`), which is one of the
+    /// facts [`Self::matches_requests`] answers for. The engine's own
+    /// placing call then takes the estimate of each request it makes under
+    /// the document, once a call, and states it in the request's facts:
+    /// one test of the byte the door reads.
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn matches_by_estimate(&self) -> bool {
+        self.seat_flags & super::ESTIMATES != 0
     }
 
     /// Whether the document reads a request's tenant, and whether it reads

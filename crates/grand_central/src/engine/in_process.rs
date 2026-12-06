@@ -126,14 +126,16 @@ use super::{
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
-    sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
+    sticky_sessions::{shards_for_this_host, SessionTable},
     view::{Candidate, FixedFacts, Phase, WireModes, WorkerId},
 };
+// `Lifecycle` is named only by doc links of this module.
+#[cfg(doc)]
+use crate::stages::Lifecycle;
 use crate::{
     document::spec::{AppliedSpec, Pairing},
     fresh_seed,
     policies::round_robin::RoundRobin,
-    stages::Lifecycle,
     store::GatewayId,
     tracking::{
         lease::{EventKind, LeaseId, Membership, Said, Side},
@@ -226,9 +228,11 @@ pub struct InProcess {
     /// keeps a sample ([`Self::keeps_sample`]), whether a binding of it
     /// issues a session id ([`Self::issues_session_ids`]) and whether one
     /// lets a request name its profile ([`Self::takes_profile_names`]).
-    /// Written behind the number where a document is put in force
-    /// ([`Self::apply`]), and nowhere else: a host reads each word by one
-    /// load.
+    /// Under the feature `follower` it holds a fifth, which the engine
+    /// reads itself: whether the document may keep a request on a ticket
+    /// of the host's own. Written behind the number where a document is
+    /// put in force ([`Self::apply`]), and nowhere else: a host reads each
+    /// word by one load.
     words: AtomicU8,
     /// Held while a change of membership is told and while a new document
     /// is put in force ([`Self::apply`]), so no word is told to a document
@@ -420,7 +424,7 @@ pub(crate) struct PoolMembers {
     rotation: OwnWord,
     /// What a whole decision reads of the list beside its workers' live
     /// state ([`Self::records`]): made with the value where a list's cell
-    /// is filled ([`Loaded::pool_members_with_fixed_facts`]). A value
+    /// is filled ([`InProcess::pool_members_with_fixed_facts`]). A value
     /// a case makes without them ([`InProcess::pool_members`]) makes
     /// them at its first whole decision.
     records: OnceLock<PoolRecords>,
@@ -497,7 +501,7 @@ impl PoolMembers {
     /// of each worker's record that no request changes, the pool's engines
     /// and its number ([`PoolRecords`]). Made with the value where a cell's
     /// fill makes it
-    /// ([`Loaded::pool_members_with_fixed_facts`]), and else at the
+    /// ([`InProcess::pool_members_with_fixed_facts`]), and else at the
     /// first call; kept for as long as the list stands, and every later
     /// call is one read. No live value of a worker is kept in them.
     #[must_use]
@@ -782,6 +786,7 @@ impl InProcess {
         let sessions = Arc::new(SessionTable::new(0).with_shards(shards_for_this_host()));
         spec.share_sessions(Arc::clone(&sessions));
         let document = InForce::of(spec).behind(None);
+        document.warn_of_estimate_depth();
         Self {
             applied: AtomicU64::new(document.applied),
             words: AtomicU8::new(document.words()),
@@ -905,8 +910,8 @@ impl InProcess {
     /// Its caller holds the telling's lock. A decision takes that lock
     /// nowhere.
     fn told(&self, engine: &Engine, change: &Membership<'_>) {
-        self.hears(engine, change, |engine| {
-            self.word_caught(|| engine.membership_stages(change));
+        self.hears(engine, change, |engine, now| {
+            self.word_caught(|| engine.membership_stages_at(change, now));
         });
     }
 
@@ -967,19 +972,27 @@ impl InProcess {
 
     /// [`Self::told_of`] for a lease that `document` does not tell in
     /// line ([`InForce::tells_in_line`]): one an earlier document issued,
-    /// any lease under a document that holds requests, and one a later
-    /// document issued. Out of line: a word of a document that holds no
-    /// request keeps one telling in its caller, and such a word is told
-    /// here for the requests an apply finds in flight.
+    /// any lease under a document that holds requests or states a limit
+    /// of tokens, and one a later document issued. Out of line: a word of
+    /// a document that does neither keeps one telling in its caller, and
+    /// such a word is told here for the requests an apply finds in
+    /// flight.
     ///
     /// A lease of the document's own comes here with every word where the
     /// document holds requests. It is tested first, and as in line
     /// ([`Self::told_own`]): a word the document takes nowhere ends at
     /// that test, before this door keeps anything for another road.
+    ///
+    /// The test reads the number whose leases the document tells as its
+    /// own ([`InForce::tells_own`]): its own number, by the one compare
+    /// this door always paid. Under a document that states a limit of
+    /// tokens no lease bears that number, and a lease of the document's
+    /// own goes on with the others ([`Self::told_apart`]), where its word
+    /// is told with the limits' part.
     #[cold]
     #[inline(never)]
     fn told_older(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
-        if held.lease.generation == document.spec.generation() {
+        if held.lease.generation == document.tells_own() {
             return self.told_own(document, held, said);
         }
         self.told_elsewhere(document, held, said);
@@ -1007,11 +1020,19 @@ impl InProcess {
     /// ([`Self::told_elsewhere`]). The stages that stood by an earlier
     /// lease's generation hear its word ([`InForce::stood_at`]). A lease
     /// of the document's own comes here where the document was read
-    /// anew ([`Self::told_own`]).
+    /// anew ([`Self::told_own`]), and with every word under a document
+    /// that states a limit of tokens ([`Self::told_older`]): there it is
+    /// told with the limits' part ([`Self::told_settling`]). The test of
+    /// that stands here, behind the compare that tells another
+    /// document's lease: under a document that states no limit of tokens
+    /// it is paid by a word of a later document's lease alone.
     fn told_apart(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         if held.lease.generation != document.spec.generation() {
             let stood = document.stood_at(held.lease.generation);
             return self.told_of(stood, document.spec.engine(), held, said);
+        }
+        if document.settles {
+            return self.told_settling(document, held, said);
         }
         self.told_own(document, held, said);
     }
@@ -1046,6 +1067,71 @@ impl InProcess {
         self.told_of(Holding(sends), sends, held, said);
     }
 
+    /// [`Self::told_own`] under a document that states a limit of tokens
+    /// ([`Self::told_apart`]). The word is told as there, and the limits
+    /// take their part of it behind the stages', under the catch of a
+    /// word ([`Self::word_caught`]), whatever the document's stages take
+    /// of it.
+    ///
+    /// The end of the side that states the request's tokens is the
+    /// limits' too, a single's one side and a pair's decode: what they
+    /// charged the request is trued up by the counts the end states
+    /// ([`Admitted::settled`]), at the instant the clock reads here. A
+    /// single's release ends the charge untrued, and so does a pair's
+    /// release of both sides ([`Admitted::given_up`]). A prefill's last
+    /// word, its end or its release, ends the charge of a pair whose
+    /// decode never went ([`Admitted::never_went`]). The dispatch of a
+    /// decode that stood chosen says that the side went
+    /// ([`Admitted::went`]). The release of a decode alone ends the
+    /// charge untrued too, unless it may be the release of a decode call
+    /// that took no decode: the pair's decode then stands chosen again,
+    /// and its word with it ([`Admitted::decode_given_up`]). A word on a
+    /// side a pair's lease does not hold ends nothing.
+    ///
+    /// A lease of an earlier document is told as ever
+    /// ([`Self::told_apart`]) and is not trued up: what was kept of its
+    /// charge went with that document's engine.
+    ///
+    /// A function of its own, out of line: a document that states no
+    /// limit of tokens runs none of it.
+    ///
+    /// [`Admitted::settled`]: crate::engine::framework::admission::Admitted::settled
+    /// [`Admitted::given_up`]: crate::engine::framework::admission::Admitted::given_up
+    /// [`Admitted::never_went`]: crate::engine::framework::admission::Admitted::never_went
+    /// [`Admitted::went`]: crate::engine::framework::admission::Admitted::went
+    /// [`Admitted::decode_given_up`]: crate::engine::framework::admission::Admitted::decode_given_up
+    #[inline(never)]
+    fn told_settling(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        self.told_own(document, held, said);
+        let Some(admitted) = document.spec.engine().admitted() else {
+            return;
+        };
+        let pair = held.lease.side != Side::Single;
+        self.word_caught(|| match said {
+            Said::Dispatched(dispatch, _) => {
+                // A decode that stood chosen goes with this word: no call
+                // issued the side. No other dispatch reads its key.
+                if pair && dispatch.side == Side::Decode && held.decode.chosen {
+                    if let Some(key) = lease_events::key(held.decision, held.lease) {
+                        admitted.went(key);
+                    }
+                }
+            }
+            Said::Completed(outcome) if pair && outcome.side == Side::Prefill => {
+                admitted.never_went(held);
+            }
+            Said::Completed(outcome) => {
+                // The clock is read behind the take, for a charge that is
+                // trued up.
+                admitted.settled(held, &outcome, || self.clock.micros(Instant::now()));
+            }
+            Said::Released(Some(Side::Prefill), _) if pair => admitted.never_went(held),
+            Said::Released(Some(Side::Decode), _) if pair => admitted.decode_given_up(held),
+            Said::Released(Some(Side::Single | Side::Encode), _) if pair => {}
+            Said::Released(..) => admitted.given_up(held),
+        });
+    }
+
     /// One word of a store's membership, said under the store's lock of its
     /// workers ([`Self::hears`]): the document's engine hears it whole, its
     /// session table and then its stages ([`Lifecycle::on_membership`]). A
@@ -1059,10 +1145,14 @@ impl InProcess {
     /// ([`Self::tell`]). The locks are taken in one order: the store's, the
     /// telling's, then the records' own ([`Affinity::forget`]). A decision
     /// takes a record's lock and neither of the other two.
+    ///
+    /// The word states its instant on the decision clock, as a gateway's
+    /// word does ([`Self::hears`]).
     pub(crate) fn on_membership(&self, word: &Membership<'_>) {
         let _held = self.telling.lock();
-        self.hears(self.document.load().spec.engine(), word, |engine| {
-            self.word_caught(|| engine.on_membership(word));
+        let document = self.document.load();
+        self.hears(document.spec.engine(), word, |engine, now| {
+            self.word_caught(|| engine.membership_heard_at(word, now));
         });
     }
 
@@ -1078,8 +1168,8 @@ impl InProcess {
         let document = self.document.load();
         let own = document.spec.generation();
         let new = document.spec.engine().hearing(|made| made == own);
-        self.hears(&new, word, |new| {
-            self.word_caught(|| new.on_membership(word));
+        self.hears(&new, word, |new, now| {
+            self.word_caught(|| new.membership_heard_at(word, now));
         });
     }
 
@@ -1089,6 +1179,12 @@ impl InProcess {
     /// telling it. The engine is the document's, or the part of it a word
     /// is told to ([`Engine::hearing`]). Its caller holds the telling's
     /// lock.
+    ///
+    /// `core` is handed the decision clock, for every host: a count of
+    /// sends reads the change's instant on it behind its removal of the
+    /// worker's rows and notes it beside the worker the change names.
+    /// The end of a send decided ahead of that instant takes nothing of
+    /// the worker's next row.
     ///
     /// | The word | The records of sent prefixes |
     /// |---|---|
@@ -1103,7 +1199,12 @@ impl InProcess {
     /// A worker that stands under its id and serves a model no more is
     /// forgotten whole, in every model's record: an entry is a prediction,
     /// and the next request of a prefix writes it again.
-    fn hears(&self, engine: &Engine, change: &Membership<'_>, core: impl FnOnce(&Engine)) {
+    fn hears(
+        &self,
+        engine: &Engine,
+        change: &Membership<'_>,
+        core: impl FnOnce(&Engine, &dyn Fn() -> u64),
+    ) {
         match *change {
             Membership::Removed(id)
             | Membership::Replaced { old: id, .. }
@@ -1111,7 +1212,7 @@ impl InProcess {
             Membership::Snapshot(standing) => self.affinity.keep(standing),
             Membership::Added(_) | Membership::Relabelled(_) | Membership::Resized(_) => {}
         }
-        core(engine);
+        core(engine, &|| self.clock.micros(Instant::now()));
     }
 
     /// The clock of the engine's decisions: a list's records are made on
@@ -1187,6 +1288,17 @@ impl InProcess {
     #[must_use]
     pub fn takes_profile_names(&self) -> bool {
         document::names_of(self.words.load(Ordering::Acquire))
+    }
+
+    /// Whether the document in force may keep a request on a ticket of
+    /// the host's own, where its first ask got no answer
+    /// ([`Self::asked_own`]): its host holds requests, and an admission
+    /// of it holds requests under `enforce`. One load, and the word turns
+    /// where [`Self::pairing`] turns. Under any other document a request
+    /// with no answer pays this one test for that ticket.
+    #[cfg(feature = "follower")]
+    fn holds_own(&self) -> bool {
+        document::holds_of(self.words.load(Ordering::Acquire))
     }
 
     /// The profile a request names in the header its host names: the bytes
@@ -1265,7 +1377,7 @@ impl InProcess {
     /// The engine's value of one pool with no records made: `pool` is the
     /// shared list the gateway's registry published for it.
     ///
-    /// What [`Loaded::pool_members_with_fixed_facts`] builds on, and what a
+    /// What [`InProcess::pool_members_with_fixed_facts`] builds on, and what a
     /// case holds for a decision's inner functions. It reads no worker, so
     /// its cost does not grow with the list. Under this value every worker
     /// states nothing: none takes images, none meets a demand for a runtime
@@ -1292,12 +1404,13 @@ impl InProcess {
     }
 }
 
-impl Loaded<'_, '_> {
-    /// [`InProcess::pool_members`] with the list's records made of what its
-    /// program states of its workers beside their objects ([`FixedFacts`]):
-    /// the id it names a worker by where it keeps ids of its own, whether a
-    /// worker takes images, or what it states for a request's hard demands.
-    /// The fill of a list's cell calls it ([`Self::members_of`]): inside
+impl InProcess {
+    /// [`Self::pool_members`] with the list's records made, under the
+    /// document `spec`, of what its program states of its workers beside
+    /// their objects ([`FixedFacts`]): the id it names a worker by where it
+    /// keeps ids of its own, whether a worker takes images, or what it
+    /// states for a request's hard demands.
+    /// The fill of a list's cell calls it ([`Loaded::members_of`]): inside
     /// the first decision that asks the cell, or by the engine's own task
     /// ahead of it ([`InProcess::set_lists`]). `facts_of` is asked once a
     /// worker, in the list's order, here: every fact a program says of a
@@ -1309,14 +1422,19 @@ impl Loaded<'_, '_> {
     /// the list's first whole decision: a list's records are also made
     /// with no request at hand, by a pick that is noted. So the cost grows
     /// with the list, once for each value made of it.
+    ///
+    /// The document is handed as its generation: a request's maker holds
+    /// no more of its decision's document, and fills a cell where it takes
+    /// the estimate of a request's uncached tokens ahead of the decision's
+    /// own ask of the list ([`Self::members_under`]).
     #[must_use]
     pub(crate) fn pool_members_with_fixed_facts(
-        self,
+        &self,
+        spec: &AppliedSpec,
         pool: &Arc<[Arc<dyn Worker>]>,
         facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
     ) -> PoolMembers {
-        let records =
-            PoolRecords::with_fixed_facts(pool, &self.document.spec, &self.clock, facts_of);
+        let records = PoolRecords::with_fixed_facts(pool, spec, &self.clock, facts_of);
         PoolMembers {
             records: OnceLock::from(records),
             ..self.pool_members(pool)
@@ -2003,8 +2121,10 @@ impl Loaded<'_, '_> {
     /// two lists the host lends. It is asked under a document one of
     /// whose admissions keeps a booking, and answers for a band one of
     /// them may hold. Every other request goes on, and so does one that
-    /// hands an encode request's three lists: no admission holds a
-    /// request under that plan.
+    /// hands an encode request's three lists: its own entry asks it of
+    /// its admission. A host whose asks state who asks is one whose
+    /// requests are frames, and it takes no spec that would hold such a
+    /// request there.
     ///
     /// Out of line and cold: a pair under a document that keeps no
     /// booking pays one test of the document's byte for it.
@@ -2205,7 +2325,8 @@ impl Loaded<'_, '_> {
         if self.document.asks_ahead && members.asks_ahead(spec, model, phase) {
             return signals::decide(self, request, members, maker, late, asker, loads, now, said);
         }
-        self.decide_with_loads(request, members, maker, late, loads, now, said)
+        let unstepped = single::Unstepped;
+        self.decide_with_loads(request, members, maker, late, loads, now, said, unstepped)
     }
 
     /// States the place `at` as the calling thread's word over the facts
@@ -2244,12 +2365,17 @@ impl Loaded<'_, '_> {
     /// made of, and hands its maker as a trait object
     /// ([`signals::decide`]). `late` is handed on with it
     /// ([`Self::decide_into`]).
+    ///
+    /// `stepped` is the road's word of a step taken inside the decision
+    /// ([`single::Stepped`]): the form stated here runs behind it. Every
+    /// caller but the hold's states none, and its copy of this function is
+    /// the code it was.
     #[inline]
     #[expect(
         clippy::too_many_arguments,
-        reason = "a made request, its list, its maker and the request its call made, the loads, the instant and the shadow's word"
+        reason = "a made request, its list, its maker and the request its call made, the loads, the instant, the shadow's word and the road's word of a step"
     )]
-    fn decide_with_loads(
+    fn decide_with_loads<S: single::Stepped>(
         self,
         request: &mut Request<'_>,
         members: &PoolMembers,
@@ -2258,6 +2384,7 @@ impl Loaded<'_, '_> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         said: &mut Option<Shadowed>,
+        stepped: S,
     ) -> super::decision::Decision {
         // Under a document that names a shadow or a canary the list's word
         // says whether this binding does. So it says which model's requests
@@ -2276,15 +2403,17 @@ impl Loaded<'_, '_> {
                     // engine's call made the request: one test here, and
                     // the statement stands out of line.
                     return match canary.ring_of_its_own().zip(late) {
-                        None => by_canary::decide(self, request, members, maker, late, loads, now),
+                        None => by_canary::decide(
+                            self, request, members, maker, late, loads, now, stepped,
+                        ),
                         Some((profile, made)) => by_canary::decide_apart(
-                            self, profile, made, request, members, maker, loads, now,
+                            self, profile, made, request, members, maker, loads, now, stepped,
                         ),
                     };
                 }
                 Second::Shadow(Some(binding)) | Second::Canary(_, Some(binding)) => {
                     let (decision, shadow) = with_shadow::decide(
-                        self, request, members, maker, late, loads, now, binding,
+                        self, request, members, maker, late, loads, now, binding, stepped,
                     );
                     *said = shadow;
                     return decision;
@@ -2300,7 +2429,7 @@ impl Loaded<'_, '_> {
             late,
             loads,
             now,
-            single::WithoutShadow,
+            stepped.whole(single::WithoutShadow),
         )
     }
 
@@ -2497,7 +2626,9 @@ impl Loaded<'_, '_> {
     /// that carry the labels ([`single::labelled`]). Nor is it made where
     /// its place is a charged one: it is charged, and one pick answers
     /// ([`place::charged_made`]; [`place::labelled_made`] at a labelled
-    /// place).
+    /// place). Under a document that takes a word on a lease and keeps no
+    /// sample, that pick is answered as a pick of no limit is there: its
+    /// place, or the pick noted with its lease ([`single::noted`]).
     ///
     /// A single request that call made holds no lease
     /// ([`single::unleased`]) under a document where a count of sends is
@@ -2567,6 +2698,12 @@ impl Loaded<'_, '_> {
                     // made, where the document's word says that a pick
                     // leaves nothing unsaid: one call, out of line. A
                     // host's own maker makes its request, as before.
+                    //
+                    // Under a document that takes a word on a lease and
+                    // keeps no sample the same call charges and picks,
+                    // behind one test more. The pick then goes on as a
+                    // pick of no limit does: the place where nobody
+                    // takes a word of it, and else noted, below.
                     single::Ahead::Charged => {
                         if let Some(made) = late.filter(|_| self.document.picks_charged) {
                             let charged = place::charged_made(self, made, members, whole);
@@ -2574,7 +2711,15 @@ impl Loaded<'_, '_> {
                                 return Ok(answer);
                             }
                         }
-                        None
+                        match late.filter(|_| self.document.notes_charged) {
+                            Some(made) => match place::charged_made(self, made, members, whole) {
+                                Some(Some(pick)) => Some((pick, members, plain)),
+                                // The limit's shed, written into `whole`.
+                                Some(None) => return Ok(None),
+                                None => None,
+                            },
+                            None => None,
+                        }
                     }
                     // The short path names no pick, and the place may be
                     // a labelled one, one pick's among the workers that
@@ -2588,7 +2733,7 @@ impl Loaded<'_, '_> {
                     // arm.
                     single::Ahead::Made if late.is_some() && self.document.picks_labelled => {
                         let model = maker.model();
-                        let pick = single::labelled::<false>(self, model, plain, members);
+                        let pick = single::labelled(self, model, plain, members);
                         if let Some(pick) = pick {
                             return Ok(Some(pick));
                         }
@@ -2629,7 +2774,10 @@ impl Loaded<'_, '_> {
         };
         if let Some((pick, members, plain)) = found {
             // No stage takes a word of the request and the document keeps
-            // no sample: the place is the whole answer.
+            // no sample: the place is the whole answer. The three words
+            // asked here stand as under no limit of tokens: no limit
+            // charges the request of a place that one pick decides, and
+            // no end trues it up.
             let document = self.document;
             if !document.leases_or_samples {
                 return Ok(Some(pick));
@@ -2637,7 +2785,8 @@ impl Loaded<'_, '_> {
             // A document that keeps a sample and takes no word: the place
             // is the whole answer all the same, counted toward the thread's
             // next sample behind the pick.
-            if !document.hears_leases() {
+            let (hears_leases, hears_beside_table) = document.place_hears_leases;
+            if !hears_leases {
                 sample::place(self, maker, pick, members, clock);
                 return Ok(Some(pick));
             }
@@ -2647,7 +2796,7 @@ impl Loaded<'_, '_> {
             // whole answer with no second read of its worker, as under a
             // document that takes no word. A held request's pick over a
             // list at rest read none, there and here.
-            if !document.hears_leases_of(SessionVerdict::None) {
+            if !hears_beside_table {
                 if document.samples {
                     sample::place(self, maker, pick, members, clock);
                 }
@@ -2655,9 +2804,10 @@ impl Loaded<'_, '_> {
             }
             // The counts of sends, with the lines of an admission where
             // one is on, are all that take a word, and one pick decides no
-            // place of a binding that names an admission. The place is the
-            // whole answer of a request the engine's own call states, on
-            // the pick's one read of its worker as above: that call's
+            // place of a binding whose admission states a line: a charged
+            // pick's states limits alone, and books nothing. The place is
+            // the whole answer of a request the engine's own call states,
+            // on the pick's one read of its worker as above: that call's
             // placement owes its send. A host's own maker holds no
             // placement, and its pick is noted.
             if document.owes_sends_unadmitted && late.is_some() {
@@ -2673,6 +2823,12 @@ impl Loaded<'_, '_> {
             if single::noted(self, pick, members, plain, text, now, whole) {
                 sample::noted(self, maker, now, whole.as_ref());
                 return Ok(None);
+            }
+            // The list holds no worker at the place, and the request is
+            // made. Where its pick was a charged one, it was charged
+            // ahead of the pick: its call is told so, out of line.
+            if let Some(made) = late {
+                place::unnoted(self, made, members);
             }
         }
         let mut request = self.made(maker);
@@ -2943,7 +3099,9 @@ impl DecisionEngine for InProcess {
         // whatever document decided it.
         // A document that holds requests tells no lease in line: each
         // word of one goes by the same door, where the ends of a booking
-        // are told ([`InForce::tells_in_line`]).
+        // are told ([`InForce::tells_in_line`]). So does a document that
+        // states a limit of tokens: a lease's end is trued up behind
+        // that door.
         let document = self.in_force();
         if held.lease.generation != document.tells_in_line() {
             self.told_older(&document, held, said);

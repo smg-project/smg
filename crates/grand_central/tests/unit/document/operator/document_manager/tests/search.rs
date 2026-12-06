@@ -1,15 +1,20 @@
 //! What the largest document can build and how much of it the pass holds.
 
-use std::{env, fs, io, process::Command};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    env, fs, io,
+    process::Command,
+};
 
 use super::*;
 use crate::document::operator::reader::read_yaml;
 
 /// What an apply of a YAML file may hold beside the file, for each
-/// byte of the size bound: the most the search finds, with the room
-/// its spread wants. One file's resident peak moves by a twentieth
-/// from a run and a build to the next (367 to 406 by run). Every
-/// file of the search is held to it.
+/// byte of the size bound: the most the search finds, with room for
+/// a type that grows (354 when the bytes were first counted). The
+/// bytes are counted ([`Counted`]), so one file reads the same in
+/// every run. Every file of the search is held to it.
 const HELD_A_BYTE: usize = 448;
 
 /// The budget of one apply, which sets the size bound: what a
@@ -445,33 +450,93 @@ fn aliased(len: usize) -> Vec<Shape> {
     shapes
 }
 
-/// The process's resident set, or its peak: the line of that name
-/// in the process's status, in bytes.
-fn resident(line: &str) -> usize {
-    let status = fs::read_to_string("/proc/self/status").expect("the process's status");
-    let kib = status
-        .lines()
-        .find_map(|found| found.strip_prefix(line))
-        .and_then(|rest| rest.trim().strip_suffix("kB"))
-        .and_then(|number| number.trim().parse::<usize>().ok())
-        .expect("the line's number");
-    kib * 1024
+/// The allocator of this test program: the system's, with a count for
+/// each thread of the bytes the thread has asked for and not given
+/// back. What an apply holds is read from that count, the same number
+/// in every run and on every host. A process's resident peak is not
+/// that number: it also reads the freed blocks the C library's
+/// allocator keeps, the pages of the program's own text that the apply
+/// is the first to run, and counters the kernel keeps a processor at a
+/// time.
+struct Counted;
+
+thread_local! {
+    /// The bytes this thread holds: asked for and not given back. A
+    /// constant with no destructor, so the allocator reads it without
+    /// a call to itself.
+    static HELD: Cell<isize> = const { Cell::new(0) };
+    /// The most [`HELD`] has been since a measurement began ([`hold`]).
+    static MOST: Cell<isize> = const { Cell::new(0) };
 }
 
-/// One file applied in this process: what the apply held at its
-/// peak, beside what the process held before it.
+/// Counts `bytes` this thread asked for.
+fn took(bytes: usize) {
+    let held = HELD.get().wrapping_add(bytes.cast_signed());
+    HELD.set(held);
+    if held > MOST.get() {
+        MOST.set(held);
+    }
+}
+
+/// Counts `bytes` this thread gave back. A block that another thread
+/// asked for takes the count under what this thread holds: a
+/// measurement runs on one thread and meets none.
+fn gave(bytes: usize) {
+    HELD.set(HELD.get().wrapping_sub(bytes.cast_signed()));
+}
+
+#[expect(
+    unsafe_code,
+    reason = "a counting global allocator is the only way to count the bytes an apply holds"
+)]
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        took(layout.size());
+        // SAFETY: the caller's own layout, handed to the system's allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    // Handed on: the system's allocator may zero for less than a fill.
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        took(layout.size());
+        // SAFETY: the caller's own layout, handed to the system's allocator.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        gave(layout.size());
+        // SAFETY: `ptr` came from the system's allocator with this layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    // A block that grows counts at its new size from the call on: what
+    // the program holds, whichever way the system's allocator moves it.
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        gave(layout.size());
+        took(new_size);
+        // SAFETY: `ptr` came from the system's allocator with this layout,
+        // and the caller upholds `new_size`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static COUNTED: Counted = Counted;
+
+/// One file applied in this process: the most bytes the apply held at
+/// once, over what its thread held before it. The process is the
+/// file's own ([`alone`]), so what the program builds once, at its
+/// first apply, counts alike in every run.
 fn hold(path: &Path) {
     let file = fs::read(path).expect("the file");
     let bytes = usize::try_from(MAX_DOCUMENT_BYTES).expect("the bound fits");
     let (_store, generations) = generations();
-    // The peak counts from here where the kernel takes the word;
-    // where it does not, the peak read is no lower.
-    let _ = fs::write("/proc/self/clear_refs", "5");
-    let before = resident("VmRSS:");
+    let before = HELD.get();
+    MOST.set(before);
     let began = Instant::now();
     let applied = yaml(&generations, file);
     let micros = began.elapsed().as_micros();
-    let held = resident("VmHWM:").saturating_sub(before);
+    let held = MOST.get().abs_diff(before);
     let outcome = match applied {
         Ok(applied) => format!("{applied:?}"),
         Err(SpecRejected::Unparsed { message, .. }) => message,
@@ -494,9 +559,11 @@ fn hold(path: &Path) {
     );
 }
 
-/// The heaviest file the search finds, with its count of names:
-/// bindings of nothing to the size bound, beside one profile of a
-/// thousand scorers under the most names the bounds admit.
+/// One of the heaviest files the search finds, with its count of
+/// names: bindings of nothing to the size bound, beside one profile
+/// of a thousand scorers under the most names the bounds admit. By
+/// the count, the same bindings beside a thousand filters hold a
+/// fifth of a percent more.
 pub(super) fn heaviest_file() -> (Vec<u8>, usize) {
     let len = usize::try_from(MAX_DOCUMENT_BYTES).expect("the bound fits");
     let profile = scorers();
@@ -505,13 +572,13 @@ pub(super) fn heaviest_file() -> (Vec<u8>, usize) {
     (file(count), count)
 }
 
-/// The budget holds in every run: the heaviest file the search finds
-/// (bindings of nothing to the size bound, beside one profile of a
-/// thousand scorers under the most names the bounds admit), applied
-/// in a process of its own, holds no more than one apply's budget. A
-/// larger size bound, or a type that grows past the spread between
-/// runs, is told here. A copy of the document that comes back reads
-/// at this case's edge, and the search tells it.
+/// The budget holds in every run: one of the heaviest files the
+/// search finds (bindings of nothing to the size bound, beside one
+/// profile of a thousand scorers under the most names the bounds
+/// admit), applied in a process of its own, holds no more than one
+/// apply's budget, by the count of its bytes. A larger size bound, or
+/// a type that grows past the room between that count and the budget,
+/// is told here.
 #[test]
 fn the_heaviest_file_found_holds_no_more_than_an_applys_budget() {
     let (file, count) = heaviest_file();
@@ -550,8 +617,8 @@ fn a_document_of_the_size_bound_holds_no_more_than_an_applys_budget() {
 /// past, that typed document beside what an alias shares, a document
 /// that runs under aliases, values by draw), of the size bound's
 /// bytes but for the small files their aliases take to the bounds,
-/// each applied in a process of its own, which reads its resident
-/// peak over the apply.
+/// each applied in a process of its own, which counts the most bytes
+/// its apply holds at once.
 /// Every file is held to [`HELD_A_BYTE`], and a file that writes its
 /// values out is refused by no bound of the read.
 #[test]

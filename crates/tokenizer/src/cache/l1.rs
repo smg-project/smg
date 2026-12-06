@@ -66,25 +66,31 @@ pub(super) type PrefixSeeds = Vec<Seed>;
 /// the tail: the next one, so a prefix many inputs share behind a shallow
 /// match is learned one boundary per request, and the input's deepest one,
 /// so its next turn matches there. `next` is `None` when it would be the
-/// deepest; both are `None` when the match is the deepest boundary.
+/// deepest; both are `None` when the match is the deepest boundary. The
+/// counts are of the boundaries behind the match that the special token of
+/// `next` and of `deepest` ends ([`SpecialTokenBoundaries::cut_ends`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Deeper {
     pub(super) next: Option<Seed>,
     pub(super) deepest: Option<Seed>,
+    next_token_boundaries: usize,
+    deepest_token_boundaries: usize,
 }
 
 impl Deeper {
     fn of(deeper: &[Seed]) -> Self {
-        match deeper {
-            [] => Self::default(),
-            [deepest] => Self {
-                next: None,
-                deepest: Some(*deepest),
-            },
-            [next, .., deepest] => Self {
-                next: Some(*next),
-                deepest: Some(*deepest),
-            },
+        let (next, deepest) = match deeper {
+            [] => return Self::default(),
+            [deepest] => (None, *deepest),
+            [next, .., deepest] => (Some(*next), *deepest),
+        };
+        let ended_by =
+            |special: usize| deeper.iter().filter(|seed| seed.special == special).count();
+        Self {
+            next,
+            deepest: Some(deepest),
+            next_token_boundaries: next.map_or(0, |next| ended_by(next.special)),
+            deepest_token_boundaries: ended_by(deepest.special),
         }
     }
 }
@@ -338,6 +344,82 @@ impl SpecialTokenBoundaries {
             .filter(|&start| input.get(start..from.end) == Some(token.as_str()))
             .ok_or_else(|| anyhow!("the boundary does not end its special token"))?;
         Self::after_token_into(id, &input[start..to], encoder, out)
+    }
+
+    /// Where the next and the deepest boundary of `deeper` end in `rest`, the
+    /// ids [`Self::encode_segment_into`] gives for the text from the match to
+    /// the end of `input`: the length of `rest` up to the id of the special
+    /// token that ends each, `None` for the next one where `deeper` has none.
+    /// A special token is extracted from the raw text whole, so its id stands
+    /// in `rest` once for every boundary it ends behind the match, and once
+    /// more as the last id where `input` ends with it. The id of each of the
+    /// two tokens is counted over `rest`: where it stands that often, the next
+    /// boundary ends at the first place of its id and the deepest at the last
+    /// place of its own (the one before where it ends `input`). `None` where
+    /// a count differs (an encoder that also gives the id for other text):
+    /// such a place could move a cut, so the caller encodes segment by segment.
+    pub(super) fn cut_ends(
+        &self,
+        input: &str,
+        rest: &[TokenIdType],
+        deeper: &Deeper,
+    ) -> Option<(Option<usize>, usize)> {
+        let deepest = deeper.deepest?;
+        let deepest_id = *self.ids.get(deepest.special)?;
+        // The next boundary needs a count of its own only where another token
+        // ends it; both ids are counted in the same pass over `rest`.
+        let next_other = match deeper.next {
+            Some(next) if next.special != deepest.special => {
+                Some((next, *self.ids.get(next.special)?))
+            }
+            _ => None,
+        };
+        let other_id = next_other.map_or(deepest_id, |(_, id)| id);
+        // Counted in u32 lanes over chunks a u32 cannot overflow on.
+        let (deepest_count, other_count) = rest
+            .chunks(1 << 16)
+            .map(|chunk| {
+                chunk.iter().fold((0u32, 0u32), |(d, o), &each| {
+                    (
+                        d + u32::from(each == deepest_id),
+                        o + u32::from(each == other_id),
+                    )
+                })
+            })
+            .fold((0usize, 0usize), |(d, o), (cd, co)| {
+                (d + cd as usize, o + co as usize)
+            });
+        // Whether the token of `seed` also ends `input`, so its id stands once
+        // more as the last id.
+        let ends_input = |seed: &Seed, id: TokenIdType| {
+            rest.last() == Some(&id) && input.ends_with(self.strings[seed.special].as_str())
+        };
+        let ends_input_deepest = ends_input(&deepest, deepest_id);
+        if deepest_count != deeper.deepest_token_boundaries + usize::from(ends_input_deepest) {
+            return None;
+        }
+        if let Some((next, next_id)) = next_other {
+            if other_count != deeper.next_token_boundaries + usize::from(ends_input(&next, next_id))
+            {
+                return None;
+            }
+        }
+        let deepest_end = rest
+            .iter()
+            .rposition(|&id| id == deepest_id)
+            .and_then(|last| {
+                if ends_input_deepest {
+                    rest[..last].iter().rposition(|&id| id == deepest_id)
+                } else {
+                    Some(last)
+                }
+            })?
+            + 1;
+        let next_end = match deeper.next {
+            None => None,
+            Some(_) => Some(rest.iter().position(|&id| id == other_id)? + 1),
+        };
+        Some((next_end, deepest_end))
     }
 
     /// The positions right after each special token in `text`, in order,

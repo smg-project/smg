@@ -8,13 +8,18 @@ on:
       - '.github/bench-gates/tokenizer-blocks.toml'
       - '.github/bench-gates/tokenizer.toml'
       - 'scripts/bench_gate.py'
-      - 'model_gateway/Cargo.toml'
       - 'Cargo.toml'
+      - 'model_gateway/Cargo.toml'
       - 'model_gateway/benches/tokenizer_benchmark.rs'
-      - 'crates/tokenizer/**'
+      - 'crates/tokenizer/Cargo.toml'
+      - 'crates/tokenizer/src/**'
+      - 'crates/tokenizer/benches/encode_blocks.rs'
+      - '!crates/tokenizer/src/python_chat*'
+      - '!crates/tokenizer/src/python_chat/**'
       - '!crates/tokenizer/**/tests/**'
       - '!crates/tokenizer/**/*_test.rs'
       - '!crates/tokenizer/**/test_*.rs'
+      - '!**/*.md'
   pull_request:
     branches: [ main, release/** ]
     paths:
@@ -22,16 +27,21 @@ on:
       - '.github/bench-gates/tokenizer-blocks.toml'
       - '.github/bench-gates/tokenizer.toml'
       - 'scripts/bench_gate.py'
-      - 'model_gateway/Cargo.toml'
       - 'Cargo.toml'
+      - 'model_gateway/Cargo.toml'
       - 'model_gateway/benches/tokenizer_benchmark.rs'
-      - 'crates/tokenizer/**'
+      - 'crates/tokenizer/Cargo.toml'
+      - 'crates/tokenizer/src/**'
+      - 'crates/tokenizer/benches/encode_blocks.rs'
+      - '!crates/tokenizer/src/python_chat*'
+      - '!crates/tokenizer/src/python_chat/**'
       - '!crates/tokenizer/**/tests/**'
       - '!crates/tokenizer/**/*_test.rs'
       - '!crates/tokenizer/**/test_*.rs'
+      - '!**/*.md'
   workflow_dispatch:
   schedule:
-    - cron: '0 0 * * 0'
+    - cron: '45 1 * * 0'
 
 concurrency:
   group: benchmark-tokenizer-${{ github.ref }}
@@ -51,6 +61,7 @@ jobs:
       # verdict. A new row is a bench target of its own
       # (.github/bench-gates/tokenizer.toml records why).
       fail-fast: false
+      max-parallel: 1  # Serialize matrix rows per PR so 40m tokenizer_benchmark doesn't run beside encode_blocks on 2 runners.
       matrix:
         include:
           # The default build: with `tokenizers-v1` the opt-in pipeline serves

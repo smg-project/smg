@@ -15,15 +15,18 @@ fn enforcing(by: LimitBy, requests: Option<u32>, tokens: Option<u32>) -> Limit {
 /// What each limit of `limits` counted by the series' five results, and
 /// the counters it holds.
 fn read(limits: &[Limit]) -> Vec<([u64; 5], usize)> {
-    limits.iter().map(Limit::read).collect()
+    limits.iter().map(Limit::tally).collect()
 }
 
 /// What the limits of `limits` answer one request
 /// ([`judge`](crate::engine::framework::limits::judge)), under the word
-/// the engine keeps of a list: whether a limit of it enforces.
+/// the engine keeps of a list: whether a limit of it enforces. The answer
+/// is the retry hint of a refusal; the cases of the amount it names stand
+/// beside these (`amounts`).
 fn judge(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Option<u16> {
     let enforces = limits.iter().any(Limit::enforces);
-    super::judge(limits, enforces, tenant, tokens, now)
+    let refused = super::judge(limits, enforces, tenant, tokens, now);
+    refused.map(|no_room| no_room.retry_after_secs)
 }
 
 /// A limit that enforces refuses the request it has no room for, with the
@@ -287,13 +290,12 @@ fn the_look_finds_room_exactly_where_the_charge_does() {
     let (mut with_room, mut without) = (0, 0);
     for (requests, tokens) in [(Some(3), None), (None, Some(20)), (Some(3), Some(20))] {
         // At a share of a half: a request and a half, and ten tokens.
-        let budget = Budget::of(requests, tokens, 0.5);
+        let budget = Budget::of([requests, tokens], 0.5);
         for halves in 0..=4_u32 {
             for quarters in 0..=44_u32 {
                 for asked in [0.0, 0.25, 1.0, 9.75, 10.0, 10.25] {
                     let stood = Counter {
-                        requests: f64::from(halves) / 2.0,
-                        tokens: f64::from(quarters) / 4.0,
+                        spent: [f64::from(halves) / 2.0, f64::from(quarters) / 4.0],
                         refilled_at: 0,
                     };
                     let (mut charged, mut taken) = (stood, stood);
@@ -303,8 +305,8 @@ fn the_look_finds_room_exactly_where_the_charge_does() {
                     if room {
                         taken.take(asked);
                         assert_eq!(
-                            (taken.requests.to_bits(), taken.tokens.to_bits()),
-                            (charged.requests.to_bits(), charged.tokens.to_bits()),
+                            taken.spent.map(f64::to_bits),
+                            charged.spent.map(f64::to_bits),
                             "{stood:?} asked {asked}"
                         );
                         with_room += 1;
@@ -348,7 +350,7 @@ fn the_limits_of_one_request_are_held_together_at_many_threads() {
     // admission's passes a thousand of them. Had a request that a tenant's
     // limit refused been charged there, fewer would have passed.
     assert_eq!(passed, 1_000);
-    let (by_admission, by_tenant) = (limits[0].read(), limits[1].read());
+    let (by_admission, by_tenant) = (limits[0].tally(), limits[1].tally());
     assert_eq!(
         (by_admission.0[0], by_tenant.0[0]),
         (1_000, 1_000),

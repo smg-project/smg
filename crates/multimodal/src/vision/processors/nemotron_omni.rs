@@ -61,6 +61,7 @@ use serde_json::{json, Value};
 
 use crate::{
     encoder_inputs::ModelSpecificValue,
+    media::video_max_decoded_bytes,
     types::{RgbFrameRef, VideoSamplingInfo},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -309,6 +310,29 @@ impl NemotronGeometry {
     }
 }
 
+/// The storage of a clip's `frames` of `frame_len` floats each: a shape error
+/// where it passes `max_bytes`, the reserve error where it cannot be reserved.
+fn clip_storage(
+    frames: usize,
+    frame_len: usize,
+    max_bytes: usize,
+) -> Result<Vec<f32>, TransformError> {
+    let len = frames
+        .checked_mul(frame_len)
+        .filter(|len| len.saturating_mul(size_of::<f32>()) <= max_bytes)
+        .ok_or_else(|| {
+            TransformError::ShapeError(format!(
+                "a Nemotron-H Omni clip of {frames} frames of {frame_len} floats is past \
+                 {max_bytes} bytes (SMG_VIDEO_MAX_DECODED_BYTES)"
+            ))
+        })?;
+    scratch::try_take_f32_cap(len).map_err(|error| {
+        TransformError::ReserveRefused(format!(
+            "cannot reserve a Nemotron-H Omni clip of {len} floats: {error}"
+        ))
+    })
+}
+
 /// The engine's tile grid candidates `(columns, rows)` for up to `max_tiles`
 /// tiles, by area (`get_internvl_target_ratios`).
 fn target_ratios(max_tiles: usize) -> Vec<(usize, usize)> {
@@ -324,6 +348,23 @@ fn target_ratios(max_tiles: usize) -> Vec<(usize, usize)> {
 enum Layout {
     Packed,
     Reference,
+}
+
+/// An image at the size a resize asks for, interleaved RGB on the byte
+/// scale: its bytes themselves where the size does not change.
+enum Resized<'a> {
+    Bytes(&'a [u8]),
+    Floats(Vec<f32>),
+}
+
+impl Resized<'_> {
+    /// The float storage, for the next resize to reuse.
+    fn into_floats(self) -> Vec<f32> {
+        match self {
+            Self::Bytes(_) => Vec::new(),
+            Self::Floats(floats) => floats,
+        }
+    }
 }
 
 /// C-RADIO image and video preprocessor for the Nemotron VL / Omni family.
@@ -681,7 +722,8 @@ impl NemotronOmniProcessor {
         Ok(())
     }
 
-    /// Packed: one clip's frames as patches plus its `video_grid_thw`.
+    /// Packed: one clip's frames as patches plus its `video_grid_thw`, the
+    /// patches held to `max_bytes`.
     #[expect(
         clippy::expect_used,
         reason = "the patch buffer is sized from the grid it is reshaped by"
@@ -689,12 +731,13 @@ impl NemotronOmniProcessor {
     fn video_patches(
         &self,
         frames: &[RgbFrameRef<'_>],
+        max_bytes: usize,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let first = frames.first().ok_or(TransformError::EmptyBatch)?;
         let (out_h, out_w) = self.plan_video_size(first.width, first.height);
         let (rows, cols) = (out_h / PATCH_SIZE, out_w / PATCH_SIZE);
         let patch_len = 3 * PATCH_SIZE * PATCH_SIZE;
-        let mut encoder_input = scratch::take_f32_cap(frames.len() * rows * cols * patch_len);
+        let mut encoder_input = clip_storage(frames.len(), rows * cols * patch_len, max_bytes)?;
         // The frames share one size, so one set of weights resizes them all.
         let weights = Self::patch_weights(first.width, first.height, rows, cols)?;
         for frame in frames {
@@ -732,25 +775,25 @@ impl NemotronOmniProcessor {
     /// `_bicubic_resize_and_normalize` resizes it: interleaved floats on the
     /// byte scale, the bytes themselves when the size does not change.
     /// `weights`, where given, are the weights of that resize.
-    fn resized(
-        raw: &[u8],
+    fn resized<'a>(
+        raw: &'a [u8],
         (width, height): (usize, usize),
         (out_w, out_h): (usize, usize),
         weights: Option<&TorchAaBicubicWeights>,
-    ) -> Result<Vec<f32>, TransformError> {
+    ) -> Result<Resized<'a>, TransformError> {
         Self::resized_into(raw, (width, height), (out_w, out_h), weights, Vec::new())
     }
 
     /// [`Self::resized`] into the storage of `buf`: its values are dropped and
     /// its capacity kept. The fallback with no weights allocates its own
-    /// output and drops `buf`.
-    fn resized_into(
-        raw: &[u8],
+    /// output and drops `buf`, as does a size that does not change.
+    fn resized_into<'a>(
+        raw: &'a [u8],
         (width, height): (usize, usize),
         (out_w, out_h): (usize, usize),
         weights: Option<&TorchAaBicubicWeights>,
-        mut buf: Vec<f32>,
-    ) -> Result<Vec<f32>, TransformError> {
+        buf: Vec<f32>,
+    ) -> Result<Resized<'a>, TransformError> {
         if width.checked_mul(height).and_then(|n| n.checked_mul(3)) != Some(raw.len()) {
             return Err(TransformError::ShapeError(format!(
                 "a {width}x{height} RGB frame needs {width}*{height}*3 bytes, got {}",
@@ -758,15 +801,13 @@ impl NemotronOmniProcessor {
             )));
         }
         if (width, height) == (out_w, out_h) {
-            buf.clear();
-            buf.extend(raw.iter().copied().map(f32::from));
-            return Ok(buf);
+            return Ok(Resized::Bytes(raw));
         }
         if let Some(weights) = weights {
-            return weights.resize_into(raw, buf);
+            return weights.resize_into(raw, buf).map(Resized::Floats);
         }
         let (w, h, ow, oh) = (width as u32, height as u32, out_w as u32, out_h as u32);
-        resize_bicubic_torch_aa_f32(raw, w, h, ow, oh)
+        resize_bicubic_torch_aa_f32(raw, w, h, ow, oh).map(Resized::Floats)
     }
 
     /// Reference: append the `(x, y, w, h)` window of a resized image
@@ -774,7 +815,23 @@ impl NemotronOmniProcessor {
     fn push_window(
         &self,
         out: &mut Vec<f32>,
-        resized: &[f32],
+        resized: &Resized<'_>,
+        stride: usize,
+        window: (usize, usize, usize, usize),
+    ) {
+        match resized {
+            Resized::Bytes(bytes) => self.push_window_of(out, bytes, stride, window),
+            Resized::Floats(floats) => self.push_window_of(out, floats, stride, window),
+        }
+    }
+
+    /// [`Self::push_window`] over pixels of one sample type: a byte widens to
+    /// `f32` exactly, so the bytes of an image and their floats append the
+    /// same values.
+    fn push_window_of<T: Copy + Into<f32>>(
+        &self,
+        out: &mut Vec<f32>,
+        resized: &[T],
         stride: usize,
         (x0, y0, w, h): (usize, usize, usize, usize),
     ) {
@@ -795,14 +852,14 @@ impl NemotronOmniProcessor {
                 for block in blocks {
                     let mut values = [0.0_f32; BLOCK];
                     for (value, pixel) in values.iter_mut().zip(block) {
-                        *value = pixel[c];
+                        *value = pixel[c].into();
                     }
                     for value in &mut values {
                         *value = normalize(*value);
                     }
                     out.extend_from_slice(&values);
                 }
-                out.extend(rest.iter().map(|pixel| normalize(pixel[c])));
+                out.extend(rest.iter().map(|pixel| normalize(pixel[c].into())));
             }
         }
     }
@@ -919,12 +976,27 @@ impl NemotronOmniProcessor {
         )
     }
 
+    /// One clip in this processor's layout, its storage held to `max_bytes`.
+    fn clip_within(
+        &self,
+        frames: &[RgbFrameRef<'_>],
+        sampling: Option<&VideoSamplingInfo>,
+        max_bytes: usize,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        match self.layout {
+            Layout::Packed => self.video_patches(frames, max_bytes),
+            Layout::Reference => self.preprocess_frames(frames, sampling, max_bytes),
+        }
+    }
+
     /// Reference: one clip's frames, resized to the clip's frame size, with
-    /// the frames' source indices and duration.
+    /// the frames' source indices and duration, the frames held to
+    /// `max_bytes`.
     fn preprocess_frames(
         &self,
         frames: &[RgbFrameRef<'_>],
         sampling: Option<&VideoSamplingInfo>,
+        max_bytes: usize,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let first = frames.first().ok_or(TransformError::EmptyBatch)?;
         let sampling = sampling
@@ -949,7 +1021,7 @@ impl NemotronOmniProcessor {
             )));
         }
         let (out_h, out_w) = self.plan_video_size(first.width, first.height);
-        let mut pixels = scratch::take_f32_cap(frames.len() * 3 * out_w * out_h);
+        let mut pixels = clip_storage(frames.len(), 3 * out_w * out_h, max_bytes)?;
         // The frames share one size, so one set of weights resizes them all.
         let (w, h) = (first.width, first.height);
         let weights = if (w as usize, h as usize) == (out_w, out_h) {
@@ -964,7 +1036,7 @@ impl NemotronOmniProcessor {
         };
         // One frame buffer for the clip: each frame is resized into the
         // storage of the frame before it.
-        let mut resized = Vec::new();
+        let mut buf = Vec::new();
         for frame in frames {
             if (frame.width, frame.height) != (first.width, first.height) {
                 return Err(TransformError::ShapeError(format!(
@@ -974,8 +1046,9 @@ impl NemotronOmniProcessor {
             }
             let size = (frame.width as usize, frame.height as usize);
             let to = (out_w, out_h);
-            resized = Self::resized_into(frame.data, size, to, weights.as_ref(), resized)?;
+            let resized = Self::resized_into(frame.data, size, to, weights.as_ref(), buf)?;
             self.push_window(&mut pixels, &resized, out_w, (0, 0, out_w, out_h));
+            buf = resized.into_floats();
         }
         let p = self.geometry.patch_size;
         let tokens =
@@ -1119,10 +1192,7 @@ impl VisionPreProcessor for NemotronOmniProcessor {
         _clip: &VideoClipOptions,
         sampling: Option<&VideoSamplingInfo>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        match self.layout {
-            Layout::Packed => self.video_patches(frames),
-            Layout::Reference => self.preprocess_frames(frames, sampling),
-        }
+        self.clip_within(frames, sampling, video_max_decoded_bytes())
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -1356,7 +1426,7 @@ mod tests {
             .collect();
         let (x0, y0, w, h) = (3, 2, 37, 5);
         let mut window = Vec::new();
-        processor.push_window(&mut window, &resized, stride, (x0, y0, w, h));
+        processor.push_window_of(&mut window, &resized, stride, (x0, y0, w, h));
 
         let geometry = &processor.geometry;
         let mut expected = Vec::with_capacity(3 * w * h);
@@ -1370,6 +1440,28 @@ mod tests {
         }
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&window), bits(&expected));
+    }
+
+    /// An image already at the size it is resized to is read from its bytes:
+    /// no float copy of it is made, and its windows hold the values of its
+    /// bytes widened to `f32`, bit for bit.
+    #[test]
+    fn an_image_at_its_resized_size_is_read_from_its_bytes() {
+        let processor = NemotronOmniProcessor::new();
+        let (width, height) = (41_usize, 9_usize);
+        let raw: Vec<u8> = (0..width * height * 3)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let resized =
+            NemotronOmniProcessor::resized(&raw, (width, height), (width, height), None).unwrap();
+        assert!(matches!(resized, Resized::Bytes(bytes) if std::ptr::eq(bytes, raw.as_slice())));
+
+        let widened: Vec<f32> = raw.iter().copied().map(f32::from).collect();
+        let (mut from_bytes, mut from_floats) = (Vec::new(), Vec::new());
+        processor.push_window(&mut from_bytes, &resized, width, (3, 2, 37, 5));
+        processor.push_window_of(&mut from_floats, &widened, width, (3, 2, 37, 5));
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&from_bytes), bits(&from_floats));
     }
 
     /// Frame grids the engine's `_compute_aspect_preserving_size` gives these sizes.
@@ -1452,7 +1544,9 @@ mod tests {
                 data,
             })
             .collect();
-        let out = NemotronOmniProcessor::new().video_patches(&refs).unwrap();
+        let out = NemotronOmniProcessor::new()
+            .video_patches(&refs, usize::MAX)
+            .unwrap();
         // Two tubelets (the third frame pairs with itself) of a 32x32 grid.
         assert_eq!(out.feature_token_counts, [2 * 32 * 32 / 4]);
         let values = out.encoder_input.as_f32();
@@ -1483,13 +1577,39 @@ mod tests {
             .collect()
     }
 
+    /// In either layout, a clip whose storage passes the bytes it may hold is
+    /// a shape error; the same clip at that bound is processed.
+    #[test]
+    fn a_clip_past_its_byte_bound_is_refused_in_both_layouts() {
+        let frames = distinct_frames();
+        let refs = frame_refs(&frames);
+        let sampling = VideoSamplingInfo {
+            source_fps: 30.0,
+            frame_indices: vec![0, 1, 2],
+        };
+        for processor in [NemotronOmniProcessor::new(), processor("omni")] {
+            let (out_h, out_w) = processor.plan_video_size(45, 37);
+            let bound = refs.len() * out_h * out_w * 3 * size_of::<f32>();
+            let clip = |max_bytes| processor.clip_within(&refs, Some(&sampling), max_bytes);
+            assert!(clip(bound).is_ok(), "{:?}", processor.layout);
+            let refused = clip(bound - 1).err();
+            assert!(
+                matches!(refused, Some(TransformError::ShapeError(_))),
+                "{:?}: {refused:?}",
+                processor.layout
+            );
+        }
+    }
+
     /// The frames of a clip are resized on one set of weights: each frame
     /// reads as that frame resized on weights of its own.
     #[test]
     fn a_packed_clip_frame_reads_as_the_frame_resized_alone() {
         let frames = distinct_frames();
         let processor = NemotronOmniProcessor::new();
-        let clip = processor.video_patches(&frame_refs(&frames)).unwrap();
+        let clip = processor
+            .video_patches(&frame_refs(&frames), usize::MAX)
+            .unwrap();
         let (out_h, out_w) = processor.plan_video_size(45, 37);
         let (rows, cols) = (out_h / PATCH_SIZE, out_w / PATCH_SIZE);
         let mut alone = Vec::new();

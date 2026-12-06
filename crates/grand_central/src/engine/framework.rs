@@ -60,7 +60,7 @@ use crate::{
         scorers::{FewestSessions, LeastRequests},
     },
     tracking::{
-        dispatch_credit::DispatchCredit,
+        dispatch_credit::{DispatchCredit, SentSettings},
         lease::{EventKind, EventSet},
     },
     Draw,
@@ -3358,6 +3358,7 @@ fn shed(reason: ShedReason, emptied_by: &'static str, trace: Trace) -> Decision 
         emptied_by,
         retry_after_secs: 1,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace,
     })
@@ -3487,14 +3488,10 @@ fn vision_fits(facts: &RequestFacts<'_>, c: &Candidate) -> bool {
 /// before the halves had names, and one that hands no `first` holds no
 /// test of it.
 ///
-/// `TOP` says whether a pick's trace names its best rows. A pair's decode
-/// side says no ([`run_profile_joined`]): its pick stands under the
-/// prefill side's trace, so nobody reads those rows, and no pass over the
-/// scores runs for them. Such a trace counts its survivors and is whole
-/// in every other field. A shed names its best rows whatever the word: a
-/// side's shed is the pair's own answer.
+/// A side's run answers nothing and writes its caller's room
+/// ([`score_side`]): this half is a pool's own pass's and a shadow's.
 #[inline(always)]
-fn score_survivors<const TOP: bool>(
+fn score_survivors(
     profile: &Profile,
     index: u16,
     facts: &RequestFacts<'_>,
@@ -3504,21 +3501,10 @@ fn score_survivors<const TOP: bool>(
     first: Option<(WorkerId, u16)>,
 ) -> Decision {
     let mut targets = Targets::new();
-    if !first.is_some_and(|first| keep_first(candidates, buf, first, &mut targets)) {
-        score_and_pick(profile, facts, candidates, buf, &mut targets);
-    } else if !profile.scorers.is_empty() {
-        // A kept decode spares the picker's turn alone: the scorers read
-        // the survivors as ahead of a pick, and the trace holds their scores.
-        buf.combine(profile, facts, candidates);
-    }
+    pick_survivors(profile, facts, candidates, buf, first, &mut targets);
     // The trace counts every survivor of the filters; its top rows are of
     // the compared set, which leads the survivors and alone holds scores.
-    let scores = if TOP || targets.is_empty() {
-        buf.traced()
-    } else {
-        &[]
-    };
-    let trace = trace_of(index, facts, pool, candidates, &buf.kept, scores);
+    let trace = trace_of(index, facts, pool, candidates, &buf.kept, buf.traced());
     if targets.is_empty() {
         return shed(ShedReason::PolicyDeclined, profile.picker.name(), trace);
     }
@@ -3527,6 +3513,80 @@ fn score_survivors<const TOP: bool>(
         trace,
         session_verdict: SessionVerdict::None,
     })
+}
+
+/// The picker's turn of the scoring half, into `targets`: the scorers and
+/// the picker ([`score_and_pick`]), or the decode a pair's first decision
+/// named where it is a survivor ([`keep_first`]). Both forms of the half
+/// take it ([`score_survivors`], [`score_side`]).
+#[inline(always)]
+fn pick_survivors(
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    buf: &mut Buffers,
+    first: Option<(WorkerId, u16)>,
+    targets: &mut Targets,
+) {
+    if !first.is_some_and(|first| keep_first(candidates, buf, first, targets)) {
+        score_and_pick(profile, facts, candidates, buf, targets);
+    } else if !profile.scorers.is_empty() {
+        // A kept decode spares the picker's turn alone: the scorers read
+        // the survivors as ahead of a pick, and the trace holds their scores.
+        buf.combine(profile, facts, candidates);
+    }
+}
+
+/// [`score_survivors`] for a side's run ([`run_side`]), into the room its
+/// caller lends: the pick is made where the decision stands, its targets
+/// pushed there and its trace written there. A pick made beside its
+/// decision and moved in had its targets copied.
+///
+/// `TOP` says whether a pick's trace is the side's own. A pair's decode
+/// side says no ([`run_profile_joined`]): its pick stands under the
+/// prefill side's trace, which the pair writes over the pick's
+/// ([`Engine::decide_pair_into`]). Of the pick's own trace the pair keeps
+/// the mark of a lifted veto alone, and this half lifts none. So the run
+/// writes no trace and no pass over the scores runs for one: the pick
+/// holds the trace it was made with, which names no profile. A shed is
+/// traced whatever the word: a side's shed is the pair's own answer.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scoring half's inputs, the decode a pair's first decision named and the room"
+)]
+fn score_side<const TOP: bool>(
+    profile: &Profile,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    candidates: &[Candidate],
+    buf: &mut Buffers,
+    first: Option<(WorkerId, u16)>,
+    room: &mut Decision,
+) {
+    *room = Decision::Pick(Pick {
+        targets: Targets::new(),
+        trace: Trace::default(),
+        session_verdict: SessionVerdict::None,
+    });
+    // The room holds the pick just written, and the picker pushes there.
+    let Decision::Pick(pick) = room else {
+        return;
+    };
+    pick_survivors(profile, facts, candidates, buf, first, &mut pick.targets);
+    // The trace counts every survivor of the filters; its top rows are of
+    // the compared set, which leads the survivors and alone holds scores.
+    if pick.targets.is_empty() {
+        let trace = trace_of(index, facts, pool, candidates, &buf.kept, buf.traced());
+        *room = shed(ShedReason::PolicyDeclined, profile.picker.name(), trace);
+        return;
+    }
+    if TOP {
+        // In line: the trace's fields are written where the pick stands.
+        // Answered by a call, the trace was copied into the pick.
+        pick.trace = trace_by::<false>(index, facts, pool, candidates, &buf.kept, buf.traced());
+    }
 }
 
 /// The scoring half of a whole pass that kept every row of a list under
@@ -3699,7 +3759,12 @@ fn turn_at_rest(
 /// A side its filters emptied ends where the single plan's pool does
 /// ([`single_emptied`]): in the all-vetoed rule's pick where the side's set
 /// carries its binding's word ([`Set::ruled`]) and the rule kept rows, else
-/// in the shed that names the stage.
+/// in the shed that names the stage. The decision is written into `room`
+/// ([`run_side`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a side's run and the room of its decision"
+)]
 fn run_profile(
     profile: &Profile,
     index: u16,
@@ -3708,9 +3773,41 @@ fn run_profile(
     set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
-) -> Decision {
-    run_side::<false, true>(profile, index, facts, pool, set, cx, buf, None)
+    room: &mut Decision,
+) {
+    run_side::<false, true>(profile, index, facts, pool, set, cx, buf, None, room);
 }
+
+/// The stage word of a room that no road has written yet ([`undecided`]).
+/// No stage of the crate bears it, and no decision is refused under it:
+/// it is no name of the engine's own refusals.
+pub(crate) const UNWRITTEN: &str = "unwritten";
+
+/// What a decision's room holds ahead of the road that writes it: a shed
+/// under the word of such a room ([`UNWRITTEN`]). A side's run
+/// ([`run_side`]) and a pair's decision ([`Engine::decide_pair_into`])
+/// write the rooms their callers lend, so a room holds a value first.
+/// Each road writes its room whole, and nobody reads this value
+/// ([`written`]).
+#[inline(always)]
+pub(crate) fn undecided() -> Decision {
+    shed(ShedReason::PolicyDeclined, UNWRITTEN, Trace::default())
+}
+
+/// Whether a road wrote `decision` into its room: it is not the value the
+/// room was made with ([`undecided`]), compared whole. A road that returns
+/// ahead of its write compiles, and that first value reads as a shed. So
+/// a debug build asks this where a decision is read out of the room it
+/// was made in, and a release build runs nothing for it. A host's stage
+/// may bear the room's word: its shed names the profile it ran under,
+/// which the room's first value does not.
+pub(crate) fn written(decision: &Decision) -> bool {
+    *decision != undecided()
+}
+
+/// What a debug build says of a decision read out of a room that no road
+/// wrote ([`written`]).
+pub(crate) const UNWRITTEN_ROOM: &str = "a road of the decision returned ahead of its room's write";
 
 /// [`run_profile`] for a side of a pair's own first decision. Where the
 /// stages run, they are asked by the function that reads the front's word
@@ -3720,6 +3817,10 @@ fn run_profile(
 /// side the one that names no best row ([`run_profile_joined`]). The run
 /// over an encode request's encoders and a decode decided again are
 /// [`run_profile`]'s and [`run_side`]'s own, and read no word.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a side's run and the room of its decision"
+)]
 fn run_pair_side(
     profile: &Profile,
     index: u16,
@@ -3728,16 +3829,22 @@ fn run_pair_side(
     set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
-) -> Decision {
-    run_side::<true, true>(profile, index, facts, pool, set, cx, buf, None)
+    room: &mut Decision,
+) {
+    run_side::<true, true>(profile, index, facts, pool, set, cx, buf, None, room);
 }
 
 /// [`run_pair_side`] for the decode side of a pair's first decision. A pick
 /// of that side is joined under the prefill side's trace, which the pair
 /// keeps whole: of the decode's own it keeps the mark of a lifted veto
 /// alone ([`Engine::decide_pair`]). So the side's pick names no best row
-/// ([`score_survivors`], [`side_emptied`]). Its shed is the pair's answer
-/// and names them.
+/// ([`score_side`], [`side_emptied`]). Its shed is the pair's answer
+/// and names them. The room is the pair's own, where the pick becomes
+/// the pair's.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a side's run and the room of its decision"
+)]
 fn run_profile_joined(
     profile: &Profile,
     index: u16,
@@ -3746,8 +3853,9 @@ fn run_profile_joined(
     set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
-) -> Decision {
-    run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None)
+    room: &mut Decision,
+) {
+    run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, room);
 }
 
 /// The body of [`run_profile`], which hands no `first`. A pair's decode
@@ -3775,13 +3883,19 @@ fn run_profile_joined(
 /// side its fold decides among them.
 ///
 /// `TOP` is the scoring half's word of a pick's best rows
-/// ([`score_survivors`]): a decode decided again says yes, as its trace is
+/// ([`score_side`]): a decode decided again says yes, as its trace is
 /// its answer's. A pair's side hands the word to its home for a name
 /// ([`side_emptied`]), which writes that half's end again.
+///
+/// The decision is written into `room`, which the caller lends, whatever
+/// the room held: the run's caller reads it where it was written.
+/// Answered as a value, a side's pick was made beside its decision and
+/// its targets were copied in: 30 instructions a side, counted with
+/// Callgrind.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a side's run, beside the decode the pair's first decision named"
+    reason = "a side's run, beside the decode the pair's first decision named and the room"
 )]
 fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
     profile: &Profile,
@@ -3792,7 +3906,8 @@ fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     first: Option<(WorkerId, u16)>,
-) -> Decision {
+    room: &mut Decision,
+) {
     let candidates = set.candidates;
     // A set that carries no fold pays this one test of it: the fold's half
     // stands out of line.
@@ -3805,12 +3920,13 @@ fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
         };
         if let Some(emptied_by) = emptied {
             if OF_A_PAIR {
-                return side_emptied::<TOP>(index, facts, pool, candidates, emptied_by, buf);
+                return side_emptied::<TOP>(index, facts, pool, candidates, emptied_by, buf, room);
             }
-            return single_emptied(index, facts, pool, candidates, emptied_by, buf);
+            *room = single_emptied(index, facts, pool, candidates, emptied_by, buf);
+            return;
         }
     }
-    score_survivors::<TOP>(profile, index, facts, pool, candidates, buf, first)
+    score_side::<TOP>(profile, index, facts, pool, candidates, buf, first, room);
 }
 
 /// The word that names a member no list holds, folded behind a set's rows
@@ -3907,15 +4023,19 @@ thread_local! {
 /// [`single_emptied`] for a side of a pair's own decision
 /// ([`run_pair_side`]): the home of a name its stages answered. Where the
 /// pick of a side under the front's word waits in the thread's cell
-/// ([`stages_turnless`]), the decision is that pick's, with the end of
-/// [`score_survivors`] written again as [`turn_whole`] writes it:
-/// `emptied_by` is then the picker's name. Any other name is the emptied
-/// side's. Cold and out of line, its arguments those of
-/// [`single_emptied`].
+/// ([`stages_turnless`]), the decision is that pick's, written here by
+/// value as [`turn_whole`] writes a single request's: `emptied_by` is
+/// then the picker's name. Any other name is the emptied side's. Cold
+/// and out of line, its arguments those of [`single_emptied`].
 ///
-/// `TOP` is the scoring half's word, and this end follows it: the pick of
-/// a decode side joined under the prefill side's trace names no best row
-/// ([`run_profile_joined`]), and a shed names them whatever the word.
+/// `TOP` is the word of the side's scoring half ([`score_side`]). With
+/// it this end names the pick's best rows, as that half does. Without
+/// it that half writes no trace for its pick, and this end still writes
+/// one, which counts the side's rows and names no best row. Nobody reads
+/// the difference: the pair writes the prefill side's trace over a
+/// joined pick's ([`run_profile_joined`]). A shed names its best rows
+/// whatever the word. The decision is written into the run's room
+/// ([`run_side`]).
 #[cold]
 #[inline(never)]
 fn side_emptied<const TOP: bool>(
@@ -3925,9 +4045,11 @@ fn side_emptied<const TOP: bool>(
     candidates: &[Candidate],
     emptied_by: &'static str,
     buf: &mut Buffers,
-) -> Decision {
+    room: &mut Decision,
+) {
     let Some(targets) = TURNLESS_PICK.take() else {
-        return single_emptied(index, facts, pool, candidates, emptied_by, buf);
+        *room = single_emptied(index, facts, pool, candidates, emptied_by, buf);
+        return;
     };
     let scores = if TOP || targets.is_empty() {
         buf.traced()
@@ -3936,13 +4058,14 @@ fn side_emptied<const TOP: bool>(
     };
     let trace = trace_of(index, facts, pool, candidates, &buf.kept, scores);
     if targets.is_empty() {
-        return shed(ShedReason::PolicyDeclined, emptied_by, trace);
+        *room = shed(ShedReason::PolicyDeclined, emptied_by, trace);
+        return;
     }
-    Decision::Pick(Pick {
+    *room = Decision::Pick(Pick {
         targets,
         trace,
         session_verdict: SessionVerdict::None,
-    })
+    });
 }
 
 /// The filter half of a pass over a pair's side by the profile's fold:
@@ -4307,7 +4430,7 @@ fn run_side_lent<'l>(
     }
     let stated = if ahead { stated } else { state() };
     let facts = stated.as_ref().unwrap_or(facts);
-    score_survivors::<true>(profile, index, facts, pool, candidates, buf, first)
+    score_survivors(profile, index, facts, pool, candidates, buf, first)
 }
 
 /// Whether a decode decided again under `profile` keeps the decode its
@@ -4371,7 +4494,7 @@ fn run_single(
     if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
         return single_emptied(index, facts, pool, candidates, emptied_by, buf);
     }
-    score_survivors::<true>(profile, index, facts, pool, candidates, buf, None)
+    score_survivors(profile, index, facts, pool, candidates, buf, None)
 }
 
 /// The whole pass at the decision's own door, and the one a draw widens to
@@ -4540,7 +4663,7 @@ fn whole_pass(
             if by_rank {
                 return rank_survivors(engine, index, facts, pool, candidates, buf);
             }
-            return score_survivors::<true>(profile, index, facts, pool, candidates, buf, None);
+            return score_survivors(profile, index, facts, pool, candidates, buf, None);
         }
     }
     if by_rank {
@@ -5583,6 +5706,12 @@ fn pick_drawn_written(
 /// the draw. `None` where the draw names no pick: the caller decides the
 /// pair whole, by a stream nothing was drawn from.
 ///
+/// The pick is made in `room`, which the caller lends, and answered where
+/// it stands there: the picker pushes its targets there and the trace is
+/// written there, as a side's run makes its pick ([`score_side`]).
+/// Answered as a value, the pick's targets were copied into it. A draw
+/// that names no pick leaves `room` with nothing a caller reads.
+///
 /// One copy a kind of side, chosen where the side is entered: a pick of
 /// two's holds no test of the other kinds. `PASS` is a side whose draw is
 /// its whole pass's ([`draws_its_pass`]): its trace is the pass's
@@ -5594,10 +5723,10 @@ fn pick_drawn_written(
 #[cfg(feature = "in-process")]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the draw's inputs and the host's two halves of a row: the fixed rows, the buffer and the write"
+    reason = "the draw's inputs, the host's two halves of a row (the fixed rows, the buffer and the write) and the room"
 )]
 #[inline(never)]
-fn run_side_drawn_written<const PASS: bool, const ONE: bool>(
+fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     engine: &Engine,
     index: u16,
     facts: &RequestFacts<'_>,
@@ -5607,7 +5736,8 @@ fn run_side_drawn_written<const PASS: bool, const ONE: bool>(
     write: &mut dyn FnMut(&Candidate, &mut Candidate),
     cx: &Constraints<'_>,
     buf: &mut Buffers,
-) -> Option<Pick> {
+    room: &'r mut Decision,
+) -> Option<&'r mut Pick> {
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
@@ -5662,28 +5792,37 @@ fn run_side_drawn_written<const PASS: bool, const ONE: bool>(
         buf.kept.truncate(1);
     }
     let band = buf.combine(profile, facts, rows);
-    let mut targets = Targets::new();
-    profile
-        .picker
-        .order_drawn(facts, rows, &buf.kept, buf.scores(), band, &mut targets);
-    if targets.is_empty() {
+    *room = Decision::Pick(Pick {
+        targets: Targets::new(),
+        trace: Trace::default(),
+        session_verdict: SessionVerdict::None,
+    });
+    // The room holds the pick just written, and the picker pushes there.
+    let Decision::Pick(pick) = room else {
+        return None;
+    };
+    profile.picker.order_drawn(
+        facts,
+        rows,
+        &buf.kept,
+        buf.scores(),
+        band,
+        &mut pick.targets,
+    );
+    if pick.targets.is_empty() {
         return None;
     }
     // The trace is the whole pass's. A pick of two's pass compares the
     // rows it drew. A profile whose draw is its pass's scores no row and
     // its pass reads them all: the best are the list's first, each at
     // the score of a row no scorer scored.
-    let trace = if PASS {
+    pick.trace = if PASS {
         let first = fixed.iter().take(TRACE_TOP).map(|row| (row.id, 0.0));
         trace_ordered(index, facts, pool, first)
     } else {
         trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced())
     };
-    Some(Pick {
-        targets,
-        trace,
-        session_verdict: SessionVerdict::None,
-    })
+    Some(pick)
 }
 
 /// The whole pass of an encode item of the `epd` plan: the plan's rules
@@ -6464,6 +6603,10 @@ pub struct Engine {
     /// Per profile, how its scorers place a request by its heads on a lent
     /// ring ([`HeadPlaces`]).
     head_places: Vec<HeadPlaces>,
+    /// Whether a single binding names a shadow profile that reads a ring
+    /// ([`Self::names_a_shadow_on_a_ring`]).
+    #[cfg(feature = "in-process")]
+    shadow_rings: bool,
     /// Per profile, what its stages ask of a host ([`Profile::needs`]),
     /// asked of them once at the build: a decision reads its answer here.
     profile_needs: Vec<Needs>,
@@ -6628,6 +6771,18 @@ pub struct Engine {
     /// ([`Self::host_holds_requests`]).
     #[cfg(feature = "follower")]
     host_holds: bool,
+    /// Whether the engine was told that the profiles of two bindings one
+    /// model's requests can take read a hash ring by two rules
+    /// ([`Self::rings_by_request`]). What answers for a request's place
+    /// on a lent ring is then asked of the request's own binding
+    /// ([`Self::asked_ring_of`]). A question of the model alone is still
+    /// answered by the model's first such profile
+    /// ([`Self::asked_ring`]). The word stands on the engine, and not
+    /// with the other words of a document that matches requests: what
+    /// makes a request reads it on the miss of the model's lookup
+    /// ([`Self::ring_profiles_by`]), in one test and no load ahead of it.
+    #[cfg(feature = "in-process")]
+    asks_ring_by_request: bool,
     /// The age limit of load reports a decision by rank checks a report
     /// by: the limit its document's build started under
     /// ([`Engine::built`]), and none for an engine made in code.
@@ -6668,6 +6823,13 @@ pub struct Engine {
     /// tally is its own.
     #[cfg(feature = "in-process")]
     sent_born: Vec<u64>,
+    /// Beside each tally, the settings this engine's document reads it
+    /// under: those of the count its build made, which follows the tally
+    /// where the engine goes on with a standing one. Empty until the
+    /// engine keeps one ([`Engine::keep_from`]): every tally is read
+    /// under its own.
+    #[cfg(feature = "in-process")]
+    sent_under: Vec<SentSettings>,
     /// The stages that hear on in the place of a stage an earlier
     /// generation's build made ([`Lifecycle::lasting_part`]), each by its
     /// place, beside the generation that hearing began under. Empty until
@@ -6857,6 +7019,10 @@ pub(crate) const PAIR_CANARIES: u8 = 32;
 /// A binding of the generation names an admission that is on and states a
 /// line ([`Engine::admit`]).
 pub(crate) const ADMISSIONS: u8 = 64;
+/// A binding of the generation matches by a request's estimated uncached
+/// tokens ([`Engine::match_requests`]): the engine's own placing call takes
+/// the estimate of each request it makes under the generation.
+pub(crate) const ESTIMATES: u8 = 128;
 
 /// How a send told out of line reaches the tallies of sends
 /// (`Engine::tells`): one byte of two bits, the first for a tally that
@@ -7462,13 +7628,24 @@ struct ByModel {
     /// lookup's miss asks the bindings by this list. Empty under every
     /// other document.
     asked: Box<[RequestMatch]>,
-    /// Whether a pair's decode profile reads a ring, under a document
-    /// that states a request field ([`Engine::match_requests`]). What
-    /// answers for a model's place on a lent ring reads a pair's decode
-    /// profile only then ([`Engine::asked_ring`]): under any other such
-    /// document its walk asks each binding's own profile alone, behind
-    /// this one word.
-    decode_rings: bool,
+    /// The walk of `asked` that answers a miss for a request
+    /// ([`Self::taker`]): the one that asks a request's estimated uncached
+    /// tokens where a binding asks them, and the one that reads neither of
+    /// the estimate's two facts under every other document
+    /// ([`Self::walked`]). Chosen once, where the table is made: a miss
+    /// calls through this word, as it called the walk by name, and tests
+    /// nothing.
+    walk: fn(&Self, &[Entry], &RequestFacts<'_>, Phase) -> Option<usize>,
+    /// The decode profile of each pair binding where that profile reads
+    /// a ring, in the document's order, under a document that states a
+    /// request field ([`Engine::match_requests`]): `None` at every other
+    /// binding's place. Empty where no pair's decode profile reads a
+    /// ring. What answers for a model's place on a lent ring
+    /// ([`Engine::asked_ring`]) reads a pair's decode profile by this
+    /// list, one test a binding. Under any other such document its walk
+    /// asks each binding's own profile alone, behind one test of the
+    /// list's length.
+    decode_rings: Box<[Option<u16>]>,
     /// Whether a miss answers the question of a model's decode profile by
     /// the first binding that names the model ([`Self::first_decoding`]):
     /// under a document that states a request field, until the engine is
@@ -7520,7 +7697,8 @@ impl ByModel {
             places: ids.iter().map(|&(_, at)| at).collect(),
             patterns: patterns.into_iter().map(|(at, _)| at).collect(),
             asked: Box::default(),
-            decode_rings: false,
+            walk: Self::walked::<false>,
+            decode_rings: Box::default(),
             #[cfg(feature = "in-process")]
             decode_by_first: false,
             #[cfg(feature = "in-process")]
@@ -8567,6 +8745,12 @@ impl Engine {
             })
             .collect::<Vec<Entry>>();
         let by_model = ByModel::of(&bindings);
+        #[cfg(feature = "in-process")]
+        let shadow_rings = bindings.iter().any(|entry| {
+            let shadow = entry.binding.single_shadow().map(usize::from);
+            let needs = shadow.and_then(|shadow| profile_needs.get(shadow));
+            needs.is_some_and(|needs| needs.ring)
+        });
         Self {
             #[cfg(feature = "in-process")]
             born: vec![generation; profiles.len()],
@@ -8585,6 +8769,8 @@ impl Engine {
             assignment: AssignmentStages::default(),
             marks,
             head_places,
+            #[cfg(feature = "in-process")]
+            shadow_rings,
             rows_word: profile_needs
                 .iter()
                 .map(|own| own.affinity.into())
@@ -8638,6 +8824,8 @@ impl Engine {
             explain_sample: 0,
             #[cfg(feature = "follower")]
             host_holds: false,
+            #[cfg(feature = "in-process")]
+            asks_ring_by_request: false,
             max_report_age_ms: None,
             keepers,
             takers,
@@ -8650,6 +8838,8 @@ impl Engine {
             sent_of: Vec::new(),
             #[cfg(feature = "in-process")]
             sent_born: Vec::new(),
+            #[cfg(feature = "in-process")]
+            sent_under: Vec::new(),
             #[cfg(feature = "in-process")]
             heard_since: Vec::new(),
             #[cfg(feature = "in-process")]
@@ -8711,20 +8901,173 @@ impl Engine {
     /// standing count's row of a rank and takes the longest read. It
     /// holds one standing row's locks at a time, for the read of its
     /// sends: a send to that row and a release from it wait meanwhile.
+    ///
+    /// The apply of an engine in its host's process keeps first
+    /// (`Engine::keep_from`): a count under the settings of a standing
+    /// count is that count itself, and takes nothing over here. So is
+    /// a line's count that went on with a standing count under another
+    /// report delay. A count of this engine under that standing
+    /// count's settings shares none of its rows then, and takes a
+    /// copy. A count that takes a copy there takes it once more as the
+    /// apply's last step, under a document whose admission states a
+    /// line: what the standing engine was told between the two is in
+    /// the copy then, and the limits above stand for a word told
+    /// behind that step. One copy is taken once: a line's count takes
+    /// a copy of the count its line read where a second line's count
+    /// holds that one, with its ended sends. That count hands the copy
+    /// each word the standing engine tells it from the copy's read on,
+    /// a rank's first send too (`DispatchCredit::copy_told`).
     pub fn succeed(&self, standing: &Engine) {
-        let prior = &standing.sent_credits;
-        for credit in &self.sent_credits {
-            let under = |count: &&Arc<DispatchCredit>| count.settings == credit.settings;
-            match prior.iter().find(under) {
-                // A count this engine kept is the standing one itself.
-                Some(stood) if Arc::ptr_eq(credit, stood) => {}
-                Some(stood) => credit.succeed(stood),
-                None => credit.copy_fullest(prior),
-            }
-        }
+        self.succeed_counts(standing);
         #[cfg(feature = "in-process")]
         if let (Some(own), Some(stood)) = (&self.admitted, &standing.admitted) {
             own.succeed(stood);
+        }
+    }
+
+    /// The counts' part of [`Self::succeed`]: each count of this engine
+    /// takes over what the standing counts hold, by that call's rule,
+    /// and then its ends ([`Self::ends_behind`]). A push runs it twice:
+    /// where that call stands, and once more as its last step
+    /// (`Engine::succeed_again`). A second run reads the standing
+    /// counts as they stand then: a map is taken again, a copy is made
+    /// again, and what this engine's count held between the two is let
+    /// go. A copy that is told on is laid once ([`Self::copy_before`]).
+    /// A count this engine kept takes nothing over at either run:
+    /// behind a keep, each count that goes on with a standing one
+    /// (`Engine::keep_from`).
+    pub(crate) fn succeed_counts(&self, standing: &Engine) {
+        let prior = &standing.sent_credits;
+        // Beside each standing count, the count that took a copy of it
+        // last at this run and is told its later words.
+        #[cfg(feature = "in-process")]
+        let mut told = vec![None; prior.len()];
+        for credit in &self.sent_credits {
+            // A count this engine kept is the standing one itself, under
+            // whatever settings either document reads it. Any other is
+            // its build's own, and finds the standing count that is read
+            // under its settings.
+            let same = |count: &Arc<DispatchCredit>, at: &usize| Arc::ptr_eq(count, &prior[*at]);
+            let kept = |at: &usize| same(credit, at);
+            // A standing count that this engine goes on with in another
+            // place is read there under another delay: this count shares
+            // none of its rows, and takes a copy.
+            let held = |at: &usize| self.sent_credits.iter().any(|count| same(count, at));
+            let under = |at: &usize| standing.sent_settings(*at) == credit.settings && !held(at);
+            let stood = (0..prior.len()).find(kept);
+            let stood = stood.or_else(|| (0..prior.len()).find(under));
+            let stood = stood.map(|at| &prior[at]);
+            #[cfg(feature = "in-process")]
+            let mut since = stood.map(|stood| stood.ends_since());
+            match stood {
+                Some(stood) if Arc::ptr_eq(credit, stood) => {}
+                Some(stood) => credit.succeed(stood),
+                #[cfg(feature = "in-process")]
+                None => since = self.copy_before(standing, credit, &mut told),
+                #[cfg(not(feature = "in-process"))]
+                None => credit.copy_fullest(prior),
+            }
+            #[cfg(feature = "in-process")]
+            self.ends_behind(standing, credit, since);
+        }
+    }
+
+    /// What a count of this engine that finds no standing count takes
+    /// over ([`Self::succeed_counts`]), and the generation it takes
+    /// ends on from where it takes them on.
+    ///
+    /// A line's count whose line read a standing count under no time
+    /// limit that counts each send whole takes a copy of that one, and
+    /// is told each word that the standing engine tells it from here on
+    /// ([`DispatchCredit::copy_told`]). That count stays with a second
+    /// line, whose settings stand or which went on with it
+    /// ([`Self::lines_first`], [`Self::keep_left`]). So of two lines on
+    /// one count, the line whose delay changed reads on, and misses no
+    /// word of a thread that still speaks to the standing engine.
+    /// `told` names beside each standing count the count that took
+    /// such a copy last at this run: the next takes its copy of that
+    /// one, which holds the same, and the standing count hands each
+    /// word on to both.
+    ///
+    /// Any other count takes a copy of what the standing counts hold
+    /// ([`DispatchCredit::copy_fullest`]), and carries no end.
+    #[cfg(feature = "in-process")]
+    fn copy_before<'a>(
+        &'a self,
+        standing: &'a Engine,
+        credit: &'a Arc<DispatchCredit>,
+        told: &mut [Option<&'a Arc<DispatchCredit>>],
+    ) -> Option<u64> {
+        let prior = &standing.sent_credits;
+        let free = |count: &DispatchCredit| count.takes_ends() && !count.credits_remainder();
+        let whole = |at: &usize| free(credit) && free(&prior[*at]) && standing.ends_sends();
+        let Some(at) = self.read_before(standing, credit).filter(whole) else {
+            credit.copy_fullest(prior);
+            return None;
+        };
+        let whole = told[at].replace(credit).unwrap_or(&prior[at]);
+        whole.copy_told(credit, self.generation);
+        Some(whole.ends_since())
+    }
+
+    /// The place of the standing count that the line of `count` read:
+    /// that of the standing document's line under the same admission's
+    /// name, on the same pool (`Admitted::read_before`). The count that
+    /// line holds itself, or the one it follows. `None` for a count
+    /// that no line reads, and for a line the standing document did
+    /// not state.
+    #[cfg(feature = "in-process")]
+    fn read_before(&self, standing: &Engine, count: &Arc<DispatchCredit>) -> Option<usize> {
+        let (own, before) = (self.admitted.as_ref()?, standing.admitted.as_ref()?);
+        let read = own.read_before(before, count)?;
+        let rows = |stood: &Arc<DispatchCredit>| std::ptr::eq(stood.credits(), read.credits());
+        standing.sent_credits.iter().position(rows)
+    }
+
+    /// The two settings this engine's document reads the tally at `at`
+    /// under: the tally's own, or those of the count that follows it
+    /// where the engine went on with a standing tally
+    /// (`Engine::keep_from`).
+    fn sent_settings(&self, at: usize) -> SentSettings {
+        #[cfg(feature = "in-process")]
+        if let Some(under) = self.sent_under.get(at) {
+            return *under;
+        }
+        self.sent_credits[at].settings
+    }
+
+    /// What `credit`, a count of this engine, takes of ends behind a
+    /// take-over ([`Self::succeed_counts`]), under a document that
+    /// states a line, each time the counts take over. `stood`
+    /// is the generation the standing count under its two settings took
+    /// ends from, where one handed it its rows, or the count that hands
+    /// it each later word.
+    ///
+    /// The count's rows hold the end of each of their sends where they
+    /// are the rows of the standing count under the same settings, and
+    /// the standing engine told that count each end, under a document
+    /// that stated a line too. Such a count takes ends on as the count
+    /// before it did ([`DispatchCredit::ends_carried`]). So does a
+    /// line's count that took a copy of the count its line read: the
+    /// copy holds that count's ended sends, and is handed each later
+    /// word ([`Self::copy_before`]).
+    ///
+    /// Any other count reads each send it holds as ended, and takes the
+    /// ends of this engine's own leases and of later ones
+    /// ([`DispatchCredit::ends_from`]): under a document that turns the
+    /// first line on, where no count stood, and behind any other copy.
+    /// Such a copy's rows are its own, and a word told to the standing
+    /// engine behind the copy's read reaches none of them. So it keeps
+    /// no send of an older lease for a line to read, and no end of one
+    /// can be missed: its line starts with no send at the push.
+    #[cfg(feature = "in-process")]
+    fn ends_behind(&self, standing: &Engine, credit: &DispatchCredit, stood: Option<u64>) {
+        if !self.ends_sends() {
+            return;
+        }
+        match stood.filter(|_| standing.ends_sends()) {
+            Some(since) => credit.ends_carried(since),
+            None => credit.ends_from(self.generation),
         }
     }
 
@@ -8740,14 +9083,28 @@ impl Engine {
     /// engine's tables were folded from the stages built for it: a
     /// profile whose factory built it a stage that says otherwise, under
     /// the same name and text, is built new.
-    /// A count of sends stands where a profile that reads it is kept: this
-    /// engine goes on with the standing count, and the count its build
-    /// made follows that one ([`DispatchCredit::follow`]), so a reader
-    /// built new and a reader kept read one set of entries and a rank
-    /// first heard behind this call stands once. A count none of whose
-    /// readers is kept is this engine's own, and takes over what the
-    /// standing counts hold ([`Self::succeed`]). A profile kept keeps the
-    /// generation its object was made under ([`Engine::stood_by`]).
+    /// A count of sends stands where the standing engine holds one under
+    /// its settings, whether a profile that reads it is kept or not:
+    /// this engine goes on with the standing count, and the count its
+    /// build made follows that one ([`DispatchCredit::follow`]). So a
+    /// reader built new and a reader kept read one set of entries, a rank
+    /// that either engine first hears of behind this call stands once,
+    /// and the end of a send finds the row that counted it, whichever
+    /// engine was told the send. A line's count of whole sends that
+    /// finds none goes on under another report delay: with the standing
+    /// count its line read, where the push leaves that one behind or
+    /// the count that would go on with it is read by no line
+    /// ([`Self::lines_first`]), else with a standing count left behind
+    /// ([`Self::keep_left`]). A
+    /// line's count whose line read a count that a second line's count
+    /// holds takes a copy of it, and is told each later word
+    /// ([`Self::copy_before`]). A count that gives its standing
+    /// count up so is this engine's own, and a profile that reads it
+    /// is built new, whatever it was built from. Any other count under
+    /// settings that no standing count is read under is this engine's
+    /// own too. A count of this engine's own takes a copy of what the
+    /// standing counts hold ([`Self::succeed`]). A profile kept keeps
+    /// the generation its object was made under ([`Engine::stood_by`]).
     ///
     /// A stage of a profile that is not kept holds nothing of an earlier
     /// lease, and is told no word of one. What such a stage hears for may
@@ -8757,16 +9114,21 @@ impl Engine {
     /// it answers there ([`Self::carried_hearing`]). A standing stage of
     /// that kind no such stage follows is heard for no more.
     ///
-    /// Nothing is kept across two stage tables that may build another
+    /// No stage is kept across two stage tables that may build another
     /// stage under one name: the stock table's number, or one table of a
     /// host's own that took no stage between the two builds, is the same
-    /// under both. Its caller calls it before this engine takes a decision
-    /// or a word: what a replaced object held until then is let go.
+    /// under both. The counts of sends go on across two tables: no stage
+    /// builds a count. Its caller calls it before this engine takes a
+    /// decision or a word: what a replaced object held until then is let
+    /// go.
     #[cfg(feature = "in-process")]
     pub(crate) fn keep_from(&mut self, standing: &Engine, same: impl Fn(&str) -> bool) {
-        if self.stage_table.is_none() || self.stage_table != standing.stage_table {
+        if self.stage_table.is_none() {
             return;
         }
+        // No stage is kept across two stage tables: the counts of sends
+        // go on across them, as no stage builds a count.
+        let tables = self.stage_table == standing.stage_table;
         // What a stage says of itself to a validation and to a making: its
         // name, its needs, the words it takes, and whether it keeps load
         // reports and needs the lifecycle's calls.
@@ -8792,40 +9154,201 @@ impl Engine {
         // Beside each profile, the place of the standing one it keeps.
         let twin = |(at, built): (usize, &Arc<Profile>)| {
             let stood = *places.get(built.name.as_str())?;
-            let like = same(&built.name)
+            let like = tables
+                && same(&built.name)
                 && said(built) == said(&standing.profiles[stood])
                 && self.read_as(at, standing, stood);
             like.then_some(stood)
         };
         let profiles = self.profiles.iter().enumerate();
-        let kept: Vec<Option<usize>> = profiles.map(twin).collect();
+        let mut kept: Vec<Option<usize>> = profiles.map(twin).collect();
+        // A line's count first: the standing count its line read stays
+        // with it, and the readers kept of the count that gives it up
+        // are built anew.
+        let (takes, gives) = self.lines_first(standing, &mut kept);
         // A count's readers, by their places. Where one of them is kept,
         // the engine goes on with the standing count that reader holds, and
         // the count the build made follows it: a reader built new reads
-        // and writes the standing count's entries through its own.
+        // and writes the standing count's entries through its own. A
+        // count none of whose readers is kept goes on with the standing
+        // count under its settings the same way.
         debug_assert_eq!(self.sent_of.len(), self.profiles.len());
         let read = |of: &Self, at: usize| of.sent_of.get(at).copied().flatten();
         self.sent_born = vec![self.generation; self.sent_credits.len()];
+        let own = self.sent_credits.iter().map(|count| count.settings);
+        self.sent_under = own.collect();
+        // The counts of this engine that find no standing count, and the
+        // standing counts that none of this engine goes on with.
+        let mut lone = Vec::new();
+        let mut left: Vec<usize> = (0..standing.sent_credits.len()).collect();
         for count in 0..self.sent_credits.len() {
             let mut readers = (0..self.profiles.len()).filter(|&at| read(self, at) == Some(count));
+            let settings = self.sent_under[count];
+            let under = |at: &usize| standing.sent_settings(*at) == settings;
             let stood = readers.find_map(|at| read(standing, kept[at]?));
-            let Some(stood) = stood else { continue };
+            let stood = stood.or_else(|| (0..standing.sent_credits.len()).find(under));
+            let stood = takes[count].or_else(|| stood.filter(|_| !gives[count]));
+            let Some(stood) = stood else {
+                lone.push(count);
+                continue;
+            };
             // One pair of settings, one standing count: the other readers
             // kept hold the same one.
             let same = |twin| read(standing, twin) == Some(stood);
             debug_assert!(readers.all(|at| kept[at].is_none_or(same)));
-            let leader = &standing.sent_credits[stood];
-            self.sent_credits[count].follow(leader);
-            let born = standing.sent_born.get(stood).copied();
-            self.sent_born[count] = born.unwrap_or(standing.generation);
-            self.sent_credits[count] = Arc::clone(leader);
+            left.retain(|&at| at != stood);
+            self.go_on(count, standing, stood);
         }
+        self.keep_left(standing, &lone, &left);
         self.count_sends();
+        if !tables {
+            return;
+        }
         self.heard_since = self.carried_hearing(standing, &kept);
         for (at, stood) in kept.into_iter().enumerate() {
             let Some(stood) = stood else { continue };
             self.profiles[at] = Arc::clone(&standing.profiles[stood]);
             self.born[at] = standing.born[stood];
+        }
+    }
+
+    /// A line's count first, ahead of the walk of a keep's counts
+    /// ([`Self::keep_from`]). A push changes the report delay of a count
+    /// that a line reads, and another count of this engine keeps the
+    /// settings before: by the walk that count would go on with the
+    /// standing count, and the line's would take a copy.
+    /// Where no line reads the other count, the standing count
+    /// stays with the line. The answer says so beside each count of
+    /// this engine: the standing count a line's count takes, and
+    /// whether a count gives the standing one up. A count that gives it
+    /// up is this engine's own and takes a copy
+    /// ([`Self::succeed_counts`]): a stage reads it whole. Its readers
+    /// kept hold the standing count, which the line reads under its own
+    /// delay from here on, so `kept` loses each: the profile is built
+    /// anew over the count its build made.
+    ///
+    /// The line's count and the standing one count each send whole
+    /// under no time limit, as [`Self::keep_left`] asks of a pair. The
+    /// standing count is the one the line read: that of the standing
+    /// document's line under the same admission's name, on the same
+    /// pool ([`Self::read_before`]). No profile's name is asked: the
+    /// count a line reads here counts each send whole, and no profile
+    /// reads it where the line's own profile credits a send's remainder.
+    /// The count of a line's own term credits one too, and takes no
+    /// part in this walk. A line that the standing
+    /// document did not state read none, and takes none here. A count
+    /// that a line reads gives nothing up: of two lines on one count,
+    /// the line whose delay changed takes a copy, and is told each
+    /// later word ([`Self::copy_before`]). Where the push leaves the
+    /// count the line read behind, no count gives it up: the line's
+    /// count takes it all the same, ahead of the first count left
+    /// ([`Self::keep_left`]).
+    #[cfg(feature = "in-process")]
+    fn lines_first(
+        &self,
+        standing: &Engine,
+        kept: &mut [Option<usize>],
+    ) -> (Vec<Option<usize>>, Vec<bool>) {
+        let counts = self.sent_credits.len();
+        let (mut takes, mut gives) = (vec![None; counts], vec![false; counts]);
+        let (Some(admitted), true) = (self.admitted.as_ref(), standing.ends_sends()) else {
+            return (takes, gives);
+        };
+        let free = |count: &DispatchCredit| count.takes_ends() && !count.credits_remainder();
+        let read = |of: &Self, at: usize| of.sent_of.get(at).copied().flatten();
+        let places = 0..self.profiles.len();
+        let reads = |at: usize, count: usize| read(self, at) == Some(count);
+        let readers = |count| places.clone().filter(move |&at| reads(at, count));
+        // The standing count the walk finds for a count: a kept
+        // reader's, else the one read under the count's settings.
+        let finds = |count: usize, kept: &[Option<usize>]| {
+            let own = self.sent_credits[count].settings;
+            let read_under = |at: &usize| standing.sent_settings(*at) == own;
+            let stood = readers(count).find_map(|at| read(standing, kept[at]?));
+            stood.or_else(|| (0..standing.sent_credits.len()).find(read_under))
+        };
+        let lined = |count: &usize| admitted.reads(&self.sent_credits[*count]);
+        for line in 0..counts {
+            let own = &self.sent_credits[line];
+            if !free(own) || !lined(&line) || finds(line, kept).is_some() {
+                continue;
+            }
+            let stood = self.read_before(standing, own);
+            // One count goes on with one: a second line's count that
+            // read the same standing count takes a copy.
+            let whole = |at: &usize| free(&standing.sent_credits[*at]);
+            let Some(stood) = stood.filter(|at| whole(at) && !takes.contains(&Some(*at))) else {
+                continue;
+            };
+            let other = (0..counts).find(|&count| finds(count, kept) == Some(stood));
+            if other.is_some_and(|count| lined(&count)) {
+                continue;
+            }
+            takes[line] = Some(stood);
+            let Some(other) = other else { continue };
+            gives[other] = true;
+            for at in readers(other) {
+                kept[at] = None;
+            }
+        }
+        (takes, gives)
+    }
+
+    /// This engine goes on with the standing tally at `stood` in the
+    /// place of its own at `count`, which follows that one from here on
+    /// ([`DispatchCredit::follow`]). The tally keeps the generation its
+    /// object was made under.
+    #[cfg(feature = "in-process")]
+    fn go_on(&mut self, count: usize, standing: &Engine, stood: usize) {
+        let leader = &standing.sent_credits[stood];
+        self.sent_credits[count].follow(leader);
+        let born = standing.sent_born.get(stood).copied();
+        self.sent_born[count] = born.unwrap_or(standing.generation);
+        self.sent_credits[count] = Arc::clone(leader);
+    }
+
+    /// The second walk of a keep's counts ([`Self::keep_from`]), where
+    /// this engine's document states a line and takes the place of one
+    /// that stated a line. `lone` are the places of its counts that
+    /// the walk before left with no standing count, and `left` those
+    /// of the standing counts that none of its counts goes on with. A
+    /// count of `lone` that a line reads goes on with a count of
+    /// `left`, the first with the first, where both count each send
+    /// whole under no time limit:
+    /// the two differ in the report delay alone, which a read applies.
+    /// So the count built reads the standing rows by its own delay, and
+    /// its line reads each earlier send there until that send ends, as
+    /// the line before read it. One count goes on with one: two counts
+    /// of a document share no rows under two delays, as a read under
+    /// the shorter lets go what the longer keeps.
+    ///
+    /// A count under a time limit took no end, so a push that lifts the
+    /// limit leaves nothing to go on with: its count takes a copy and
+    /// reads it as ended ([`Self::succeed_counts`]). So does a line's
+    /// count that finds none here where the standing document did not
+    /// state its line. Where a second line's count holds the count its
+    /// line read, the line's count takes a copy of that one and is told
+    /// each later word ([`Self::copy_before`]): where another line's
+    /// count keeps the settings before ([`Self::lines_first`]), and the
+    /// second of two where one count is left. A document held beside
+    /// its generation's whole one, for a profile a request names, keeps
+    /// from that one too. Its lines are that one's from its next step on
+    /// ([`Self::share_admitted`]), and the engine in force alone is told
+    /// a send: a count it goes on with here keeps no reader of its own.
+    #[cfg(feature = "in-process")]
+    fn keep_left(&mut self, standing: &Engine, lone: &[usize], left: &[usize]) {
+        let (Some(admitted), true) = (self.admitted.clone(), standing.ends_sends()) else {
+            return;
+        };
+        let free = |count: &DispatchCredit| count.takes_ends() && !count.credits_remainder();
+        let left = left.iter().filter(|&&at| free(&standing.sent_credits[at]));
+        let own = lone.iter().filter(|&&at| {
+            let count = &self.sent_credits[at];
+            free(count) && admitted.reads(count)
+        });
+        let pairs: Vec<(usize, usize)> = own.zip(left).map(|(&own, &left)| (own, left)).collect();
+        for (count, stood) in pairs {
+            self.go_on(count, standing, stood);
         }
     }
 
@@ -9360,9 +9883,13 @@ impl Engine {
     /// ([`Self::sent`]). The count in force at the send may be a later
     /// document's, and one that credits. A decision with no request made
     /// states no holding.
+    ///
+    /// A limit of tokens takes a lease's end ([`Self::trues_up`]): under
+    /// a document that states one a count of sends is not all, and the
+    /// pick of a request whose binding names an admission keeps its lease.
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_alone(&self) -> bool {
-        self.owes_sends_unadmitted() && self.seat_flags & ADMISSIONS == 0
+        self.owes_sends_unadmitted() && self.seat_flags & ADMISSIONS == 0 && !self.trues_up()
     }
 
     /// [`Self::owes_sends_alone`] but for the lines of an admission:
@@ -9371,19 +9898,32 @@ impl Engine {
     /// document, which keeps no sample. The lines take two things of a
     /// lease: its dispatch, by its worker and its size, and the end of what
     /// a request they judged booked ([`Self::credit_admitted`]). A single
-    /// request whose binding names no admission books nothing. So the
-    /// place one pick decides for it holds no lease where the engine's own
-    /// call asked: its placement owes its send, and that send is counted
-    /// to each tally and then to the lines by its worker, as a dispatch is
+    /// request whose binding names no admission books nothing, and neither
+    /// does one whose admission states limits alone. So the place one pick
+    /// decides for it holds no lease where the engine's own call asked:
+    /// its placement owes its send, and that send is counted to each tally
+    /// and then to the lines by its worker, as a dispatch is
     /// ([`Self::sent`]). A request that call decides with none made holds
     /// no lease either, by the same send: the binding of such a place
     /// names no admission. A request that call made keeps its lease beside
-    /// an admission, as a request whose binding names one does.
+    /// an admission, as a request whose admission states a line does.
+    ///
+    /// The word stands under a limit of tokens too ([`Self::trues_up`]):
+    /// no limit charges a request whose binding names no admission, so no
+    /// end trues it up and its place needs no lease for one.
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_unadmitted(&self) -> bool {
         !self.sent_credits.is_empty()
             && !self.hears.intersects(EventSet::LEASE)
             && self.explain_sample == 0
+    }
+
+    /// Whether an admission of the document that is on states a limit of
+    /// tokens ([`admission::Admitted::trues_up`]): the limit trues a
+    /// request up at its lease's end.
+    #[cfg(feature = "in-process")]
+    fn trues_up(&self) -> bool {
+        self.admitted.as_ref().is_some_and(|on| on.trues_up())
     }
 
     /// Says how a dispatch tells the tallies of sends as they stand
@@ -9419,17 +9959,59 @@ impl Engine {
 
     /// `hears` with the dispatch a count of sends takes. A count takes a
     /// pair's decode at its issue too, under the lease that dispatch holds
-    /// the pair to (`Engine::decode_issued`). Under an admission that holds
-    /// requests a release is taken too: a request given up ahead of its
-    /// send books its part no more ([`admission::Admitted::unbook`]).
+    /// the pair to (`Engine::decode_issued`). Under an admission that
+    /// states a line a request's end is taken too, in either mode: a send
+    /// leaves the count its lines read where its request ends
+    /// (`Engine::send_ended`). Under an admission that holds requests a
+    /// release is taken too: a request given up ahead of its send books
+    /// its part no more ([`admission::Admitted::unbook`]).
+    ///
+    /// Under an admission that states a limit of tokens a lease's end and
+    /// its release are taken, whatever counts the sends. The end trues the
+    /// request up ([`admission::Admitted::settled`]), and the release ends
+    /// what the limits kept of its charge
+    /// ([`admission::Admitted::given_up`]).
     fn with_sends(&self, hears: EventSet) -> EventSet {
+        let hears = self.with_counts(hears);
+        #[cfg(feature = "in-process")]
+        if self.trues_up() {
+            return hears.with(EventKind::Completed).with(EventKind::Released);
+        }
+        hears
+    }
+
+    /// What the engine hears and what stands beside its session table
+    /// ([`Lifecycle::hears`], [`Self::hears_beside_table`]) but for a
+    /// limit's true-up: the two as under the same document with no limit
+    /// of tokens. No limit charges the request of a place that one pick
+    /// decides, so no end trues it up, and these say whether that place
+    /// is its request's whole answer.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn hears_untrued(&self) -> (EventSet, EventSet) {
+        (
+            self.with_counts(self.hears),
+            self.with_counts(self.stages_hear),
+        )
+    }
+
+    /// [`Self::with_sends`] but for a limit's true-up: `hears` with what
+    /// the counts of sends and a hold's lines take.
+    fn with_counts(&self, hears: EventSet) -> EventSet {
         if self.sent_credits.is_empty() {
             return hears;
         }
         let hears = hears.with(EventKind::Dispatched);
         #[cfg(feature = "in-process")]
-        if self.admitted.as_ref().is_some_and(|held| held.holds()) {
-            return hears.with(EventKind::Released);
+        if let Some(admitted) = &self.admitted {
+            let hears = if admitted.has_lines() {
+                hears.with(EventKind::Completed)
+            } else {
+                hears
+            };
+            if admitted.holds() {
+                return hears.with(EventKind::Released);
+            }
+            return hears;
         }
         hears
     }
@@ -9500,15 +10082,44 @@ impl Engine {
     /// ([`KeySources::derive_keys`](crate::document::KeySources::derive_keys)).
     /// For a model whose first binding asks a fact of the request the
     /// answer is the model's: that of the first profile that reads a ring
-    /// among the bindings its requests can take. The validator holds the
+    /// among the bindings its requests can take. Under a host that states
+    /// a request's places by this answer, the validator holds the
     /// profiles those requests can be decided or asked by to read the ring
     /// alike, so the answer is each one's. Where they place by the routing
     /// value's text, every request of the model is stated its own key's
     /// place, and a request that a profile with no ring decides reads
-    /// none.
+    /// none. Under a host whose requests state the deciding profile's
+    /// places, two bindings of the model may read the ring by two rules:
+    /// the answer here stays the model's first profile's, and what makes
+    /// that host's requests asks by the request. A caller that states a
+    /// place by this answer there states it by the first profile's word,
+    /// whichever binding takes the request: a controller reads a frame's
+    /// places by the word of the profile that decides it, its own
+    /// binding's or the one it names.
     #[must_use]
     pub fn states_key_place(&self, model: &str, phase: Phase) -> bool {
         self.key_place_of(self.ring_profiles(model, phase))
+    }
+
+    /// [`Self::ring_profiles`] for one request, whose match facts
+    /// `matched` states: the profiles the request is placed by on a lent
+    /// ring. They are the model's under every document but one whose
+    /// bindings read a ring by two rules for one model, where the
+    /// request's own binding answers ([`Self::ring_profiles_by`]). Both
+    /// ends of a frame ask it, and read both words off the one answer
+    /// ([`Self::key_place_of`], [`Self::head_rule_of`]): a gateway that
+    /// states a list of places, and the controller that lends its ring
+    /// beside that list. No other build holds it. `matched` is called
+    /// under that one document alone.
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    pub(crate) fn ring_profiles_of<'f>(
+        &self,
+        model: &str,
+        phase: Phase,
+        matched: impl FnOnce() -> RequestFacts<'f>,
+    ) -> RingProfiles {
+        let asked = move || self.asked_ring_of(&matched(), phase);
+        self.ring_profiles_by(model, phase, asked)
     }
 
     /// The profiles a request of `phase` for `model` is placed by on a
@@ -9522,13 +10133,17 @@ impl Engine {
     /// Where the model's first binding asks a fact of the request, no one
     /// binding answers, and the answer is the model's: the first profile
     /// that reads a ring among the bindings its requests can take, on a
-    /// side of a pair too ([`Self::asked_ring`]). The validator holds the
+    /// side of a pair too ([`Self::asked_ring`]). Under a host that states
+    /// a request's places by this answer, the validator holds the
     /// profiles one model's requests can be decided or asked by to read a
     /// ring alike: by a request's heads cut under one rule, or by its
     /// routing value's text. So a request of the model that another
     /// profile decides is stated its places by the same word. It reads
     /// them where its profile reads a ring, and none where it does not:
-    /// the profile named here is not said to decide the request.
+    /// the profile named here is not said to decide the request. What
+    /// makes a host's requests asks by the request
+    /// (`Self::ring_profiles_by`, in a build with the engine over worker
+    /// lists).
     pub(crate) fn ring_profiles(&self, model: &str, phase: Phase) -> RingProfiles {
         let Some((entry, own, _)) = self.resolve(model, phase) else {
             return self.asked_ring(model, phase);
@@ -9538,6 +10153,61 @@ impl Engine {
             .flatten()
             .and_then(|pair| profile_index(&pair.binding, Phase::Decode));
         (Some(usize::from(own)), decode.map(usize::from))
+    }
+
+    /// [`Self::ring_profiles`] for what asks by the request: what makes a
+    /// host's requests, and the two ends of a frame. A model one binding
+    /// takes whole is answered by that binding, as there. Where the
+    /// model's first binding asks a fact of the request, the answer is the
+    /// model's under every document but one whose bindings read a ring by
+    /// two rules for one model ([`Self::rings_by_request`]). Under that
+    /// one `asked` answers: the caller states what a binding's match reads
+    /// of its request and asks the request's own binding
+    /// ([`Self::asked_ring_of`]). No decode profile stands beside that
+    /// answer, as none stands beside the model's.
+    ///
+    /// A request of any other document pays one test of that word, on the
+    /// lookup's miss alone, and no find of its binding ahead of its
+    /// making. The lookup and what follows it are [`Self::ring_profiles`]'s
+    /// line for line, and that function is left as it stood. Two other
+    /// shapes were counted with Callgrind, for a request one binding
+    /// takes whole under the prefix form. One body of the lookup built
+    /// into both callers cost ten instructions. The miss answered as the
+    /// two profiles whole cost seventeen: the profiles were copied
+    /// through the frame of what makes a request. So `asked` answers one
+    /// profile's index, which comes back in registers, and the model's
+    /// answer stays the one call that writes the two profiles where the
+    /// caller keeps them.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn ring_profiles_by(
+        &self,
+        model: &str,
+        phase: Phase,
+        asked: impl FnOnce() -> Option<usize>,
+    ) -> RingProfiles {
+        let Some((entry, own, _)) = self.resolve(model, phase) else {
+            if self.asks_ring_by_request {
+                return (asked(), None);
+            }
+            return self.asked_ring(model, phase);
+        };
+        let decode = (phase == Phase::Prefill)
+            .then(|| paired(entry))
+            .flatten()
+            .and_then(|pair| profile_index(&pair.binding, Phase::Decode));
+        (Some(usize::from(own)), decode.map(usize::from))
+    }
+
+    /// Whether a single binding of the document names a shadow profile
+    /// that reads a ring, said once where the engine is built. Under any
+    /// other document no shadow is stated a place of its own:
+    /// [`Self::shadow_ring_profile`] answers `None` for every binding. A
+    /// shadow's run asks this one word ahead of that lookup, so a shadow
+    /// of such a document looks up no binding to learn it.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn names_a_shadow_on_a_ring(&self) -> bool {
+        self.shadow_rings
     }
 
     /// The shadow profile of the single binding at `at` that is stated a
@@ -9553,6 +10223,10 @@ impl Engine {
     /// ([`Self::shadow`]). And `None` where [`Self::shadow`] sheds ahead
     /// of its profile, over no row or an affinity column that does not
     /// fit them: nothing is asked for a place no row takes.
+    ///
+    /// A shadow's run asks the engine's word first
+    /// ([`Self::names_a_shadow_on_a_ring`]), and looks a binding up here
+    /// under a document that names such a shadow alone.
     #[cfg(feature = "in-process")]
     pub(crate) fn shadow_ring_profile(
         &self,
@@ -9711,11 +10385,14 @@ impl Engine {
     ///
     /// For a model whose first binding asks a fact of the request the rule
     /// is the model's: that of the first profile that reads a ring among
-    /// the bindings its requests can take. The validator holds every other
+    /// the bindings its requests can take. Under a host that states a
+    /// request's places by this answer, the validator holds every other
     /// profile those requests can be decided or asked by to the same rule.
     /// Every request of the model is stated its heads' places by that
     /// rule, and a request that a profile with no ring decides reads none
-    /// of them.
+    /// of them. Under a host whose requests state the deciding profile's
+    /// places, two bindings of the model may cut by two rules: the answer
+    /// here stays the model's first profile's.
     #[must_use]
     pub fn states_head_places(&self, model: &str, phase: Phase) -> Option<HeadRule<'_>> {
         self.head_rule_of(self.ring_profiles(model, phase))

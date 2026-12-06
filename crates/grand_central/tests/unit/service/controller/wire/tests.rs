@@ -1266,6 +1266,7 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
             emptied_by: "healthy",
             retry_after_secs: 7,
             wait_allowed: true,
+            amount: None,
             side: None,
             trace: traced(),
         });
@@ -1289,6 +1290,7 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
         emptied_by: decision::ADMISSION_LIMIT,
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: traced(),
     });

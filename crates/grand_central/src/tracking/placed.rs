@@ -16,7 +16,7 @@ use parking_lot::{Mutex, MutexGuard};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 
 use super::{Outcome, Placement, PlacementSide, SideEnd, TransportClass};
-use crate::{document::routing_key::ISSUED_BYTES, engine::IssuedSession};
+use crate::{document::spec::routing_key::ISSUED_BYTES, engine::IssuedSession};
 
 /// What a route states of its request for the engine alone: the
 /// facts no classic policy reads, which the host's own inputs do not hold.
@@ -219,9 +219,11 @@ impl PlacedPair {
 /// [`Unsent::sent`]. A guard made of another keeps none
 /// ([`WorkerLoadGuard::replicate`]). A replica of a pair's prefill load is
 /// the exception: it keeps the first load's handle
-/// ([`Self::kept_by_replica_of`]). The handle is empty too where no stage
-/// of the engine's document takes an outcome. An empty handle holds
-/// nothing, and a report through it says nothing.
+/// ([`Self::kept_by_replica_of`]). The handle is empty too where the
+/// engine's document takes no end: none of its stages takes an outcome,
+/// none of its admissions states a limit of tokens, and none states a
+/// line beside a count of sends. An empty handle holds nothing, and a
+/// report through it says nothing.
 ///
 /// Where the handle is not empty, the engine hears the request's end once
 /// the guard and every handle are gone. It hears the status last reported,

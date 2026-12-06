@@ -8,6 +8,8 @@
 //! - [`ListCell`] is the cell, empty when its list is published.
 //! - [`LentList`] is a list lent with its cell and its workers' facts.
 //! - [`PublishedList`] is a list with its cell and its facts in one value.
+//! - [`wire_number`] is the number such a program may state for a worker's
+//!   runtime and transport among those facts.
 //! - [`ModelLists`] is the program's side: for a model, each list published
 //!   so far, lent so ([`InProcess::set_lists`]).
 //! - [`InProcess::members_of`] is the engine's read of a lent list: the
@@ -24,7 +26,7 @@ use std::{
 
 #[cfg(feature = "follower")]
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use smg_worker::identity::basic::Worker;
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
 
 use super::{InProcess, PoolMembers};
 use crate::engine::view::FixedFacts;
@@ -319,6 +321,43 @@ impl<'a> LentList<'a> {
             facts: None,
         }
     }
+}
+
+/// The number a host may state for a runtime over a transport: one for
+/// each pair of the worker crate's two lists, never zero, which states
+/// none, and under 16,777,216, where a controller's own numbers begin.
+///
+/// A host states it of each worker among the facts it lends with a list
+/// ([`DemandFacts::runtime`](crate::engine::DemandFacts::runtime)), and as
+/// the demand of a request it holds to one runtime and transport
+/// ([`Demands::runtime`](crate::engine::Demands::runtime)). The engine
+/// compares the two and reads no more of a number, so a host may number
+/// its pairs another way. A controller numbers a row by this table, above
+/// that bound.
+#[inline]
+#[must_use]
+pub const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u32 {
+    // Every runtime and transport by its name and no rest: one added later
+    // does not build until it has a number of its own, and no number told
+    // moves with the order of the worker crate's lists.
+    let runtime = match runtime {
+        RuntimeType::Unspecified => 0,
+        RuntimeType::Sglang => 1,
+        RuntimeType::Vllm => 2,
+        RuntimeType::Trtllm => 3,
+        RuntimeType::Mlx => 4,
+        RuntimeType::TokenSpeed => 5,
+        RuntimeType::Generic => 6,
+        RuntimeType::External => 7,
+    };
+    let connection = match connection {
+        ConnectionMode::Http => 1,
+        ConnectionMode::Grpc => 2,
+        ConnectionMode::Zmq => 3,
+    };
+    // The transport stands in the low byte: one added later takes the next
+    // number, and no two pairs share one.
+    (runtime << 8) | connection
 }
 
 /// A worker list as a program publishes it: the list, the cell beside it,

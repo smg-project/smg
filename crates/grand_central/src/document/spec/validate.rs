@@ -16,15 +16,15 @@ use self::{
     profile::{accounting_of, check_own_rings, check_profile},
 };
 use super::{
-    selector, Admission, Assignment, BindingSpec, Bounds, CanarySpec, HashDepths, HeaderMatch,
-    IndexKind, IndexSpec, KeySourceSpec, Match, NamedPlugin, Needs, OverloadSpec, Override,
+    selector, Admission, Assignment, BindingSpec, Bounds, CanarySpec, HashDepth, HashDepths,
+    HeaderMatch, IndexKind, IndexSpec, KeySourceSpec, NamedPlugin, Needs, OverloadSpec, Override,
     PlanName, PluginFailure, PolicySpec, ProfileSpec, RoutingKeySpec, SessionsSpec, ShadowSpec,
     SignalSpec, SpecError, ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS, KEY_BYTES,
     MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES,
     MAX_LABELS, MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
 use crate::{
-    document::routing_key::{KeySources, ISSUED_BYTES},
+    document::spec::routing_key::{KeySources, ISSUED_BYTES},
     engine::{
         decision::KEPT,
         framework::{
@@ -584,6 +584,13 @@ struct BindingContext<'a> {
     /// place, in a document a binding of which matches by a fact of the
     /// request. No word in every other document.
     rings: &'a [Option<RingRead>],
+    /// Whether the host's requests state, on a lent ring, the places of
+    /// the profile that decides them ([`states_deciding_places`]). One that
+    /// does not states a request the places of its model's first profile
+    /// that reads a ring. A host whose requests are made of frames does,
+    /// among bindings: a frame's one list is the deciding profile's, its
+    /// own binding's or the one its request names.
+    states_deciding_places: bool,
     /// Whether the host hands a pair's decode decided again the pair's
     /// first decision ([`StageRegistry::following_first_decisions`]).
     follows_first_decisions: bool,
@@ -629,16 +636,20 @@ fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
     listed.find_map(|(listed, place)| (listed.as_str() == name).then_some(place))
 }
 
-/// Checks a binding's `match` but for its labels ([`check_labels`]). The
-/// answer is what the binding asks of a request beside its model and its
-/// phase, as the engine asks it ([`Engine::match_requests`]). A range's
-/// bound left out stands at the end of its numbers.
+/// Checks the `match` of the binding `b` but for its labels
+/// ([`check_labels`]). The answer is what the binding asks of a request
+/// beside its model and its phase, as the engine asks it
+/// ([`Engine::match_requests`]). A range's bound left out stands at the end
+/// of its numbers. A field this build does not hold is noted by its path
+/// and asks nothing: the tenant and the band under a host that states
+/// neither, and the estimate where the build lacks it ([`estimate_lacks`]).
 fn check_matcher(
-    m: &Match,
+    b: &BindingSpec,
     cx: &BindingContext<'_>,
     at: &At,
     deferred: &mut Deferred,
 ) -> Result<RequestMatch, SpecError> {
+    let m = &b.matcher;
     if !glob_ok(&m.model) {
         return Err(SpecError::BadModelGlob {
             index: cx.index,
@@ -675,7 +686,48 @@ fn check_matcher(
         let least = prompt_tokens.min.unwrap_or(0);
         asked.prompt_size = Some((least, prompt_tokens.max.unwrap_or(u32::MAX)));
     }
+    if let Some(uncached) = &m.uncached_tokens {
+        check_bounds(uncached, &at.sub("uncached_tokens"))?;
+        let plan = b.plan.unwrap_or_default();
+        if let Some(lacks) = estimate_lacks(cx.stated.estimates, plan) {
+            deferred.note(at.field("uncached_tokens"), lacks);
+        } else {
+            let least = uncached.min.unwrap_or(0);
+            asked.uncached = Some((least, uncached.max.unwrap_or(u32::MAX)));
+        }
+    }
     Ok(asked)
+}
+
+/// What this build lacks for a binding that matches by a request's
+/// estimated uncached tokens (`match.uncached_tokens`), as the refusal
+/// prints it ahead of "is not in this build". `None` where the build holds
+/// the field.
+///
+/// The engine's own placing calls take the estimate, and their catalog
+/// says so (`estimates`, `StageRegistry::asking_by_placing_calls`). Under
+/// any other host no request states one: the field is refused under every
+/// plan, in the words of a matcher this build lacks.
+///
+/// The estimate is one number a request, taken at its first call: the
+/// request's own first send moves the record it is read of. A pair's decode
+/// decided again finds its request's binding by a call of its own, which
+/// holds no number of the first yet. So the field stands on a binding of
+/// the `single` plan alone, and a binding of a plan of several sides is
+/// refused in words that name its plan.
+fn estimate_lacks(estimates: bool, plan: PlanName) -> Option<&'static str> {
+    if !estimates {
+        return Some("the uncached-tokens matcher");
+    }
+    match plan {
+        PlanName::Single => None,
+        PlanName::PdPair => Some(
+            "a match by a request's estimated uncached tokens on a binding of the pd-pair plan",
+        ),
+        PlanName::Epd => {
+            Some("a match by a request's estimated uncached tokens on a binding of the epd plan")
+        }
+    }
 }
 
 /// Checks the labels of the `match` of the binding `b` (`match.labels`).
@@ -743,6 +795,10 @@ struct Stated {
     /// Each request's priority band
     /// ([`StageRegistry::stating_priorities`]).
     priorities: bool,
+    /// Each request's estimated uncached tokens, which the engine's own
+    /// placing calls take themselves
+    /// (`StageRegistry::estimating_uncached_tokens`).
+    estimates: bool,
 }
 
 impl Stated {
@@ -751,6 +807,7 @@ impl Stated {
         Self {
             tenants: catalog.states_tenants(),
             priorities: catalog.states_priorities(),
+            estimates: catalog.estimates_uncached_tokens(),
         }
     }
 }
@@ -798,17 +855,24 @@ fn check_callers(bindings: &[BindingSpec], callers: &dyn Callers) -> Result<(), 
 }
 
 /// Whether a binding of `bindings` matches by a fact of the request beside
-/// its model and its phase: it states one of the four request fields
+/// its model and its phase: it states one of the five request fields
 /// (`match.prompt_tokens`, `match.header`, and under a host that states
-/// the fact `match.tenant` and `match.priority`). A field its host does
-/// not state is refused by its own name ([`check_matcher`]), ahead of what
-/// stands beside a match.
+/// the fact `match.tenant`, `match.priority` and `match.uncached_tokens`).
+/// A field its host does not state is refused by its own name
+/// ([`check_matcher`]), ahead of what stands beside a match. So is the
+/// estimate on a binding of a plan that does not take it: the field counts
+/// where the build holds it for its binding ([`estimate_lacks`]), and a
+/// document whose one such field is refused reads that refusal, not one
+/// of what stands beside a match on an earlier binding.
 fn matches_requests(bindings: &[BindingSpec], stated: Stated) -> bool {
-    let mut matchers = bindings.iter().map(|binding| &binding.matcher);
-    matchers.any(|m| {
+    bindings.iter().any(|binding| {
+        let m = &binding.matcher;
         let tenant = stated.tenants && m.tenant.is_some();
         let priority = stated.priorities && m.priority.is_some();
-        m.prompt_tokens.is_some() || m.header.is_some() || tenant || priority
+        let plan = binding.plan.unwrap_or_default();
+        let estimate =
+            m.uncached_tokens.is_some() && estimate_lacks(stated.estimates, plan).is_none();
+        m.prompt_tokens.is_some() || m.header.is_some() || tenant || priority || estimate
     })
 }
 
@@ -839,11 +903,15 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// alone: a binding of the `pd-pair` plan takes one. A shadow has none:
 /// a binding of either plan names one by side, and a side's shadow has
 /// the two words of what its profile may not read. A profile a request
-/// names has none: a binding of either plan takes a name.
+/// names has none: a binding of either plan takes a name. A side that
+/// reads a hash ring by another rule than a side ahead of it has a word
+/// under each plan, said where the host's requests state the places of
+/// the profile that decides them: one request has one list.
 struct UnderAPlan {
     routing_key: &'static str,
     holders: &'static str,
     ring: &'static str,
+    ring_rule: &'static str,
     shadow_holders: &'static str,
     shadow_ring: &'static str,
     canary: Option<&'static str>,
@@ -855,6 +923,7 @@ impl UnderAPlan {
         routing_key: "a routing key on a binding of the pd-pair plan in a document that matches by a fact of the request",
         holders: "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request",
         ring: "a pair's side whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
+        ring_rule: "a pair's side whose profile reads a hash ring by another rule than its other side's in a document that matches by a fact of the request",
         shadow_holders: "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request",
         shadow_ring: "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request",
         canary: None,
@@ -864,6 +933,7 @@ impl UnderAPlan {
         routing_key: "a routing key on a binding of the epd plan in a document that matches by a fact of the request",
         holders: "a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request",
         ring: "a side of the epd plan whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
+        ring_rule: "a side of the epd plan whose profile reads a hash ring by another rule than another side's in a document that matches by a fact of the request",
         shadow_holders: "a side of the epd plan whose shadow reads who holds a prompt in a document that matches by a fact of the request",
         shadow_ring: "a side of the epd plan whose shadow reads a hash ring in a document that matches by a fact of the request",
         canary: Some("a canary on a binding of the epd plan in a document that matches by a fact of the request"),
@@ -956,9 +1026,15 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// such profile on a side too ([`Engine::ring_profiles`]), and the side
 /// walks the ring from the place its request states. A pair that other
 /// canary took walks it so too, where its decode is decided again under
-/// the binding. Two sides that read the ring read it alike, as any two
-/// profiles one model's requests reach ([`check_rings_alike`]). A profile
-/// a request names is
+/// the binding. Two sides that read the ring read it alike: one request
+/// has one list of places. Under a host that states a request its
+/// model's first profile's places they are held as any two profiles one
+/// model's requests reach ([`check_rings_alike`]). Under a host whose
+/// requests state the deciding profile's places, the later side is
+/// refused here by its own path, in the plan's words
+/// ([`states_deciding_places`]). The sides stand in their names' order,
+/// `decode`, `encode`, `prefill`: so the later side of a pair is its
+/// `prefill`. A profile a request names is
 /// taken on a binding of either plan: the document held for a name
 /// writes it on that one binding's two sides, and the bindings one
 /// model's requests can take may name a decode profile each. Beside a
@@ -1052,20 +1128,38 @@ fn note_beside_request_match(
     let Some(under) = under else {
         return;
     };
-    // Whether the profile of a name reads a hash ring.
-    let rings = |name: &str| {
+    // How the profile of a name reads a hash ring, where it reads one.
+    let ring_of = |name: &str| {
         let place = cx.profiles.get(name).copied();
         let read = place.and_then(|place| cx.rings.get(usize::from(place)));
-        read.is_some_and(Option::is_some)
+        read.and_then(Option::as_ref)
     };
+    let rings = |name: &str| ring_of(name).is_some();
     // A side that reads the ring stands where the binding names no
-    // canary.
+    // canary. Under a host whose requests state the deciding profile's
+    // places one request has one list: a side that reads the ring by
+    // another rule than a side ahead of it is refused by its own path. A
+    // host that states the model's first profile's places is asked of
+    // every profile the model's requests reach, behind the bindings'
+    // build ([`check_rings_alike`]). A side that names the profile of the
+    // side ahead reads the ring as that side does, whatever the profile's
+    // word: one of two depths states no one list, and is stated none on
+    // either side.
     let canary = b.canary.is_some();
+    let mut ahead: Option<(&str, &RingRead)> = None;
     for (side, profile) in &b.profiles {
+        let read = ring_of(profile);
+        let ruled = |(named, first): (&str, &RingRead)| {
+            named != profile.as_str() && read.is_some_and(|own| !own.alike(first))
+        };
+        let apart = cx.states_deciding_places && ahead.is_some_and(ruled);
+        ahead = ahead.or_else(|| read.map(|read| (profile.as_str(), read)));
         let lacks = if holds(profile) {
             Some(under.holders)
+        } else if canary && read.is_some() {
+            Some(under.ring)
         } else {
-            (canary && rings(profile)).then_some(under.ring)
+            apart.then_some(under.ring_rule)
         };
         if let Some(what) = lacks {
             deferred.note(at.sub("profiles").field(side), what);
@@ -1156,19 +1250,41 @@ fn canary_names(binding: &BindingSpec) -> Vec<&str> {
     named.map(String::as_str).collect()
 }
 
-/// Holds the profiles one model's requests can be decided or asked by to
-/// read a hash ring alike ([`BesideAPair::second_ring`]): by a request's
-/// heads cut under one rule, or by the routing key's own text. A host
-/// states a request's places on a lent ring by what it asks of the
-/// request's model alone. A request that a second profile of another rule
-/// decided would read the first one's places. So the later of two such
-/// profiles in the names' order is refused, by its own path.
+/// Whether the requests of a host of `catalog` state, on a lent ring, the
+/// places of the profile that decides them. Either the host lends no ring,
+/// and each ring stage places by its own ring. Or what makes the host's
+/// requests states the deciding profile's places: the placing calls do,
+/// and their sum says so (`StageRegistry::stating_deciding_places`). A
+/// lender with a maker of its own states a request one list of places: by
+/// the word of its binding's own profile, or of its model's first profile
+/// that reads a ring where a fact of the request chooses among bindings.
 ///
-/// A binding's requests reach its own profile, its shadow's and its
-/// canary's, and every profile of the document where the binding lets a
-/// request name one. `rings` holds how each profile reads a ring, by its
-/// place, and `positions` each profile's place by its name. A document
-/// that holds no two profiles that read a ring is asked nothing here.
+/// A host whose requests are made of frames answers here as one that
+/// lends no ring, which its catalog says. A frame states one list, by the
+/// word of the profile that decides its request: its own binding's, or
+/// the one the request names. That binding is found by the frame's own
+/// facts: so two bindings may read by two rules through it.
+/// No frame states a canary profile's places, and the canary's check
+/// holds such a host apart (`StageRegistry::states_places_by_frames`).
+fn states_deciding_places(catalog: &StageRegistry) -> bool {
+    !catalog.lends_rings() || catalog.states_deciding_places()
+}
+
+/// Holds the profiles one model's requests can be decided or asked by to
+/// read a hash ring alike ([`second_ring_of`]): by a request's heads cut
+/// under one rule, or by the routing key's own text. It is the rule of a
+/// host that states a request's places on a lent ring by what it asks of
+/// the request's model alone. A request that a second profile of another
+/// rule decided would read the first one's places. So the later of two
+/// such profiles in the names' order is refused, by its own path.
+///
+/// A host whose requests state the places of the profile that decides
+/// them is not asked this ([`states_deciding_places`]). Two bindings, a
+/// shadow and a profile a request names may each read by a rule of their
+/// own there, and the engine is told so behind its build
+/// (`Engine::rings_by_request`). The sides of one binding are held alike
+/// there where the bindings are walked, by the side's own path
+/// ([`note_beside_request_match`]).
 ///
 /// The validator asks it ahead of the other rules behind the bindings'
 /// build ([`check_holders_alike`], [`check_pairs_alike`]). A document that
@@ -1180,9 +1296,35 @@ fn check_rings_alike(
     beside: &BesideAPair<'_>,
     rings: &[Option<RingRead>],
 ) -> Result<(), SpecError> {
+    let Some(later) = second_ring_of(document, positions, beside, rings) else {
+        return Ok(());
+    };
+    let name = document.profiles.keys().nth(usize::from(later));
+    Err(SpecError::NotInBuild {
+        path: format!("profiles.{}", name.map_or("", String::as_str)),
+        what: SECOND_RING_RULE_BESIDE_A_REQUEST_MATCH,
+    })
+}
+
+/// The later of two profiles that read a hash ring by two rules and that
+/// one model's requests can be decided or asked by, in the names' order
+/// ([`BesideAPair::second_ring`]): its place among the document's
+/// profiles, and none where every such model's profiles read alike.
+///
+/// A binding's requests reach its own profile, its shadow's and its
+/// canary's, and every profile of the document where the binding lets a
+/// request name one. `rings` holds how each profile reads a ring, by its
+/// place, and `positions` each profile's place by its name. A document
+/// that holds no two profiles that read a ring is asked nothing here.
+fn second_ring_of(
+    document: &PolicySpec,
+    positions: &BTreeMap<&str, u16>,
+    beside: &BesideAPair<'_>,
+    rings: &[Option<RingRead>],
+) -> Option<u16> {
     let reads = |at: &u16| rings.get(usize::from(*at)).is_some_and(Option::is_some);
     if positions.values().copied().filter(reads).count() < 2 {
-        return Ok(());
+        return None;
     }
     let places = |names: Vec<&str>| -> Vec<u16> {
         let named = names.into_iter();
@@ -1199,14 +1341,7 @@ fn check_rings_alike(
     let counted: Vec<CountedRings> = document.bindings.iter().map(counted).collect();
     let canary = |binding: &BindingSpec| places(canary_names(binding));
     let canary: Vec<Vec<u16>> = document.bindings.iter().map(canary).collect();
-    let Some(later) = beside.second_ring(rings, &counted, &canary) else {
-        return Ok(());
-    };
-    let name = document.profiles.keys().nth(usize::from(later));
-    Err(SpecError::NotInBuild {
-        path: format!("profiles.{}", name.map_or("", String::as_str)),
-        what: SECOND_RING_RULE_BESIDE_A_REQUEST_MATCH,
-    })
+    beside.second_ring(rings, &counted, &canary)
 }
 
 /// Holds the bindings one request can be taken by to name one profile that
@@ -1399,6 +1534,55 @@ fn check_keys_alike(
                 let other = first;
                 return Err(SpecError::NotAlikeInBuild { path, what, other });
             }
+        }
+    }
+    Ok(())
+}
+
+/// What this build lacks where a binding that matches by a request's
+/// estimated uncached tokens stands beside a binding that lets a request
+/// name its profile ([`check_beside_an_estimate`]), as a refusal prints it
+/// behind the path of the match's field.
+const ESTIMATE_BESIDE_A_NAMED_PROFILE: &str =
+    "a match by a request's estimated uncached tokens beside a binding that lets a request name its profile";
+
+/// Holds a binding that matches by a request's estimated uncached tokens
+/// (`match.uncached_tokens`) to bindings that find a request once. The
+/// estimate is one number a request, taken where the request's making
+/// first states it, and the request's own first send moves the record it
+/// is read of. A binding that lets a request name its profile
+/// (`override: allowed`) brings a request to a second lookup of its
+/// binding, which holds no number of the first yet: the call that takes a
+/// name finds the request's binding ahead of its placing, by a making of
+/// its own.
+///
+/// So the field is refused, as not in this build and by its own path,
+/// where its binding says that word itself, and where one request can be
+/// taken by it and by a binding that does
+/// ([`BesideAPair::share_a_request`]). `specs` are the document's bindings
+/// and `asked` what each asks of a request, place for place.
+///
+/// An admission that holds requests stands beside the field. A held
+/// request is asked again at its ticket's turn, by a call of its own, and
+/// that call states the number its ticket keeps of the first: the engine's
+/// file of tickets holds it from the ticket's issue to its end.
+fn check_beside_an_estimate(
+    specs: &[BindingSpec],
+    beside: &BesideAPair<'_>,
+    asked: &[RequestMatch],
+) -> Result<(), SpecError> {
+    let names = |other: usize| specs[other].profile_override == Override::Allowed;
+    for (at, asks) in asked.iter().enumerate() {
+        if asks.uncached.is_none() {
+            continue;
+        }
+        let shares =
+            |other: usize| other == at || beside.share_a_request(other.min(at), other.max(at));
+        if (0..specs.len()).any(|other| names(other) && shares(other)) {
+            let path = At::new(format!("bindings[{at}]")).sub("match");
+            let path = path.field("uncached_tokens");
+            let what = ESTIMATE_BESIDE_A_NAMED_PROFILE;
+            return Err(SpecError::NotInBuild { path, what });
         }
     }
     Ok(())
@@ -2041,7 +2225,7 @@ fn check_binding(
     deferred: &mut Deferred,
 ) -> Result<Option<Binding>, SpecError> {
     let at = At::new(format!("bindings[{}]", cx.index));
-    asked.push(check_matcher(&b.matcher, cx, &at, deferred)?);
+    asked.push(check_matcher(b, cx, &at, deferred)?);
     held.push(check_labels(b, cx, &at, deferred)?);
     let shadow = check_binding_rules(b, cx, &at, deferred)?;
     if cx.matches_requests {
@@ -2351,16 +2535,18 @@ impl PolicySpec {
                     build.sent_under(settings)
                 })?;
             let within = accounting_of(profile);
-            // A host states a request's place on a lent ring by what it
-            // asks of the request's model alone. For a model whose first
-            // binding asks a fact, the answer is the first of its bindings
-            // whose profile reads a ring, on a pair's side too
-            // ([`Engine::ring_profiles`]). So
+            // A host with a maker of its own states a request's place on a
+            // lent ring by what it asks of the request's model alone. For
+            // a model whose first binding asks a fact, the answer is the
+            // first of its bindings whose profile reads a ring, on a pair's
+            // side too ([`Engine::ring_profiles`]). So under such a host,
             // beside a binding that matches by a fact of the request the
             // profiles one model's requests can be decided or asked by
             // read the ring alike: by a request's heads cut under one
             // rule, or by the routing key's own text. That check stands
-            // behind the bindings' build ([`check_rings_alike`]). A key
+            // behind the bindings' build ([`check_rings_alike`]), and a
+            // host whose requests state the deciding profile's places is
+            // not asked it ([`states_deciding_places`]). A key
             // is read off the binding that takes the request, or is the
             // one key the bindings of a request name alike: the place
             // stated is that key's, whichever profile decides. A profile
@@ -2401,10 +2587,18 @@ impl PolicySpec {
         }
         // The admissions, behind the profiles and ahead of the bindings
         // that name them. One that is on asks four words of the host.
+        // The engine over worker lists sizes a held request by its
+        // estimate, in a host's own process. The standalone controller's
+        // does not yet: its catalog is the one that reads no share.
+        #[cfg(feature = "in-process")]
+        let sizes_by_estimate = catalog.reads_share();
+        #[cfg(not(feature = "in-process"))]
+        let sizes_by_estimate = false;
         let host = Host {
             states_bands: stated.priorities,
             holds_requests: catalog.holds_requests(),
             states_tenants: stated.tenants,
+            sizes_by_estimate,
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
         // A binding addresses its profile by position in the built vector,
@@ -2425,7 +2619,8 @@ impl PolicySpec {
         let admitted = {
             let sent = |settings| build.count_sent(settings);
             let shared = catalog.reads_share();
-            lines::admitted_of(self, &signal_columns, sent, shared, &mut deferred)?
+            let frames = catalog.states_places_by_frames();
+            lines::admitted_of(self, &signal_columns, sent, shared, frames, &mut deferred)?
         };
         #[cfg(feature = "in-process")]
         if let Some((loads, sizes)) = admitted.as_ref().map(|admitted| admitted.needs()) {
@@ -2474,6 +2669,7 @@ impl PolicySpec {
                 holds_labels: catalog.holds_labels(),
                 holders: &holders,
                 rings: &rings,
+                states_deciding_places: states_deciding_places(catalog),
                 follows_first_decisions: catalog.follows_first_decisions(),
                 admissions: &self.admissions,
             };
@@ -2509,6 +2705,13 @@ impl PolicySpec {
             self.bindings.len(),
             "every binding is built once the deferred check has passed"
         );
+        // A match by the estimate reads a request's block hashes whole, as
+        // far as the view's cap carries them, and reads them itself: the
+        // placing call hashes each prompt at its making and takes the
+        // estimate of that list, ahead of the request's binding.
+        if asked.iter().any(|asks| asks.uncached.is_some()) {
+            depth.deepen(HashDepth::Whole, true);
+        }
         // Each built binding stands at its place in the document, so each
         // rule reads a binding's fields off the document by that place.
         // Each asks which two bindings one request can be taken by: the
@@ -2523,8 +2726,21 @@ impl PolicySpec {
         // bindings' own profiles, then of the one a canary's pair runs.
         #[cfg(feature = "in-process")]
         let mut decodes_apart = [false; 2];
+        // Whether two profiles one model's requests reach read a hash ring
+        // by two rules, under a host whose requests state the places of
+        // the profile that decides them: the engine is told behind its
+        // build, and what makes a request asks its place on a lent ring of
+        // the request's own binding.
+        #[cfg(feature = "in-process")]
+        let mut rings_apart = false;
         if matches_requests {
             let beside = BesideAPair::of(&bindings, &asked);
+            // A catalog of frames passes here, where a canary's own ring
+            // place does not pass it: a frame's one list is the deciding
+            // profile's, its request's own binding's or a named one's,
+            // where the frame is made and where it is decided, and no
+            // canary profile's.
+            let by_request = states_deciding_places(catalog);
             // Read ahead of the checks: the words refuse nothing.
             #[cfg(feature = "in-process")]
             {
@@ -2535,11 +2751,18 @@ impl PolicySpec {
                     (binding.canary.is_some(), canary_decode_profile(binding))
                 };
                 decodes_apart = [beside.decodes_apart(), beside.canary_decodes_apart(canarys)];
+                let second = || second_ring_of(self, &positions, &beside, &rings);
+                rings_apart = by_request && second().is_some();
             }
             // The profiles that read a ring are asked first, ahead of the
             // rules below: a second such profile was refused where the
-            // profiles are walked, ahead of them all.
-            check_rings_alike(self, &positions, &beside, &rings)?;
+            // profiles are walked, ahead of them all. A host that states a
+            // request the places of its own deciding profile is not asked:
+            // the sides of one binding were held alike where the bindings
+            // were walked.
+            if !by_request {
+                check_rings_alike(self, &positions, &beside, &rings)?;
+            }
             if catalog.reads_holders_by_profile() {
                 apart = beside.rows_apart(&holders);
             } else {
@@ -2551,6 +2774,7 @@ impl PolicySpec {
             if !catalog.keys_by_binding() {
                 check_keys_alike(&self.view, &self.bindings, &beside)?;
             }
+            check_beside_an_estimate(&self.bindings, &beside, &asked)?;
         }
         check_admissions_alike(
             &self.bindings,
@@ -2625,6 +2849,9 @@ impl PolicySpec {
             if decodes_apart[1] {
                 engine.canary_decode_by_request();
             }
+            if rings_apart {
+                engine.rings_by_request();
+            }
         }
         // A binding that lists labels holds its workers to them.
         for (at, mask) in held.into_iter().enumerate() {
@@ -2647,9 +2874,10 @@ impl PolicySpec {
         // placing calls do, and their sum says so. A lender with a maker
         // of its own states one list of places for both profiles. So does
         // a host whose requests are made of frames, which lends its ring
-        // to the requests whose frames state a place.
-        let places_apart = !catalog.states_places_by_frames()
-            && (!catalog.lends_rings() || catalog.states_canary_places());
+        // to the requests whose frames state a place: its one list is the
+        // deciding profile's, the binding's own or a named one's, and no
+        // canary profile's.
+        let places_apart = !catalog.states_places_by_frames() && states_deciding_places(catalog);
         for (at, binding) in self.bindings.iter().enumerate() {
             let Some(canary) = &binding.canary else {
                 continue;

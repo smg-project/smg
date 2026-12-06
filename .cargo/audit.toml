@@ -32,10 +32,6 @@ ignore = [
     # tikv-jemalloc-ctl and tk-encode; it leaves the graph only when every one of them has a
     # release without it, and none has one today. Review by 2027-01-15.
     "RUSTSEC-2024-0436",
-    # RUSTSEC-2025-0134: rustls-pemfile 2.2, the PEM reader of the crates/mesh mTLS setup and of
-    # the gateway's TLS test helpers. Goes with the PEM parsing of rustls-pki-types (a code change
-    # in both). Review by 2027-01-15.
-    "RUSTSEC-2025-0134",
     # RUSTSEC-2025-0081, -0075, -0080, -0090, -0100, -0098: the unic-* 0.9 crates under
     # rustpython-parser 0.4 (crates/tool_parser), whose latest release still depends on them.
     # Review by 2027-01-15.

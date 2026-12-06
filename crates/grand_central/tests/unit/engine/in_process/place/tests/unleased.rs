@@ -461,7 +461,7 @@ fn a_send_behind_a_removal_or_a_list_that_moved_is_counted_as_a_leases_dispatch(
 /// A send said behind a new document is counted in the document in force
 /// at the word, as a lease's dispatch is ([`InProcess::say`]): the
 /// placement keeps its engine's door and no document. The later document's
-/// profile has another text, so its count of sends is another object. It
+/// profile writes a report delay, so its count of sends is another object. It
 /// holds for a request decided over its bare facts and for one the call
 /// made.
 #[test]
@@ -477,7 +477,7 @@ fn a_send_said_behind_a_new_document_is_counted_in_the_document_in_force() {
         let mut next = PolicySpec::preset("power_of_two").expect("a built-in preset");
         next.generation = 2;
         let profile = next.profiles.get_mut("power_of_two");
-        profile.expect("the preset's profile").filter.reverse();
+        profile.expect("the preset's profile").sent_report_delay_ms = Some(60_000);
         let next = AppliedSpec::validate(&next).expect("the document validates");
         let applied = engine.apply(next);
         applied.expect("a number above the standing one");
