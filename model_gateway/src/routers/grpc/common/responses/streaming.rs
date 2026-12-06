@@ -1364,13 +1364,15 @@ impl ResponseStreamEventEmitter {
             "id": reasoning.item_id,
             "type": "reasoning",
             "summary": [],
-            "content": [{ "type": "reasoning_text", "text": reasoning.text }],
+            "content": [{ "type": "reasoning_text", "text": "" }],
             "status": self.message_status()
         });
         if self.include_encrypted_reasoning() {
             item["encrypted_content"] =
                 json!(super::utils::encode_reasoning_content(&reasoning.text));
         }
+        // The text is moved in, last: `json!` would serialize a copy of it.
+        item["content"][0]["text"] = serde_json::Value::String(reasoning.text);
         let mut sent = Ok(());
         for event in [&text_done, &part_done] {
             if sent.is_ok() {
@@ -1459,13 +1461,16 @@ impl ResponseStreamEventEmitter {
             };
         }
         if std::mem::take(&mut self.has_emitted_output_item_added) {
-            let item = json!({
+            let mut item = json!({
                 "id": item_id,
                 "type": "message",
                 "role": "assistant",
-                "content": [{"type": "output_text", "text": std::mem::take(&mut self.accumulated_text)}],
+                "content": [{"type": "output_text", "text": ""}],
                 "status": self.message_status(),
             });
+            // The text is moved in: `json!` would serialize a copy of it.
+            item["content"][0]["text"] =
+                serde_json::Value::String(std::mem::take(&mut self.accumulated_text));
             let item_sent = self
                 .send_output_item_done(output_index, item, RETAIN_OUTPUT_ITEM, tx)
                 .await;
