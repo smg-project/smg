@@ -807,6 +807,34 @@ fn an_alpha_composite_allocates_its_output_alone() {
     );
 }
 
+#[cfg(target_endian = "little")]
+#[test]
+fn one_llava_image_is_its_own_batch() {
+    // Only this pin uses the processor: its import is gated with the pin.
+    use llm_multimodal::vision::processors::LlavaProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = LlavaProcessor::new();
+    // The size the processor takes as it stands: no resize, one tensor of 1.3 MiB.
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(336, 336, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    }));
+    // Warm: the first pass pays for the thread-local scratch.
+    drop(processor.preprocess(&[&image]).expect("warm"));
+    empty_the_float_shelf();
+    let (inputs, count) = counted(|| processor.preprocess(&[&image]).expect("preprocess"));
+    assert_eq!(inputs.encoder_input.shape(), [1, 3, 336, 336]);
+    assert_eq!(
+        count.large, 1,
+        "one image is its batch: its tensor is the one large buffer, with no copy beside it"
+    );
+}
+
 /// The tensor goes out as a sent request's does: its storage returns to the scratch pool
 /// of the thread that preprocessed it.
 fn sent(inputs: PreprocessedEncoderInputs) {
