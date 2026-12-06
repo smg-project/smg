@@ -528,7 +528,10 @@ async fn session(
     // it is asked ahead of each step. The pages' pins follow the leases,
     // a step at a time too. Ahead of the first step a worker this replica
     // lists under no id of a page is read by the key its page states, in
-    // steps of its own.
+    // steps of its own. The inverse rule comes first, and such a session
+    // releases nothing by it either: it is asked again behind the file's
+    // read and ahead of each release, so no lease that the newer session
+    // dispatched is ended here.
     let mut hand = shared.hand(gateway);
     let (mut leases_restored, mut pins_restored) = (0_u32, 0_u32);
     // A `Hello` that says it states all its gateway holds, and counts
@@ -543,7 +546,7 @@ async fn session(
         hand.release_held(|| seat.replaced());
     }
     if let Some(pages) = pages.as_mut().filter(|_| !seat.replaced()) {
-        hand.release_unlisted(pages);
+        hand.release_unlisted(pages, || seat.replaced());
         let mut keys = KeysRead::default();
         while !seat.replaced() && hand.follow_keys(pages, &mut keys) {
             tokio::task::yield_now().await;

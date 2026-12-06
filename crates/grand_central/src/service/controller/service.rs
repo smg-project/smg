@@ -819,9 +819,10 @@ impl LeaseHand {
     }
 
     /// The inverse rule of the pages the hand's gateway said behind its
-    /// `Hello` ([`hello_pages::release_unlisted`]).
-    pub(crate) fn release_unlisted(&self, pages: &Pages) {
-        hello_pages::release_unlisted(&self.store, &self.hand, pages);
+    /// `Hello` ([`hello_pages::release_unlisted`]). `replaced` says whether
+    /// a newer session took the place of the one that said them.
+    pub(crate) fn release_unlisted(&self, pages: &Pages, replaced: impl Fn() -> bool) {
+        hello_pages::release_unlisted(&self.store, &self.hand, pages, replaced);
     }
 
     /// The word of a `Hello` that states all the hand's gateway holds and

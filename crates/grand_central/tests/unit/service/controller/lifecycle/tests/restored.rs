@@ -63,7 +63,7 @@ pub(super) fn listed(leases: Vec<proto::LeaseAssertion>) -> Pages {
 /// the inverse rule, then each step. How many leases stand.
 pub(super) fn restored(store: &MemoryStore, pages: &Pages, now: Instant) -> u32 {
     let hand = open(store, GATEWAY);
-    release_unlisted(store, &hand, pages);
+    release_unlisted(store, &hand, pages, || false);
     let steps = pages.steps();
     steps
         .map(|step| restore(store, &hand, |_, _| true, step, now))
@@ -461,6 +461,33 @@ fn of_the_leases_no_page_lists_the_dispatched_single_alone_is_released() {
         [2, 4].map(|id| sides(&bed.store, id)),
         [before[0], before[2]]
     );
+}
+
+/// The inverse rule of a session that a newer one replaced. The session's
+/// place is asked behind the file's read and ahead of each release. A
+/// session replaced by then releases nothing: a lease that the newer
+/// session dispatched stands in that read, no page of the older one lists
+/// it, and it stays. A session replaced behind its first release releases
+/// that one lease alone.
+#[test]
+fn a_replaced_sessions_pages_release_nothing_more() {
+    for (releases, stand) in [(0_u32, 2_usize), (1, 1)] {
+        let bed = Bed::new();
+        let hand = open(&bed.store, GATEWAY);
+        for id in [1, 2] {
+            on_file(&bed, id);
+            dispatched(&bed.store, &hand, &a_dispatched(id), bed.now).expect("the frame reads");
+        }
+        // The pages list a third lease alone, and the newer session takes
+        // the place behind this many releases.
+        let pages = listed(vec![sent(3)]);
+        let asked = Cell::new(0_u32);
+        let replaced = || asked.replace(asked.get() + 1) >= releases;
+        release_unlisted(&bed.store, &hand, &pages, replaced);
+        let left = [1, 2].map(|id| state(&bed.store, id));
+        let standing = left.iter().filter(|found| found.is_some()).count();
+        assert_eq!(standing, stand, "replaced behind {releases} release(s)");
+    }
 }
 
 /// The word of a hello with no page: its gateway states all it holds, and

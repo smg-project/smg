@@ -677,12 +677,28 @@ fn stated(
 /// alone, and only where the pages list a side of a pair: a gateway whose
 /// pages list none lists no pair it holds. Asked ahead of the restore, so
 /// no lease the restore files is read here.
-pub(crate) fn release_unlisted(store: &MemoryStore, hand: &Hand, pages: &Pages) {
+///
+/// `replaced` says whether a newer session of the gateway took the place
+/// of the one whose pages these are. It is asked behind the read of the
+/// file and ahead of each release, and a session that was replaced
+/// releases nothing more. A lease that the newer session dispatched
+/// stands in the read only where that session took the place first, so
+/// no release here ends such a lease, which these pages cannot list.
+pub(crate) fn release_unlisted(
+    store: &MemoryStore,
+    hand: &Hand,
+    pages: &Pages,
+    replaced: impl Fn() -> bool,
+) {
     let pairs = pages.lists_pairs();
     for (lease, side) in store.dispatched_sides(hand.gateway(), pairs) {
-        if !pages.lists(lease, side) {
-            store.hand(hand, lease, Said::Released(side, ReleaseReason::Expired));
+        if pages.lists(lease, side) {
+            continue;
         }
+        if replaced() {
+            return;
+        }
+        store.hand(hand, lease, Said::Released(side, ReleaseReason::Expired));
     }
 }
 
