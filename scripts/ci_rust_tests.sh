@@ -166,6 +166,11 @@ run_commands() {
     local shard=$1 mode=$2 line cargo_args test_args commands status=0
     # Assigned first: a process substitution would hide a failure of commands_of.
     commands=$(commands_of "$shard")
+    # The kv shard builds the Grand Central crate's library test program: its sources and all of its cases in one
+    # compilation. With the dev profile's line tables that one compiler process outgrows the runner's memory. Without
+    # them a failing case still names its file and row, and a backtrace loses its rows. Stated here, the words hold
+    # for the build and for the run, so the run builds nothing again.
+    [ "$shard" != kv ] || export CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false
     while IFS= read -r line; do
         [ -n "$line" ] || continue
         cargo_args=${line%% :: *}
