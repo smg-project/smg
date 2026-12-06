@@ -511,7 +511,8 @@ impl AppliedSpec {
     /// The exception is a view that differs in its header list alone
     /// ([`ViewSpec::same_but_for_headers`]). No stage is built from that
     /// list: a factory is handed none, and the validator's own stages read
-    /// four other values of the view. A stage that reads a request's header
+    /// five other values of the view, including its label selectors
+    /// (`view.labels`). A stage that reads a request's header
     /// reads it by a place its host wrote, under the list of the spec its
     /// decision runs under. So a kept stage reads what one built anew
     /// would.

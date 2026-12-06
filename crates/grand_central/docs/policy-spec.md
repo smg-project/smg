@@ -127,6 +127,7 @@ Of the built-in stages, these read it:
 - `least-load`
 - `least-cost` with a `sent.` term
 - a `has-room` rule with a `sent.` term
+- `prefer-labels` with a `sent.` term in `cap.used`
 
 `resident-work` keeps a tally of its own, which `sent_ttl_ms` does not reach.
 
@@ -194,7 +195,7 @@ A report exactly at the limit still counts.
 For an older report, each takes its unreported path:
 
 - `least-load`, `resident-work` and `least-cost`
-- `has-room` with a rule
+- `has-room` with a rule, and `prefer-labels` with `cap`
 - the load gates of `prefix-affinity` and `warmup-slice`
 
 Other readers follow their own rules:

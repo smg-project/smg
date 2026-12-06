@@ -94,7 +94,7 @@ score:
 The combined score is the weighted average.
 A scorer with no weight counts 1, so `least-load` counts for three quarters here.
 
-The five built-in filters:
+The six built-in filters:
 
 | Filter | Kind | It removes |
 |---|---|---|
@@ -103,6 +103,7 @@ The five built-in filters:
 | `has-capacity` | Hard | Prefill workers at the gateway's limit of prefill requests in flight (`--prefill-max-inflight-requests-per-worker`). |
 | `has-room` | Soft | Decode workers that cannot run one more request now, by the number they report they run at once, or workers with no room by a spec's rule. |
 | `not-tried` | Soft | Workers an earlier attempt of this request already tried. |
+| `prefer-labels` | Soft | Workers outside `labels` or in `without`, while a preferred worker fits `cap` when set. |
 
 A worker is *overloaded* when its queue reaches 8 requests or its KV-cache use reaches 0.8.
 Those are the defaults; a worker's registration can set others.

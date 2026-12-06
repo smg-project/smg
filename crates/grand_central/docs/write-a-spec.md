@@ -88,7 +88,7 @@ score:
 ```
 
 `pick` is required; `filter` and `score` may be empty.
-[How a decision works](how-a-decision-works.md#5-the-profile-filters-scores-and-picks) lists the five built-in filters.
+[How a decision works](how-a-decision-works.md#5-the-profile-filters-scores-and-picks) lists the six built-in filters.
 These scorers and pickers are enough for a first spec:
 
 | Stage | Kind | What it does |

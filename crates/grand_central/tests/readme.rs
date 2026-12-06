@@ -167,7 +167,7 @@ const DOCUMENTS: usize = 2;
 const PAGE_DOCUMENTS: usize = 11;
 
 /// The documents the stages' page shows running, counted the same way.
-const STAGES_DOCUMENTS: usize = 1;
+const STAGES_DOCUMENTS: usize = 2;
 
 /// The documents the service's page shows running: none. Its fences are
 /// commands and Rust, and one named `yaml` there would be read as a document.

@@ -214,10 +214,13 @@ pub trait Filter: Any + Send + Sync + Debug {
 
     /// Drops from `kept` (positions into `candidates`, in order) the rows this
     /// filter refuses, in place: one call per decision, with [`Filter::keep`]
-    /// inlined into the loop. A filter that answers for the whole pool at
-    /// once overrides it, and must drop exactly the rows [`Filter::keep`]
-    /// refuses: the pair plan's partner and routable passes still ask `keep`
-    /// row by row.
+    /// inlined into the loop. A row-wise filter (`row_wise() == true`) that
+    /// overrides `retain` to answer in one pass must drop exactly the rows
+    /// [`Filter::keep`] refuses: draw-first picks and the pair plan's partner
+    /// and routable passes ask `keep` row by row. A pool-wide filter
+    /// (`row_wise() == false`, soft) uses `retain` as its authoritative
+    /// whole-pool selection, while [`Filter::keep`] gives a conservative
+    /// one-row answer (any row `keep` accepts survives `retain`).
     fn retain(
         &self,
         facts: &RequestFacts<'_>,
