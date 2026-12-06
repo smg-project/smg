@@ -3,7 +3,7 @@
 **Status: pieces 1 to 11 and 13 of the [build order](#build-order) are built, piece 12 is built in part, and pieces 14 and 15 are not.
 Built: a limit counts and refuses in a host's own process and under a controller, and trues up in a host's own process alone.
 A host's own process keeps a budget for each kind of token, and a refusal names the amount with no room; of piece 12 the wire carries it.
-Proposed and not built: three budgets under a controller, the estimate at the decision, and a controller's true-up.**
+Proposed and not built: three budgets under a controller or an `epd` binding, the estimate at the decision, and a controller's true-up.**
 
 A named admission of [the admission step](admission.md) states its `limits`, and this page proposes what a limit there does.
 The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together.
@@ -87,6 +87,7 @@ Both are counted where the engine decides, so hosts split one `share`, and a con
 The three cost a fleet differently, so one number for all of them fits none.
 Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 23 to 25 and 27 to 29 are built, and no build has row 26.
 A host's own process builds the three budgets, their charge and their correction: no estimate is taken yet, and a controller counts no kind.
+An admission that an `epd` binding names takes no kind's budget yet: [The spec](#the-spec) has the refusal.
 
 | Kind | What it is |
 |---|---|
@@ -947,6 +948,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 
     A decision takes no estimate until piece 14: it charges the whole body as uncached.
     A controller's validator refuses a kind's budget of an admission that is on, until piece 12.
+    Every host's validator refuses one in an admission that is on and that an `epd` binding names, until a request with an item to encode is trued up.
 
 12. **Three budgets under a controller**, on piece 8.
     Built: the wire's field of the amount that a shed names, which a gateway under a controller writes in its 429.
