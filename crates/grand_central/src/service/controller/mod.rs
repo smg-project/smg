@@ -496,10 +496,9 @@ impl Controller {
     /// admission under `enforce` holds it, and its turn is told on that
     /// gateway's session. Any other ask is shed where it would be held,
     /// as at the admission's cap. So the validator takes an admission
-    /// under `enforce` through it, over whatever catalog it is handed.
-    /// One with a line on a binding of the plan `epd` it refuses, by the
-    /// word of the frames: a frame with an item takes no step where it is
-    /// decided, and no hold would take it.
+    /// under `enforce` through it, over whatever catalog it is handed,
+    /// on a binding of the plan `epd` too: an encode request's frame
+    /// takes the pair's step where it is decided.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
             .holding_requests()

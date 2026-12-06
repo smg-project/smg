@@ -182,7 +182,7 @@ To see the spec your own flags build, run the gateway with `--print-policy-spec`
 
 ## Limits
 
-- An [admission](admission.md) holds an encode request in a gateway that runs with no controller, and in a program that links the crate.
-  The standalone service does not yet: it refuses `enforce` on an `epd` binding with a pressure line.
+- An [admission](admission.md) holds an encode request in a gateway that runs with no controller, in a program that links the crate, and in the standalone service.
+  A gateway under a controller is not yet proved to hold one: no case of the gateway's own asks it.
 - A sessions rule places no encode item.
 - A canary on an `epd` binding is refused in a spec that [matches on a fact of the request](policy-spec.md#what-a-match-on-the-request-changes): its prompt size, tenant, priority or a header.

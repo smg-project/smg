@@ -19,9 +19,9 @@
 //! lists: [`decide_pair`] states each side's places by that side's own
 //! list and gives the request the same snapshot, and [`issue_pair`] files
 //! a lease a side under one id. A pair's frame is asked with its gateway's
-//! word of the admission step too. An encode request's is asked with that
-//! word less its ticket, since its road issues none: a limit of tokens
-//! charges the size the word states. A decode call behind a pair's held
+//! word of the admission step too, and so is an encode request's: the
+//! ticket the frame states, whether its gateway holds requests, and the
+//! size a limit of tokens charges. A decode call behind a pair's held
 //! prefill is decided over the same two lists, with the decode side's
 //! places alone ([`decide_decode`]), and its pick is issued under the
 //! pair's own lease ([`issue_decode`]).
@@ -1222,14 +1222,11 @@ fn decide_sides(
                                     .flatten();
                                 let items = EncodeItems { ring, ..items };
                                 let room = Some(&mut said);
-                                // What the frame's gateway says of the ask:
-                                // the size of its body, which a limit of
-                                // tokens charges here. The word bears no
-                                // ticket: this road issues none.
-                                let asker = Asker {
-                                    ticket: None,
-                                    ..taken.asker()
-                                };
+                                // What the frame's gateway says of the
+                                // admission step, as a pair's frame says
+                                // it: an encode request an admission
+                                // holds is answered by it.
+                                let asker = taken.asker();
                                 let asker = Some(&asker);
                                 front
                                     .decide_encode_without_lease(

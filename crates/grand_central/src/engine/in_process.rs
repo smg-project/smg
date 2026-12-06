@@ -2125,9 +2125,8 @@ impl Loaded<'_, '_> {
     /// whose admissions keeps a booking, and answers for a band one of
     /// them may hold. Every other request goes on, and so does one that
     /// hands an encode request's three lists: its own entry asks it of
-    /// its admission. A host whose asks state who asks is one whose
-    /// requests are frames, and it takes no spec that would hold such a
-    /// request there.
+    /// its admission, and takes the pair's step for it beside the asker's
+    /// word ([`Loaded::decide_encode_without_lease`]).
     ///
     /// Out of line and cold: a pair under a document that keeps no
     /// booking pays one test of the document's byte for it.
