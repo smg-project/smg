@@ -30,6 +30,9 @@ pub(super) struct Window {
     /// been forwarded again from there); a `GONE` suffix means nobody holds it any more. Split
     /// points decrease along the records: a run never grows after a split.
     pub(super) forwards: u32,
+    /// Shared external-tier cutoff (`0..=len`): the shared external lane holds `[0, external)`
+    /// of this run.
+    pub(super) external: u32,
 }
 
 pub(super) struct Run {
@@ -50,6 +53,9 @@ pub(super) struct Run {
     /// arena. A worker is either in the coverage bitset (whole run) or here, never both.
     pub(super) partials: AtomicU32,
     pub(super) forwards: AtomicU32,
+    /// Shared external-tier cutoff (`0..=len`): the shared external lane holds `[0, external)`
+    /// of this run.
+    pub(super) external: AtomicU32,
     /// Lock-free child inserts in progress on this run; a writer that replaces the child table
     /// or hands it to a suffix waits for this to drain inside its version step.
     pub(super) inflight: AtomicU32,
@@ -69,6 +75,7 @@ impl Run {
             children: AtomicU32::new(NONE),
             partials: AtomicU32::new(NONE),
             forwards: AtomicU32::new(NONE),
+            external: AtomicU32::new(0),
             inflight: AtomicU32::new(0),
             meta: Mutex::new(RunMeta::default()),
         }
@@ -100,6 +107,10 @@ impl Run {
                 std::hint::spin_loop();
                 continue;
             }
+            // Read `external` before `len` (both Acquire): an in-place append publishes `len`
+            // before `external` (both Release), so observing a raised `external` guarantees `len`
+            // and the appended hashes are already visible.
+            let external = self.external.load(Ordering::Acquire);
             let window = Window {
                 block: self.block.load(Ordering::Relaxed),
                 base: self.base.load(Ordering::Relaxed),
@@ -108,6 +119,7 @@ impl Run {
                 children: self.children.load(Ordering::Relaxed),
                 partials: self.partials.load(Ordering::Relaxed),
                 forwards: self.forwards.load(Ordering::Relaxed),
+                external,
             };
             fence(Ordering::Acquire);
             if self.version.load(Ordering::Relaxed) == before {
@@ -159,6 +171,7 @@ impl Run {
         self.children.store(window.children, Ordering::Relaxed);
         self.partials.store(window.partials, Ordering::Relaxed);
         self.forwards.store(window.forwards, Ordering::Relaxed);
+        self.external.store(window.external, Ordering::Relaxed);
         self.end_update();
     }
 }
@@ -323,7 +336,11 @@ impl RunSlab {
         if let Some(id) = self.free.pop() {
             let run = self.run(id);
             let mut meta = run.meta.lock();
-            debug_assert!(meta.dead && coverage_is_empty(self.coverage(id), self.words));
+            debug_assert!(
+                meta.dead
+                    && coverage_is_empty(self.coverage(id), self.words)
+                    && run.external.load(Ordering::Relaxed) == 0
+            );
             meta.dead = false;
             run.reincarnate(start, parent, window);
             return Some(id);
@@ -344,6 +361,7 @@ impl RunSlab {
         run.children.store(window.children, Ordering::Relaxed);
         run.partials.store(window.partials, Ordering::Relaxed);
         run.forwards.store(window.forwards, Ordering::Relaxed);
+        run.external.store(window.external, Ordering::Relaxed);
         Some(id)
     }
 
@@ -421,3 +439,9 @@ pub(super) fn workers(coverage: Coverage<'_>) -> Vec<u32> {
         })
         .collect()
 }
+
+const _: () = assert!(size_of::<Run>() == 56);
+
+#[cfg(test)]
+#[path = "../../tests/unit/chain_index/slab/tests.rs"]
+mod tests;
