@@ -305,11 +305,8 @@ fn a_pair_under_a_spec_that_binds_no_pair_is_declined_whatever_it_names() {
 /// number left for decides it all the same.
 #[test]
 fn a_single_request_names_a_profile_whose_name_has_no_number() {
-    use crate::names::tests::SPENT;
-
-    SPENT.with(|spent| spent.set(true));
-    let engine = engine(r#"{ "profile": "first", "override": "allowed" }"#);
-    SPENT.with(|spent| spent.set(false));
+    let allowed = spec(r#"{ "profile": "first", "override": "allowed" }"#);
+    let engine = hosted(naming(&allowed).with_no_number());
     let members = PublishedList::new(pool(4));
     let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     let placed = engine.place_overriding(&request, b"turns");
