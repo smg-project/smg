@@ -3031,6 +3031,12 @@ impl AskedPair<'_> {
     pub(crate) fn refused(&self) -> bool {
         self.0.refused()
     }
+
+    /// Whether the controller answered `ShedReason::NoEndpoints` rather than a
+    /// policy refusal or capacity hold.
+    pub(crate) fn is_no_endpoints_shed(&self) -> bool {
+        self.0.is_no_endpoints_shed()
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3480,6 +3486,10 @@ fn with_pair_request<'e, R>(
         }
         Some(encode) => {
             let encode: EncodeAsk<'_> = encode.into();
+            let encode_workers = encode.generation.lent(RoutingPool::GrpcEncode);
+            let mut encoders_tried = TriedIds::new();
+            tried_ids(encode_workers.workers, inputs.tried, &mut encoders_tried);
+            tried.append(&mut encoders_tried);
             // An encode request is decided in the encode phase too. Its
             // items are lent this ring, which the encode side's profile may
             // walk where neither side of the pair does.
@@ -3489,7 +3499,7 @@ fn with_pair_request<'e, R>(
             // the engine's own maker says so.
             let lists = EncodeLists::of(
                 lists,
-                encode.generation.lent(RoutingPool::GrpcEncode),
+                encode_workers,
                 &encode.columns.facts,
                 &encode.columns.prefill_classes,
             );

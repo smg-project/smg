@@ -1384,4 +1384,61 @@ mod prepared_input_plan {
             "a messages request stays planned"
         );
     }
+
+    #[test]
+    fn prepared_input_job_local_lays_media_items_and_checks_prefill_capabilities() {
+        use prost::Message as _;
+        use smg_grpc_client::sglang_managed::proto;
+
+        let image_and_video = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.test/a.png", "detail": "high"}},
+                {"type": "video_url", "video_url": {"url": "https://example.test/v.mp4", "detail": "low"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+
+        // P without `local_encode_fallback` is refused.
+        let no_local_p = selection(ready_workers(|role| {
+            worker_with_contract(role, RuntimeType::Sglang, |_| {})
+        }));
+        assert_eq!(
+            image_and_video
+                .clone()
+                .job_local(&mut base_gen_request(), &no_local_p)
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        // P with `local_encode_fallback` succeeds with empty encoder RPC parts and populates PrefillStart.
+        let with_local_p = selection(ready_workers(|role| {
+            worker_with_contract(role, RuntimeType::Sglang, |cap| {
+                if role == "prefill" {
+                    cap.local_encode_fallback = true;
+                }
+            })
+        }));
+        let mut req = base_gen_request();
+        let job = image_and_video
+            .job_local(&mut req, &with_local_p)
+            .expect("local fallback job builds");
+        assert!(job.is_local());
+        assert!(job.parts.is_empty());
+        let control = proto::PrefillStart::decode(req.prepared_control.as_slice())
+            .expect("PrefillStart decodes");
+        assert!(control.local_encode);
+        assert!(control.encoder_receive_endpoint.is_empty());
+        assert!(control.encoder_receive_endpoints.is_empty());
+        assert_eq!(control.image_count, 1);
+        assert_eq!(control.video_count, 1);
+        assert_eq!(control.local_media_items.len(), 2);
+        assert_eq!(control.local_media_items[0].modality, "image");
+        assert_eq!(control.local_media_items[0].detail.as_deref(), Some("high"));
+        assert_eq!(control.local_media_items[1].modality, "video");
+        assert_eq!(control.local_media_items[1].detail.as_deref(), Some("low"));
+    }
 }

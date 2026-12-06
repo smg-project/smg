@@ -47,9 +47,11 @@ use smg_grand_central::{
     store::{MemoryStore, Registrant},
     worker_host::{self, Members, Objects},
 };
+use smg_worker::model_card::ModelCard;
 use tokio::sync::oneshot;
 
 use super::{
+    super::worker_selection::{LocalEncodeFallbackDemand, WorkerSelectionStage},
     tests::{dispatch_ctx, ec_registry, grpc_wire, prepared_ctx_of, retained_plan},
     *,
 };
@@ -70,7 +72,10 @@ use crate::{
             },
             snapshot::test_support::grpc_worker,
         },
-        grpc::{backend_client::get_backend_client, context::LoadGuards},
+        grpc::{
+            backend_client::{get_backend_client, BasicWorkerBuilder},
+            context::LoadGuards,
+        },
     },
     server::http_client_builder,
 };
@@ -493,11 +498,12 @@ async fn select_held(
 
 /// [`select_held`] of a request the stage reads `inputs` of: its headers,
 /// and its prompt's token ids where a case states a size.
-async fn select_held_of(
+async fn select_held_with(
     stage: &WorkerSelectionStage,
     inputs: PlacementInputs<'_>,
     items: &[Vec<u8>],
     demand: EpdDemands,
+    local_fallback: LocalEncodeFallbackDemand,
 ) -> Result<(Selected, Held), StatusCode> {
     let pictured = || {
         let mut stated = EncodeStated::default();
@@ -506,8 +512,15 @@ async fn select_held_of(
         }
         stated
     };
-    let admitted =
-        stage.admit_encode_prefill_decode_workers(MODEL, inputs, None, items, demand, pictured);
+    let admitted = stage.admit_encode_prefill_decode_workers_with_fallback(
+        MODEL,
+        inputs,
+        None,
+        items,
+        demand,
+        local_fallback,
+        pictured,
+    );
     let mut admitted = std::pin::pin!(admitted);
     // The stage counts where it selects, behind its wait: each poll runs
     // under the case's own recorder.
@@ -542,6 +555,22 @@ async fn select_held_of(
         polls,
     };
     Ok((selected, held))
+}
+
+async fn select_held_of(
+    stage: &WorkerSelectionStage,
+    inputs: PlacementInputs<'_>,
+    items: &[Vec<u8>],
+    demand: EpdDemands,
+) -> Result<(Selected, Held), StatusCode> {
+    select_held_with(
+        stage,
+        inputs,
+        items,
+        demand,
+        LocalEncodeFallbackDemand::Disabled,
+    )
+    .await
 }
 
 /// Asks until the controller's answer places a request ([`select_one`]),
@@ -2691,4 +2720,101 @@ async fn a_single_request_under_a_controller_is_taken_by_the_binding_its_band_na
 async fn a_pair_under_a_controller_is_taken_by_the_binding_its_band_names() {
     let mode = WorkerSelectionMode::PrefillDecode;
     Box::pin(a_request_is_taken_by_the_binding_its_band_names(mode)).await;
+}
+
+/// Under a controller that holds no healthy encoder while the gateway still sees one locally,
+/// `ask_encode` answers `NoEndpoints`; `admit_encode_prefill_decode_workers_with_fallback`
+/// retries with `ask_pd_pair` and selects the `local_encode_fallback` PD pair via controller
+/// placement, then restores external E placement once the controller sees E again.
+#[tokio::test]
+async fn prepared_epd_controller_no_endpoints_shed_falls_back_to_pd_pair_and_recovers() {
+    let build_prepared = |port: u16, role: WorkerType, local_fallback: bool| -> Arc<dyn Worker> {
+        let mut cap = super::super::encode::test_capability(role, 1);
+        cap.local_encode_fallback = local_fallback;
+        let mut builder = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .model(ModelCard::new(MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
+            .label("sglang_prepared_key", "ctrl-pd-contract");
+        if role == WorkerType::Encode || local_fallback {
+            builder = builder
+                .label("mm_processor", "smg")
+                .label("mm_media_ref_schemes", "http,https,data");
+        }
+        Arc::new(builder.build())
+    };
+    let e = build_prepared(8980, WorkerType::Encode, false);
+    let p = build_prepared(8981, WorkerType::Prefill, true);
+    let d = build_prepared(8982, WorkerType::Decode, false);
+
+    let served = served().await;
+    served.tell(p.as_ref());
+    served.tell(d.as_ref());
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    // Keep E only at the gateway so controller_encode_fallback_mode calls `ask_encode`,
+    // forcing the controller to answer `NoEndpoints` -> fallback `ask_pd_pair`.
+    hold_here(&app, Arc::clone(&e));
+    following(&app, 3).await;
+
+    let demand = EpdDemands {
+        wire: None,
+        encode: MediaDemands {
+            vision: true,
+            media_refs: true,
+            ..MediaDemands::NONE
+        },
+        decode_vision: false,
+        image_fanout: true,
+        partition: CachePartitionDemand::default(),
+    };
+    let fallback_demand = LocalEncodeFallbackDemand::Enabled;
+
+    let (selected, held) = select_held_with(
+        &stage,
+        PlacementInputs::default(),
+        &[vec![7]],
+        demand,
+        fallback_demand,
+    )
+    .await
+    .expect("NoEndpoints on ask_encode falls back to controller ask_pd_pair");
+    assert_eq!(selected.placed, (1, 0), "controller placed fallback pair");
+    assert!(selected.encoder.is_empty(), "local encode uses no E");
+    assert_eq!(
+        selected.pair,
+        (p.url().to_owned(), d.url().to_owned()),
+        "controller selected P(fallback)+D pair"
+    );
+    drop(held);
+
+    // Tell E to the controller and wait for controller ask_encode to place E+P+D again.
+    served.tell(e.as_ref());
+    let recovered = tokio::time::timeout(WITHIN, async {
+        loop {
+            if let Ok((sel, h)) = select_held_with(
+                &stage,
+                PlacementInputs::default(),
+                &[vec![7]],
+                demand,
+                fallback_demand,
+            )
+            .await
+            {
+                if sel.placed.0 > 0 && !sel.encoder.is_empty() {
+                    drop(h);
+                    break sel;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("controller restores external E placement after E reconnects");
+    assert_eq!(recovered.encoder, e.url());
+    assert_eq!(recovered.pair, (p.url().to_owned(), d.url().to_owned()));
+
+    served.stopped().await;
 }

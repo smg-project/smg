@@ -633,6 +633,7 @@ pub(crate) fn resolve_mm_processing_for(
                 // workers consume the identity and need no media processor.
                 let epd = pool_has_encode_worker(workers.iter());
                 let prepared_input_encode = pool_accepts_prepared_input_detail(&workers);
+                let local_fallback_pd = !epd && pool_has_local_encode_fallback(&workers);
                 let push_encode = epd
                     && workers
                         .iter()
@@ -648,6 +649,7 @@ pub(crate) fn resolve_mm_processing_for(
                         });
                 let sets_detail = placeholders.resizes_source_images() && plan_sets_detail(plan);
                 let fleet_uniform = push_encode
+                    || local_fallback_pd
                     || (!workers.is_empty()
                         && !epd
                         && workers
@@ -731,11 +733,30 @@ pub(crate) fn resolve_mm_processing_for(
 /// this is the backstop for a pool that changed after the fleet verdict of
 /// preparation, since a worker without the capability would serve the media
 /// unsized.
+#[cfg(test)]
 pub(crate) fn ensure_selection_supports_media_refs(
     workers: &WorkerSelection,
     plan: &MediaPlan,
     pin: PipelinePin,
     refs_stripped_decode: bool,
+) -> Result<(), MmRefsError> {
+    ensure_selection_supports_media_refs_with_fallback(
+        workers,
+        plan,
+        pin,
+        refs_stripped_decode,
+        false,
+    )
+}
+
+/// Verify that `workers` satisfy the forwarded media-reference constraints,
+/// checking only `prefill` when `local_encode_fallback` runs P-local encoding.
+pub(crate) fn ensure_selection_supports_media_refs_with_fallback(
+    workers: &WorkerSelection,
+    plan: &MediaPlan,
+    pin: PipelinePin,
+    refs_stripped_decode: bool,
+    local_encode_fallback: bool,
 ) -> Result<(), MmRefsError> {
     let needs_pipeline = pin == PipelinePin::Only;
     let workers: Vec<&dyn Worker> = match workers {
@@ -747,6 +768,9 @@ pub(crate) fn ensure_selection_supports_media_refs(
             .iter()
             .map(|assignment| assignment.worker.as_ref())
             .collect(),
+        WorkerSelection::Disaggregated { prefill, .. } if local_encode_fallback => {
+            vec![prefill.as_ref()]
+        }
         WorkerSelection::Disaggregated {
             prefill, decode, ..
         } => {
@@ -982,12 +1006,31 @@ fn plan_sets_detail(plan: &MediaPlan) -> bool {
     })
 }
 
+/// Whether `workers` has no encode worker (e.g. deregistered during outage) but
+/// includes a Managed Prefill worker with `local_encode_fallback` and a Managed
+/// Decode worker to accept prepared local-encode handoffs.
+fn pool_has_local_encode_fallback(workers: &[Arc<dyn Worker>]) -> bool {
+    let has_fallback_p = workers.iter().any(|worker| {
+        *worker.worker_type() == WorkerType::Prefill
+            && PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
+                == Some(EncodeHandoff::PreparedInput)
+            && worker
+                .prepared_input()
+                .is_some_and(|cap| cap.local_encode_fallback)
+            && worker_accepts_media_refs(worker.as_ref())
+    });
+    let has_prepared_d = workers.iter().any(|worker| {
+        *worker.worker_type() == WorkerType::Decode && worker.prepared_input().is_some()
+    });
+    has_fallback_p && has_prepared_d
+}
+
 /// Whether `workers` is an encode pool whose encoders use `PreparedInput`
-/// (`EncodeRequest.item_options`), which forwards per-item `detail` on both
-/// images and videos.
+/// (`EncodeRequest.item_options`), or a `local_encode_fallback` Managed PD pool,
+/// both of which forward per-item `detail` on images and videos.
 fn pool_accepts_prepared_input_detail(workers: &[Arc<dyn Worker>]) -> bool {
-    pool_has_encode_worker(workers.iter())
-        && workers
+    if pool_has_encode_worker(workers.iter()) {
+        workers
             .iter()
             .filter(|worker| *worker.worker_type() == WorkerType::Encode)
             .all(|worker| {
@@ -995,6 +1038,9 @@ fn pool_accepts_prepared_input_detail(workers: &[Arc<dyn Worker>]) -> bool {
                     == Some(EncodeHandoff::PreparedInput)
                     && worker_accepts_media_refs(worker.as_ref())
             })
+    } else {
+        pool_has_local_encode_fallback(workers)
+    }
 }
 
 /// Whether a part of `plan` carries a per-item hint, which only a worker that

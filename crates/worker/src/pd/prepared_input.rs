@@ -82,6 +82,8 @@ pub struct PreparedInputCapability {
     pub tp_size: u32,
     /// Whether the worker reported itself ready.
     pub ready: bool,
+    /// Whether a prefill worker can run local vision encoding when encoders are unavailable.
+    pub local_encode_fallback: bool,
 }
 
 impl PreparedInputCapability {
@@ -99,6 +101,19 @@ impl PreparedInputCapability {
         Self::parse(labels.get(CAPABILITY_LABEL)?)
     }
 
+    /// Equality of model/processor/layout/dtype/topology across roles.
+    fn contracts_align(&self, other: &Self) -> bool {
+        self.version == VERSION
+            && other.version == VERSION
+            && is_valid_topology(self.tp_size, &self.topology_contract)
+            && is_valid_topology(other.tp_size, &other.topology_contract)
+            && self.model_revision == other.model_revision
+            && self.processor_contract == other.processor_contract
+            && self.layout_contract == LAYOUT
+            && other.layout_contract == LAYOUT
+            && self.embedding_dtype == other.embedding_dtype
+    }
+
     /// Whether this capability, an encoder's, and that of a `worker` on the
     /// side `expected_worker_role` (`prefill` or `decode`) agree: the
     /// version and the layout this crate pairs, a known topology and the
@@ -106,18 +121,20 @@ impl PreparedInputCapability {
     /// and one embedding type, and one embedding backend unless the worker
     /// is a decode.
     pub fn serves(&self, worker: &Self, expected_worker_role: &str) -> bool {
-        self.version == VERSION
-            && worker.version == VERSION
-            && is_valid_topology(self.tp_size, &self.topology_contract)
-            && is_valid_topology(worker.tp_size, &worker.topology_contract)
-            && self.role == "encoder"
+        self.role == "encoder"
             && worker.role == expected_worker_role
-            && self.model_revision == worker.model_revision
-            && self.processor_contract == worker.processor_contract
-            && self.layout_contract == LAYOUT
-            && worker.layout_contract == LAYOUT
-            && self.embedding_dtype == worker.embedding_dtype
+            && self.contracts_align(worker)
             && (worker.role == "decode" || self.embedding_backend == worker.embedding_backend)
+    }
+
+    /// Whether this prefill capability supports local vision encoding fallback
+    /// while remaining layout- and KV-compatible with `decode`.
+    pub fn supports_local_encode(&self, decode: &Self) -> bool {
+        self.role == "prefill"
+            && self.local_encode_fallback
+            && decode.role == "decode"
+            && self.contracts_align(decode)
+            && self.kv_backend == decode.kv_backend
     }
 }
 
@@ -181,6 +198,36 @@ pub fn pipeline_ready(
             decodes.iter().any(|d| {
                 pipeline_fits(*e, *p, *d) && p.pd_pairing().mismatch(d.pd_pairing(), mode).is_none()
             })
+        })
+    })
+}
+
+/// Whether `prefill` and `decode` form a compatible Managed P-local encode
+/// fallback pair (Managed P advertising `local_encode_fallback` and agreeing
+/// with Managed D on runtime, contract, and `kv_backend`).
+#[cfg(feature = "runtime")]
+pub fn local_encode_compatible(prefill: &dyn Worker, decode: &dyn Worker) -> bool {
+    let (Some(p), Some(d)) = (prefill.prepared_input(), decode.prepared_input()) else {
+        return false;
+    };
+    *prefill.worker_type() == WorkerType::Prefill
+        && *decode.worker_type() == WorkerType::Decode
+        && prefill.metadata().spec.runtime_type == decode.metadata().spec.runtime_type
+        && p.supports_local_encode(d)
+}
+
+/// Whether `prefills` and `decodes` hold a compatible local-encode fallback
+/// pair under [`local_encode_compatible`] and PD pairing `mode`.
+#[cfg(feature = "runtime")]
+pub fn local_encode_pipeline_ready(
+    prefills: &[&dyn Worker],
+    decodes: &[&dyn Worker],
+    mode: PdPairingMode,
+) -> bool {
+    prefills.iter().any(|p| {
+        decodes.iter().any(|d| {
+            local_encode_compatible(*p, *d)
+                && p.pd_pairing().mismatch(d.pd_pairing(), mode).is_none()
         })
     })
 }
@@ -359,6 +406,7 @@ mod tests {
                 "receive_endpoint": capability.receive_endpoint,
                 "tp_size": capability.tp_size,
                 "ready": capability.ready,
+                "local_encode_fallback": capability.local_encode_fallback,
             })
             .to_string()
         }
@@ -491,6 +539,73 @@ mod tests {
             assert!(!pipeline_ready(
                 &[e],
                 &[p],
+                &[other_key.as_ref()],
+                PdPairingMode::Off
+            ));
+        }
+
+        #[test]
+        fn local_encode_fallback_pairs_only_with_capable_prefill_and_matching_decode() {
+            let p_fallback_cap = PreparedInputCapability {
+                local_encode_fallback: true,
+                ..capability("prefill")
+            };
+            let [encoder, prefill_plain, decode] = fleet();
+            let prefill_fallback = worker("grpc://p:9", WorkerType::Prefill, Some(&p_fallback_cap));
+
+            // Normal E+P+D still pairs when P advertises local_encode_fallback.
+            assert!(compatible(encoder.as_ref(), prefill_fallback.as_ref()));
+            assert!(pipeline_fits(
+                encoder.as_ref(),
+                prefill_fallback.as_ref(),
+                decode.as_ref()
+            ));
+
+            // Plain P without local_encode_fallback cannot locally encode.
+            assert!(!local_encode_compatible(
+                prefill_plain.as_ref(),
+                decode.as_ref()
+            ));
+            assert!(!local_encode_pipeline_ready(
+                &[prefill_plain.as_ref()],
+                &[decode.as_ref()],
+                PdPairingMode::Lenient
+            ));
+
+            // Fallback P pairs with compatible D.
+            assert!(local_encode_compatible(
+                prefill_fallback.as_ref(),
+                decode.as_ref()
+            ));
+            assert!(local_encode_pipeline_ready(
+                &[prefill_fallback.as_ref()],
+                &[decode.as_ref()],
+                PdPairingMode::Lenient
+            ));
+
+            // KV backend or pairing key mismatch rejects the fallback pair.
+            let other_backend = worker(
+                "grpc://d:9",
+                WorkerType::Decode,
+                Some(&PreparedInputCapability {
+                    kv_backend: "nixl".into(),
+                    ..capability("decode")
+                }),
+            );
+            assert!(!local_encode_compatible(
+                prefill_fallback.as_ref(),
+                other_backend.as_ref()
+            ));
+            let other_key: Arc<dyn Worker> = Arc::new(
+                builder("grpc://d:10")
+                    .worker_type(WorkerType::Decode)
+                    .runtime_type(RuntimeType::Sglang)
+                    .label(PAIRING_KEY_LABEL, "key-other")
+                    .label(CAPABILITY_LABEL, label(&capability("decode")))
+                    .build(),
+            );
+            assert!(!local_encode_pipeline_ready(
+                &[prefill_fallback.as_ref()],
                 &[other_key.as_ref()],
                 PdPairingMode::Off
             ));

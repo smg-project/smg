@@ -2163,3 +2163,106 @@ fn url_scheme_and_data_url_size() {
     );
     assert_eq!(data_url_payload_bytes("DATA:text/plain,hello"), Some(5));
 }
+
+/// Managed EPD (`PreparedInput`) pools keep forwarding per-item `detail` via
+/// `ImageOption.detail` both with external E present and when E is absent while
+/// Managed P advertises `local_encode_fallback`.
+#[test]
+fn prepared_epd_and_local_fallback_forward_detail_even_after_encode_removed() {
+    let make_prepared = |port: u16, role: WorkerType, fallback: bool| {
+        let cap_role = match role {
+            WorkerType::Encode => "encoder",
+            WorkerType::Prefill => "prefill",
+            WorkerType::Decode => "decode",
+            WorkerType::Regular => "regular",
+        };
+        let cap = serde_json::json!({
+            "version": 1,
+            "role": cap_role,
+            "model_revision": "rev",
+            "processor_contract": "proc",
+            "layout_contract": "sglang_native_manifest_v1",
+            "embedding_dtype": "bfloat16",
+            "kv_backend": "mooncake",
+            "embedding_backend": "mooncake",
+            "topology_contract": "single-host-tp1",
+            "bootstrap_host": if role == WorkerType::Encode { "" } else { "127.0.0.1" },
+            "bootstrap_port": if role == WorkerType::Encode { 0 } else { 8998 },
+            "receive_endpoint": if role == WorkerType::Encode { "http://127.0.0.1:9000" } else { "" },
+            "tp_size": 1,
+            "ready": true,
+            "local_encode_fallback": fallback,
+        });
+        let mut b = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .model(ModelCard::new(MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .label("sglang_prepared", cap.to_string())
+            .label("sglang_prepared_key", "contract");
+        if role == WorkerType::Encode || fallback {
+            b = b
+                .label(MM_PROCESSOR_LABEL, GATEWAY_PIPELINE_PROCESSOR)
+                .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data");
+        }
+        Arc::new(b.build()) as Arc<dyn Worker>
+    };
+
+    let enc = make_prepared(9950, WorkerType::Encode, false);
+    let pre_fb = make_prepared(9951, WorkerType::Prefill, true);
+    let dec = make_prepared(9953, WorkerType::Decode, false);
+    let mut resizing = image_and_video_placeholders();
+    resizing.set_resizes_source_images(true);
+    let img_high = plan(vec![MediaContentPart::ImageUrl {
+        url: "https://a/detail.png".to_string().into(),
+        detail: Some(ImageDetail::High),
+        uuid: None,
+        max_long_side_pixel: None,
+    }]);
+
+    // Both Worker and Auto forward detail with [E, P_fb, D] and with [P_fb, D] (after E deregistered).
+    for mode in [MmProcessingMode::Worker, MmProcessingMode::Auto] {
+        let comp = components(mode);
+        let full_epd = registry_with(vec![
+            Arc::clone(&enc),
+            Arc::clone(&pre_fb),
+            Arc::clone(&dec),
+        ]);
+        assert_eq!(
+            resolve_mm_processing(&comp, &full_epd, MODEL, &img_high, &resizing),
+            Ok(MmProcessing::Worker)
+        );
+        let pd_fallback_only = registry_with(vec![Arc::clone(&pre_fb), Arc::clone(&dec)]);
+        assert_eq!(
+            resolve_mm_processing(&comp, &pd_fallback_only, MODEL, &img_high, &resizing),
+            Ok(MmProcessing::Worker)
+        );
+    }
+
+    // Selection post-check exempts `decode` when `local_encode_fallback = true`.
+    let fb_sel = WorkerSelection::Disaggregated {
+        encode_assignments: None,
+        prefill: Arc::clone(&pre_fb),
+        decode: Arc::clone(&dec).into(),
+        runtime_type: RuntimeType::Sglang,
+    };
+    ensure_selection_supports_media_refs_with_fallback(
+        &fb_sel,
+        &img_high,
+        PipelinePin::Any,
+        false,
+        true,
+    )
+    .expect("local_encode_fallback P handles media refs without D");
+    assert_eq!(
+        ensure_selection_supports_media_refs_with_fallback(
+            &fb_sel,
+            &img_high,
+            PipelinePin::Any,
+            false,
+            false,
+        ),
+        Err(MmRefsError::WorkerNotCapable)
+    );
+}

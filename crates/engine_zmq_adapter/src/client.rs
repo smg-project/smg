@@ -436,15 +436,19 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// External encoder assignment for a managed Prefill request.
+/// External encoder assignment or local-encode marker for a managed Prefill request.
 ///
-/// `encoder_urls` holds the ordered receive endpoints indexed by `image_counts`
-/// and `video_counts`, matching SGLang's `encoder_urls` + `num_items_assigned`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// When `local_encode` is false, `encoder_urls` holds the ordered receive
+/// endpoints indexed by `image_counts` and `video_counts`, matching SGLang's
+/// `encoder_urls` + `num_items_assigned`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManagedExternalEncode {
     pub encoder_urls: Vec<String>,
     pub image_counts: Vec<u32>,
     pub video_counts: Vec<u32>,
+    /// True when the Managed Prefill worker executes local vision encoding
+    /// fallback instead of waiting for external Encode deliveries.
+    pub local_encode: bool,
 }
 
 impl ManagedExternalEncode {
@@ -454,12 +458,23 @@ impl ManagedExternalEncode {
             encoder_urls: vec![endpoint.into()],
             image_counts: if images > 0 { vec![images] } else { Vec::new() },
             video_counts: if videos > 0 { vec![videos] } else { Vec::new() },
+            local_encode: false,
         }
     }
 
-    /// Return whether at least one image or video item is assigned to external encoders.
+    /// Prefill-local vision encoding fallback (no remote encoder wait).
+    pub fn local() -> Self {
+        Self {
+            local_encode: true,
+            ..Self::default()
+        }
+    }
+
+    /// True if this control represents multimodal work (external or local encode).
     pub fn has_media(&self) -> bool {
-        self.image_counts.iter().any(|&n| n > 0) || self.video_counts.iter().any(|&n| n > 0)
+        self.local_encode
+            || self.image_counts.iter().any(|&n| n > 0)
+            || self.video_counts.iter().any(|&n| n > 0)
     }
 }
 
@@ -569,27 +584,40 @@ impl ZmqEngineClient {
                         "managed P requires the rendered prompt",
                     ));
                 }
-                if ext.encoder_urls.is_empty()
-                    || ext.encoder_urls.iter().any(String::is_empty)
-                    || (!ext.image_counts.is_empty()
-                        && ext.image_counts.len() != ext.encoder_urls.len())
-                    || (!ext.video_counts.is_empty()
-                        && ext.video_counts.len() != ext.encoder_urls.len())
-                {
-                    return Err(tonic::Status::invalid_argument(
-                        "invalid managed external encode plan",
-                    ));
+                if ext.local_encode {
+                    if !ext.encoder_urls.is_empty()
+                        || !ext.image_counts.is_empty()
+                        || !ext.video_counts.is_empty()
+                        || native.mm_inputs.is_none()
+                    {
+                        return Err(tonic::Status::invalid_argument(
+                            "invalid managed local encode plan",
+                        ));
+                    }
+                    native.need_wait_for_mm_inputs = Some(false);
+                } else {
+                    if ext.encoder_urls.is_empty()
+                        || ext.encoder_urls.iter().any(String::is_empty)
+                        || (!ext.image_counts.is_empty()
+                            && ext.image_counts.len() != ext.encoder_urls.len())
+                        || (!ext.video_counts.is_empty()
+                            && ext.video_counts.len() != ext.encoder_urls.len())
+                    {
+                        return Err(tonic::Status::invalid_argument(
+                            "invalid managed external encode plan",
+                        ));
+                    }
+                    native.need_wait_for_mm_inputs = Some(true);
+                    let mut assigned = BTreeMap::new();
+                    if ext.image_counts.iter().any(|&n| n > 0) {
+                        assigned.insert(1, ext.image_counts.clone());
+                    }
+                    if ext.video_counts.iter().any(|&n| n > 0) {
+                        assigned.insert(2, ext.video_counts.clone());
+                    }
+                    native.num_items_assigned = Some(assigned);
+                    native.encoder_urls = Some(ext.encoder_urls.clone());
                 }
-                native.need_wait_for_mm_inputs = Some(true);
-                let mut assigned = BTreeMap::new();
-                if ext.image_counts.iter().any(|&n| n > 0) {
-                    assigned.insert(1, ext.image_counts.clone());
-                }
-                if ext.video_counts.iter().any(|&n| n > 0) {
-                    assigned.insert(2, ext.video_counts.clone());
-                }
-                native.num_items_assigned = Some(assigned);
-                native.encoder_urls = Some(ext.encoder_urls.clone());
             }
         }
         let mut envelope = vec![
@@ -603,6 +631,9 @@ impl ZmqEngineClient {
                 OpaqueValue::from(external.is_some_and(|ext| !ext.has_media())),
             ),
         ];
+        if external.is_some_and(|ext| ext.local_encode) {
+            envelope.push((OpaqueValue::from("local_encode"), OpaqueValue::from(true)));
+        }
         if let Some(manifest) = manifest {
             envelope.push((
                 OpaqueValue::from("manifest"),
@@ -2750,6 +2781,7 @@ mod tests {
             encoder_urls: vec!["http://enc0:30000".into(), "http://enc1:30000".into()],
             image_counts: vec![2, 2],
             video_counts: vec![1, 0],
+            ..Default::default()
         };
         let _stream_fanout = client
             .generate_sglang_managed(req, &fanout_binding, Some(&fanout_ext), None)
@@ -2766,6 +2798,80 @@ mod tests {
             wire.num_items_assigned,
             Some(BTreeMap::from([(1, vec![2, 2]), (2, vec![1, 0])]))
         );
+    }
+
+    #[tokio::test]
+    async fn sglang_managed_prefill_local_encode_keeps_mm_inputs_and_disables_remote_wait() {
+        use engine_zmq_client::{
+            codec::decode_msgpack,
+            protocol::{
+                handshake::ManagedSglangHandshake,
+                sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+            },
+        };
+        let mut ready = default_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "prefill".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+        });
+        let (client, mut engine, _stop) =
+            crate::test_support::connected_pair_declaring(RuntimeType::Sglang, ready).await;
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-local-rid".into(),
+            decode_rid: "decode-local-rid".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 11,
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        let mut req = managed_decode_request();
+        req.request_id = "prefill-local-rid".into();
+        req.tokenized.as_mut().unwrap().original_text = "image prompt".into();
+        req.mm_inputs = Some(Box::new(sglang_proto::MultimodalInputs {
+            modalities: vec!["image".into()],
+            pixel_values: Some(sglang_proto::TensorData {
+                data: vec![0; 16].into(),
+                shape: vec![1, 4],
+                dtype: "float32".into(),
+            }),
+            im_token_id: Some(151_655),
+            ..Default::default()
+        }));
+
+        let local_ext = ManagedExternalEncode::local();
+        let _stream = client
+            .generate_sglang_managed(req, &binding, Some(&local_ext), None)
+            .await
+            .unwrap();
+        let frame = engine.recv_request().await.unwrap();
+        assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        assert_eq!(wire.need_wait_for_mm_inputs, Some(false));
+        assert_eq!(wire.encoder_urls, None);
+        assert_eq!(wire.num_items_assigned, None);
+        assert!(wire.mm_inputs.is_some());
+        let custom = wire.sampling_params.custom_params.unwrap();
+        let Some(OpaqueValue::Map(fields)) = Some(custom) else {
+            panic!("expected custom map");
+        };
+        let env = fields
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("__smg_managed_epd_v1"))
+            .expect("managed envelope");
+        let OpaqueValue::Map(env_fields) = &env.1 else {
+            panic!("expected envelope map");
+        };
+        assert!(env_fields
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("local_encode") && *v == OpaqueValue::from(true)));
+        assert!(env_fields
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("text_only") && *v == OpaqueValue::from(false)));
     }
 
     #[tokio::test]

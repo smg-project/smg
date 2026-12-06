@@ -17,6 +17,8 @@ message Capabilities {
   string receive_endpoint = 12;
   uint32 tp_size = 13;
   bool ready = 14;
+  // Whether a prefill server can locally run vision encoding when encoders are unavailable.
+  bool local_encode_fallback = 15;
 }
 
 message Bootstrap {
@@ -73,6 +75,12 @@ message PreparedDecodeInput {
   uint32 video_token_id = 12;
 }
 
+message LocalMediaItem {
+  string url = 1;
+  string modality = 2;
+  optional string detail = 3;
+}
+
 message PrefillStart {
   uint32 version = 1;
   uint64 timeout_ms = 2;
@@ -83,4 +91,6 @@ message PrefillStart {
   repeated string encoder_receive_endpoints = 7;
   repeated uint32 encoder_image_counts = 8;
   repeated uint32 encoder_video_counts = 9;
+  bool local_encode = 10;
+  repeated LocalMediaItem local_media_items = 11;
 }

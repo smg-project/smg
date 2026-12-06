@@ -955,6 +955,11 @@ pub(crate) fn init_metrics() {
         "Requests routed to the least-loaded ready worker because every worker for the model \
          is vetoed and the ready ones are vetoed by the liveness tracker, by stage"
     );
+    describe_counter!(
+        "smg_epd_encode_fallback_total",
+        "SGLang Managed EPD multimodal requests handled via fallback when Encode workers are \
+         unavailable or fail at execution time, by model, stage, and reason"
+    );
     describe_gauge!(
         "smg_manual_policy_cache_entries",
         "Number of routing entries in manual policy cache. Under Grand Central: the keys its \
@@ -2525,6 +2530,17 @@ impl Metrics {
         counter!(
             "smg_worker_liveness_fallback_total",
             "stage" => stage
+        )
+        .increment(1);
+    }
+
+    /// Record an SGLang Managed EPD encode fallback event (`stage` = "selection" or "execution").
+    pub fn record_epd_encode_fallback(model_id: &str, stage: &'static str, reason: &'static str) {
+        counter!(
+            "smg_epd_encode_fallback_total",
+            "model" => intern_model_label(model_id),
+            "stage" => stage,
+            "reason" => reason
         )
         .increment(1);
     }

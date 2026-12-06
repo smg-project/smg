@@ -32,7 +32,7 @@ use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use smg_external_router::header_utils::insert_routed_worker_id;
 use smg_grand_central::tracking::Placed;
 use tool_parser::ParserFactory as ToolParserFactory;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use super::{
     common::{
@@ -344,6 +344,13 @@ enum RunOutcome {
 /// context reaches it in a box of its own.
 type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<RunOutcome, Response>> + Send + 'a>>;
 
+/// Per-attempt dispatch flags carried into [`RequestPipeline::run_attempt`].
+struct AttemptControl {
+    attempt: u32,
+    last_attempt: bool,
+    reselect: bool,
+}
+
 impl RequestPipeline {
     /// Build the pipeline for `endpoint` in the given disaggregation `mode`,
     /// mapping `mode` to the per-stage worker-selection, execution-plan, and
@@ -613,23 +620,29 @@ impl RequestPipeline {
         plan: &mut Option<ExecutionPlan>,
         spec: &mut Option<ResponseSpec>,
         stamp: &AttemptStamp,
-        attempt: u32,
-        last_attempt: bool,
+        control: AttemptControl,
     ) -> Result<Option<Response>, Response> {
+        let AttemptControl {
+            attempt,
+            last_attempt,
+            reselect,
+        } = control;
         dctx.attempt = attempt;
         let consumed = || {
             error!(function = "run_attempt", "Execution plan already consumed");
             error::internal_error("execution_plan_consumed", "Execution plan already consumed")
         };
         if attempt > 0 {
-            // Fresh worker selection per attempt; the retained plan is
-            // re-stamped (engine ids, sampling defaults, the forced tool
-            // call's shape, PD rooms) for the new workers. Buffered decode
-            // state from the failed attempt is reset.
-            self.stages
-                .worker_selection
-                .reselect(dctx, plan.as_ref().ok_or_else(consumed)?)
-                .await?;
+            if reselect {
+                // Fresh worker selection per attempt; the retained plan is
+                // re-stamped (engine ids, sampling defaults, the forced tool
+                // call's shape, PD rooms) for the new workers. Buffered decode
+                // state from the failed attempt is reset.
+                self.stages
+                    .worker_selection
+                    .reselect(dctx, plan.as_ref().ok_or_else(consumed)?)
+                    .await?;
+            }
             let workers = stage_output(dctx.workers.as_ref(), "run_attempt")?;
             dctx.clients = Some(
                 acquire_clients(
@@ -774,6 +787,13 @@ impl RequestPipeline {
             // Keep the original failure and metrics, without sleeping for a
             // retry that cannot safely replay an encoder's replica-bound
             // handoff (the selected runtime's encode handoff decides).
+            let retained_prepared_input = match dctx.encode_outputs.as_ref() {
+                Some(EncodeOutputs::PreparedInput(input)) => Some((**input).clone()),
+                _ => None,
+            };
+            let mut epd_stage1_retries_left: u8 =
+                u8::from(retained_prepared_input.is_some() && !dctx.local_encode_fallback);
+            let mut next_reselect = true;
             let encode_handoff = PdProtocol::encode_handoff(dctx.wire.runtime);
             let retry_config = retry_config.filter(|_| {
                 // Only this request's prepared operation is not replayable;
@@ -786,15 +806,22 @@ impl RequestPipeline {
             let mut spec = Some(spec);
             let mut attempt: u32 = 0;
             loop {
-                let last_attempt = attempt + 1 >= max_attempts;
+                let last_attempt = if retained_prepared_input.is_some() {
+                    dctx.local_encode_fallback
+                } else {
+                    attempt + 1 >= max_attempts
+                };
                 let mut failure = match self
                     .run_attempt(
                         &mut dctx,
                         &mut plan,
                         &mut spec,
                         &stamp,
-                        attempt,
-                        last_attempt,
+                        AttemptControl {
+                            attempt,
+                            last_attempt,
+                            reselect: next_reselect,
+                        },
                     )
                     .await
                 {
@@ -829,6 +856,108 @@ impl RequestPipeline {
                 // queued behind its own predecessor's bootstrap rooms.
                 dctx.load_guards = None;
                 dctx.pd_prefill_guard = None;
+
+                // Two-stage execution fallback for SGLang Managed EPD: if an
+                // assigned encoder failed in RPC dispatch before any client
+                // output was emitted and budget remains before the prepared
+                // deadline, try one other healthy compatible E and then fall
+                // back to a local_encode_fallback P within this single request.
+                if let Some(prepared_plan) = retained_prepared_input.as_ref() {
+                    if !dctx.local_encode_fallback
+                        && dctx.response.execution_result.is_none()
+                        && failure
+                            .extensions()
+                            .get::<request_execution::PreparedEncodeRetryable>()
+                            .is_some()
+                    {
+                        if Instant::now() >= prepared_plan.deadline() {
+                            self.record_error(metrics_endpoint, &dctx.model_id, &failure);
+                            return Err(failure);
+                        }
+                        if let Some(workers) = dctx.workers.as_ref() {
+                            if let Some(assignments) = workers.encode_assignments() {
+                                for assignment in assignments {
+                                    placement::note_tried(&mut dctx.tried, assignment.worker.url());
+                                }
+                            }
+                        }
+                        let retained_plan = plan.as_ref().ok_or_else(|| {
+                            error!(function = "run_inner", "Execution plan already consumed");
+                            error::internal_error(
+                                "execution_plan_consumed",
+                                "Execution plan already consumed",
+                            )
+                        })?;
+                        let mut reselected_stage1 = false;
+                        if epd_stage1_retries_left > 0 {
+                            epd_stage1_retries_left -= 1;
+                            if self
+                                .stages
+                                .worker_selection
+                                .reselect_epd_on_encode_failure(
+                                    &mut dctx,
+                                    retained_plan,
+                                    prepared_plan,
+                                    false,
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                reselected_stage1 = true;
+                                warn!(
+                                    model_id = %dctx.model_id,
+                                    "SGLang Managed EPD encode dispatch failed; retrying with another healthy encode worker"
+                                );
+                            }
+                        }
+                        if !reselected_stage1 {
+                            epd_stage1_retries_left = 0;
+                            if let Err(refusal) = self
+                                .stages
+                                .worker_selection
+                                .reselect_epd_on_encode_failure(
+                                    &mut dctx,
+                                    retained_plan,
+                                    prepared_plan,
+                                    true,
+                                )
+                                .await
+                            {
+                                self.record_error(metrics_endpoint, &dctx.model_id, &refusal);
+                                return Err(refusal);
+                            }
+                            Metrics::record_epd_encode_fallback(
+                                &dctx.model_id,
+                                "execution",
+                                "encode_rpc_failed",
+                            );
+                            warn!(
+                                model_id = %dctx.model_id,
+                                prefill = dctx
+                                    .workers
+                                    .as_ref()
+                                    .and_then(WorkerSelection::prefill_worker)
+                                    .map(|w| w.redacted_url())
+                                    .unwrap_or_default(),
+                                decode = dctx
+                                    .workers
+                                    .as_ref()
+                                    .and_then(WorkerSelection::decode_worker)
+                                    .map(|w| w.redacted_url())
+                                    .unwrap_or_default(),
+                                "SGLang Managed EPD execution fell back to Prefill local vision encoding after encode dispatch failure"
+                            );
+                        }
+                        dctx.encode_watch = None;
+                        dctx.encode_outputs = Some(EncodeOutputs::PreparedInput(Box::new(
+                            prepared_plan.clone(),
+                        )));
+                        next_reselect = false;
+                        attempt += 1;
+                        continue;
+                    }
+                }
+
                 // A stream that failed after its call was taken is the worker's
                 // failure too: charged here, where the request's ledger is.
                 dctx.ledger.charge_pending(&failure);
