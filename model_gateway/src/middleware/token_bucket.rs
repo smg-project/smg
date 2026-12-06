@@ -36,8 +36,8 @@ use super::fifo::Fifo;
 ///   cannot be lost, and new arrivals cannot barge past the queue
 /// - Sync token return for Drop handlers (via `return_tokens_sync`)
 ///
-/// Every waiter parks on its own `Notify` and is woken exactly when granted.
-/// With `refill_rate>0` only the front waiter additionally arms a timer for
+/// Every waiter parks on its own `Notify` and is woken once granted, with the
+/// bucket unlocked: its first step is to take the lock again. With `refill_rate>0` only the front waiter additionally arms a timer for
 /// the instant the refill covers its request; it cascades grants to the rest.
 /// There is deliberately no wake-all or periodic polling: with thousands of
 /// queued waiters those turn every token return into a thundering herd on the
@@ -74,6 +74,31 @@ struct TokenBucketInner {
 struct Waiter {
     tokens: f64,
     notify: Arc<Notify>,
+}
+
+/// The waiter a pass under the bucket lock granted last, or must wake,
+/// notified once the lock is released, so a wake does not lengthen the hold
+/// and the woken waiter does not meet the lock still held. `notify_one`
+/// keeps a permit: a wake that lands after the waiter looked again is not
+/// lost. The admission queue asks one token a waiter, so a returned token
+/// grants one waiter at most; a pass that grants more (a refill, a larger
+/// return) wakes the earlier ones under the lock, in grant order, as before.
+#[derive(Default)]
+struct Wakes(Option<Arc<Notify>>);
+
+impl Wakes {
+    fn push(&mut self, notify: Arc<Notify>) {
+        if let Some(earlier) = self.0.replace(notify) {
+            earlier.notify_one();
+        }
+    }
+
+    /// Called unlocked.
+    fn notify(self) {
+        if let Some(notify) = self.0 {
+            notify.notify_one();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -128,25 +153,28 @@ impl Drop for FifoWaiterGuard<'_> {
         if !self.armed {
             return;
         }
+        let mut wakes = Wakes::default();
         let mut inner = self.bucket.inner.lock();
         if inner.granted.remove(&self.id) {
             // Un-admission, not completion: the slot and the budget both
             // come back.
             inner.inflight = (inner.inflight - self.tokens).max(0.0);
             inner.tokens = (inner.tokens + self.tokens).min(self.bucket.capacity);
-            self.bucket.grant_waiters_locked(&mut inner);
+            self.bucket.grant_waiters_locked(&mut inner, &mut wakes);
             // A partial return shrinks the front's deficit without granting
             // it; re-arm its refill timer at the new, earlier instant.
-            self.bucket.wake_front_locked(&inner);
+            self.bucket.wake_front_locked(&inner, &mut wakes);
         } else if let Some(pos) = waiter_position(inner.waiters.places(), self.id) {
             // The place is emptied where it stands: the waiters behind it
             // do not move up for it.
             inner.waiters.leave_at(pos);
             // The removal may have made the next waiter affordable, or (with
             // refill) promoted a new front that must arm its refill timer.
-            self.bucket.grant_waiters_locked(&mut inner);
-            self.bucket.wake_front_locked(&inner);
+            self.bucket.grant_waiters_locked(&mut inner, &mut wakes);
+            self.bucket.wake_front_locked(&inner, &mut wakes);
         }
+        drop(inner);
+        wakes.notify();
     }
 }
 
@@ -197,8 +225,8 @@ impl TokenBucket {
 
     /// Hand tokens to FIFO waiters, oldest first. When grants promote a new
     /// front and the bucket refills over time, the new front is woken so it
-    /// can arm its refill timer.
-    fn grant_waiters_locked(&self, inner: &mut TokenBucketInner) {
+    /// can arm its refill timer. The grantees join `wakes`.
+    fn grant_waiters_locked(&self, inner: &mut TokenBucketInner, wakes: &mut Wakes) {
         let mut granted_any = false;
         loop {
             match inner.waiters.front() {
@@ -211,21 +239,21 @@ impl TokenBucket {
             inner.tokens -= waiter.tokens;
             inner.inflight += waiter.tokens;
             inner.granted.insert(id);
-            waiter.notify.notify_one();
+            wakes.push(waiter.notify);
             granted_any = true;
         }
         if granted_any {
-            self.wake_front_locked(inner);
+            self.wake_front_locked(inner, wakes);
         }
     }
 
     /// With refill enabled, wake the front waiter so it (re)arms the timer
     /// for the instant the refill covers its request. No-op without refill:
     /// grants only happen on token return, which notifies grantees directly.
-    fn wake_front_locked(&self, inner: &TokenBucketInner) {
+    fn wake_front_locked(&self, inner: &TokenBucketInner, wakes: &mut Wakes) {
         if self.refill_rate > 0.0 {
             if let Some((_, front)) = inner.waiters.front() {
-                front.notify.notify_one();
+                wakes.push(Arc::clone(&front.notify));
             }
         }
     }
@@ -251,11 +279,12 @@ impl TokenBucket {
         // The log lines are written with the lock released: formatting a
         // line and handing it to the subscriber must not lengthen the
         // stretch every other admission waits on.
+        let mut wakes = Wakes::default();
         let (available, remaining) = {
             let mut inner = self.inner.lock();
 
             self.refill_locked(&mut inner);
-            self.grant_waiters_locked(&mut inner);
+            self.grant_waiters_locked(&mut inner, &mut wakes);
 
             let available = inner.tokens;
             let remaining = if inner.waiters.is_empty() && self.admits_locked(&inner, tokens) {
@@ -267,6 +296,7 @@ impl TokenBucket {
             };
             (available, remaining)
         };
+        wakes.notify();
 
         trace!(
             "Token bucket: {} tokens available, requesting {}",
@@ -299,11 +329,17 @@ impl TokenBucket {
             tokens.is_finite() && tokens >= 0.0,
             "token amount must be non-negative and finite, got {tokens}"
         );
+        let mut wakes = Wakes::default();
         let mut inner = self.inner.lock();
         self.refill_locked(&mut inner);
-        self.grant_waiters_locked(&mut inner);
-        if inner.waiters.is_empty() && inner.tokens >= tokens {
+        self.grant_waiters_locked(&mut inner, &mut wakes);
+        let taken = inner.waiters.is_empty() && inner.tokens >= tokens;
+        if taken {
             inner.tokens -= tokens;
+        }
+        drop(inner);
+        wakes.notify();
+        if taken {
             Ok(())
         } else {
             Err(())
@@ -341,13 +377,16 @@ impl TokenBucket {
             armed: true,
         };
         loop {
+            let mut wakes = Wakes::default();
             let refill_wait = {
                 let mut inner = self.inner.lock();
                 if self.refill_rate > 0.0 {
                     self.refill_locked(&mut inner);
-                    self.grant_waiters_locked(&mut inner);
+                    self.grant_waiters_locked(&mut inner, &mut wakes);
                 }
                 if inner.granted.remove(&id) {
+                    drop(inner);
+                    wakes.notify();
                     guard.armed = false;
                     return Ok(());
                 }
@@ -367,6 +406,7 @@ impl TokenBucket {
                     _ => None,
                 }
             };
+            wakes.notify();
             match refill_wait {
                 // Wake at the computed deadline; if float rounding leaves a
                 // hair of deficit, the next iteration re-arms for the residue.
@@ -397,18 +437,20 @@ impl TokenBucket {
             tokens.is_finite() && tokens >= 0.0,
             "token amount must be non-negative and finite, got {tokens}"
         );
+        let mut wakes = Wakes::default();
         let available = {
             let mut inner = self.inner.lock();
             inner.inflight = (inner.inflight - tokens).max(0.0);
             if self.refill_rate == 0.0 {
                 inner.tokens = (inner.tokens + tokens).min(self.capacity);
             }
-            self.grant_waiters_locked(&mut inner);
+            self.grant_waiters_locked(&mut inner, &mut wakes);
             // A partial return shrinks the front's deficit without granting it;
             // re-arm its refill timer at the new, earlier instant.
-            self.wake_front_locked(&inner);
+            self.wake_front_locked(&inner, &mut wakes);
             inner.tokens
         };
+        wakes.notify();
         // Written with the lock released, as at the admission.
         debug!(
             "Token bucket: returned {} tokens, {} available",

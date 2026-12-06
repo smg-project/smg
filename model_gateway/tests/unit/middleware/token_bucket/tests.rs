@@ -574,3 +574,61 @@ async fn the_log_lines_of_an_admission_and_a_release_are_written_unlocked() {
         "log lines written with the bucket locked"
     );
 }
+
+/// A grant wakes its waiter with the bucket unlocked, on the path of a
+/// return and on the path of a granted waiter that leaves: a waker that
+/// tries the lock at every wake finds it free.
+#[tokio::test(start_paused = true)]
+async fn a_granted_waiter_is_woken_with_the_bucket_unlocked() {
+    use std::{
+        future::Future,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Wake, Waker},
+    };
+
+    // Counts the wakes and those that found the bucket locked.
+    struct LockProbe {
+        bucket: Arc<TokenBucket>,
+        wakes: AtomicUsize,
+        locked: AtomicUsize,
+    }
+    impl Wake for LockProbe {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            if self.bucket.inner.try_lock().is_none() {
+                self.locked.fetch_add(1, Ordering::Relaxed);
+            }
+            self.wakes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let bucket = Arc::new(TokenBucket::new(1, 0));
+    let probe = Arc::new(LockProbe {
+        bucket: Arc::clone(&bucket),
+        wakes: AtomicUsize::new(0),
+        locked: AtomicUsize::new(0),
+    });
+    let waker = Waker::from(Arc::clone(&probe));
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(bucket.try_acquire(1.0).is_ok());
+    let mut first = Box::pin(bucket.acquire(1.0));
+    let mut second = Box::pin(bucket.acquire(1.0));
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+
+    // The return grants the first waiter; the first leaves with its grant
+    // uncollected, which grants the second.
+    bucket.return_tokens_sync(1.0);
+    drop(first);
+
+    assert_eq!(probe.wakes.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        probe.locked.load(Ordering::Relaxed),
+        0,
+        "a waiter woken with the bucket locked"
+    );
+    assert!(second.as_mut().poll(&mut cx).is_ready());
+}
