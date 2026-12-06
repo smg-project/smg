@@ -5,7 +5,7 @@
 //! a record is older than the retention, checked on every write.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{hash_map::Entry, BTreeMap, HashMap, HashSet, VecDeque},
     hash::Hash,
     sync::Arc,
 };
@@ -881,9 +881,11 @@ impl MemoryResponseStorage {
 
     /// The record written under its id, in place of what was there (a
     /// record replaced under its id keeps its one index entry); every write
-    /// drops what is over the bounds at this time. The store trait's
-    /// `store_response`.
-    pub fn replace_response(&self, response: StoredResponse) -> ResponseId {
+    /// drops what is over the bounds at this time. A record of another
+    /// tenant under the id is not replaced: the write is refused and that
+    /// record stays (the check and the write under the one lock), unless the
+    /// bounds drop it at this time. The store trait's `store_response`.
+    pub fn replace_response(&self, response: StoredResponse) -> ResponseResult<ResponseId> {
         let now = Utc::now();
         // Built before the lock: the shared record, the id the caller gets and the
         // ids the store files the record under are no work of the store, so no
@@ -892,9 +894,9 @@ impl MemoryResponseStorage {
         let ids = [response.id.clone(), response.id.clone()];
         let stored = Arc::new(response);
         let mut store = self.store.write();
-        store.insert_with_ids(stored, ids, now);
+        store.insert_unless_held(stored, ids, &self.bounds, now)?;
         store.evict(&self.bounds, now);
-        response_id
+        Ok(response_id)
     }
 
     /// The record written under its id in place of `held` alone, the record
@@ -1005,20 +1007,55 @@ impl InnerStore {
     /// place. Answers the record as stored. It takes the shared record, so a
     /// caller that always writes builds it before it takes the lock.
     fn insert(&mut self, stored: Arc<StoredResponse>, now: DateTime<Utc>) -> Arc<StoredResponse> {
-        let ids = [stored.id.clone(), stored.id.clone()];
-        self.insert_with_ids(stored, ids, now)
+        let replaced = self.responses.insert(stored.id.clone(), stored.clone());
+        self.file(&stored, replaced, stored.id.clone(), now);
+        stored
     }
 
     /// [`Self::insert`] with the two copies of the record's id it files the
     /// record under, the key of the index and the entry of the order, so that
-    /// a caller that always writes copies them before it takes the lock.
-    fn insert_with_ids(
+    /// a caller that always writes copies them before it takes the lock;
+    /// unless a record of another tenant stands under the id: that record
+    /// stays and the write is refused. One lookup finds the id for the check
+    /// and the write. Only a write that meets another tenant's record drops
+    /// what is over `bounds` at `now` and looks again, so a record past the
+    /// retention refuses no write, as for an absent write; every other write
+    /// takes the steps of [`Self::insert`].
+    fn insert_unless_held(
         &mut self,
         stored: Arc<StoredResponse>,
         [key, entry]: [ResponseId; 2],
+        bounds: &Bounds,
         now: DateTime<Utc>,
-    ) -> Arc<StoredResponse> {
-        let replaced = self.responses.insert(key, stored.clone());
+    ) -> ResponseResult<()> {
+        let replaced = match self.responses.entry(key) {
+            Entry::Occupied(held) if held.get().tenant != stored.tenant => {
+                self.evict(bounds, now);
+                if self.responses.contains_key(&entry) {
+                    return Err(id_held_by_another_record());
+                }
+                self.responses.insert(entry.clone(), stored.clone())
+            }
+            Entry::Occupied(mut held) => Some(held.insert(stored.clone())),
+            Entry::Vacant(free) => {
+                free.insert(stored.clone());
+                None
+            }
+        };
+        self.file(&stored, replaced, entry, now);
+        Ok(())
+    }
+
+    /// Files the record `stored`, just put under its id in place of
+    /// `replaced`, in the list of its identifier and in the order (`entry`, a
+    /// copy of its id).
+    fn file(
+        &mut self,
+        stored: &StoredResponse,
+        replaced: Option<Arc<StoredResponse>>,
+        entry: ResponseId,
+        now: DateTime<Utc>,
+    ) {
         // A record stored again with its identifier is listed already. One
         // stored again with another identifier, or with none, leaves the list
         // of the identifier it had (one walk of that list), and every drop
@@ -1045,7 +1082,6 @@ impl InnerStore {
             memory_store_size = self.responses.len(),
             "Response stored in memory"
         );
-        stored
     }
 }
 
@@ -1057,7 +1093,7 @@ impl ResponseStorage for MemoryResponseStorage {
             response.id = ResponseId::new();
         }
 
-        Ok(self.replace_response(response))
+        self.replace_response(response)
     }
 
     async fn store_response_if_open(
@@ -1077,6 +1113,7 @@ impl ResponseStorage for MemoryResponseStorage {
                 let closed = Arc::unwrap_or_clone(current);
                 Ok(ConditionalStore::Closed(Box::new(closed)))
             }
+            Some(current) if current.tenant != response.tenant => Err(id_held_by_another_record()),
             Some(_) => {
                 let now = Utc::now();
                 store.insert(Arc::new(response), now);
