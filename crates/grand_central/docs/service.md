@@ -1907,6 +1907,14 @@ Its lease stays on file.
 
 - After a session's end, or a dial that fails, it waits and dials the link again in place.
   The wait is 250 ms at first and doubles each time, up to five seconds.
+  For 30 seconds it is cut at one second, and then it doubles on from there.
+
+- Those 30 seconds start with the keeper, and again at the end of a session that stood five seconds.
+  A session that ended sooner behind its welcome starts none.
+
+- The first wait that is cut so is longer by a part of a second from the gateway's own name.
+  One controller's gateways lose their sessions at one instant, and dial at instants of their own from that wait on.
+  No wait is longer than the doubling makes it.
 
 - A replica that does not lead names the leader, and the keeper dials that leader at once.
   It follows two such words in a row, then waits.
@@ -1915,6 +1923,7 @@ Its lease stays on file.
   A quiet fleet tells none, so a session opened again with no change keeps the last wait.
 
 - A watch that fails while the session stands opens again on that session, behind the same wait.
+  For the watch that wait doubles up to five seconds, inside the 30 seconds too.
   The asks the session carries go on.
 
 - A watch that the controller tells to start again opens again at once, one time, and asks for a snapshot.

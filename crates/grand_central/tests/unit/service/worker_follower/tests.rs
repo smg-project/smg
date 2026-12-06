@@ -52,6 +52,7 @@ use crate::{
 const WAIT: Duration = Duration::from_secs(5);
 
 mod reads_pushes;
+mod redials;
 mod under_controller;
 
 fn settings(address: SocketAddr) -> WorkerFollowerSettings {
