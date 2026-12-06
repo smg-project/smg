@@ -100,7 +100,11 @@ impl Engine {
     /// engine in its host's process tells the table each side a pair's
     /// release ends ahead of any stage, a decode stated for later among
     /// them: no stage hears that side's end, and the pair's first decision
-    /// made its claim.
+    /// made its claim. A controller's file lends a release that names no
+    /// side and ends its two live sides as one word, so the table hears
+    /// those two ahead of any stage too. A release frame that ends a side
+    /// a decode call issued ends the chosen side it replaced too: the file
+    /// tells that one by a second word, behind the first word's stages.
     ///
     /// The table is handed the instant the lease was issued under
     /// ([`Lease::issued_micros`]). The claim that goes is the one that

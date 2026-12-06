@@ -92,7 +92,9 @@ use crate::{
 /// [`Sides::with_held_pair`]). A pair's lease is told by side: a dispatch
 /// on the side its frame names, with that side's lease and on that side's
 /// worker, and an end once a side the lease held live, the frame's side
-/// or with none every side.
+/// or with none every side. A release that names no side over two live
+/// sides is told as one word: the session table hears those two sides
+/// ahead of any stage.
 ///
 /// So the dispatch of a request its sessions rule keeps from the profile
 /// is told to the session table alone, where the key's pin moves: a
@@ -114,7 +116,9 @@ use crate::{
 /// lease's event stands on file as
 /// applied and the fault is counted on the store
 /// ([`MemoryStore::lifecycle_faults`]). It costs no request its decision
-/// and ends no thread.
+/// and ends no thread. No call of that telling behind the one that
+/// panicked is made. Where one release ends two live sides of a pair and
+/// the call was of the prefill's end, no stage hears the decode's.
 ///
 /// [`LeaseRecord::untold`]: crate::store::LeaseRecord::untold
 /// [`DecodeSide::untold`]: crate::store::DecodeSide::untold
@@ -172,7 +176,8 @@ pub(crate) fn issuing<'a>(world: &'a StoreSnapshot, lease: &Lease) -> Option<Sto
 /// engine's one rule over the lease as the file lends it: a single's by
 /// [`lease_events::single`] over [`Sides::with_held_single`], and a pair's
 /// by [`lease_events::pair`] over [`Sides::with_held_pair`], a side at a
-/// time. This function says which engines hear, and by which clock the
+/// time, or in one word where a release ends two live sides. This
+/// function says which engines hear, and by which clock the
 /// issue of a decode side sent with no call is dated: the store's own, at
 /// the read of the dispatch's frame.
 ///
@@ -452,9 +457,10 @@ fn ended_by(said: Said, decode: Option<&DecodeSide>) -> u8 {
 /// The counts in force are told that end on the worker the side went to
 /// ([`lease_events::released_send_ended`]). The lease is lent for it as
 /// the rule's word of that release is lent it, a single's whole and a
-/// pair's by side, each call's word naming its side. An engine whose
-/// counts hear no end of a send is told nothing, and its lease is not
-/// lent.
+/// pair's by side, each call's word naming its side. A release that names
+/// no side over two live sides is lent once, under that word, and ends
+/// each side's send from the one call. An engine whose counts hear no end
+/// of a send is told nothing, and its lease is not lent.
 ///
 /// A side whose dispatch named no target of its pick stands dispatched
 /// too, and no count took its send: the teller was lent nothing of that
@@ -490,12 +496,13 @@ fn end_released(world: &StoreSnapshot, found: &Sides, said: &Said) {
         return;
     }
     // A release of a pair ends the send of each side it names, and of
-    // both where it names none: the file lends it a side at a time.
+    // both where it names none: the file lends it a side at a time, or
+    // once under the word that names none where both sides are live.
     found.with_held_pair(said, |held, said| {
-        if own && matches!(said, Said::Released(Some(Side::Prefill), _)) {
+        if own && matches!(said, Said::Released(None | Some(Side::Prefill), _)) {
             lease_events::released_send_ended(sends, held, Side::Prefill);
         }
-        if kept && matches!(said, Said::Released(Some(Side::Decode), _)) {
+        if kept && matches!(said, Said::Released(None | Some(Side::Decode), _)) {
             lease_events::released_send_ended(sends, held, Side::Decode);
         }
     });
