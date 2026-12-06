@@ -577,6 +577,146 @@ fn a_pinned_keys_request_that_is_named_no_holder_leaves_no_entry_of_its_prompt()
     }
 }
 
+/// The same request of a band that is not held takes no step, and its
+/// key's rows answer ahead. Nothing is kept of its prompt there either: an
+/// answer made ahead for a request that is named no holder is returned as
+/// it stands, as its whole pass's pick is. That holds on each road that
+/// keeps where a prompt went: a tree or a placement map that its host
+/// lends, and the engine's own record of sent prefixes. Each is read for
+/// all but the prompt's last token, a prompt of the model's other profile.
+/// It holds nothing behind the key's first request or behind the one that
+/// follows its pin, and that profile is named no holder.
+#[test]
+fn a_pin_followed_ahead_for_a_request_named_no_holder_leaves_no_entry_of_its_prompt() {
+    for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
+        let document = || {
+            let mut document = beside_a_reader(under_sessions(rule_placed));
+            document.explain.sample = 1;
+            document
+        };
+        let (in_tree, tree) = lending(sized(document()));
+        let (in_map, map) = lending_map_of(sized(keyed_by_block(document())));
+        let by_record = kept(InProcess::new(sized(keyed_by_block(document()))));
+        let roads: [(&str, &'static InProcess, Keeps); 3] = [
+            (
+                "a lent tree",
+                kept(in_tree),
+                Box::new(move |_, tokens| {
+                    tree.match_prefix_with_counts(tokens).matched_token_count
+                }),
+            ),
+            ("a lent map", kept(in_map), Box::new(move |_, _| map.len())),
+            (
+                "the record",
+                by_record,
+                Box::new(move |list, tokens| {
+                    recorded(by_record, list, tokens).iter().sum::<u32>() as usize
+                }),
+            ),
+        ];
+        for (road, engine, keeps) in roads {
+            let told = format!("{rule_placed:?}, {road}");
+            let list = pool(2);
+            let members = PublishedList::new(Arc::clone(&list));
+            let tokens = prompt(0);
+            let short = &tokens[..tokens.len() - 1];
+            let place = talking(engine, &members, &tokens);
+
+            let mut first = place(0, "first");
+            assert_eq!(first.profile, "plain", "a prompt of the first binding");
+            first.sent(Side::Single);
+            assert_eq!(keeps(&list[..], short), 0, "{told}: its pass keeps nothing");
+            let mut again = place(0, "again");
+            assert!(Arc::ptr_eq(&again.worker, &first.worker), "the pin");
+            assert_eq!(
+                kept_pick(engine, "again"),
+                (SessionVerdict::Pinned, false),
+                "{told}: by the key's rows, ahead"
+            );
+            again.sent(Side::Single);
+            assert_eq!(keeps(&list[..], short), 0, "{told}: no entry");
+
+            // One token short, the prompt is the other binding's: its
+            // profile reads holders, and is named none.
+            let entry = Entry(short);
+            let other = engine.place(&stating(0, None, &members, &entry, &()));
+            let other = other.expect("a placement").kept();
+            assert_eq!(other.profile, "cache_aware", "the binding as it stood");
+            assert_eq!(other.overlap.blocks, 0, "{told}: no holder");
+        }
+    }
+}
+
+/// A request that its ring's walk places ahead is such a request too, where
+/// its ring profile reads no holder beside a profile of its model that
+/// reads them. A host that keys a request by its own binding takes that
+/// document: the ring's binding states the routing key. The walk's answer
+/// is returned as it stands, as the whole pass's pick is for the same
+/// request lent no ring: the tree that its host lends holds nothing of the
+/// prompt behind either send, and the model's other profile is named no
+/// holder of it.
+#[test]
+fn a_ring_walked_request_named_no_holder_leaves_no_entry_of_its_prompt() {
+    let reader = stock("cache_aware");
+    let mut document = stock("consistent_hashing");
+    document.explain.sample = 1;
+    document.profiles.extend(reader.profiles);
+    let bound = serde_json::from_value(json!({ "min": PROMPT }));
+    document.bindings[0].matcher.prompt_tokens = Some(bound.expect("a well-formed bound"));
+    // Beside a match by a fact of the request the key is read off headers:
+    // the preset's target source is not in this build there.
+    let key = document.bindings[0].routing_key.as_mut();
+    key.expect("the preset's key")
+        .sources
+        .retain(|source| !source.target);
+    document.bindings.extend(reader.bindings);
+    let catalog = StageRegistry::builtin()
+        .stating_priorities()
+        .keying_by_binding();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let (engine, tree) = lending(applied.expect("the document validates"));
+    let engine = kept(engine);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let order = [1, 0];
+    let addresses = order.iter().map(|&at| list[at].url().to_owned());
+    let ring = consistent_hashing::tests::InOrder(addresses.collect());
+    let tokens = prompt(0);
+    let short = &tokens[..tokens.len() - 1];
+    let stored = || tree.match_prefix_with_counts(short).matched_token_count;
+    let entry = Entry(&tokens);
+    let keyed = [("x-smg-routing-key", "conv-1")];
+    let place = |id: &'static str, lent: bool| {
+        let request = PlaceRequest {
+            request_id: Some(id),
+            ring: lent.then_some(&ring as &dyn LentRing),
+            ..stating(0, None, &members, &entry, &keyed)
+        };
+        engine.place(&request).expect("a placement").kept()
+    };
+
+    // Lent no ring, the request is the whole pass's.
+    let mut passed = place("passed", false);
+    assert_eq!(passed.profile, "consistent_hashing", "the first binding");
+    assert!(kept_pick(engine, "passed").1, "a pass over the list");
+    passed.sent(Side::Single);
+    assert_eq!(stored(), 0, "its pass keeps nothing");
+
+    // Lent its ring, the walk answers ahead.
+    let mut walked = place("walked", true);
+    assert!(!kept_pick(engine, "walked").1, "ahead, the walk answers");
+    walked.sent(Side::Single);
+    assert_eq!(stored(), 0, "no entry");
+
+    // One token short, the prompt is the other binding's: its profile
+    // reads holders, and is named none.
+    let entry = Entry(short);
+    let other = engine.place(&stating(0, None, &members, &entry, &()));
+    let other = other.expect("a placement").kept();
+    assert_eq!(other.profile, "cache_aware", "the binding as it stood");
+    assert_eq!(other.overlap.blocks, 0, "no holder");
+}
+
 /// A request that states a place on the ring its caller lends is answered
 /// behind its step by its ring's walk, as a pinned key's request is by its
 /// pin: the profile's one scorer places it, and no pass over its list runs.

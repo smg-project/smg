@@ -1149,7 +1149,9 @@ pub(super) fn decide(
 /// as it stands. Where it is the profile's own it is handed through the
 /// lookup that names a request's holders ([`handed_on`]), so its prompt is
 /// handed on as behind any pick, and by the rule's word a followed pin is
-/// recorded the same on both its paths.
+/// recorded the same on both its paths. A request that is named no holder
+/// ([`WholeDecision::rows`]) has no such lookup: an answer made ahead for
+/// it is returned as it stands, as its whole pass's pick is.
 ///
 /// A form behind a step is asked no key's rows ahead. Where the form it
 /// wraps is keyed it asks them itself, behind its step
@@ -1217,8 +1219,12 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
     };
     match keyed {
         // A pin its rule keeps from the profile: no holder is named for it
-        // and nothing is kept of where its prompt went.
-        Some(keyed) if !lease_events::stages_hear(&keyed, Side::Single) => keyed,
+        // and nothing is kept of where its prompt went. Nor is anything
+        // kept behind an answer made ahead for a request that is named no
+        // holder, a pin or a ring's walk: its whole pass keeps nothing
+        // either. The form says that word, a constant under every form but
+        // the three that say their request's own.
+        Some(keyed) if rows == 0 || !lease_events::stages_hear(&keyed, Side::Single) => keyed,
         // A pin that is the profile's own goes through the same lookup with
         // its answer made: through the table of a later set of rows here,
         // for a request that is named its holders from one.

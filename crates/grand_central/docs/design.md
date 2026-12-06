@@ -2511,6 +2511,8 @@ The routing settings write `untold` for the sticky override's rule alone: a gate
 
 The engine keeps the word on the pick, and one function reads it (`lease_events::stages_hear`) wherever it is asked, among them a single's lease words, the record's two writes, a pair's two writes behind its pick, the tree's store, and the hand-over of a pin followed by its own row.
 Such a pin that is the profile's own goes through the lookup that names a request's holders with its answer made, so its prompt is recorded as a pin's the whole decision follows, unless the record of sent prefixes was told to forget a worker, or told the workers that stand, meanwhile: the pin's worker may be gone, and the prompt is stored for no worker.
+A request is named no holder where its own profile reads none beside a profile of its model that reads them, and it has no such lookup.
+An answer made ahead for it, a pin or a ring's walk, is returned as it stands, and nothing takes its prompt.
 A controller asks the same function where it files a single request's lease, and keeps the answer on the lease's record (`LeaseRecord::untold`).
 Where the answer is no, no stage hears that issue, and the dispatch the controller tells off the file moves the session's pin and reaches no stage and no profile's count of sends.
 Its decision is the engine's own, so its record of sent prefixes follows the word too.
