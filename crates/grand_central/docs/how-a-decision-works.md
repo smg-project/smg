@@ -184,7 +184,7 @@ A request in a band that an enforced hold covers waits on a ticket instead: the 
 | turn | The moment a held request may go on to its profile. |
 | priority band | A request's priority: 200, 100, 0 or -100; 0 when the request states none. |
 | admission | A named block of the spec that holds rate limits, a hold, or both. |
-| `load_limits` | An admission's pressure checks: each compares the summed load of one pool of workers with a capacity. |
+| `load_limits` | An admission's load limits: each compares the summed load of one pool of workers with its ceiling, the pool's capacity less its headroom. |
 | `rate_limits` | An admission's rate limits: budgets of requests or tokens a minute. |
 | overload veto | The check that keeps an overloaded worker out of the filters' result. |
 | fallback | Running the filters again with the overload check, then the liveness check, ignored. |

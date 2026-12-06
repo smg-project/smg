@@ -502,12 +502,12 @@ It warns where a load limit counts no worker, and says where it counts one again
 Such a load limit stands crossed from the warning until its clearing is said.
 It says where a load limit crosses and where it clears, with the use and the ceiling.
 
-It warns where a rate limit by tenant passes requests uncounted, once a spec for each cause: a request that states no tenant, and a new tenant past its 65,536.
+It warns where a rate limit by tenant passes requests uncounted, once a spec for each cause: a request with no tenant, and a new tenant past that limit's 65,536.
 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.
 
 A request that finds a load limit at its ceiling leaves the telling to the next restate, within a second.
-A crossing that is gone at that restate leaves no line.
+A crossing that is gone at that restate leaves no log line.
 A new spec's engine starts each load limit anew: it says again a load limit it finds crossed, and says no clearing of one the spec before left crossed.
 
 A host's `InProcess::close_admission` writes the step's close to the log once, with the requests the close refuses.

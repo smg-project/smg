@@ -157,7 +157,7 @@ The `least-cost` weight is at most 1e15.
 | `queue_size` | integer | 1 to 65535 | Unset; required with a load limit | The most requests the admission holds at one time: in one gateway, or at a controller for all its gateways. |
 | `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Unset; required with a load limit | The range a refusal's retry hint is drawn from, in seconds. |
 | `share` | number | Above 0, at most 1 | `1` | The part of a load limit's room and a rate limit's budget one host may use. |
-| `rate_limits` | list of limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
+| `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
 ### `admissions.<name>.load_limits[]`
 
