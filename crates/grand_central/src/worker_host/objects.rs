@@ -1287,7 +1287,8 @@ impl<G: Generation> Objects<G> {
     /// ([`OldLife`]). Under a watcher's snapshot its object stays until the
     /// registry's write lays the new row's in its place, with its running
     /// state: a request in flight at the address still counts on the
-    /// object that stands, and the registry removes nothing.
+    /// object that stands, and the registry removes nothing. A row this
+    /// host does not dial stands alone as before, and the object leaves.
     fn reconcile(&self, rows: &[WorkerRow], gone: Vec<WorkerId>, old: OldLife) {
         let taken: HashSet<&str> = if gone.is_empty() {
             HashSet::new()
@@ -1713,6 +1714,10 @@ impl<G: Generation> Objects<G> {
     /// entry for, and the registry's write lays `object` in its place.
     /// That write is the one a registration of the URL makes: a removal's
     /// drain of the old row's object does not take the new row's with it.
+    /// A row that tells `Draining` itself is written as every other put
+    /// is: the mark stands. `object` takes the standing status with the
+    /// running state, so a status the row tells anew is told behind the
+    /// replacement, by the writer of the row's status.
     fn put_beside(
         &self,
         row: &WorkerRow,
@@ -1788,7 +1793,12 @@ impl<G: Generation> Objects<G> {
             };
             entries.replace(row.id, Some((id.clone(), first)))
         };
-        if handed.is_some() {
+        // A drain's mark the row does not tell is cleared: it is a
+        // removal's, pinned to the object laid over. A row its controller
+        // tells draining keeps the shared status as it stands, so no
+        // status is told of it.
+        let told_draining = object.status() == ObjectStatus::Draining;
+        if handed.is_some() && !told_draining {
             let object = Arc::clone(&object);
             self.registry.register_or_replace_clearing_drain(object);
         } else {

@@ -234,10 +234,12 @@ impl<G: Generation> Objects<G> {
     /// A controller started anew numbers its workers anew, so its snapshot
     /// names a standing address under another id. The watcher's host
     /// counts a request on that address by a guard, and the request still
-    /// runs. So the row's object is laid in the place of the one that
-    /// stands there, with its running state ([`OldLife::HandsOn`]): the
-    /// count goes on, and the registry removes nothing. A restore ends
-    /// that object first, as a told next life does.
+    /// runs. So a row the host dials has its object laid in the place of
+    /// the one that stands there, with its running state
+    /// ([`OldLife::HandsOn`]): the count goes on, and the registry removes
+    /// nothing. The status is of that state: where the snapshot tells
+    /// another, the registry tells that change behind its replacement. A
+    /// restore ends the standing object first, as a told next life does.
     #[cfg_attr(
         not(any(test, feature = "follower")),
         expect(dead_code, reason = "a gateway's watcher lays its snapshot here")

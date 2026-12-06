@@ -1290,8 +1290,8 @@ fn a_request_in_flight_reads_on_the_object_that_stands_behind_a_snapshot_of_new_
     assert_eq!((after.load(), before.load()), (0, 0), "its end");
 }
 
-/// A drain's mark on the standing object does not pass to the row that
-/// takes its address under another id. The snapshot's row is its
+/// A drain's mark that the snapshot does not tell does not pass to the row
+/// that takes its address under another id. The snapshot's row is its
 /// controller's word, laid as a registration of the address is: the
 /// registry tells one replacement and no status that leaves a drain, and
 /// the object stands in the status its row tells, as it did while the
@@ -1330,6 +1330,76 @@ fn a_snapshot_of_new_ids_over_a_draining_object_lays_the_status_its_row_tells() 
     assert_eq!((replaced, left_a_drain), (1, 0), "a registration's write");
     drop(in_flight);
     assert_eq!(after.load(), 0, "its end");
+}
+
+/// The registry's events at a snapshot that names a standing address under
+/// another id, in their order. The row's object takes the standing one's
+/// running state at the registry's write, its status too, and the lay then
+/// writes the status the snapshot tells through the registry. So a
+/// subscriber is told one replacement, and one status behind it where the
+/// snapshot tells another: from the status that stood to the told one. A
+/// drain the snapshot tells too stands as it is. One it does not tell is
+/// cleared with no event, so the status told behind it starts at
+/// `Pending`. While the standing object was ended first a subscriber was
+/// told a removal and a registration, and no status.
+#[test]
+fn a_snapshot_of_new_ids_tells_a_status_behind_the_replacement_where_it_tells_another() {
+    use WorkerStatus::{Draining, Pending, Ready};
+    type Told = (&'static str, Option<(ObjectStatus, ObjectStatus)>);
+    let replaced: Told = ("replaced", None);
+    let status = |from, to| -> Told { ("status", Some((from, to))) };
+    let (pending, ready) = (ObjectStatus::Pending, ObjectStatus::Ready);
+    // The status that stands, the one the snapshot tells with its
+    // object's reading of it, and the events.
+    let cases = [
+        (
+            Ready,
+            (Pending, pending),
+            vec![replaced, status(ready, pending)],
+        ),
+        (Ready, (Ready, ready), vec![replaced]),
+        (Draining, (Draining, ObjectStatus::Draining), vec![replaced]),
+        (
+            Draining,
+            (Ready, ready),
+            vec![replaced, status(pending, ready)],
+        ),
+    ];
+    for (stands, (tells, reads), wanted) in cases {
+        let (told, watching) = (Replica::new(), Replica::new());
+        told.upsert(facts(1, "gold"));
+        let (store, objects) = (&watching.store, &watching.objects);
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            row.status = stands;
+        }
+        assert!(objects.watch_from(store, cut));
+        let registry = objects.registry();
+        let mut events = registry.subscribe_events();
+        // The same worker, as a leader that numbers it anew tells it.
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            row.id = WorkerId(row.id.0 ^ 0x5a5a_5a5a);
+            row.status = tells;
+        }
+        assert!(objects.watch_from(store, cut));
+        let mut order = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            order.push(match event {
+                WorkerEvent::Registered { .. } => ("registered", None),
+                WorkerEvent::Removed { .. } => ("removed", None),
+                WorkerEvent::Replaced { .. } => replaced,
+                WorkerEvent::StatusChanged {
+                    old_status,
+                    new_status,
+                    ..
+                } => status(old_status, new_status),
+            });
+        }
+        assert_eq!(order, wanted, "{stands:?} stands, {tells:?} is told");
+        let laid = registry.get_by_url(A).expect("an object");
+        assert_eq!(laid.status(), reads, "the status told");
+    }
 }
 
 /// A row the snapshot drops can hold an object the registry holds no
