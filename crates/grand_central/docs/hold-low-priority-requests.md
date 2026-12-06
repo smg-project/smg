@@ -71,11 +71,57 @@ One `bulk` request is then placed at once: with it the use is 8, which fits, and
 The next `bulk` request waits, because the line is crossed.
 
 A request with no such header is placed as before, whatever the line shows.
-When later reports or the ends of sent requests bring the use down to 7 or less, the line clears and the waiting request is placed.
-By default a line clears at nine tenths of its limit, here 7.2: [Pressure lines](#pressure-lines) explains `reopen`.
+By default a line clears once its use falls to nine tenths of its limit, here 7.2: [Pressure lines](#pressure-lines) explains `reopen`.
+The use counts whole requests, so the line clears when later reports or the ends of sent requests bring it down to 7, and the waiting request is placed.
 
 An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`, and leave `--priority-scheduler-enabled` off.
 [Run Grand Central inside the gateway](run-in-the-gateway.md) has the flags, and [Try it in five minutes](try-it.md) shows a start over two mock workers.
+
+## Keep each worker under its size
+
+A pressure line counts a pool, and no single worker.
+While the pool has room, the profile alone chooses the worker.
+A picker such as `power-of-two` compares two workers at random, so it can choose a full one while another has room.
+The `has-room` filter bounds one worker, by a rule of the same kind.
+This spec adds one to the worked example's profile, with the line's own `used`:
+
+<!-- a host that holds requests -->
+```yaml
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 15000
+profiles:
+  default:
+    filter:
+      - healthy
+      - not-overloaded
+      - has-room:
+          used: { load.queued: 1, sent.requests: 1 }
+          capacity: 3
+      - not-tried
+    score: [least-load]
+    pick: best
+admissions:
+  batch:
+    enabled: true
+    mode: enforce
+    lines:
+      - used: { load.queued: 1, sent.requests: 1 }
+        capacity: 4
+    queue_timeout_ms: 60000
+    queue_size: 500
+    retry_after_s: { min: 10, max: 30 }
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: batch
+```
+
+`has-room` keeps a worker whose use is at most the filter's capacity, and the request then adds one.
+So the filter's capacity here is 3, one under the line's 4.
+The filter is soft: where no worker has room, it keeps every worker, and only the line holds a request.
+It reads the sends already made, so two requests decided at the same moment can still choose the same worker.
+[Keep workers from overfilling](route-by-load.md#keep-workers-from-overfilling) has the filter's rule.
 
 ## Where it runs
 
@@ -144,6 +190,8 @@ A line is *crossed* once its use reaches its limit, and it clears once its use f
 A line has room for a request while it is not crossed, and the request does not take its use past its limit.
 While a line is crossed, a new request of a band that may wait is held, and no held request is placed.
 
+A request larger than a line's whole limit is an exception: [What can go wrong](#what-can-go-wrong) says when a line has room for it.
+
 `used` takes three kinds of name, and [Route by load](route-by-load.md#where-the-numbers-come-from) lists them:
 
 - A `load.` name is a figure from each worker's load report, such as `load.queued`.
@@ -168,7 +216,8 @@ Some rules of a line:
 - A line that reads `sent.` terms alone counts every such worker, with or without a report.
 - Where the admission's bindings list worker labels in `match.labels`, a line counts only the workers of its side that carry them.
 - A line that counts no worker has no room: this happens under stale reports, and where no worker can be picked.
-  The exception: where no worker is registered for the line to count, healthy or not, no request is held, and each is refused at once.
+- The exception: where no worker is registered for the line to count, healthy or not, no request is held.
+  Each is answered at once, as any request that no worker can take: 503 `no_available_workers`, or on some routes 404 `model_not_found` where the model has no worker at all.
 - A line of the `encode` pool differs: it learns its workers from the requests that carry media, and reads what those workers report.
   [The pressure lines](admission.md#the-pressure-lines) has its other rules.
 - While an `encode` line knows no encode worker, it holds back no request.
@@ -247,6 +296,7 @@ Three things skew the `log-only` counts:
 | The hold is full. | 429, code `policy_hold_full`, with `Retry-After`. |
 | The request waited past `queue_timeout_ms`. | 429, code `policy_hold_timeout`, with `Retry-After`. |
 | The gateway shuts down. | 503, code `server_shutting_down`, with `Retry-After`. |
+| Under a controller, over gRPC: the request gets no worker within `--queue-timeout-secs` of the gateway accepting it. Time on a ticket between two asks does not count. | 503, code `selection_queue_timeout`, with a `Retry-After` of 2 seconds: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 
 A held request has had no byte sent, even one that will stream its answer, so the gateway can still answer any status.
 A client that leaves gives up its place.
@@ -254,7 +304,7 @@ Some requests differ where the gateway reaches its workers over gRPC.
 For example, a `/v1/responses` request sent with `background: true` and without `stream: true` is answered `queued` before it can be held, unless `--max-background-responses` is 0.
 A refusal ends its stored response as `failed`, and it keeps its place after its client leaves.
 
-A refusal draws its `Retry-After` from `retry_after_s`, so refused requests do not all retry at once.
+The first three answers draw their `Retry-After` from `retry_after_s`, so refused requests do not all retry at once.
 One refusal under a controller has a fixed `Retry-After` of 1 second: see [With the gateway's own waits](#with-the-gateways-own-waits).
 The gateway does not retry these answers on another worker.
 
@@ -296,7 +346,7 @@ The gateway's metrics endpoint shows these series, and a controller shows the sa
 | `smg_policy_admission_requests_total{admission,band,result}` | Requests in a held band, by their first answer. |
 | `smg_policy_admission_line_use_ratio{admission,model,line}` | A line's use over its limit; at 1 the line is crossed. A line that counts no worker reads 1; an `encode` line that knows none reads 0. |
 | `smg_policy_admission_line_workers{admission,model,line}` | The workers a line counts; 0 means that it counts none, as when every report is stale. An `encode` line also reads 0 while it knows no encode worker. |
-| `smg_policy_admission_held{admission}` | The tickets that wait now. |
+| `smg_policy_admission_held{admission}` | The tickets that wait now. Under a controller, a gateway's own can read up to twice `queue_size`: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 | `smg_policy_admission_wait_seconds{admission}` | How long each held request waited. |
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets that ended, by how the wait ended. |
 
@@ -330,6 +380,7 @@ The gateway also writes a log entry where a line crosses or clears, and a warnin
 |---|---|
 | The load reports stop. | A line that reads a `load.` name has no room: under `enforce` each request of a band that may wait waits. Alert on `smg_policy_admission_line_workers` at 0 with `smg_policy_admission_line_use_ratio` at 1. |
 | Requests end sooner than reports come. | A line counts a send past its request's end where the host tells no end or the profile sets `sent_ttl_ms`, and reads high; read loads more often with `--load-monitor-interval`. |
+| One worker fills while others have room. | A line counts the pool, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |
 | Higher bands keep arriving, and the lowest never gets its turn. | `queue_timeout_ms` bounds the wait; the counts by band show it. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep `queue_timeout_ms` under that proxy's idle time. |
 | One request is larger than a line's whole limit. | By an exception, the line has room for it while its use is at most `reopen` times the limit. Until then it waits, with the requests behind it. |

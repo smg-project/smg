@@ -9,7 +9,7 @@ Read [Run the service](service.md) first for the controller's parts.
 | What fails | What happens to requests | What to do |
 |---|---|---|
 | The controller does not answer in 5 ms | Each gateway decides by itself, under the spec the controller last sent it. | Nothing at once; on each gateway watch the share of `smg_worker_selection_total` under `policy="controller"`, and alarm on the controller's `/readiness`. |
-| The controller does not answer a low-priority request that waits for busy workers | The request keeps waiting at its gateway, which asks the controller again while the wait lasts; for workers reached over gRPC, an unanswered ask ends the request after `--queue-timeout-secs`. | For those workers, keep `queue_timeout_ms` under `--queue-timeout-secs`, 60 seconds by default: [A held request](#a-held-request) has the rules. |
+| The controller does not answer a low-priority request that waits for busy workers | The request keeps waiting at its gateway, which asks the controller again while the wait lasts; for workers reached over gRPC, unanswered asks end the request after `--queue-timeout-secs` in all. | For those workers, keep `queue_timeout_ms` under `--queue-timeout-secs`, 60 seconds by default: [A held request](#a-held-request) has the rules. |
 | The controller restarts | Gateways decide most requests by themselves for up to 120 seconds, while it relearns its workers; the first to reach it can get 503. | Register again each worker that a call registered; discovered workers return by themselves. |
 | The leader changes | A standby controller takes over, and restores the requests in flight and sticky sessions that each gateway tells it. | Run a second controller as a standby on the same lease (`--lease-file` or `--lease-name`). Have it copy the leader's worker list: [The leader changes](#the-leader-changes) has the rules. |
 | A gateway's stream of decisions ends | The gateway decides each unanswered request by itself; a held request asks again. | Nothing: a pick that the gateway never read leaves its worker after 5 seconds. |
@@ -17,7 +17,7 @@ Read [Run the service](service.md) first for the controller's parts.
 | A worker fails | The controller's circuit breaker for that worker opens, and the `healthy` filter keeps it out. | Fix the worker; the controller tries it again after 30 seconds. |
 | Every worker is filtered out | A `single` binding tries again, and lets in workers that are over their load thresholds. | Set the binding's `overload.shed_when_all_vetoed` to refuse instead. |
 | The load reports stop | With `view.max_report_age_ms` set, each load stage treats a worker whose report is older as unreported ([Old reports](route-by-load.md#old-reports)); without it, the last report counts at any age. | Set `view.max_report_age_ms`. |
-| The load reports stop, under an admission | An admission in `enforce` makes its low-priority requests wait once no worker has a fresh report. | Alarm when `smg_policy_admission_line_workers` reads 0. |
+| The load reports stop, under an admission | An admission in `enforce` makes its low-priority requests wait once no worker has a fresh report. | Alarm when `smg_policy_admission_line_workers` reads 0 while `smg_policy_admission_line_use_ratio` reads 1. |
 | A plugin fails | Its stage keeps its workers, or refuses the request, as the plugin's `failure` setting says. | Choose `open` or `closed` for each plugin. |
 | A new spec is refused | The old spec keeps running; a gateway that is starting does not start. | Read the refusal's field path, and fix it. |
 
@@ -134,8 +134,9 @@ The controller tells the gateway when a request's turn has come, and the gateway
 | The hold is full | The next request that would wait gets 429 with the code `policy_hold_full`. |
 
 - For a request that has a ticket, the gateway waits for the controller's answer as long as the ticket's wait has left, not 5 ms.
-- Where the gateway reaches its workers over gRPC, it also bounds the wait for an answer by `--queue-timeout-secs`, 60 seconds by default.
-- With no answer inside that bound, the request gets 503 with the code `selection_queue_timeout`; the time on a ticket between two asks does not count toward it.
+- Where the gateway reaches its workers over gRPC, `--queue-timeout-secs` also bounds the request's whole wait for a worker: 60 seconds by default, counted from the gateway accepting it.
+- All of the request's asks share that bound: past it with no worker, the request gets 503 with the code `selection_queue_timeout`.
+  The time on a ticket between two asks does not count toward it.
 - A `queue_timeout_ms` under that bound avoids it: an ask waits no longer than its ticket has left.
 - A pick that comes more than 5 seconds after its ask is not used, and the gateway's own engine decides that request.
 - The admission's `queue_size` is the most requests that its hold keeps.
