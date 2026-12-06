@@ -135,10 +135,7 @@ impl Loaded<'_, '_> {
     #[cold]
     #[inline(never)]
     fn band_of(self, tenant: Identity<'_>, band: i32, first: bool) -> i32 {
-        let Some(bands) = self.document.spec.engine().tenant_bands() else {
-            return band;
-        };
-        let cut = bands.cut(tenant, band);
+        let cut = self.document.spec.engine().cut_band(tenant, band);
         if first && cut < band {
             self.object.band_cuts.fetch_add(1, Ordering::Relaxed);
         }

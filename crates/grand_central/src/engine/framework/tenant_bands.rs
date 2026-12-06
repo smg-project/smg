@@ -26,11 +26,21 @@ impl Engine {
         self.tenant_bands = TenantBands::of(tenants);
     }
 
-    /// The highest band of each tenant the document names: `None` under a
-    /// document that writes no `tenants`.
+    /// Whether the document states a tenant's highest band (`tenants`): the
+    /// engine over worker lists then cuts each request's band by its
+    /// tenant.
     #[inline]
-    pub(crate) fn tenant_bands(&self) -> Option<&TenantBands> {
-        self.tenant_bands.as_deref()
+    pub(crate) fn cuts_bands(&self) -> bool {
+        self.tenant_bands.is_some()
+    }
+
+    /// The band that a request of `tenant` is decided in where it states
+    /// `band` ([`TenantBands::cut`]): `band` itself under a document that
+    /// writes no `tenants`.
+    #[inline]
+    pub(crate) fn cut_band(&self, tenant: Identity<'_>, band: i32) -> i32 {
+        let bands = self.tenant_bands.as_deref();
+        bands.map_or(band, |bands| bands.cut(tenant, band))
     }
 }
 

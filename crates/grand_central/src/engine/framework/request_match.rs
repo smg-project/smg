@@ -1989,7 +1989,7 @@ impl Engine {
     #[must_use]
     pub fn asks_of_callers(&self) -> (bool, bool) {
         #[cfg(feature = "in-process")]
-        if self.tenant_bands().is_some() {
+        if self.cuts_bands() {
             return (true, true);
         }
         let asked = self.by_model.as_deref();
