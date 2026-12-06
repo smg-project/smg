@@ -404,6 +404,10 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   A load limit that counts no worker reads 1.
   An encoders' load limit whose pool has no list that holds a worker reads 0: it closes nothing.
 
+- The ratio can read over 1.
+  Under `count-only` every request is placed, and under `enforce` the bands that the admission does not hold are counted and not judged.
+  A report's figure also counts work that ended since.
+
 - `smg_policy_admission_load_limit_workers{admission,model,load_limit}` is the workers the load limit counts.
   Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
 

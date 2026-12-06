@@ -593,7 +593,7 @@ One spec would then act differently by host.
 
 **Who computes it, and when.**
 The engine keeps each load limit's use and ceiling for an admission and a model.
-It restates them at four events: a load report lands, a send is counted or ended, a worker joins or leaves, and a report grows stale.
+It restates them at four events: a load report lands, a send is counted, a worker joins or leaves, and a report grows stale.
 A report restates its own worker's part alone.
 A request judged while a restate writes reads the use and the ceiling that stood ahead of it, never one of each.
 
@@ -1538,6 +1538,9 @@ A spec lists at most 16, so no label is folded.
 
 - `model` names one pool where an admission holds many models.
   The two load limit gauges are the first series on the crate's metrics page with a model label, by decision 17.
+
+- The ratio can stand over 1: under `count-only` no request is held, and under `enforce` a request outside the held bands is counted and not judged.
+  A report's figure also counts work that ended since, until the worker's next report.
 
 - A gateway under a controller hears no load report, so a load limit of its own engine that reads one counts no worker.
   Its two load limit gauges then read no worker and a ratio of 1, and its log warns once: read the load limits on the controller's page.
