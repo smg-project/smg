@@ -1381,7 +1381,9 @@ fn expand_tokens_for_modalities(
     token_ids: &[u32],
     expansions: &[ModalityExpansion<'_>],
 ) -> Result<ExpandedMultimodalTokens> {
-    let mut anchor_to_expansion = HashMap::with_capacity(expansions.len());
+    // One anchor a modality, three at most: a scan of this list costs less
+    // than a hash of every prompt token.
+    let mut anchors: Vec<(u32, usize)> = Vec::with_capacity(expansions.len());
     for (idx, expansion) in expansions.iter().enumerate() {
         let Some(anchor_id) = expansion.search_token_id else {
             anyhow::ensure!(
@@ -1392,13 +1394,14 @@ fn expand_tokens_for_modalities(
             );
             continue;
         };
-        if let Some(previous_idx) = anchor_to_expansion.insert(anchor_id, idx) {
+        if let Some(&(_, previous_idx)) = anchors.iter().find(|(anchor, _)| *anchor == anchor_id) {
             return Err(anyhow::anyhow!(
                 "Prompt anchor token ID {anchor_id} is shared by {} and {}; anchors must be unique",
                 expansions[previous_idx].modality,
                 expansion.modality
             ));
         }
+        anchors.push((anchor_id, idx));
         for (item_index, replacement) in expansion.replacements.iter().enumerate() {
             anyhow::ensure!(
                 replacement.modality == expansion.modality,
@@ -1420,7 +1423,7 @@ fn expand_tokens_for_modalities(
     let mut prompt_ordinal = 0usize;
 
     for (prompt_offset, &token) in token_ids.iter().enumerate() {
-        if let Some(&idx) = anchor_to_expansion.get(&token) {
+        if let Some(&(_, idx)) = anchors.iter().find(|(anchor, _)| *anchor == token) {
             let expansion = &expansions[idx];
             let item_index = replacement_indices[idx];
             let replacement = expansion.replacements.get(item_index).ok_or_else(|| {
