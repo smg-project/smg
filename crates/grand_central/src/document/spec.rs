@@ -53,11 +53,11 @@ pub use self::{
     digest::Digest,
     presets::{MANUAL_SESSION_HEADER, PRESETS},
     stages::{
-        AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
-        Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage, HasRoomParams,
-        KvPressureParams, LeastCostParams, LeastLoadParams, LoadCapParams, PickSpec, PickStage,
-        PreferLabelsParams, PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage,
-        SpillParams, Unreported, WarmupSliceParams, Weight,
+        AffinitySource, BestParams, BestWithTemperatureParams, BorrowParams, BoundedLoadParams,
+        BucketParams, Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage,
+        HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams, LoadCapParams, PickSpec,
+        PickStage, PreferLabelsParams, PrefixAffinityParams, ResidentWorkParams, ScoreSpec,
+        ScoreStage, SpillParams, Unreported, WarmupSliceParams, Weight,
     },
     view_lists::{ViewListPositions, ViewLists},
 };

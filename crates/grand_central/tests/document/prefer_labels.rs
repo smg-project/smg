@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use smg_grand_central::{
     document::{
-        Capacity, FilterSpec, FilterStage, LoadCapParams, PolicySpec, PreferLabelsParams,
-        SpecError, API_VERSION,
+        BorrowParams, Capacity, FilterSpec, FilterStage, LoadCapParams, PolicySpec,
+        PreferLabelsParams, SpecError, API_VERSION,
     },
     engine::{
         Candidate, Constraints, Decision, Engine, LoadRow, PoolFacts, RequestFacts, Scratch,
@@ -508,4 +508,224 @@ fn capped_prefer_labels_with_reports_signals_and_sends() {
     let mut later = request(None);
     later.now_micros = NOW + 25_000;
     assert_eq!(kept(&sent_engine, &later, &sent_rows), [1]);
+}
+
+#[test]
+fn borrow_round_trips_and_its_digest_ignores_key_order() {
+    let rule = r#"{"prefer-labels":{"without":["pp_size=8"],"borrow":{"at_least":2,"under":1,"used":{"candidate.in_flight":1,"load.running":0.5}}}}"#;
+    let spec = document(rule);
+    let FilterSpec::Params(FilterStage::PreferLabels(PreferLabelsParams {
+        labels,
+        without,
+        cap,
+        borrow:
+            Some(BorrowParams {
+                used,
+                at_least,
+                under,
+                ..
+            }),
+        ..
+    })) = &spec.profiles["p"].filter[0]
+    else {
+        panic!("the borrow rule reads as its typed form");
+    };
+    assert!(labels.is_empty());
+    assert_eq!(without, &["pp_size=8"]);
+    assert!(cap.is_none());
+    assert_eq!(at_least.to_bits(), 2.0_f64.to_bits());
+    assert_eq!(
+        used,
+        &BTreeMap::from([
+            ("candidate.in_flight".to_string(), 1.0),
+            ("load.running".to_string(), 0.5),
+        ])
+    );
+    assert_eq!(under, &Capacity::Fixed(1.0));
+
+    let json = serde_json::to_string(&spec).expect("serializes");
+    let from_json: PolicySpec = serde_json::from_str(&json).expect("json round trip");
+    assert_eq!(from_json, spec);
+
+    let yaml = serde_yaml::to_string(&spec).expect("yaml");
+    let from_yaml: PolicySpec = serde_yaml::from_str(&yaml).expect("yaml round trip");
+    assert_eq!(from_yaml, spec);
+
+    let reordered = document(
+        r#"{"prefer-labels":{"borrow":{"used":{"load.running":0.5,"candidate.in_flight":1},"under":1,"at_least":2},"without":["pp_size=8"]}}"#,
+    );
+    assert_eq!(
+        reordered.digest().expect("digest"),
+        spec.digest().expect("digest")
+    );
+    spec.validate().expect("validates");
+}
+
+#[test]
+fn borrow_validation_refuses_cap_coexistence_bad_thresholds_and_request_only_rules() {
+    assert_eq!(
+        refused(
+            r#"{"prefer-labels":{"labels":["pp_size=8"],"cap":{"used":{"candidate.in_flight":1},"under":2},"borrow":{"used":{"candidate.in_flight":1},"at_least":2,"under":1}}}"#
+        ),
+        SpecError::BadStage {
+            path: "profiles.p.filter[0].prefer-labels".to_owned(),
+            reason: "`cap` and `borrow` cannot both be set on one `prefer-labels` entry".to_owned(),
+        }
+    );
+
+    let at = "profiles.p.filter[0].prefer-labels.borrow";
+    for (rule, field, written, why) in [
+        (
+            r#"{"without":["pp_size=8"],"borrow":{"used":{},"at_least":2,"under":1}}"#,
+            "used",
+            "{}",
+            "at least one field with its coefficient",
+        ),
+        (
+            r#"{"without":["pp_size=8"],"borrow":{"used":{"load.nothing":1},"at_least":2,"under":1}}"#,
+            "used",
+            "load.nothing",
+            "a field this build reads",
+        ),
+        (
+            r#"{"without":["pp_size=8"],"borrow":{"used":{"signal.missing":1},"at_least":2,"under":1}}"#,
+            "used",
+            "signal.missing",
+            "a signal the document declares",
+        ),
+        (
+            r#"{"without":["pp_size=8"],"borrow":{"used":{"candidate.in_flight":0},"at_least":2,"under":1}}"#,
+            "used.candidate.in_flight",
+            "0",
+            "a finite number other than zero, of magnitude at most 1e15",
+        ),
+        (
+            r#"{"without":["pp_size=8"],"borrow":{"used":{"candidate.in_flight":1},"at_least":0,"under":1}}"#,
+            "at_least",
+            "0",
+            "a finite number above zero",
+        ),
+        (
+            r#"{"without":["pp_size=8"],"borrow":{"used":{"candidate.in_flight":1},"at_least":-2,"under":1}}"#,
+            "at_least",
+            "-2",
+            "a finite number above zero",
+        ),
+        (
+            r#"{"without":["pp_size=8"],"borrow":{"used":{"candidate.in_flight":1},"at_least":2,"under":0}}"#,
+            "under",
+            "0",
+            "a finite number above zero",
+        ),
+        (
+            r#"{"without":["pp_size=8"],"borrow":{"used":{"candidate.in_flight":1},"at_least":2,"under":"signal.missing"}}"#,
+            "under",
+            "signal.missing",
+            "a signal the document declares",
+        ),
+        (
+            r#"{"without":["pp_size=8"],"borrow":{"used":{"request.prompt_tokens":1},"at_least":2,"under":1}}"#,
+            "used",
+            "request.prompt_tokens",
+            "at least one field or signal of the worker beside the request's own values",
+        ),
+    ] {
+        let error = refused(&format!(r#"{{"prefer-labels":{rule}}}"#));
+        assert_eq!(error.field_path(), format!("{at}.{field}"), "{rule}");
+        assert!(
+            matches!(&error, SpecError::BadField { value, reason, .. } if value == written && *reason == why),
+            "{rule}: {error}"
+        );
+    }
+
+    // Even when `under` is a signal, `at_least` is compared against preferred
+    // workers, so request-only `used` must still be refused.
+    let signal_under_req_only = document_with(
+        r#"{ labels: ["pp_size=8"] }"#,
+        &format!("{{ {CAP_SIGNAL}: {{ unit: tokens }} }}"),
+        &format!(
+            r#"{{ filter: [{{ prefer-labels: {{ without: ["pp_size=8"], borrow: {{ used: {{ request.prompt_tokens: 1 }}, at_least: 2, under: "signal.{CAP_SIGNAL}" }} }} }}], pick: random }}"#
+        ),
+    )
+    .validate()
+    .expect_err("request-only used under signal under must fail");
+    assert_eq!(signal_under_req_only.field_path(), format!("{at}.used"));
+
+    // Unknown field on `borrow` is refused at parse.
+    let err = serde_json::from_str::<PolicySpec>(&format!(
+        r#"{{"apiVersion":"{API_VERSION}","view":{{"labels":["pp_size=8"]}},"profiles":{{"p":{{"filter":[{{"prefer-labels":{{"without":["pp_size=8"],"borrow":{{"used":{{"candidate.in_flight":1}},"at_least":2,"under":1,"extra":true}}}}}}],"pick":"random"}}}}}}"#
+    ))
+    .expect_err("unknown field in borrow");
+    assert!(err.to_string().contains("unknown field `extra`"), "{err}");
+}
+
+#[test]
+fn borrow_sent_ttl_ms_needs_and_behavioral_routing() {
+    let without_sent = document_with(
+        r#"{ labels: ["pp_size=8"] }"#,
+        "",
+        r#"{ sent_ttl_ms: 50, filter: [{ prefer-labels: { without: ["pp_size=8"], borrow: { used: { candidate.in_flight: 1 }, at_least: 2, under: 1 } } }], pick: passthrough }"#,
+    )
+    .validate()
+    .expect_err("sent_ttl_ms without sent term");
+    assert_eq!(without_sent.field_path(), "profiles.p.sent_ttl_ms");
+
+    let with_sent = document_with(
+        r#"{ labels: ["pp_size=8"] }"#,
+        "",
+        r#"{ sent_ttl_ms: 50, filter: [{ prefer-labels: { without: ["pp_size=8"], borrow: { used: { sent.requests: 1 }, at_least: 2, under: 1 } } }], pick: passthrough }"#,
+    )
+    .validate()
+    .expect("sent_ttl_ms with borrow sent.requests");
+    assert!(with_sent.needs().loads && !with_sent.needs().prompt_size);
+    let f = &with_sent.profiles()[0].filters[0];
+    assert!(f.soft() && !f.row_wise() && !f.refuses_by_reports());
+
+    // `without: [pp_size=8]` -> bit 0 clear (`main`) is preferred, bit 0 set (`long`) is borrowed.
+    let engine = policy(
+        r#"{"prefer-labels":{"without":["pp_size=8"],"borrow":{"used":{"candidate.in_flight":1},"at_least":2,"under":1}}}"#,
+    );
+    // Preferred has one worker below `at_least` -> no borrowing.
+    let uncontested = [row(0, 0b00, 3), row(1, 0b00, 1), row(2, 0b01, 0)];
+    assert_eq!(kept(&engine, &request(None), &uncontested), [0, 1]);
+
+    // All preferred >= 2, long[0] at 0 (< 1) and long[1] at 1 -> borrows long[0] in ascending order.
+    let borrowing = [
+        row(0, 0b00, 2),
+        row(1, 0b01, 0),
+        row(2, 0b00, 2),
+        row(3, 0b01, 1),
+    ];
+    assert_eq!(kept(&engine, &request(None), &borrowing), [0, 1, 2]);
+
+    // Degraded (no preferred workers): keeps idle non-preferred, or falls back softly if all busy.
+    let degraded_idle = [row(0, 0b01, 0), row(1, 0b01, 2)];
+    assert_eq!(kept(&engine, &request(None), &degraded_idle), [0]);
+    let degraded_busy = [row(0, 0b01, 2), row(1, 0b01, 3)];
+    assert_eq!(kept(&engine, &request(None), &degraded_busy), [0, 1]);
+
+    // Signal-backed `borrow` (`used` + `under`).
+    let sig_engine = document_with(
+        r#"{ labels: ["pp_size=8"] }"#,
+        &format!("{{ {CAP_SIGNAL}: {{ unit: tokens }}, {USED_SIGNAL}: {{ unit: tokens }} }}"),
+        &format!(
+            r#"{{ filter: [{{ prefer-labels: {{ without: ["pp_size=8"], borrow: {{ used: {{ "signal.{USED_SIGNAL}": 1 }}, at_least: 100, under: "signal.{CAP_SIGNAL}" }} }} }}], pick: passthrough }}"#
+        ),
+    )
+    .validate()
+    .expect("signal borrow validates");
+    let sig_rows = [row(0, 0b00, 0), row(1, 0b01, 0)];
+    let busy_cells = SignalCells::new(
+        vec![
+            SignalCell::NONE,
+            SignalCell::of(120.0, NOW),
+            SignalCell::of(50.0, NOW),
+            SignalCell::of(20.0, NOW),
+        ],
+        SIGNALS,
+    );
+    assert_eq!(
+        kept(&sig_engine, &request(Some(&busy_cells)), &sig_rows),
+        [0, 1]
+    );
 }

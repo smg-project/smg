@@ -107,6 +107,10 @@ The value names of `used` are these, or `signal.<name>`:
 | `cap` | map | `used` and `under` | Unset | Load cap above which requests spill over. |
 | `cap.used` | map of value name to coefficient | At least one; no 0; -1e15 to 1e15 | Required in `cap` | Load sum as `has-room` sums `used`. |
 | `cap.under` | number, or `signal.<name>` | A number above 0 | Required in `cap` | Exclusive upper bound in the units of `used`. |
+| `borrow` | map | `used`, `at_least` and `under`; mutually exclusive with `cap` | Unset | Idle borrowing when every preferred worker reaches `at_least`. |
+| `borrow.used` | map of value name to coefficient | At least one worker field or signal; no 0; -1e15 to 1e15 | Required in `borrow` | Load sum as `has-room` sums `used`. |
+| `borrow.at_least` | number | Finite, above 0 | Required in `borrow` | Preferred-worker load threshold that enables borrowing. |
+| `borrow.under` | number, or `signal.<name>` | A number above 0 | Required in `borrow` | Exclusive upper bound for borrowing idle non-preferred workers. |
 
 ## Scorer settings
 
