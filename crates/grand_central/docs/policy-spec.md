@@ -522,6 +522,7 @@ An entry of `bands` states what the hold keeps for the tickets of a range of its
 
 - A bound that an entry's `priority` leaves out is open.
   Such an entry is inside the admission's `priority` only where the admission leaves that bound out too.
+  Under the admission's default, `{ max: -1 }`, an entry that leaves `max` out is refused.
 
 - No band stands in two entries of `bands`.
   A band that no entry names reads the admission's own `queue_size` and `queue_timeout_ms`.
