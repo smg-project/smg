@@ -168,7 +168,7 @@ The controller tells the gateway when a request's turn has come, and the gateway
 | The hold is full, or holds as many requests of a band as its entry of `bands` allows | The next request that would wait, or that band's next, gets 429 with the code `policy_hold_full`. |
 
 - For a request that has a ticket, the gateway waits for the controller's answer as long as the ticket's wait has left, not 5 ms.
-- Where the gateway reaches its workers over gRPC, `--queue-timeout-secs` also bounds the request's whole wait for a worker: 60 seconds by default, counted from the gateway accepting it.
+- Where the gateway reaches its workers over gRPC, `--queue-timeout-secs` also bounds the request's whole wait for a worker: 60 seconds by default, counted from the request queue's permit.
 - All of the request's asks share that bound: past it with no worker, the request gets 503 with the code `selection_queue_timeout`.
   The time on a ticket between two asks does not count toward it.
 - A `queue_timeout_ms` under that bound avoids it, where each band's own wait is under it too: an ask waits no longer than its ticket has left.
