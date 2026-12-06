@@ -154,7 +154,8 @@ This holds there in this build:
   Under `log-only` at a `share` under 1 the pair is counted and keeps no booking: `PairLists::decide` issues no lease.
 
 - A pair that `PairLists::decide` decides is never trued up: no lease tells its end.
-  So a budget of one kind of token takes nothing of its output or its cached part, and its whole body stays on the uncached budget.
+  Nor is it charged a token at its decision: that call states no size of its body.
+  So no budget of tokens takes anything of it, of every kind or of one.
 
 - A host that places a request again at one attempt, with no ticket, states `PlaceRequest::asked_again`.
   That ask is charged, judged, counted and held nowhere, and without the word the request is judged and charged again.
