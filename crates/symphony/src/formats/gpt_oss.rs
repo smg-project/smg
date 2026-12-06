@@ -189,7 +189,7 @@ mod tests {
 
     /// Each turn reads as the Harmony token parser reads it: the thought, the answer, a call
     /// under either order of its header, and every header whose body is a thought, the stop
-    /// token hidden as the stop decoder hides it. The one turn it reads otherwise says so.
+    /// token hidden as the stop decoder hides it. Each turn it reads otherwise says so.
     #[test]
     fn a_turn_reads_as_the_harmony_parser_reads_it() {
         let call = ("get_weather", r#"{"city": "Paris"}"#);
@@ -251,6 +251,12 @@ mod tests {
                 None,
                 vec![call],
             ),
+            // A channel whose name begins with a named one and runs on reads as that channel;
+            // `final` is named whole, so its body is the answer. Not the token parser's read: it
+            // takes each such channel as one of its own.
+            ("<|channel|>analysisX<|message|>Hmm.".into(), Some("Hmm."), None, vec![]),
+            ("<|channel|>commentaryX<|message|>Hmm.".into(), Some("Hmm."), None, vec![]),
+            ("<|channel|>finalX<|message|>Done.".into(), None, Some("Done."), vec![]),
             // A recipient that is no function and no tool of the model's own: the channel decides.
             (
                 "<|channel|>commentary to=repo_browser.print_tree <|constrain|>json<|message|>\
