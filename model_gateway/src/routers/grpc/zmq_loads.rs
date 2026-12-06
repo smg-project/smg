@@ -51,6 +51,8 @@ impl ZmqLoads {
                         active_token_usage: load.active_kv_usage,
                         dp_rank_count: u32::try_from(self.client.engine_count()).ok(),
                         num_resident_tokens: load.num_resident_tokens,
+                        estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+                        estimated_prefill_token_rate: load.estimated_prefill_token_rate,
                         age_ms: u32::try_from(received_at.elapsed().as_millis())
                             .unwrap_or(u32::MAX),
                         engine_silence_ms: self

@@ -42,6 +42,8 @@ pub const FINISH_REASON_DETAILS: &str = "finish_reason_details";
 pub const NUM_RESIDENT_TOKENS: &str = "num_resident_tokens";
 /// Optional per-rank prompt work remaining after prefix matching.
 pub const NUM_WAITING_UNCACHED_TOKENS: &str = "num_waiting_uncached_tokens";
+const ESTIMATED_RUNNING_PREFILL_TOKENS: &str = "estimated_running_prefill_tokens";
+const ESTIMATED_PREFILL_TOKEN_RATE: &str = "estimated_prefill_token_rate";
 
 /// The prompt-logprob and ranked-candidate columns a TokenSpeed engine
 /// appends, by its names: per request, the prompt positions' logprobs
@@ -91,6 +93,10 @@ pub struct SlimOutputLayout {
     pub num_resident_tokens: Option<usize>,
     /// The field index of [`NUM_WAITING_UNCACHED_TOKENS`].
     pub num_waiting_uncached_tokens: Option<usize>,
+    /// Position of the running-prefill work estimate.
+    pub estimated_running_prefill_tokens: Option<usize>,
+    /// Position of its decay rate.
+    pub estimated_prefill_token_rate: Option<usize>,
     /// The field index of [`FINISHED_STATUS_CODES`].
     pub finish_status: Option<usize>,
     /// The field index of [`FINISHED_MESSAGES`].
@@ -126,6 +132,8 @@ impl SlimOutputLayout {
         Self {
             num_resident_tokens: position(NUM_RESIDENT_TOKENS),
             num_waiting_uncached_tokens: position(NUM_WAITING_UNCACHED_TOKENS),
+            estimated_running_prefill_tokens: position(ESTIMATED_RUNNING_PREFILL_TOKENS),
+            estimated_prefill_token_rate: position(ESTIMATED_PREFILL_TOKEN_RATE),
             finish_status: position(FINISHED_STATUS_CODES),
             finish_message: position(FINISHED_MESSAGES),
             finish_details: position(FINISH_REASON_DETAILS),
@@ -221,6 +229,10 @@ pub struct BatchTokenIDOutSlim {
     pub num_resident_tokens: Option<u64>,
     /// Remaining uncached prompt tokens; absence differs from a reported zero.
     pub num_waiting_uncached_tokens: Option<u64>,
+    /// Estimated running prefill token-work at the report's sample time.
+    pub estimated_running_prefill_tokens: Option<f64>,
+    /// Tokens per second for aging the running-work estimate.
+    pub estimated_prefill_token_rate: Option<f64>,
     /// The HTTP-style status of each request's finish reason, parallel to
     /// `finished_reasons`: an abort at admission carries its 400; a finish
     /// without one is `None`. Empty from an engine that does not declare the
@@ -252,12 +264,18 @@ impl Serialize for BatchTokenIDOutSlim {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         // Keep the finish-detail slots before token counts so their positions
         // stay fixed even on batches without a finish reason.
-        let token_work =
-            self.num_resident_tokens.is_some() || self.num_waiting_uncached_tokens.is_some();
+        let prefill_work = self.estimated_running_prefill_tokens.is_some()
+            || self.estimated_prefill_token_rate.is_some();
+        let token_work = prefill_work
+            || self.num_resident_tokens.is_some()
+            || self.num_waiting_uncached_tokens.is_some();
         let detailed = token_work
             || !self.finished_status_codes.is_empty()
             || !self.finished_messages.is_empty();
-        let fields = 14 + usize::from(detailed) * 2 + usize::from(token_work) * 2;
+        let fields = 14
+            + usize::from(detailed) * 2
+            + usize::from(token_work) * 2
+            + usize::from(prefill_work) * 2;
         let mut tuple = serializer.serialize_tuple(fields)?;
         tuple.serialize_element(BATCH_TOKEN_ID_OUT_SLIM_TAG)?;
         tuple.serialize_element(&self.rids)?;
@@ -280,6 +298,10 @@ impl Serialize for BatchTokenIDOutSlim {
         if token_work {
             tuple.serialize_element(&self.num_resident_tokens)?;
             tuple.serialize_element(&self.num_waiting_uncached_tokens)?;
+        }
+        if prefill_work {
+            tuple.serialize_element(&self.estimated_running_prefill_tokens)?;
+            tuple.serialize_element(&self.estimated_prefill_token_rate)?;
         }
         tuple.end()
     }
@@ -350,6 +372,8 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
         kv_total_pages: seq.next_element::<u64>()?.unwrap_or(0),
         num_resident_tokens: None,
         num_waiting_uncached_tokens: None,
+        estimated_running_prefill_tokens: None,
+        estimated_prefill_token_rate: None,
         finished_status_codes: Vec::new(),
         finished_messages: Vec::new(),
         input_logprobs_val: Vec::new(),
@@ -374,6 +398,10 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
             column!(batch.num_resident_tokens);
         } else if Some(index) == layout.num_waiting_uncached_tokens {
             column!(batch.num_waiting_uncached_tokens);
+        } else if Some(index) == layout.estimated_running_prefill_tokens {
+            column!(batch.estimated_running_prefill_tokens);
+        } else if Some(index) == layout.estimated_prefill_token_rate {
+            column!(batch.estimated_prefill_token_rate);
         } else if Some(index) == layout.finish_details {
             let Some(details) = seq.next_element::<Vec<Option<FinishDetails>>>()? else {
                 break;
@@ -412,6 +440,23 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
             break;
         }
         index += 1;
+    }
+    match (
+        batch.estimated_running_prefill_tokens,
+        batch.estimated_prefill_token_rate,
+    ) {
+        (None, None) => {}
+        (Some(tokens), Some(rate))
+            if tokens.is_finite()
+                && tokens >= 0.
+                && rate.is_finite()
+                && rate >= 0.
+                && (tokens == 0. || rate > 0.) => {}
+        _ => {
+            return Err(serde::de::Error::custom(
+                "invalid estimated prefill work or decay rate",
+            ))
+        }
     }
     Ok(batch)
 }
@@ -616,6 +661,8 @@ impl BatchTokenIDOutSlim {
             kv_total_pages: _,
             num_resident_tokens: _,
             num_waiting_uncached_tokens: _,
+            estimated_running_prefill_tokens: _,
+            estimated_prefill_token_rate: _,
         } = self;
 
         // Absent columns (an engine that declares none) read as `None` for
@@ -928,6 +975,44 @@ mod tests {
             });
         }
         names
+    }
+
+    #[test]
+    fn prefill_work_survives_load_only_frames_and_rejects_invalid_pairs() {
+        let mut names = BASE_COLUMN_NAMES.to_vec();
+        names.extend([
+            FINISHED_STATUS_CODES,
+            FINISHED_MESSAGES,
+            NUM_RESIDENT_TOKENS,
+            NUM_WAITING_UNCACHED_TOKENS,
+            ESTIMATED_RUNNING_PREFILL_TOKENS,
+            ESTIMATED_PREFILL_TOKEN_RATE,
+        ]);
+        let layout = layout_of(&names);
+        for (work, rate, valid) in [
+            (Some(3_000_000_000.), Some(8000.), true),
+            (Some(0.), Some(0.), true),
+            (None, None, true),
+            (Some(-1.), Some(8000.), false),
+            (Some(1.), None, false),
+            (Some(f64::NAN), Some(8000.), false),
+        ] {
+            let batch = BatchTokenIDOutSlim {
+                estimated_running_prefill_tokens: work,
+                estimated_prefill_token_rate: rate,
+                kv_total_pages: 64,
+                ..Default::default()
+            };
+            let bytes = rmp_serde::to_vec(&batch).unwrap();
+            let decoded = decode_slim_batch(&bytes, &layout);
+            assert_eq!(decoded.is_ok(), valid);
+            if valid {
+                let decoded = decoded.unwrap();
+                assert_eq!(decoded.estimated_running_prefill_tokens, work);
+                assert_eq!(decoded.estimated_prefill_token_rate, rate);
+                assert!(decoded.into_outputs().unwrap().is_empty());
+            }
+        }
     }
 
     #[test]

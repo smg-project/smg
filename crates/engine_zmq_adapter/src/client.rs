@@ -2350,7 +2350,7 @@ impl ZmqEngineClient {
         let expected = self.engine_count();
         let loads: Vec<SchedulerLoadSnapshot> = engines
             .iter()
-            .filter_map(|engine| self.reported_load(engine.engine_id.engine_index()?))
+            .filter_map(|engine| self.load_at(engine.engine_id.engine_index()?, sampled_at))
             .collect();
         let all_covered = expected > 0 && loads.len() == expected;
         WorkerLoadResponse {
@@ -2378,7 +2378,7 @@ impl ZmqEngineClient {
         let expected = self.engine_count();
         let expected_ranks = self.meta.tokenspeed.ranks.len().max(expected);
         let loads = loads_by_rank(&self.meta.tokenspeed.ranks, |index| {
-            self.reported_load(index)
+            self.load_at(index, sampled_at)
         });
         let all_covered = expected > 0
             && self.meta.tokenspeed.ranks.len() == expected
@@ -2459,7 +2459,19 @@ impl ZmqEngineClient {
     /// which [`rank_load`](Self::rank_load) finds out by a search of the
     /// engines.
     fn reported_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
-        self.observed_load(engine_index).map(|(load, _)| load)
+        self.load_at(engine_index, std::time::Instant::now())
+    }
+
+    fn load_at(
+        &self,
+        engine_index: u32,
+        sampled_at: std::time::Instant,
+    ) -> Option<SchedulerLoadSnapshot> {
+        self.observed_load(engine_index)
+            .map(|(mut load, received_at)| {
+                load.rebase_prefill_work(received_at, sampled_at);
+                load
+            })
     }
 
     /// One connected engine's report and its original receipt time.
@@ -2482,6 +2494,8 @@ impl ZmqEngineClient {
                         num_waiting_uncached_tokens: load
                             .num_waiting_uncached_tokens
                             .map_or(0, |tokens| i32::try_from(tokens).unwrap_or(i32::MAX)),
+                        estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+                        estimated_prefill_token_rate: load.estimated_prefill_token_rate,
                         ..Default::default()
                     },
                     received_at,

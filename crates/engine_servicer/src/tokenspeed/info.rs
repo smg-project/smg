@@ -279,6 +279,7 @@ fn reported_entry(
         .shared
         .loads
         .estimate(load.dp_rank, load.num_waiting_reqs);
+    let running_work = client.rank_load(load.dp_rank as u32);
     ts::SchedulerLoad {
         dp_rank: figures.dp_rank,
         is_placeholder: false,
@@ -295,6 +296,12 @@ fn reported_entry(
         // the connector's idle-KV override once the rank drains.
         active_token_usage: Some(load.active_token_usage.unwrap_or(figures.usage)),
         num_resident_tokens: load.num_resident_tokens,
+        estimated_running_prefill_tokens: running_work
+            .as_ref()
+            .and_then(|load| load.estimated_running_prefill_tokens),
+        estimated_prefill_token_rate: running_work
+            .as_ref()
+            .and_then(|load| load.estimated_prefill_token_rate),
         // The shared snapshot maps absence to zero; read the wire's presence here.
         num_waiting_uncached_tokens: client
             .engine_load_by_rank(load.dp_rank as u32)

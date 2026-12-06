@@ -2,7 +2,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     sync::{Arc, Mutex, RwLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use openai_protocol::worker::WorkerLoadResponse;
@@ -522,7 +522,9 @@ impl LeastLoadPolicy {
             // A report without a reading gives no facts and keeps its sample
             // instant: the dispatches made at or before it are the engine's
             // by then, whatever the report says of its pressure.
-            report: report.and_then(|(load, _)| self.report_facts(worker, load, pressure_scored)),
+            report: report.and_then(|(load, sampled_at)| {
+                self.report_facts(worker, load, pressure_scored, sampled_at.elapsed())
+            }),
             since_poll_tokens,
             since_poll_requests,
             sampled_at,
@@ -560,10 +562,20 @@ impl LeastLoadPolicy {
         worker: &Arc<dyn Worker>,
         load: &WorkerLoadResponse,
         pressure_scored: bool,
+        sample_age: Duration,
     ) -> Option<ReportFacts> {
         let facts = ReportFacts {
             queued_tokens: self.queued_tokens(load),
-            running_estimated_tokens: self.running_estimated_tokens(load),
+            running_estimated_tokens: if worker.worker_type() == &WorkerType::Prefill {
+                self.running_estimated_tokens(load, sample_age)?
+            } else {
+                load.loads
+                    .iter()
+                    .map(|rank| {
+                        rank.num_running_reqs.max(0) as f64 * self.mean_prefill_tokens as f64
+                    })
+                    .sum()
+            },
             reported_requests: u64::try_from(load.total_running_reqs() + load.total_waiting_reqs())
                 .unwrap_or(0),
             kv_pressure: load.effective_kv_pressure(),
@@ -874,14 +886,34 @@ impl LeastLoadPolicy {
         load.total_waiting_reqs().max(0) as f64 * self.mean_prefill_tokens as f64
     }
 
-    /// Load snapshots do not report remaining running token-work. Keep running
-    /// requests visible after the poll resets dispatch credit, including during
-    /// a mixed-version rollout: optional KV fields must not change this cost.
-    fn running_estimated_tokens(&self, load: &WorkerLoadResponse) -> f64 {
-        load.loads
-            .iter()
-            .map(|rank| rank.num_running_reqs.max(0) as f64 * self.mean_prefill_tokens as f64)
-            .sum()
+    /// Age explicit running work; older ranks keep the request-count estimate.
+    /// A partial or invalid estimate makes the report unreadable.
+    fn running_estimated_tokens(
+        &self,
+        load: &WorkerLoadResponse,
+        sample_age: Duration,
+    ) -> Option<f64> {
+        load.loads.iter().try_fold(0., |sum, rank| {
+            let work = match (
+                rank.estimated_running_prefill_tokens,
+                rank.estimated_prefill_token_rate,
+            ) {
+                (None, None) => {
+                    rank.num_running_reqs.max(0) as f64 * self.mean_prefill_tokens as f64
+                }
+                (Some(work), Some(rate))
+                    if work.is_finite()
+                        && work >= 0.
+                        && rate.is_finite()
+                        && rate >= 0.
+                        && (work == 0. || rate > 0.) =>
+                {
+                    (work - rate * sample_age.as_secs_f64()).max(0.)
+                }
+                _ => return None,
+            };
+            (sum + work).is_finite().then_some(sum + work)
+        })
     }
 
     /// Requests the router holds on `worker` beyond what its report and the
@@ -1285,6 +1317,83 @@ mod tests {
             common::snapshot::test_support::worker_of, grpc::backend_client::BasicWorkerBuilder,
         },
     };
+
+    #[test]
+    fn prefill_work_changes_prefill_selection_and_preserves_decode_selection() {
+        for role in [WorkerType::Prefill, WorkerType::Decode] {
+            let policy = LeastLoadPolicy::new();
+            let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+            let workers: Vec<_> = ["http://a:8000", "http://b:8000"]
+                .into_iter()
+                .map(|url| worker_of(url, role.clone()))
+                .collect();
+            let loads = workers
+                .iter()
+                .enumerate()
+                .map(|(i, worker)| {
+                    (
+                        worker.url().to_string(),
+                        WorkerLoadResponse {
+                            dp_rank_count: 1,
+                            loads: vec![SchedulerLoadSnapshot {
+                                num_running_reqs: if i == 0 { 9 } else { 1 },
+                                estimated_running_prefill_tokens: Some(if i == 0 {
+                                    100.
+                                } else {
+                                    32000.
+                                }),
+                                estimated_prefill_token_rate: Some(8000.),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            feed.publish(&loads);
+            let expected = if role == WorkerType::Prefill { 0 } else { 1 };
+            assert_eq!(
+                policy.select_worker(&workers, &SelectWorkerInfo::default()),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn running_prefill_work_ages_without_changing_waiting_work() {
+        let policy = LeastLoadPolicy::new();
+        let mut report = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                num_running_reqs: 9,
+                num_waiting_uncached_tokens: 45000,
+                estimated_running_prefill_tokens: Some(32000.),
+                estimated_prefill_token_rate: Some(8000.),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.running_estimated_tokens(&report, Duration::from_secs(1)),
+            Some(24000.)
+        );
+        assert_eq!(
+            policy.running_estimated_tokens(&report, Duration::from_secs(5)),
+            Some(0.)
+        );
+        assert_eq!(policy.queued_tokens(&report), 45000.);
+        report.loads[0].estimated_running_prefill_tokens = None;
+        report.loads[0].estimated_prefill_token_rate = None;
+        assert_eq!(
+            policy.running_estimated_tokens(&report, Duration::ZERO),
+            Some(9216.)
+        );
+        report.loads[0].estimated_prefill_token_rate = Some(8000.);
+        assert_eq!(
+            policy.running_estimated_tokens(&report, Duration::ZERO),
+            None
+        );
+    }
 
     /// The selection's debug line names the worker it selected masked.
     #[test]
@@ -1865,7 +1974,7 @@ mod tests {
         load.loads[0].num_running_reqs = 5;
         load.loads[0].num_waiting_reqs = 2;
         let reported = LeastLoadPolicy::new()
-            .report_facts(&w, &load, true)
+            .report_facts(&w, &load, true, Duration::ZERO)
             .expect("a usage that is a number is a reading")
             .reported_requests;
         assert_eq!(reported, 7, "running plus waiting");
@@ -2010,9 +2119,9 @@ mod tests {
         // Two dispatches, then the engine is sampled, then one more.
         policy.select_min_expected_wait(&workers, &[0], &info, "test");
         policy.select_min_expected_wait(&workers, &[0], &info, "test");
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(2));
         let sampled_at = Instant::now();
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(2));
         policy.select_min_expected_wait(&workers, &[0], &info, "test");
         assert_eq!(policy.load_state_for_test("http://a:8000"), (true, 3072, 3));
 
@@ -2480,7 +2589,8 @@ mod tests {
     fn a_report_whose_pressure_is_nan_has_no_reading_for_the_expected_wait() {
         let policy = LeastLoadPolicy::new();
         let worker = make_worker("http://a:8000");
-        let facts = |load: &WorkerLoadResponse| policy.report_facts(&worker, load, true);
+        let facts =
+            |load: &WorkerLoadResponse| policy.report_facts(&worker, load, true, Duration::ZERO);
         // A rank that states no active usage: its usage is its pressure.
         let usage = one_rank_load(0, f64::NAN, 100.0);
         assert!(facts(&usage).is_none(), "the usage");
@@ -2510,7 +2620,9 @@ mod tests {
         }
         // The resident-work score does not read the pressure.
         assert!(
-            policy.report_facts(&worker, &usage, false).is_some(),
+            policy
+                .report_facts(&worker, &usage, false, Duration::ZERO)
+                .is_some(),
             "a NaN pressure under the resident-work score keeps its report"
         );
     }
