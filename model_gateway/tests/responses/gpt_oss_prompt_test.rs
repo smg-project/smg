@@ -582,6 +582,24 @@ async fn the_count_route_counts_a_tool_with_no_description_as_the_messages_route
     assert!(first.contains("// \ntype echo\n"), "{first}");
 }
 
+/// The count route of the Messages route counts a client-sent turn of several calls as that
+/// route renders it: every call a message of its own, followed by its own result.
+#[tokio::test]
+async fn the_count_route_counts_a_turn_of_several_calls_as_the_messages_route_renders_it() {
+    let setup = Setup {
+        template: Some(FIRST_CALL),
+        ..Setup::default()
+    };
+    let mut body = two_calls_messages(setup.model);
+    body.as_object_mut()
+        .expect("a Messages body")
+        .remove("max_tokens");
+    let counted = count_messages(body, &setup).await;
+    assert_eq!(counted.status, StatusCode::OK, "{}", counted.body);
+    let first = counted.prompts.first().map_or("", String::as_str);
+    assert!(first.contains(ONE_CALL_A_MESSAGE), "THE PROMPT: {first:?}");
+}
+
 /// A turn of several calls reaches another model's template through the Messages route as
 /// one message, as before, the thought under the key every template is handed, whichever
 /// parser the request chooses.
@@ -640,6 +658,31 @@ fn the_public_render_functions_read_the_table_of_the_models_name() {
             rendered.text
         );
     }
+}
+
+/// A caller outside the pipeline renders a tool declared with no description through the
+/// public render function of the Messages route as that route does: the table of the
+/// model's name hands the family's template the empty description.
+#[test]
+fn the_public_messages_render_hands_a_tool_with_no_description_the_empty_one() {
+    let tokenizer = MockTokenizer::new()
+        .with_chat_template(JOINS)
+        .expect("chat template");
+    let messages: CreateMessageRequest = serde_json::from_value(json!({
+        "model": "openai/gpt-oss-20b",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tools": [{"name": "echo", "input_schema": {"type": "object", "properties": {}}}],
+    }))
+    .expect("Messages request");
+    let tools = messages.chat_tools();
+    let (rendered, _) = process_messages_with_encoding(&messages, &tokenizer, Some(&*tools))
+        .expect("Messages render");
+    assert!(
+        rendered.text.contains("// \ntype echo\n"),
+        "{:?}",
+        rendered.text
+    );
 }
 
 /// Another model's whole prompt reads byte for byte as before through the public render
