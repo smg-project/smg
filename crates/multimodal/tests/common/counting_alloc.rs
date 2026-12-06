@@ -31,6 +31,12 @@ thread_local! {
     /// one among them; a window that pins an exact count of work done on its own
     /// thread reads this.
     pub static OWN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+
+    /// The buffers of [`LARGE`] bytes or more the calling thread holds now, and the most
+    /// it has held at once since a window set the second to the first. A buffer counts
+    /// on the thread that takes it and on the one that lets it go, so a window reads a
+    /// path that runs on its own thread.
+    pub static HELD: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
 }
 
 /// Adds one call of `size` bytes to the calling thread's own counts.
@@ -38,6 +44,22 @@ fn count_own(size: usize) {
     OWN.with(|own| {
         let [calls, bytes, large] = own.get();
         own.set([calls + 1, bytes + size, large + usize::from(size >= LARGE)]);
+    });
+}
+
+/// Moves the calling thread's [`HELD`] count by a buffer of `size` bytes, taken or let go.
+fn hold(size: usize, taken: bool) {
+    if size < LARGE {
+        return;
+    }
+    HELD.with(|held| {
+        let [now, most] = held.get();
+        let now = if taken {
+            now + 1
+        } else {
+            now.saturating_sub(1)
+        };
+        held.set([now, most.max(now)]);
     });
 }
 
@@ -52,11 +74,13 @@ unsafe impl GlobalAlloc for Counting {
             LARGE_CALLS.fetch_add(1, Ordering::Relaxed);
         }
         count_own(layout.size());
+        hold(layout.size(), true);
         // SAFETY: the layout is the caller's, handed to the system allocator unchanged.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        hold(layout.size(), false);
         // SAFETY: `ptr` came from `alloc` or `realloc` above with this layout.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -68,6 +92,8 @@ unsafe impl GlobalAlloc for Counting {
             LARGE_CALLS.fetch_add(1, Ordering::Relaxed);
         }
         count_own(new_size);
+        hold(layout.size(), false);
+        hold(new_size, true);
         // SAFETY: `ptr` came from `alloc` or `realloc` above with this layout.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
