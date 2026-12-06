@@ -603,6 +603,7 @@ A request judged while a restate writes reads the use and the ceiling that stood
 
 Time has no event, so the engine's upkeep finds the stale reports.
 It runs once a second, and a gate can close that much late.
+A turn can come that much late too: an end restates nothing, and the pass finds the room it freed.
 Of the four events, only a send's count is on a request's road, for a request of any band.
 For each pool its worker stands in, it adds the request and its tokens to the worker's sums and to the pool's, behind one lookup of the worker.
 
@@ -818,8 +819,16 @@ This section is a host's own process.
 
 - **Pacing.**
   A turn books its request's part at once, and the tally counts the send behind it.
-  So a report's room is never handed out twice, and no timer paces a release.
+  So a report's room is never handed out twice, and a booking waits on no timer.
   Between two reports, the upkeep's pass finds the room that ended requests free.
+
+- **The pass paces the turns between two reports.**
+  A turn comes up to a second behind the end that freed its room.
+  Every turn of one pass is given at one instant: under a controller, to the tickets of every gateway.
+
+- **A report's own figures give their room back in one piece.**
+  A `load.` figure stands until its worker's next report, and counts work that ended since.
+  That room comes back together, at that report.
 
 - **Turn.**
   A turn is a decision, never a send.

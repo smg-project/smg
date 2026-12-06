@@ -68,6 +68,11 @@ Set it above the time between two reports, or each report goes stale before the 
 A gateway that runs alone polls each worker's load every 10 seconds by default: `--load-monitor-interval` sets that in seconds, and `--load-monitor-interval-ms` in milliseconds.
 Under a controller the controller polls, every 10 seconds by default, and its own `--load-monitor-interval` sets that.
 
+The engine looks for room at each load report, and once a second in between.
+So a held request's turn can come up to a second after the request that made room for it ended.
+Each model's held requests then get their turns in order, at that instant, until one does not fit: under a controller, at all its gateways.
+Room that a `load.` figure still counts for ended work comes back all at once, at the worker's next report.
+
 A client marks a request as batch work with the header `x-smg-priority: bulk`, which puts it in band -100.
 
 With two workers, the load limit's ceiling is 8: a capacity of 4 for each worker.
