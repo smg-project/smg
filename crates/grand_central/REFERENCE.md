@@ -133,11 +133,10 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Where the gateway serves more than one model, its regular HTTP router states a request that names none under the wildcard `unknown`: a labelled binding that names a model does not take it.
 
 - A match by a request's estimated uncached tokens (`match.uncached_tokens`), beside these things.
-  The engine's placing calls take the estimate, so a host that asks by them takes the field on a `single` and on a `pd-pair` binding: `StageRegistry::asking_by_placing_calls`.
+  The engine's placing calls take the estimate, so a host that asks by them takes the field on a binding of any plan: `StageRegistry::asking_by_placing_calls`.
   Every other host refuses the field, the standalone service among them: no frame carries an estimate.
-  An `epd` binding is refused it.
   The field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
-  A pair's estimate reads its prefill list alone.
+  A pair's estimate reads its prefill list alone, and so does an encode request's, with an item and with none.
   A pair's decode that is decided after its prefill takes no estimate: it is decided by the number of the pair's first call.
   The field stands beside an admission that holds requests: a ticket keeps the depth its request's estimate read, and the call at the ticket's turn matches by it.
   The estimate reads the model's index of cache events alone.
@@ -204,7 +203,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   No case checks those two there yet: one case places that router's pair by a tenant and by a header.
   Under a controller, the gateway's other cases of either plan beside such a match run on its gRPC routes.
   The stock controller takes either plan beside any request field but `match.uncached_tokens`.
-  A host where the engine runs in its own process takes that field too on a `pd-pair` binding, and not on an `epd` one.
+  A host where the engine runs in its own process takes that field too, on a binding of either plan.
   It keeps each of a pair's two records under the binding its own frame's facts resolve to.
   `match.tenant` and `match.priority` need a host that states the fact, as on a binding of one profile.
   The stock controller states both.

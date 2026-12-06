@@ -229,7 +229,7 @@ A band that no entry names reads the admission's own `queue_size` and `queue_tim
 | `header.name` | string | Lower case; listed in `view.headers` | Required in `header` | A request header. |
 | `header.values` | list of strings | Unique | `[]`: the header being present is enough | The values that match. |
 | `prompt_tokens` | map of `min` and `max` | 0 to 4294967295 | Unset | The request's prompt size, as a closed range. |
-| `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; a `single` or a `pd-pair` binding; where the engine estimates it: an SMG gateway, not the standalone controller | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the deepest prefix the index of cache events holds for a worker, or for a pair's prefill. |
+| `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; where the engine estimates it: an SMG gateway, not the standalone controller | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the deepest prefix the index of cache events holds for a worker, or for a prefill. |
 | `labels` | list of strings | Unique | `[]`: no restriction | Worker labels: the binding's requests go only to workers that carry them. |
 
 ### `bindings[].overload`

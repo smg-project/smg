@@ -40,7 +40,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | [Profiles](policy-spec.md#profiles), [bindings](policy-spec.md#bindings), [presets](presets.md), [`view`](policy-spec.md#the-view), [`index`](policy-spec.md#index) | Yes | Yes | Yes | Yes |
 | [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band) | Yes | Yes | Yes | `stating_tenants` |
 | `match.priority` | Yes | Yes over gRPC, on a `single` and on a `pd-pair` binding. Over HTTP: not yet proved | Yes | `stating_priorities` |
-| [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) | Yes, on a `single` binding, beside `override: allowed` too, and on a `pd-pair` binding over gRPC. Not yet proved on a `pd-pair` binding: over HTTP, and beside `override: allowed`. | No | No | `asking_by_placing_calls`, on a `single` or a `pd-pair` binding. |
+| [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) | Yes, on a `single` binding, beside `override: allowed` too, and on a `pd-pair` binding over gRPC. Not yet proved: a `pd-pair` binding over HTTP or beside `override: allowed`, and an `epd` binding. | No | No | `asking_by_placing_calls` |
 | [`match.labels`](policy-spec.md#the-workers-labels) | Yes | Yes | Yes | `holding_labels` |
 | [`override: allowed`](policy-spec.md#a-request-that-names-its-profile) | Yes | Yes | Yes | `naming_profiles` |
 | [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues) | Yes | Yes | Yes: it uses the id that a gateway issued | `issuing_session_ids` |

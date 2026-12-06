@@ -798,6 +798,9 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
 - A pair's estimate reads its prefill list: a prefill computes the prompt.
   What a decode holds is not read.
 
+- An encode request's estimate reads the prefill list of its three lists, whether it states an item or none.
+  What a decode or an encoder holds is not read.
+
 - Where the index names no worker of the list, the estimate is the whole prompt.
   So it is for a prompt of text, and for a model whose host hands no such index.
   A request with no prompt has the estimate 0.
@@ -831,8 +834,7 @@ An SMG gateway says that sum.
 Every other host refuses the field as not in this build.
 The standalone controller is one: no frame carries an estimate.
 
-In this build the field stands on a `single` and on a `pd-pair` binding.
-The validator refuses it by its own path, `bindings[N].match.uncached_tokens`, on a binding of the `epd` plan: no call estimates an encode request's three lists yet.
+The field stands on a binding of any plan: `single`, `pd-pair` or `epd`.
 
 The field stands beside `override: allowed`.
 A request that names its profile is estimated once, where the binding that takes it is looked up, and its decision goes by that number.
@@ -1095,7 +1097,7 @@ A `pd-pair` or an `epd` binding of such a spec can name a `shadow` for each side
 
 ### A pair beside a match on the request
 
-A binding under `pd-pair` can state any request field, and one under `epd` any but `match.uncached_tokens`.
+A binding under `pd-pair` or under `epd` can state any request field.
 A host takes it where the engine runs in its own process, and the standalone service takes it too.
 `match.tenant` and `match.priority` need a host that states the fact, as under `single`.
 `match.uncached_tokens` needs a host whose engine takes the estimate, and no standalone service does: [its rules](#the-estimated-uncached-tokens).
@@ -1168,8 +1170,8 @@ Both pick their decode by `decode`.
 - The pair of a request with encode items reads the key so too.
   The key places that pair's sides alone: each item's encoder is picked by the item's own key.
 
-- An SMG gateway states an encode request's prompt size, its headers and its caller.
-  So a binding under `epd` matches on any request field but `match.uncached_tokens` there.
+- An SMG gateway states an encode request's prompt size, its headers and its caller, and its engine takes the estimate.
+  So a binding under `epd` matches on any request field there.
 
 - In the standalone service a pair's kept record and its later decode's each name the binding their own frame's facts resolve to.
   A call that states its request again names the pair's own binding.

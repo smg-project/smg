@@ -2,6 +2,7 @@
 
 mod admitted;
 mod budget;
+mod by_estimate;
 mod by_request;
 mod canary;
 mod encoders_load_limit;

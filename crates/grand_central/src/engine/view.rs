@@ -1392,13 +1392,14 @@ pub struct RequestFacts<'a> {
     /// tokens take off its size ([`Self::uncached_tokens`]). The engine's
     /// own placing call states it, once a call, under a document a binding
     /// of which matches by that estimate (`match.uncached_tokens`). A
-    /// pair's list is its prefill list, and a pair's decode decided again
-    /// states the count of the pair's first call. `0` under every other
-    /// document, for a request no call of the engine made, for an encode
-    /// request, and where the index names no worker of the list for the
-    /// prompt. A count of blocks, since it fills the two bytes the facts
-    /// had spare: a count of tokens would grow them. In-process only: no
-    /// frame carries it.
+    /// pair's list is its prefill list, of its two lists and of an encode
+    /// request's three, and a pair's decode decided again states the count
+    /// of the pair's first call. `0` under every other document, for a
+    /// request no call of the engine made, for a request over no list, and
+    /// where the index names no worker of the list for the prompt. A count
+    /// of blocks, since it fills the two bytes the facts had spare: a
+    /// count of tokens would grow them. In-process only: no frame carries
+    /// it.
     pub(crate) held_blocks: u16,
 }
 

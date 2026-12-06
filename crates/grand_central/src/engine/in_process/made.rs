@@ -617,17 +617,17 @@ impl<'r, 'a> Made<'r, 'a> {
     /// read under `spec`, a document a binding of which matches by them
     /// ([`RequestFacts::uncached_tokens`]): the leading blocks of the
     /// prompt that a worker of the request's list holds, a pair's prefill
-    /// list, the call's one count ([`Self::held_blocks`]), and the size
-    /// those blocks were counted with. Where no making hashed the prompt
-    /// yet it is hashed here, into the call's one value and as its making
-    /// hashes it: whole, since the estimate itself reads the list under
-    /// such a document, and placed on no ring. The making behind this
-    /// borrows the value and the count kept with it.
+    /// list and an encode request's, the call's one count
+    /// ([`Self::held_blocks`]), and the size those blocks were counted
+    /// with. Where no making hashed the prompt yet it is hashed here, into
+    /// the call's one value and as its making hashes it: whole, since the
+    /// estimate itself reads the list under such a document, and placed on
+    /// no ring. The making behind this borrows the value and the count
+    /// kept with it.
     ///
-    /// A request over an encode request's three lists, or over none, is
-    /// estimated whole with no block hashed: no list is asked for it, and
-    /// the facts stay as they are. So do those of a call that states no
-    /// prompt, whose estimate is zero.
+    /// A request over no list is estimated whole with no block hashed: no
+    /// list is asked for it, and the facts stay as they are. So do those
+    /// of a call that states no prompt, whose estimate is zero.
     ///
     /// Out of line and cold: a request under any other document runs none
     /// of it.
@@ -635,8 +635,7 @@ impl<'r, 'a> Made<'r, 'a> {
     #[inline(never)]
     fn estimated(&self, spec: &AppliedSpec, facts: &mut RequestFacts<'_>) {
         let prompt = self.request.prompt;
-        let lists = &self.request.lists;
-        let listed = matches!(lists, WorkerLists::Single(_) | WorkerLists::Pair(_));
+        let listed = !matches!(self.request.lists, WorkerLists::None);
         if listed && (prompt.tokens.is_some() || prompt.text.is_some()) {
             let hashes = self.hashes_of_call(spec, false);
             facts.block_size = hashes.block_size();
@@ -649,9 +648,10 @@ impl<'r, 'a> Made<'r, 'a> {
     /// ([`super::overlap::deepest_held`]): what the estimate of the
     /// request's uncached tokens takes off its prompt's size
     /// ([`RequestFacts::uncached_tokens`]). A pair's list is its prefill
-    /// list: a prefill computes the prompt. None where the index names no
-    /// worker for the request, and for a request over an encode request's
-    /// three lists or over none: such a request is estimated whole.
+    /// list, of a pair's two lists and of an encode request's three: a
+    /// prefill computes the prompt. None where the index names no worker
+    /// for the request, and for a request over no list: such a request is
+    /// estimated whole.
     ///
     /// One estimate a call. The first count taken is kept with the call's
     /// value of the prompt's hashes (`hashes`), and every later statement
@@ -697,7 +697,8 @@ impl<'r, 'a> Made<'r, 'a> {
         let lent = match &self.request.lists {
             WorkerLists::Single(lent) => Some(*lent),
             WorkerLists::Pair(lists) => Some(lists.prefill),
-            WorkerLists::None | WorkerLists::Encode(_) => None,
+            WorkerLists::Encode(lists) => Some(lists.pair.prefill),
+            WorkerLists::None => None,
         };
         let members = lent.and_then(|lent| self.engine.members_under(spec, lent));
         let held = members.map_or(0, |members| {

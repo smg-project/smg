@@ -103,7 +103,7 @@ All but `match.labels` match a request, and a request must meet every one that t
 | `match.model` | An exact id, `prefix*`, `*suffix` or `*`. | `*` |
 | `match.phase` | The kind of worker the decision is for: a list of `single`, `prefill`, `decode` and `encode`. | Every phase |
 | `match.prompt_tokens` | A prompt size from `min` to `max`; write one bound or both. | Every size |
-| `match.uncached_tokens` | An estimate of the request's uncached tokens from `min` to `max`; write one bound or both. A `single` or `pd-pair` binding takes it, and no standalone service does: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
+| `match.uncached_tokens` | An estimate of the request's uncached tokens from `min` to `max`; write one bound or both. A binding of any plan takes it, and no standalone service does: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
 | `match.header` | A header's `name`, and the `values` that match. | Every request |
 | `match.tenant` | One tenant id. | Every request |
 | `match.priority` | A priority band from `min` to `max`. | Every band |

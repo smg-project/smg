@@ -15,7 +15,7 @@
 //!
 //! [`InForce::named`]: crate::engine::in_process::document::InForce::named
 
-use super::{declined, pair, placed_under, single, Call, Made, PlaceRequest, Unplaced};
+use super::{declined, encode, pair, placed_under, single, Call, Made, PlaceRequest, Unplaced};
 use crate::{
     engine::{
         decision::PROFILE_OVERRIDE,
@@ -302,8 +302,9 @@ impl InProcess {
 /// the making, a later ask, a ticket's issue and a pair's guard.
 ///
 /// A pair is asked its decision over its two lists, as [`placed_under`]
-/// asks every pair. A single request is asked its decision over its one
-/// list ([`single`]), whatever `own` asks a single request first. That
+/// asks every pair, and an encode request over its three
+/// ([`encode::three_in`]). A single request is asked its decision over its
+/// one list ([`single`]), whatever `own` asks a single request first. That
 /// word is of the places a pick, a draw or a key's word decides ahead of a
 /// request's making, and it is the document's, of its single places alone:
 /// a document of pairs says it of none. No such ask answers this request.
@@ -312,8 +313,8 @@ impl InProcess {
 ///
 /// A document that names a target source reads a named worker first:
 /// [`placed_under`] answers under it, and the validator takes no such
-/// source beside a match by a fact. A request over no list or over an
-/// encode request's three is [`placed_under`]'s too.
+/// source beside a match by a fact. A request over no list is
+/// [`placed_under`]'s too: no estimate is taken of it.
 ///
 /// Out of line and cold: a request that names no profile, and one whose
 /// binding no estimate found, run none of it.
@@ -325,7 +326,7 @@ fn placed_by_count<'a>(
     held: u16,
 ) -> Result<Placement<'a>, Unplaced> {
     let spec = &own.document.spec;
-    let listed = matches!(request.lists, WorkerLists::Single(_) | WorkerLists::Pair(_));
+    let listed = !matches!(request.lists, WorkerLists::None);
     if !listed || spec.names_target() {
         return placed_under(own, request);
     }
@@ -339,6 +340,7 @@ fn placed_by_count<'a>(
     match request.lists {
         WorkerLists::Single(list) => single(own, request, Some(list), &mut call),
         WorkerLists::Pair(ref lists) => pair::place(own, request, lists, &mut call),
-        WorkerLists::None | WorkerLists::Encode(_) => placed_under(own, request),
+        WorkerLists::Encode(ref lists) => encode::three_in(own, request, lists, &mut call),
+        WorkerLists::None => placed_under(own, request),
     }
 }
