@@ -1023,7 +1023,11 @@ fn named_places<'m>(
     if base.key_place_of(profiles) {
         return made;
     }
-    match engine.named_under(document, request, name) {
+    // No frame carries an estimate: the count beside the name is none here.
+    match engine
+        .named_under(document, request, name)
+        .map(|(named, _)| named)
+    {
         Ok(None | Some((None, _))) if base.head_rule_of(profiles).is_some() => made,
         Ok(Some((Some(deciding), _))) => {
             // A pair whose sides read the ring by two words has no one
@@ -2038,7 +2042,8 @@ impl<G: Generation> Asked<'_, G> {
             // decided by that one. A name that document cannot number is
             // kept nowhere, and the call then states none. No later call
             // of a single request reads its name.
-            let binding = engine.naming_binding(&document, request).ok().flatten();
+            let binding = engine.naming_binding(&document, request).ok();
+            let binding = binding.and_then(|(binding, _)| binding);
             let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
             placement.named = binding.and_then(numbered);
         }

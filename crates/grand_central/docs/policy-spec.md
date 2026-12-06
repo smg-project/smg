@@ -832,12 +832,10 @@ Every other host refuses the field as not in this build.
 The standalone controller is one: no frame carries an estimate.
 
 In this build the field stands on a `single` and on a `pd-pair` binding.
-The validator refuses it by its own path, `bindings[N].match.uncached_tokens`, beside each of these:
+The validator refuses it by its own path, `bindings[N].match.uncached_tokens`, on a binding of the `epd` plan: no call estimates an encode request's three lists yet.
 
-| Beside the field | Why |
-|---|---|
-| The `epd` plan, on its own binding. | No call estimates an encode request's three lists yet. |
-| `override: allowed`, on its binding or on one the same request can take. | The name's lookup finds the request's binding a second time. |
+The field stands beside `override: allowed`.
+A request that names its profile is estimated once, where the binding that takes it is looked up, and its decision goes by that number.
 
 The match's estimate reads the index of cache events alone in this build.
 It reads no record of sent prefixes and no tree that a host lends.

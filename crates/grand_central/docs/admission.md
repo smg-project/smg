@@ -2088,7 +2088,8 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11 and 12 are built i
     A pair's lookup reads its prefill list, and its decode decided again states the count that the pair's first call took.
 
     The field stands beside an `enforce` admission that states a load limit: a ticket keeps the depth that its request's lookup read, and the call at its turn matches by it.
-    In this build the validator refuses the field under the `epd` plan, and beside `override: allowed`.
+    It stands beside `override: allowed` too: for a request that names its profile, the lookup of its binding takes the call's one estimate, and the placing states that count.
+    In this build the validator refuses the field under the `epd` plan.
     A controller refuses a spec that states it, until piece 13.
 
 12. **A load limit's new term**, with a request's part by the estimate and its bench cells.
