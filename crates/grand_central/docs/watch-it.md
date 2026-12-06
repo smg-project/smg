@@ -87,7 +87,8 @@ Under a spec of your own, `smg_worker_selection_total` counts a request under it
 The four `smg_*_policy_branch_total` series and `smg_kv_index_lookup_seconds` are not written under Grand Central.
 [Run Grand Central inside the gateway](run-in-the-gateway.md#what-changes-for-your-metrics) lists all eight families that stop.
 
-To compare a spec with the built-in policies, read the request series, which keep their names: `smg_router_request_errors_total`, `smg_router_ttft_seconds` and `smg_router_request_duration_seconds`.
+To compare a spec with the built-in policies, read the request series, which keep their names: `smg_router_request_errors_total` and `smg_router_request_duration_seconds`.
+The first token has two series: the gRPC routers write `smg_router_ttft_seconds`, for streamed answers alone, and the HTTP pair route writes `smg_pd_ttft_seconds`.
 
 ## Series of the controller
 
@@ -123,7 +124,7 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 | `smg_policy_faults_total` rises. | Grand Central caught a panic: a decision, an event or its upkeep failed. |
 | No controller shows `leader` in `smg_grand_central_state`. | No controller decides. Each gateway decides by itself, except for the low-priority requests an admission holds under `enforce`: those wait, and get a 429 at their longest wait. |
 | `smg_grand_central_replication_synced` is 0 on a standby, where standbys copy their leader's worker list. A standby that copies nothing, as under TLS, reads 0 for good. | That standby cannot serve gateways their worker list, and a planned hand-over waits for a standby in sync. |
-| On a gateway under a controller, the share of `smg_worker_selection_total` under `policy="controller"` falls. | That gateway decides by itself: its controller is late or away, or has no spec. |
+| On a gateway under a controller, the share of `smg_worker_selection_total` under `policy="controller"` falls, leaving out `worker_type="encode"`. | That gateway decides by itself: its controller is late or away, or has no spec. An encoder never counts under `controller`. |
 | `smg_grand_central_decide_busy_total` rises fast. | Gateways are deciding by themselves, without the controller's fleet-wide counts, or keeping held requests waiting and asking again. |
 | `smg_grand_central_decide_no_decision_total{cause="document_awaited"}` rises. | The controller has no spec. |
 | `smg_policy_spec_apply_total{result="rejected"}` rises. | A spec change was refused, and the old spec still runs. |
