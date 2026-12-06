@@ -296,33 +296,25 @@ impl<'a> Definitions<'a> {
     /// Whether every local pointer in `schema` names something, and every pointer in what it
     /// names, as far as the pointers reach: the definitions travel with the property, so a pointer
     /// at nothing inside one of them reaches the engine too. A definition that names itself is
-    /// followed once.
+    /// followed once. The pointers are followed from a pending list, as [`Self::reached_from`]
+    /// follows them, so a long chain of definitions takes no deeper stack than one of them.
     pub(super) fn pointers_resolve(self, schema: &Value) -> bool {
-        self.whole || self.pointers_resolve_from(schema, &mut HashSet::new())
-    }
-
-    fn pointers_resolve_from<'s>(self, schema: &'s Value, followed: &mut HashSet<&'s str>) -> bool
-    where
-        'a: 's,
-    {
-        match schema {
-            Value::Object(map) => map.iter().all(|(key, value)| {
-                let local = value
-                    .as_str()
-                    .filter(|pointer| is_reference(key) && pointer.starts_with('#'));
-                let named_resolves = local.is_none_or(|pointer| match self.resolve(pointer) {
-                    None => false,
-                    Some(target) => {
-                        !followed.insert(pointer) || self.pointers_resolve_from(target, followed)
-                    }
-                });
-                named_resolves && self.pointers_resolve_from(value, followed)
-            }),
-            Value::Array(items) => items
-                .iter()
-                .all(|item| self.pointers_resolve_from(item, followed)),
-            _ => true,
+        if self.whole {
+            return true;
         }
+        let mut followed: HashSet<&str> = HashSet::new();
+        let mut pending: Vec<&Value> = vec![schema];
+        while let Some(node) = pending.pop() {
+            for pointer in local_pointers(node) {
+                let Some(target) = self.resolve(pointer) else {
+                    return false;
+                };
+                if followed.insert(pointer) {
+                    pending.push(target);
+                }
+            }
+        }
+        true
     }
 
     /// The property's schema as the engine gets it: its annotations dropped, and the root's
