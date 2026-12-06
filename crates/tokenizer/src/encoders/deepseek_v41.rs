@@ -29,10 +29,10 @@ pub use super::deepseek_v32::ThinkingMode;
 // own doc comments.
 use super::{
     deepseek_common::{
-        after_last_user, at_or_after_last_user, drop_thinking_messages, encode_arguments_to_dsml,
-        has_tools, merge_tool_messages, push_tools_and_response_format, render_system_message,
-        render_v4_tools_template, sort_tool_results_by_call_order, task_sp_token, text, to_json,
-        tool_schemas, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
+        after_last_user, at_or_after_last_user, drop_thinking_messages, has_tools,
+        merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
+        render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
+        task_sp_token, text, to_json, tool_schemas, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
     },
     truthy, RendererProfile,
 };
@@ -585,30 +585,29 @@ fn render_assistant(
     }
     prompt.push_str(&mark_grounding_tokens(turn.content));
     if let Some(tool_calls) = &turn.tool_calls {
-        prompt.push_str(&tool_calls_block(tool_calls));
+        push_tool_calls_block(prompt, tool_calls);
     }
     if !turn.wo_eos() {
         prompt.push_str(EOS);
     }
 }
 
-/// The tool calls block after a blank line: each call's invoke tags around
-/// its DSML arguments, inside the dialect's block tags.
-fn tool_calls_block(tool_calls: &[Value]) -> String {
-    let calls: Vec<String> = tool_calls
-        .iter()
-        .map(|tool_call| {
-            let name = text(tool_call, "name");
-            let arguments = tool_call.get("arguments").unwrap_or(&Value::Null);
-            let args = encode_arguments_to_dsml(arguments, &DSML_TAGS);
-            format!(
-                "<{DSML}{invoke} name=\"{name}\">\n{args}\n</{DSML}{invoke}>",
-                invoke = DSML_TAGS.invoke,
-            )
-        })
-        .collect();
-    let joined = calls.join("\n");
-    format!("\n\n<{DSML}{TOOL_CALLS_BLOCK_NAME}>\n{joined}\n</{DSML}{TOOL_CALLS_BLOCK_NAME}>")
+/// The tool calls block after a blank line, written onto the end of
+/// `prompt`: each call's invoke tags around its DSML arguments, inside the
+/// dialect's block tags.
+fn push_tool_calls_block(prompt: &mut String, tool_calls: &[Value]) {
+    prompt.extend(["\n\n<", DSML, TOOL_CALLS_BLOCK_NAME, ">\n"]);
+    for (index, tool_call) in tool_calls.iter().enumerate() {
+        if index > 0 {
+            prompt.push('\n');
+        }
+        let name = text(tool_call, "name");
+        let arguments = tool_call.get("arguments").unwrap_or(&Value::Null);
+        prompt.extend(["<", DSML, DSML_TAGS.invoke, " name=\"", name, "\">\n"]);
+        push_arguments_dsml(prompt, arguments, &DSML_TAGS);
+        prompt.extend(["\n</", DSML, DSML_TAGS.invoke, ">"]);
+    }
+    prompt.extend(["\n</", DSML, TOOL_CALLS_BLOCK_NAME, ">"]);
 }
 
 /// What follows the turn: nothing when a next message exists and is not an
