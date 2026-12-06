@@ -1087,6 +1087,13 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A tally that credits a remainder counts what is left of an owed send, by what the send's decision said the worker holds.
 
+- Where an admission with a load limit is on and no stage of the spec reads a tally, sends are counted for those load limits alone.
+  The place one pick decides then owes its send only over a list that shares a worker with a load limit's pool.
+
+- A worker that enters such a pool is read without the sends placed on it earlier.
+  The load limit reads it low by each until its request ends or a later load report covers the send.
+  A stage that a later spec brings reads its tally without those sends too.
+
 - A pair whose request states a later decode holds its lease under either spec.
   A tally that a later spec brings does not count a decision with no lease and no send owed.
   A later pick that reads the tally is made without that send.

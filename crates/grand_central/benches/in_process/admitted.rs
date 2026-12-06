@@ -44,6 +44,17 @@
 //! A single request's cell has no encoders: under this word its run is
 //! `elsewhere`'s own.
 //!
+//! `--admission elsewhere-asked`: `elsewhere`'s document, with the other
+//! model's own list of the run's workers asked once ahead of the run, by
+//! one request of that model ([`pooled`]). The workers then stand in the
+//! admission's pool, as the workers that two models share do, and a load
+//! limit reads each send to them: every request of the run owes its send.
+//! Under `elsewhere` no pool takes a worker of the run's list: where the
+//! document's counts of sends serve its load limits alone, no load limit
+//! reads a send over that list, and a request of the run owes none. The
+//! count beside `elsewhere`'s is what a list whose workers a pool shares
+//! pays for its send. A single request's cell takes the word.
+//!
 //! `--admission enforced-issue` and `enforced-turn` time a ticket. The
 //! admission holds band 0 under `enforce` by one load limit that a single
 //! request fills: its ceiling is a request and a half, so the load limit is
@@ -200,7 +211,7 @@
 
 use smg_grand_central::{
     document::{AppliedSpec, BindingAdmission, PolicySpec},
-    engine::{PlaceRequest, Ticket, Unplaced, WorkerLists},
+    engine::{InProcess, PlaceRequest, PublishedList, Ticket, Unplaced, WorkerLists},
     stages::StageRegistry,
     tracking::{Placement, ReleaseReason},
 };
@@ -633,6 +644,31 @@ pub(super) fn applied(
     applied.expect("stock stages over one pool or a pair's two: no other cell takes an admission")
 }
 
+/// Under `--admission elsewhere-asked`: the other model's own list of the
+/// run's workers, as `list` publishes it, asked once ahead of the run by a
+/// request of that model. The list's first ask enters its workers in the
+/// admission's pool, so a load limit reads each send to them and every request
+/// of the run owes its send. The run keeps the list to its end: a pool is
+/// the workers of its lists that stand. `None` under any other word.
+pub(super) fn pooled(
+    run: &Run,
+    engine: &'static InProcess,
+    list: impl FnOnce() -> PublishedList,
+) -> Option<PublishedList> {
+    let list = run.pooled.then(list)?;
+    assert!(
+        !run.cell.name.starts_with("encode_"),
+        "--admission elsewhere-asked: a single request's cell"
+    );
+    let request = PlaceRequest::of("another-model", WorkerLists::Single(list.lent()));
+    drop(
+        engine
+            .place(&request)
+            .expect("the other model's request is placed"),
+    );
+    Some(list)
+}
+
 /// One request of the run by the one call, with the ticket it waited on.
 pub(super) fn asked<'h>(host: &'h Host, ticket: Option<Ticket>) -> Result<Placement<'h>, Unplaced> {
     let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
@@ -721,6 +757,7 @@ pub(super) fn word(run: &Run) -> String {
         Some(true) if run.shared => " admission=shared",
         Some(true) => " admission=held",
         Some(false) if run.elsewhere_encoders => " admission=elsewhere-encoders",
+        Some(false) if run.pooled => " admission=elsewhere-asked",
         Some(false) if run.elsewhere => " admission=elsewhere",
         Some(false) if run.enforced => " admission=enforced-unheld",
         Some(false) if run.shared => " admission=shared-unheld",

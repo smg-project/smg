@@ -538,10 +538,12 @@ pub(super) enum SingleFirst {
     /// ([`Engine::singles_alone_or_made`](crate::engine::Engine::singles_alone_or_made)).
     /// So nothing of a plain request of the first kind is built: its
     /// placement owes its send, as the pick of a decision's pass owes it
-    /// under such a document. A request of any other place is asked its
-    /// decision behind that ask, which named no pick for it, and the
-    /// decision asks none again. A request that is not plain, or that
-    /// states a route's rule, is asked a decision.
+    /// under such a document. It owes none where the counts serve the load
+    /// limits alone and its list shares no worker with a pool of a load
+    /// limit ([`FirstAsk::sends_serve_load_limits`]). A request of any other
+    /// place is asked its decision behind that ask, which named no pick for
+    /// it, and the decision asks none again. A request that is not plain,
+    /// or that states a route's rule, is asked a decision.
     ///
     /// It stands last: the call's out-of-line arm tells it from the draw
     /// by one comparison more (`place::first_ahead`).

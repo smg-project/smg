@@ -417,8 +417,36 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 
 - **The engine's own sends.**
   A `sent.` term reads that side's tally of sends: what this host sent a worker that no report states yet.
-  The tally takes every send a profile hears of, whichever profile decided it.
+  The tally takes every send a profile hears of, whichever profile decided it, but one.
   So a load limit counts a request from its send on.
+
+- **The exception: a send that nothing could read.**
+  Under a spec whose stages read no tally, the load limits alone read one.
+  The place that one pick decides then states its send and its end only where its list names a worker of a load limit's pool.
+  [Cost](#cost) counts the saving.
+
+- **A worker that a pool takes later comes without those sends.**
+  A pool takes a worker at the next request of its admission that this engine decides.
+  That follows a host's start, a push that turns a load limit on or widens a pool, a relabel, or a registration.
+
+- **The load limit reads that worker low by each such send.**
+  Under `enforce` it can pass its ceiling by as many, or admit a held band's request by them.
+
+- **It reads low until the request ends**, or until a report sampled at or after the send states it.
+  `sent_ttl_ms` has no part: such a spec can write none.
+
+- **Against a load limit that counted the send**, it lasts as long where the host tells the request's end.
+  Where an end takes nothing, it lasts until that report, a stale report or [the worker's own change](policy-spec.md#the-tally-of-sends).
+
+- **A stage that a later spec brings reads its tally without them too.**
+  It moves picks until each such worker's next report, and passes no load limit's ceiling.
+
+- **Under a controller the gateway's own load limit judges only what its own engine decides.**
+  It counts no send that its controller placed, and no report reaches it.
+
+- **A missed send reads low there until its request ends.**
+  Against a load limit that counted it, it lasts as long where that end is told.
+  Where an end takes nothing, it lasts until the worker's own change, or until the tally's far bound lets the send go.
 
 - **A send leaves a load limit at its request's end**, where its host tells that end.
   The load limit reads the tally less the ended sends, from its worker's next restate on: a second at most.
@@ -1369,6 +1397,7 @@ Log lines come at an edge, and none at a request:
 | A gateway leaves a controller with requests in flight. | No end is told for them. The controller releases its leases one grace period after its session ends, and each one found dispatched ends its send. |
 | A gateway starts again under its name within the grace period. | Its `Hello` says that it holds nothing. The controller drops the tickets of the process before, then releases each of its dispatched leases, and each ends its send. |
 | Workers are replaced under held requests. | Tickets belong to the admission and the model. An empty pool sheds them at once. One engine writes the series, by admission. |
+| A worker enters a load limit's pool with sends that nothing counted. | The load limit reads it low by them until their requests end or a report states them. Under `enforce` it can pass its ceiling by as many. |
 | A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. `queue_timeout_ms` bounds the wait, and the counts by band show it. A `starvation_threshold_ms` in the band's entry lets its first ticket go ahead. |
 | A reserve is set too high, and a pool idles while low bands wait. | Count-only comes first. `load_limit_use_ratio` then stands under one less the reserves, while `would-hold` counts the low bands. |
 | Refused requests retry together. | Each refusal draws its retry hint from a range, by its request's seed. A client that ignores the hint is not held back by it. |
@@ -1439,12 +1468,16 @@ Log lines come at an edge, and none at a request:
   Its placement states its send and its end, and each count of sends and the load limits take both.
 
 - **The call picks that place ahead of the request's maker** where the request of every other single place of the spec is built.
-  `round_robin` then reads 1757.1 to 1764.9 instructions a decision, where a lease read 2472.0 to 2473.1.
+  `round_robin` then read 1757.1 to 1764.9 instructions a decision, where a lease read 2472.0 to 2473.1.
 
 - **Telling its end costs such a request 261.4 to 269.0 instructions**, under `round_robin`, `random`, `passthrough` and `power_of_two`.
   The pick inside a decision read 1684.9 to 1687.3 under `round_robin`, and told no end.
 
-- **With no admission in the spec** `round_robin` reads 508.0 to 508.2 there: the send's count stands, and a later change takes it.
+- **Where the load limits alone read the tallies**, that placement states no send and no end over a list that names no worker of a load limit's pool.
+  `round_robin` then reads 528.9 to 529.2, against 508.0 to 508.2 with no admission.
+
+- **Over a list that names one** it states both: `round_robin` then reads 1809.1 to 1816.6.
+  The test of the list's word costs a request that states a route's rule 6.5 to 8.7 instructions there.
 
 - **A decision made with no request built** holds no lease there either: `power_of_two` reads 4114.0 to 4149.7, where a lease read 4398.5 to 4430.4.
   A request the call builds keeps its lease, as do a pair, an encode request and a request of a host that asks `decide_at`.

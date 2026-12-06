@@ -226,6 +226,65 @@ pub(super) fn encoders_asked_over(
 }
 
 impl PoolMembers {
+    /// Whether a pool that a load limit counts ever took one of this list's
+    /// workers
+    /// ([`Admitted::lists_one`](crate::engine::framework::admission::Admitted::lists_one)):
+    /// whether a send over the list can move a load limit. Asked under a
+    /// document whose counts of sends serve load limits alone
+    /// ([`FirstAsk::sends_serve_load_limits`](super::first_ask::FirstAsk::sends_serve_load_limits)),
+    /// where a place over a list that answers no owes no send.
+    ///
+    /// The answer is kept on the list. A yes stands for as long as the list
+    /// does, at one load of the list's word: a place that owes its send
+    /// reads no more of the question. A worker that leaves the admissions'
+    /// set leaves its host's next list, and until then the list that names
+    /// it owes a send no load limit reads, as every such place did. A no is
+    /// kept beside the number of the admissions' set it was read under, and
+    /// holds while that number stands ([`Self::listed_since`]).
+    #[inline]
+    pub(super) fn listed(&self, own: Loaded<'_, '_>) -> bool {
+        let word = self.listed.load(Relaxed);
+        word & 1 != 0 || self.listed_since(own, word)
+    }
+
+    /// The word of a list that was never asked ([`Self::listed`]): a no
+    /// under a number that the set of no admission reaches.
+    pub(super) const LISTED_UNASKED: u64 = u64::MAX << 1;
+
+    /// [`Self::listed`] for a list whose kept answer `word` is a no: the
+    /// no stands where the number of the admissions' set is the one it was
+    /// read under, at one load of that number. A list whose number moved,
+    /// and one that was never asked, is read again, out of line
+    /// ([`Self::listed_anew`]). A document with no admission answers yes:
+    /// the place owes its send, as it did.
+    #[inline]
+    fn listed_since(&self, own: Loaded<'_, '_>, word: u64) -> bool {
+        let Some(admitted) = own.document.spec.engine().admitted() else {
+            return true;
+        };
+        let born = admitted.listed_born();
+        word >> 1 != born && self.listed_anew(own, born)
+    }
+
+    /// [`Self::listed`] where the admissions' set moved behind the list's
+    /// kept no, or the list was never asked: the list's ids are asked of
+    /// the set, and the answer is kept, a no under `born`, the number read
+    /// ahead of the set. A set that moves between the two reads is read
+    /// again at the list's next ask: a no never stands under a number later
+    /// than its set's.
+    #[cold]
+    #[inline(never)]
+    fn listed_anew(&self, own: Loaded<'_, '_>, born: u64) -> bool {
+        let spec = &own.document.spec;
+        let Some(admitted) = spec.engine().admitted() else {
+            return true;
+        };
+        let listed = admitted.lists_one(self.records(spec, &own.clock).ids());
+        let word = born << 1 | u64::from(listed);
+        self.listed.store(word, Relaxed);
+        listed
+    }
+
     /// The load limits of the admission that the bindings of `model` at
     /// `phase` name, where it is on, and whether each of those bindings
     /// names it
