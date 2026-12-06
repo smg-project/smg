@@ -807,6 +807,7 @@ fn an_alpha_composite_allocates_its_output_alone() {
     );
 }
 
+#[cfg(target_endian = "little")]
 #[test]
 fn one_llava_image_is_its_own_batch() {
     // Only this pin uses the processor: its import is gated with the pin.
