@@ -16,7 +16,7 @@ Every word here is one the crate's own pages use.
 | policy spec | The YAML or JSON document that holds Grand Central's rules. The reference and the design call it the policy document, or the document. | |
 | classic | The gateway's own routing policies, which choose the workers while Grand Central is off. The pages also call them the built-in policies. | |
 | controller | The standalone service, the `smg-grand-central` program, which gateways ask for decisions over gRPC. The pages also call it the service, the stock controller or a served controller. | |
-| engine | Grand Central's decision code: it takes a spec, a request and a list of workers, and answers with a decision. | A worker's engine, which is the model server itself, and the runtime families that `view.engines` lists. |
+| engine | Grand Central's decision code: it takes a spec, a request and a list of workers, and answers with a decision. | A worker's engine, which is the model server itself. A runtime family, in `view.engines`, the first name of `view.runtimes`, and in the label value `engines`. |
 | host | A program that embeds the engine: the SMG gateway, the standalone service, or any program that links the library. | |
 | profile | One named way to choose a worker: filters, then scorers, then one picker. | |
 | binding | A rule that says which requests use which profile; the first binding that matches decides. | |
@@ -107,7 +107,7 @@ Every word here is one the crate's own pages use.
 | Term | What it means | Not to be confused with |
 |---|---|---|
 | generation | The spec's number; zero asks the service to number the spec. | |
-| view | The spec's block that limits what a decision may read of a request and of a worker: the headers, labels, zones and engine families a stage may read, among others. | |
+| view | The spec's block that limits what a decision may read of a request and of a worker: the headers, labels, zones and runtime families a stage may read, among others. | |
 | match | A binding's block of fields. Each matches a request, by a fact such as its model, phase, prompt size, header, tenant or priority, except `labels`, which limits the workers. | In the cache stages, the part of a prompt's prefix that a worker holds. |
 | tenant | The caller a request belongs to, under the gateway's own key for that caller. | |
 | priority band | A request's class as a number, 200, 100, 0 or -100, and 0 when the request names none; the `x-smg-priority` header names the class. | |

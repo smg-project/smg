@@ -108,12 +108,15 @@ fn the_view_lists_are_capped_named_and_listed_once() {
         let names: Vec<String> = (0..count).map(|n| format!("\"n{n}\"")).collect();
         format!("[{}]", names.join(","))
     };
+    // Each list under a key a document writes it by, and the name a
+    // refusal says: the runtime list is `view.runtimes` under both its keys.
     let caps = [
-        ("labels", MAX_LABELS),
-        ("zones", MAX_ZONES),
-        ("engines", MAX_ENGINES),
+        ("labels", "labels", MAX_LABELS),
+        ("zones", "zones", MAX_ZONES),
+        ("runtimes", "runtimes", MAX_ENGINES),
+        ("engines", "runtimes", MAX_ENGINES),
     ];
-    for (field, max) in caps {
+    for (field, told, max) in caps {
         let at_cap = spec_with_view(&format!(r#"{{"{field}":{}}}"#, list(max)));
         assert!(at_cap.validate().is_ok(), "{field}");
         let over = spec_with_view(&format!(r#"{{"{field}":{}}}"#, list(max + 1)));
@@ -121,18 +124,18 @@ fn the_view_lists_are_capped_named_and_listed_once() {
             matches!(
                 over.validate(),
                 Err(SpecError::TooManyListed { path, count, max: cap })
-                    if path == format!("view.{field}") && count == max + 1 && cap == max
+                    if path == format!("view.{told}") && count == max + 1 && cap == max
             ),
             "{field}"
         );
         let unnamed = spec_with_view(&format!(r#"{{"{field}":["a",""]}}"#));
-        assert_eq!(bad_field(&unnamed), format!("view.{field}[1]"));
+        assert_eq!(bad_field(&unnamed), format!("view.{told}[1]"), "{field}");
         let twice = spec_with_view(&format!(r#"{{"{field}":["a","b","a"]}}"#));
         assert!(
             matches!(
                 twice.validate(),
                 Err(SpecError::Duplicate { path, name })
-                    if path == format!("view.{field}") && name == "a"
+                    if path == format!("view.{told}") && name == "a"
             ),
             "{field}"
         );
@@ -150,10 +153,10 @@ fn the_view_lists_are_capped_named_and_listed_once() {
 #[test]
 fn a_view_that_declares_no_list_is_written_as_before() {
     let written = serde_json::to_string(&ViewSpec::default()).expect("the view serializes");
-    for field in ["labels", "zones", "engines"] {
+    for field in ["labels", "zones", "runtimes", "engines"] {
         assert!(!written.contains(field), "{written}");
     }
-    let spec = spec_with_view(r#"{"labels":["tier=gold"],"zones":["east"],"engines":["alpha"]}"#);
+    let spec = spec_with_view(r#"{"labels":["tier=gold"],"zones":["east"],"runtimes":["alpha"]}"#);
     let written = serde_json::to_string(&spec.view).expect("the view serializes");
     let read: ViewSpec = serde_json::from_str(&written).expect("the view reads back");
     assert_eq!(read, spec.view);
@@ -161,6 +164,50 @@ fn a_view_that_declares_no_list_is_written_as_before() {
         (read.labels.len(), read.zones.len(), read.engines.len()),
         (1, 1, 1)
     );
+}
+
+/// The runtime list's key is `runtimes`. The key's first name, `engines`,
+/// is still read, as the same field: the two documents are one document,
+/// and each validates into the lists of the other. The view writes the
+/// list back under `runtimes`, whichever key it was read under.
+#[test]
+fn the_runtime_list_reads_under_both_of_its_keys_and_is_written_under_runtimes() {
+    let named = spec_with_view(r#"{"runtimes":["alpha","beta"]}"#);
+    let first = spec_with_view(r#"{"engines":["alpha","beta"]}"#);
+    assert_eq!(named.view.engines, ["alpha", "beta"]);
+    assert_eq!(first, named);
+    let lists = |spec: &PolicySpec| {
+        let applied = AppliedSpec::validate(spec).expect("the document validates");
+        let read = |family| applied.lists().positions(family, None, &BTreeMap::new());
+        ["alpha", "beta", "gamma"].map(|family| read(family).engine_kind)
+    };
+    assert_eq!(lists(&named), [1, 2, 0]);
+    assert_eq!(lists(&first), lists(&named));
+    for spec in [&named, &first] {
+        let written = serde_json::to_string(&spec.view).expect("the view serializes");
+        assert!(
+            written.contains(r#""runtimes":["alpha","beta"]"#),
+            "{written}"
+        );
+        assert!(!written.contains("engines"), "{written}");
+    }
+}
+
+/// A view that writes the list under both of its keys is refused by the
+/// typed read as a field written twice, whichever key comes first and
+/// whether the two lists are one or not.
+#[test]
+fn a_view_that_writes_the_runtime_list_under_both_keys_is_refused() {
+    for view in [
+        r#"{"runtimes":["alpha"],"engines":["alpha"]}"#,
+        r#"{"engines":["alpha"],"runtimes":["beta"]}"#,
+    ] {
+        let refused = serde_json::from_str::<ViewSpec>(view).expect_err("a field written twice");
+        assert!(
+            refused.to_string().contains("duplicate field `runtimes`"),
+            "{view}: {refused}"
+        );
+    }
 }
 
 #[test]

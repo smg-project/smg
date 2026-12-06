@@ -108,7 +108,7 @@ A spec source adds the two spec series.
 | `smg_grand_central_decide_asked_again_total` | Requests whose `again` mark the decider acted on, by `earlier_lease` (`none` or `ended`). |
 | `smg_grand_central_decide_candidates_undialed_total` | Candidates removed by the asking gateway's wire constraints. |
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions cut at the final decision check because the budget or dispatch span was too short. |
-| `smg_grand_central_members_outside_list` | Members that name an engine family or a zone that a configured list does not hold, by `list` (`engines` or `zones`). A member that names none is not counted. |
+| `smg_grand_central_members_outside_list` | Members whose runtime family or zone a configured list does not hold, by `list`: `engines` for `view.runtimes`, or `zones`. A member that names none is not counted. |
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |

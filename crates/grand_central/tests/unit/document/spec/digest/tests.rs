@@ -11,6 +11,8 @@ use crate::document::spec::{
 /// for every preset, under a line and under none, for a document that
 /// writes every field the schema names and for one that writes the
 /// least: a field left out where it is the default is left out of both.
+/// None of these lists runtimes: the next case holds the one key that
+/// such a document is hashed under by another name.
 #[test]
 fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
     let base = PolicySpec::preset("least_load").expect("a preset");
@@ -75,4 +77,53 @@ fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
         .expect("serializes");
         assert_eq!(borrowed, owned);
     }
+}
+
+/// A document that lists runtimes is hashed with the list under the key's
+/// first name, `engines`. Its canonical form is the JSON the document
+/// itself writes, but for that key: held for a view that writes the list
+/// alone and for one that writes every field the schema names for a view.
+/// So its digest is the one it had while `engines` was the key: the text
+/// below is that digest, as the build before the key's change printed it.
+/// A document that still writes the first name is the same document, and
+/// has the same digest.
+#[test]
+fn a_document_that_lists_runtimes_keeps_the_digest_it_had_under_engines() {
+    let document = |view: &str| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{view},"profiles":{{"p":{{"pick":"best"}}}}}}"#
+        ))
+    };
+    let list_alone = r#"{"runtimes":["alpha","beta"]}"#;
+    let every_field = r#"{"headers":["x-team"],"block_size":128,"boundaries":[256,1024],"max_block_hashes":512,"max_report_age_ms":4000,"labels":["tier=gold"],"zones":["east"],"runtimes":["alpha","beta"]}"#;
+    let fields = |of: &serde_json::Value| -> BTreeSet<String> {
+        let fields = of.as_object().expect("a map of fields");
+        fields.keys().cloned().collect()
+    };
+    let view = serde_json::to_value(&document(every_field).view).expect("the view is JSON");
+    let schema = serde_json::to_value(PolicySpec::schema()).expect("the schema is JSON");
+    let mut listed = fields(&schema["$defs"]["ViewSpec"]["properties"]);
+    assert!(listed.remove("engines"), "the schema lists the first name");
+    assert_eq!(fields(&view), listed, "the view writes every field");
+    for view in [list_alone, every_field] {
+        let named = document(view);
+        let written = serde_json::to_string(&named).expect("serializes");
+        assert!(
+            written.contains(r#""runtimes":["alpha","beta"]"#),
+            "{written}"
+        );
+        let hashed = serde_json::to_string(&named.lineless()).expect("serializes");
+        assert_eq!(hashed, written.replace(r#""runtimes":"#, r#""engines":"#));
+        let first = document(&view.replace("runtimes", "engines"));
+        assert_eq!(
+            first.digest().expect("a digest"),
+            named.digest().expect("a digest"),
+            "{view}"
+        );
+    }
+    let digest = document(list_alone).digest().expect("a digest");
+    assert_eq!(
+        digest.to_string(),
+        "sha256:eed71649ac53f5123baded051dea757bfde9d6d40fefdffb5919dc4fe8992768"
+    );
 }

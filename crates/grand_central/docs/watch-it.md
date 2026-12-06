@@ -101,7 +101,7 @@ The series to watch first:
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions dropped at the last check, because too little time was left to decide or to send the request. |
 | `smg_grand_central_load_poll_failures_total{reason}` | Load polls over a connection that failed. |
 | `smg_grand_central_load_scrape_failures_total{reason}` | Load reads over HTTP that brought no report. |
-| `smg_grand_central_members_outside_list{list}` | Workers that name an engine family or a zone missing from the spec's `view.engines` or `view.zones` list. |
+| `smg_grand_central_members_outside_list{list}` | Workers that name a runtime family or a zone missing from the spec's `view.runtimes` or `view.zones` list. The label says `engines` for the runtime list. |
 | `smg_policy_spec_generation` | The running spec's number. |
 | `smg_policy_spec_apply_total{result}` | Spec changes, `applied` or `rejected`. |
 | `smg_worker_health_checks_total{worker_type,result}` | The controller's health checks of its workers. |

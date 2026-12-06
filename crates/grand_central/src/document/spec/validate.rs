@@ -228,7 +228,9 @@ fn check_view(view: &ViewSpec, denied: &[&str]) -> Result<(), SpecError> {
         }
     }
     check_list(&view.zones, "view.zones", MAX_ZONES)?;
-    check_list(&view.engines, "view.engines", MAX_ENGINES)
+    // The list's key in a document: a document that wrote the key's first
+    // name, `engines`, is refused by the key that took its place.
+    check_list(&view.engines, "view.runtimes", MAX_ENGINES)
 }
 
 /// A list the view declares: at most `max` entries, none empty, each once.

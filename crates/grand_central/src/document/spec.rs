@@ -118,7 +118,7 @@ pub const MAX_LABELS: usize = 64;
 /// is the document's own, so a list never meets the width by accident.
 pub const MAX_ZONES: usize = 256;
 
-/// The most engine families `view.engines` may list, capped as the zones
+/// The most runtime families `view.runtimes` may list, capped as the zones
 /// are.
 pub const MAX_ENGINES: usize = 64;
 
@@ -442,10 +442,11 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 /// What the host builds into every decision's view beyond the facts it
 /// derives itself: the request headers a stage may read, the hashing
 /// inputs a host keeps until it learns them from its engines, and the
-/// lists a worker's row names its labels, its zone and its engine family
+/// lists a worker's row names its labels, its zone and its runtime family
 /// by.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
+#[schemars(transform = first_runtimes_key)]
 #[non_exhaustive]
 pub struct ViewSpec {
     /// The request headers a stage may read, lowercase, in the order their
@@ -500,17 +501,43 @@ pub struct ViewSpec {
     #[schemars(length(max = 256), inner(length(min = 1)))]
     #[schemars(extend("uniqueItems" = true))]
     pub zones: Vec<String>,
-    /// The engine families a stage may tell apart, each named as the host
+    /// The runtime families a stage may tell apart, each named as the host
     /// names a worker's family. A host that keeps worker objects names a
     /// family as the worker crate names the worker's runtime, in whatever
     /// spelling it registered. A worker's row names its family by its
     /// position in this list, from 1; a worker whose family this list does
     /// not name reads 0. At most 64; empty for none, where every row reads
-    /// 0.
+    /// 0. A document writes the list under `runtimes`. The key's first
+    /// name, `engines`, is still read for one release, as this list; a
+    /// document that writes both keys is refused.
+    #[serde(rename = "runtimes", alias = "engines")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 64), inner(length(min = 1)))]
     #[schemars(extend("uniqueItems" = true))]
     pub engines: Vec<String>,
+}
+
+/// Lists the runtime list's first key, `engines`, in the view's schema
+/// beside `runtimes`: the same list, marked as deprecated, and never beside
+/// the key that took its place. The reader takes either key and refuses
+/// both, and the schema says so.
+fn first_runtimes_key(schema: &mut Schema) {
+    let properties = schema.get_mut("properties");
+    let Some(properties) = properties.and_then(serde_json::Value::as_object_mut) else {
+        return;
+    };
+    let Some(mut first) = properties.get("runtimes").cloned() else {
+        return;
+    };
+    if let Some(first) = first.as_object_mut() {
+        let says = "The first name of `runtimes`, still read for one release, as that list. \
+                    A document writes the list under one of the two keys.";
+        first.insert("description".to_owned(), says.into());
+        first.insert("deprecated".to_owned(), true.into());
+    }
+    properties.insert("engines".to_owned(), first);
+    let both = serde_json::json!({ "required": ["runtimes", "engines"] });
+    schema.insert("not".to_owned(), both);
 }
 
 impl Default for ViewSpec {

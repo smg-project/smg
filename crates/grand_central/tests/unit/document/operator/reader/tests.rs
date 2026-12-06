@@ -516,6 +516,59 @@ fn an_admission_that_writes_max_wait_ms_is_refused_as_an_unknown_key() {
     an_admissions_key_is_unknown("max_wait_ms");
 }
 
+/// A view's runtime list is written `runtimes`, and was written `engines`.
+/// The read still takes the first name, as the same list: the two
+/// documents read as one, in both forms.
+#[test]
+fn a_view_that_writes_engines_reads_as_one_that_writes_runtimes() {
+    let yaml = |key: &str| {
+        format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nview:\n  {key}: [alpha, beta]\n"
+        )
+    };
+    let json = |key: &str| {
+        format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"default":{{"pick":"random"}}}},"view":{{"{key}":["alpha","beta"]}}}}"#
+        )
+    };
+    let named = Format::Yaml.read(yaml("runtimes").as_bytes());
+    let named = named.expect("it reads");
+    assert_eq!(named.view.engines, ["alpha", "beta"]);
+    for key in ["runtimes", "engines"] {
+        let read = Format::Yaml.read(yaml(key).as_bytes()).ok();
+        assert_eq!(read.as_ref(), Some(&named), "{key}");
+        let read = Format::Json.read(json(key).as_bytes()).ok();
+        assert_eq!(read.as_ref(), Some(&named), "{key}");
+    }
+}
+
+/// A view that writes the list under both names is refused in both forms,
+/// at the first name and by a text that names the other, whichever key
+/// the document writes first and whatever the two lists hold.
+#[test]
+fn a_view_that_writes_engines_beside_runtimes_is_refused_by_both_names() {
+    const TOLD: &str = "view.engines: the first name of `view.runtimes`, which the document \
+                        writes too: take this key out";
+    for keys in [
+        "  runtimes: [alpha]\n  engines: [alpha]\n",
+        "  engines: [alpha]\n  runtimes: [beta]\n",
+    ] {
+        let document = format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nview:\n{keys}"
+        );
+        assert_eq!(
+            refusal(Format::Yaml, document.as_bytes()),
+            format!("not a policy spec in yaml: {TOLD}"),
+            "{keys}"
+        );
+    }
+    let json = br#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"pick":"random"}},"view":{"engines":[],"runtimes":["alpha"]}}"#;
+    assert_eq!(
+        refusal(Format::Json, json),
+        format!("not a policy spec in json: {TOLD}")
+    );
+}
+
 /// A binding's six blocks are optional, and the key of one with nothing
 /// under it reads as the key left out: in YAML, where the key stands
 /// bare or under `~`, and as a JSON null. The schema file states each

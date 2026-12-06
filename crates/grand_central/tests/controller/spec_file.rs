@@ -344,7 +344,7 @@ async fn a_replica_on_a_listing_file_counts_the_member_its_list_does_not_name() 
     };
 
     let lease = tempfile::tempdir().expect("a directory");
-    let listing = format!("{LEAST_LOAD}view:\n  engines: [other]\n");
+    let listing = format!("{LEAST_LOAD}view:\n  runtimes: [other]\n");
     let mount = Mount::new(&listing);
     let replica = start("spec-listing", &lease, &mount.file());
     let none = "smg_grand_central_members_outside_list{list=\"engines\"} 0";
@@ -401,7 +401,7 @@ async fn a_replica_counts_a_listed_runtime_in_another_spelling_inside_its_list()
 
     let name = RuntimeType::Generic.as_str();
     let lease = tempfile::tempdir().expect("a directory");
-    let listing = format!("{LEAST_LOAD}view:\n  engines: [{name}]\n  zones: [east]\n");
+    let listing = format!("{LEAST_LOAD}view:\n  runtimes: [{name}]\n  zones: [east]\n");
     let mount = Mount::new(&listing);
     let replica = start("spec-spelled", &lease, &mount.file());
     let members = [
