@@ -182,11 +182,14 @@ impl PixtralProcessor {
     }
 
     /// One image resized to its target size, as its R, G and B planes back to
-    /// back (`3 * height * width` bytes), with that `(height, width)`.
+    /// back (`3 * height * width` bytes), with that `(height, width)`. The
+    /// planes are taken behind the resize, so the resize's own buffers are
+    /// gone by then.
     fn planes_of(&self, image: &DynamicImage) -> Result<(Vec<u8>, (usize, usize)), TransformError> {
+        let resized = self.resized(image)?;
         let (height, width) = self.resized_size(image);
         let mut planes = plain_buffer(3 * height * width);
-        self.planes_into(image, &mut planes)?;
+        split_planes(&resized, &mut planes);
         Ok((planes, (height, width)))
     }
 
@@ -194,25 +197,33 @@ impl PixtralProcessor {
     /// `3 * height * width` bytes of the image's size behind its resize:
     /// every one of them is written.
     fn planes_into(&self, image: &DynamicImage, planes: &mut [u8]) -> Result<(), TransformError> {
-        let (width, height, rgb) = rgb_bytes(image);
-        let (target_h, target_w) = self.get_resize_output_size(height as u32, width as u32);
-        // An image already at its target size passes through, as the
-        // reference's resize does.
-        let resized = if (width, height) == (target_w as usize, target_h as usize) {
-            rgb
-        } else {
-            Cow::Owned(
-                resize_bicubic_torch_aa_rgb(&rgb, width as u32, height as u32, target_w, target_h)?
-                    .into_raw(),
-            )
-        };
-        let pixels = target_h as usize * target_w as usize;
-        debug_assert_eq!(planes.len(), 3 * pixels);
-        let (r_plane, rest) = planes.split_at_mut(pixels);
-        let (g_plane, b_plane) = rest.split_at_mut(pixels);
-        RgbSplitter::detect().split(&resized, r_plane, g_plane, b_plane);
+        let resized = self.resized(image)?;
+        debug_assert_eq!(planes.len(), resized.len());
+        split_planes(&resized, planes);
         Ok(())
     }
+
+    /// One image's RGB bytes at its size behind its resize. An image already
+    /// at its target size passes through, as the reference's resize does.
+    fn resized<'a>(&self, image: &'a DynamicImage) -> Result<Cow<'a, [u8]>, TransformError> {
+        let (width, height, rgb) = rgb_bytes(image);
+        let (target_h, target_w) = self.get_resize_output_size(height as u32, width as u32);
+        if (width, height) == (target_w as usize, target_h as usize) {
+            return Ok(rgb);
+        }
+        Ok(Cow::Owned(
+            resize_bicubic_torch_aa_rgb(&rgb, width as u32, height as u32, target_w, target_h)?
+                .into_raw(),
+        ))
+    }
+}
+
+/// Interleaved RGB bytes as their R, G and B planes back to back in `planes`.
+fn split_planes(rgb: &[u8], planes: &mut [u8]) {
+    let pixels = planes.len() / 3;
+    let (r_plane, rest) = planes.split_at_mut(pixels);
+    let (g_plane, b_plane) = rest.split_at_mut(pixels);
+    RgbSplitter::detect().split(rgb, r_plane, g_plane, b_plane);
 }
 
 impl VisionPreProcessor for PixtralProcessor {
@@ -262,23 +273,27 @@ impl VisionPreProcessor for PixtralProcessor {
             ..self.norm
         };
         let encoder_input = if sizes.iter().all(|size| *size == (max_height, max_width)) {
-            // Every image at the batch's size: the bytes, each image's planes
-            // written into its part of the batch. One image's tensor holds
-            // exactly its length: a cache that charges an entry its length can
-            // keep it. A larger batch's storage comes from the pool a sent
-            // tensor's bytes go back to; one shorter than the pool's smallest
-            // class is served and kept by that class.
-            let len = batch_size * 3 * plane;
-            let mut batch = if batch_size == 1 {
-                plain_buffer(len)
-            } else {
-                buffer_pool::take_kept_plain(len)
-            };
-            for (image, image_planes) in images.iter().zip(batch.chunks_exact_mut(3 * plane)) {
-                self.planes_into(image, image_planes)?;
+            // Every image at the batch's size: the bytes. One image's planes
+            // are its tensor, taken behind its resize and holding exactly its
+            // length: a cache that charges an entry its length can keep it. A
+            // larger batch's storage comes from the pool a sent tensor's bytes
+            // go back to, each image's planes written into its part of it; one
+            // shorter than the pool's smallest class is served and kept by
+            // that class.
+            let batch = if let [image] = images {
+                let (planes, _) = self.planes_of(image)?;
                 feature_token_counts
                     .push(self.calculate_num_tokens(image.width(), image.height())?);
-            }
+                planes
+            } else {
+                let mut batch = buffer_pool::take_kept_plain(batch_size * 3 * plane);
+                for (image, image_planes) in images.iter().zip(batch.chunks_exact_mut(3 * plane)) {
+                    self.planes_into(image, image_planes)?;
+                    feature_token_counts
+                        .push(self.calculate_num_tokens(image.width(), image.height())?);
+                }
+                batch
+            };
             EncoderInput::bytes(
                 Array4::from_shape_vec(shape, batch)
                     .map_err(|e| TransformError::ShapeError(e.to_string()))?,

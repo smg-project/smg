@@ -1649,3 +1649,31 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
     assert!(result.is_err());
     assert_eq!(count.large, 0, "{count:?}");
 }
+
+/// One image's planes are taken behind its resize, so the resize's own buffers (its
+/// band rows among them) are gone by then: the thread holds at most two buffers of the
+/// image's scale at once, the resized image and the planes.
+#[test]
+fn one_pixtral_image_takes_its_planes_behind_its_resize() {
+    use common::counting_alloc::HELD;
+    use llm_multimodal::vision::processors::PixtralProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    let image = clip_frame(0);
+    let [held, _] = HELD.get();
+    HELD.set([held, held]);
+    let output = processor.preprocess(&[&image]).expect("one image");
+    let [_, most] = HELD.get();
+    drop(output);
+    assert!(
+        most - held <= 2,
+        "buffers of the image's scale held at once: {}",
+        most - held
+    );
+}
