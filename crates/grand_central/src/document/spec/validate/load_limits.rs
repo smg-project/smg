@@ -224,6 +224,7 @@ pub(super) fn admitted_of(
                 ),
                 queue_timeout_ms: entry.queue_timeout_ms.unwrap_or(queue_timeout_ms),
                 queue_size: entry.queue_size.unwrap_or(queue_size),
+                reserved_share: entry.reserved_share,
             };
             let hold = Hold {
                 enforce,

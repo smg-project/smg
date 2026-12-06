@@ -116,7 +116,7 @@ use crate::{
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
-                booked::{Booked, Key, Left},
+                booked::{Booked, Key, Left, Under},
                 Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
             },
             limits::Charged,
@@ -634,6 +634,21 @@ fn step_as<'m>(
                 booked.then_some((part, booked_on)),
             );
         }
+    } else if ticket.is_none() && load_limits.hold().entries.reserves() {
+        // An admission whose entries reserve room is never open by that
+        // word ([`LoadLimits::open`]): its request is judged here, by its
+        // band's own ceiling ([`under_reserve`]). Any other admission reads
+        // the entries' word behind a latch that is not open, and none
+        // where it is.
+        let (booked, fits) = under_reserve(load_limits, part, booked_on, keeps, facts.priority);
+        if fits {
+            return passed(
+                load_limits,
+                facts,
+                true,
+                booked.then_some((part, booked_on)),
+            );
+        }
     }
     if !enforce {
         // No ticket under `count-only`: the count says what the file of
@@ -667,6 +682,35 @@ fn step_as<'m>(
 fn judged(load_limits: &LoadLimits, part: impl Booked, pools: u8, keeps: bool) -> (bool, bool) {
     let booked = keeps && load_limits.book(part, pools);
     (booked, booked || (!keeps && load_limits.fits(part, pools)))
+}
+
+/// [`judged`] of a request of `band` under an admission whose entries
+/// reserve room (`reserved_share`): its part is read under the band's own
+/// ceiling on every load limit ([`Under`]), behind the band's own word of
+/// the latch ([`LoadLimits::open_at`]). So a load limit that is crossed for
+/// the bands under a reserve passes a band over it. Out of line and cold:
+/// the step stands in line at each caller, and the hint lays this call's
+/// arm out of the road of a request whose admission reserves nothing, which
+/// holds no instruction of a level.
+#[cold]
+#[inline(never)]
+fn under_reserve(
+    load_limits: &LoadLimits,
+    part: Part,
+    pools: u8,
+    keeps: bool,
+    band: i32,
+) -> (bool, bool) {
+    let level = load_limits.hold().entries.level_of(band);
+    if !load_limits.open_at(level) {
+        return (false, false);
+    }
+    if load_limits.sized() {
+        let part = Left(part);
+        judged(load_limits, Under { part, level }, pools, keeps)
+    } else {
+        judged(load_limits, Under { part, level }, pools, keeps)
+    }
 }
 
 /// The step's answer to a request that passes: `booked` is the part that

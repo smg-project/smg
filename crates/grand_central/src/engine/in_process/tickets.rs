@@ -71,7 +71,10 @@ use super::{document::InForce, unplaced::Turn, InProcess};
 use crate::tracking::lease::ReleaseReason;
 use crate::{
     engine::{
-        framework::admission::{booked::Left, BandEntries, LoadLimits, Part, TicketEnd, DECODES},
+        framework::admission::{
+            booked::{Left, Under},
+            BandEntries, LoadLimits, Part, TicketEnd, DECODES,
+        },
         view::Phase,
     },
     store::{membership, GatewayId},
@@ -87,8 +90,10 @@ pub(crate) trait Room {
     /// Whether the admission holds `band`.
     fn holds(&self, band: i32) -> bool;
     /// Books `part` on the load limits of `pools` where it fits every load
-    /// limit, none of them crossed: whether it stands booked.
-    fn book(&self, part: Part, pools: u8) -> bool;
+    /// limit, none of them crossed: whether it stands booked. `band` is the
+    /// band of the part's request: it reads each load limit's ceiling less
+    /// the reserves of the entries over it.
+    fn book(&self, part: Part, pools: u8, band: i32) -> bool;
     /// Ends such a booking.
     fn unbook(&self, part: Part, pools: u8);
     /// Whether a pool of the load limits holds no worker at all.
@@ -120,8 +125,8 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).holds(band)
     }
 
-    fn book(&self, part: Part, pools: u8) -> bool {
-        (**self).book(part, pools)
+    fn book(&self, part: Part, pools: u8, band: i32) -> bool {
+        (**self).book(part, pools, band)
     }
 
     fn unbook(&self, part: Part, pools: u8) {
@@ -163,7 +168,19 @@ impl Room for LoadLimits {
         Self::holds(self, band)
     }
 
-    fn book(&self, part: Part, pools: u8) -> bool {
+    fn book(&self, part: Part, pools: u8, band: i32) -> bool {
+        // A band that an entry's reserve lies over books under its own
+        // ceiling. An admission that reserves nothing pays this one test.
+        let entries = &self.hold().entries;
+        if entries.reserves() {
+            let level = entries.level_of(band);
+            return if self.sized() {
+                let part = Left(part);
+                Self::book(self, Under { part, level }, pools)
+            } else {
+                Self::book(self, Under { part, level }, pools)
+            };
+        }
         // The load limits say which kind of part a ticket's is. One that
         // load limits of another term issued, kept across a pushed
         // document, states no tokens left to prefill: such load limits
@@ -774,7 +791,7 @@ impl File {
             let mut turned = false;
             if let Some(ticket) = self.tickets.get_mut(&id) {
                 let free = unstaffed || unlisted;
-                let booked = !free && room.book(ticket.part, ticket.pools);
+                let booked = !free && room.book(ticket.part, ticket.pools, ticket.band);
                 if !free && !booked {
                     break;
                 }
@@ -1086,7 +1103,7 @@ impl Tickets {
         // The word first: a report that opens room behind the test below
         // reads it and wakes the order.
         room.waits(true);
-        if !ahead && room.book(asked.part, asked.pools) {
+        if !ahead && room.book(asked.part, asked.pools, asked.band) {
             room.waits(first.is_some());
             return Admitted::Arrived {
                 booked: Some((asked.part, asked.pools)),

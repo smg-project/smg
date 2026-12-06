@@ -2798,9 +2798,14 @@ async fn a_hold_made_ahead_of_a_push_that_holds_keeps_the_requests_ticket() {
 /// lease keeps the request's send at the controller. Asked until the
 /// controller's answer places one, as [`the_controller_places`] asks.
 pub(crate) async fn kept_by_the_controller(app: &AppContext) -> placement::Placed {
+    kept_stating(app, Stated::nothing()).await
+}
+
+/// [`kept_by_the_controller`] for a request that states `stated`.
+async fn kept_stating(app: &AppContext, stated: Stated) -> placement::Placed {
     let asked = async {
         loop {
-            if let Some((placed, true)) = placed_stating(app, Stated::nothing()).await {
+            if let Some((placed, true)) = placed_stating(app, stated).await {
                 break placed;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3051,6 +3056,59 @@ async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
+}
+
+/// [`holding_spec`] behind a load limit of two sends a worker, whose entry
+/// of `bands` for the band zero reserves half of it: the band -100 reads
+/// one of the two sends. The entry is laid into the spec's text and the
+/// text is read back, so a build that does not know the word refuses the
+/// spec here.
+fn reserving_spec() -> PolicySpec {
+    let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
+    let batch = &mut text["admissions"]["batch"];
+    batch["load_limits"][0]["capacity"] = 2.into();
+    let entry = serde_json::json!({ "priority": { "min": 0, "max": 0 }, "reserved_share": 0.5 });
+    batch["bands"] = serde_json::json!([entry]);
+    serde_json::from_value(text).expect("a spec with a reserve")
+}
+
+/// A controller keeps an entry's reserve from the bands under the entry.
+/// Its spec holds a request behind two sends on a worker, and its entry of
+/// `bands` for the band zero reserves half of that load limit
+/// ([`reserving_spec`]). The gateway takes that spec. A placement of the
+/// band -100 keeps one send, so a request of the class `bulk` takes a
+/// ticket and waits on it, with one of the worker's two sends free. A
+/// request of no class, the band zero, is answered by the worker
+/// meanwhile: it takes the reserve's send. Once the placement ahead is let
+/// go the held request's turn comes, and the worker answers it.
+#[tokio::test]
+async fn a_controller_keeps_a_bands_reserve_from_the_bands_under_it() {
+    let spec = reserving_spec();
+    let pushed = spec.digest().expect("the spec's digest");
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    let apart = Apart::serving(written).await;
+    let (url, sent) = counting_worker().await;
+    tell(&apart.store, &apart.holder, &url, Role::Single, MODEL);
+    let app = gateway_of(RouterConfig::default(), apart.address, &url).await;
+    let engine = app.policy_registry.engine().expect("the engine runs");
+    let taken = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", taken).await;
+    let router = Router::new(&app).await.expect("the HTTP router");
+    // One placement of the band -100 fills that band's part of the load
+    // limit: one send of the two.
+    let ahead = kept_stating(&app, Stated::nothing().of_caller(0, -100)).await;
+    let through = || Box::pin(async { generate_asking(&router, "bulk").await.status() });
+    let (_, held) = until_one_waits(through).await;
+    let reserved = tokio::time::timeout(WITHIN, generate(&router)).await;
+    assert_eq!(reserved.ok(), Some(StatusCode::OK), "the reserve's send");
+    let before = sent.load(Ordering::SeqCst);
+    drop(ahead);
+    let answered = tokio::time::timeout(WITHIN, held).await;
+    let answered = answered.expect("the held request's turn comes");
+    assert_eq!(answered, StatusCode::OK);
+    let at_its_turn = sent.load(Ordering::SeqCst) - before;
+    assert_eq!(at_its_turn, 1, "the worker is sent the request at its turn");
+    apart.stopped().await;
 }
 
 /// The spec of a fleet's controller: [`holding_spec`] with a ticket's
