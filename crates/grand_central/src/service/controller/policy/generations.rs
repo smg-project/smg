@@ -52,7 +52,7 @@
 //! numbers are the directory's,
 //! and no standby follows beside one in this build: a store is
 //! bound only beside a lease in the process
-//! ([`Controller::spec_store`](super::Controller::spec_store)). One process
+//! ([`Controller::spec_store`](super::super::Controller::spec_store)). One process
 //! holds a store's directory, under the directory's own lock, as far as the
 //! file system's locks reach. Past them a second one's write of a number
 //! on file is refused by name, and it takes no write until it starts again
@@ -74,7 +74,7 @@ use parking_lot::Mutex;
 use tokio::{sync::watch, task::JoinError};
 use tracing::{debug, warn};
 
-use super::{
+use super::super::{
     spec_store::{SpecStore, StoreRefused},
     wire,
     worker_wire::{self, Refused as Unfollowed},
@@ -1198,5 +1198,5 @@ impl Following<'_> {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/service/controller/generations/tests/mod.rs"]
+#[path = "../../../../tests/unit/service/controller/policy/generations/tests/mod.rs"]
 pub(crate) mod tests;

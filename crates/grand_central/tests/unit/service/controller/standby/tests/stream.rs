@@ -835,7 +835,7 @@ async fn a_resync_is_the_leaders_snapshot_in_parts_on_the_stream_it_holds() {
 #[tokio::test]
 async fn a_resync_lands_the_generation_its_snapshots_first_part_states() {
     use crate::service::controller::{
-        generations::{tests::LEAST_LOAD, Format},
+        policy::generations::{tests::LEAST_LOAD, Format},
         wire::spec_document,
     };
 
@@ -876,7 +876,7 @@ async fn a_resync_lands_the_generation_its_snapshots_first_part_states() {
 #[tokio::test]
 async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     use crate::service::controller::{
-        generations::{tests::LEAST_LOAD, Format},
+        policy::generations::{tests::LEAST_LOAD, Format},
         wire::spec_document,
     };
 

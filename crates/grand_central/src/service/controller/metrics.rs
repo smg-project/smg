@@ -35,7 +35,7 @@ use smg_worker::{
 
 use super::{
     decision_slots::DecideStats,
-    generations::Generations,
+    policy::generations::Generations,
     readiness::{Sample, State},
 };
 use crate::{

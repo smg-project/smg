@@ -52,7 +52,7 @@ use tracing::{info, warn};
 use super::{
     election::LeasePlace,
     floor::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
-    generations::Generations,
+    policy::generations::Generations,
     service::{names_successor, not_leader},
     watch_workers, worker_wire,
 };
