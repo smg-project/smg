@@ -10,7 +10,7 @@ Read [Run the service](service.md) first for the controller's parts.
 |---|---|---|
 | The controller does not answer in 5 ms | Each gateway decides by itself, under the spec the controller last sent it. | Nothing at once; on each gateway watch the share of `smg_worker_selection_total` under `policy="controller"`, and alarm on the controller's `/readiness`. |
 | The controller does not answer a low-priority request that waits for busy workers | The request keeps waiting at its gateway, which asks the controller again while the wait lasts; for workers reached over gRPC, unanswered asks end the request after `--queue-timeout-secs` in all. | For those workers, keep `queue_timeout_ms` under `--queue-timeout-secs`, 60 seconds by default: [A held request](#a-held-request) has the rules. |
-| The controller restarts | Gateways decide most requests by themselves for up to 120 seconds, while it relearns its workers; the first to reach it can get 503. | Register again each worker that a call registered; discovered workers return by themselves. |
+| The controller restarts | Gateways decide most requests by themselves until its worker list is proven: while it is down, then up to 120 seconds; the first to reach it can get 503. | Register again each worker that a call registered; discovered workers return by themselves. With a standby that copies the worker list, a restart becomes a change of leader. |
 | The leader changes | A standby controller takes over, and restores the requests in flight and sticky sessions that each gateway tells it. | Run a second controller as a standby on the same lease (`--lease-file` or `--lease-name`). Have it copy the leader's worker list: [The leader changes](#the-leader-changes) has the rules. |
 | A gateway's stream of decisions ends | The gateway decides each unanswered request by itself; a held request asks again. | Nothing: a pick that the gateway never read leaves its worker after 5 seconds. |
 | A gateway stops | After 5 seconds the controller frees workers chosen for unsent requests; a crashed gateway's requests in flight stay counted 10 to 20 seconds, or until it restarts under its name. | Shut gateways down gracefully, so that requests in flight finish first. |
@@ -43,39 +43,64 @@ The sections below give each row's rules.
 
 - A restarted controller remembers none of the workers it had before the restart.
 - A controller built with discovery finds its workers by itself, and registers each of them again.
-- A worker that a `RegisterWorker` call registered is gone until a caller registers it again.
+- It registers a worker once it has dialed it, so one that is still starting returns later: [What a pass writes](service.md#what-a-pass-writes) has the waits.
+- A worker that a `RegisterWorker` call registered is gone until a caller registers it again: [Give the controller its workers](run-as-a-service.md#2-give-the-controller-its-workers) has the call.
 - Each gateway keeps the worker list it had, and decides its requests by itself while it has no link to the controller.
 - When it connects again, it asks the controller for the changes to that list.
 - From the first such ask, the controller answers every request `Busy` until its new list is proven, so each gateway still decides by itself.
 - A [held request](#a-held-request) is not decided that way: it keeps waiting, and its gateway asks the controller again.
 - With no lease flag, the restarted controller reads that ask as a new arrival: the request keeps no place from before the restart.
-- A request that reaches the controller before the first such ask is decided over the workers registered again by then.
+- A controller on a lease file or a named `Lease` leads again as a new leader does.
+- It first waits out its earlier run's lease, `--lease-duration-ms`, unless that run gave the lease up at its shutdown.
+- It keeps the number of a ticket that its earlier run issued, so that request keeps its place among the held requests that have asked.
+- A request that reaches the controller before the first ask for the list's changes is decided over the workers registered again by then.
 - With no worker registered yet for its model, the controller refuses that request, and the gateway answers 503 with the code `no_available_workers` and a `Retry-After` header.
+- A standby that copies the worker list avoids these refusals: [The leader changes](#the-leader-changes) has its rules.
+- Without such a standby no setting avoids them: a client retries after the `Retry-After` header.
 - The list is proven once it has a worker, and no worker still waits for its health probes.
 - It must also have gone 5 seconds with no change to a worker or a status.
 - It also counts as proven 120 seconds after the controller becomes the leader.
 - Once the list is proven, the controller decides again, and tells each gateway to read the new list from its start.
+- The controller's log says so in one line, and no series does: `the list of workers is proven: a held watch is told to start again`.
+- `smg_grand_central_state` reads `leader` before that, and `smg_grand_central_decide_busy_total` rises under `reason="unspecified"` while the controller decides nothing.
+- A `Busy` of that reason for another cause counts in `smg_grand_central_decide_no_decision_total` too, and one for an unproven list does not.
 - Each gateway asks for that list at once.
 - Until it has read that list, the controller's pick for a request names a worker that the gateway does not know.
 - The gateway drops such a pick, and decides that request by itself.
+- Its `smg_worker_selection_total` then counts that request under another name than `policy="controller"`.
 - A [held request](#a-held-request) whose turn comes in that time loses its place: the pick ends its ticket, and the gateway decides it by itself.
 - Where the gateway's own engine would still hold it, it waits on a ticket of the gateway's own, and asks again as a new arrival.
 - After the restart, the controller restores the requests in flight that a controller had placed, on the workers registered again by then.
+- A request whose worker is not registered again by then is not restored.
+- No count of requests in flight reads it, and its end reaches no circuit breaker.
 - The requests that a gateway decided by itself are not restored: the controller keeps no count of them, before or after.
 - Under a spec with a sessions rule, it restores session pins too: the worker on which a controller last placed each sticky session's key.
+- The controller's log line `a gateway is welcomed` counts what each gateway listed and what was restored: [The leader changes](#the-leader-changes) has its fields.
+- A restarted controller's rate-limit counters start full, its circuit breakers closed and its failed-probe counts at nothing; its kept decision records are gone.
+- So a tenant can spend three budgets in that minute: the old run's, the gateways' own by `share`, and the new run's.
 
 ## The leader changes
 
 - Controllers that run together share one lease: a file, or a named Kubernetes `Lease`.
 - The controller that holds the lease leads; the others are standbys, and one of them takes over when the leader fails.
-- A standby copies its leader's worker list under two conditions: [Run more than one controller](run-as-a-service.md#6-run-more-than-one-controller) has them.
+- When the leader fails, a standby takes the lease once it has seen it stand unrenewed for `--lease-duration-ms`, 3 seconds by default.
+- A leader that shuts down gives the lease up, and a standby takes it at its next look, every `--lease-renew-period-ms`, 1 second by default.
+- A standby copies its leader's worker list only where `--identity-as-told` lists `replication` and the controllers start without `--tls-cert`.
+- So under TLS no standby copies it: each replica writes `this replica follows no leader` in its log at its start, with the reason.
+- `smg_grand_central_replication_synced` reads 1 on a standby that holds its leader's list; where standbys copy it, alarm on a standby that reads 0, as [What to alert on](watch-it.md#what-to-alert-on) says.
+- [Run more than one controller](run-as-a-service.md#6-run-more-than-one-controller) has the setup.
 - Such a standby keeps the worker list and each worker's status: its list counts as proven at once, and a worker that a `RegisterWorker` call registered stays.
 - A standby that copied nothing takes over with no worker, as a restarted controller does.
+- Once a standby leads, it applies its own spec file: give every replica the same file, or the spec changes with the leader.
 - The leader keeps its requests in flight in memory, and no standby keeps a copy of them.
 - So each gateway tells the new leader the requests in flight that a controller placed, and its session pins.
 - It sends them in a series of messages, right after it connects.
 - Each message must come within 5 seconds of the one before, and all of them within 30 seconds.
+- A gateway that misses either bound has its session ended, and its next session sends the lists again.
 - The new leader restores the listed requests and session pins whose workers it knows; it restores a pin only under a spec with a sessions rule.
+- A listed request whose worker it does not know is not restored, as [after a restart](#the-controller-restarts).
+- For each gateway, the new leader writes one log line, `a gateway is welcomed`: its fields `leases_restored` and `pins_restored` count what it restored.
+- Its fields `leases` and `pins` count what the gateway listed, and no series counts either.
 - Each gateway also asks the new leader once for each [held request](#a-held-request), with its ticket.
 - The new leader keeps the number of a ticket that an older leader issued, so that request keeps its place among the held requests that have asked.
 - Under a new leader that copied no worker list, a held request can still lose its place, as [after a restart](#the-controller-restarts).
