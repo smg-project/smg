@@ -1,10 +1,11 @@
 # The admission step: a design
 
-**Status: a design, built piece by piece.**
-[Build order](#build-order) lists the pieces, and nothing here is built until its piece lands.
-A policy spec reserved an `admission` block on a binding, and a decision reserved a third answer, the queue ticket.
-This page proposes what the two do, and that the block moves to a section of its own.
-[Decisions for the maintainer](#decisions-for-the-maintainer) lists every open choice.
+**Status: the admission step is built, and so are four of the six parts proposed beyond it, whole or in part: [Build order](#build-order) says how far.**
+Built on main: an admission judges, counts and holds the requests of its bands, in a host's own process, in an SMG gateway and under a controller.
+
+Ahead of this design main reserved two things: an `admission` block on a spec's binding, and a decision's third answer, the queue ticket.
+This page says what the two do, and the block now stands in a section of its own.
+[What exists today](#what-exists-today) lists what main has, [Build order](#build-order) each piece, and [Decisions for the maintainer](#decisions-for-the-maintainer) every open choice.
 
 The problem is batch work that floods a pool.
 Low-priority requests fill a prefill pool, and interactive requests wait behind them.
@@ -15,9 +16,9 @@ This design changes four things that the crate stated.
 All four are on main.
 A section at the top holds each admission by name, where a spec reserved the block on a binding.
 Section 11 of [the design](design.md) reserved that block for a rate limit: it now names the list `rate_limits` in it, and [a limit comes beside the gateway's own](#where-a-rate-limit-fits).
-The contract said a band is 0 without a scheduler: a gateway with no scheduler states one, and the contract now says 0 where the host states none.
+The plugin contract said a band is 0 without the gateway's priority scheduler: a gateway states one without it, and the contract now says 0 where the host states none.
 
-Decision 6 of that design lets a gateway decide by itself when its controller is late: here that gateway places no request of a held band.
+[Decision 6](design-decisions.md#decision-6-a-gateway-under-a-controller-that-gets-no-answer-in-time) of that design lets a gateway decide by itself when its controller is late: here that gateway places no request of a held band.
 
 **Six parts of this page are proposed, and one is a note.**
 [A scheduler by band](#a-scheduler-by-band) gives an admission the words of the gateway's own priority scheduler: that it gets them is settled, and each word is a decision.
@@ -33,18 +34,20 @@ No build has the rest, and this page removes, renames and changes no flag.
 
 ## What the step does
 
-1. A spec lists its admissions by name, and a binding names one.
+1. A spec lists its admissions by name, and a binding names one: [The spec](#the-spec).
    An admission that is on names the priority bands it may hold and the load limits of its pools.
+   A load limit compares how busy one pool of workers is with that pool's ceiling.
 
 2. A request outside those bands never meets the step.
    It is placed or shed as today.
 
 3. A request in a held band is placed at once while it fits under every load limit and no ticket waits ahead of it.
+   It fits a load limit that is under its ceiling and stays at or under it with the request added: [Fitting](#a-requests-part-fitting-and-a-booking) gives one exception.
 
 4. Otherwise the decision answers a queue ticket.
    The host keeps the request and sends its client nothing.
 
-5. The engine keeps the tickets in order: the higher band first, then the earlier arrival.
+5. The engine keeps the tickets in order: the higher band first, then the earlier arrival, which is first in, first out inside a band.
 
 6. When the pools have room again, the first ticket gets its turn.
    Its host asks the engine again, and the request is placed like any other.
@@ -76,7 +79,7 @@ flowchart TD
 | The wire | A decision carries a queue ticket, an ask its request's ticket, and `Released` gives one up. A controller tells each turn. The library's call holds on that ticket. | Nothing more. |
 | The spec's block | The `admissions` section lists each admission with its load limits, and a binding names one. `count-only` runs in every kind of host. `enforce` runs in a host that holds requests. | Nothing more. |
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
-| Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | The reports' feed in a host that does not spawn the engine's task. |
+| Pressure | A worker's load report, named signals, a report's longest age and the worker's overload state. `has-room` judges one worker. A controller's regime frame sums a model's workers for autoscalers. | The reports' feed in a host that does not spawn the engine's task. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A load limit's `sent.requests` and `sent.tokens` read it, each send at its whole prompt. | Nothing more. |
 | A send at the prompt left to prefill | A load limit of the `single` side reads `sent.uncached_tokens` in a host's own process: [A request's size](#a-requests-size). | That term on a pair's sides, and under a controller. |
 | Count-only | A `shadow` profile decides beside the live one and is only counted. `count-only` judges and counts a request and holds none. A gateway and the standalone service show the counts. | Nothing more. |
@@ -301,9 +304,12 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
 
 ## The load limits
 
-**A load limit is the rule of `has-room`, read over one pool.**
+**A load limit compares a sum over one pool's workers with that pool's ceiling.**
+It is the rule of the filter [`has-room`](route-by-load.md#keep-workers-from-overfilling), read over a pool in the place of one worker.
 An admission lists one to four load limits.
 Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
+
+### The values and the pool
 
 - **Which values.**
   The names are `has-room`'s: the `load.` fields of a report, `sent.requests`, `sent.tokens` and a declared `signal.<name>`.
@@ -315,6 +321,8 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   The plan is the one that the admission's bindings state.
   A pair has two.
   Write a load limit for the prefill pool's queue or work, and one for the decode pool's KV usage.
+
+### Encode requests and the encoders' pool
 
 - **Under `epd`.**
   A load limit names `prefill` or `decode` and reads that pool, as a pair's does.
@@ -357,6 +365,8 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   A request with no item is judged by its pair's load limits: it needs no encoder.
   One with an item passes, and its decision finds it no encoder.
 
+### The sums and the workers that count
+
 - **The sums.**
   A load limit's *use* is `used` summed over the pool's workers.
   Its *ceiling* is `(1 - headroom) * capacity`, summed the same way.
@@ -376,6 +386,8 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   Where the admission's bindings list `match.labels`, a pool is the workers of its side that carry every label.
   No report and no send of another worker moves a load limit.
   A worker whose labels change joins or leaves the pool as one that registers or leaves does.
+
+### How a send counts and leaves
 
 - **The engine's own sends.**
   A `sent.` term reads that side's tally of sends: what this host sent a worker that no report states yet.
@@ -404,6 +416,8 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 - **A send that a report crosses can count on past its end**, and the load limit reads high until its worker's next report.
   One is decided ahead of the report's sample and sent behind it.
   The other is sent behind it and ends ahead of the report's first read.
+
+### Sends across a push
 
 - **A push that changes a tally's `sent_report_delay_ms` keeps a load limit's earlier sends.**
   Where both specs state a load limit and neither tally has a time limit, the tally goes on in place.
@@ -492,6 +506,8 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 - **Each of those two stands** until its worker's next report, or its next membership change.
   A send is told across a push's end where its request is still decided under the spec before, from the push's last step on.
 
+### Picks kept from a profile
+
 - **A pick kept from its profile.**
   A sessions rule that says `rule_placed: untold` keeps its picks from every profile's tally.
   Where an admission with a load limit is on, the admissions count such a pick's send in a tally of their own.
@@ -512,6 +528,8 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 
 - **The load limit reads low by such a pick** until it ends or its worker reports.
   Its end takes no other send out.
+
+### A request's part, fitting and a booking
 
 - **A request's part.**
   A request adds to a load limit what its send adds to the load limit's `sent.` terms: one request, and its prompt's tokens.
@@ -547,6 +565,8 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   A load limit with no `sent.` term, as one on KV usage, opens and closes and sizes nothing.
   An admission needs at least one load limit with a `sent.` term.
 
+### How the gate closes and opens
+
 **No guess with a time to live.**
 A hold that books each release for a fixed time guesses.
 Too short a time lets a burst through an open gate, and too long a time wastes room.
@@ -569,6 +589,8 @@ A lower mark needs no clock.
 A window of seconds would read one sample under a ten-second poll and a hundred under a stream.
 One spec would then act differently by host.
 
+### Who computes a load limit
+
 **Who computes it, and when.**
 The engine keeps each load limit's use and ceiling for an admission and a model.
 It restates them at four events: a load report lands, a send is counted or ended, a worker joins or leaves, and a report grows stale.
@@ -588,6 +610,8 @@ A request of a held band reads its model's latched flag first: whether some load
 Only with the gate open does it read each load limit's room: one number a load limit, four at most.
 A request that finds a load limit at its ceiling there does not fit it, and it sets the flag for the next.
 No request walks a pool, and a request outside the held bands reads nothing.
+
+### What a load limit is not
 
 **A load limit is no second count of the regime frame.**
 A controller already sums each model's workers for autoscalers: by zone, over every role, once a tick.
@@ -908,6 +932,7 @@ Proposed and not built: `reserved_share` and `starvation_threshold_ms`.
 That scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
 An admission states the same in a list `bands`, of at most four entries.
 An entry's words are a hold's words, so each needs a load limit.
+A tenant is the caller that a request belongs to, under the gateway's own key for it: [the spec's page](policy-spec.md#the-tenant-and-the-priority-band) lists that key's four forms.
 Decisions 29 to 34 are this section's.
 
 | The gateway's scheduler | The word, in an entry of `bands` | Bounds | Default |
@@ -1031,7 +1056,7 @@ The reach is the band's first 32 tickets, and no ticket passes a starved one.
 
 - **Listed alone** means that the word refuses the name until a build has it.
   The counts by band and the wait's series say when one is needed.
-  The gateway's scheduler builds first come, first served alone, behind a trait that a fair order by tenant can take.
+  The gateway's scheduler builds first come, first served alone, in a form that a fair order by tenant can later replace.
 
 ## One fact, three readers
 
@@ -1286,7 +1311,7 @@ For those bands that changes the design's decision 6, which lets a gateway decid
   A pick more than a lease's dispatch deadline behind its ask is not placed.
 
 - A gateway's gRPC routes hold that wait to `--queue-timeout-secs` too: one bound for all of a request's asks.
-  A request that gets no worker inside it ends with that bound's 503, and its ticket is given up.
+  A request that gets no worker inside it ends with 503 [`selection_queue_timeout`](#the-road-for-the-gateways-flags), and its ticket is given up.
   A ticket's wait for its turn is no part of that bound.
 
 - When a session stands, a gateway asks once for each ticket it holds, in its own order.
@@ -1342,7 +1367,7 @@ Under `--grand-central on`, a spec that holds meets them so:
 |---|---|
 | The priority scheduler (`--priority-scheduler-enabled`): queues by class for a free slot, in each gateway. | The start refuses the two together. Grand Central is then the one hold of the low bands. |
 | The prefill admission: a slot on a prefill worker, for every request. | It stays the gateway's, as the design says. The hold comes first. A request that had its turn takes its slot like any pair. |
-| The request queue (`--queue-size`, `--queue-timeout-secs`). | It stays. A held request keeps its permit. The time on a ticket does not count toward the queue timeout. |
+| The request queue (`--queue-size`, `--queue-timeout-secs`). | It stays. A held request keeps its permit, one of the gateway's `--max-concurrent-requests` places. The time on a ticket does not count toward the queue timeout. |
 | The tenant rate limiter (`--tenant-rate-limit-config`): a tenant's requests and tokens a minute, in each gateway. | It stays, ahead of the hold. A request is charged in its route, then held. A refusal by the hold keeps that charge, as every later refusal does today. |
 
 - A tenant's charge falls in its request's route, ahead of its ticket.
