@@ -1329,6 +1329,99 @@ fn test_expand_tokens_rejects_shared_anchor_id() {
     assert!(error.to_string().contains("anchors must be unique"));
 }
 
+/// Every anchor expands the next replacement of its own modality; an anchor
+/// past its replacements and an anchor two modalities share are refused, the
+/// shared one naming its first holder.
+#[test]
+fn three_anchors_expand_apart_and_an_extra_or_shared_one_is_refused() {
+    let replacement = |modality, tokens| PromptReplacement {
+        modality,
+        placeholder_token: String::new(),
+        tokens,
+        feature_ranges: None,
+        structural_prefix: 0,
+    };
+    let images = vec![
+        replacement(Modality::Image, vec![110, 111]),
+        replacement(Modality::Image, vec![120]),
+    ];
+    let videos = vec![replacement(Modality::Video, vec![210])];
+    let audios = vec![replacement(Modality::Audio, vec![310, 311, 312])];
+    let expansions = [
+        ModalityExpansion {
+            modality: Modality::Image,
+            search_token_id: Some(100),
+            placeholder_token_id: None,
+            replacements: &images,
+        },
+        ModalityExpansion {
+            modality: Modality::Video,
+            search_token_id: Some(200),
+            placeholder_token_id: None,
+            replacements: &videos,
+        },
+        ModalityExpansion {
+            modality: Modality::Audio,
+            search_token_id: Some(300),
+            placeholder_token_id: None,
+            replacements: &audios,
+        },
+    ];
+
+    let result = expand_tokens_for_modalities(&[300, 1, 100, 200, 2, 100], &expansions).unwrap();
+    assert_eq!(
+        result.token_ids,
+        vec![310, 311, 312, 1, 110, 111, 210, 2, 120]
+    );
+    let ordinals: Vec<Vec<(usize, usize)>> = result
+        .bindings
+        .iter()
+        .map(|bindings| {
+            bindings
+                .iter()
+                .map(|binding| (binding.item_index, binding.prompt_ordinal))
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        ordinals,
+        vec![vec![(0, 1), (1, 3)], vec![(0, 2)], vec![(0, 0)]]
+    );
+
+    let extra =
+        expand_tokens_for_modalities(&[300, 1, 100, 300, 200, 100], &expansions).unwrap_err();
+    assert_eq!(
+        extra.to_string(),
+        "Extra prompt anchor for audio at input token offset 3: expected 1 anchors"
+    );
+
+    let shared = [
+        ModalityExpansion {
+            modality: Modality::Image,
+            search_token_id: Some(100),
+            placeholder_token_id: None,
+            replacements: &images,
+        },
+        ModalityExpansion {
+            modality: Modality::Video,
+            search_token_id: Some(200),
+            placeholder_token_id: None,
+            replacements: &videos,
+        },
+        ModalityExpansion {
+            modality: Modality::Audio,
+            search_token_id: Some(100),
+            placeholder_token_id: None,
+            replacements: &audios,
+        },
+    ];
+    let error = expand_tokens_for_modalities(&[100], &shared).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Prompt anchor token ID 100 is shared by image and audio; anchors must be unique"
+    );
+}
+
 #[test]
 fn test_expand_tokens_rejects_negative_replacement_token() {
     let replacements = vec![PromptReplacement {
