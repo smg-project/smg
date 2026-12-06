@@ -376,13 +376,41 @@ impl Placement<'static> {
     /// under any document and under no lease: the outcome a handle reports
     /// is what the controller is told. A pair of it with no lease shares
     /// its one placement, as a leased pair does.
+    ///
+    /// In line at its host's call: no call stands between a single
+    /// request's placement and the side its host keeps. A pair's two sides
+    /// are made behind one call.
     #[must_use]
-    pub fn sides(mut self) -> (PlacementSide, Option<PlacementSide>) {
+    #[inline(always)]
+    pub fn sides(self) -> (PlacementSide, Option<PlacementSide>) {
+        if self.decode.is_some() {
+            return self.pair_sides();
+        }
         let profile = self.profile;
+        if !self.shared().1 {
+            // One expression, so that a build can write the side where
+            // it is returned. Handed through a call, the placement is
+            // copied at each step on the way.
+            let whole = PlacementSide {
+                side: Side::Single,
+                profile,
+                kept: Kept::Own(Of::Whole(self)),
+            };
+            return (whole, None);
+        }
+        let whole = PlacementSide::told(Side::Single, profile, Of::Whole(self));
+        (whole, None)
+    }
+
+    /// Whether a pair's two sides share the placement, and whether each
+    /// side shares it with the handles on its end: the first under a lease,
+    /// the second under a document that takes an end, and both where the
+    /// placement still tells its controller a side's end.
+    #[inline]
+    fn shared(&self) -> (bool, bool) {
         let lease = self.held.guard();
-        let pair = self.decode.is_some();
         debug_assert!(
-            lease.is_none_or(|held| held.target().pair.is_some() == pair),
+            lease.is_none_or(|held| held.target().pair.is_some() == self.decode.is_some()),
             "a leased placement names a decode worker where it is a pair's, and nowhere else"
         );
         let leased = lease.is_some();
@@ -391,26 +419,18 @@ impl Placement<'static> {
         // the placement that tells, lease or none. Read where the document
         // takes no end: the sides of one that does are those already.
         #[cfg(feature = "follower")]
-        let (leased, told) = if !told && self.encoders.owes_tell() {
-            (true, true)
-        } else {
-            (leased, told)
-        };
-        if !pair {
-            if !told {
-                // One expression, so that a build can write the side where
-                // it is returned. Handed through a call, the placement is
-                // copied at each step on the way.
-                let whole = PlacementSide {
-                    side: Side::Single,
-                    profile,
-                    kept: Kept::Own(Of::Whole(self)),
-                };
-                return (whole, None);
-            }
-            let whole = PlacementSide::told(Side::Single, profile, Of::Whole(self));
-            return (whole, None);
+        if !told && self.encoders.owes_tell() {
+            return (true, true);
         }
+        (leased, told)
+    }
+
+    /// A pair's two sides, behind one call: what [`Self::sides`] answers of
+    /// a placement that names a decode worker. The crate's own pair asks
+    /// them here, where it has read that worker already.
+    pub(super) fn pair_sides(mut self) -> (PlacementSide, Option<PlacementSide>) {
+        let profile = self.profile;
+        let (leased, told) = self.shared();
         let decode_profile = self.decode_profile.unwrap_or(profile);
         if !leased {
             // A pair of which nothing is owed shares nothing: no value is
@@ -463,8 +483,8 @@ impl PlacementSide {
     /// `side` of the placement `of`, shared with the handles on its end: a
     /// side under a document that takes an end.
     ///
-    /// A side kept by itself is built in [`Placement::sides`] directly, so
-    /// that neither a placement nor a side is moved through here.
+    /// A side kept by itself is built where [`Placement::sides`] answers
+    /// it, so that neither a placement nor a side is moved through here.
     fn told(side: Side, profile: &'static str, of: Of) -> Self {
         let handles = Arc::new(Mutex::new(Told {
             side,
