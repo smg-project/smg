@@ -4065,7 +4065,8 @@ mod tests {
         let p = EngineParams::default();
         let mut st = SchedulerState::new();
         let mut events = Vec::new();
-        for (id, max_new) in [("a", 8), ("b", 2), ("c", 8)] {
+        // With two requests behind b, a swap_remove of b would read a, d, c.
+        for (id, max_new) in [("a", 8), ("b", 2), ("c", 8), ("d", 8)] {
             let (r, rx) = req(id, vec![7; 8], max_new);
             st.enqueue(r, &p);
             events.push(rx);
@@ -4079,7 +4080,7 @@ mod tests {
             "the requests that go on stay in their vector"
         );
         let ids: Vec<&str> = st.running.iter().map(|r| &*r.request_id).collect();
-        assert_eq!(ids, ["a", "c"], "b finished and left, the order held");
+        assert_eq!(ids, ["a", "c", "d"], "b finished and left, the order held");
     }
 
     /// The snapshot's prefill rate: none before any pass prefilled, then
