@@ -21,7 +21,7 @@ use openai_protocol::{
     transcription::{AudioFile, TranscriptionRequest},
 };
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
-use smg_grpc_client::RequestDeadline;
+use smg_grpc_client::{vllm_proto as vllm, RequestDeadline};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, error};
@@ -318,6 +318,12 @@ pub(crate) struct ProcessingState {
     /// Media references kept for a worker that processes them itself; never
     /// `Some` together with `multimodal_intermediate`. Request building takes it.
     pub multimodal_refs: Option<MediaPlan>,
+
+    /// `multimodal_refs` as worker selection assembled it to key an
+    /// encode-prefill-decode request's encoders: request building sets this
+    /// list on the wire in place of assembling the plan again. `None` where
+    /// selection assembled none.
+    pub assembled_media_refs: Option<vllm::MediaRefs>,
 
     /// Resolved image anchor for vLLM's image-only encoder fan-out.
     pub image_anchor: Option<u32>,

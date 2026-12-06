@@ -99,6 +99,41 @@ async fn finishing_attaches_the_media_references_once() {
     server.abort();
 }
 
+/// The finishing sets on the wire the media references worker selection
+/// kept for the request, in place of assembling its plan again, and takes
+/// them with the plan; with none kept, the wire carries the plan's
+/// assembly.
+#[tokio::test]
+async fn finishing_sets_the_media_references_selection_kept() {
+    let (mut ctx, server) = context_with_media_refs().await;
+    let kept = vllm_proto::MediaRefs {
+        items: vec![vllm_proto::MediaRef {
+            url: "https://kept.test/1.png".to_string(),
+            ..Default::default()
+        }],
+    };
+    ctx.state.assembled_media_refs = Some(kept.clone());
+    let mut request = ProtoGenerateRequest::Vllm(Box::default());
+    finish_generate_request(&mut ctx, &mut request, false, "a_builder").expect("finished");
+    let ProtoGenerateRequest::Vllm(wire) = &request else {
+        panic!("a vLLM request");
+    };
+    assert_eq!(wire.media_refs.as_ref(), Some(&kept), "the kept list");
+    assert!(ctx.state.assembled_media_refs.is_none(), "taken");
+
+    let (mut ctx, other) = context_with_media_refs().await;
+    let assembly = assemble_media_refs(ctx.state.multimodal_refs.as_ref().expect("a plan"))
+        .expect("the plan assembles");
+    let mut request = ProtoGenerateRequest::Vllm(Box::default());
+    finish_generate_request(&mut ctx, &mut request, false, "a_builder").expect("finished");
+    let ProtoGenerateRequest::Vllm(wire) = &request else {
+        panic!("a vLLM request");
+    };
+    assert_eq!(wire.media_refs.as_ref(), Some(&assembly), "the assembly");
+    server.abort();
+    other.abort();
+}
+
 /// A request whose preparation left no multimodal intermediate assembles
 /// nothing: the helper answers before it needs the builder client or the
 /// budget behind it, so it answers the same with the clients taken away.

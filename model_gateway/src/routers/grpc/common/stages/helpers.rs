@@ -1185,6 +1185,8 @@ pub(crate) fn finish_generate_request(
     }
 
     if let Some(plan) = ctx.state.multimodal_refs.take() {
+        // The plan as worker selection assembled it, where it did.
+        let assembled = ctx.state.assembled_media_refs.take();
         if builder.is_zmq() {
             return Err(error::bad_request(
                 "multimodal_not_supported",
@@ -1198,8 +1200,11 @@ pub(crate) fn finish_generate_request(
             ctx.state.encode_outputs,
             Some(EncodeOutputs::PreparedInput(_))
         ) {
-            let refs = assemble_media_refs(&plan)
-                .map_err(|e| error::bad_request(e.code(), e.to_string()))?;
+            let refs = match assembled {
+                Some(refs) => refs,
+                None => assemble_media_refs(&plan)
+                    .map_err(|e| error::bad_request(e.code(), e.to_string()))?,
+            };
             proto_request
                 .set_media_refs(refs)
                 .map_err(|e| error::bad_request("multimodal_not_supported", e))?;
