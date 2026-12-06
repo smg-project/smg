@@ -5842,6 +5842,8 @@ mod tests {
         assert_eq!(prompt_blocks(&ids[..4], 2), (keys, after(&ids[..4])));
         assert_eq!(prompt_blocks(&ids, 0), (vec![], after(&ids)));
         assert_eq!(prompt_blocks(&[], 4), (vec![], FNV_OFFSET));
+        // The keys are sized once, to the full blocks: no growth on the way.
+        assert_eq!(prompt_blocks(&ids, 2).0.capacity(), 2);
     }
 
     #[test]
