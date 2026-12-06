@@ -1,10 +1,18 @@
 //! The cases of an admission that is on under a controller's deciders. A
 //! request of a held band is judged and counted at its decision, and a
 //! pair at its prefill. The load limits read each publication of the load
-//! monitor.
+//! monitor. Under a limit of tokens, a decode call's issue that its
+//! decider takes back leaves the word of its pair's charge with the
+//! decode, chosen again.
 
 use super::*;
-use crate::{engine::AdmissionResult, service::controller::Controller};
+use crate::{
+    engine::{
+        framework::admission::booked::tests::{charged as kept_words, chosen as chosen_words},
+        AdmissionResult,
+    },
+    service::controller::Controller,
+};
 
 /// A document of generation 1 whose `bindings` name the admission `batch`:
 /// on under `count-only` with the one load limit `load_limit`, and holding
@@ -125,4 +133,70 @@ async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
     let answer = bed.ask(phased(frame(1, 101), proto::Phase::Prefill)).await;
     assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
     assert_eq!(judged(&bed), [1, 0]);
+}
+
+/// A document of generation 1 whose pair binding names the admission
+/// `batch`: on with no load limit, under one limit of sixty tokens a
+/// minute by admission, in `enforce`. It is validated over the catalog a
+/// controller serves.
+fn limiting_pairs() -> AppliedSpec {
+    let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "view": { "max_report_age_ms": 60000 },
+          "profiles": { "p": { "pick": "random" } },
+          "admissions": { "batch": {
+            "enabled": true,
+            "rate_limits": [{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]
+          } },
+          "bindings": [
+            { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
+              "profiles": { "prefill": "p", "decode": "p" }, "admission": "batch" },
+            { "profile": "p" }
+          ]
+        }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let digest = document.digest().expect("the document digests");
+    AppliedSpec::validate_digested(&document, digest, &catalog, &[])
+        .expect("a controller's catalog takes a rate limit")
+}
+
+/// A decode call's answer that does not leave takes its own issue back,
+/// and no word of the file says so. Under a document that states a limit
+/// of tokens the word of the pair's charge waited behind that call for the
+/// pair's next word. It stands with the decode again, chosen as the side
+/// is: the prefill's last word still ends the word of a pair whose decode
+/// never went.
+#[tokio::test]
+async fn a_decode_calls_issue_taken_back_leaves_its_pairs_word_chosen_again() {
+    let mut bed = bed(Some(limiting_pairs()), true, (1, 8), []);
+    // The words that the engine in force keeps, and how many of them are a
+    // pair's whose decode stands chosen.
+    let words = |bed: &Bed| {
+        bed.store.deciding(|world| {
+            let admitted = world.spec().engine().admitted();
+            let admitted = admitted.expect("an admission that is on");
+            (kept_words(admitted), chosen_words(admitted))
+        })
+    };
+    // A pair of forty tokens, asked with its decode later, and its prefill
+    // dispatched.
+    let mut asked = pair_frame(1, true);
+    asked.body_tokens = 40;
+    let answer = bed.ask(asked).await;
+    let (_, sides) = pair_of(&answer);
+    let id = sides.first().expect("the prefill's lease").0;
+    let at = bed.script.taken;
+    let prefill = sent(Side::Prefill);
+    assert!(bed.store.dispatched(GATEWAY, LeaseId(id), prefill, at));
+    assert_eq!(words(&bed), (1, 1), "the decode stands chosen");
+    // The call's answer does not leave: the fence moved under its
+    // decision, and its decider takes the issue back.
+    let steps = [Step::At(Duration::ZERO), Step::At(FENCED)];
+    bed.script.steps.lock().extend(steps);
+    let answer = bed.ask(call(1, id)).await;
+    assert_eq!(busy(&answer), Reason::NotLeader);
+    assert_eq!(decode_on_file(&bed, id).0, LeaseState::Chosen);
+    assert_eq!(words(&bed), (1, 1), "chosen again, and its word with it");
 }

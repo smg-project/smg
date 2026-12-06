@@ -81,9 +81,12 @@
 //! tells that lease's words by its number, and the lease's good end
 //! settles the limits there
 //! ([`Admitted::settled_under`](crate::engine::framework::admission::Admitted::settled_under)).
-//! A pair's ask and an encode request's that a controller decides take
-//! none of these roads: the limits charge each as under any other
-//! document ([`charge`]), and no end trues it up.
+//! A pair that a controller decides keeps its word the same way: its
+//! entry's judge is the step that keeps it ([`pair_unleased_keeping`]),
+//! behind the byte that says an admission is on, and the good end of the
+//! pair's decode settles the limits. An encode request's ask that a
+//! controller decides takes none of these roads: the limits charge it as
+//! under any other document ([`charge`]), and no end trues it up.
 //!
 //! **A list's word.** The load limits of an admission and a model are one
 //! value of the document's engine, which outlives every list. A list keeps
@@ -467,8 +470,10 @@ pub(super) fn held_by<'m>(
 /// charges and judges the pair by the step that keeps the word of the
 /// charge ([`pair_keeping`]), and keeps the word of a pair that such a
 /// limit charged behind the pair's issue. An entry that issues no lease
-/// asks here under such a document too, and no end trues its pair's
-/// charge up.
+/// judges by the road that keeps no word under such a document too
+/// ([`pair_unleased`]), and no end trues its pair's charge up. A pair that
+/// a controller decides is the one such pair that keeps its word
+/// ([`pair_unleased_keeping`]): its host files the lease.
 ///
 /// Out of line and cold: a pair of a document that turns no admission on
 /// runs none of it.
@@ -606,11 +611,12 @@ pub(super) fn pair_keeping(
 /// limit pays its match and no counter.
 ///
 /// It keeps no word of the charge. Under a document that states a limit
-/// of tokens the step that keeps the word charges a made single request
-/// of a host's own call and a pair that its entry leases
+/// of tokens the step that keeps the word charges a made single request,
+/// a pair that its entry leases, and a pair that a controller decides
 /// ([`charge_keeping`]). This step charges every other request there: one
 /// of a place that a pick or a draw decides ahead of a making, whose
-/// admission counts no token, and one at an entry that issues no lease.
+/// admission counts no token, and every other one at an entry that issues
+/// no lease.
 ///
 /// Out of line and cold, as the judge is: a document that states no limit
 /// calls it nowhere.
@@ -881,6 +887,64 @@ pub(super) fn pair_unleased(
     // An entry here is handed no call's request.
     let sides = pair_sides(own, lists, wires)?;
     unleased(own, facts, &sides, None, asker, loads, now)
+}
+
+/// [`pair_unleased`] under a document that states a limit of tokens, for a
+/// pair that a controller decides. The pair is charged by the step that
+/// keeps the word of its charge ([`charge_keeping`]), by its asker's word,
+/// and is judged behind it as there: the judge, and the step of an
+/// admission that keeps a booking under `count-only`. The word is the
+/// answer. Its entry leaves it with the deciding thread behind the pair's
+/// decision, under no seed ([`hold::Unfiled`]), and the
+/// controller keeps it under the lease that it files: the end of the
+/// pair's decode trues the limits up by it.
+///
+/// A pair that the decision declines for its wires is neither charged nor
+/// judged, and its word is none.
+///
+/// Out of line and cold: a document that states no limit of tokens calls
+/// it nowhere.
+///
+/// # Errors
+///
+/// The shed of a pair that a limit in `enforce` refuses: the pair is not
+/// judged, and its entry answers the shed in the place of its decision.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
+)]
+pub(super) fn pair_unleased_keeping(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    lists: &PairLists<'_>,
+    wires: WireModes,
+    asker: &Asker,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Result<Charged, Decision> {
+    let Some(sides) = pair_sides(own, lists, wires) else {
+        return Ok(Charged::NONE);
+    };
+    let stated = asker.body_tokens;
+    let word = charge_keeping(own, facts, stated, FIRST | DECODES, None, Some(asker), now)?;
+    // Judged as the road that keeps no word judges ([`unleased`]): the
+    // booking of a step under `count-only` ends at once.
+    let load_limits = judge(own, facts, &sides, loads, now);
+    if let Some(load_limits) = load_limits.filter(|load_limits| !load_limits.hold().enforce) {
+        drop(hold::step(
+            own,
+            load_limits,
+            facts,
+            road::<2>(),
+            None,
+            None,
+            now,
+            true,
+        ));
+    }
+    Ok(word)
 }
 
 /// A pair's two lists as its judges read them, the prefills' first.

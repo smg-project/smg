@@ -1670,6 +1670,10 @@ fn take_back(
         let stages = world.spec().engine();
         if stages.admitted().is_some() {
             frame_decision::decode_taken(stages, lease.id);
+            // The side stands chosen again, and the word of its pair's
+            // charge with it, under a document that states a limit of
+            // tokens: no word of the file says this take-back.
+            frame_decision::decode_unasked(stages, lease.id);
         }
         if let Some(engine) = issuing(world, lease) {
             engine.released(lease, reason);
