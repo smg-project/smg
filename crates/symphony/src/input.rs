@@ -50,7 +50,9 @@ impl TokenSpan {
 /// How the engine said the stream ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineFinish {
-    /// The model stopped on its own, or a stop sequence matched.
+    /// The model stopped on its own. A driver that knows a stop sequence of the request's matched
+    /// hands that end over as `Other`, since a stop sequence never completes a call (the stop row
+    /// in [`crate::format`]); one that cannot tell gives `Stop`.
     Stop,
     /// The token limit cut the output.
     Length,

@@ -264,16 +264,21 @@ impl ResponseProcessor {
             reader.tail(text, &mut flushed, &mut events)?;
         }
         let reason = finish_after_local_stop(stopped || stop_decoder.is_stopped(), complete);
+        let matched_stop = matched_stop_value(stop_decoder, complete);
         let who = Who {
             request_id,
             model,
             choice: index as u32,
         };
-        reader.end(engine_finish(reason), who, &mut events)?;
+        reader.end(
+            engine_finish(reason, matched_stop.as_ref()),
+            who,
+            &mut events,
+        )?;
         let reasoning_tokens =
             finished(events.as_slice()).map_or(0, |finished| finished.reasoning_tokens);
         let mut choice = adapt::chat::message(index as u32, &events);
-        choice.matched_stop = matched_stop_value(stop_decoder, complete);
+        choice.matched_stop = matched_stop;
         // The output's logprobs as the engine reports them, one entry per generated token, as
         // on the older path: a message without content keeps them like any other.
         choice.logprobs = match complete.output_logprobs() {
@@ -326,12 +331,17 @@ impl ResponseProcessor {
             reader.tail(text, &mut flushed, &mut events)?;
         }
         let reason = finish_after_local_stop(stopped || stop_decoder.is_stopped(), complete);
+        let matched_stop = matched_stop_value(stop_decoder, complete);
         let who = Who {
             request_id: &dispatch.request_id,
             model: &dispatch.model,
             choice: 0,
         };
-        reader.end(engine_finish(reason), who, &mut events)?;
+        reader.end(
+            engine_finish(reason, matched_stop.as_ref()),
+            who,
+            &mut events,
+        )?;
         let mut output = adapt::messages::output(&events);
         // A `tool_use` block carries `{}` only where the parser said the arguments are none;
         // arguments that are JSON no `input` value holds would leave as `{}` with no word, so the
