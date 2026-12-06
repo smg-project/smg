@@ -122,7 +122,7 @@ impl Engine {
     /// was.
     pub(crate) fn render_tenant_cuts(&self, count: u64, out: &mut String) {
         let Family { name, kind, help } = TENANT_CUTS;
-        if self.tenant_bands().is_some() {
+        if self.cuts_bands() {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
             let _ = writeln!(out, "{name} {count}");
         }

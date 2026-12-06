@@ -2,7 +2,9 @@
 //! reads by its tenant, and what the band it states is cut to.
 
 use super::*;
-use crate::engine::view::fingerprint;
+use crate::{
+    document::spec::PolicySpec, engine::view::fingerprint, stages::registry::StageRegistry,
+};
 
 /// The section that the JSON object `written` states.
 fn section(written: &str) -> BTreeMap<String, TenantSpec> {
@@ -12,6 +14,38 @@ fn section(written: &str) -> BTreeMap<String, TenantSpec> {
 /// The table of that section.
 fn bands(written: &str) -> Arc<TenantBands> {
     TenantBands::of(&section(written)).expect("a section with an entry")
+}
+
+/// The engine of a document of one profile and one binding, with the
+/// members `more` behind them, under a host that states each request's
+/// tenant and its priority band.
+fn engine(more: &str) -> Engine {
+    let written = format!(
+        r#"{{"apiVersion":"smg.policy/v1",
+            "profiles":{{"turns":{{"filter":["healthy"],"pick":"random"}}}},
+            "bindings":[{{"match":{{"model":"*"}},"profile":"turns"}}]{more}}}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&written).expect("a well-formed document");
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities();
+    let engine = document.validate_in(&catalog, &[]);
+    engine.expect("the document validates")
+}
+
+/// An engine answers for its document's `tenants` itself. One whose
+/// document writes the section says that it cuts bands, and cuts a
+/// request's band by it. One whose document writes none says so, and
+/// hands each band back as it was stated.
+#[test]
+fn an_engine_cuts_by_its_documents_tenants_and_cuts_nothing_without_them() {
+    let bound = engine(r#","tenants":{"acme":{"max_priority":-1}}"#);
+    assert!(bound.cuts_bands());
+    assert_eq!(bound.cut_band(Identity::plain("acme"), 3), -1);
+    assert_eq!(bound.cut_band(Identity::plain("other"), 3), 3);
+    let free = engine("");
+    assert!(!free.cuts_bands());
+    assert_eq!(free.cut_band(Identity::plain("acme"), 3), 3);
 }
 
 /// A request's band is cut to the highest band of the tenant that the

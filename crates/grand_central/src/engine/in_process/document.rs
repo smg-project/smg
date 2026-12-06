@@ -784,7 +784,7 @@ impl InForce {
             || (spec.engine().matches_requests() && needs.affinity);
         let engine = spec.engine();
         let held_bands = engine.admitted().and_then(|admitted| admitted.held_bands());
-        let cuts_bands = engine.tenant_bands().is_some();
+        let cuts_bands = engine.cuts_bands();
         let on = engine.admitted();
         let settles = on.is_some_and(|on| on.trues_up());
         let admits = on.is_some();
