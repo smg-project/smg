@@ -231,7 +231,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   An SMG gateway says both, with its priority scheduler on or off.
 
 - A `sent.` term on a load limit of the encoders' pool.
-  Under a controller, a limit that counts the response's tokens of an `epd` request, and a limit's budget of one kind of token in an admission that a `pd-pair` or an `epd` binding names.
+  Under a controller, a limit that counts the response's tokens of an `epd` request, and a limit's budget of one kind of token in an admission that an `epd` binding names.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states load limits, rate limits or both.
   An SMG gateway, the standalone service and a host that links the library run one that is on.
@@ -262,9 +262,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The standalone service settles them for a single and a `pd-pair` request that it decides, at the end that the request's gateway reports of its lease.
   A pair's is its decode's end.
   No limit counts the response of an `epd` request that the standalone service decides yet.
-  A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service runs it for the single requests that it decides.
-  The standalone service refuses it in an admission that a `pd-pair` or an `epd` binding names.
-  It keeps no pair's budgets by kind yet, and an encode request that it decides is not trued up yet.
+  A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service runs it for the single and the `pd-pair` requests that it decides.
+  The standalone service refuses it in an admission that an `epd` binding names: an encode request that it decides is not trued up yet.
   A document lists an admission's limits under `rate_limits`, and each is checked for its shape.
   The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
