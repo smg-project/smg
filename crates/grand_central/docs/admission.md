@@ -385,7 +385,7 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   `has-room` and a profile's other stages read the tally whole, and keep their answers.
 
 - **Where an end takes nothing**, a send counts until a report states the work, or to its time limit.
-  That holds for a host that tells no end, under `sent_ttl_ms`, and for a pair's decode kept from its profile, where a controller's release finds it dispatched.
+  That holds for a host that tells no end, and under `sent_ttl_ms`.
 
 - **An end takes a send only from a tally that counted it.**
   Under a controller a request can end with no dispatch told, and a tally that counts a send at its dispatch holds none of that request.
@@ -1549,8 +1549,8 @@ Log lines come at an edge, and none at a request:
 | Requests end sooner than reports come. | A load limit lets a send go at its request's end, and hands the room out between two reports. With no end told, it holds until the next report. |
 | A worker's load figures lag behind its work. | A report sampled behind a send ends its count and may not state it: the load limit reads low until one does. [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above the lag keeps it counted. |
 | `sent_report_delay_ms` is longer than a worker's lag. | A send counts on beside the report that states it. The load limit reads high by each until a report sampled past the delay, and holds requests that fit. |
-| A gateway leaves a controller with requests in flight. | No end is told for them. The controller releases its leases one grace period after its session ends, and each one found dispatched ends its send, except a kept decode's. |
-| A gateway starts again under its name within the grace period. | Its `Hello` says that it holds nothing. The controller releases each dispatched lease of the process before, and each ends its send, except a kept decode's. |
+| A gateway leaves a controller with requests in flight. | No end is told for them. The controller releases its leases one grace period after its session ends, and each one found dispatched ends its send. |
+| A gateway starts again under its name within the grace period. | Its `Hello` says that it holds nothing. The controller releases each dispatched lease of the process before, and each ends its send. |
 | Workers are replaced under held requests. | Tickets belong to the admission and the model. An empty pool sheds them at once. One engine writes the series, by admission. |
 | A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. `queue_timeout_ms` bounds the wait, and the counts by band show it. [A scheduler by band](#a-scheduler-by-band) proposes ageing for it. |
 | A reserve is set too high, and a pool idles while low bands wait. | Count-only comes first. `load_limit_use_ratio` then stands under one less the reserves, while `would-hold` counts the low bands. |

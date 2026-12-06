@@ -6,6 +6,7 @@
 use super::*;
 use crate::{
     document::{Assignment, RulePlaced},
+    service::controller::hello_pages,
     store::{Hand, LeaseState},
 };
 
@@ -19,6 +20,12 @@ const KEY: u64 = 7;
 /// decode of a key's later pair follows the key's pin, and is filed
 /// under that word.
 fn kept_document(generation: u64, capacity: u32) -> AppliedSpec {
+    kept_under(generation, pool_load_limits(capacity))
+}
+
+/// [`kept_document`] whose admission states `load_limits` in the place
+/// of [`pool_load_limits`].
+fn kept_under(generation: u64, load_limits: serde_json::Value) -> AppliedSpec {
     let document = r#"{
       "apiVersion": "smg.policy/v1",
       "generation": 1,
@@ -42,11 +49,7 @@ fn kept_document(generation: u64, capacity: u32) -> AppliedSpec {
     rule.rule_placed = RulePlaced::Untold;
     rule.sides = Some(vec!["decode".to_owned()]);
     document.generation = generation;
-    holding_with(
-        document,
-        pool_load_limits(capacity),
-        StageRegistry::builtin(),
-    )
+    holding_with(document, load_limits, StageRegistry::builtin())
 }
 
 /// [`pair_bed`] under [`kept_document`] as its first generation.
@@ -514,4 +517,182 @@ fn a_kept_decodes_end_behind_a_dispatch_of_no_target_takes_nothing_of_a_send_in_
         (vec![3.0, 2.0], 0),
         "the kept decode in flight counts on"
     );
+}
+
+/// A kept decode that its file releases behind its dispatch leaves the
+/// decodes' load limit there. No completion follows such a release, and
+/// the admissions' own count took the side's send at its dispatch: the
+/// file's teller tells that count the send's end, as it tells the end
+/// of a prefill released so. A gateway's `Released` frame that names
+/// the side says one, and so does the controller's own word where the
+/// pair's gateway is let go. Each load limit is read behind the
+/// engine's upkeep.
+#[test]
+fn a_kept_decode_released_behind_its_dispatch_leaves_the_decodes_load_limit() {
+    let bed = kept_pairs(4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    pinned(&bed, &hand);
+    let swept = || {
+        store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+        booked_on(store)
+    };
+    let in_flight = |n: u8| {
+        let (pair, _) = filed_keyed(&bed, (n, false));
+        assert_eq!(decode_of(store, &pair), (true, LeaseState::ISSUED));
+        goes(store, &hand, &pair, proto::Side::Prefill);
+        goes(store, &hand, &pair, proto::Side::Decode);
+        pair
+    };
+    let named = in_flight(2);
+    in_flight(3);
+    assert_eq!(swept(), (vec![3.0, 3.0], 0), "three pairs in flight");
+
+    let frame = released_side(&named, proto::Side::Decode);
+    lifecycle::released(store, &hand, &frame).expect("the frame reads");
+    assert_eq!(swept(), (vec![3.0, 2.0], 0), "the named kept decode's send");
+
+    assert_eq!(store.drop_gateways(&[GATEWAY]), [3]);
+    assert_eq!(swept(), (vec![0.0, 0.0], 0), "every send of the gateway");
+}
+
+/// A release said in the place of a kept decode's dispatch ends no
+/// send: the admissions' own count never took the side. The pair's
+/// prefill went, so the file's teller reads the release, and it reads
+/// the decode side's own state: another kept decode of the worker, in
+/// flight, counts on across the upkeep's pass.
+#[test]
+fn a_kept_decodes_release_ahead_of_its_dispatch_takes_nothing_of_a_kept_send_in_flight() {
+    let bed = kept_pairs(4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    pinned(&bed, &hand);
+
+    let (flying, _) = filed_keyed(&bed, (2, false));
+    goes(store, &hand, &flying, proto::Side::Prefill);
+    goes(store, &hand, &flying, proto::Side::Decode);
+    assert_eq!(booked_on(store), (vec![2.0, 2.0], 0));
+
+    let (pair, _) = filed_keyed(&bed, (3, false));
+    goes(store, &hand, &pair, proto::Side::Prefill);
+    assert_eq!(decode_of(store, &pair), (true, LeaseState::ISSUED));
+    let (load_limits, parts) = booked_on(store);
+    assert_eq!((load_limits[1], parts), (3.0, 1), "the third decode waits");
+    let frame = released_side(&pair, proto::Side::Decode);
+    lifecycle::released(store, &hand, &frame).expect("the frame reads");
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    assert_eq!(
+        booked_on(store),
+        (vec![3.0, 2.0], 0),
+        "the kept decode in flight counts on"
+    );
+}
+
+/// Neither does a release behind a dispatch that named no target of the
+/// pick. The file marks such a decode dispatched and tells nothing of
+/// the dispatch, so the admissions' own count took no send of it, and
+/// the side's record keeps that word. Its release leaves the count
+/// alone: another kept decode of the worker, in flight, counts on
+/// across the upkeep's pass.
+#[test]
+fn a_kept_decode_released_behind_a_dispatch_of_no_target_ends_no_send() {
+    let bed = kept_pairs(4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    pinned(&bed, &hand);
+
+    let (flying, _) = filed_keyed(&bed, (2, false));
+    goes(store, &hand, &flying, proto::Side::Prefill);
+    goes(store, &hand, &flying, proto::Side::Decode);
+    assert_eq!(booked_on(store), (vec![2.0, 2.0], 0));
+
+    let (pair, _) = filed_keyed(&bed, (3, false));
+    goes(store, &hand, &pair, proto::Side::Prefill);
+    // The decode is sent under an index its pick holds no target at.
+    let unnamed = sent(&pair, proto::Side::Decode, 7);
+    lifecycle::dispatched(store, &hand, &unnamed, Instant::now()).expect("the frame reads");
+    let (kept, state) = decode_of(store, &pair);
+    assert!(kept, "the key's third decode is kept from the profile");
+    assert!(matches!(state, LeaseState::Dispatched { .. }), "{state:?}");
+    let frame = released_side(&pair, proto::Side::Decode);
+    lifecycle::released(store, &hand, &frame).expect("the frame reads");
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    assert_eq!(
+        booked_on(store),
+        (vec![3.0, 2.0], 0),
+        "the kept decode in flight counts on"
+    );
+}
+
+/// A `Hello` that says its gateway holds nothing releases each side the
+/// gateway left dispatched on file ([`hello_pages::release_held`]), by
+/// the file's teller. A kept decode among them leaves the decodes' load
+/// limit there, as each prefill leaves the prefills'.
+#[test]
+fn a_kept_decode_leaves_the_decodes_load_limit_at_a_hello_that_holds_nothing() {
+    let bed = kept_pairs(4);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    pinned(&bed, &hand);
+    let swept = || {
+        store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+        booked_on(store)
+    };
+    for n in 2..=3 {
+        let (pair, _) = filed_keyed(&bed, (n, false));
+        assert_eq!(decode_of(store, &pair), (true, LeaseState::ISSUED));
+        goes(store, &hand, &pair, proto::Side::Prefill);
+        goes(store, &hand, &pair, proto::Side::Decode);
+    }
+    assert_eq!(swept(), (vec![3.0, 3.0], 0), "three pairs in flight");
+
+    hello_pages::release_held(store, &hand, || false);
+    assert_eq!(swept(), (vec![0.0, 0.0], 0), "every send of the gateway");
+}
+
+/// A kept decode leaves a load limit by the size its send was counted
+/// at. A decode call states the tokens of the side it issues, and the
+/// file keeps them with the side. The admissions' own count took the
+/// send by them, and a release behind the dispatch is told under them
+/// too, not under the prefill's. The decodes' load limit reads
+/// `sent.tokens` here, and the pair's first frame states none.
+#[test]
+fn a_kept_decode_released_behind_its_dispatch_leaves_by_the_tokens_its_call_stated() {
+    /// The tokens the decode call states.
+    const CALLED: u32 = 512;
+    let load_limits = serde_json::json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "decode", "used": { "sent.tokens": 1 }, "capacity": 4096 },
+    ]);
+    let bed = pair_bed(kept_under(1, load_limits));
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+    let decodes = || {
+        store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+        booked_on(store).0[1]
+    };
+    // The key's first pair, which each side's profile places.
+    let (first, _) = filed_keyed(&bed, (1, false));
+    goes(store, &hand, &first, proto::Side::Prefill);
+    goes(store, &hand, &first, proto::Side::Decode);
+    let stood = decodes();
+
+    let (pair, _) = filed_keyed(&bed, (2, true));
+    assert_eq!(pair.tokens, 0, "the pair's first frame states no tokens");
+    goes(store, &hand, &pair, proto::Side::Prefill);
+    let mut call = keyed(at_call(2, pair.id, WireModes::NONE, None), KEY);
+    let facts = call.facts.as_mut().expect("the frame's facts");
+    facts.prompt_tokens = CALLED;
+    let (_, issued) = leased_call(store, objects, call, Instant::now());
+    assert!(issued.is_some(), "the call issues the side");
+    let side = store.sides(GATEWAY, pair.id).and_then(|sides| sides.decode);
+    let side = side.expect("a pair's lease");
+    assert_eq!((side.untold, side.tokens), (true, CALLED));
+
+    goes(store, &hand, &pair, proto::Side::Decode);
+    assert_eq!([decodes()], [stood + f64::from(CALLED)], "the send's size");
+
+    let frame = released_side(&pair, proto::Side::Decode);
+    lifecycle::released(store, &hand, &frame).expect("the frame reads");
+    assert_eq!([decodes()], [stood], "the side's own tokens leave");
 }

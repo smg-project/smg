@@ -55,10 +55,8 @@
 //! and no call has issued it yet. The
 //! end of a side that its sessions rule keeps from the profile is told
 //! to the admissions' own counts, which took its send at its dispatch
-//! ([`Engine::untold_ended`]): at its completion, and for a single or a
-//! prefill at a file's release behind its dispatch too. A kept decode
-//! that a file releases behind its dispatch ends no send: the own count
-//! holds it to its worker's next report.
+//! ([`Engine::untold_ended`]): at its completion, and at a file's
+//! release behind its dispatch too.
 
 use std::time::Instant;
 
@@ -761,10 +759,9 @@ fn ends_a_send(dispatched: &impl Fn(Side) -> bool, decision: &Decision, side: Si
 /// it, and no word of it ends a send. A decode that its sessions rule
 /// keeps from the profile was counted at its dispatch, by the
 /// admissions' own count: its completion ends that send. A release said
-/// in the place of its dispatch ends none, and neither does a file's
-/// release behind its dispatch: the own count then holds the send to
-/// its worker's next report. A prefill that a file releases behind its
-/// dispatch ends its send ahead of this rule (`released_send_ended`).
+/// in the place of its dispatch ends none. A prefill or a kept decode
+/// that a file releases behind its dispatch ends its send ahead of this
+/// rule (`released_send_ended`).
 ///
 /// Out of line: the rule of a pair's words tests the engine's byte
 /// first ([`Engine::ends_sends`]), so a pair under a document that
@@ -857,10 +854,9 @@ impl<'a> Sent<'a> {
 /// The end of a side that its sessions rule keeps from the profile
 /// ([`stages_hear`]) goes to the admissions' own counts, which took its
 /// send, and to no count of sends ([`Engine::untold_ended`]). A kept
-/// side ends at its completion, and a kept single or prefill at a
-/// file's release behind its dispatch too (`released_send_ended`). The
-/// rule's own release reaches this for a decode its stages heard of
-/// alone ([`pair_send_ended`]).
+/// side ends at its completion, and at a file's release behind its
+/// dispatch too (`released_send_ended`). The rule's own release reaches
+/// this for a decode its stages heard of alone ([`pair_send_ended`]).
 #[inline(always)]
 fn send_ended(sends: &Engine, decision: &Decision, sent: Sent<'_>) {
     let Sent {
@@ -881,9 +877,10 @@ fn send_ended(sends: &Engine, decision: &Decision, sent: Sent<'_>) {
 }
 
 /// Tells the counts of `sends`, the engine in force, the end of a send
-/// whose lease is released behind its dispatch: a single's, or the
-/// prefill's of a pair, under `side`. `held` is the lease as its host
-/// lends it with that release.
+/// whose lease is released behind its dispatch: a single's, the
+/// prefill's of a pair, or the send of a pair's decode that its sessions
+/// rule keeps from the profile, under `side`. `held` is the lease as its
+/// host lends it with that release.
 ///
 /// No guard says such a release: a guard ends a side it sent by a
 /// completion. A controller's file releases a lease it finds dispatched
@@ -897,8 +894,11 @@ fn send_ended(sends: &Engine, decision: &Decision, sent: Sent<'_>) {
 /// release ([`single`], [`pair`]). It calls for no side whose dispatch
 /// named no target of its pick: that dispatch entered no count.
 ///
-/// A pair's decode is none of this function's: the rule ends the send of
-/// a decode that was issued at any release ([`pair_send_ended`]).
+/// A pair's decode that its stages heard of is none of this function's:
+/// the rule ends the send of a decode that was issued at any release
+/// ([`pair_send_ended`]). The admissions' own count took a kept decode at
+/// its dispatch, on the decode it went to: the end is told there, under
+/// the side's own lease, as the side's completion names it.
 ///
 /// Its caller asks first whether a count of `sends` hears an end
 /// ([`Engine::ends_sends`]), as the rule's own ends are asked: no lease
@@ -910,6 +910,24 @@ fn send_ended(sends: &Engine, decision: &Decision, sent: Sent<'_>) {
 #[cold]
 #[inline(never)]
 pub(crate) fn released_send_ended(sends: &Engine, held: &HeldDecision<'_>, side: Side) {
+    if side == Side::Decode {
+        // The decode side as its host lends it, under the three sizes it
+        // was issued under ([`pair`]), on the decode it went to.
+        let first = held.decision.pick().and_then(|pick| pick.targets.first());
+        let decode = first
+            .and_then(|first| decode_as_issued(held.lease, first, held.decode.session))
+            .map(|issued| Lease {
+                tokens: held.decode.tokens,
+                chars: held.decode.chars,
+                bytes: held.decode.bytes,
+                ..issued
+            });
+        if let (Some(decode), Some(pair)) = (decode, held.target.pair) {
+            let went = (pair.decode_id, pair.decode_dp_rank);
+            send_ended(sends, held.decision, Sent::of(&decode, went, Side::Decode));
+        }
+        return;
+    }
     let sent = Sent {
         lease: held.lease,
         went: (held.target.id, held.target.dp_rank),
