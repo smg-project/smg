@@ -353,6 +353,36 @@ fn resolve_signals(signals: &BTreeMap<String, SignalSpec>) -> Arc<[SignalColumn]
         .collect()
 }
 
+/// The `tenants` section's checks, each refused by the path `tenants`: an
+/// id of at least one character, and at most [`super::MAX_TENANTS`] ids
+/// beside the key `"*"`. `told` says that the host states each request's
+/// tenant and its band ([`Stated`]). A section that writes an entry is
+/// noted in `deferred` under any other host: there the engine would cut by
+/// a fact it is not told. It is noted in a build without the engine over
+/// worker lists too: that engine is the one that cuts a request's band.
+fn check_tenants(spec: &PolicySpec, told: bool, deferred: &mut Deferred) -> Result<(), SpecError> {
+    let tenants = &spec.tenants;
+    if tenants.contains_key("") {
+        return Err(SpecError::BadField {
+            path: "tenants".to_owned(),
+            value: "\"\"".to_owned(),
+            reason: "a tenant id",
+        });
+    }
+    let count = tenants.len() - usize::from(tenants.contains_key(super::EVERY_OTHER_TENANT));
+    if count > super::MAX_TENANTS {
+        return Err(SpecError::TooManyListed {
+            path: "tenants",
+            count,
+            max: super::MAX_TENANTS,
+        });
+    }
+    if !tenants.is_empty() && !(told && cfg!(feature = "in-process")) {
+        deferred.note("tenants".to_owned(), "a tenant's highest band");
+    }
+    Ok(())
+}
+
 /// What a term's written name reads: a field of this build, or a signal
 /// the document declares.
 enum Named {
@@ -786,10 +816,12 @@ impl Stated {
     }
 }
 
-/// Asks a host's word on each caller the bindings name
-/// ([`StageRegistry::resolving_callers`]), binding by binding in the
-/// document's order. The first one the host has no request of is refused,
-/// by the field's path, its value and the host's reason.
+/// Asks a host's word on each caller the document names
+/// ([`StageRegistry::resolving_callers`]): the ids of its `tenants` in
+/// their order, then the bindings, binding by binding in the document's
+/// order. The first one the host has no request of is refused, by the
+/// field's path, its value and the host's reason. The key `"*"` of
+/// `tenants` names no tenant, and is not asked.
 ///
 /// A binding's tenants are asked first: its match's, then each one its
 /// canary lists. Its priority band is asked last, with a bound the
@@ -797,14 +829,28 @@ impl Stated {
 /// is asked alike: a pair's request states its caller as a single one does.
 ///
 /// Nothing of the document is checked yet where this is asked. It reads
-/// two fields of a binding and takes each as the document wrote it.
-fn check_callers(bindings: &[BindingSpec], callers: &dyn Callers) -> Result<(), SpecError> {
+/// the section's keys and two fields of a binding, and takes each as the
+/// document wrote it.
+fn check_callers(spec: &PolicySpec, callers: &dyn Callers) -> Result<(), SpecError> {
+    for id in spec
+        .tenants
+        .keys()
+        .filter(|id| *id != super::EVERY_OTHER_TENANT)
+    {
+        if let Some(reason) = callers.tenant(id) {
+            return Err(SpecError::BadField {
+                path: "tenants".to_owned(),
+                value: id.clone(),
+                reason,
+            });
+        }
+    }
     let refused = |index: usize, field: &str, value: String, reason| SpecError::BadField {
         path: format!("bindings[{index}].{field}"),
         value,
         reason,
     };
-    for (index, binding) in bindings.iter().enumerate() {
+    for (index, binding) in spec.bindings.iter().enumerate() {
         let matcher = &binding.matcher;
         let matched = matcher.tenant.iter().map(|id| ("match.tenant", id));
         let listed = binding.canary.iter().flat_map(|canary| &canary.tenants);
@@ -2371,9 +2417,9 @@ impl PolicySpec {
         // The host's own judge, ahead of every check of the content.
         catalog.judged(self)?;
         // Then what the host's catalog says of its own requests: the
-        // callers a binding names, and a shadow no lone request reaches.
+        // callers the document names, and a shadow no lone request reaches.
         if let Some(callers) = catalog.callers() {
-            check_callers(&self.bindings, callers)?;
+            check_callers(self, callers)?;
         }
         if catalog.asks_singles_at_the_single_phase() {
             self.shadows_run()?;
@@ -2520,6 +2566,9 @@ impl PolicySpec {
             asks_by_frames: catalog.states_places_by_frames(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
+        // The tenants' highest bands, beside the admissions that hold by
+        // a band.
+        check_tenants(self, stated.tenants && stated.priorities, &mut deferred)?;
         // A binding addresses its profile by position in the built vector,
         // which holds every document profile once the deferred check below
         // has passed; the bound above keeps the position in a u16.
@@ -2720,6 +2769,9 @@ impl PolicySpec {
         if let Some(admitted) = admitted {
             engine.admit(admitted);
         }
+        // Each tenant's highest band, for the engine that cuts by it.
+        #[cfg(feature = "in-process")]
+        engine.bound_tenants(&self.tenants);
         // The word of a host that holds requests, for the call such a host
         // makes under a controller: its own document may name no
         // admission.

@@ -262,6 +262,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "plugins",
         "profiles",
         "admissions",
+        "tenants",
         "plans",
         "bindings",
         "explain",
@@ -303,6 +304,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "AdmissionRateLimit",
         "RateLimitBy",
         "BindingAdmission",
+        "TenantSpec",
     ] {
         assert!(defs.contains_key(name), "{name} missing from $defs");
     }
@@ -416,6 +418,14 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         admissions["propertyNames"]["pattern"],
         "^[a-z][a-z0-9_]{0,62}$"
     );
+    // The ids of `tenants`: 1,024 at the most beside the key `"*"`, each
+    // of one character or more. An entry's one field is a band, and it is
+    // not required.
+    let tenants = &root["properties"]["tenants"];
+    assert_eq!(tenants["maxProperties"], 1_025);
+    assert_eq!(tenants["propertyNames"]["minLength"], 1);
+    assert_eq!(defs["TenantSpec"].get("required"), None);
+    assert_eq!(field("TenantSpec", "max_priority")["format"], "int32");
     // The ranges of an admission's fields, of a load limit's and of a rate
     // limit's. No field of an admission is required where it is read: the
     // validator refuses one with a load limit that states no longest wait,

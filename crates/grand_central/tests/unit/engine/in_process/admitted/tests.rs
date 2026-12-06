@@ -26,7 +26,7 @@ use tokio::time::sleep;
 use crate::{
     document::spec::{
         Admission, AppliedSpec, BindingAdmission, FilterSpec, KeySourceSpec, PolicySpec,
-        RoutingKeySpec,
+        RoutingKeySpec, TenantSpec,
     },
     engine::{
         decision::Targets,
@@ -421,6 +421,57 @@ fn a_pair_decided_with_no_lease_is_judged_at_each_first_decision() {
         (2, 0),
         "a deciding thread's first decision"
     );
+}
+
+/// A pair that its host hands made, over its own lists, is cut to its
+/// tenant's highest band ahead of the judge, in the host's own request
+/// (`tenants`). The admission counts it in the band it was cut to, and
+/// the engine counts the first decision whose band it lowered. The decode
+/// decided again is cut too, and counts nothing.
+#[test]
+fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
+    let load_limits =
+        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = admitting(presets, 1, load_limits);
+    let highest = TenantSpec {
+        max_priority: Some(-100),
+    };
+    document.tenants.insert("*".to_owned(), highest);
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = InProcess::new(applied.expect("the document validates"));
+    let prefills = side("prefill", WorkerType::Prefill, 2);
+    let decodes = side("decode", WorkerType::Decode, 2);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+    let lists = paired(&published, &classes);
+    let facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Prefill,
+        priority: 7,
+        ..RequestFacts::default()
+    };
+    // Whether the engine's page counts one request as cut.
+    let counts_one = || {
+        let mut page = String::new();
+        engine.render_series(&mut page);
+        page.contains("smg_policy_tenant_priority_cut_total 1\n")
+    };
+    let now = Instant::now();
+    let mut request = Request::of(b"request", facts);
+    let first = lists.decide(&engine, None, now, &mut request, None);
+    assert_eq!(request.facts.priority, -100, "in the host's own request");
+    assert_eq!(counted(&engine, Some(-100)), (1, 0), "judged as cut");
+    assert!(counts_one(), "the first decision is counted");
+    let held = first.pick().and_then(|pick| pick.targets.first());
+    let held = *held.expect("a target");
+    let mut again = Request::of(b"request", facts);
+    let _ = lists.decide(&engine, None, now, &mut again, Some(&held));
+    assert_eq!(again.facts.priority, -100, "the decode decided again too");
+    assert!(counts_one(), "and it counts nothing");
 }
 
 /// Under `count-only` at a `share` under 1 a pair's first decision is judged

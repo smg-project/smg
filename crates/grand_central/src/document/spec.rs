@@ -2180,6 +2180,26 @@ pub enum PluginFailure {
     Closed,
 }
 
+/// The most tenant ids a document's `tenants` lists. The key `"*"` stands
+/// beside them and is not counted.
+const MAX_TENANTS: usize = 1_024;
+
+/// The key of `tenants` that stands for every request no id of the section
+/// names.
+pub(crate) const EVERY_OTHER_TENANT: &str = "*";
+
+/// What a document states of one tenant: an entry of `tenants`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct TenantSpec {
+    /// The tenant's highest priority band. The engine cuts the band that a
+    /// request of the tenant states to it, ahead of every match. Absent: no
+    /// bound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_priority: Option<i32>,
+}
+
 /// One plugin the document names: a plugin its process holds loaded. The
 /// entry states no source: a document loads no code and dials no address.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2282,6 +2302,20 @@ pub struct PolicySpec {
         "propertyNames" = { "pattern": SIGNAL_NAME_PATTERN }
     ))]
     pub admissions: BTreeMap<String, Admission>,
+    /// What the document states of a tenant, by the tenant's id as
+    /// `match.tenant` writes one: at least one character. At most 1,024
+    /// ids. The key `"*"` stands beside them, for every request that no id
+    /// names: one of no tenant too.
+    #[serde(
+        default,
+        deserialize_with = "keyed_once",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    #[schemars(extend(
+        "maxProperties" = MAX_TENANTS + 1,
+        "propertyNames" = { "minLength": 1 }
+    ))]
+    pub tenants: BTreeMap<String, TenantSpec>,
     /// The plans' rules.
     #[serde(default, skip_serializing_if = "is_default")]
     pub plans: PlansSpec,
@@ -2661,6 +2695,7 @@ impl PolicySpec {
             plugins: BTreeMap::new(),
             profiles,
             admissions: BTreeMap::new(),
+            tenants: BTreeMap::new(),
             plans: PlansSpec::default(),
             bindings: Vec::new(),
             explain: ExplainSpec::default(),

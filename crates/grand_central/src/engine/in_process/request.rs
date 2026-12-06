@@ -636,6 +636,12 @@ pub struct PlaceRequest<'a> {
     /// limit refuses pays nothing for it. `None`, as a request is made:
     /// the call then writes the amount nowhere, and the host reads none.
     pub refusal_amount_kept: Option<&'a Cell<Option<LimitAmount>>>,
+    /// Whether [`Self::priority`] is cut to the highest band of the
+    /// request's tenant already: the engine's own word, on the copy of a
+    /// request that a placing call goes on with under a document that
+    /// states such a band (`Loaded::cut_copy`). A caller's request
+    /// says no.
+    pub(crate) band_cut: bool,
 }
 
 impl<'a> PlaceRequest<'a> {
@@ -675,6 +681,7 @@ impl<'a> PlaceRequest<'a> {
             admits_kept: None,
             ticket: None,
             refusal_amount_kept: None,
+            band_cut: false,
         }
     }
 
@@ -720,6 +727,14 @@ impl<'a> PlaceRequest<'a> {
     }
 }
 
+/// The tenant `request` is of, as its facts state it: the text where its
+/// caller hands it, else the fingerprint it states. Zero is the absent
+/// key's.
+pub(super) fn tenant_of<'a>(request: &PlaceRequest<'a>) -> Identity<'a> {
+    let hashed = || Identity::hashed(request.tenant_hash);
+    request.tenant.map_or_else(hashed, Identity::plain)
+}
+
 /// What a binding's match reads of `request` but for the headers a view
 /// shows, in facts that hold nothing else: its model, its phase, its
 /// tenant, its priority band and the prompt's size. Each is stated as the
@@ -736,6 +751,11 @@ impl<'a> PlaceRequest<'a> {
 /// (`picked_by_request`). Neither stands under a document a binding of
 /// which matches by a request's estimated uncached tokens: that fact is
 /// stated of a hashed prompt, beside these ([`Made::estimated`]).
+///
+/// The band is the request's as it stands. Under a document that states a
+/// tenant's highest band a placing call reads these of its copy of the
+/// request, whose band is cut (`Loaded::cut_copy`). A binding's match
+/// cuts the band it reads of any facts, these too (`ByModel::walked`).
 ///
 /// [`RequestMaker::make`]: crate::engine::decision_engine::RequestMaker::make
 /// [`Made::matched`]: super::made::Made::matched

@@ -73,12 +73,14 @@ pub(crate) struct RequestMatch {
     pub(crate) header: Option<HeaderAsked>,
 }
 
-/// A tenant a binding names: its id as the document writes it, with the
-/// id's fingerprint. A request states its tenant by the fingerprint, and
-/// by the text too where its host holds the text ([`Identity`]).
+/// A tenant a binding names, or the document's `tenants`: its id as the
+/// document writes it, with the id's fingerprint. A request states its
+/// tenant by the fingerprint, and by the text too where its host holds
+/// the text ([`Identity`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Tenant {
-    hash: u64,
+    /// The table of a document's `tenants` keeps its ids in this order.
+    pub(super) hash: u64,
     id: Box<str>,
 }
 
@@ -173,7 +175,11 @@ impl RequestMatch {
     /// asked and not read: the walk of the bindings that asks it reads its
     /// two facts once, ahead of the first binding, whatever each binding
     /// asks.
-    fn holds<const ESTIMATED: bool>(&self, facts: &RequestFacts<'_>) -> bool {
+    ///
+    /// `band` is the request's priority band as a match reads it: the one
+    /// its facts state, cut to the highest band of its tenant under a
+    /// document that states one ([`ByModel::walked`]).
+    fn holds<const ESTIMATED: bool>(&self, facts: &RequestFacts<'_>, band: i32) -> bool {
         let Self {
             prompt_size,
             uncached,
@@ -183,7 +189,7 @@ impl RequestMatch {
         } = self;
         let sized = |(least, most): (u32, u32)| (least..=most).contains(&facts.prompt_size());
         let left = |(least, most): (u32, u32)| (least..=most).contains(&facts.uncached_tokens());
-        let banded = |(least, most): (i32, i32)| (least..=most).contains(&facts.priority);
+        let banded = |(least, most): (i32, i32)| (least..=most).contains(&band);
         let (tenant, header) = (tenant.as_ref(), header.as_ref());
         prompt_size.is_none_or(sized)
             && priority.is_none_or(banded)
@@ -275,6 +281,13 @@ impl ByModel {
     /// One walk of [`Self::taker`]: `ESTIMATED` says whether the bindings
     /// are asked the estimate too ([`RequestMatch::holds`]).
     ///
+    /// Under a document that states a tenant's highest band (`tenants`)
+    /// the bindings are asked by the request's band as cut to it, by one
+    /// lookup ahead of the first binding. So every lookup reads the cut
+    /// band, whoever stated its facts: a request made, and a call that
+    /// finds its binding with none made. A walk under any other document
+    /// pays one test.
+    ///
     /// Cold and out of line, as [`Self::unasked`] is.
     #[cold]
     #[inline(never)]
@@ -284,9 +297,15 @@ impl ByModel {
         facts: &RequestFacts<'_>,
         phase: Phase,
     ) -> Option<usize> {
+        let band = facts.priority;
+        #[cfg(feature = "in-process")]
+        let band = match &self.bands {
+            Some(bands) => bands.cut(facts.tenant, band),
+            None => band,
+        };
         let takes = |(entry, asks): &(&Entry, &RequestMatch)| {
             entry.binding.matches_as(&entry.glob, facts.model, phase)
-                && asks.holds::<ESTIMATED>(facts)
+                && asks.holds::<ESTIMATED>(facts, band)
         };
         // Under a document that states no request field the list is empty.
         bindings
@@ -1088,6 +1107,9 @@ impl Engine {
             all.or(self.phase_needs[slot(phase)])
         });
         let mut by_model = ByModel::asking(asked.into());
+        // A binding's match reads a band as cut to its tenant's highest.
+        #[cfg(feature = "in-process")]
+        by_model.bands.clone_from(&self.tenant_bands);
         // The list stays empty where no pair's decode profile reads a
         // ring: one test of its length then stands ahead of the walk.
         if reads_one {
@@ -1955,7 +1977,9 @@ impl Engine {
     /// where it names its requests by their tenants (`canary.tenants`). An
     /// admission that is on reads the band where it states a load limit: it
     /// judges a request by it. One that states a limit by tenant reads
-    /// the tenant: the limit counts a request by it. A
+    /// the tenant: the limit counts a request by it. A document that
+    /// states a tenant's highest band (`tenants`) reads both: the engine
+    /// cuts a request's band by its tenant. A
     /// host whose catalog says it states the two facts may read each at a
     /// cost of its own only where this says the document reads it, and
     /// state none of it elsewhere: nothing of the document reads what such
@@ -1964,6 +1988,10 @@ impl Engine {
     /// only under a document that reads it so.
     #[must_use]
     pub fn asks_of_callers(&self) -> (bool, bool) {
+        #[cfg(feature = "in-process")]
+        if self.tenant_bands().is_some() {
+            return (true, true);
+        }
         let asked = self.by_model.as_deref();
         let asked = asked.map_or(&[][..], |table| &table.asked);
         let canary = |entry: &Entry| entry.canary.as_ref().is_some_and(super::Canary::by_tenants);

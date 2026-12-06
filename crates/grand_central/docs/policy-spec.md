@@ -54,6 +54,7 @@ These rules hold for the whole spec:
 | `signals` | Named values of a worker's report. See [Signals](#signals). | Empty |
 | `plugins` | The plugins the profiles name, each loaded by the host. See [Plugins](#plugins). | Empty |
 | `admissions` | The admissions the bindings name, by name. See [Admissions](#admissions). | Empty |
+| `tenants` | The highest priority band of a tenant, by the tenant's id. See [Tenants](#tenants). | Empty |
 | `plans.pd-pair` | The rules of a pair. See [Prefill and decode](#prefill-and-decode). | See there |
 | `bindings` | The bindings, in order. See [Bindings](#bindings). | Empty |
 | `explain.sample` | Each deciding thread keeps every Nth pick or shed it counts, for explain. The count can start over: see [Explain](metrics.md#explain). N is 0 to 4294967295. | `0`: keeps none |
@@ -693,6 +694,50 @@ This section is five of its pieces: its shape, the load limits under `count-only
 A controller's own load limits are the first part of its sixth.
 [The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list and its counter under `count-only`.
 
+## Tenants
+
+`tenants` states the highest priority band of a tenant, by the tenant's id.
+The engine cuts the band that a request states to its tenant's `max_priority`, ahead of every match.
+So a binding's `match.priority`, an admission's range, its counts and a plugin all read the cut band.
+
+```text
+tenants:
+  "auth:team-a":
+    max_priority: 0
+  "*":
+    max_priority: 100
+```
+
+- A key is a tenant id, as `match.tenant` writes one.
+  It is found as `match.tenant` finds one: by its fingerprint, and byte for byte where the request states its text.
+  An empty id is refused.
+  The section lists 1,024 ids at most.
+
+- `max_priority` is a band: a signed 32-bit integer.
+  A request that states a higher band is decided in that band, and one that states a lower band keeps its own.
+  An entry with no `max_priority` bounds nothing.
+
+- The key `"*"` stands beside the ids, for every request that no id names.
+  A request of no tenant is one of them: a caller lifts no bound by leaving its tenant out.
+  With no such key, the section bounds only the tenants it names.
+
+- The section stands with an admission or with none.
+  It needs a host that states each request's tenant and its band.
+  Any other host refuses it by the path `tenants`, and so does a build without the `in-process` feature.
+
+- The standalone service cuts the band of each ask by its own spec, with one table for every gateway.
+  A gateway under it sends the band as its request states it.
+  Where that gateway decides a request alone, its own engine cuts the band by the gateway's spec.
+
+- An SMG gateway holds each id to its two rules for a tenant id, as it holds a canary's `tenants`.
+  A refusal names the path `tenants`, the id and the reason.
+
+- The gateway's own bound stays.
+  The band it states is the request's class under its tenant's `max_class`, so the lower of the two bounds holds.
+
+The engine counts each request whose stated band stood above its tenant's highest.
+[A tenant's highest band](metrics.md#a-tenants-highest-band) has the counter.
+
 ## Bindings
 
 A *binding* says which requests a profile serves.
@@ -894,6 +939,7 @@ Both fields need a host that states that fact of each request.
 - `match.priority` is a range of priority bands.
   Both bounds are inclusive, and a bound left out is open.
   A request that states no band is in band 0.
+  Under a spec that writes [`tenants`](#tenants), the band is the one the request states, cut to its tenant's highest.
 
 - The standalone service states both facts, as each client's frame gives them.
   It checks no caller: a frame's tenant is what its client's own check resolved.
@@ -960,8 +1006,8 @@ Four limits stand.
   Where the gateway asks its controller, the ask states that fingerprint and the band, and no text of the key.
 
 - The gateway reads a caller only where the spec reads it.
-  A plugin sees a tenant's fingerprint under a spec with a `match.tenant` or a canary by `tenants`.
-  It sees a band under one with a `match.priority` or an admission that is on.
+  A plugin sees a tenant's fingerprint under a `match.tenant`, a canary by `tenants` or the section [`tenants`](#tenants).
+  It sees a band under a `match.priority`, an admission that is on or that section.
   Under any other spec it sees neither.
 
 - A request of a route that resolves no tenant states no caller, as a deep health probe does.
@@ -2600,6 +2646,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times `share` is under 1. The limit would refuse every request. | A larger amount, or `count-only`. |
+| `tenants` | An entry, under a host that states no tenant or no band, or in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.issue_session_id` | `true` in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 
 ## Plans

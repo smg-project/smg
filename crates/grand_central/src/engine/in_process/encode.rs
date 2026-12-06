@@ -291,6 +291,11 @@ impl EncodeLists<'_> {
     /// that it decides again, so each call is charged and judged once. A
     /// request that a limit in `enforce` refuses is answered with the
     /// limits' shed, and `placed` is left empty.
+    ///
+    /// Under a document that states a tenant's highest band (`tenants`)
+    /// the call cuts the band in the request's facts to it, ahead of that
+    /// ask, as a pair's lists do ([`PairLists::decide`]). Each call whose
+    /// band it lowers is counted, on a first attempt.
     pub fn decide(
         &self,
         engine: &InProcess,
@@ -302,6 +307,9 @@ impl EncodeLists<'_> {
     ) -> Decision {
         let document = engine.in_force();
         let engine = engine.under(&document);
+        if engine.cuts_bands() {
+            engine.cut_made(request, true);
+        }
         // The decision below asks no admission, and declines no request
         // ahead of its pass: the ask stands here.
         if engine.document.admits {
@@ -1117,6 +1125,8 @@ impl Loaded<'_, '_> {
         #[cfg(test)]
         let maker = &super::Handed(maker);
         self.over_three(maker, None, placed, |lists, request, loads, placed| {
+            // A controller's frame is cut here, ahead of its admission.
+            self.cut_asked(request, asker);
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
             let token_key = |page| maker.token_key(page);
@@ -1191,6 +1201,11 @@ impl Loaded<'_, '_> {
         whole: &mut Option<(DecideOutcome, bool)>,
     ) -> Result<(), DecisionRefused> {
         self.over_three(maker, late, placed, |lists, request, loads, placed| {
+            // A maker's request is cut here: the engine's own call makes
+            // its request of a cut copy.
+            if late.is_none() && self.cuts_bands() {
+                self.cut_made(request, true);
+            }
             let later = request.constraints.decode_later;
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
@@ -1244,7 +1259,9 @@ impl Loaded<'_, '_> {
         ) -> R,
     ) -> Result<R, DecisionRefused> {
         let decided = self.caught(|| {
-            let mut request = self.made(maker);
+            // Each caller cuts the request's band by its own word of the
+            // request's first decision, where it decides the request.
+            let mut request = self.made(maker, true, false);
             let own;
             let lent = match late {
                 Some(made) => made.lists(),

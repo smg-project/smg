@@ -515,3 +515,27 @@ A new spec's engine starts each load limit anew: it says again a load limit it f
 
 A host's `InProcess::close_admission` writes the step's close to the log once, with the requests the close refuses.
 It writes the line under a spec that turns an admission on, and wherever the close ended a ticket.
+
+### A tenant's highest band
+
+One counter shows how many requests a spec's [`tenants`](policy-spec.md#tenants) cut.
+The engine writes it with the admissions' families, under a spec that writes the section, with an admission or with none.
+
+- `smg_policy_tenant_priority_cut_total` counts the requests whose stated band stood above the highest band of their tenant.
+  It bears no label, so no row names a tenant.
+
+- In a host's own process a request is counted once, at its first decision.
+  A retry counts nothing, and neither does a request that states a ticket, an ask made again or a pair's decode decided again.
+
+- The count shows from the first scrape, at zero.
+  It is the engine's own for the life of its process, so it goes on across the specs put in force.
+  A spec that writes no `tenants` shows no such family.
+
+- A controller counts a frame that states no retry, hands back no ticket and asks no later decode.
+  So a request that its gateway asks again can count twice on its controller.
+  A frame that it decides over no worker counts with a ticket too: no step reads one there.
+
+- A gateway under a controller counts the requests that it decides alone, or holds on a ticket of its own.
+  So one request may show on two pages, as an admission's request does.
+
+- On a controller the count is a replica's own.

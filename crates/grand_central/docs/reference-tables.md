@@ -186,6 +186,7 @@ More messages can follow it, which list the gateway's requests in flight and its
 | The specs that a spec store keeps | The newest 8 |
 | The keys in the table of pins | 4,194,304 |
 | The tenants that one rate limit counts | 65,536 |
+| The tenant ids that a spec's `tenants` lists | 1,024, and the key `"*"` beside them |
 
 [Limits of the service](guarantees.md#limits-of-the-service) lists the other limits on the controller's calls.
 

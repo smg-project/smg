@@ -71,6 +71,17 @@
         "pattern": "^[a-z][a-z0-9_]{0,62}$"
       }
     },
+    "tenants": {
+      "description": "What the document states of a tenant, by the tenant's id as\n`match.tenant` writes one: at least one character. At most 1,024\nids. The key `\"*\"` stands beside them, for every request that no id\nnames: one of no tenant too.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/TenantSpec"
+      },
+      "maxProperties": 1025,
+      "propertyNames": {
+        "minLength": 1
+      }
+    },
     "plans": {
       "description": "The plans' rules.",
       "$ref": "#/$defs/PlansSpec"
@@ -1633,6 +1644,21 @@
           "const": "admission"
         }
       ]
+    },
+    "TenantSpec": {
+      "description": "What a document states of one tenant: an entry of `tenants`.",
+      "type": "object",
+      "properties": {
+        "max_priority": {
+          "description": "The tenant's highest priority band. The engine cuts the band that a\nrequest of the tenant states to it, ahead of every match. Absent: no\nbound.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        }
+      },
+      "additionalProperties": false
     },
     "PlansSpec": {
       "description": "The plans' rules, by plan name.",
