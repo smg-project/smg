@@ -129,7 +129,7 @@ impl Types {
     /// `oneOf` members; and, when it has no `type`, `string` for an `enum` of strings, and `null`
     /// too when `null` is among them (what Pydantic writes for `Literal["a", "b", None]`), with a
     /// `const` read as an enum of one. An `allOf` of several members narrows those to what each of
-    /// its members that admits a type admits ([`Lookup::narrowed_by_all`]). `null` joins the rest
+    /// its members that admits a type admits ([`Reading::finished`]). `null` joins the rest
     /// when the schema is OpenAPI's `"nullable": true`. A `$ref` into `root` admits what its
     /// target admits.
     fn admitted(root: &Value, schema: &Value) -> Self {
@@ -156,40 +156,41 @@ struct Lookup<'a> {
 }
 
 impl<'a> Lookup<'a> {
-    /// What `schema` admits. The nodes being read stand on a stack of their own, innermost last,
-    /// each reading its members in turn, so a chain of references and unions however long takes
-    /// no deeper stack than one of them; the members are read in the order a recursive reading
-    /// reads them, so a node met while it is still being read is the same node.
+    /// What `schema` admits. The node being read reads its members in turn, and the nodes that
+    /// asked for it stand on a stack of their own, innermost last, so a chain of references and
+    /// unions however long takes no deeper stack than one of them; the members are read in the
+    /// order a recursive reading reads them, so a node met while it is still being read is the
+    /// same node. A node with no members is done where it is met ([`Lookup::begin`]), so a plain
+    /// schema, or a union of plain ones, puts nothing on the stack.
     fn admitted(&mut self, schema: &'a Value) -> Types {
-        let mut reading = match self.begin(schema) {
+        let mut node = match self.begin(schema) {
             Begun::Known(types) => return types,
-            Begun::Reading(node) => vec![node],
+            Begun::Reading(node) => node,
         };
-        while let Some(node) = reading.last_mut() {
-            if let Some(&member) = node.members.get(node.next) {
+        let mut askers = Vec::new();
+        loop {
+            if let Some(member) = node.member() {
                 node.next += 1;
                 match self.begin(member) {
                     Begun::Known(types) => node.take(types),
-                    Begun::Reading(member) => reading.push(member),
+                    Begun::Reading(member) => askers.push(std::mem::replace(&mut node, member)),
                 }
                 continue;
             }
             let types = node.finished();
             self.read
                 .insert(std::ptr::from_ref(node.schema), Some(types));
-            reading.pop();
-            match reading.last_mut() {
-                Some(asker) => asker.take(types),
-                None => return types,
-            }
+            let Some(asker) = askers.pop() else {
+                return types;
+            };
+            node = asker;
+            node.take(types);
         }
-        // The first node's end returns above: the stack never empties before it.
-        Types::NONE
     }
 
     /// `schema` with its `$ref` followed, as far as it is known: what it admits when it was read
-    /// (nothing when it leads nowhere, or while it is still being read), else the node to read,
-    /// marked as being read.
+    /// (nothing when it leads nowhere, or while it is still being read) or when it has no members
+    /// to read, else the node to read, marked as being read.
     fn begin(&mut self, schema: &'a Value) -> Begun<'a> {
         let Some(schema) = resolve(self.root, schema) else {
             return Begun::Known(Types::NONE);
@@ -200,8 +201,14 @@ impl<'a> Lookup<'a> {
             Some(None) => return Begun::Known(Types::NONE),
             None => {}
         }
-        self.read.insert(node, None);
-        Begun::Reading(Reading::of(schema))
+        let reading = Reading::of(schema);
+        if reading.member().is_some() {
+            self.read.insert(node, None);
+            return Begun::Reading(reading);
+        }
+        let types = reading.finished();
+        self.read.insert(node, Some(types));
+        Begun::Known(types)
     }
 }
 
@@ -220,10 +227,12 @@ struct Reading<'a> {
     types: Types,
     /// Whether it has a `type`, which decides over an `enum` or a `const` beside it.
     typed: bool,
-    /// The members of its `anyOf`, `oneOf` and one-member `allOf` ([`members`]), then those of an
-    /// `allOf` of several, which narrow the rest ([`Reading::finished`]).
-    members: Vec<&'a Value>,
-    /// How many of `members` are the wrapper members.
+    /// Its members, list by list, read in place: those of its `anyOf`, its `oneOf` and its
+    /// `allOf`, in that order. The first two lists, and an `allOf` of one member, hold its
+    /// wrapper members ([`members`]); the members of an `allOf` of several narrow the rest
+    /// ([`Reading::finished`]).
+    lists: [&'a [Value]; 3],
+    /// How many of its members are the wrapper members.
     wrapped: usize,
     /// The next member to read.
     next: usize,
@@ -248,25 +257,37 @@ impl<'a> Reading<'a> {
             ),
             _ => (Types::NONE, false),
         };
-        let mut members: Vec<&'a Value> = members(schema).collect();
-        let wrapped = members.len();
-        let all = schema
-            .get("allOf")
-            .and_then(Value::as_array)
-            .filter(|all| all.len() > 1);
-        if let Some(all) = all {
-            members.extend(all);
-        }
+        let listed = |key: &str| {
+            schema
+                .get(key)
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
+        let [any, one, all] = [listed("anyOf"), listed("oneOf"), listed("allOf")];
+        let narrowed = all.len() > 1;
         Self {
             schema,
             types,
             typed,
-            members,
-            wrapped,
+            lists: [any, one, all],
+            wrapped: any.len() + one.len() + if narrowed { 0 } else { all.len() },
             next: 0,
-            narrowed: all.is_some(),
+            narrowed,
             all: None,
         }
+    }
+
+    /// The member `next` stands at, if one is left.
+    fn member(&self) -> Option<&'a Value> {
+        let mut at = self.next;
+        for list in self.lists {
+            match list.get(at) {
+                Some(member) => return Some(member),
+                None => at -= list.len(),
+            }
+        }
+        None
     }
 
     /// Takes what the member last read admits: a wrapper member's types join the node's, an
@@ -394,20 +415,36 @@ fn with_members<'a>(
     into: &mut Vec<&'a Value>,
     seen: &mut HashSet<*const Value>,
 ) {
-    // A stack in place of recursion, each node's members put on it last first, so they come off
-    // in their order: the same order, and a chain of wrappers however long takes no deeper stack.
-    let mut pending = vec![schema];
-    while let Some(schema) = pending.pop() {
-        let Some(schema) = resolve(root, schema) else {
+    let mut read = |schema: &'a Value| {
+        let schema = resolve(root, schema)?;
+        seen.insert(std::ptr::from_ref(schema)).then(|| {
+            into.push(schema);
+            schema
+        })
+    };
+    let Some(schema) = read(schema) else {
+        return;
+    };
+    // The members left of the node being read and, in place of recursion, those left of each
+    // node above it, innermost last: the order a recursive reading takes, and a chain of
+    // wrappers however long takes no deeper stack. A node waits there only while a member with
+    // members of its own is read, so a plain schema, or a union of plain ones, puts nothing on it.
+    let mut left = members(schema);
+    let mut above = Vec::new();
+    loop {
+        let Some(member) = left.next() else {
+            let Some(rest) = above.pop() else {
+                return;
+            };
+            left = rest;
             continue;
         };
-        if !seen.insert(std::ptr::from_ref(schema)) {
+        let Some(member) = read(member) else {
             continue;
+        };
+        if members(member).next().is_some() {
+            above.push(std::mem::replace(&mut left, members(member)));
         }
-        into.push(schema);
-        let first = pending.len();
-        pending.extend(members(schema));
-        pending[first..].reverse();
     }
 }
 

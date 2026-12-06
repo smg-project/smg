@@ -9,7 +9,7 @@ use std::process::Command;
 
 use openai_protocol::common::{Function, Tool};
 use serde_json::{json, Map, Value};
-use symphony::{formats::Table, Declared, Engine, Events, Input, Parser};
+use symphony::{formats::Table, Declared, Engine, Event, Events, Grammar, Input, Parser};
 
 /// The variable that tells a child which case to run.
 const CHILD: &str = "SYMPHONY_SCHEMA_CHAINS_CHILD";
@@ -53,25 +53,29 @@ fn chained(entries: usize, wrap: impl Fn(Value) -> Value, last: &Value) -> Tool 
     }
 }
 
-/// Whether there is a grammar of a forced call to a tool whose chain ends in a pointer at nothing, so every
-/// pointer is checked before the parameter's value is shaped.
-fn forced_grammar(entries: usize) -> bool {
-    let tool = chained(
+/// The grammar of a forced call to a tool whose chain ends in a pointer at nothing, its parameter
+/// naming `integer` beside its pointer: every pointer is checked before the parameter's value is
+/// shaped, so the value is text where one names nothing, and an integer only where all resolve.
+fn forced_grammar(entries: usize) -> Option<Grammar> {
+    let mut tool = chained(
         entries,
         |entry| json!({ "a": entry }),
         &json!({ "$ref": "#/$defs/missing" }),
     );
-    symphony::formats::minimax_m2()
-        .grammar(&[tool], true, false)
-        .is_some()
+    if let Some(parameters) = tool.function.parameters.as_mut() {
+        parameters["properties"]["p"]["type"] = json!("integer");
+    }
+    symphony::formats::minimax_m2().grammar(&[tool], true, false)
 }
 
-/// How many events a tagged call gives whose argument is read against a chain of one-member unions.
-fn tagged_call(entries: usize) -> usize {
+/// The arguments a tagged call gives, its argument `150` read against a chain of one-member
+/// unions that ends in a string: the string `"150"` where the chain is read to its end, the
+/// number where the reading gives up.
+fn tagged_call(entries: usize) -> String {
     let tool = chained(
         entries,
         |entry| json!({ "anyOf": [entry] }),
-        &json!({ "type": "object" }),
+        &json!({ "type": "string" }),
     );
     let mut engine = Engine::new(Table::Qwen3Tagged.format(), Declared::of(&[tool]));
     let mut prompt = Events::new();
@@ -87,13 +91,18 @@ fn tagged_call(entries: usize) -> usize {
     let fed = engine.feed(
         Input::Delta {
             token_ids: &[],
-            text: "<tool_call>\n<function=f>\n<parameter=p>\n{\"q\": 1}\n</parameter>\n</function>\n</tool_call>",
+            text: "<tool_call>\n<function=f>\n<parameter=p>\n150\n</parameter>\n</function>\n</tool_call>",
             spans: &[],
         },
         &mut out,
     );
     assert!(fed.is_ok(), "the call is taken: {fed:?}");
-    out.len()
+    out.iter()
+        .filter_map(|event| match event {
+            Event::ToolCallArguments { json, .. } => Some(json.as_ref()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn on_small_stack(work: impl FnOnce() + Send + 'static) {
@@ -134,7 +143,9 @@ fn a_forced_call_to_a_long_chain_of_definitions_holds_on_a_small_stack() {
         "a_forced_call_to_a_long_chain_of_definitions_holds_on_a_small_stack",
         || {
             on_small_stack(|| {
-                assert_eq!(forced_grammar(ENTRIES), forced_grammar(1));
+                let long = forced_grammar(ENTRIES);
+                assert!(long.is_some(), "a forced call has a grammar");
+                assert_eq!(long, forced_grammar(1));
             });
         },
     );
@@ -146,7 +157,12 @@ fn a_tagged_argument_read_against_a_long_chain_of_unions_holds_on_a_small_stack(
         "a_tagged_argument_read_against_a_long_chain_of_unions_holds_on_a_small_stack",
         || {
             on_small_stack(|| {
-                assert_eq!(tagged_call(ENTRIES), tagged_call(1));
+                let long = tagged_call(ENTRIES);
+                assert!(
+                    long.contains("\"150\""),
+                    "the argument is read as the string the chain ends in: {long}"
+                );
+                assert_eq!(long, tagged_call(1));
             });
         },
     );
