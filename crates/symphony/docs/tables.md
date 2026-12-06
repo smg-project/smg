@@ -720,7 +720,11 @@ What the table says beyond the others:
   `--parser symphony`, and the registry picks this one for the v13 groups.
 
 What the table leaves open: whether every engine takes a tag whose `end` is empty (xgrammar's
-structural tag allows it; the Symphony e2e lane says so for the engines it runs).
+structural tag allows it; the Symphony e2e lane says so for the engines it runs). An argument
+string that holds `[TOOL_CALLS]` ends the first call there: the table enters a call at that marker
+wherever it stands, so the call's arguments stop at it and their rest is read as content, where the
+reference keeps the string whole (one case of Mistral Large 4's native set; the fixture test lists
+it).
 
 ## Mistral, the list (`mistral`)
 
