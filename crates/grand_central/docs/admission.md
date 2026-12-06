@@ -81,7 +81,7 @@ flowchart TD
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and the worker's overload state. `has-room` judges one worker. A controller's regime frame sums a model's workers for autoscalers. | The reports' feed in a host that does not spawn the engine's task. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A load limit's `sent.requests` and `sent.tokens` read it, each send at its whole prompt. | Nothing more. |
-| A send at the prompt left to prefill | A load limit of the `single` side reads `sent.uncached_tokens` in a host's own process: [A request's size](#a-requests-size). | That term on a pair's sides, and under a controller. |
+| A send at the prompt left to prefill | A load limit of the `single` side, or of a `pd-pair` binding's two sides, reads `sent.uncached_tokens` in a host's own process: [A request's size](#a-requests-size). | That term for an encode request, and under a controller. |
 | Count-only | A `shadow` profile decides beside the live one and is only counted. `count-only` judges and counts a request and holds none. A gateway and the standalone service show the counts. | Nothing more. |
 | The gateway's own holds | The priority scheduler, the prefill admission and the request queue. Each gateway runs its own. [The SMG gateway](#the-smg-gateway) keeps the rule for which one holds under the engine. | Nothing more. |
 
@@ -120,8 +120,8 @@ A binding that takes one class by a header can name an admission that its neighb
 ## A request's size
 
 **One new term, by which a load limit sizes a request at the tokens that its worker must compute.**
-Built: the term on a load limit of the `single` side in a host's own process, as far as [Build order](#build-order) says.
-Proposed and not built: a pair's sides, an encode request's part and a controller.
+Built: the term on a load limit of the `single` side and of a `pd-pair` binding's two sides in a host's own process, as far as [Build order](#build-order) says.
+Proposed and not built: an encode request's part and a controller.
 A prompt has two parts, and an answer is a third number.
 
 | Kind | What it is | Ahead of the answer, an estimate | At the request's end, a count |
@@ -147,8 +147,10 @@ A profile whose `prefix-affinity` says `spill.uncached_credit: true` keeps a sec
 There a send to a holder counts the prompt left to prefill, and that profile's stages read it.
 
 **A term of a load limit, `sent.uncached_tokens`.**
-A load limit of the `single` side reads it in a host's own process: [Build order](#build-order), piece 12.
-A pair's sides and a controller are still to come: every other load limit refuses the name.
+A load limit of the `single` side, or of a `pd-pair` binding's `prefill` or `decode` side, reads it in a host's own process: [Build order](#build-order), piece 12.
+An encode request's part and a controller are still to come: every other load limit refuses the name.
+A pair's side reads it where bindings of the plan `pd-pair` alone name its admission.
+An admission that a binding of another plan names keeps the rule of the `single` side.
 
 - A load limit that reads it counts a send at its tokens less what the picked worker holds.
   That is the credit's own rule, with its two bounds: never under the floor, never over the whole prompt.
@@ -185,6 +187,7 @@ The request's end is counted by its worker's own numbers, which [a limit](rate-l
 **Where the estimate is taken, and how deep it reads.**
 Built, for a match in a host's own process: the model's index of cache events alone.
 Built, for a load limit of the `single` side there: each road of a host's own process, below.
+Built, for a pair's load limit there: the three roads that hand a pair its prefills' column, below.
 No match takes an estimate from a tree or from the record of sent prefixes, and no build takes one under a controller.
 
 | Road | Who takes it, and from what | Its unit, turned into tokens | How deep it reads |
@@ -228,6 +231,10 @@ A held request is sized by the rows that its decision is named, on whichever roa
 - A send that a sessions rule keeps from the profile counts whole.
   Such a request may book less than its send counts.
 
+- A pair is sized by its prefills' column, where its own profile reads holders at the prefill phase.
+  Three roads fill that column: the index's rows, the record's rows, and the match of a tree that the host lends for the prefill phase.
+  The estimate reads the column's deepest entry among the prefills that the pair can go to.
+
 **Where no estimate is to be had, the size is the whole prompt.**
 
 - A request that the record names no worker for, among those its binding can send it to.
@@ -235,6 +242,7 @@ A held request is sized by the rows that its decision is named, on whichever roa
 - A request sent on with its body unread, and a call that states no prompt.
 
 - A profile that reads no holders: nothing is named for its requests.
+  A pair whose prefill profile reads none is such a request: it takes its step ahead of its decision.
 
 - A request that its decision declines ahead of its rows: a wire it does not state, or a demand that no worker meets.
 
@@ -248,6 +256,9 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
   The step stands where the decision is handed its named rows, ahead of every stage.
 
 - The binding is known there, so the naming is its profile's own: by that profile's words, among the workers of the binding.
+
+- A pair takes its step inside its first decision, where that decision is handed its prefills' column.
+  A pair that the step answers has no stage asked and no shadow counted, and it renews no pin.
 
 - A request that passes is decided over the same rows: no road takes a second walk.
 
@@ -280,6 +291,8 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
 - **A pair.**
   The estimate is its prefill side's, from the naming of the prefills alone.
   Its decode sizes whole, in the first call and in a later one.
+  So a pair books its estimate on the prefills' load limit and its whole prompt on the decodes'.
+  A load limit of the `decode` side that names the term reads whole tokens, as under `sent.tokens`.
 
 **Two roads to the size were weighed.**
 
@@ -2150,8 +2163,9 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11 and 12 are built i
     A held band's request takes its step inside its binding's naming.
     `first-fit` then reads that size, where piece 9 has it.
 
-    Built so far: the term on a load limit of the `single` side, in a host's own process.
-    The WARN of a read depth of 256 hashes or fewer is said for such a load limit too.
+    Built so far: the term on a load limit of the `single` side and of a `pd-pair` binding's two sides, in a host's own process.
+    The WARN of a read depth of 256 hashes or fewer is said for such a load limit too, the decodes' apart: it reads no estimate.
+    Still to build: an encode request's part.
 
 13. **Both under a controller**, whose frame already carries the prompt's tokens and its block hashes.
 

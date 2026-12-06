@@ -1289,54 +1289,110 @@ fn the_bindings_of_one_admission_state_the_same_labels() {
     );
 }
 
-/// A load limit of the `single` side takes one name more than a stage's
-/// rule does, `sent.uncached_tokens`: the tokens of the side's sends that
-/// their workers still have to prefill. It is a `sent.` term: a load limit
-/// that names it alone counts the engine's own sends, and its coefficient
-/// is held as theirs. The name is taken where the host's engine sizes a
-/// held request by its estimate: the engine over worker lists, in a host's
-/// own process. Everywhere else it is refused as any name that a load limit
-/// does not know, at the same path and in the same kind: on a load limit of
-/// a pair's side or of the encoders, under a host that reads no `share`, as
-/// the standalone service is, and in a build without that engine. The
-/// reason says which load limit takes the name.
+/// A load limit takes one name more than a stage's rule does,
+/// `sent.uncached_tokens`: the tokens of the side's sends that their
+/// workers still have to prefill. It is a `sent.` term: a load limit that
+/// names it alone counts the engine's own sends, and its coefficient is
+/// held as theirs. The name is taken where the host's engine sizes a held
+/// request by its estimate, the engine over worker lists in a host's own
+/// process: on a load limit of the `single` side, and on one of either
+/// side of a pair where bindings of the plan `pd-pair` alone name its
+/// admission. Everywhere else it is refused as any name that a load limit
+/// does not know, at the same path and in the same kind: on a load limit
+/// of the encoders, on one of a pair's side in an admission that a
+/// binding of the plan `single` or `epd` names, under a host that reads
+/// no `share`, as the standalone service is, and in a build without that
+/// engine. The reason says which load limit takes the name.
 #[test]
-fn a_load_limit_of_the_single_side_names_the_tokens_left_to_prefill() {
+fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefill() {
     let named = |pool: Option<&str>, coefficient: f64| {
         let mut changed = json!({ "used": { "sent.uncached_tokens": coefficient } });
         if let Some(pool) = pool {
             changed["pool"] = json!(pool);
         }
-        holding(load_limit(changed))
+        load_limit(changed)
+    };
+    let single = |pool: Option<&str>, coefficient: f64| holding(named(pool, coefficient));
+    // One binding of `plan`, whose admission's one load limit reads `pool`.
+    let paired = |plan: &str, pool: &str| {
+        let mut binding = json!({
+            "plan": plan,
+            "profiles": { "prefill": "p", "decode": "d" },
+            "admission": "held"
+        });
+        if plan == "epd" {
+            binding["profiles"]["encode"] = json!("p");
+        }
+        document(json!({ "held": named(Some(pool), 1.0) }), json!([binding]))
+    };
+    // The admission of a `pd-pair` binding that a binding of the plan
+    // `single` names too, for another model.
+    let mixed = |pool: &str| {
+        let pair = json!({
+            "plan": "pd-pair",
+            "profiles": { "prefill": "p", "decode": "d" },
+            "admission": "held"
+        });
+        let alone = json!({ "match": { "model": "solo" }, "profile": "p", "admission": "held" });
+        document(
+            json!({ "held": named(Some(pool), 1.0) }),
+            json!([alone, pair]),
+        )
     };
     let unknown = bad(
         "admissions.held.load_limits[0].used",
         "sent.uncached_tokens",
     );
     for side in ["prefill", "decode", "encode"] {
-        assert_eq!(refused_field(&named(Some(side), 1.0)), unknown, "{side}");
+        assert_eq!(refused_field(&single(Some(side), 1.0)), unknown, "{side}");
     }
-    let said = named(Some("prefill"), 1.0).validate().expect_err("refused");
+    for side in ["prefill", "decode"] {
+        assert_eq!(refused_field(&mixed(side)), unknown, "{side}, mixed");
+    }
+    for (plan, side) in [
+        ("pd-pair", "encode"),
+        ("epd", "prefill"),
+        ("epd", "decode"),
+        ("epd", "encode"),
+    ] {
+        assert_eq!(
+            refused_field(&paired(plan, side)),
+            unknown,
+            "{plan}, {side}"
+        );
+    }
+    let said = paired("epd", "prefill").validate().expect_err("refused");
     let said = said.to_string();
     assert!(said.contains("a load limit of the `single` side"), "{said}");
     #[cfg(not(feature = "in-process"))]
-    assert_eq!(refused_field(&named(None, 1.0)), unknown);
+    {
+        assert_eq!(refused_field(&single(None, 1.0)), unknown);
+        for side in ["prefill", "decode"] {
+            assert_eq!(refused_field(&paired("pd-pair", side)), unknown, "{side}");
+        }
+    }
     #[cfg(feature = "in-process")]
     {
         for side in [None, Some("single")] {
-            assert!(named(side, 1.0).validate().is_ok(), "{side:?}");
+            assert!(single(side, 1.0).validate().is_ok(), "{side:?}");
+        }
+        for side in ["prefill", "decode"] {
+            let taken = paired("pd-pair", side).validate();
+            assert!(taken.is_ok(), "{side}: {:?}", taken.err());
         }
         let path = "admissions.held.load_limits[0].used.sent.uncached_tokens";
         for (coefficient, written) in [(0.0, "0"), (-1.0, "-1")] {
-            let document = named(None, coefficient);
+            let document = single(None, coefficient);
             assert_eq!(refused_field(&document), bad(path, written));
         }
         let serves = StageRegistry::builtin().reading_no_share();
-        let refused = named(None, 1.0).validate_in(&serves, &[]);
-        let refused = match refused.expect_err("a refused document") {
-            SpecError::BadField { path, value, .. } => (path, value),
-            other => (other.field_path(), other.to_string()),
-        };
-        assert_eq!(refused, unknown, "a host that reads no share");
+        for document in [single(None, 1.0), paired("pd-pair", "prefill")] {
+            let refused = document.validate_in(&serves, &[]);
+            let refused = match refused.expect_err("a refused document") {
+                SpecError::BadField { path, value, .. } => (path, value),
+                other => (other.field_path(), other.to_string()),
+            };
+            assert_eq!(refused, unknown, "a host that reads no share");
+        }
     }
 }

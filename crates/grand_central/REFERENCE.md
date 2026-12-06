@@ -253,7 +253,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   An ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
   The service holds an encode request of an `epd` binding so too.
   Every build refuses a load limit of the encoders' pool that names a `sent.` term.
-  A load limit of the `single` side reads `sent.uncached_tokens` where the engine runs in its host's own process: every other side and the standalone service refuse the name.
+  A load limit of the `single` side reads `sent.uncached_tokens` where the engine runs in its host's own process, and so does one of the `prefill` or `decode` side where `pd-pair` bindings alone name its admission.
+  Every other load limit and the standalone service refuse the name.
   Every host runs a limit of one that is on, each request once at its first decision: a limit in `enforce` refuses a request over its budget, and one in `count-only` counts it.
   The standalone service charges a request at the ask it decides, by the size the ask states of the request's body.
   It counts each limit's whole amount, once for every gateway, and reads no `share`.

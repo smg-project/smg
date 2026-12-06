@@ -171,7 +171,8 @@ The `least-cost` weight is at most 1e15.
 | `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free. |
 | `reopen` | number | Above 0, at most 1 | `0.9` | The share of the ceiling at which a crossed load limit clears. |
 
-One value name of `used` is a load limit's own: `sent.uncached_tokens`, on the `single` side in a host's own process.
+One value name of `used` is a load limit's own: `sent.uncached_tokens`, in a host's own process.
+A load limit of the `single` side takes it, and so does one of the `prefill` or `decode` side where `pd-pair` bindings alone name its admission.
 Every other load limit refuses it.
 
 ### `admissions.<name>.bands[]`
