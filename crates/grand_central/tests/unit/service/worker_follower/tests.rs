@@ -1138,7 +1138,9 @@ async fn a_keeper_redials_its_link_in_place_and_resumes_the_watch() {
 /// A watch that brought the watcher to no place opens again with no wait
 /// where its controller ended it by its own word to start again, whatever
 /// wait the streams before it left. A second such word in a row is
-/// followed behind that wait, whole.
+/// followed behind that wait, whole, and a third behind the wait that the
+/// second left: the word is followed at once one time until a stream
+/// brings a place.
 ///
 /// The clock is paused: it moves by the keeper's own waits alone, so the
 /// time between two opens is the wait the keeper took between them.
@@ -1148,8 +1150,8 @@ async fn a_watch_its_controller_tells_to_start_again_opens_again_at_once_one_tim
         // Three streams that end with no event: the wait stands at two
         // seconds behind them.
         0..=2 => grpc::<proto::WorkerEvent>([], "0"),
-        // The controller's word, twice in a row.
-        3 | 4 => grpc([worker_wire::start_again(Position::default())], "0"),
+        // The controller's word, three times in a row.
+        3..=5 => grpc([worker_wire::start_again(Position::default())], "0"),
         _ => quiet(),
     })
     .await;
@@ -1165,6 +1167,9 @@ async fn a_watch_its_controller_tells_to_start_again_opens_again_at_once_one_tim
     assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
     let again = started.elapsed() - waits;
     assert_eq!(again, FIRST_RETRY * 8, "two seconds behind the second");
+    assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    let third = started.elapsed() - waits - again;
+    assert_eq!(third, FIRST_RETRY * 16, "four seconds behind the third");
     keeper.stop().await;
 }
 

@@ -755,7 +755,7 @@ async fn follow<G: Generation>(
     delay: &mut Duration,
     followed: &mut u32,
 ) -> Error {
-    // Whether the stream before this one brought no place and was followed
+    // Whether a stream since the last place brought none and was followed
     // at once, behind its controller's word.
     let mut told = false;
     loop {
@@ -765,7 +765,8 @@ async fn follow<G: Generation>(
         };
         // Whether this stream brought the watcher to a place. One that ends
         // before it does is opened again after the wait, so a snapshot that
-        // cannot land does not spin.
+        // cannot land does not spin. One its controller ended by its own word
+        // to start again goes at once instead, one time ([`opens_at_once`]).
         let mut placed = false;
         // Why the watcher lost its place on this stream, where it did.
         let mut lost_by = None;
@@ -798,7 +799,7 @@ async fn follow<G: Generation>(
             }
         }
         let at_once = opens_at_once(placed, lost_by, told);
-        told = at_once && !placed;
+        told = !placed && (told || at_once);
         if !at_once {
             sleep(*delay).await;
             *delay = next_delay(*delay);
@@ -808,15 +809,15 @@ async fn follow<G: Generation>(
 
 /// Whether the stream after one that ended is opened with no wait. `placed`
 /// says the ended stream brought the watcher to a place, `lost` why the
-/// watcher lost its place on it, where it did, and `told` that the stream
-/// before it brought no place and was followed at once.
+/// watcher lost its place on it, where it did, and `told` that a stream
+/// since the last place brought none and was followed at once.
 ///
 /// A stream that brought a place is followed at once. So is one that
 /// brought none where its controller ended it by its own word to start
 /// again ([`WatchPositionLost::Required`]), once: the list that word
-/// names is the next stream's snapshot. A second such stream in a row
-/// waits, as every other stream that brought no place does: a snapshot
-/// that cannot land does not spin.
+/// names is the next stream's snapshot. Each later such stream waits
+/// until one brings a place, as every other stream that brought no place
+/// does: a snapshot that cannot land does not spin.
 fn opens_at_once(placed: bool, lost: Option<WatchPositionLost>, told: bool) -> bool {
     placed || (!told && lost == Some(WatchPositionLost::Required))
 }
