@@ -937,6 +937,9 @@ impl WorkerSelectionStage {
                 } else if let Some(plan) = ctx.state.multimodal_refs.as_ref() {
                     let refs = multimodal::assemble_media_refs(plan)
                         .map_err(multimodal::MmRefsError::into_response)?;
+                    // Kept for request building, which sets this assembly on
+                    // the wire.
+                    let refs = ctx.state.assembled_media_refs.insert(refs);
                     Ok(Cow::Owned(
                         refs.items.iter().map(media_ref_routing_hash).collect(),
                     ))
@@ -12858,6 +12861,86 @@ mod tests {
                 _ => panic!("an encode selection with its item, {shape}"),
             }
         }
+    }
+
+    /// An encode-prefill-decode request that forwards media references has
+    /// its plan assembled once: `execute` keeps the list it keys the
+    /// request's encoders by, and that list is the plan's assembly byte for
+    /// byte, so the references request building sets on the wire are the
+    /// ones it would assemble itself. A request whose media the gateway
+    /// processed keeps no list.
+    #[tokio::test]
+    async fn an_epd_request_keeps_the_references_it_keyed_its_encoders_by() {
+        let registry = Arc::new(WorkerRegistry::new());
+        for (port, role) in [
+            (9030, WorkerType::Encode),
+            (9031, WorkerType::Prefill),
+            (9032, WorkerType::Decode),
+        ] {
+            let ec_role = if role == WorkerType::Encode {
+                "ec_producer"
+            } else {
+                "ec_consumer"
+            };
+            let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                .model(ModelCard::new("test-model"))
+                .worker_type(role)
+                .runtime_type(RuntimeType::Vllm)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .label("supports_ec_transfer", "true")
+                .label("ec_connector", "ECCPUConnector")
+                .label("ec_role", ec_role)
+                .label("kv_connector", "NixlConnector")
+                .label("mm_processor", "inprocess")
+                .label("mm_media_ref_schemes", "http,https,data")
+                .label("supports_vision", "true")
+                .build();
+            registry.register(Arc::new(worker)).unwrap();
+        }
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(epd_policies(None, false, false)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let image = |url: &str| llm_multimodal::MediaContentPart::ImageUrl {
+            url: url.to_string().into(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: None,
+        };
+        let plan = multimodal::MediaPlan::new([image("https://a/1.png"), image("https://a/2.png")]);
+        let assembly = multimodal::assemble_media_refs(&plan).unwrap();
+
+        let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+        ctx.state.multimodal_refs = Some(plan);
+        stage
+            .execute(&mut ctx)
+            .await
+            .expect("the encoder takes the references");
+        let kept = ctx
+            .state
+            .assembled_media_refs
+            .as_ref()
+            .expect("selection keeps the list it keyed the encoders by");
+        assert_eq!(kept.items.len(), 2);
+        assert_eq!(
+            prost::Message::encode_to_vec(kept),
+            prost::Message::encode_to_vec(&assembly)
+        );
+        assert!(
+            ctx.state.multimodal_refs.is_some(),
+            "request building takes the plan"
+        );
+
+        let mut ctx = prepared_ctx(registry, None);
+        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+        stage
+            .execute(&mut ctx)
+            .await
+            .expect("the encoder takes the image");
+        assert!(ctx.state.assembled_media_refs.is_none());
     }
 
     /// The one key a pushing fleet places a request's items by, where the
