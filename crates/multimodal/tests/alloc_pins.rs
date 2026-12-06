@@ -1628,8 +1628,9 @@ impl Tokenizer for NoTokenizer {
     }
 }
 
-/// An image whose planned whole target holds more patches than a tile is
-/// refused before the patch reservation and the resize allocate anything large.
+/// An image whose planned whole target or thumbnail holds more patches than a
+/// tile is refused before the patch reservation and the resize allocate
+/// anything large.
 #[test]
 fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
     let _window = window();
@@ -1646,6 +1647,11 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
         .expect("the lfm2_vl processor");
     let narrow = DynamicImage::ImageRgb8(RgbImage::new(1, 10_000));
     let (result, count) = counted(|| processor.preprocess(&[&narrow]).map(drop));
+    assert!(result.is_err());
+    assert_eq!(count.large, 0, "{count:?}");
+    // Split in 1 x 10 tiles, with a thumbnail of 14,308 patches.
+    let long = DynamicImage::ImageRgb8(RgbImage::new(2, 100_000));
+    let (result, count) = counted(|| processor.preprocess(&[&long]).map(drop));
     assert!(result.is_err());
     assert_eq!(count.large, 0, "{count:?}");
 }
