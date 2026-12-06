@@ -27,7 +27,7 @@ With no answer in time, the gateway decides by itself, over the worker list it g
 A copy of Grand Central runs inside each gateway for that: this page calls it the gateway's own *engine*.
 So when the controller is slow or unreachable, a gateway that has a worker list still serves its requests.
 
-One kind of request is an exception: a request that the spec holds in a queue.
+One kind of request is an exception: a low-priority request that the spec *holds* in a queue while the workers are busy.
 [Holds under the controller](#holds-under-the-controller) says how such a request waits.
 
 ## 1. Build and start the controller
@@ -55,7 +55,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 |---|---|---|
 | `--gateway-listen` | `0.0.0.0:30100` | Gateways: their connections, their requests for a worker, and the worker list. |
 | `--control-listen` | `0.0.0.0:30101` | Operators: worker registration and the spec's calls. |
-| `--replication-listen` | `0.0.0.0:30102` | Standby controllers, which copy the leader's state. |
+| `--replication-listen` | `0.0.0.0:30102` | [Standby controllers](#6-run-more-than-one-controller): replicas that copy the leader's state and can take its place. |
 | `--admin-listen` | `0.0.0.0:30103` | Health probes and `/metrics`, over HTTP. |
 
 `--identity-as-told` lists the listeners that accept the name a caller gives, with no check.
@@ -278,7 +278,10 @@ The spec's `share` is the part of each budget that one gateway may hand out by i
 The controller ignores `share`: its budget is the limit's full amount.
 So set `share` to one over the number of gateways.
 
-A caller can then spend at most two budgets, the controller's and the gateways' together, or three in the minute of a leader's change: the new leader's counters start full.
+A caller's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
+That is a rate, not a cap on one minute's spend.
+Each budget is a bucket that starts full and refills over a minute, so a single minute can spend up to twice its amount.
+A change of leader adds one full bucket once: the new leader's counters start full.
 A request can be charged twice, at the controller and at its gateway, when its answer came late or went unused.
 
 [Several gateways](rate-limit-tenants.md#several-gateways) has the rules next to a worked spec, and [the rate limit](rate-limit.md) is the design.

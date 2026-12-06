@@ -8,9 +8,11 @@ It runs inside the SMG gateway, in a standalone controller that several gateways
 
 | Mode | Who chooses the worker | Who keeps the worker list | How to turn it on |
 |---|---|---|---|
-| The gateway's built-in policies | The gateway | The gateway | Nothing: `--grand-central` is `off` by default. |
+| The gateway's [built-in policies](docs/glossary.md#first-words) | The gateway | The gateway | Nothing: `--grand-central` is `off` by default. |
 | Grand Central in the gateway | Grand Central, inside the gateway | The gateway | `--grand-central on` |
-| Grand Central in a controller | The controller, for every gateway; a gateway decides by itself when no usable answer comes in time. | The controller | `--grand-central on --grand-central-address HOST:PORT` |
+| Grand Central in a controller | The controller, for every gateway; a gateway decides by itself [when no usable answer comes in time](docs/run-as-a-service.md#4-what-the-gateway-still-decides-by-itself). | The controller | `--grand-central on --grand-central-address HOST:PORT` |
+
+The *worker list* is the set of workers to choose from: whoever keeps it registers or discovers the workers, and checks their health.
 
 Under `--grand-central on`, your `--policy` flags still work: the gateway builds the spec that they mean.
 `--print-policy-spec` prints that spec, so you can start from it.
@@ -60,7 +62,7 @@ If that still leaves no worker, the filters run once more and let in workers tha
 | Keep a user's requests on one worker | [Keep a user on one worker](docs/keep-a-user-on-one-worker.md) |
 | Hold batch work back while the workers are busy | [Hold low-priority requests under pressure](docs/hold-low-priority-requests.md) |
 | Give each tenant a budget of requests or tokens | [Rate limit tenants](docs/rate-limit-tenants.md) |
-| Run separate prefill, decode and encode workers | [Prefill-decode and encode](docs/prefill-decode-and-encode.md) |
+| Run separate workers that read the prompt (prefill), write the answer (decode) and prepare images or other media (encode) | [Prefill-decode and encode](docs/prefill-decode-and-encode.md) |
 | Know what to watch and alert on | [Watch it](docs/watch-it.md) |
 | Plan for outages | [What breaks when a part fails](docs/what-breaks-when-a-part-fails.md) |
 | Find out which program runs a feature | [What works where](docs/what-works-where.md) |
@@ -75,7 +77,7 @@ If that still leaves no worker, the filters run once more and let in workers tha
 
 ## In a Rust program of your own
 
-The crate is `smg-grand-central`.
+The crate, a Rust package, is `smg-grand-central`.
 A Rust program can link it, run a spec over its own workers, and add stages of its own.
 The example program is a small host:
 
