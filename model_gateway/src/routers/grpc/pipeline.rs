@@ -909,7 +909,9 @@ impl RequestPipeline {
     fn routed_response(ctx: &DispatchContext, mut response: Response) -> Response {
         if let Some(trace) = ctx.cache_trace.as_ref() {
             if let Ok(value) = http::HeaderValue::from_str(trace) {
-                response.headers_mut().insert("x-smg-cache-trace", value);
+                response
+                    .headers_mut()
+                    .insert(cache_trace::REQUEST_HEADER, value);
             }
         }
         // Which parser read a chat completion, so a client comparing the two can tell.
