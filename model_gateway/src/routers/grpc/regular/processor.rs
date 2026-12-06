@@ -1582,9 +1582,13 @@ async fn eager_token_ends(
     let mut ids = Vec::new();
     let mut prefix = String::new();
     let mut prefix_index = 0;
-    let mut observed = String::new();
+    // The part of `text` the replay has not reached. Each delta is compared
+    // with it in place, so the replayed text is never copied; the first
+    // mismatch stops the replay.
+    let text = text.as_bytes();
+    let mut rest = text;
     let mut ends = Vec::with_capacity(token_ids.len());
-    utils::decode_in_chunks(token_ids, |chunk| {
+    let mismatched = utils::decode_in_chunks(token_ids, |chunk| {
         for &token_id in chunk {
             if let Some(delta) = tokenizer.decode_step_eager(
                 token_id,
@@ -1593,15 +1597,19 @@ async fn eager_token_ends(
                 &mut prefix_index,
                 skip_special_tokens,
             )? {
-                observed.push_str(&delta);
+                let n = rest.len().min(delta.len());
+                if rest[..n] != delta.as_bytes()[..n] {
+                    return Ok(true);
+                }
+                rest = &rest[n..];
             }
-            ends.push(observed.len().min(text.len()));
+            ends.push(text.len() - rest.len());
         }
         anyhow::Ok(false)
     })
     .await
     .ok()?;
-    observed.starts_with(text).then_some(ends)
+    (!mismatched && rest.is_empty()).then_some(ends)
 }
 
 /// Tokens of the output whose text overlaps the reasoning span, given the
