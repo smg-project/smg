@@ -59,6 +59,8 @@ pub(crate) struct ConnectInputs {
     pub(crate) ipc_base_url: String,
     pub(crate) handshake_address: String,
     pub(crate) engine_count: usize,
+    pub(crate) parallel_config:
+        std::collections::BTreeMap<String, engine_zmq_client::codec::OpaqueValue>,
     pub(crate) startup_timeout: Duration,
     pub(crate) startup_ceiling: Option<Duration>,
     pub(crate) silence: SilenceBounds,
@@ -91,6 +93,7 @@ pub(crate) async fn connect_engine(
         ipc_base_url,
         handshake_address,
         engine_count,
+        parallel_config,
         startup_timeout,
         startup_ceiling,
         silence,
@@ -102,12 +105,24 @@ pub(crate) async fn connect_engine(
     } else {
         EosTokenIds::from_ids(eos_token_ids)
     };
+    // A `tcp://<host>:<port>` base IS the handshake address itself (the data
+    // plane binds ephemeral ports on `<host>`): passing `Handshake::Derived`
+    // lets `zmq_socket_addresses` derive both without rejecting a separate
+    // handshake override.
+    let handshake = if ipc_base_url.starts_with("tcp://") {
+        Handshake::Derived
+    } else {
+        Handshake::TcpOrIpc(&handshake_address)
+    };
     match connect_with_eos(
         &ipc_base_url,
         model_path,
         runtime,
-        Handshake::TcpOrIpc(&handshake_address),
-        engine_count,
+        handshake,
+        engine_zmq_client::HandshakeConfig {
+            engine_count: engine_count.into(),
+            parallel_config,
+        },
         eos,
         StartupBudget {
             silence: startup_timeout,

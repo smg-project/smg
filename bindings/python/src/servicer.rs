@@ -26,8 +26,8 @@ use engine_servicer::{
     },
     BoxFuture, EncodeDispatchErrorSink, EncodeDispatchOutcome, EncodeDispatchRequest, EncodeFuture,
     EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq, MediaError,
-    MediaFeatures, MediaProcessor, MediaRefItem, MediaRequest, ProcessedMedia, ServicerConfig,
-    ServicerError, SglangEncodeDispatcher, SglangMediaProcessor, SglangModelInfo,
+    MediaFeatures, MediaProcessor, MediaRefItem, MediaRequest, OpaqueValue, ProcessedMedia,
+    ServicerConfig, ServicerError, SglangEncodeDispatcher, SglangMediaProcessor, SglangModelInfo,
     SglangServicerConfig, SglangServicerServer, TokenSpeedModelInfo, TokenSpeedServicerConfig,
     TokenSpeedServicerServer, TrtllmModelInfo, TrtllmServicerConfig, TrtllmServicerServer,
     VllmModelInfo, VllmServicerConfig, VllmServicerServer, ALL_MODALITIES,
@@ -43,9 +43,11 @@ use llm_multimodal::{
 };
 use prost::Message;
 use pyo3::{
-    exceptions::{PyMemoryError, PyRuntimeError, PyTimeoutError, PyValueError},
+    exceptions::{
+        PyMemoryError, PyOverflowError, PyRuntimeError, PyTimeoutError, PyTypeError, PyValueError,
+    },
     prelude::*,
-    types::{PyBytes, PyDict},
+    types::{PyBool, PyBytes, PyDict, PyInt},
 };
 use smg::routers::grpc::worker_media::{
     PixelFormat, WorkerMediaError, WorkerMediaItem, WorkerMediaPipeline, WorkerMediaSettings,
@@ -53,6 +55,137 @@ use smg::routers::grpc::worker_media::{
 };
 use smg_grpc_client::vllm_proto as vllm;
 use tokio::sync::oneshot;
+
+/// Extract a Python `int` (rejecting `bool` and non-`int` with a field-named
+/// `TypeError`) into `i64`, mapping arbitrary-precision overflow to a
+/// field-specific `ValueError`.
+fn extract_rendezvous_int(
+    field: &str,
+    value: &Bound<'_, PyAny>,
+    range_error: impl FnOnce(&str) -> String,
+) -> PyResult<i64> {
+    if !value.is_instance_of::<PyInt>() || value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "parallel_config {field} must be an int, got {}",
+            value.get_type().name()?
+        )));
+    }
+    match value.extract::<i64>() {
+        Ok(n) => Ok(n),
+        Err(err) if err.is_instance_of::<PyOverflowError>(value.py()) => {
+            let repr = value.str()?.to_string();
+            Err(PyValueError::new_err(range_error(&repr)))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Only the vLLM rendezvous fields a remote EngineCore must adopt during
+/// coordinated multi-node data-parallel startup.
+#[derive(FromPyObject)]
+#[pyo3(from_item_all)]
+struct DpRendezvous<'py> {
+    data_parallel_master_ip: String,
+    data_parallel_master_port: Bound<'py, PyAny>,
+    #[pyo3(item("_data_parallel_master_port_list"), default)]
+    ports: Option<Vec<Bound<'py, PyAny>>>,
+    #[pyo3(item("_coord_store_port"), default)]
+    coord_store_port: Option<Bound<'py, PyAny>>,
+    data_parallel_size: Bound<'py, PyAny>,
+}
+
+impl DpRendezvous<'_> {
+    /// Validate the leader rendezvous fields against `engine_count` and
+    /// convert them into the wire `parallel_config` map sent in `INIT`.
+    fn into_parallel_config(self, engine_count: usize) -> PyResult<BTreeMap<String, OpaqueValue>> {
+        let master_ip = self.data_parallel_master_ip.trim();
+        if master_ip.is_empty() {
+            return Err(PyValueError::new_err(
+                "parallel_config data_parallel_master_ip must not be empty",
+            ));
+        }
+        let raw_master_port = extract_rendezvous_int(
+            "data_parallel_master_port",
+            &self.data_parallel_master_port,
+            |repr| {
+                format!("parallel_config data_parallel_master_port must be 1..65535, got {repr}")
+            },
+        )?;
+        let master_port = u16::try_from(raw_master_port)
+            .ok()
+            .filter(|&port| port != 0)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "parallel_config data_parallel_master_port must be 1..65535, got {raw_master_port}"
+                ))
+            })?;
+        let raw_dp_size = extract_rendezvous_int(
+            "data_parallel_size",
+            &self.data_parallel_size,
+            |repr| {
+                format!(
+                    "parallel_config data_parallel_size ({repr}) must match engine_count ({engine_count})"
+                )
+            },
+        )?;
+        if usize::try_from(raw_dp_size).ok() != Some(engine_count) {
+            return Err(PyValueError::new_err(format!(
+                "parallel_config data_parallel_size ({raw_dp_size}) must match engine_count ({engine_count})"
+            )));
+        }
+        let mut map = BTreeMap::from([
+            ("data_parallel_master_ip".into(), master_ip.into()),
+            ("data_parallel_master_port".into(), master_port.into()),
+            ("data_parallel_size".into(), engine_count.into()),
+        ]);
+        if let Some(ports) = self.ports {
+            if ports.is_empty() {
+                return Err(PyValueError::new_err(
+                    "parallel_config _data_parallel_master_port_list must not be empty",
+                ));
+            }
+            let validated = ports
+                .into_iter()
+                .map(|raw| {
+                    let port = extract_rendezvous_int(
+                        "_data_parallel_master_port_list entry",
+                        &raw,
+                        |repr| {
+                            format!(
+                                "parallel_config _data_parallel_master_port_list ports must be 1..65535, got {repr}"
+                            )
+                        },
+                    )?;
+                    u16::try_from(port)
+                        .ok()
+                        .filter(|&p| p != 0)
+                        .ok_or_else(|| {
+                            PyValueError::new_err(format!(
+                                "parallel_config _data_parallel_master_port_list ports must be 1..65535, got {port}"
+                            ))
+                        })
+                })
+                .collect::<PyResult<Vec<u16>>>()?;
+            map.insert(
+                "_data_parallel_master_port_list".into(),
+                validated.into_iter().collect(),
+            );
+        }
+        if let Some(coord_store_port) = self.coord_store_port {
+            let raw_coord =
+                extract_rendezvous_int("_coord_store_port", &coord_store_port, |repr| {
+                    format!("parallel_config _coord_store_port must be 0..65535, got {repr}")
+                })?;
+            let validated = u16::try_from(raw_coord).map_err(|_| {
+                PyValueError::new_err(format!(
+                    "parallel_config _coord_store_port must be 0..65535, got {raw_coord}"
+                ))
+            })?;
+            map.insert("_coord_store_port".into(), validated.into());
+        }
+        Ok(map)
+    }
+}
 
 fn to_py_err(error: ServicerError) -> PyErr {
     match error {
@@ -877,6 +1010,7 @@ impl PyVllmGrpcServer {
         bos_token_id = 0,
         default_sampling_params_json = String::new(),
         data_parallel_size = 1,
+        parallel_config = None,
         pairing_protocol = String::new(),
         kv_connector = String::new(),
         kv_role = String::new(),
@@ -937,6 +1071,7 @@ impl PyVllmGrpcServer {
         bos_token_id: i32,
         default_sampling_params_json: String,
         data_parallel_size: i32,
+        parallel_config: Option<DpRendezvous<'_>>,
         pairing_protocol: String,
         kv_connector: String,
         kv_role: String,
@@ -1047,7 +1182,12 @@ impl PyVllmGrpcServer {
             metrics_bind_address,
             warmup_nonce,
         };
+        let parallel_config = parallel_config
+            .map(|dp| dp.into_parallel_config(engine_count))
+            .transpose()?
+            .unwrap_or_default();
         let mut config = VllmServicerConfig {
+            parallel_config,
             servicer,
             model,
             media_processor,
