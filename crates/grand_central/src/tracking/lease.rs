@@ -118,8 +118,10 @@ pub struct Lease {
     /// `resident-work` stages credit a dispatch of no stated size at their
     /// own mean prefill. A profile's count of sends keeps such a dispatch
     /// by the estimate of its text ([`Self::prompt_size`]), which a
-    /// document's `sent.tokens` term adds. Every other reader takes the 0
-    /// as stated.
+    /// document's `sent.tokens` term adds. An admission's load limit that
+    /// reads the tokens left to prefill counts it by that estimate, less
+    /// what its worker holds of it. Every other reader takes the 0 as
+    /// stated.
     pub tokens: u32,
     /// The length of the request's text in characters
     /// ([`crate::engine::RequestFacts::prompt_chars`]): 0 where the request

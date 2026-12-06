@@ -127,15 +127,20 @@ pub(crate) fn stages_hear(decision: &Decision, side: Side) -> bool {
 /// The tokens of its prompt that the worker of a dispatch holds, by the
 /// statement of the decision the dispatch is held under
 /// ([`Pick::overlap`](super::decision::Pick::overlap)): the share stated,
-/// of the tokens `lease` states. The statement is of the pick's first
-/// target, so a dispatch that took another target states nothing
-/// ([`Lease::target_index`]): the test a send owed under no lease states
-/// its share by ([`Pick::share_at`](super::decision::Pick::share_at)).
-/// Nothing is stated either by a decision that states no share, or under
-/// a lease of no stated tokens. A controller lends the statement its file
-/// kept of the decision (`Sides::with_held_single`,
+/// of the size `lease` states, which is its tokens, and under a lease of
+/// text alone its text's bytes over four ([`Lease::prompt_size`]). The
+/// statement is of the pick's first target, so a dispatch that took
+/// another target states nothing ([`Lease::target_index`]): the test a
+/// send owed under no lease states its share by
+/// ([`Pick::share_at`](super::decision::Pick::share_at)). Nothing is
+/// stated either by a decision that states no share, or under a lease
+/// that states neither tokens nor text. A controller lends the statement
+/// its file kept of the decision (`Sides::with_held_single`,
 /// `Sides::with_held_pair`). A count of sends that credits a send's
-/// remainder counts the send less this, and nothing else reads it.
+/// remainder counts the send less this, and nothing else reads it. Of a
+/// send of text, the count of an admission's load limit alone does: a
+/// profile's own count takes such a send whole
+/// ([`DispatchCredit`](crate::tracking::DispatchCredit)).
 fn holding(decision: &Decision, lease: &Lease) -> u32 {
     held_at(decision, lease, usize::from(lease.target_index))
 }
@@ -147,7 +152,7 @@ fn held_at(decision: &Decision, lease: &Lease, index: usize) -> u32 {
     let Some(pick) = decision.pick() else {
         return 0;
     };
-    pick.share_at(index).held_of(lease.tokens)
+    pick.share_at(index).held_of(lease.prompt_size())
 }
 
 /// What a single's dispatch states of its request ([`Stated`]) where the

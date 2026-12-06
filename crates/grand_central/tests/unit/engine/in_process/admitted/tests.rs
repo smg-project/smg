@@ -1453,3 +1453,55 @@ fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill()
         "a dispatch too"
     );
 }
+
+/// Such a send of text alone counts on that load limit by its text's bytes
+/// over four, less what its pick states that its worker holds. The string
+/// tree its host lends holds the text whole for the worker that a leased
+/// request of it went to. So the owed send counts the floor of the count
+/// that the load limit reads, and the engine's upkeep reads the same of
+/// that count.
+#[test]
+fn a_send_of_text_owed_under_no_lease_counts_what_its_holder_leaves() {
+    use crate::engine::{
+        in_process::single::tests::{lending_text, Words},
+        Prompt,
+    };
+    // Two workers of 8,192 tokens each: the load limit's ceiling is 16,384.
+    let load_limits = json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 8192 }]);
+    let document = beside_a_plain_model(admitting(stock("cache_aware"), 1, load_limits));
+    let (engine, _tree) = lending_text(applied(&document));
+    let engine: &'static InProcess = Box::leak(Box::new(engine));
+    assert!(engine.loaded().document.owes_sends_unadmitted);
+    let members = PublishedList::new(pool(2));
+    let lists = || WorkerLists::Single(members.lent());
+    // Four bytes a token: a text of 4,096 tokens.
+    let text = "a".repeat(16_384);
+    let entry = Words(&text);
+    let prompt = Prompt {
+        text: Some(entry.0),
+        entry: Some(&entry),
+        ..Prompt::NONE
+    };
+    // A request of the held band is judged: its list staffs the load limits.
+    // Nobody holds its text, and the tree holds it for its worker from here.
+    let leased = PlaceRequest {
+        prompt,
+        ..request(-100, 0, lists())
+    };
+    let mut leased = engine.place(&leased).expect("a placement");
+    leased.sent(Side::Single);
+    assert_eq!(load_limits_of(engine), [(4096.0, 16384.0, 2)], "a miss");
+    let plain = PlaceRequest {
+        prompt,
+        ..PlaceRequest::of("plain", lists())
+    };
+    let mut owed = engine.place(&plain).expect("a placement");
+    assert!(owed.owes_events(), "a send is owed");
+    assert!(Arc::ptr_eq(&owed.worker, &leased.worker), "its holder");
+    assert_eq!(owed.overlap.blocks, owed.overlap.of, "held whole");
+    owed.sent(Side::Single);
+    let floored = [(4096.0 + 1024.0, 16384.0, 2)];
+    assert_eq!(load_limits_of(engine), floored, "the floor");
+    engine.admitted_swept(Instant::now());
+    assert_eq!(load_limits_of(engine), floored, "by the count too");
+}
