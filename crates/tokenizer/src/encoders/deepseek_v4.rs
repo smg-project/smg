@@ -136,7 +136,7 @@ const REASONING_EFFORT_BEYOND_MAXIMUM: &str = "Reasoning Effort: Beyond maximum 
 
 /// Mirrors V4's `TOOLS_TEMPLATE`: the V4 family's text with this dialect's
 /// block name (`tool_calls`, not `function_calls` like V3.2) and bare tags.
-fn render_tools(tools: &[Value]) -> String {
+fn render_tools(tools: &[&Value]) -> String {
     render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &tool_schemas(tools))
 }
 

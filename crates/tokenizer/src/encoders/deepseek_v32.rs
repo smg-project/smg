@@ -181,7 +181,7 @@ fn encode_arguments_to_dsml(tool_call: &Value) -> Result<String, DsEncodingError
     Ok(parts.join("\n"))
 }
 
-fn render_tools(tools: &[Value]) -> String {
+fn render_tools(tools: &[&Value]) -> String {
     render_tools_template(&tool_schemas(tools))
 }
 
