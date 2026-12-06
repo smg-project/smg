@@ -53,8 +53,9 @@ use super::{
     },
     signals, single, InProcess, LendsLists, Loaded, PoolMembers, WorkerLists,
 };
-// The maker's trait is named only by doc links of this module.
-#[cfg(doc)]
+// The maker's trait is named only by doc links of this module, and by the
+// one type the crate's own test program hands its makers through.
+#[cfg(any(doc, test))]
 use crate::engine::decision_engine::RequestMaker;
 use crate::engine::{
     decision::{shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS, DECODE_LATER, WIRES},
@@ -993,6 +994,9 @@ impl InProcess {
     /// that part of the demand, and a decode asked again would hold the
     /// decode to it.
     ///
+    /// In the crate's own test program the maker and the clock go on behind
+    /// one type each, as [`InProcess::decide_at`]'s do and for its reason.
+    ///
     /// # Errors
     ///
     /// [`DecisionRefused::PairSide`] for a request of any phase but
@@ -1001,11 +1005,21 @@ impl InProcess {
     /// panicked. `placed` is left empty where no decision is made.
     pub fn decide_encode_at(
         &self,
-        maker: &impl LendsLists,
+        #[cfg(not(test))] maker: &impl LendsLists,
+        #[cfg(test)] maker: &dyn LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
     ) -> Result<(DecideOutcome, bool), DecisionRefused> {
+        #[cfg(test)]
+        let maker = &super::Handed(maker);
+        // The clock is read once at the most, as its type above says: a
+        // second read would read the clock itself.
+        #[cfg(test)]
+        let mut clock = Some(clock);
+        #[cfg(test)]
+        let clock: &mut dyn FnMut() -> Instant =
+            &mut || clock.take().map_or_else(Instant::now, |reads| reads());
         let mut whole = None;
         let document = self.in_force();
         let decided = self
@@ -1077,6 +1091,9 @@ impl Loaded<'_, '_> {
     /// moves the booking under it. A caller that is no controller hands
     /// none, and its request takes no step under `enforce`.
     ///
+    /// In the crate's own test program the entry takes its maker behind
+    /// `dyn`, as [`InProcess::decide_at`] does and for its reason.
+    ///
     /// # Errors
     ///
     /// As [`InProcess::decide_encode_at`].
@@ -1089,13 +1106,16 @@ impl Loaded<'_, '_> {
     )]
     pub(crate) fn decide_encode_without_lease(
         self,
-        maker: &impl LendsLists,
+        #[cfg(not(test))] maker: &impl LendsLists,
+        #[cfg(test)] maker: &dyn LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         asker: Option<&super::hold::Asker>,
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<Decision, DecisionRefused> {
+        #[cfg(test)]
+        let maker = &super::Handed(maker);
         self.over_three(maker, None, placed, |lists, request, loads, placed| {
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
