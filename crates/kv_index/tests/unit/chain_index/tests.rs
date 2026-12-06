@@ -2324,10 +2324,10 @@ fn at_the_end_of_the_arena_and_the_slab_the_index_never_claims_more_than_the_mod
     );
 }
 
-/// The words of the arena in use: what its bump pointer passed less what its free lists keep.
+/// The words of the arena in use: what its bump pointer passed less what its free lists keep,
+/// read from the two counters (the totals of `stats` walk every run id the slab handed out).
 fn words_in_use(index: &ChainIndex) -> usize {
-    let stats = index.stats();
-    stats.arena_bytes - stats.arena_free_bytes
+    index.arena.used() as usize - index.arena.free_words()
 }
 
 /// A store declined at the end of the run slab takes no run id and gives back the two arrays
@@ -2351,11 +2351,7 @@ fn a_store_declined_at_the_end_of_the_slab_keeps_no_id_and_no_words() {
         index.apply_stored(w, &blocks_of(&second), None, &mut map),
         Err(ApplyError::ArenaCapReached { placed: 0 })
     ));
-    assert_eq!(
-        index.stats().runs_allocated,
-        RUN_DIR * RUN_CHUNK,
-        "no id taken"
-    );
+    assert_eq!(index.slab.allocated(), RUN_DIR * RUN_CHUNK, "no id taken");
     assert_eq!(words_in_use(&index), words, "the arrays went back");
 }
 
