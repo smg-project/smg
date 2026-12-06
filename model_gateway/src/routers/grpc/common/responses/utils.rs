@@ -1,6 +1,6 @@
 //! Utility functions for /v1/responses endpoint
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use axum::response::Response;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -8,8 +8,8 @@ use openai_protocol::{
     common::{Tool, Usage},
     responses::{
         CustomTool, IncompleteDetails, IncompleteReason, InputTokensDetails, NamespaceTool,
-        OutputTokensDetails, ResponseStatus, ResponseTool, ResponseUsage, ResponsesRequest,
-        ResponsesResponse,
+        OutputTokensDetails, ResponseContentPart, ResponseOutputItem, ResponseReasoningContent,
+        ResponseStatus, ResponseTool, ResponseUsage, ResponsesRequest, ResponsesResponse,
     },
 };
 use serde_json::{json, to_value, Value};
@@ -627,7 +627,7 @@ pub(crate) async fn persist_response_if_needed(
     conversation_storage: Arc<dyn ConversationStorage>,
     conversation_item_storage: Arc<dyn ConversationItemStorage>,
     response_storage: Arc<dyn ResponseStorage>,
-    response: &ResponsesResponse,
+    response: Cow<'_, ResponsesResponse>,
     original_request: &ResponsesRequest,
     tenant: Option<&str>,
     request_context: Option<StorageRequestContext>,
@@ -637,7 +637,7 @@ pub(crate) async fn persist_response_if_needed(
         // history side; a background one still has the record its client
         // polls, and the result goes there.
         if original_request.background.unwrap_or(false) {
-            background::finish_unstored(&response_storage, response, request_context).await;
+            background::finish_unstored(&response_storage, &response, request_context).await;
         }
         return Ok(());
     }
@@ -647,9 +647,22 @@ pub(crate) async fn persist_response_if_needed(
     } else {
         "foreground"
     };
+    // An owned response gives its texts to the stored object rather than
+    // a copy: they are taken out ahead of the conversion and set back in
+    // their places behind it.
+    let owned;
+    let (response, texts) = match response {
+        Cow::Borrowed(response) => (response, Vec::new()),
+        Cow::Owned(mut response) => {
+            let texts = take_output_texts(&mut response);
+            owned = response;
+            (&owned, texts)
+        }
+    };
     let mut response_json = match to_value(response) {
         Ok(mut json) => {
             exact_sampling_numbers(&mut json, response);
+            restore_output_texts(&mut json, texts);
             json
         }
         Err(e) => {
@@ -785,6 +798,48 @@ pub(crate) fn exact_f32(value: f32) -> Value {
     // An f32 prints in at most 16 bytes, so this never falls back in
     // practice; if it did, the widened number is kept.
     exact.unwrap_or_else(|| Value::from(value))
+}
+
+/// Takes the message and reasoning texts out of `response`, each with the
+/// output item and the part it stood in, for [`restore_output_texts`].
+fn take_output_texts(response: &mut ResponsesResponse) -> Vec<(usize, usize, String)> {
+    let mut texts = Vec::new();
+    for (item, output) in response.output.iter_mut().enumerate() {
+        match output {
+            ResponseOutputItem::Message { content, .. } => {
+                for (part, content) in content.iter_mut().enumerate() {
+                    if let ResponseContentPart::OutputText { text, .. } = content {
+                        texts.push((item, part, std::mem::take(text)));
+                    }
+                }
+            }
+            ResponseOutputItem::Reasoning { content, .. } => {
+                for (part, ResponseReasoningContent::ReasoningText { text }) in
+                    content.iter_mut().enumerate()
+                {
+                    texts.push((item, part, std::mem::take(text)));
+                }
+            }
+            _ => {}
+        }
+    }
+    texts
+}
+
+/// Sets each text [`take_output_texts`] took back at its place in the JSON
+/// tree of the response: both kinds of part always write their `text` key.
+fn restore_output_texts(raw: &mut Value, texts: Vec<(usize, usize, String)>) {
+    for (item, part, text) in texts {
+        let slot = raw
+            .get_mut("output")
+            .and_then(|output| output.get_mut(item))
+            .and_then(|output| output.get_mut("content"))
+            .and_then(|content| content.get_mut(part))
+            .and_then(|content| content.get_mut("text"));
+        if let Some(slot) = slot {
+            *slot = Value::String(text);
+        }
+    }
 }
 
 /// Writes `temperature` and `top_p` into the JSON tree of a response as

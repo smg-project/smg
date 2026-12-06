@@ -1536,3 +1536,72 @@ async fn the_next_request_carries_the_thought_and_the_call_of_a_streamed_turn() 
     assert_eq!(carry[1]["arguments"], "{\"q\":1}");
     assert_eq!(carry.as_array().unwrap().len(), 2, "{carry}");
 }
+
+/// A stored streamed turn gives the text it gathered to its record: storing
+/// the turn costs less, above the same turn unstored, than the text itself.
+/// A copy of the text on its way to the store made it cost more.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[tokio::test]
+async fn a_stored_streamed_turn_gives_its_text_to_the_record_not_a_copy() {
+    // Bytes this thread allocated while one streamed turn ran to its end,
+    // its store included: the allocator's own counter of the thread (frees
+    // do not subtract).
+    async fn allocated_by_turn(frames: Vec<String>, store: bool) -> u64 {
+        let counter = tikv_jemalloc_ctl::thread::allocatedp::read().expect("thread.allocatedp");
+        let body = Body::from_stream(futures_util::stream::iter(
+            frames.into_iter().map(Ok::<_, std::convert::Infallible>),
+        ));
+        let responses = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+        let conversations = Arc::new(smg_data_connector::MemoryConversationStorage::new());
+        let items = Arc::new(smg_data_connector::MemoryConversationItemStorage::new());
+        let request = Arc::new(ResponsesRequest {
+            store: Some(store),
+            ..Default::default()
+        });
+        let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+        let before = counter.get();
+        let drain = async move { while rx.recv().await.is_some() {} };
+        let run = process_and_transform_sse_stream(
+            body,
+            request,
+            None,
+            None,
+            responses,
+            conversations,
+            items,
+            None,
+            None,
+            tx,
+        );
+        let (result, ()) = tokio::join!(run, drain);
+        let allocated = counter.get() - before;
+        result.expect("the turn streams to its end");
+        allocated
+    }
+
+    let delta = format!("{} ", "x".repeat(63));
+    let mut events: Vec<String> = (0..2000)
+        .map(|_| chat_event(json!({ "content": delta }), None))
+        .collect();
+    events.push(chat_event(json!({}), Some("stop")));
+    events.push("data: [DONE]\n\n".to_string());
+    let frames: Vec<String> = events.chunks(50).map(|chunk| chunk.concat()).collect();
+    let text = 2000 * delta.len() as u64;
+
+    // A turn of each kind first: what a process builds once counts on
+    // neither side.
+    allocated_by_turn(frames.clone(), true).await;
+    allocated_by_turn(frames.clone(), false).await;
+    let stored = allocated_by_turn(frames.clone(), true).await;
+    let unstored = allocated_by_turn(frames, false).await;
+
+    let cost = stored.saturating_sub(unstored);
+    assert!(
+        cost < text,
+        "storing the turn allocated {cost} B above the unstored turn; its text is {text} B"
+    );
+}
