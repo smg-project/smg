@@ -241,16 +241,18 @@ still has the audio-reference limitation described below.
 
 On the router side, `--mm-processing` selects `auto` (default: forward when
 every registered worker of the model — or, on an EPD router whose encode
-workers take references under a push handoff, every registered encode worker —
+workers take references (a push handoff with `supports_ec_transfer`, or the
+SGLang prepared-input handoff), every registered encode worker —
 advertises `mm_processor` and the model's spec opts in, or every one of those
 reference-target workers runs the router's own pipeline, `mm_processor=smg`,
 which expands any spec's image or video anchor itself), `router` (always
 preprocess) or `worker` (strict: 400 when a request cannot be forwarded, and
 `503 no_media_ref_capable_worker` for a model none of whose registered workers
 advertises `mm_processor`, answered before any worker is chosen, except a model
-with an encode worker among them: on an EPD pool whose encode workers do not
-support push-handoff references, media references do not travel and a request
-that would forward them is answered its own 400 `multimodal_not_supported`, and
+with an encode worker among them: on an EPD pool whose encode workers take no
+references (a rendezvous handoff, or no `mm_processor`), media references do not
+travel and a request that would forward them is answered its own 400
+`multimodal_not_supported`, and
 such a model is not named under `models_without_media_processing` either; a
 family without the opt-in forwards when every media-processing worker
 references reach — encode workers only on an EPD router, otherwise every
