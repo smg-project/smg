@@ -10,7 +10,7 @@ use fast_image_resize::{
     IntoImageView, PixelType, ResizeAlg, ResizeOptions, Resizer,
 };
 use image::{imageops::FilterType, DynamicImage, GenericImageView, Rgb, RgbImage};
-use ndarray::{s, Array3, Array4};
+use ndarray::{s, Array3, Array4, Axis};
 
 use super::{
     execution::{scope as parallel_scope, task_count},
@@ -5586,9 +5586,15 @@ pub(crate) fn pad_to_size_pil_rgb(
 
 /// Stack multiple [C, H, W] tensors into [B, C, H, W].
 ///
-/// All tensors must have the same shape.
-pub(crate) fn stack_batch(tensors: &[Array3<f32>]) -> Result<Array4<f32>> {
-    TransformError::if_empty(tensors)?;
+/// All tensors must have the same shape. One tensor in standard layout is the
+/// batch as it stands: a move, with no copy.
+pub(crate) fn stack_batch(mut tensors: Vec<Array3<f32>>) -> Result<Array4<f32>> {
+    TransformError::if_empty(&tensors)?;
+    if tensors.len() == 1 && tensors[0].is_standard_layout() {
+        if let Some(tensor) = tensors.pop() {
+            return Ok(tensor.insert_axis(Axis(0)));
+        }
+    }
 
     let shape = tensors[0].shape();
     let (c, h, w) = (shape[0], shape[1], shape[2]);
@@ -5607,7 +5613,7 @@ pub(crate) fn stack_batch(tensors: &[Array3<f32>]) -> Result<Array4<f32>> {
     // once; a zeroed batch assigned tensor by tensor paid the allocator's page
     // faults for a zero fill the copies then overwrote.
     let mut data = Vec::with_capacity(tensors.len() * c * h * w);
-    for tensor in tensors {
+    for tensor in &tensors {
         match tensor.as_slice() {
             Some(values) => data.extend_from_slice(values),
             None => data.extend(tensor.iter()),
@@ -5721,7 +5727,7 @@ fn torch_cubic_passes(
     // a row are exact chunks, each zipped with an axis of its own length.
     let mut out = scratch::take_f32_for_whole_write(channels * out_h * out_w);
     for (channel, plane) in out.chunks_exact_mut(out_h * out_w).enumerate() {
-        let source = tensor.index_axis(ndarray::Axis(0), channel);
+        let source = tensor.index_axis(Axis(0), channel);
         for ((rows, row_weights), out_row) in y_axis.iter().zip(plane.chunks_exact_mut(out_w)) {
             for ((columns, column_weights), value) in x_axis.iter().zip(out_row.iter_mut()) {
                 let along_rows =
@@ -7843,7 +7849,7 @@ mod tests {
         let t1 = Array3::<f32>::zeros((3, 10, 10));
         let t2 = Array3::<f32>::ones((3, 10, 10));
 
-        let batch = stack_batch(&[t1, t2]).unwrap();
+        let batch = stack_batch(vec![t1, t2]).unwrap();
 
         assert_eq!(batch.shape(), &[2, 3, 10, 10]);
     }
@@ -7861,7 +7867,7 @@ mod tests {
         assert!(third.as_slice().is_none());
         let tensors = [first, second, third];
 
-        let batch = stack_batch(&tensors).unwrap();
+        let batch = stack_batch(tensors.to_vec()).unwrap();
 
         // The zeroed form: a zero batch with every tensor assigned.
         let mut expected = Array4::<f32>::zeros((3, 3, 4, 5));
@@ -7873,8 +7879,28 @@ mod tests {
 
     #[test]
     fn test_stack_batch_empty() {
-        let result = stack_batch(&[]);
+        let result = stack_batch(Vec::new());
         assert!(matches!(result, Err(TransformError::EmptyBatch)));
+    }
+
+    #[test]
+    fn one_tensor_in_standard_layout_is_its_own_batch() {
+        let tensor =
+            Array3::<f32>::from_shape_fn((3, 4, 5), |(c, y, x)| (c * 100 + y * 10 + x) as f32);
+        let (storage, expected) = (tensor.as_ptr(), tensor.clone().insert_axis(Axis(0)));
+
+        let batch = stack_batch(vec![tensor]).unwrap();
+
+        assert_eq!(batch, expected);
+        assert_eq!(batch.as_ptr(), storage, "the tensor is moved, not copied");
+
+        // One tensor in another layout is copied into the standard one.
+        let reversed =
+            Array3::<f32>::from_shape_fn((5, 4, 3), |(x, y, c)| (c * 1000 + y * 10 + x) as f32)
+                .reversed_axes();
+        let batch = stack_batch(vec![reversed.clone()]).unwrap();
+        assert!(batch.is_standard_layout());
+        assert_eq!(batch, reversed.insert_axis(Axis(0)));
     }
 
     #[test]
