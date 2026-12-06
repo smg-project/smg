@@ -2,7 +2,7 @@
 name = "smg-gateway-api"
 version = "0.1.0"
 edition = "2021"
-description = "Kubernetes Gateway API and Gateway API Inference Extension CRD types for SMG"
+description = "Kubernetes Gateway API and Gateway API Inference Extension support for SMG: resource types and route compiler"
 license = "Apache-2.0"
 repository = "https://github.com/smg-project/smg"
 readme = "README.md"
@@ -16,10 +16,13 @@ name = "smg_gateway_api"
 default = []
 
 [dependencies]
+http.workspace = true
 k8s-openapi = { version = "0.28.0", features = ["v1_33"] }
 kube = { version = "4.2.1", default-features = false, features = ["derive"] }
+regex = "1.12"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 serde_yaml.workspace = true
