@@ -15,7 +15,7 @@ use std::{
 use bytes::Bytes;
 use symphonia::{
     core::{
-        codecs::audio::AudioDecoderOptions,
+        codecs::audio::{well_known::CODEC_ID_VORBIS, AudioCodecParameters, AudioDecoderOptions},
         errors::Error as SymphoniaError,
         formats::{probe::Hint, FormatOptions, TrackType},
         io::MediaSourceStream,
@@ -169,6 +169,7 @@ fn decode_audio_mono_f32_symphonia_with_limits(
                 "Symphonia audio track is missing codec parameters".to_string(),
             )
         })?;
+    ensure_vorbis_tables_within(audio_params, max_decoded_bytes)?;
     // The header's rate is held to the bound before a decoder is built; a
     // container that states none is judged by its first decoded buffer.
     let mut sample_rate = audio_params.sample_rate.map(|rate| rate as usize);
@@ -364,6 +365,123 @@ pub(super) fn ensure_audio_byte_limit(
         });
     }
     Ok(())
+}
+
+/// Holds to `max_decoded_bytes` the lookup tables a Vorbis decoder unpacks
+/// from its setup header when it is made, before the first packet is read.
+/// A setup that does not read is left to the decoder.
+fn ensure_vorbis_tables_within(
+    params: &AudioCodecParameters,
+    max_decoded_bytes: usize,
+) -> Result<(), TransformError> {
+    if params.codec != CODEC_ID_VORBIS {
+        return Ok(());
+    }
+    match params.extra_data.as_deref().and_then(vorbis_table_bytes) {
+        Some(bytes) => ensure_decoded_byte_limit(bytes, max_decoded_bytes),
+        None => Ok(()),
+    }
+}
+
+/// The bytes of the lookup tables the Vorbis setup header in `extra_data`
+/// unpacks: entries times dimensions `f32` values for every codebook that
+/// carries a table. The extra data is the identification header followed by
+/// the setup header, or the three headers in Xiph lacing.
+fn vorbis_table_bytes(extra_data: &[u8]) -> Option<usize> {
+    let setup = if extra_data.first() == Some(&2) {
+        let (ident, rest) = xiph_lace(extra_data.get(1..)?)?;
+        let (comment, rest) = xiph_lace(rest)?;
+        rest.get(ident.checked_add(comment)?..)?
+    } else {
+        extra_data.get(30..)?
+    };
+    let mut bits = LsbBits::new(setup.strip_prefix(b"\x05vorbis")?);
+    let mut bytes = 0_usize;
+    for _ in 0..=bits.read(8)? {
+        if bits.read(24)? != 0x56_4342 {
+            return None;
+        }
+        let dimensions = bits.read(16)?;
+        let entries = bits.read(24)?;
+        // These bounds, and the lookup type 1 count below, are the ones the
+        // decoder applies itself; a new symphonia release is read against them.
+        if dimensions == 0 || dimensions > 32 || entries > 128 * 1024 {
+            return None;
+        }
+        if bits.read(1)? == 1 {
+            // Lengths in order: a length, then runs of entries, one a length.
+            bits.read(5)?;
+            let mut entry = 0;
+            while entry < entries {
+                entry += bits.read(32 - (entries - entry).leading_zeros())?;
+            }
+            if entry > entries {
+                return None;
+            }
+        } else {
+            let sparse = bits.read(1)? == 1;
+            for _ in 0..entries {
+                if !sparse || bits.read(1)? == 1 {
+                    bits.read(5)?;
+                }
+            }
+        }
+        let values = match bits.read(4)? {
+            0 => continue,
+            1 => (entries as f32).powf(1.0 / dimensions as f32).floor() as u32,
+            2 => entries * dimensions,
+            _ => return None,
+        };
+        // The least value and the step, the bits a value and the sequence flag.
+        bits.read(32)?;
+        bits.read(32)?;
+        let value_bits = bits.read(4)? + 1;
+        bits.read(1)?;
+        bits.skip(u64::from(values) * u64::from(value_bits))?;
+        bytes = bytes.saturating_add(entries as usize * dimensions as usize * size_of::<f32>());
+    }
+    Some(bytes)
+}
+
+/// One Xiph lacing size from the front of `bytes`, and what follows it.
+fn xiph_lace(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let mut size = 0_usize;
+    for (at, &byte) in bytes.iter().enumerate() {
+        size += usize::from(byte);
+        if byte < 255 {
+            return Some((size, bytes.get(at + 1..)?));
+        }
+    }
+    None
+}
+
+/// Bits read from the least significant end of each byte first, as a Vorbis
+/// header packs them.
+struct LsbBits<'a> {
+    bytes: &'a [u8],
+    at: u64,
+}
+
+impl<'a> LsbBits<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    /// The next `count` bits (at most 32), the first read the lowest.
+    fn read(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0_u32;
+        for shift in 0..count {
+            let byte = *self.bytes.get(usize::try_from(self.at / 8).ok()?)?;
+            value |= u32::from((byte >> (self.at % 8)) & 1) << shift;
+            self.at += 1;
+        }
+        Some(value)
+    }
+
+    fn skip(&mut self, count: u64) -> Option<()> {
+        self.at = self.at.checked_add(count)?;
+        (self.at <= self.bytes.len() as u64 * 8).then_some(())
+    }
 }
 
 fn finish_decoded_audio(
@@ -1044,6 +1162,160 @@ mod tests {
             assert!(
                 words.contains("Symphonia") && words.contains("ffmpeg"),
                 "{words}"
+            );
+        }
+    }
+
+    /// Bits packed from the least significant end of each byte, as a Vorbis
+    /// header packs them.
+    #[derive(Default)]
+    struct LsbWriter {
+        bytes: Vec<u8>,
+        bits: usize,
+    }
+
+    impl LsbWriter {
+        fn put(&mut self, value: u32, count: u32) {
+            for shift in 0..count {
+                if self.bits / 8 == self.bytes.len() {
+                    self.bytes.push(0);
+                }
+                let last = self.bytes.len() - 1;
+                self.bytes[last] |= (((value >> shift) & 1) as u8) << (self.bits % 8);
+                self.bits += 1;
+            }
+        }
+    }
+
+    /// Vorbis extra data: the identification header, then a setup header of
+    /// `codebooks` of 512 entries of 16 dimensions, each with the lookup type
+    /// given, its lengths in order (one run) and one-bit values (512 entries
+    /// of 16 dimensions take one value). The setup ends with the codebooks.
+    fn vorbis_extra_data(lookups: &[u32]) -> Vec<u8> {
+        let mut data = b"\x01vorbis".to_vec();
+        data.extend_from_slice(&0_u32.to_le_bytes());
+        data.push(1);
+        data.extend_from_slice(&16_000_u32.to_le_bytes());
+        data.extend_from_slice(&[0; 12]);
+        data.extend_from_slice(&[0xb8, 1]);
+        data.extend_from_slice(b"\x05vorbis");
+        let mut bits = LsbWriter::default();
+        bits.put(lookups.len() as u32 - 1, 8);
+        for &lookup in lookups {
+            bits.put(0x56_4342, 24);
+            bits.put(16, 16);
+            bits.put(512, 24);
+            bits.put(1, 1);
+            bits.put(0, 5);
+            bits.put(512, 10);
+            bits.put(lookup, 4);
+            if lookup == 1 {
+                bits.put(0, 32);
+                bits.put(0, 32);
+                bits.put(0, 4);
+                bits.put(0, 1);
+                bits.put(0, 1);
+            }
+        }
+        data.extend_from_slice(&bits.bytes);
+        data
+    }
+
+    /// The lookup tables a Vorbis setup header unpacks when its decoder is
+    /// made are held to the decoded-size cap before that, in both forms of the
+    /// extra data: two tables pass a cap that holds one and fit a cap that
+    /// holds both; a codebook with no table adds nothing; a setup that does
+    /// not read is left to the decoder.
+    #[test]
+    fn the_lookup_tables_of_a_vorbis_setup_are_held_to_the_decoded_cap() {
+        let one_table = 512 * 16 * size_of::<f32>();
+        let unlaced = vorbis_extra_data(&[1, 0, 1]);
+        let mut laced = vec![2, 30, 16];
+        laced.extend_from_slice(&unlaced[..30]);
+        laced.extend_from_slice(b"\x03vorbis");
+        laced.extend_from_slice(&[0; 8]);
+        laced.push(1);
+        laced.extend_from_slice(&unlaced[30..]);
+        for extra_data in [unlaced.clone(), laced] {
+            let mut params = AudioCodecParameters::default();
+            params
+                .for_codec(CODEC_ID_VORBIS)
+                .with_extra_data(extra_data.into_boxed_slice());
+            let error = ensure_vorbis_tables_within(&params, one_table).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    TransformError::DecodedTooLarge { bytes, limit, .. }
+                        if bytes == 2 * one_table && limit == one_table
+                ),
+                "{error}"
+            );
+            ensure_vorbis_tables_within(&params, 2 * one_table)
+                .unwrap_or_else(|error| panic!("two tables under a cap of two: {error}"));
+        }
+        assert_eq!(vorbis_table_bytes(&unlaced[..40]), None);
+    }
+
+    /// One Ogg page: the header type `flags` (2 opens a stream, 4 ends it),
+    /// stream 1, granule 0, `packets` laced in order, and its CRC.
+    fn ogg_page(flags: u8, sequence: u32, packets: &[&[u8]]) -> Vec<u8> {
+        use symphonia::core::{checksum::Crc32, io::Monitor};
+
+        let mut lacing = Vec::new();
+        for packet in packets {
+            lacing.resize(lacing.len() + packet.len() / 255, 255);
+            lacing.push((packet.len() % 255) as u8);
+        }
+        let mut page = b"OggS\0".to_vec();
+        page.push(flags);
+        page.extend_from_slice(&0_u64.to_le_bytes());
+        page.extend_from_slice(&1_u32.to_le_bytes());
+        page.extend_from_slice(&sequence.to_le_bytes());
+        page.extend_from_slice(&[0; 4]);
+        page.push(lacing.len() as u8);
+        page.extend_from_slice(&lacing);
+        page.extend(packets.concat());
+        let mut crc = Crc32::new(0);
+        crc.process_buf_bytes(&page);
+        page[22..26].copy_from_slice(&crc.crc().to_le_bytes());
+        page
+    }
+
+    /// The tables of a Vorbis setup are held to the decoded-size cap on the
+    /// decode path: an Ogg clip of the three headers and one audio packet is
+    /// refused for its two tables under a cap that holds one, before its
+    /// decoder is built, and passes that check under a cap of two.
+    #[test]
+    fn an_ogg_vorbis_clip_is_held_to_the_decoded_cap_before_its_decoder_is_built() {
+        let one_table = 512 * 16 * size_of::<f32>();
+        let extra_data = vorbis_extra_data(&[1, 0, 1]);
+        let (identification, setup) = extra_data.split_at(30);
+        let comment: &[u8] = b"\x03vorbis\0\0\0\0\0\0\0\0\x01";
+        let audio: &[u8] = &[0];
+        let mut clip = ogg_page(2, 0, &[identification]);
+        clip.extend(ogg_page(0, 1, &[comment, setup]));
+        clip.extend(ogg_page(4, 2, &[audio]));
+        let decode = |limit| {
+            decode_audio_mono_f32_symphonia_with_limits(
+                Bytes::from(clip.clone()),
+                limit,
+                Duration::from_secs(1),
+            )
+        };
+
+        let error = decode(one_table).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransformError::DecodedTooLarge { bytes, limit, .. }
+                    if bytes == 2 * one_table && limit == one_table
+            ),
+            "{error}"
+        );
+        if let Err(error) = decode(2 * one_table) {
+            assert!(
+                !matches!(error, TransformError::DecodedTooLarge { .. }),
+                "two tables under a cap of two: {error}"
             );
         }
     }
