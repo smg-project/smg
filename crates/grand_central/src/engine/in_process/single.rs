@@ -94,7 +94,7 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
 
-use super::{keys, overlap, place::Made, Loaded, PoolMembers};
+use super::{keys, made::Made, overlap, Loaded, PoolMembers};
 use crate::{
     document::AppliedSpec,
     engine::{

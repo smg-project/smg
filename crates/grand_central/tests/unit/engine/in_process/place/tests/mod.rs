@@ -64,13 +64,15 @@ use crate::{
         framework::{EncodeItems, Filter, Picker, Place, PoolWord, Scorer, TieBand, DRAW_FROM},
         in_process::{
             lists::PublishedList,
-            request::{HeaderRead, Prompt, PromptEntry, RuleCell},
+            made::Places,
+            request::{HeaderRead, Prompt, PromptEntry, RuleCell, WorkerRule},
             single::tests::{keyed_cache_aware, ruled_ahead},
             unplaced::Declined,
+            LendsLists,
         },
         prompt_hashes::HashSeeds,
         records::worker_id,
-        view::{fingerprint, Candidate, FixedFacts, HashKind, MediaCounts},
+        view::{fingerprint, Candidate, FixedFacts, HashKind, MediaCounts, WireModes},
         CacheIndex, CacheIndexes, EncodeLists, PairAdmission, PairLists, PartnerClasses,
     },
     policies::{

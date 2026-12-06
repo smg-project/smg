@@ -78,7 +78,7 @@ use smg_worker::load::state::LoadSnapshot;
 
 use super::{
     admitted, binding_labels, hold,
-    place::Made,
+    made::Made,
     single::{Stepped, Unstepped},
     with_shadow::Beside,
     Loaded, PoolMembers,
@@ -245,7 +245,7 @@ pub(super) fn decide<'a, 'k>(
         if own.document.admits {
             // A call that decides again decides the same request: it is
             // judged at the call's first ask, as a pair is.
-            if super::place::first_ask(late) {
+            if super::made::first_ask(late) {
                 // The limits come ahead of the hold: the request is
                 // charged first where an admission states a limit, and one
                 // that a limit in `enforce` refuses leaves here with its
@@ -265,7 +265,7 @@ pub(super) fn decide<'a, 'k>(
                     }
                     // The size is its asker's word where a controller
                     // states one, and the placing call's own otherwise.
-                    let own_size = || super::place::body_tokens(late);
+                    let own_size = || super::made::body_tokens(late);
                     let stated = asker.map_or_else(own_size, |asker| asker.body_tokens);
                     let facts = &request.facts;
                     let refused = admitted::charge(own, facts, stated, FIRST, late, asker, now);
@@ -371,7 +371,7 @@ fn decide_settling<'a>(
 ) -> Decision {
     // The size is its asker's word where a controller states one, and the
     // placing call's own otherwise.
-    let own_size = || super::place::body_tokens(late);
+    let own_size = || super::made::body_tokens(late);
     let stated = asker.map_or_else(own_size, |asker| asker.body_tokens);
     let facts = &request.facts;
     let word = match admitted::charge_keeping(own, facts, stated, FIRST, late, asker, now) {
@@ -382,7 +382,7 @@ fn decide_settling<'a>(
     // A controller's request keeps no word under its seed: the word waits
     // with this thread for the filing, and the hold is handed none of it.
     let kept = if asker.is_some() { Charged::NONE } else { word };
-    if super::place::first_ask(late) {
+    if super::made::first_ask(late) {
         let judged = admitted::judge(own, &request.facts, &[members], loads, now);
         if let Some(load_limits) = judged {
             let decision = hold::single_charged(

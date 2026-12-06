@@ -135,8 +135,8 @@ use smg_worker::load::state::LoadSnapshot;
 
 use super::{
     hold,
+    made::{first_ask, Made},
     pair::PairLists,
-    place::{first_ask, Made},
     tickets::Rooms,
     Asker, InProcess, Loaded, PoolMembers,
 };
@@ -530,7 +530,7 @@ pub(super) fn pair_keeping(
     let Some(sides) = pair_sides(own, lists, wires) else {
         return Ok(Charged::NONE);
     };
-    let (stated, pools) = (super::place::body_tokens(late), FIRST | DECODES);
+    let (stated, pools) = (super::made::body_tokens(late), FIRST | DECODES);
     // A pair that its entry leases is a host's own: no asker's word.
     let word = charge_keeping(own, facts, stated, pools, late, None, now)?;
     if first_ask(late) {
@@ -557,7 +557,7 @@ pub(super) fn pair_keeping(
 ///
 /// `body_tokens` is the size that the request's host states of its body,
 /// and a limit of tokens charges that word alone: the placing call's own
-/// ([`body_tokens`](super::place::body_tokens)), or the one a controller's
+/// ([`body_tokens`](super::made::body_tokens)), or the one a controller's
 /// asker states ([`Asker`]). Zero states none: the request is charged one
 /// request and no token, whatever its prompt holds.
 ///
@@ -912,7 +912,7 @@ fn judged<'m, const N: usize>(
     now: Instant,
 ) -> (Option<Decision>, Option<&'m Arc<LoadLimits>>) {
     if own.document.charges {
-        let own_size = || super::place::body_tokens(late);
+        let own_size = || super::made::body_tokens(late);
         let stated = asker.map_or_else(own_size, |asker| asker.body_tokens);
         let on = FIRST | DECODES;
         let refused = charge(own, facts, stated, on, late, asker, now);

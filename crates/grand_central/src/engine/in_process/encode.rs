@@ -1187,7 +1187,7 @@ impl Loaded<'_, '_> {
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
-        late: Option<&super::place::Made<'_, '_>>,
+        late: Option<&super::made::Made<'_, '_>>,
         whole: &mut Option<(DecideOutcome, bool)>,
     ) -> Result<(), DecisionRefused> {
         self.over_three(maker, late, placed, |lists, request, loads, placed| {
@@ -1227,14 +1227,14 @@ impl Loaded<'_, '_> {
     ///
     /// `late` is the request as the engine's own call made it, which is
     /// the maker itself: it lends its lists where they stand
-    /// ([`super::place::Made::lists`]), as it lends a pair's. A maker
+    /// ([`super::made::Made::lists`]), as it lends a pair's. A maker
     /// asked for them hands them by value, and the three are read where
     /// that answer stands. Bound by value, the lists' whole record was
     /// copied into the pass once more.
     fn over_three<R>(
         self,
         maker: &impl LendsLists,
-        late: Option<&super::place::Made<'_, '_>>,
+        late: Option<&super::made::Made<'_, '_>>,
         placed: &mut EncodePlaced,
         decide: impl FnOnce(
             &EncodeLists<'_>,
@@ -1573,7 +1573,7 @@ enum Entry {
 ///
 /// The size a limit of tokens charges is the placing call's own where
 /// `late` is that call's request
-/// ([`body_tokens`](super::place::body_tokens)). Elsewhere it is the size
+/// ([`body_tokens`](super::made::body_tokens)). Elsewhere it is the size
 /// that `asker` states: a controller's deciding thread hands its frame's
 /// (`DecideRequest.body_tokens`) beside the ticket that the frame states,
 /// and the lists' own decision hands no word. So a controller charges an
@@ -1593,12 +1593,12 @@ fn asked_of_its_admission<'m>(
     request: &Request<'_>,
     (items, by): (&EncodeItems<'_>, Entry),
     loads: Option<&Arc<LoadSnapshot>>,
-    late: Option<&super::place::Made<'_, '_>>,
+    late: Option<&super::made::Made<'_, '_>>,
     asker: Option<&super::hold::Asker>,
     now: Instant,
 ) -> Step<'m> {
     let cx = &request.constraints;
-    if !super::place::first_ask(late) {
+    if !super::made::first_ask(late) {
         return Step::Go;
     }
     let facts = &request.facts;
@@ -1662,7 +1662,7 @@ fn asked_with_encoders<'m>(
     (pair, item): (&[&'m PoolMembers; 2], bool),
     loads: Option<&Arc<LoadSnapshot>>,
     entry: (
-        Option<&super::place::Made<'_, '_>>,
+        Option<&super::made::Made<'_, '_>>,
         Option<&super::hold::Asker>,
         bool,
     ),
@@ -1694,7 +1694,7 @@ fn asked_over<'m, const N: usize>(
     facts: &RequestFacts<'_>,
     pools: &[&'m PoolMembers; N],
     (late, asker, leased): (
-        Option<&super::place::Made<'_, '_>>,
+        Option<&super::made::Made<'_, '_>>,
         Option<&super::hold::Asker>,
         bool,
     ),
@@ -1733,7 +1733,7 @@ fn asked_beside<'m, const N: usize>(
     facts: &RequestFacts<'_>,
     pools: &[&'m PoolMembers; N],
     (late, asker): (
-        Option<&super::place::Made<'_, '_>>,
+        Option<&super::made::Made<'_, '_>>,
         Option<&super::hold::Asker>,
     ),
     loads: Option<&Arc<LoadSnapshot>>,
@@ -1920,7 +1920,7 @@ pub(super) fn decided<'p>(
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
-    late: Option<&super::place::Made<'_, '_>>,
+    late: Option<&super::made::Made<'_, '_>>,
     answer: &mut DecideOutcome,
 ) {
     if own.document.admits {

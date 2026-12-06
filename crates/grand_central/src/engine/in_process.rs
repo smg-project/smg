@@ -55,6 +55,7 @@ mod admitted;
 mod binding_labels;
 mod budget;
 mod by_canary;
+mod call;
 mod document;
 pub(super) mod encode;
 mod hold;
@@ -71,6 +72,7 @@ mod keys;
 mod labels;
 pub(super) mod lent_trees;
 pub(crate) mod lists;
+mod made;
 pub(super) mod membership;
 pub mod overlap;
 pub(super) mod pair;
@@ -119,8 +121,8 @@ use self::{
     encode::EncodeLists,
     hold::NoAsker,
     lists::{HandedLists, LentList},
+    made::Made,
     overlap::{Affinity, PoolAffinity},
-    place::Made,
     with_shadow::Beside,
 };
 use super::{

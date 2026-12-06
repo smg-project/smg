@@ -3477,7 +3477,7 @@ pub fn decide<'p>(
 /// ([`Table::decide_in_map`]), and by no other: the map's holders live and
 /// are written by that instant.
 ///
-/// [`Made::hashed_whole`]: super::place::Made::hashed_whole
+/// [`Made::hashed_whole`]: super::made::Made::hashed_whole
 /// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
 #[expect(
     clippy::too_many_arguments,
@@ -3816,7 +3816,7 @@ fn in_table<T>(
 /// filled, and its record written, by a copy of the facts that holds the
 /// list. A request hashed at its making asks nothing ([`no_list`]).
 ///
-/// [`Made::hashed_whole`]: super::place::Made::hashed_whole
+/// [`Made::hashed_whole`]: super::made::Made::hashed_whole
 #[expect(
     clippy::too_many_arguments,
     reason = "what `decide_by_columns` takes, the request's entry in a tree, and its hashes where its making left them out"
