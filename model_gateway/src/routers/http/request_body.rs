@@ -71,20 +71,36 @@ fn serialize_request_body_impl<T: Serialize>(
 
     // With no alias only the strip and the worker's edit can change an
     // object: a body the strip would leave alone goes out unparsed, with the
-    // DP rank, where that is the worker's edit, laid as its last field.
-    if canonical_model.is_none()
+    // DP rank, where that is the worker's edit, laid as its last field. An
+    // alias beside that rank goes over the old id in the same buffer.
+    let rank = worker
+        .dp_rank()
+        .filter(|_| worker.uses_builtin_prepare_request());
+    if (canonical_model.is_none() || rank.is_some())
         && bytes.first() == Some(&b'{')
         && !(strip_defaults && may_carry_stripped_sglang_default(&bytes))
     {
-        if !worker.mutates_request() {
+        if canonical_model.is_none() && !worker.mutates_request() {
             return Ok(bytes);
         }
-        if let Some(rank) = worker
-            .dp_rank()
-            .filter(|_| worker.uses_builtin_prepare_request())
-        {
+        if let Some(rank) = rank {
+            let first_pass_len = bytes.len();
             if append_last_field(&mut bytes, DATA_PARALLEL_RANK, rank)? {
-                return Ok(bytes);
+                let Some(model) = canonical_model else {
+                    return Ok(bytes);
+                };
+                let model = to_raw_value(model).map_err(RequestBodyError::Serialize)?;
+                let range = RawBody::parse(&bytes)
+                    .ok()
+                    .and_then(|body| body.model_range(&bytes, &model));
+                if let Some(range) = range {
+                    bytes.splice(range, model.get().bytes());
+                    return Ok(bytes);
+                }
+                // No model value to lay over in place: the rank comes off
+                // again and the raw editor takes the body as it was.
+                bytes.truncate(first_pass_len - 1);
+                bytes.push(b'}');
             }
         }
     }
