@@ -225,6 +225,7 @@ bindings:
 
 A request of a band below 0, such as `bulk`, waits ten minutes at most there, and the hold keeps 100 of them at most.
 An unmarked request is of band 0, which no entry names: it waits the admission's `queue_timeout_ms` at most, a minute.
+With `--priority-scheduler-default-max-class` at its default, a request marked `interactive` or `system` is of band 0 too, so this admission holds it as well.
 The admission's `queue_size`, 500, still bounds every band together.
 
 ## Load limits
