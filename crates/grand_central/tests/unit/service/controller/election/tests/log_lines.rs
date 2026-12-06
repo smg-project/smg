@@ -196,6 +196,7 @@ fn a_record_that_is_gone_logs_one_line_a_streak_and_one_more_when_it_goes_again(
 #[test]
 fn a_take_whose_slow_step_closed_its_fence_logs_no_wait() {
     const TOOK: &str = "took a lease with no holder to wait for";
+    const LATE: &str = "took the lease by a write that returned past the renew deadline; nobody leads until a renewal under the deadline lands";
     let settings = ElectionSettings {
         duration: Duration::from_millis(600),
         renew_period: Duration::from_millis(20),
@@ -204,7 +205,8 @@ fn a_take_whose_slow_step_closed_its_fence_logs_no_wait() {
     // A holder's release is taken at once and waits for nobody. This
     // take's step began a second before its report, as over a store that
     // answers slowly: the fence reads closed at the report, past its
-    // renew deadline, and no line names a wait that was not made.
+    // renew deadline, and no line names a wait that was not made. The
+    // take says its own line: it holds the lease and leads nothing.
     let mut lease = MemoryLease::new();
     let released = LeaseRecord {
         term: 1,
@@ -241,6 +243,7 @@ fn a_take_whose_slow_step_closed_its_fence_logs_no_wait() {
     });
     let text = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
     assert_eq!(text.matches(TOOK).count(), 0, "{text}");
+    assert_eq!(text.matches(LATE).count(), 1, "{text}");
     assert!(!leading, "{text}");
 }
 

@@ -955,6 +955,9 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - A file lease's renewal is a synced write: the file is synced and renamed, and the directory's sync is best effort.
   With the default timings, a slow renewal can stop decisions, close sessions or lose the lease.
 
+- While each write of the lease takes longer than `--lease-renew-deadline-ms` and less than `--lease-duration-ms`, the controller that holds the lease keeps it, and no controller leads.
+  Each gateway then decides by itself, under the spec it holds.
+
 - Keep the lease file on a quiet local volume.
   On a volume that other work writes, a sync can take over a second.
 
