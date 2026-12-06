@@ -214,30 +214,6 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          a call history, not the encoder's (the cases without a call history match)",
     ),
     (
-        "glm-5.1/render/native-calls-back-to-back-and-a-result-in-text-parts",
-        "the reference hands the template a tool message's content as one text, its text \
-         parts joined with a newline, whatever the template's content format; the gateway \
-         hands a template of the openai content format the parts \
-         (model_gateway/src/routers/grpc/utils/chat_utils.rs), and the template writes them \
-         back to back",
-    ),
-    (
-        "glm-5.2/render/native-calls-back-to-back-and-a-result-in-text-parts",
-        "the reference hands the template a tool message's content as one text, its text \
-         parts joined with a newline, whatever the template's content format; the gateway \
-         hands a template of the openai content format the parts \
-         (model_gateway/src/routers/grpc/utils/chat_utils.rs), and the template writes them \
-         back to back",
-    ),
-    (
-        "glm-5.3/render/native-calls-back-to-back-and-a-result-in-text-parts",
-        "the reference hands the template a tool message's content as one text, its text \
-         parts joined with a newline, whatever the template's content format; the gateway \
-         hands a template of the openai content format the parts \
-         (model_gateway/src/routers/grpc/utils/chat_utils.rs), and the template writes them \
-         back to back",
-    ),
-    (
         "granite-4.1-3b-llmon-preview/render/*",
         "the checkpoint's template draws a two-character nonce after every role with Jinja's \
          `random` filter; the reference holds one unseeded draw (112 distinct nonces across \
@@ -436,14 +412,6 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          the template writes none",
     ),
     (
-        "mistral-large-4-1t-a52b/render/native-empty-arguments-and-text-part-results",
-        "the reference hands the template a tool message's content as one text, its text \
-         parts joined with a newline, whatever the template's content format; the gateway \
-         hands a template of the openai content format the parts \
-         (model_gateway/src/routers/grpc/utils/chat_utils.rs), and the template writes them \
-         back to back",
-    ),
-    (
         "nvidia-nemotronlabs-ai-for-media-sports-basketball/render/thinking-history-with-reasoning-content",
         "both sides hand this template the assistant turn's text as a parts list; its \
          reasoning-content branch joins the list to the thought with `~`, which Jinja2 \
@@ -462,14 +430,6 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
         "the request names the tool result and the template writes that name; the \
          gateway's tool message carries no name (crates/protocols/src/chat.rs), so the \
          template falls back to `unknown`",
-    ),
-    (
-        "otel-2.0-llm-31b-it/render/native-tool-result-text-parts",
-        "the reference hands the template a tool message's content as one text, its text \
-         parts joined with a newline, whatever the template's content format; the gateway \
-         hands a template of the openai content format the parts \
-         (model_gateway/src/routers/grpc/utils/chat_utils.rs), and the template writes them \
-         back to back",
     ),
     (
         "qwen2.5-7b-instruct-1m/render/hermes-func-calling-*",

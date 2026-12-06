@@ -1347,7 +1347,9 @@ fn process_content_format_keyed(
                     ChatMessage::Function { .. } => false,
                 };
                 if parts {
-                    if let Some(content_value) = obj.get_mut("content") {
+                    if let Some(text) = tool_result_text(message, content_format) {
+                        obj.insert("content".to_string(), Value::String(text));
+                    } else if let Some(content_value) = obj.get_mut("content") {
                         transform_content_field(
                             content_value,
                             content_format,
@@ -1533,6 +1535,34 @@ fn hands_no_content(content: Option<&Value>) -> bool {
         Some(Value::Array(parts)) => parts.is_empty(),
         Some(_) => false,
     }
+}
+
+/// The one text a template that takes parts is handed for a tool result of
+/// text parts alone: the parts joined by a newline, as under the string
+/// format, so the template reads the one text the call returned. A tool
+/// result with any other part keeps its parts.
+fn tool_result_text(
+    message: &ChatMessage,
+    content_format: ChatTemplateContentFormat,
+) -> Option<String> {
+    let (
+        ChatTemplateContentFormat::OpenAI,
+        ChatMessage::Tool {
+            content: MessageContent::Parts(parts),
+            ..
+        },
+    ) = (content_format, message)
+    else {
+        return None;
+    };
+    let mut texts = Vec::with_capacity(parts.len());
+    for part in parts {
+        let ContentPart::Text { text } = part else {
+            return None;
+        };
+        texts.push(text.as_str());
+    }
+    Some(texts.join("\n"))
 }
 
 /// Transform a single content field based on content format.

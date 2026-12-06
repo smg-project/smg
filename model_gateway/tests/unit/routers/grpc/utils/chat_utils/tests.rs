@@ -3818,6 +3818,34 @@ fn content_parts_of_every_role_reach_a_string_template_as_one_text() {
     }
 }
 
+/// A tool result of text parts alone reaches a template that takes parts as
+/// one text, its parts joined by a newline, as under the string format; a
+/// user turn of the same parts and a tool result with a media part keep their
+/// parts there.
+#[test]
+fn a_tool_result_of_text_parts_reaches_a_parts_template_as_one_text() {
+    let parts = json!([
+        {"type": "text", "text": "Sunny, "},
+        {"type": "text", "text": "21 C"}
+    ]);
+    let messages: Vec<ChatMessage> = serde_json::from_value(json!([
+        {"role": "user", "content": parts.clone()},
+        {"role": "tool", "tool_call_id": "call_1", "content": parts},
+        {"role": "tool", "tool_call_id": "call_2", "content": [
+            {"type": "text", "text": "you see"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}
+        ]}
+    ]))
+    .unwrap();
+    let turns = process_content_format(&messages, ChatTemplateContentFormat::OpenAI, None).unwrap();
+    assert_eq!(turns[1]["content"], json!("Sunny, \n21 C"));
+    assert!(turns[0]["content"].is_array(), "{}", turns[0]);
+    assert!(turns[2]["content"].is_array(), "{}", turns[2]);
+    let turns =
+        process_content_format(&messages[..2], ChatTemplateContentFormat::String, None).unwrap();
+    assert_eq!(turns[1]["content"], json!("Sunny, \n21 C"));
+}
+
 /// A root message reaches the template with its date and its location beside
 /// its content, under both content formats; a root that carries neither
 /// gains no key.
