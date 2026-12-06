@@ -51,8 +51,10 @@
 //! whatever the document hears of a lease: a made single request's pick,
 //! which says so beside its decision
 //! ([`Beside::Kept`](super::with_shadow::Beside::Kept)), and a pair's,
-//! whose judge keeps the word ([`pair_keeping`]). Every other request of
-//! the document is placed and
+//! whose judge keeps the word ([`pair_keeping`]). An encode request is
+//! charged by that step at the entry that leases its pair
+//! ([`super::encode`]), and that lease keeps the word as a pair's own
+//! does. Every other request of the document is placed and
 //! leased as under no limit of tokens. Its binding names no admission, or
 //! one whose limits count no token: where one pick or one draw decides
 //! that place, the placing call charges by the step of any document
@@ -67,7 +69,9 @@
 //! behind the word that an admission is on. A pair tests the byte at two
 //! places: atop the admission's arm of the entry that leases it, ahead of
 //! the judge's call ([`pair`]), and where the decode call of a pair behind
-//! a lease told apart issues its side. So a document that states no limit
+//! a lease told apart issues its side. An encode request tests it once,
+//! atop the admission's arm of the entry that leases its pair. So a
+//! document that states no limit
 //! of tokens runs the functions it ran, and that one test at each of
 //! those places. A request of a document that turns no admission on
 //! reaches none of them.
@@ -607,7 +611,8 @@ pub(super) fn pair_keeping(
 ///
 /// It keeps no word of the charge. Under a document that states a limit
 /// of tokens the step that keeps the word charges a made single request
-/// of a host's own call and a pair that its entry leases
+/// of a host's own call, a pair that its entry leases and an encode
+/// request at the entry that leases its pair
 /// ([`charge_keeping`]). This step charges every other request there: one
 /// of a place that a pick or a draw decides ahead of a making, whose
 /// admission counts no token, and one at an entry that issues no lease.
@@ -667,7 +672,8 @@ pub(super) fn charge(
 /// word is none where no limit of tokens took the request's part.
 ///
 /// It is asked at each ask of a request, a single's and a pair's first
-/// decision, where [`charge`] is asked at the first alone.
+/// decision and an encode request's at the entry that leases its pair,
+/// where [`charge`] is asked at the first alone.
 ///
 /// **The word made again.** A retry, a decision that a placing call makes
 /// again and a ticket's turn charge nothing, as ever. Each was charged at
@@ -1022,6 +1028,40 @@ pub(super) fn leased<'m, const N: usize>(
     if let Some(refused) = refused {
         return hold::Step::Answer(refused);
     }
+    stepped::<N>(own, facts, load_limits, late, asker, now)
+}
+
+/// [`leased`] for a request that the limits charged ahead of this ask, by
+/// the step that keeps the word of a charge ([`charge_keeping`]): an encode
+/// request at the entry that leases its pair, under a document that states
+/// a limit of tokens ([`super::encode`]). The request is judged ([`judge`])
+/// and takes its step as there, and no limit is asked again: it is charged
+/// once. That entry is a host's own, and hands no asker's word.
+#[inline(always)]
+pub(super) fn leased_charged<'m, const N: usize>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&'m PoolMembers; N],
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> hold::Step<'m> {
+    let load_limits = judge(own, facts, pools, loads, now);
+    stepped::<N>(own, facts, load_limits, late, None, now)
+}
+
+/// The step of a request of `N` lists behind its judge, whose answer is
+/// `load_limits` ([`leased`], [`leased_charged`]): one body for both, in
+/// line at each.
+#[inline(always)]
+fn stepped<'m, const N: usize>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    load_limits: Option<&'m Arc<LoadLimits>>,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+) -> hold::Step<'m> {
     // The judge's answer is the load limits of an admission that keeps a
     // booking: a request of an `epd` binding then takes the pair's step.
     let epd = || own.document.spec.engine().binds_epd(facts);

@@ -20,6 +20,8 @@ mod rows;
 mod ruled;
 mod sessions;
 mod trace_rows;
+#[path = "encode/admission/trued.rs"]
+mod trued;
 #[path = "encode/rule/turns.rs"]
 mod turns;
 

@@ -63,6 +63,8 @@ use crate::engine::{
     demands::{Demands, UnmetDemand},
     explain::shadow::Shadowed,
     framework::{
+        admission::{DECODES, FIRST},
+        limits::Charged,
         written, EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools, Scratch,
         UNWRITTEN_ROOM,
     },
@@ -1489,6 +1491,32 @@ enum Entry {
     /// booking. So does the ask of [`Self::Unleased`] where that entry is
     /// handed an asker's word.
     Leased,
+    /// [`Self::Leased`] under a document that states a limit of tokens: the
+    /// limits charged the request ahead of its ask, by the step that keeps
+    /// the word of its charge ([`charged_keeping`]). The ask judges it and
+    /// keeps a booking, and asks no limit.
+    Settling,
+}
+
+/// Whether the decision of an entry declines the request ahead of its
+/// pass: for its wires ([`on_its_wires`]) or for the later decode
+/// ([`held_from_a_later_decode`]). `sides` are the engine's values of its
+/// pair's two lists. Such a request is its host's to place, and its
+/// admission is asked nothing of it: one function is that test for the ask
+/// ([`asked_of_its_admission`]) and for the limits' step that stands ahead
+/// of it ([`charged_keeping`]).
+#[inline(always)]
+fn declined_ahead(
+    own: Loaded<'_, '_>,
+    lists: &EncodeLists<'_>,
+    sides: (&PoolMembers, &PoolMembers),
+    request: &Request<'_>,
+    items: &EncodeItems<'_>,
+) -> bool {
+    let cx = &request.constraints;
+    let stated = !cx.wire_modes.is_empty();
+    let off_wires = stated && !on_its_wires(own, lists, sides, items, cx).0;
+    off_wires || held_from_a_later_decode(request, items)
 }
 
 /// What an encode request is asked of its admission ahead of its decision,
@@ -1545,7 +1573,10 @@ enum Entry {
 /// The limits come first
 /// ([`admitted::charge`](super::admitted::charge)). The answer is the shed
 /// of a request that a limit in `enforce` refuses, and its judge is not
-/// asked.
+/// asked. Under a document that states a limit of tokens, the entry that
+/// issues a lease asks the limits ahead of this ask, by the step that
+/// keeps the word of the charge ([`charged_keeping`]), and this ask asks
+/// none ([`Entry::Settling`]).
 ///
 /// Then the judge ([`admitted::judge`](super::admitted::judge)). Under
 /// `count-only` at the whole `share` the request is judged and counted, and
@@ -1634,14 +1665,10 @@ fn asked_of_its_admission<'m>(
         return Step::Go;
     }
     let (prefill, decode) = lists.asked(own);
-    if by != Entry::Lists {
-        let stated = !cx.wire_modes.is_empty();
-        let off_wires = stated && !on_its_wires(own, lists, (prefill, decode), items, cx).0;
-        if off_wires || held_from_a_later_decode(request, items) {
-            return Step::Go;
-        }
+    if by != Entry::Lists && declined_ahead(own, lists, (prefill, decode), request, items) {
+        return Step::Go;
     }
-    let (pair, entry) = ([prefill, decode], (late, asker, by == Entry::Leased));
+    let (pair, entry) = ([prefill, decode], (late, asker, by));
     // The encoders' road, where the load limits of the request's own model may
     // read their pool: its prefills' list says so, in one byte. A request
     // whose load limits read no such pool has no list of theirs asked, whatever
@@ -1681,7 +1708,7 @@ fn asked_with_encoders<'m>(
     entry: (
         Option<&super::made::Made<'_, '_>>,
         Option<&super::hold::Asker>,
-        bool,
+        Entry,
     ),
     now: Instant,
 ) -> Step<'m> {
@@ -1705,25 +1732,33 @@ fn asked_with_encoders<'m>(
 /// lease: it asks out of line ([`asked_beside`]). Any other entry asks in
 /// the one body of a pair's ask at an entry that issues none
 /// ([`admitted::unleased`](super::admitted::unleased)).
+///
+/// The entry that issues a lease under a document that states a limit of
+/// tokens charged its request ahead of this ask ([`Entry::Settling`]): the
+/// request is judged and takes its step, and no limit is asked again
+/// ([`admitted::leased_charged`](super::admitted::leased_charged)).
 #[inline(always)]
 fn asked_over<'m, const N: usize>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
     pools: &[&'m PoolMembers; N],
-    (late, asker, leased): (
+    (late, asker, by): (
         Option<&super::made::Made<'_, '_>>,
         Option<&super::hold::Asker>,
-        bool,
+        Entry,
     ),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Step<'m> {
-    if leased {
+    if by == Entry::Leased {
         debug_assert!(
             asker.is_none(),
             "the entry that issues a lease hands no asker's word"
         );
         return super::admitted::leased(own, facts, pools, late, None, loads, now);
+    }
+    if by == Entry::Settling {
+        return super::admitted::leased_charged(own, facts, pools, late, loads, now);
     }
     if asker.is_some() {
         return asked_beside(own, facts, pools, (late, asker), loads, now);
@@ -1757,6 +1792,67 @@ fn asked_beside<'m, const N: usize>(
     now: Instant,
 ) -> Step<'m> {
     super::admitted::leased(own, facts, pools, late, asker, loads, now)
+}
+
+/// The limits' step of an encode request at the entry that issues a lease
+/// ([`decided`]), under a document that states a limit of tokens: the
+/// request is charged by the step that keeps the word of its charge
+/// ([`admitted::charge_keeping`](super::admitted::charge_keeping)), and the
+/// word is the answer. A word that names a limit is kept under the pair's
+/// lease, behind the issue ([`decided_settling`]): the end of the pair's
+/// decode states the request's tokens, and trues the limits up by it. A
+/// word of none leaves the request to the roads of any other document: no
+/// limit of tokens charged it.
+///
+/// The step is asked at each ask of the request, where its admission is
+/// asked at the call's first alone ([`asked_of_its_admission`]): a decision
+/// that a placing call makes again takes the word made again. The two
+/// requests that ask is asked nothing of are charged nothing here either,
+/// at each ask: one that these lists leave to its pair
+/// ([`left_to_its_pair`]), and one that the decision declines ahead of its
+/// pass ([`declined_ahead`]).
+///
+/// A limit of tokens charges the size the placing call states
+/// ([`body_tokens`](super::made::body_tokens)), on the pools that a ticket
+/// of the request bears: its prefills' and its decodes', with an item as
+/// with none.
+///
+/// Out of line and cold: a document that states no limit of tokens calls
+/// it nowhere.
+///
+/// # Errors
+///
+/// The shed of a request that a limit in `enforce` refuses: its judge is
+/// not asked, and its entry answers the shed in the place of its decision.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the request's decision, and a boxed one would allocate at each refused request"
+)]
+fn charged_keeping(
+    own: Loaded<'_, '_>,
+    lists: &EncodeLists<'_>,
+    request: &Request<'_>,
+    items: &EncodeItems<'_>,
+    late: Option<&super::made::Made<'_, '_>>,
+    now: Instant,
+) -> Result<Charged, Decision> {
+    if left_to_its_pair(&request.constraints)
+        || declined_ahead(own, lists, lists.asked(own), request, items)
+    {
+        return Ok(Charged::NONE);
+    }
+    let stated = super::made::body_tokens(late);
+    super::admitted::charge_keeping(
+        own,
+        &request.facts,
+        stated,
+        FIRST | DECODES,
+        late,
+        None,
+        now,
+    )
 }
 
 /// [`Loaded::decide_encode_without_lease`] for an encode request whose
@@ -1889,6 +1985,94 @@ fn decided_booked<'p>(
     booking.keep_pair(own, later, answer);
 }
 
+/// [`decided`] for an encode request that a limit of tokens charged: the
+/// decision, its shadows' words and its issue as [`decided`] has them, and
+/// then what the limits charged the request, `word`, is kept under its
+/// pair's lease, as a pair's is
+/// ([`keep_pair_charged`](super::hold::keep_pair_charged)).
+///
+/// The request was charged ahead of this road, by the step that keeps the
+/// word ([`charged_keeping`]). Its admission is asked the rest here: the
+/// judge and the hold's step, and no limit again ([`Entry::Settling`]). A
+/// request that takes a ticket or is refused there was charged, and keeps
+/// its charge. The word is kept with the request's booking, under one
+/// lock, or alone where it booked none. The end of the pair's decode takes
+/// it there, and trues the limits up.
+///
+/// Out of line and cold: a request that no limit of tokens charged runs
+/// none of it. It decides by a copy of the decision of its own and takes
+/// its inputs in four values, as [`decided_booked`] does and for its
+/// reasons.
+#[cold]
+#[inline(never)]
+fn decided_settling<'p>(
+    (own, lists, loads, now): (
+        Loaded<'_, '_>,
+        &EncodeLists<'_>,
+        Option<&Arc<LoadSnapshot>>,
+        Instant,
+    ),
+    (request, items, placed, lends): (
+        &mut Request<'_>,
+        EncodeItems<'_>,
+        &mut EncodePlaced,
+        Lends<'_>,
+    ),
+    (token_key, sends_to, sends_to_encoder, counted): (
+        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl Fn(&Target) -> bool,
+        impl Fn(u32) -> bool,
+        impl FnOnce() -> SessionCountedUnder,
+    ),
+    (late, word, answer): (
+        Option<&super::made::Made<'_, '_>>,
+        Charged,
+        &mut DecideOutcome,
+    ),
+) {
+    // The ask reads a copy, as at [`decided`].
+    let copy = items;
+    let asked = (&copy, Entry::Settling);
+    let booking = match asked_of_its_admission(own, lists, request, asked, loads, late, None, now) {
+        Step::Go => None,
+        Step::Answer(refused) => {
+            // Answered as a pair is: no lease, and no encoder.
+            placed.clear();
+            answer.decision = refused;
+            issued(own, request, answer, None, now, false);
+            return;
+        }
+        Step::Booked(booked) => Some(booked),
+    };
+    let shadowed = own.document.any_shadow;
+    let mut said: SidesSaid = [None; 2];
+    let room = shadowed.then_some((&mut said, lends));
+    // The closure is this road's own, as at [`decided_booked`].
+    let counted = move || counted();
+    decide(
+        own,
+        lists,
+        request,
+        items,
+        loads,
+        placed,
+        now,
+        token_key,
+        sends_to,
+        sends_to_encoder,
+        counted,
+        room,
+        &mut answer.decision,
+    );
+    if shadowed {
+        count_sides(own, &said, false);
+    }
+    // An encode request's pair always takes its lease.
+    issued(own, request, answer, None, now, true);
+    let later = request.constraints.decode_later;
+    super::hold::keep_pair_charged(own, booking, later, answer, word);
+}
+
 /// One decision of an encode request by `own`, the engine of a gateway's
 /// own process, over the `lists` its host handed, as the host takes it: the
 /// decision ([`decide`]) with the lease a pick issued. A pick issues its
@@ -1918,6 +2102,13 @@ fn decided_booked<'p>(
 /// counted. A request whose step booked its part is decided out of line,
 /// with its booking ([`decided_booked`]).
 ///
+/// Under a document that states a limit of tokens the limits are asked
+/// first, by the step that keeps the word of the request's charge
+/// ([`charged_keeping`]), behind one test of that word inside the
+/// admission's arm. A request that such a limit charged is decided out of
+/// line too, with the word ([`decided_settling`]): its pair's lease keeps
+/// it, and the end of the pair's decode trues the limits up.
+///
 /// The answer is written into `answer`, the room its caller lends, around
 /// the room of its decision, as a pair's is ([`super::pair::decided`]).
 #[expect(
@@ -1944,8 +2135,31 @@ pub(super) fn decided<'p>(
         // The ask reads a copy: the decision's own items are lent to no
         // call, and stay where the pass keeps them.
         let copy = items;
-        let asked = (&copy, Entry::Leased);
-        match asked_of_its_admission(own, lists, request, asked, loads, late, None, now) {
+        // Under a document that states a limit of tokens the limits are
+        // asked first, by the step that keeps the word of the request's
+        // charge. A request that such a limit charged is decided out of
+        // line, by the road that keeps the word behind its pair's issue. A
+        // request that none charged goes on as under any other document,
+        // and its ask asks no limit again.
+        let step = if own.document.settles {
+            match charged_keeping(own, lists, request, &copy, late, now) {
+                Ok(word) if word.any() => {
+                    let calls = (token_key, sends_to, sends_to_encoder, counted);
+                    let (by, of) = ((own, lists, loads, now), (request, items, placed, lends));
+                    decided_settling(by, of, calls, (late, word, answer));
+                    return;
+                }
+                Ok(_) => {
+                    let asked = (&copy, Entry::Settling);
+                    asked_of_its_admission(own, lists, request, asked, loads, late, None, now)
+                }
+                Err(refused) => Step::Answer(refused),
+            }
+        } else {
+            let asked = (&copy, Entry::Leased);
+            asked_of_its_admission(own, lists, request, asked, loads, late, None, now)
+        };
+        match step {
             Step::Go => {}
             Step::Answer(refused) => {
                 // Answered as a pair is: no lease, and no encoder.
