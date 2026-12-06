@@ -15,7 +15,7 @@ use std::{
 use bytes::Bytes;
 use symphonia::{
     core::{
-        codecs::audio::AudioDecoderOptions,
+        codecs::audio::{AudioCodecParameters, AudioDecoderOptions},
         errors::Error as SymphoniaError,
         formats::{probe::Hint, FormatOptions, TrackType},
         io::MediaSourceStream,
@@ -145,6 +145,7 @@ fn decode_audio_mono_f32_symphonia_with_limits(
     }
 
     // The clip's own buffer is the media source; nothing is copied before the first packet.
+    let clip_bytes = bytes.len();
     let cursor = Cursor::new(bytes);
     let media_source = MediaSourceStream::new(Box::new(cursor), Default::default());
     let mut format = get_probe()
@@ -175,11 +176,22 @@ fn decode_audio_mono_f32_symphonia_with_limits(
     if let Some(rate) = sample_rate {
         ensure_sample_rate_within_bounds(rate)?;
     }
+    let reserved_samples = stated_samples_bound(
+        track.num_frames,
+        audio_params,
+        clip_bytes,
+        max_decoded_bytes,
+    );
     let mut decoder = get_codecs()
         .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
         .map_err(|e| TransformError::ShapeError(format!("Symphonia decoder failed: {e}")))?;
 
     let mut mono = Vec::new();
+    mono.try_reserve_exact(reserved_samples).map_err(|error| {
+        TransformError::ShapeError(format!(
+            "failed to reserve {reserved_samples} decoded audio samples: {error}"
+        ))
+    })?;
     let mut interleaved = Vec::new();
     loop {
         ensure_symphonia_deadline(started, timeout)?;
@@ -313,6 +325,34 @@ async fn decode_audio_with_ffmpeg(bytes: Bytes) -> Result<DecodedAudio, MediaCon
         .map(|bytes| f32::from_le_bytes(*bytes))
         .collect();
     finish_decoded_audio(samples, sample_rate).map_err(audio_decode)
+}
+
+/// The mono samples reserved before the first packet: the frame count the track
+/// states, held to what `clip_bytes` carry at the coded width and to
+/// `max_decoded_bytes`. A track that states no coded width or no channel count
+/// (a compressed codec) reserves none and grows as it decodes.
+fn stated_samples_bound(
+    stated_frames: Option<u64>,
+    params: &AudioCodecParameters,
+    clip_bytes: usize,
+    max_decoded_bytes: usize,
+) -> usize {
+    let (Some(frames), Some(bits), Some(channels)) = (
+        stated_frames,
+        params.bits_per_coded_sample,
+        params.channels.as_ref(),
+    ) else {
+        return 0;
+    };
+    let bits_per_frame = u64::from(bits).saturating_mul(channels.count() as u64);
+    if bits_per_frame == 0 {
+        return 0;
+    }
+    let carried = (clip_bytes as u64).saturating_mul(8) / bits_per_frame;
+    let bounded = frames
+        .min(carried)
+        .min((max_decoded_bytes / size_of::<f32>()) as u64);
+    usize::try_from(bounded).unwrap_or(0)
 }
 
 fn ensure_symphonia_deadline(started: Instant, timeout: Duration) -> Result<(), TransformError> {
@@ -757,6 +797,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_stated_frame_count_is_reserved_once() {
+        let wav = wav_i16_mono(16_000, &[1_000; 3_000]);
+        let decoded = decode_audio_mono_f32_symphonia(Bytes::from(wav)).unwrap();
+        assert_eq!(decoded.samples.len(), 3_000);
+        assert_eq!(decoded.samples.capacity(), 3_000);
+    }
+
+    #[test]
+    fn a_stated_frame_count_is_held_to_the_clip_bytes_and_the_decoded_bound() {
+        use symphonia::core::audio::Channels;
+
+        let mut pcm = AudioCodecParameters::new();
+        pcm.with_bits_per_coded_sample(16)
+            .with_channels(Channels::Discrete(2));
+        // 4,000 bytes of 16-bit stereo carry 1,000 frames.
+        assert_eq!(
+            stated_samples_bound(Some(1_000_000), &pcm, 4_000, usize::MAX),
+            1_000
+        );
+        assert_eq!(
+            stated_samples_bound(Some(600), &pcm, 4_000, usize::MAX),
+            600
+        );
+        assert_eq!(
+            stated_samples_bound(Some(1_000), &pcm, 4_000, 400 * size_of::<f32>()),
+            400
+        );
+        assert_eq!(stated_samples_bound(None, &pcm, 4_000, usize::MAX), 0);
+
+        let mut compressed = AudioCodecParameters::new();
+        compressed.with_channels(Channels::Discrete(2));
+        assert_eq!(
+            stated_samples_bound(Some(1_000), &compressed, 4_000, usize::MAX),
+            0
+        );
     }
 
     #[test]
