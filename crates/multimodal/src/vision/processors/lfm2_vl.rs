@@ -576,9 +576,101 @@ mod tests {
 
     #[test]
     fn a_config_the_processor_cannot_serve_is_refused() {
-        let config: PreProcessorConfig =
-            serde_json::from_value(serde_json::json!({"min_tiles": 4, "max_tiles": 2})).unwrap();
-        assert!(Lfm2VlProcessor::from_config(&config).is_err());
+        for config in [
+            serde_json::json!({"min_tiles": 4, "max_tiles": 2}),
+            serde_json::json!({"min_tiles": 0}),
+            serde_json::json!({"max_image_tokens": 0}),
+            serde_json::json!({"tile_size": 500}),
+        ] {
+            let read: PreProcessorConfig = serde_json::from_value(config.clone()).unwrap();
+            assert!(Lfm2VlProcessor::from_config(&read).is_err(), "{config}");
+        }
+    }
+
+    fn configured(config: serde_json::Value) -> Lfm2VlProcessor {
+        Lfm2VlProcessor::from_config(&serde_json::from_value(config).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn each_channel_is_normalized_by_the_mean_and_std_the_config_gives_it() {
+        let processor = configured(serde_json::json!({
+            "image_mean": [0.0, 0.5, 1.0],
+            "image_std": [1.0, 0.5, 0.25]
+        }));
+        let image = RgbImage::from_pixel(512, 512, Rgb([255, 0, 255]));
+        let out = processor
+            .preprocess(&[&DynamicImage::ImageRgb8(image)])
+            .unwrap();
+        let first: Vec<f32> = out.encoder_input.as_f32().iter().take(3).copied().collect();
+        // (1 - 0) / 1, (0 - 0.5) / 0.5 and (1 - 1) / 0.25.
+        assert_eq!(first, [1.0, -1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_large_image_stays_whole_where_the_config_turns_splitting_off() {
+        let processor = configured(serde_json::json!({"do_image_splitting": false}));
+        assert_eq!(
+            processor.layout(1000, 1600),
+            ImageLayout {
+                grid: None,
+                resized: (384, 640),
+                thumbnail: false
+            }
+        );
+        assert_eq!(processor.calculate_num_tokens(1600, 1000).unwrap(), 12 * 20);
+    }
+
+    #[test]
+    fn a_split_image_takes_no_thumbnail_where_the_config_turns_it_off() {
+        let processor = configured(serde_json::json!({"use_thumbnail": false}));
+        let layout = processor.layout(1000, 1600);
+        assert_eq!(layout.grid, Some((3, 2)));
+        assert!(!layout.thumbnail);
+        assert_eq!(processor.calculate_num_tokens(1600, 1000).unwrap(), 6 * 256);
+    }
+
+    #[test]
+    fn an_image_past_the_token_bound_but_within_its_tolerance_is_not_split() {
+        // 640 x 480 is 300 tokens of pixels: past the bound of 256, within twice it.
+        assert_eq!(processor().layout(480, 640).grid, None);
+        let strict = configured(serde_json::json!({"max_pixels_tolerance": 1.0}));
+        assert_eq!(strict.layout(480, 640).grid, Some((3, 2)));
+    }
+
+    #[test]
+    fn a_square_image_takes_three_by_three_once_it_covers_half_of_the_nine_tiles() {
+        // Two by two and three by three match a square alike: the later is taken
+        // where the image covers more than half of its area.
+        let processor = processor();
+        assert_eq!(processor.layout(1000, 1000).grid, Some((2, 2)));
+        assert_eq!(processor.layout(1100, 1100).grid, Some((3, 3)));
+    }
+
+    #[test]
+    fn an_image_closest_to_one_tile_is_resized_to_one_full_tile_with_no_thumbnail() {
+        let processor = configured(serde_json::json!({"min_tiles": 1, "max_tiles": 2}));
+        assert_eq!(
+            processor.layout(800, 960),
+            ImageLayout {
+                grid: Some((1, 1)),
+                resized: (448, 544),
+                thumbnail: false
+            }
+        );
+        let image = DynamicImage::ImageRgb8(RgbImage::new(960, 800));
+        let out = processor.preprocess(&[&image]).unwrap();
+        assert_eq!(ints(&out, NUM_PATCHES), (&[1][..], &[1][..]));
+        assert_eq!(ints(&out, SPATIAL_SHAPES), (&[32, 32][..], &[1, 2][..]));
+        assert_eq!(out.feature_token_counts, [256]);
+        assert_eq!(processor.calculate_num_tokens(960, 800).unwrap(), 256);
+    }
+
+    #[test]
+    fn an_empty_batch_is_refused() {
+        assert!(matches!(
+            processor().preprocess(&[]),
+            Err(TransformError::EmptyBatch)
+        ));
     }
 
     #[test]
