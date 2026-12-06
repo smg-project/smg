@@ -479,22 +479,7 @@ Proposed, with the estimate: the hint counts the amounts that were tested, and a
 
 ## Beside the gateway's own limiter
 
-**The gateway's tenant rate limiter stays, unchanged, with `--grand-central` off and on.**
-A request meets the two in this order:
-
-1. The gateway's request queue, or its priority scheduler.
-
-2. The gateway's own limiter, in the request's route.
-   It charges the request there.
-
-3. The engine's decision: the spec's limits, then the hold, then the profile.
-
-- **A request that passes both is charged in both**, each against its own budget.
-  They are two budgets, by design.
-
-- **A request that the spec refuses keeps its charge in the gateway's limiter**, as a request that the hold refuses does.
-
-- **A request that the gateway's limiter refuses never reaches the engine.**
+[Rate limit tenants](rate-limit-tenants.md#with-the-gateways-own-limiter) says in what order a request meets the two limiters and what each refusal keeps: the rows below are the design's own.
 
 - **The gateway's limiter counts no kind.**
   It keeps its two amounts, its estimate and its settlement as they are.
@@ -502,10 +487,7 @@ A request meets the two in this order:
 | | The gateway's limiter | A limit in a spec |
 |---|---|---|
 | Where it counts | In each gateway's memory. N gateways give a tenant about N times its limit. | In the host's engine. Under a controller, once for every gateway, for each request that it is asked. |
-| Its keys | A tenant, and one model rule of that tenant. | A tenant or an admission, over the bindings that name it. |
 | A request's tokens | On HTTP a pre-tokenized input's ids, else 1.3 tokens a word; on gRPC the exact count. Trued up to input and output, but never for a streamed HTTP answer. | The body's own size, by that same estimate where a gateway states it. The output's tokens come with the lease's end. |
-| Its numbers | A file of its own: a default, and a limit for each tenant it names. | The policy spec. |
-| Its answer | 429, `tenant_rate_limit_exceeded`. | 429, `policy_rate_limit_exceeded`. |
 
 ## In a host's own process, and under a controller
 
@@ -631,10 +613,8 @@ An HTTP stream whose client leaves states nothing, so an output budget charges n
 
 ## Count-only, and what an operator sees
 
-`mode: count-only` is a limit's default.
-The engine judges each request as under `enforce` and counts what it would refuse.
-That limit does not stop such a request, and takes nothing for it, as a refusal takes nothing.
-The request still charges every other limit that has room, so a limit under trial loosens no enforced one.
+[The metrics page](metrics.md#admissions) says what each series and label counts, and [Rate limit tenants](rate-limit-tenants.md#try-a-limit-first-in-count-only) says how an operator tries a limit.
+The table stays for the decisions that cite it, and the rows under it are the design's own.
 
 | Series | What it shows |
 |---|---|
@@ -656,15 +636,8 @@ The request still charges every other limit that has room, so a limit under tria
 - **The label is empty under every other result**: those rows are written without it.
   A query that reads `refused` or `would-refuse` with no sum sees a row for each amount.
 
-- `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` counts a charged request's tokens at its end, for a limit that states a kind.
-  `kind` is `uncached`, `cached` or `output`, and an end that states no count adds nothing.
-
-- **A limit that states no kind shows no row of that series**, and its end pays nothing for it.
-  A controller shows the series on its own metrics page, beside its two.
-
 - No log line comes at a request.
   One WARN comes for each of the two causes, where a limit first passes a request uncounted by it, and `would-refuse` shows what `enforce` would do.
-  A controller shows the two series on its own metrics page.
 
 ## What can go wrong
 

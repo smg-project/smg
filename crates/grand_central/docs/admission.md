@@ -1173,8 +1173,7 @@ A flag passes three steps, each in a release of its own:
 
 ## Count-only
 
-`mode: count-only` is the default of an admission that is on.
-The engine judges each request of a held band as under `enforce`, counts what it would have done, and places the request at once.
+[Hold low-priority requests](hold-low-priority-requests.md#try-it-in-count-only-first) says what `mode: count-only` counts and what skews the counts: the rows below are the design's own.
 
 - No ticket is issued and no request waits.
   So it runs in any host that states bands, one that cannot hold a request among them.
@@ -1192,12 +1191,6 @@ The engine judges each request of a held band as under `enforce`, counts what it
 - A controller judges at the whole `share`, whatever the spec states.
   So no request books its part there under `count-only`, and `would-hold` reads low under a burst.
 
-- No ticket waits under `count-only`, so a request that fits counts `passed`.
-  Under `enforce` it would take a ticket behind one that waits for its model.
-
-- The series of the next section read the same load limits.
-  An operator sets the load limits on live traffic, then writes `mode: enforce`.
-
 - The count overstates a hold.
   Work that `enforce` would have held stays in the pool here, and keeps the load limits crossed for longer.
   At a pool with no worker it says `passed`, as `enforce` does: every request there is shed with no endpoint.
@@ -1206,25 +1199,9 @@ The engine judges each request of a held band as under `enforce`, counts what it
 
 ## Where a rate limit fits
 
-**A note of fit, not a design.**
 A rate limit in a spec has [a page of its own](rate-limit.md).
-This page says where it stands beside the hold.
-
-- **The list `rate_limits` stands beside `load_limits`.**
-  A load limit guards a pool's room, and a rate limit is a budget.
-  The validator holds a limit's shape.
-  The engine counts one under `count-only`, and under `enforce` it refuses a request over the budget.
-
-- **Bindings that share one budget name one admission.**
-  Two admissions are two budgets.
-  One name is one hold, and its bindings agree as [The spec](#the-spec) says.
-
-- **One admission among a model's bindings of one plan is the rule of an order.**
-  An admission with no load limit keeps no order, so two that only limit may stand over one model.
-
-- **The gateway's own rate limiter stays.**
-  A limit in a spec comes beside it.
-  [The SMG gateway](#the-smg-gateway) says how that limiter meets the hold today.
+[Room and budget](rate-limit.md#room-and-budget) sets it beside a load limit, and [The spec](rate-limit.md#the-spec) says how one admission states both lists and when two admissions may limit one model.
+The gateway's own rate limiter stays: [The SMG gateway](#the-smg-gateway) says how it meets the hold today.
 
 ## What an operator sees
 
