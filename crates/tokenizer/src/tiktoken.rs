@@ -1720,6 +1720,10 @@ impl TiktokenTokenizer {
 }
 
 impl Decoder for TiktokenTokenizer {
+    fn skips_special_token(&self, id: TokenIdType) -> bool {
+        self.skip_token_ids.contains(&id)
+    }
+
     /// A vocabulary with the per-id table decodes through it, as its streams
     /// do: whole tokens appended as text, the other bytes converted per run,
     /// specials dropped by the table's per-id marks when asked, in place of

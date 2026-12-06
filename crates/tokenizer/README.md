@@ -265,14 +265,18 @@ to run the same token-ID comparison with that checkpoint.
 
 ## Streaming and Stateful Helpers
 ### `DecodeStream` (`stream.rs`)
-- Maintains a sliding window (`prefix_offset`, `read_offset`) over accumulated token IDs.
-- Each `step` decodes the known prefix and the new slice; when the new slice produces additional
-  UTF-8 text (and does not end in the replacement character `�`), it returns the incremental chunk
-  and updates offsets. Otherwise it returns `None` and waits for more tokens.
+- Steps a `Sequence` that starts behind the last five prompt IDs, and keeps every ID for
+  `tokens()`. The decode of those IDs counts as text already sent: the first token returns what
+  the decode gains behind it, with the leading space it has behind the prompt.
+- Each `step` returns the text its token completes, or `None` while the stream holds the token
+  back (an incomplete UTF-8 character, a special token it skips, a replacement character behind
+  a prompt that ends in one, until other text follows). A step reads a window of the last IDs
+  alone, so a run of special tokens the stream skips, or of bytes that never complete a
+  character, costs each token its own step.
 - `step_batch` and `flush` offer convenience for batching and draining remaining text.
 
 ### `Sequence` (`sequence.rs`)
-- Holds per-request decoding state: accumulated IDs plus offsets mirroring `DecodeStream`.
+- Holds per-request decoding state: the window of IDs not yet settled and the text emitted from it.
 - `append_text` encodes extra prompt text; `append_token` decodes incremental output while
   respecting UTF-8 boundaries and replacing stray `�` characters.
 - Designed for integration with router sequence management where decoded text must be replayed.

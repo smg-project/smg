@@ -256,6 +256,14 @@ impl TokenTextTable {
         }
     }
 
+    /// Whether the vocabulary has a token for `id`.
+    pub(crate) fn holds(&self, id: TokenIdType) -> bool {
+        usize::try_from(id)
+            .ok()
+            .and_then(|index| self.token.get(index))
+            .is_some_and(|token| !matches!(token, Token::Absent))
+    }
+
     /// Whether the text [`Self::render`] gives ends in a replacement
     /// character whenever `id` is the last of the ids: a kept token whose
     /// text ends in one as the first token decoded and as a later one.
