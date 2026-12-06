@@ -1557,9 +1557,14 @@ mod tests {
 
     /// Three distinct 45x37 frames of one clip.
     fn distinct_frames() -> Vec<Vec<u8>> {
+        distinct_frames_of(45, 37)
+    }
+
+    /// Three distinct frames of one clip, each `width` x `height`.
+    fn distinct_frames_of(width: u32, height: u32) -> Vec<Vec<u8>> {
         (0..3_u32)
             .map(|f| {
-                (0..45 * 37 * 3_u32)
+                (0..width * height * 3)
                     .map(|i| ((i + f * 7_919).wrapping_mul(2_654_435_761) >> 24) as u8)
                     .collect()
             })
@@ -1567,11 +1572,15 @@ mod tests {
     }
 
     fn frame_refs(frames: &[Vec<u8>]) -> Vec<RgbFrameRef<'_>> {
+        frame_refs_of(frames, 45, 37)
+    }
+
+    fn frame_refs_of(frames: &[Vec<u8>], width: u32, height: u32) -> Vec<RgbFrameRef<'_>> {
         frames
             .iter()
             .map(|data| RgbFrameRef {
-                width: 45,
-                height: 37,
+                width,
+                height,
                 data,
             })
             .collect()
@@ -1631,17 +1640,37 @@ mod tests {
     #[test]
     fn a_reference_clip_frame_reads_as_the_frame_sent_alone() {
         let frames = distinct_frames();
-        let refs = frame_refs(&frames);
+        each_frame_reads_as_sent_alone(&processor("omni"), &frame_refs(&frames));
+    }
+
+    /// Reference: the frames of a clip that already stand at their planned
+    /// size skip the resize, and each still reads as that frame sent alone.
+    #[test]
+    fn a_reference_clip_at_its_planned_size_reads_each_frame_alone() {
+        let omni = processor("omni");
+        let (out_h, out_w) = omni.plan_video_size(45, 37);
+        let (width, height) = (u32::try_from(out_w).unwrap(), u32::try_from(out_h).unwrap());
+        assert_eq!(
+            omni.plan_video_size(width, height),
+            (out_h, out_w),
+            "a planned size plans to itself"
+        );
+        let frames = distinct_frames_of(width, height);
+        each_frame_reads_as_sent_alone(&omni, &frame_refs_of(&frames, width, height));
+    }
+
+    /// Each frame of `refs` sent as one clip reads, bit for bit, as that frame
+    /// sent alone.
+    fn each_frame_reads_as_sent_alone(omni: &NemotronOmniProcessor, refs: &[RgbFrameRef<'_>]) {
         let clip = VideoClipOptions::sampled_at(30.0);
         let sampling = VideoSamplingInfo {
             source_fps: 30.0,
-            frame_indices: vec![0, 1, 2],
+            frame_indices: (0..refs.len()).collect(),
         };
         let one = VideoSamplingInfo {
             source_fps: 30.0,
             frame_indices: vec![0],
         };
-        let omni = processor("omni");
         let bits = |out: PreprocessedEncoderInputs| -> Vec<u32> {
             out.encoder_input
                 .as_f32()
@@ -1650,7 +1679,7 @@ mod tests {
                 .collect()
         };
         let all = bits(
-            omni.preprocess_video_rgb_sampled(&refs, &clip, Some(&sampling))
+            omni.preprocess_video_rgb_sampled(refs, &clip, Some(&sampling))
                 .unwrap(),
         );
         let n = all.len() / refs.len();
