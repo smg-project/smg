@@ -255,16 +255,17 @@ impl Applied {
     }
 
     /// Appends the series the store's engine keeps to `out`, a scrape's
-    /// page ([`InProcess::render_series`]). They are the families of the
-    /// admissions that are on in the document in force, whichever
-    /// document this value holds.
+    /// page, less the two of the spec ([`InProcess::render_admissions`]):
+    /// a controller's recorder writes those two names, of the spec its
+    /// source keeps. They are the families of the admissions that are on
+    /// in the document in force, whichever document this value holds.
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(feature = "controller"),
         expect(dead_code, reason = "a controller's metrics page asks it")
     )]
     pub(crate) fn render_series(&self, out: &mut String) {
-        self.engine.render_series(out);
+        self.engine.render_admissions(out);
     }
 }
 

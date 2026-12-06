@@ -247,6 +247,10 @@ async fn the_scrape_shows_the_families_of_an_admission_that_is_on() {
     let spec = admitting(load_limit, r#"{ "profile": "p", "admission": "batch" }"#);
     store.apply(spec).expect("above the unbound start");
     let (_, _, scrape) = get(app, "/metrics").await;
+    // The spec's two names are the recorder's on a controller's page, of
+    // the spec its source keeps: the store's engine appends neither. No
+    // source is bound here, so the page holds neither name.
+    assert!(!scrape.contains("smg_policy_spec_"), "{scrape}");
     for row in [
         "# TYPE smg_policy_admission_requests_total counter",
         r#"smg_policy_admission_requests_total{admission="batch",band="0",result="passed"} 0"#,

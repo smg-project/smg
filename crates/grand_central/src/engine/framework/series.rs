@@ -94,6 +94,25 @@ const TENANT_CUTS: Family = Family {
     kind: "counter",
     help: "Requests whose stated priority band was cut to their tenant's highest.",
 };
+/// The generation of the policy spec an engine in its host's own process
+/// runs. No label. The number is that engine's own: under a controller it
+/// is no number of the controller's. The name is the one a controller's
+/// recorder writes of the spec its source keeps, and a scrape's own labels
+/// tell the two rows apart.
+const SPEC: Family = Family {
+    name: "smg_policy_spec_generation",
+    kind: "gauge",
+    help: "The generation of the policy spec the engine runs.",
+};
+/// The policy spec documents such an engine was handed, by `result`:
+/// `applied` where it put one in force, its start's among them, and
+/// `rejected` where one was refused and the document that stood was kept.
+/// A controller's recorder writes this name too, of its source's documents.
+const SPEC_APPLIES: Family = Family {
+    name: "smg_policy_spec_apply_total",
+    kind: "counter",
+    help: "Policy spec documents handed to the engine, by result (applied, rejected).",
+};
 
 /// The ends of a ticket, as [`TICKETS`] labels them, in the order the
 /// engine counts them by ([`admission::TicketEnd`]).
@@ -174,6 +193,21 @@ impl Engine {
         });
         text.write(out);
     }
+}
+
+/// Appends the two families of the spec an engine in its host's own
+/// process runs to `out` ([`SPEC`], [`SPEC_APPLIES`]): each with its two
+/// head lines, then the gauge's one row and the counter's two, a count of
+/// zero too. The numbers are its caller's: the engine over worker lists
+/// keeps the two counts for its life, across the documents put in force.
+pub(crate) fn render_spec(generation: u64, applied: u64, rejected: u64, out: &mut String) {
+    let Family { name, kind, help } = SPEC;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {generation}");
+    let Family { name, kind, help } = SPEC_APPLIES;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name}{{result=\"applied\"}} {applied}");
+    let _ = writeln!(out, "{name}{{result=\"rejected\"}} {rejected}");
 }
 
 /// A load limit's use over its ceiling. A load limit that counts no worker

@@ -226,6 +226,7 @@ A spec that fails changes nothing there: the gateway keeps the spec it ran, and 
 To confirm that each gateway took a new spec, call `GetPolicySpec` on the leader's control listener, with a gRPC client of your own.
 Its answer lists one row for each connected gateway that answered a spec the controller sent: the gateway's name, the generation, whether it accepted, and the error where it refused.
 A gateway that answered nothing has no row.
+Each gateway's own page shows it too: its `smg_policy_spec_apply_total{result}` rises under `applied` where it took a pushed spec, and under `rejected` where it refused one ([Watch it](watch-it.md#what-to-alert-on)).
 
 ## 6. Run more than one controller
 

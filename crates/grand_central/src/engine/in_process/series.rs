@@ -2,11 +2,52 @@
 //! of a gateway's own process to the engine's one text writer
 //! ([`Engine::render_series`](crate::engine::Engine::render_series)).
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::InProcess;
+use crate::engine::framework::render_spec;
+
+/// The documents an engine was handed, by what became of each: the two
+/// counts of `smg_policy_spec_apply_total`. The engine's own, for its
+/// life, so they go on across the documents put in force.
+#[derive(Debug)]
+pub(super) struct SpecApplies {
+    /// The documents put in force: the one the engine started under, and
+    /// each that [`InProcess::apply`] took.
+    applied: AtomicU64,
+    /// The documents refused, with the standing one kept: by
+    /// [`InProcess::apply`], and by the pass of a controller's push
+    /// ([`InProcess::spec_rejected`]).
+    rejected: AtomicU64,
+}
+
+impl SpecApplies {
+    /// The counts of an engine at its start: the document it starts under
+    /// is the first it put in force, as a controller counts the first
+    /// document of its source.
+    pub(super) fn at_start() -> Self {
+        Self {
+            applied: AtomicU64::new(1),
+            rejected: AtomicU64::new(0),
+        }
+    }
+}
 
 impl InProcess {
+    /// Counts a document the engine put in force ([`Self::apply`]).
+    pub(super) fn spec_applied(&self) {
+        self.spec_applies.applied.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a document the engine was handed and refused, with the
+    /// standing one kept: an apply the engine refuses ([`Self::apply`]),
+    /// and a push whose pass refuses it ahead of any apply
+    /// ([`apply_pushes`](crate::service::client::apply_pushes)). A document
+    /// that is the standing one again is no refusal, and counts nothing.
+    pub(crate) fn spec_rejected(&self) {
+        self.spec_applies.rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Appends the series the engine keeps to `out`, a scrape's page in
     /// the Prometheus text form. A page calls it once. The engine writes
     /// the families listed here, and no recorder of its host shows one of
@@ -132,16 +173,54 @@ impl InProcess {
     ///   the host places behind a pick it gave up counts nothing there:
     ///   its controller judged that request.
     ///
+    /// The spec's two, under every document, behind the others:
+    ///
+    /// - `smg_policy_spec_generation`, a gauge with no label: the
+    ///   generation of the document in force. The number is this engine's
+    ///   own. A host under a controller runs a pushed document under its
+    ///   engine's next number, whatever number its controller pushed it
+    ///   under, so the gauge is not the controller's number and the two
+    ///   are not compared.
+    /// - `smg_policy_spec_apply_total{result}`, a counter: the documents
+    ///   the engine was handed, a count of zero too. `result` is `applied`
+    ///   where the engine put one in force: the document it started
+    ///   under, and each that [`Self::apply`] took. It is `rejected` where
+    ///   one was refused and the standing document kept: an apply the
+    ///   engine refuses, and a controller's push that its pass refuses
+    ///   ([`apply_pushes`](crate::service::client::apply_pushes)). A push
+    ///   of the document the engine runs already counts as neither. So a
+    ///   host under a controller took a pushed document where `applied`
+    ///   rose, and refused one where `rejected` rose. The counts are the
+    ///   engine's own, for its life.
+    ///
+    ///   A controller's page shows these two names by its recorder, of
+    ///   the spec its source keeps, and none of this engine's rows.
+    ///
     /// Each family is written once, with its `# HELP` and its `# TYPE`
     /// line ahead of its rows, and a family with no row is not written.
     /// A label's value is escaped as the format asks: a backslash, a
     /// quote and a line feed. Under a document that asks for none of the
-    /// families `out` is left as it was, to the byte.
+    /// other families the spec's two are all that `out` gains.
     ///
     /// The call is a scrape's, and no request's path makes it. A read
     /// that holds a lock copies its rows out under it and writes their
     /// text behind it, so no decision waits on a page's text.
     pub fn render_series(&self, out: &mut String) {
+        self.render_admissions(out);
+        let generation = self.in_force().spec.generation();
+        let applies = &self.spec_applies;
+        let applied = applies.applied.load(Ordering::Relaxed);
+        let rejected = applies.rejected.load(Ordering::Relaxed);
+        render_spec(generation, applied, rejected, out);
+    }
+
+    /// Appends every family of [`Self::render_series`] but the spec's two
+    /// to `out`: the admissions' and the tenants' cut. It is the page of a
+    /// host whose recorder writes the spec's two names itself, as a
+    /// controller's does of the spec its source keeps: a family is one
+    /// writer's on a page. Under a document that asks for none of these
+    /// families `out` is left as it was, to the byte.
+    pub(crate) fn render_admissions(&self, out: &mut String) {
         let document = self.in_force();
         let engine = document.spec.engine();
         engine.render_tenant_cuts(self.band_cuts.load(Ordering::Relaxed), out);

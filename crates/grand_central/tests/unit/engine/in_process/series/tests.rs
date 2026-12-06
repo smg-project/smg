@@ -1,6 +1,7 @@
 //! The cases of the engine's series at the door of a gateway's own
 //! process: what `InProcess::render_series` appends to a page under a
-//! document that turns an admission on, and under one that turns none on.
+//! document that turns an admission on, and under one that turns none on,
+//! and the spec's two families behind them.
 //! The text's own cases stand with its writer
 //! (tests/unit/engine/framework/series), and the cases of what an
 //! admission counts with the admission step
@@ -108,11 +109,81 @@ fn times(text: &str, row: &str) -> usize {
     text.lines().filter(|line| *line == row).count()
 }
 
-/// Under a document that turns no admission on the page is left as it
-/// was, to the byte.
+/// The rows of the spec's two families, as a page shows an engine that
+/// runs the generation `number` and counted `applied` documents put in
+/// force and `rejected` refused.
+fn spec_rows(number: u64, applied: u64, rejected: u64) -> [String; 3] {
+    [
+        format!("smg_policy_spec_generation {number}"),
+        format!(r#"smg_policy_spec_apply_total{{result="applied"}} {applied}"#),
+        format!(r#"smg_policy_spec_apply_total{{result="rejected"}} {rejected}"#),
+    ]
+}
+
+/// Under a document that turns no admission on the page gains the spec's
+/// two families and nothing else, to the byte: the number of the document
+/// the engine started under, that document as the one it put in force,
+/// and no refusal. A stock preset states the number 1. A document that
+/// states no generation runs under 0, and the gauge reads 0 for it.
 #[test]
-fn a_page_is_left_as_it_was_with_no_admission_on() {
-    assert_eq!(appended(engine(false)), "");
+fn a_page_gains_the_specs_two_families_alone_with_no_admission_on() {
+    let mut unnumbered = PolicySpec::preset("round_robin").expect("a built-in preset");
+    unnumbered.generation = 0;
+    let applied = AppliedSpec::validate_in(&unnumbered, &StageRegistry::builtin(), &[]);
+    let started = InProcess::new(applied.expect("the document validates"));
+    let told = appended(&started);
+    for row in &spec_rows(0, 1, 0) {
+        assert_eq!(times(&told, row), 1, "{row}: {told}");
+    }
+
+    let [number, applied, rejected] = spec_rows(1, 1, 0);
+    let told = format!(
+        "# HELP smg_policy_spec_generation The generation of the policy spec the engine runs.\n\
+         # TYPE smg_policy_spec_generation gauge\n\
+         {number}\n\
+         # HELP smg_policy_spec_apply_total Policy spec documents handed to the engine, by result (applied, rejected).\n\
+         # TYPE smg_policy_spec_apply_total counter\n\
+         {applied}\n\
+         {rejected}\n"
+    );
+    assert_eq!(appended(engine(false)), told);
+}
+
+/// A document the engine puts in force moves the gauge to its number and
+/// counts one more applied. One the engine refuses, its number not above
+/// the standing one, counts one refusal and moves nothing. The two counts
+/// are the engine's own: they go on across the documents put in force.
+/// The spec's two families stand once each, behind the admission's.
+#[test]
+fn an_apply_moves_the_gauge_and_a_refused_one_counts_a_refusal_alone() {
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(admitted_under(3, "count-only"))));
+    let shows = |rows: [String; 3]| {
+        let told = appended(engine);
+        for row in &rows {
+            assert_eq!(times(&told, row), 1, "{row}: {told}");
+        }
+        told
+    };
+    shows(spec_rows(3, 1, 0));
+
+    let next = engine.apply(admitted_under(7, "count-only"));
+    next.expect("a number above the standing one");
+    shows(spec_rows(7, 2, 0));
+
+    let again = engine.apply(admitted_under(7, "enforce"));
+    again.expect_err("the standing number again");
+    let under = engine.apply(admitted_under(5, "enforce"));
+    under.expect_err("a number under the standing one");
+    let told = shows(spec_rows(7, 2, 2));
+
+    for family in ["smg_policy_spec_generation", "smg_policy_spec_apply_total"] {
+        let head = format!("# TYPE {family} ");
+        assert_eq!(told.matches(&head).count(), 1, "{family}: {told}");
+    }
+    let admissions = told.rfind("# TYPE smg_policy_admission_");
+    let spec = told.find("# HELP smg_policy_spec_generation ");
+    assert!(admissions.is_some() && admissions < spec, "{told}");
 }
 
 /// An admission that is on shows its rows from the first page, ahead of
@@ -131,7 +202,8 @@ fn an_admission_that_is_on_shows_its_rows_ahead_of_any_request() {
     ] {
         assert_eq!(times(&told, row), 1, "{row}: {told}");
     }
-    assert_eq!(told.matches("# TYPE ").count(), 4, "{told}");
+    // The admission's four, and the spec's two behind them.
+    assert_eq!(told.matches("# TYPE ").count(), 6, "{told}");
     assert!(!told.contains("smg_policy_admission_load_limit_"), "{told}");
 }
 
@@ -160,7 +232,8 @@ fn a_page_shows_what_the_engine_counted() {
     ] {
         assert_eq!(times(&told, row), 1, "{row}: {told}");
     }
-    assert_eq!(told.matches("# TYPE ").count(), 6, "{told}");
+    // The admission's six, and the spec's two behind them.
+    assert_eq!(told.matches("# TYPE ").count(), 8, "{told}");
     drop(placement);
 }
 
