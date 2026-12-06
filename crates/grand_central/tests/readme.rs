@@ -215,9 +215,18 @@ const IN_GATEWAY_DOCUMENTS: usize = 0;
 
 /// The design's pages under `docs/`: each is held to one sentence a row,
 /// and no other walk of this file reads it.
-const DESIGN: [&str; 4] = [
+const DESIGN: [&str; 13] = [
     "admission.md",
+    "design-controller.md",
     "design-decisions.md",
+    "design-document.md",
+    "design-engine.md",
+    "design-gateway.md",
+    "design-hosts.md",
+    "design-lease-and-policies.md",
+    "design-proof.md",
+    "design-status.md",
+    "design-worker-data.md",
     "design.md",
     "rate-limit.md",
 ];
