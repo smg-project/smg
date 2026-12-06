@@ -107,7 +107,9 @@
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    fmt, mem,
+    fmt,
+    hash::BuildHasher,
+    mem,
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
@@ -122,7 +124,7 @@ use kv_index::{
     GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree, Tree as StringTree,
 };
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smg_worker::identity::basic::Worker;
 
 use crate::{
@@ -135,8 +137,8 @@ use crate::{
         lease_events,
         prompt_hashes::PromptHashes,
         view::{
-            blocks_within, fingerprint, units_within, AffinityFacts, AffinityHolder, AffinityRows,
-            HashKind, Phase, RequestFacts, TreeMatch, WorkerId,
+            blocks_within, units_within, AffinityFacts, AffinityHolder, AffinityRows, HashKind,
+            Phase, RequestFacts, TreeMatch, WorkerId,
         },
         warm_up::WarmUpState,
     },
@@ -1455,9 +1457,10 @@ struct Table {
     /// counted by for a request its host counted with none
     /// ([`Self::blocks_of`]).
     block: u32,
-    /// The list's workers by the fingerprint of their address, each with
-    /// its row: where a worker a tree or a placement map names stands.
-    /// Empty where the host lends the list neither.
+    /// The list's workers by the word of their address
+    /// ([`address_word`]), each with its row: where a worker a tree or a
+    /// placement map names stands. Empty where the host lends the list
+    /// neither.
     by_address: Box<[(u64, u32)]>,
     /// The list's workers by id, each with its row: where a worker of the
     /// record stands. Empty where the list keeps no record.
@@ -1542,12 +1545,27 @@ fn stated_by(key: &TokenKey<'_>, kind: HashKind, matched: usize, of: usize) -> T
     }
 }
 
-/// A list's workers by the fingerprint of their address, each with its row,
-/// ascending: where a worker stands that a tree or a placement map names by
-/// its address ([`Table::rows_at`]).
+/// The word a table finds an address by ([`Table::rows_at`]): the hash the
+/// crate's maps key a string by, which reads the address sixteen bytes at
+/// a step. A key's fingerprint
+/// ([`fingerprint`](crate::engine::view::fingerprint)) reads a byte at a
+/// step: its loop ran 97 instructions a decision made inside a lent tree in
+/// the crate's bench, where an address is 23 bytes, counted with Callgrind.
+///
+/// The word stays in the table that keeps it. One process builds the table
+/// and reads it, a row the word finds is held to the address itself, and
+/// the rows at one address are handed in their own order under any word.
+/// No answer, trace row, kept record or wire word holds it.
+fn address_word(address: &str) -> u64 {
+    FxBuildHasher.hash_one(address)
+}
+
+/// A list's workers by the word of their address ([`address_word`]), each
+/// with its row, ascending: where a worker stands that a tree or a placement
+/// map names by its address ([`Table::rows_at`]).
 fn rows_by_address(workers: &[Arc<dyn Worker>]) -> Box<[(u64, u32)]> {
-    let print = |worker: &Arc<dyn Worker>| fingerprint(worker.url().as_bytes());
-    let mut by_address: Vec<(u64, u32)> = workers.iter().map(print).zip(0u32..).collect();
+    let word = |worker: &Arc<dyn Worker>| address_word(worker.url());
+    let mut by_address: Vec<(u64, u32)> = workers.iter().map(word).zip(0u32..).collect();
     by_address.sort_unstable();
     by_address.into()
 }
@@ -2052,13 +2070,14 @@ impl Table {
     }
 
     /// Calls `each` with the row of every worker of the list at `address`,
-    /// the address a tree names a worker by: found by the address's
-    /// fingerprint and held to the address itself.
+    /// the address a tree names a worker by, in ascending rows: found by
+    /// the address's word ([`address_word`]) and held to the address
+    /// itself.
     fn rows_at(&self, workers: &[Arc<dyn Worker>], address: &str, mut each: impl FnMut(u32)) {
-        let print = fingerprint(address.as_bytes());
-        let from = self.by_address.partition_point(|&(other, _)| other < print);
+        let word = address_word(address);
+        let from = self.by_address.partition_point(|&(other, _)| other < word);
         for &(other, row) in self.by_address.iter().skip(from) {
-            if other != print {
+            if other != word {
                 break;
             }
             let worker = workers.get(row as usize);
