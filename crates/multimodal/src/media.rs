@@ -2633,9 +2633,15 @@ fn torch_linspace_indices(total_frames: usize, count: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Spread the frames kept by the engine loader's budget rule.
+/// Spread the frames kept by the engine loader's budget rule as the loader
+/// does, `numpy.linspace(0, n - 1, count, dtype=int)`; a clip whose frame
+/// count is unknown gets the one pick at `0`, as numpy's `linspace(0, -1, 1)`.
 fn up_to_frame_indices(total_frames: usize, max_frames: usize) -> Vec<usize> {
-    spread_evenly(total_frames, up_to_frame_count(total_frames, max_frames))
+    numpy_linspace_indices(
+        0.0,
+        total_frames as f64 - 1.0,
+        up_to_frame_count(total_frames, max_frames),
+    )
 }
 
 /// The loader keeps one frame even when the clip's frame count is unknown.
@@ -2990,6 +2996,8 @@ fn even_frame_count(total_frames: usize, fps: f64, cfg: VideoFetchConfig) -> usi
     target_frames.clamp(cfg.min_frames, cfg.max_frames).max(1)
 }
 
+/// `count` frames from the first to the last at `floor(i x (n - 1) / (count -
+/// 1))`, exact where numpy's `linspace` can land one frame low.
 fn spread_evenly(total_frames: usize, count: usize) -> Vec<usize> {
     if count <= 1 {
         return vec![0];
@@ -5610,8 +5618,10 @@ impl FrameSelection {
     ///
     /// `None` unless it picks out exactly the selection it is standing in for,
     /// so a selection it cannot describe still gets the explicit list and the
-    /// caller's existing fallback. Two spreads are described: the floored one
-    /// (`Even`) and the nearest-frame one (`EvenRounded`). The connector
+    /// caller's existing fallback. Three spreads are described: the floored
+    /// one (`Even`), the nearest-frame one (`EvenRounded`) and the truncated
+    /// one (`UpTo`, numpy's `linspace(..., dtype=int)`: the same position
+    /// floored, the last step the last frame itself). The connector
     /// rounds the nearest frame's ties to even, as the reference does, where
     /// ffmpeg's `round` is half away from zero, and a tie whose floor is even
     /// is common (about one clip in five between 101 and 767 picks), so the
@@ -5642,15 +5652,43 @@ impl FrameSelection {
             let nearest_expr = format!(
                 "eq(n\\,floor({x})+gt({x}-floor({x})\\,0.5)+eq({x}-floor({x})\\,0.5)*mod(floor({x})\\,2)){bound}"
             );
-            let floored_extra = spread_misses(selected, last, denom, floored);
-            let nearest_extra = spread_misses(selected, last, denom, nearest_to_even);
-            match (floored_extra, nearest_extra) {
-                (Some(extra), _) if extra.is_empty() => Some((floored_expr, extra)),
-                (_, Some(extra)) if extra.is_empty() => Some((nearest_expr, extra)),
-                (Some(extra), _) => Some((floored_expr, extra)),
-                (_, Some(extra)) => Some((nearest_expr, extra)),
-                (None, None) => None,
-            }
+            // numpy's truncation can land a pick a whole frame under its
+            // position, more than half a step when the stride is under two
+            // frames, so its step is found by `ceil`: the one step whose exact
+            // position is at or past the frame.
+            let truncated = |step: f64| {
+                if step < denom as f64 {
+                    (step * stride).floor() as usize
+                } else {
+                    last
+                }
+            };
+            let s = format!("ceil(n*{denom}/{last})");
+            let truncated_expr = format!(
+                "eq(n\\,if(lt({s}\\,{denom})\\,floor({s}*({last}/{denom}))\\,{last})){bound}"
+            );
+            let mut candidates: Vec<(String, Vec<usize>)> = [
+                (
+                    floored_expr,
+                    spread_misses(selected, last, denom, floored, f64::round),
+                ),
+                (
+                    nearest_expr,
+                    spread_misses(selected, last, denom, nearest_to_even, f64::round),
+                ),
+                (
+                    truncated_expr,
+                    spread_misses(selected, last, denom, truncated, f64::ceil),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(expr, extra)| Some((expr, extra?)))
+            .collect();
+            let best = candidates
+                .iter()
+                .position(|(_, extra)| extra.is_empty())
+                .unwrap_or(0);
+            (!candidates.is_empty()).then(|| candidates.swap_remove(best))
         };
         // The picker's own spread (its steps over the whole stream).
         let described = spread(steps, &unique, "");
@@ -5679,7 +5717,13 @@ impl FrameSelection {
                 let (own_last, own_denom) = (unique[kept - 1], kept - 1);
                 let own_floored =
                     |step: f64| (step * own_last as f64 / own_denom as f64).floor() as usize;
-                let extra = spread_misses(&unique[..kept], own_last, own_denom, own_floored)?;
+                let extra = spread_misses(
+                    &unique[..kept],
+                    own_last,
+                    own_denom,
+                    own_floored,
+                    f64::round,
+                )?;
                 extra.is_empty().then(|| {
                     (
                         format!(
@@ -5720,7 +5764,7 @@ impl FrameSelection {
 }
 
 /// The frames of `selected` (ascending) that the spread
-/// `eq(n, frame_at(round(n * denom / last)))` over the stream misses, when it
+/// `eq(n, frame_at(step_at(n * denom / last)))` over the stream misses, when it
 /// misses at most [`FFMPEG_SPREAD_EXTRA_TERMS`] of them and picks no frame
 /// outside `selected`; `None` otherwise. Empty when the spread is the selection.
 fn spread_misses(
@@ -5728,8 +5772,9 @@ fn spread_misses(
     last: usize,
     denom: usize,
     frame_at: impl Fn(f64) -> usize,
+    step_at: fn(f64) -> f64,
 ) -> Option<Vec<usize>> {
-    let step_of = |index: usize| (index as f64 * denom as f64 / last as f64).round();
+    let step_of = |index: usize| step_at(index as f64 * denom as f64 / last as f64);
     // A fixed point is by definition something the formula produces, and the
     // formula produces one frame per step, so the candidates are counted by
     // the frames asked for rather than by the frames the file claims to hold.

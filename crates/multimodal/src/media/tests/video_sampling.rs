@@ -869,10 +869,40 @@ fn up_to_sampling_takes_every_frame_or_spreads_the_budget() {
     assert_eq!(sampled_frame_indices(0, 30.0, up_to_cfg(32)), vec![0]);
 }
 
+/// numpy's `linspace` multiplies by the rounded step, so a position that is a
+/// whole frame in exact arithmetic can land just under it and truncate one
+/// frame low (frame 60, not 61, of 123 at 15 picks); the loader's picks are
+/// numpy's, pinned here from its output.
+#[test]
+fn up_to_sampling_truncates_numpys_float_positions() {
+    assert_eq!(
+        sampled_frame_indices(123, 30.0, up_to_cfg(15)),
+        vec![0, 8, 17, 26, 34, 43, 52, 60, 69, 78, 87, 95, 104, 113, 122]
+    );
+    assert_eq!(
+        sampled_frame_indices(61, 30.0, up_to_cfg(23)),
+        vec![
+            0, 2, 5, 8, 10, 13, 16, 19, 21, 24, 27, 29, 32, 35, 38, 40, 43, 46, 49, 51, 54, 57, 60
+        ]
+    );
+    assert_eq!(
+        sampled_frame_indices(154, 30.0, up_to_cfg(64)),
+        vec![
+            0, 2, 4, 7, 9, 12, 14, 17, 19, 21, 24, 26, 29, 31, 34, 36, 38, 41, 43, 46, 48, 50, 53,
+            55, 58, 60, 63, 65, 68, 70, 72, 75, 77, 80, 82, 85, 87, 89, 92, 94, 97, 99, 101, 104,
+            106, 109, 111, 114, 116, 118, 121, 123, 126, 128, 131, 133, 136, 138, 140, 143, 145,
+            148, 150, 153
+        ]
+    );
+}
+
 #[test]
 fn the_loader_sizes_a_clip_by_what_it_can_see() {
     // The claim holds: the usual spread; nothing claimed: the first frame.
-    assert_eq!(loader_frame_indices(60, 60, 32), spread_evenly(60, 32));
+    assert_eq!(
+        loader_frame_indices(60, 60, 32),
+        up_to_frame_indices(60, 32)
+    );
     assert_eq!(
         loader_frame_indices(16, 16, 32),
         (0..16).collect::<Vec<_>>()
@@ -881,11 +911,17 @@ fn the_loader_sizes_a_clip_by_what_it_can_see() {
     assert_eq!(loader_frame_indices(0, 0, 32), vec![0]);
     // A claim two or more frames too long gives way to the visible count.
     assert_eq!(loader_frame_total(58, 40), 40);
-    assert_eq!(loader_frame_indices(58, 40, 32), spread_evenly(40, 32));
-    assert_eq!(loader_frame_indices(77, 60, 32), spread_evenly(60, 32));
+    assert_eq!(
+        loader_frame_indices(58, 40, 32),
+        up_to_frame_indices(40, 32)
+    );
+    assert_eq!(
+        loader_frame_indices(77, 60, 32),
+        up_to_frame_indices(60, 32)
+    );
     // One frame too long: the claim stands and the pick past the end is left out.
     assert_eq!(loader_frame_total(61, 60), 61);
-    let expected: Vec<usize> = spread_evenly(61, 32)
+    let expected: Vec<usize> = up_to_frame_indices(61, 32)
         .into_iter()
         .filter(|index| *index < 60)
         .collect();
@@ -1069,7 +1105,7 @@ fn up_to_selection_follows_the_container_claim_and_the_stream_length() {
     )
     .expect("frame rate and counts");
     assert_eq!(selection.total_frames, 60);
-    assert_eq!(selection.frame_indices, spread_evenly(60, 32));
+    assert_eq!(selection.frame_indices, up_to_frame_indices(60, 32));
     // A decode one frame under the stream's estimate: the recovery sizes the
     // clip against the container's claim of 77, which the loader cuts to the
     // 59 frames seen, not against the 60 it was first cut to (a claim one
@@ -1078,7 +1114,7 @@ fn up_to_selection_follows_the_container_claim_and_the_stream_length() {
         panic!("one frame under the estimate: a selection over the visible frames");
     };
     assert_eq!(cut.total_frames, 59);
-    assert_eq!(cut.frame_indices, spread_evenly(59, 32));
+    assert_eq!(cut.frame_indices, up_to_frame_indices(59, 32));
     // Longer by one frame: the claim stands, the pick past the end is left out.
     let selection = FrameSelection::from_metadata(
         VideoMetadata {
@@ -1095,12 +1131,12 @@ fn up_to_selection_follows_the_container_claim_and_the_stream_length() {
     // A decode that shows the stream shorter than claimed resizes the loader's way.
     let claimed = FrameSelection::from_metadata(metadata(Some(30.0), Some(58)), cfg)
         .expect("frame rate and count");
-    assert_eq!(claimed.frame_indices, spread_evenly(58, 32));
+    assert_eq!(claimed.frame_indices, up_to_frame_indices(58, 32));
     let Resized::Selection(resized) = claimed.sized_to_visible(40, cfg) else {
         panic!("shorter than claimed: a selection over the visible frames");
     };
     assert_eq!(resized.total_frames, 40);
-    assert_eq!(resized.frame_indices, spread_evenly(40, 32));
+    assert_eq!(resized.frame_indices, up_to_frame_indices(40, 32));
     assert_eq!(resized.unique_count(), 32);
     assert_eq!(claimed.sized_to_visible(58, cfg), Resized::Unchanged);
     assert_eq!(claimed.sized_to_visible(0, cfg), Resized::Unchanged);
@@ -1396,12 +1432,31 @@ async fn the_selection_picks_the_same_frames_through_ffmpeg() {
     );
     // The loader's spread, an exact rate spread, and a rate whose picks
     // end on the clip's last frame (the spread plus one explicit term):
-    // all three are the described form, and all three go through ffmpeg.
-    for (label, config, extra_terms) in [
-        ("loader spread", up_to_cfg(300), 0),
+    // all are the described form, and all go through ffmpeg. The loader's
+    // spread at 187 and 776 picks is numpy's truncated one, a pick below the
+    // floored spread (at 776 the stride is under two frames and the last
+    // step's position also lands under the last frame); with the stream one
+    // frame short of the claim, the pick at the claimed end is left out and
+    // the expression is bounded below it, though the clip holds that frame.
+    for (label, config, visible, extra_terms) in [
+        ("loader spread", up_to_cfg(300), total, 0),
+        ("loader spread truncated", up_to_cfg(187), total, 0),
+        (
+            "loader spread truncated short of the end",
+            up_to_cfg(776),
+            total,
+            0,
+        ),
+        (
+            "loader spread truncated, the claimed end left out",
+            up_to_cfg(776),
+            total - 1,
+            0,
+        ),
         (
             "rate spread ending on the last frame",
             interval_cfg(15.0),
+            total,
             1,
         ),
         (
@@ -1411,11 +1466,18 @@ async fn the_selection_picks_the_same_frames_through_ffmpeg() {
                 max_frames: 768,
                 ..cfg()
             },
+            total,
             0,
         ),
     ] {
-        let selection = FrameSelection::from_metadata(metadata(Some(fps), Some(total)), config)
-            .expect("frame rate and count are known");
+        let selection = FrameSelection::from_metadata(
+            VideoMetadata {
+                total_frames: Some(visible),
+                ..metadata(Some(fps), Some(total))
+            },
+            config,
+        )
+        .expect("frame rate and count are known");
         assert!(
             selection.unique_count() > FFMPEG_MAX_SELECT_TERMS,
             "{label}: {} distinct frames are past the list limit",
@@ -1423,7 +1485,8 @@ async fn the_selection_picks_the_same_frames_through_ffmpeg() {
         );
         let filter = selection.select_filter().expect("described");
         assert!(
-            filter.starts_with("select='eq(n\\,floor("),
+            filter.starts_with("select='eq(n\\,floor(")
+                || filter.starts_with("select='eq(n\\,if(lt(ceil("),
             "{label}: described, not listed: {filter}"
         );
         assert_eq!(
@@ -1918,6 +1981,73 @@ fn every_nearest_frame_spread_over_the_term_limit_is_described() {
         }
     }
     assert!(checked_cut > 8_000, "{checked_cut} cut selections checked");
+}
+
+/// Every loader spread over the term limit is described, numpy's truncated
+/// picks included, and with the container claiming one frame past the
+/// stream (the pick at the claimed end dropped). Where the truncated form
+/// describes it, the frames its expression selects, evaluated per frame in
+/// ffmpeg's arithmetic, are exactly the picks.
+#[test]
+fn every_loader_spread_over_the_term_limit_is_described() {
+    // Budgets over clips up to 2000 frames, and two long clips at budgets in
+    // the thousands where a dozen or more picks move.
+    let sweep = [101, 128, 187, 256, 300, 500, 776, 1000]
+        .into_iter()
+        .flat_map(|max_frames| (max_frames + 1..=2_000).map(move |total| (total, max_frames)));
+    let mut truncated = 0usize;
+    for (total, max_frames) in sweep.chain([(22_023, 11_001), (24_025, 12_000)]) {
+        for claimed in [total, total + 1] {
+            let selection = FrameSelection::from_metadata(
+                VideoMetadata {
+                    total_frames: Some(total),
+                    container_frames: Some(claimed),
+                    ..metadata(Some(30.0), None)
+                },
+                up_to_cfg(max_frames),
+            )
+            .expect("frame rate and counts are known");
+            if selection.unique_count() <= FFMPEG_MAX_SELECT_TERMS {
+                continue;
+            }
+            let case = format!("{total} of {claimed} frames, {max_frames} picks");
+            let filter = selection
+                .spread_select_filter()
+                .unwrap_or_else(|| panic!("{case}: listed, not described"));
+            if !filter.contains("ceil(") {
+                continue;
+            }
+            truncated += 1;
+            // The spread's own steps, or one more where the claimed end was dropped.
+            let last = claimed - 1;
+            let (denom, bound) = if claimed == total {
+                (selection.frame_indices.len() - 1, String::new())
+            } else {
+                (selection.frame_indices.len(), format!("*lt(n\\,{last})"))
+            };
+            let stride = last as f64 / denom as f64;
+            let mut described: Vec<usize> = (0..=last)
+                .filter(|&index| {
+                    let step = ((index * denom) as f64 / last as f64).ceil();
+                    let frame = if step < denom as f64 {
+                        (step * stride).floor() as usize
+                    } else {
+                        last
+                    };
+                    frame == index && (bound.is_empty() || index < last)
+                })
+                .collect();
+            let expr_end = format!("\\,{last})){bound}");
+            let (_, extra) = filter
+                .split_once(&expr_end)
+                .unwrap_or_else(|| panic!("{case}: {filter}"));
+            described.extend(explicit_terms(extra));
+            described.sort_unstable();
+            described.dedup();
+            assert_eq!(described, selection.unique_indices(), "{case}");
+        }
+    }
+    assert!(truncated > 500, "{truncated} truncated spreads checked");
 }
 
 /// A selection with no even spread in it (gaps alternating 4 and 2) keeps
@@ -2764,7 +2894,7 @@ async fn up_to_sampling_without_frame_metadata_follows_the_engine_loader() {
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
     let sampling = sampling.expect("frame rate and claim");
-    assert_eq!(sampling.frame_indices, spread_evenly(60, 32));
+    assert_eq!(sampling.frame_indices, up_to_frame_indices(60, 32));
     assert_eq!(frames.len(), 32);
 
     // A variable-rate Matroska stream: 30 frames in the first second, 10
@@ -2795,7 +2925,7 @@ async fn up_to_sampling_without_frame_metadata_follows_the_engine_loader() {
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
     let sampling = sampling.expect("frame rate and claim");
-    assert_eq!(sampling.frame_indices, spread_evenly(40, 32));
+    assert_eq!(sampling.frame_indices, up_to_frame_indices(40, 32));
     assert_eq!(frames.len(), 32);
     for pair in frames.windows(2) {
         assert_ne!(pair[0], pair[1]);
