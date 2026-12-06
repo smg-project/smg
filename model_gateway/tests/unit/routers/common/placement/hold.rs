@@ -18,12 +18,13 @@
 //! kept. In the second that send leaves the load limit at its request's end,
 //! with no report of a worker.
 //!
-//! Three cases are of a band's own words, an entry of the admission's
+//! Four cases are of a band's own words, an entry of the admission's
 //! `bands`. The band's longest wait refuses its ticket while another
 //! band's ticket waits on. The band's cap refuses its next request while
 //! another band still takes a ticket. The entry's reserve holds the bands
 //! under it at their part of the load limit, while its own band is placed
-//! into the reserve.
+//! into the reserve. Past the band's threshold its starved ticket takes
+//! the next room ahead of a higher band's ticket.
 //!
 //! Three more are of a tenant's highest band, the spec's `tenants`. The
 //! engine cuts a request's band to it ahead of the admission, so a request
@@ -473,15 +474,16 @@ async fn a_bands_own_wait_refuses_its_ticket_while_another_bands_waits_on() {
     assert!(placed.is_ok(), "the request is placed at its turn");
 }
 
-/// A band's own cap refuses its next request while another band is held.
-/// The admission keeps two tickets, and its one entry of `bands` gives the
-/// band -100 one. A request of that band takes it. The next one of that
-/// band is refused by the engine's typed word: its route answers 429 under
-/// the hold's own code, with the admission's hint, and its hold keeps
-/// nothing. A request of the band zero, which no entry names, still takes
-/// a ticket.
+/// A band's own cap refuses its next request while another band still
+/// takes a ticket. The admission keeps two tickets, and its one entry of
+/// `bands` gives the band -100 one. A request of that band takes it. The
+/// next one of that band is refused by the engine's typed word: its route
+/// answers 429 under the hold's own code, with the admission's hint, and
+/// its hold keeps nothing. The band zero's request comes behind that
+/// refusal, so the entry's cap alone refused: no entry names its band,
+/// and it still takes a ticket.
 #[tokio::test(start_paused = true)]
-async fn a_bands_own_cap_refuses_its_next_request_while_another_band_is_held() {
+async fn a_bands_own_cap_refuses_its_next_request_while_another_band_still_takes_a_ticket() {
     let (registry, policies) = banded(serde_json::json!({ "queue_size": 1 }));
     let (_first, _own) = held_behind(&registry, &policies);
     let hold = RequestHold::default();
@@ -693,6 +695,61 @@ async fn a_tenants_highest_band_holds_its_pair_that_states_a_higher_one() {
     assert!(free.is_ok(), "another tenant's band is its own");
     assert!(!other.waits(), "no ticket is taken for it");
     assert_eq!(cuts(&policies), 1, "nothing of it is cut");
+}
+
+/// The tickets of the band -100 that the admission `batch` ended under
+/// `end`, as the engine's page of series says it.
+fn ended(policies: &PolicyRegistry, end: &str) -> u64 {
+    let mut page = String::new();
+    let engine = policies.engine().expect("the gateway's engine");
+    engine.render_series(&mut page);
+    let row = format!(
+        r#"smg_policy_admission_tickets_total{{admission="batch",band="-100",end="{end}"}} "#
+    );
+    let count = page.lines().find_map(|line| line.strip_prefix(&row));
+    count.map_or(0, |count| count.parse().expect("a count"))
+}
+
+/// A band's starved ticket is tried first past its threshold. The
+/// admission holds every band up to zero behind the worker's one send, and
+/// its one entry of `bands` gives the band -100 a threshold of ten
+/// seconds. A request of that band and one of the band zero each take a
+/// ticket. Room opens under the threshold, and the higher band's ticket
+/// goes first: the band -100 still waits. A second request of the band
+/// zero takes a ticket, and the case's clock passes the threshold while
+/// the send is kept. Room then opens again, and the starved ticket takes
+/// it ahead of the higher band's ticket, which still waits. The starved
+/// request is placed with its ticket, and the engine's page counts that
+/// ticket once under the end `aged`, and under no turn.
+#[tokio::test(start_paused = true)]
+async fn a_starved_ticket_of_a_band_is_tried_first_past_its_threshold() {
+    let words = serde_json::json!({ "starvation_threshold_ms": 10_000 });
+    let (registry, policies) = banded(words);
+    let (first, mut low) = held_behind(&registry, &policies);
+    let high = RequestHold::default();
+    assert!(ask_in_band_zero(&registry, &policies, &high).is_err());
+    let high = turn(high, &policies).expect("the band zero waits");
+    drop(first);
+    let hold = high.await.expect("the higher band's turn comes");
+    let waits = futures::poll!(&mut low).is_pending();
+    assert!(waits, "under its threshold the lower band waits");
+    let placed = ask_in_band_zero(&registry, &policies, &hold);
+    let placed = placed.expect("the higher band is placed at its turn");
+
+    let next = RequestHold::default();
+    assert!(ask_in_band_zero(&registry, &policies, &next).is_err());
+    let mut next = turn(next, &policies).expect("the band zero waits again");
+    // A second past the threshold: under a paused clock a ticket's age
+    // reads a moment short of the time slept.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    drop(placed);
+    let hold = low.await.expect("the starved ticket's turn comes");
+    let waits = futures::poll!(&mut next).is_pending();
+    assert!(waits, "the higher band's ticket still waits");
+    let placed = ask(&registry, &policies, Some(&hold));
+    assert!(placed.is_ok(), "the starved request is placed at its turn");
+    assert_eq!(ended(&policies, "aged"), 1, "the ticket's end is aged");
+    assert_eq!(ended(&policies, "turn"), 0, "and no turn");
 }
 
 /// The policies of a gateway over `registry` under a controller's address,
