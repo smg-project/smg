@@ -22,7 +22,7 @@ async fn stream_with_terminal(
     chunks: &[ChatCompletionStreamResponse],
 ) -> (Vec<serde_json::Value>, serde_json::Value) {
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    emitter.set_original_request(serde_json::from_value(request).unwrap());
+    emitter.set_original_request(Arc::new(serde_json::from_value(request).unwrap()));
     let (tx, mut rx) = mpsc::channel(256);
     for chunk in chunks {
         emitter.process_chunk(chunk, &tx).await.unwrap();
@@ -507,9 +507,9 @@ async fn length_truncated_text_ends_with_response_incomplete() {
 #[tokio::test]
 async fn length_truncated_finalize_persists_incomplete_status() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    emitter.set_original_request(
+    emitter.set_original_request(Arc::new(
         serde_json::from_value(json!({"model": "test-model", "input": "hi"})).unwrap(),
-    );
+    ));
     let (tx, mut rx) = mpsc::channel(256);
     emitter
         .process_chunk(&chunk(json!({"content": "par"}), None), &tx)
@@ -535,11 +535,11 @@ async fn a_cut_custom_tool_call_reads_incomplete_on_the_terminal_event_and_the_s
     for finish in [Some("abort"), Some("stop")] {
         let mut emitter =
             ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-        emitter.set_original_request(
+        emitter.set_original_request(Arc::new(
             serde_json::from_value(json!({"model": "test-model", "input": "hi",
                 "tools": [{"type": "custom", "name": "emit_command"}]}))
             .unwrap(),
-        );
+        ));
         let (tx, mut rx) = mpsc::channel(256);
         emitter
             .process_chunk(

@@ -371,7 +371,7 @@ pub(crate) struct ResponseStreamEventEmitter {
     next_output_index: usize,
     current_message_output_index: Option<usize>,
     current_item_id: Option<String>,
-    original_request: Option<ResponsesRequest>,
+    original_request: Option<Arc<ResponsesRequest>>,
     // Local tool declarations after inline declarations and history are resolved.
     effective_tools: Option<Vec<ResponseTool>>,
     tool_call_items: Vec<ToolCallStreamItem>,
@@ -506,8 +506,9 @@ impl ResponseStreamEventEmitter {
         }
     }
 
-    /// Set the original request for including all fields in response.completed
-    pub fn set_original_request(&mut self, request: ResponsesRequest) {
+    /// Set the original request for including all fields in response.completed.
+    /// The emitter holds the caller's shared request for the stream, not a copy.
+    pub fn set_original_request(&mut self, request: Arc<ResponsesRequest>) {
         self.background = request.background.unwrap_or(false);
         self.original_request = Some(request);
     }
@@ -1262,7 +1263,7 @@ impl ResponseStreamEventEmitter {
             .created_at(self.created_at as i64)
             .status(status)
             .output(output)
-            .maybe_copy_from_request(self.original_request.as_ref())
+            .maybe_copy_from_request(self.original_request.as_deref())
             .maybe_usage(responses_usage);
         if let Some(details) = incomplete_details {
             builder = builder.incomplete_details(details);

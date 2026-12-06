@@ -328,9 +328,9 @@ async fn the_typed_lifecycle_events_are_the_json_event_frames_byte_for_byte() {
 #[tokio::test]
 async fn the_terminal_event_keeps_its_key_order_with_the_moved_in_values() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    emitter.set_original_request(
+    emitter.set_original_request(Arc::new(
         serde_json::from_value(json!({"model": "test-model", "input": "hi"})).unwrap(),
-    );
+    ));
     let (tx, _rx) = sse_channel();
     let (index, id) = emitter.allocate_output_index(OutputItemKind::Message);
     let item = json!({
@@ -524,7 +524,7 @@ async fn the_failed_final_object_keeps_the_items_the_error_and_the_usage() {
 #[tokio::test]
 async fn the_terminal_event_echoes_the_request_numbers_as_written() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    emitter.set_original_request(
+    emitter.set_original_request(Arc::new(
         serde_json::from_value(json!({
             "model": "test-model",
             "input": "hi",
@@ -532,7 +532,7 @@ async fn the_terminal_event_echoes_the_request_numbers_as_written() {
             "top_p": 0.000001
         }))
         .unwrap(),
-    );
+    ));
     let (tx, mut rx) = sse_channel();
     emitter.emit_terminal(None, None, &tx).await.unwrap();
     let frame = rx
