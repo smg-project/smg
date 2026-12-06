@@ -381,6 +381,14 @@ pub(super) fn alone_by(
 /// states a wire a worker of the list is not dialed on: the whole pass
 /// declines such a list by name, as the short path leaves it.
 ///
+/// A request made for another cause is asked one read of its list here
+/// and nothing more, behind the list's first request that asks
+/// ([`PoolMembers::skips_labelled`]). That first request reads the word
+/// below, and the list keeps it, as before. Where its model is the
+/// list's first, its single place is no labelled one, and no request of
+/// another model came over the list, every later answer is `None` ahead
+/// of the word: no word of this pick is read, and no name is compared.
+///
 /// The rotation's place is told by one test of the list's word, where the
 /// word was tested for a place, and its turn runs as it ran. Every other
 /// answer of the word is read behind that test, out of line
@@ -401,6 +409,11 @@ pub(super) fn labelled(
         own.document.picks_labelled && !own.document.leases_or_samples,
         "asked under a document one pick decides a labelled place of"
     );
+    // The list's first request asked, and its requests are all of a model
+    // whose place is no labelled one: no word is read, no name compared.
+    if members.skips_labelled() {
+        return None;
+    }
     if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
         return None;
     }

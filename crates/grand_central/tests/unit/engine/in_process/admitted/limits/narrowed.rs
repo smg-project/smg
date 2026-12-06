@@ -272,3 +272,92 @@ fn a_draw_is_asked_first_where_a_place_of_the_spec_takes_one() {
     drop(charged);
     assert_eq!(words(engine), 0, "its release took the word");
 }
+
+/// A request made for another cause is asked no labelled pick. Under a
+/// document that names a labelled place, a place under a limit of tokens
+/// is no labelled one. The first request over its model's list asks the
+/// labelled pick, as it always did, and the list keeps that word and one
+/// more: no later request over it is asked. Each is made and leased as
+/// before, with the word of its charge kept. A request of the labelled
+/// place keeps its pick, over its own list and over the list of the other
+/// model: the labelled worker, with no request made. From that request on
+/// every request over the other model's list is asked again, and the list
+/// keeps the labelled word of its first model, as it did before.
+#[test]
+fn a_request_made_under_a_limit_of_tokens_is_asked_no_labelled_pick() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
+          "pick":"round-robin"}},
+        "admissions":{
+          "batch":{"enabled":true,
+            "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},
+        "bindings":[
+          {"match":{"model":"free","labels":["tier=gold"]},"profile":"gold"},
+          {"match":{"model":"*"},"profile":"gold","admission":"batch"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let catalog = StageRegistry::builtin().holding_labels();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted_as(applied.expect("the document validates"));
+    let in_force = engine.in_force();
+    assert!(in_force.settles && in_force.picks_labelled);
+    let list: Arc<[Arc<dyn Worker>]> =
+        Arc::new([carrying(0, &[]), carrying(1, &[("tier", "gold")])]);
+    // The labelled place's own list: its request is picked, under no lease.
+    let gold = PublishedList::new(Arc::clone(&list));
+    let lists = WorkerLists::Single(gold.lent());
+    let before = leased(engine);
+    for _ in 0..2 {
+        let free = engine.place(&PlaceRequest::of("free", lists));
+        let free = free.expect("a placement");
+        assert!(Arc::ptr_eq(&free.worker, &list[1]), "the labelled worker");
+    }
+    assert_eq!((leased(engine), words(engine)), (before, 0), "a pick");
+    let own = engine.loaded().members_of(gold.lent());
+    assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
+    assert!(
+        !own.skips_labelled(),
+        "a labelled place's requests are asked"
+    );
+    // The list of the model under the limit: its request is made. The
+    // first one asks the labelled pick and keeps the list's word.
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = WorkerLists::Single(members.lent());
+    let own = engine.loaded().members_of(members.lent());
+    for _ in 0..2 {
+        let charged = engine.place(&PlaceRequest::of(MODEL, lists));
+        let charged = charged.expect("a placement");
+        assert!(leased(engine) > before, "its pick is leased");
+        assert_eq!(words(engine), 1, "the word is kept");
+        assert!(own.load_limits[0].get().is_some(), "the request is made");
+        let (named, [word, _]) = own.labelled.get().expect("the first asked");
+        assert!(
+            &**named == MODEL && word.is_none(),
+            "the first model's word"
+        );
+        assert!(own.skips_labelled(), "no later request is asked");
+        drop(charged);
+        assert_eq!(words(engine), 0, "its release took the word");
+    }
+    // A request of the labelled place over that list is another model's:
+    // every request is asked from there, and the list keeps the labelled
+    // word of its first model.
+    let free = engine.place(&PlaceRequest::of("free", lists));
+    let free = free.expect("a placement");
+    assert!(Arc::ptr_eq(&free.worker, &list[1]), "the labelled worker");
+    assert!(!own.skips_labelled(), "another model came");
+    let (named, [word, _]) = own.labelled.get().expect("the word is kept");
+    assert!(
+        &**named == MODEL && word.is_none(),
+        "the first model's word"
+    );
+    // Each model's request behind it is answered as before.
+    let charged = engine.place(&PlaceRequest::of(MODEL, lists));
+    let charged = charged.expect("a placement");
+    assert_eq!(words(engine), 1, "the word is kept");
+    assert!(!own.skips_labelled(), "the word stays ended");
+    drop(charged);
+    let free = engine.place(&PlaceRequest::of("free", lists));
+    let free = free.expect("a placement");
+    assert!(Arc::ptr_eq(&free.worker, &list[1]), "the labelled worker");
+}
