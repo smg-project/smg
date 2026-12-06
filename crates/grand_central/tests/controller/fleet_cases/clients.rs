@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    fs::OpenOptions,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -822,18 +823,92 @@ async fn the_client_at_a_replica_that_does_not_lead_is_told_the_leader() {
             "the address is the leader's gateway listener"
         );
 
-        let welcomed = tokio::time::timeout(
-            ROOM,
-            Client::connect(&format!("http://{address}"), "pair-gateway"),
-        )
-        .await
-        .expect("the leader answers inside its bound")
-        .expect("the leader welcomes the gateway its follower sent on");
+        let welcomed = welcomed_at(&mut leader, &address)
+            .await
+            .expect("the leader welcomes the gateway its follower sent on");
         assert_eq!(welcomed.welcome().controller_id, "replica-a");
         drop(welcomed);
 
         follower.stop().await.expect("the follower stops clean");
         leader.stop().await.expect("the leader stops clean");
+    };
+    tokio::time::timeout(CASE, case)
+        .await
+        .expect("the case ends inside its outer bound");
+}
+
+/// Dials `address`, the leader a follower named, until it welcomes the
+/// gateway, inside one room. A leader whose renewal has not landed inside
+/// its deadline leads no more until one lands, and names nobody meanwhile:
+/// the dial is taken again once `leader` reads as the leader. Any other
+/// answer is the wait's error at once, and so is a room that ends.
+async fn welcomed_at(leader: &mut Replica, address: &str) -> Result<Client, String> {
+    let at = format!("http://{address}");
+    let asked = async {
+        loop {
+            match Client::connect(&at, "pair-gateway").await {
+                Ok(welcomed) => break Ok(welcomed),
+                Err(client::Error::NotLeader(named)) if named.is_empty() => {
+                    leader.reaches(State::Leader).await?;
+                }
+                Err(other) => break Err(format!("{other:?}")),
+            }
+        }
+    };
+    tokio::time::timeout(ROOM, asked)
+        .await
+        .map_err(|_| format!("the named leader's welcome: not within {ROOM:?}"))?
+}
+
+/// A leader whose renewal waits on its lease's store past the renew
+/// deadline leads no more until one lands, and names nobody meanwhile: its
+/// record still names it. A client that asks again is welcomed once a
+/// renewal has landed. The case holds the lock that a write of the lease
+/// file takes, as a store that stalls does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_whose_renewal_waits_names_nobody_until_one_lands() {
+    let case = async {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let lease = dir.path().join("lease");
+        let mut leader = Replica::start("replica-a", Some(&lease))
+            .await
+            .expect("the replica starts");
+        leader
+            .reaches(State::Leader)
+            .await
+            .expect("the replica leads");
+        let address = leader.gateway().to_string();
+
+        let held = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("lease.lock"))
+            .expect("the lease's lock file");
+        held.lock().expect("the lock is taken");
+        // No renewal lands from here: the fence closes by itself, one renew
+        // deadline behind the last one.
+        leader
+            .reaches(State::Follower)
+            .await
+            .expect("the fence closes by itself");
+        let at = format!("http://{address}");
+        let refused = tokio::time::timeout(ROOM, Client::connect(&at, "pair-gateway"))
+            .await
+            .expect("the replica answers inside its bound");
+        match refused {
+            Err(client::Error::NotLeader(named)) => {
+                assert_eq!(named, "", "a holder behind a closed fence names nobody");
+            }
+            other => panic!("a replica whose fence is closed refuses the session: {other:?}"),
+        }
+
+        drop(held);
+        let welcomed = welcomed_at(&mut leader, &address)
+            .await
+            .expect("the leader welcomes the gateway once a renewal has landed");
+        assert_eq!(welcomed.welcome().controller_id, "replica-a");
+        drop(welcomed);
+
+        leader.stop().await.expect("the replica stops clean");
     };
     tokio::time::timeout(CASE, case)
         .await
