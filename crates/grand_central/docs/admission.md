@@ -1124,7 +1124,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
 | The load limit's new term alone | A held band's request: its binding's naming, earlier, and 365 to 1,111 instructions more than on a load limit of `sent.tokens`. A request that is not held takes no estimate. |
 | The load limit's new term, at each send | On top of the row above: 15.2 to 16.6 instructions a decision, and 372.9 to 383.2 under a profile that credits, where a send is written to two counts. |
-| The load limit's new term, since a limit reads the same naming | 33.8 to 83.9 instructions more a held band's request, on top of the term's rows above, with no rate limit written too. |
+| The load limit's new term, since a limit reads the same naming | 8.9 to 63.1 instructions more a held band's request, on top of the term's rows above, with no rate limit written too. |
 | The load limit's new term, for a pinned key's request of a held band | Its pin by its one worker's record, behind its naming and its step: 1,091 instructions more at 8 workers and 1,093 at 64. |
 
 The two rows of a match on the index's road are counted: cells of the crate's bench, by the placing call with one caller.

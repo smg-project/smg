@@ -361,6 +361,10 @@ Its answers may hold 400,000 tokens.
   The charge then stands as with no estimate.
   A request that is given nothing back keeps the cached charge as well.
 
+- **A request with no pick keeps its split.**
+  One that is shed behind its charge has none, nor has one whose ticket ends with no turn.
+  Nothing then moves the part charged as cached.
+
 - **Two more ends true nothing up at a controller.**
   One comes under a lease that its deadline released ahead of its dispatch, and one under an id that its gateway minted itself.
 
@@ -410,7 +414,7 @@ Its answers may hold 400,000 tokens.
 
 - **An end that states no count keeps the charge.**
   The decision's charge stands for a request whose client left, for a failed one, and for an answer with no usage.
-  A good end alone keeps an estimate too: any other moves its part to the uncached budget.
+  A good end alone keeps an estimate too: any other end behind a pick moves it to the uncached budget.
 
 - **An end may state its output and no input.**
   A limit then takes the output alone, and both input budgets keep the decision's charge.
@@ -799,18 +803,29 @@ The request still charges every other limit that has room, so a limit under tria
 - **The estimate** is the naming that a profile's stages already read, taken ahead of the charge.
   None is taken under a profile that names no holders, nor for a request that states no size.
 
-- **Where the estimate is taken**, a request pays 595.1 to 628.5 instructions more under a count-only limit that states an input kind, and 763.7 to 778.7 under `enforce`.
-  That is 2.03 to 3.65 percent of its decision under `cache_aware`, at 8 and at 64 workers.
+- **Where the estimate is taken**, a request pays 547.5 to 569.1 instructions more under a count-only limit that states an input kind, and 716.4 to 728.1 under `enforce`.
+  That is 1.87 to 3.41 percent of its decision under `cache_aware`, at 8 and at 64 workers.
 
-- **Where none is taken**, a request under a limit that states an input kind pays 38.0 to 77.8 instructions more.
+- **A request that a sessions rule placed alone pays more**, under `rule_placed: untold`: the rule spared it the naming, and the estimate reads it.
+  It pays 1,198.9 to 1,200.8 instructions more under a count-only limit that states an input kind, and 1,360.6 to 1,361.3 under `enforce`.
+
+- **Of the 1,360.8 at 8 workers, 469 are the naming**; the rest is the charge in two steps and the decision's longer path.
+  The whole is 19.7 to 22.2 percent of such a decision.
+
+- **Under `rule_placed: told`** the profile names such a request already, and it pays 837.0 to 838.0 under `enforce`.
+  The cells are `cache_aware_sessions` and `cache_aware_sessions_told` by `--entry place_keyed --key-body 1`, at 8 and at 64 workers.
+  Their host lends no tree, so a lent tree's lookup is not counted.
+
+- **Where none is taken**, a request under a limit that states an input kind moves between 13.7 instructions fewer and 15.3 more.
+  Under `round_robin` it moves between 1.1 fewer and 8.1 more; the wider band is the spread of `cache_aware`'s own takes.
 
 - **A limit of tokens that states no input kind pays for no estimate.**
-  A request that it charges moves between 24.8 instructions fewer and 6.5 more, and one that it refuses pays 0.9 to 1.3 more.
+  A request that it charges moves between 28.1 instructions fewer and 16.9 more, and one that it refuses pays 2.9 to 3.1 more.
 
-- **A load limit of the term `sent.uncached_tokens` pays too, with no rate limit written**: 33.8 to 83.9 instructions more a held band's request, 0.09 to 0.28 percent.
+- **A load limit of the term `sent.uncached_tokens` pays too, with no rate limit written**: 8.9 to 63.1 instructions more a held band's request, 0.03 to 0.27 percent.
   It reads the naming that a limit's estimate reads: [the admission step](admission.md#one-fact-three-readers) has the row.
 
-- **A spec with no admission** moves between 19.7 instructions fewer a request and 12.3 more.
+- **A spec with no admission** moves between 9.2 instructions fewer a request and 10.0 more.
   A request under a limit of requests alone reads level.
 
 - **A request that an uncached or a cached budget refuses** has paid the estimate, and takes no pick.
