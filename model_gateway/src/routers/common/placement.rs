@@ -798,8 +798,8 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 /// road is built as it stands with no controller in the code.
 ///
 /// Laid by force into the engine's arm over a snapshot, its one caller
-/// ([`single_of_by_engine`]): the arm is one function, with no call
-/// between the route's statement and the engine.
+/// ([`single_of_by_engine`]), as is its closure, from a block so that it
+/// bears the attribute: no call between the route's statement and the engine.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -812,42 +812,46 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     lent: LentList<'_>,
     ring: Option<&dyn LentRing>,
     wire: Option<WireConstraint>,
-    inputs: PlacementInputs<'_>,
+    inputs: &PlacementInputs<'_>,
     stated: Stated,
     answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> Result<Placed, SingleMiss> {
-    let places = |request: &mut PlaceRequest<'_>| {
-        // A placement counted nowhere is a realtime session's set-up. No
-        // response of the gateway bears its answer, so its request gives
-        // the lent value back and is issued no session id.
-        if !COUNTED {
-            request.issued_session = None;
+    let places = {
+        #[inline(always)]
+        |request: &mut PlaceRequest<'_>| {
+            // A placement counted nowhere is a realtime session's set-up. No
+            // response of the gateway bears its answer, so its request gives
+            // the lent value back and is issued no session id.
+            if !COUNTED {
+                request.issued_session = None;
+            }
+            let seen = cache_trace::observe(lent.workers);
+            let held: Option<AskedSingle<'k>> = answer.into();
+            // The carrier's one pointer is the crate's answer. On a target that
+            // builds no client of the controller the carrier has no value, and
+            // no request runs that closure.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let held = held.map(|asked| *asked.0);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let held: Option<
+                smg_grand_central::engine::Asked<'k, ModelWorkerSnapshot>,
+            > = held.map(|asked| match asked.0 {});
+            // The placement goes on behind one look at a miss: a ticket of the
+            // admission step is left for the route's hold there. A copy of
+            // this body built with no answer holds the engine's own call alone,
+            // under the profile the request names ([`place_named`]). An answer
+            // keeps the name its ask stated.
+            let placed = if held.is_some() {
+                engine.place_by(request, held).0
+            } else {
+                place_named(engine, request, inputs.headers)
+            };
+            let placed = placed.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
+            // A limit's refusal names its amount in the cell the request
+            // lends: the miss takes it while the request is at hand.
+            placed_of::<COUNTED>(policies, model_id, seen, placed)
+                .map_err(|miss| miss.naming(request.refusal_amount()))
         }
-        let seen = cache_trace::observe(lent.workers);
-        let held: Option<AskedSingle<'k>> = answer.into();
-        // The carrier's one pointer is the crate's answer. On a target that
-        // builds no client of the controller the carrier has no value, and
-        // no request runs that closure.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let held = held.map(|asked| *asked.0);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let held: Option<smg_grand_central::engine::Asked<'k, ModelWorkerSnapshot>> =
-            held.map(|asked| match asked.0 {});
-        // The placement goes on behind one look at a miss: a ticket of the
-        // admission step is left for the route's hold there. A copy of
-        // this body built with no answer holds the engine's own call alone,
-        // under the profile the request names ([`place_named`]). An answer
-        // keeps the name its ask stated.
-        let placed = if held.is_some() {
-            engine.place_by(request, held).0
-        } else {
-            place_named(engine, request, inputs.headers)
-        };
-        let placed = placed.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
-        // A limit's refusal names its amount in the cell the request
-        // lends: the miss takes it while the request is at hand.
-        placed_of::<COUNTED>(policies, model_id, seen, placed)
-            .map_err(|miss| miss.naming(request.refusal_amount()))
     };
     // The answer says the session id the call was issued, off the value the
     // request was lent ([`Placed::issuing`]): the route writes both on its
@@ -856,7 +860,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
         placed.map(|placed| placed.issuing(issued))
     };
     with_single_request::<false, _>(
-        engine, model_id, lent, ring, wire, &inputs, stated, places, says,
+        engine, model_id, lent, ring, wire, inputs, stated, places, says,
     )
 }
 
@@ -1134,7 +1138,7 @@ fn single_of_by_engine<'k, const COUNTED: bool>(
     let ring = ring.lent();
     let lent = snapshot.lent(pool);
     placed_by_engine::<COUNTED>(
-        engine, policies, model_id, lent, ring, wire, inputs, stated, answer,
+        engine, policies, model_id, lent, ring, wire, &inputs, stated, answer,
     )
 }
 
