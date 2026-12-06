@@ -205,11 +205,15 @@ A load limit is *crossed* once its use reaches its ceiling, and it clears once i
 A load limit has room for a request while it is not crossed, and the request does not take its use past its ceiling.
 While a load limit is crossed, a new request of a band that may wait is held, and no held request is placed.
 
+Only a request of a band that may wait is checked against a load limit.
+Every other request is sent and counted all the same, so the use can stand over the ceiling.
+
 A request larger than a load limit's whole ceiling is an exception: [What can go wrong](#what-can-go-wrong) says when a load limit has room for it.
 
 `used` takes three kinds of name, and [Route by load](route-by-load.md#where-the-numbers-come-from) lists them:
 
 - A `load.` name is a figure from each worker's load report, such as `load.queued`.
+  It stands until the worker's next report, so it still counts work that ended since.
 - `sent.requests` and `sent.tokens` count what this gateway sent a worker since that worker's last report.
   A load limit leaves out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms`.
   A controller counts the sends that it decided, for all its gateways.
@@ -411,6 +415,8 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 | The load reports stop. | A load limit that reads a `load.` name has no room: under `enforce` each request that may wait is held. Alert on `smg_policy_admission_load_limit_workers` at 0 with `smg_policy_admission_load_limit_use_ratio` at 1. |
 | A gateway under a controller shows a load limit with no worker. | It hears no load report, so its own metrics endpoint can show `smg_policy_admission_load_limit_workers` 0 and `smg_policy_admission_load_limit_use_ratio` 1, with one warning in its log. Alert on the controller's series. |
 | Requests end sooner than reports come. | A load limit counts a send past its request's end where the host tells no end or the profile sets `sent_ttl_ms`, and reads high; read loads more often with `--load-monitor-interval`. |
+| A load limit adds `load.running` to `sent.requests`, and requests end sooner than reports come. | The report still counts the ended requests beside the sends in flight: about twice the requests in service, more as the load falls. Find the ceiling under `count-only`. |
+| A load limit's ratio reads over 1. | Under `count-only`, the default, no request waits: each is placed and counted. Under `enforce` the bands that may not wait are sent and counted while the load limit is crossed. |
 | A worker's load figures lag behind its work. | A report then misses the newest sends, and the load limit reads low until one does. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag, where a stage reads the tally. |
 | `sent_report_delay_ms` is longer than that lag. | The load limit counts a send beside the report that states it, and reads high by each such send until a report sampled past the delay: requests that fit wait. |
 | One worker fills while others have room. | A load limit counts the pool, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |
