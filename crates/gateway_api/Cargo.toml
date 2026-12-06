@@ -2,7 +2,7 @@
 name = "smg-gateway-api"
 version = "0.1.0"
 edition = "2021"
-description = "Kubernetes Gateway API and Gateway API Inference Extension support for SMG: resource types and route compiler"
+description = "Kubernetes Gateway API and Gateway API Inference Extension support for SMG: resource types, route compiler and controller"
 license = "Apache-2.0"
 repository = "https://github.com/smg-project/smg"
 readme = "README.md"
@@ -13,9 +13,21 @@ categories = ["network-programming"]
 name = "smg_gateway_api"
 
 [features]
-default = []
+default = ["kubernetes"]
+kubernetes = [
+    "dep:futures",
+    "dep:tracing",
+    "kube/client",
+    "kube/ring",
+    "kube/runtime",
+    "kube/rustls-tls",
+    "tokio/macros",
+    "tokio/time",
+]
 
 [dependencies]
+arc-swap = "1.9.1"
+futures = { workspace = true, optional = true }
 http.workspace = true
 k8s-openapi = { version = "0.28.0", features = ["v1_33"] }
 kube = { version = "4.2.1", default-features = false, features = ["derive"] }
@@ -23,6 +35,8 @@ regex = "1.12"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_yaml.workspace = true
