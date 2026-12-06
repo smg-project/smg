@@ -392,6 +392,21 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `cache_aware` cell whose turns each state the size of their body,
+    // as a gateway states it under a limit of tokens. The one call alone
+    // takes that word (`--entry place`). Under a limit that states an input
+    // kind (`--limit admission --limit-kinds 1`) each turn is charged inside
+    // its decision, by the estimate of its cached part: the count beside the
+    // same run with no `--limit-kinds` is what the estimate costs a turn.
+    Cell {
+        name: "cache_aware_body",
+        document: || preset("cache_aware"),
+        behind: conversations::lends,
+        caller: Some(conversations::caller_sized),
+        fits: fits_the_one_call,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     // The `cache_aware_by_size` cell where the binding that asks names a
     // profile that reads holders by rows of its own. The preset's own
     // binding stands later, so each turn is named its holders from the

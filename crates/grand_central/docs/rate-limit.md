@@ -1,9 +1,9 @@
 # A rate limit in a policy spec: a design
 
-**Status: pieces 1 to 11 and 13 of the [build order](#build-order) are built, piece 12 is built in part, and pieces 14 and 15 are not.
+**Status: pieces 1 to 11 and 13 of the [build order](#build-order) are built, pieces 12 and 14 in part, and piece 15 is not.
 Built: a limit counts and refuses; it trues up in a host's own process, and a single request under a controller.
-A host's own process keeps a budget for each kind of token, and a refusal names the amount with no room; of piece 12 the wire carries it.
-Proposed and not built: a controller's true-up and three budgets for a pair and an `epd` binding, and the estimate at the decision.**
+A host's own process keeps a budget for each kind of token, and charges a single request's cached part by estimate; the wire carries a refusal's amount.
+Proposed and not built: a controller's true-up and three budgets for a pair and an `epd` binding, and a pair's, an encode request's or a controller's estimate.**
 
 A named admission of [the admission step](admission.md) states its `rate_limits`, and this page proposes what a limit there does.
 The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together.
@@ -88,8 +88,8 @@ Both are counted where the engine decides, so one `share` gives each host its pa
 **A token is one of three kinds, and each kind may have a budget of its own.**
 The three cost a fleet differently, so one number for all of them fits none.
 
-Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 23 to 25 and 27 to 29 are built, and no build has row 26.
-A host's own process builds the three budgets, their charge and their correction, and a controller builds them for single requests: no estimate is taken yet.
+Rows 23 to 29 of [What is new](#what-is-new) are this section's: rows 23 to 25 and 27 to 29 are built, and row 26 in part.
+A host's own process builds the three budgets, their charge by a single request's estimate and their correction, and a controller builds them for single requests with no estimate.
 No case of the gateway runs a kind's budget under a controller yet.
 Under a controller an admission that an `epd` or a `pd-pair` binding names takes no kind's budget yet: [The spec](#the-spec) has the two refusals.
 
@@ -258,14 +258,21 @@ Its answers may hold 400,000 tokens.
   A limit charges the body's own size, as its host states it.
   A request that states none is charged one request and no token.
 
-- **Proposed: the kinds at the decision.**
+- **The kinds at the decision.**
   Where a request's profile names the workers that hold its prefix, the engine estimates the cached part: the deepest prefix that one of them holds.
   A limit charges that estimate to its cached budget, and the rest of the body to its uncached one.
 
+- **The estimate is taken ahead of the pick**, among the workers that the request can go to.
+  Where the pick is another worker, the charge stays the deepest holder's part, and the end corrects each budget by the counts it states.
+
+- **A host's own process takes it for a single request**, at the first ask of a new arrival.
+  A pair and an encode request are charged with none, and a controller takes none.
+
 - **With no estimate, the whole body is uncached.**
-  No build takes one yet, so that is every request.
-  The proposal keeps it under a profile that names no holders, and for a request that states no prompt.
+  That is so under a profile that names no holders, and for a request that states no size.
   The uncached budget then carries each request's cached part until its end.
+
+- **A decision that declines a request ahead of its naming charges it whole too**, as where no worker meets a hard demand.
 
 - **Why the estimate.**
   Take prompts of 100,000 tokens with 95,000 cached, under three million uncached tokens a minute.
@@ -278,8 +285,8 @@ Its answers may hold 400,000 tokens.
   With no estimate the cached budget takes the same test.
 
 - **A request that another amount refuses takes no estimate.**
-  The amounts that need none are tested first in every limit, so a flood that the count of requests refuses pays for no estimate.
-  A count-only limit then judges its input kinds as with no estimate: the whole body as uncached.
+  The limits that enforce are asked the amounts that need none first, so a flood that the count of requests refuses pays for no estimate.
+  Every limit then judges such a request as with no estimate: the whole body as uncached.
 
 ### The true-up at a request's end
 
@@ -312,6 +319,11 @@ Its answers may hold 400,000 tokens.
 
 - **A placing call's later decision** settles by the size it states, and gives back and takes, where that call asked the request first.
   So does a ticket's turn, at its first decision and under the spec that issued its ticket.
+
+- **Where the first decision could take an estimate, a later decision of its call takes alone.**
+  It is handed no word of that estimate, so the first charge stands and the end gives nothing back.
+
+- **A ticket keeps the part that was charged as cached**, and its turn's end corrects each input budget by it.
 
 - **A retry is given nothing back**, in any counter: its end only takes what the request used beyond the size it states.
   So it is for a ticket's turn behind a pushed spec, and for a later decision of a turn's call.
@@ -474,8 +486,8 @@ A refusal that a controller makes names its amount at the gateway too: the wire'
 A controller older than that field sends none, and its gateway's message then names no amount.
 
 That order is the order of the test: the last two amounts need the estimate, and a request that an earlier one refuses takes none.
-This build takes no estimate and tests every amount, so the hint counts them all.
-Proposed, with the estimate: the hint counts the amounts that were tested, and a retry behind it may still meet one of the last two.
+Such a request is judged as with no estimate, which tests every amount, so the hint counts them all.
+A request that the charge by its estimate refuses was tested in every amount too.
 
 ## Beside the gateway's own limiter
 
@@ -778,11 +790,24 @@ The request still charges every other limit that has room, so a limit under tria
   A limit that states no kind pays a test for the other's slot, at its decision and at its end.
 
 - **The estimate** is the naming that a profile's stages already read, taken ahead of the charge.
-  Under a profile that names holders a request pays about nothing more for it.
-  Under any other profile no estimate is taken, and nothing is paid.
+  None is taken under a profile that names no holders, nor for a request that states no size.
+
+- **Where the estimate is taken**, a request pays 595.1 to 628.5 instructions more under a count-only limit that states an input kind, and 763.7 to 778.7 under `enforce`.
+  That is 2.03 to 3.65 percent of its decision under `cache_aware`, at 8 and at 64 workers.
+
+- **Where none is taken**, a request under a limit that states an input kind pays 38.0 to 77.8 instructions more.
+
+- **A limit of tokens that states no input kind pays for no estimate.**
+  A request that it charges moves between 24.8 instructions fewer and 6.5 more, and one that it refuses pays 0.9 to 1.3 more.
+
+- **A load limit of the term `sent.uncached_tokens` pays too, with no rate limit written**: 33.8 to 83.9 instructions more a held band's request, 0.09 to 0.28 percent.
+  It reads the naming that a limit's estimate reads: [the admission step](admission.md#one-fact-three-readers) has the row.
+
+- **A spec with no admission** moves between 19.7 instructions fewer a request and 12.3 more.
+  A request under a limit of requests alone reads level.
 
 - **A request that an uncached or a cached budget refuses** has paid the estimate, and takes no pick.
-  A flood that the count of requests refuses pays none: every limit tests that amount first.
+  A flood that the count of requests refuses pays none: the limits that enforce are asked that amount first.
 
 - **Inside a tree that the host lends**, the estimate is one read-only descent more.
   No run has counted it.
@@ -993,7 +1018,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 11. **Three budgets**, in a host's own process, on pieces 9 and 10.
     Built: the three words, the counter's slot, the charge and its correction, the answer's amount, the label `amount` and the series of tokens.
 
-    A decision takes no estimate until piece 14: it charges the whole body as uncached.
+    Piece 14 gives a single request's decision its estimate: any other charges the whole body as uncached.
     A controller's validator refuses a kind's budget of an admission that is on and that a `pd-pair` binding names, until a controller trues a pair up.
     A controller's validator refuses a kind's budget of an admission that is on and that an `epd` binding names, until a controller trues such a request up.
 
@@ -1013,6 +1038,9 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 14. **The estimate at the decision**, on piece 12 of [the admission step's build order](admission.md#build-order).
     That piece has a held band's request take its step inside its binding's naming.
     This one takes that naming ahead of the charge, where a limit states an input kind.
+
+    Built: in a host's own process, for a single request under a profile that names holders, at its first ask.
+    Not built: the estimate for a pair or an encode request.
 
 15. **A cluster proof.**
     One tenant's flood beside other tenants, with the limit and without.

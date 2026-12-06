@@ -1344,6 +1344,9 @@ struct Limited {
     /// Whether a limit of the list states a kind's budget
     /// ([`Limit::counts_by_kind`]): said once, as the word above is.
     by_kind: bool,
+    /// Whether a limit of the list states the budget of an input kind
+    /// ([`Limit::takes_estimate`]): said once, as the words above are.
+    estimates: bool,
 }
 
 /// The admissions of a document that are on, and what the engine keeps of
@@ -1433,8 +1436,28 @@ impl Admitted {
             enforces: limits.iter().any(Limit::enforces),
             trues,
             by_kind: limits.iter().any(Limit::counts_by_kind),
+            estimates: limits.iter().any(Limit::takes_estimate),
             limits: limits.into(),
         });
+    }
+
+    /// Whether a limit of an admission that is on states the budget of an
+    /// input kind ([`Limit::takes_estimate`]). A request of such a list is
+    /// charged by the estimate of its cached part, where its decision
+    /// takes one ([`Self::estimates_at`]).
+    pub(crate) fn takes_estimates(&self) -> bool {
+        self.limited.iter().any(|limited| limited.estimates)
+    }
+
+    /// Whether a limit of the admission at `place`, among those that state
+    /// a limit ([`Self::limited_place_of`]), states the budget of an input
+    /// kind ([`Limit::takes_estimate`]): what the limits' step reads of a
+    /// list under a document that takes estimates, beside what it reads
+    /// of every list ([`Self::kept_of`]). A list with no such limit
+    /// charges a request's whole body as it did.
+    pub(crate) fn estimates_at(&self, place: usize) -> bool {
+        let limited = self.limited.get(place);
+        limited.is_some_and(|limited| limited.estimates)
     }
 
     /// The limits of the admission the binding at `at` names, where that

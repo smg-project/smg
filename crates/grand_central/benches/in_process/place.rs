@@ -215,12 +215,37 @@ pub(super) fn asks() -> Option<bool> {
 /// the turn states a route's rule ([`ruled::admits`]), which a decision
 /// made inside the tree asks ahead of the tree's write.
 pub(super) fn turn(host: &Host, prompt: &conversations::Turn<'_>, rule: bool) -> Option<u32> {
+    turn_of::<false>(host, prompt, rule)
+}
+
+/// [`turn`] by a host that states the size of each request's body, as a
+/// gateway does under a limit of tokens: the count of the turn's token
+/// ids. A limit of tokens charges it, and a limit that states an input
+/// kind charges it by the estimate of its cached part. A cell of its own
+/// asks it (`cache_aware_body`), so no other cell's turn holds a test of a
+/// body.
+pub(super) fn turn_sized(host: &Host, prompt: &conversations::Turn<'_>, rule: bool) -> Option<u32> {
+    turn_of::<true>(host, prompt, rule)
+}
+
+/// The one body of a conversation's turn by the one call ([`turn`],
+/// [`turn_sized`]): under `SIZED` the request states the size of its body.
+/// In line at both, each compiled with its own word.
+#[inline(always)]
+fn turn_of<const SIZED: bool>(
+    host: &Host,
+    prompt: &conversations::Turn<'_>,
+    rule: bool,
+) -> Option<u32> {
     let admits = ruled::admits(rule);
     let request = {
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
         request.prompt.tokens = Some(prompt.tokens);
         request.prompt.entry = Some(prompt);
         request.admits = admits;
+        if SIZED {
+            request.body_tokens = prompt.tokens.len() as u32;
+        }
         request
     };
     let mut answer = host.engine.place(&request);
