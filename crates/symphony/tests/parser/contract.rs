@@ -1403,6 +1403,12 @@ const M3_OUTPUTS: &[&str] = &[
     "</mm:think><tool_call>\n<invoke name=\"f\"><a>x</a><invoke name=\"g\"><b>y</b></invoke>\n\
      </tool_call>",
     "</mm:think><tool_call>\n<invoke name=\"f\"><opts><a>1</a><b>tex</tool_call>Sunny.",
+    // An element left open: a string and a list closed through by the close of the element
+    // around them, a value the next invoke's opening finds open, and one the invoke's close does.
+    "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[\
+     <opts>]<]minimax[>[<unit>C]<]minimax[>[</opts>]<]minimax[>[<tags>]<]minimax[>[<item>a\
+     ]<]minimax[>[</tags>]<]minimax[>[<days>5]<]minimax[>[<invoke name=\"f\">\
+     ]<]minimax[>[<city>NYC]<]minimax[>[<days>2]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
     "<tool_call>\n<invoke name=\"f\"><expr>a < b and c > d</expr>junk<n>1</n><q>a <b> c</q>\
      </x></invoke>\n</tool_call>",
     "<tool_call>\n<invoke name=\"get_weather\"><city> </city><año>2024</año><opts><deep><item>\
@@ -1425,6 +1431,12 @@ const M3_OUTPUTS: &[&str] = &[
     "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city></invoke>\n</ci</tool_call>",
     "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city></invoke>\n</ci",
     "<tool_call>\nprose where an invoke should be\n</tool_call>",
+    // A closing tag of another name behind the separator, closing a string and an item, and the
+    // element's own close after it.
+    "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[\
+     <city>Paris]<]minimax[>[</town>]<]minimax[>[</city>]<]minimax[>[<tags>]<]minimax[>[<item>a\
+     ]<]minimax[>[</itm>]<]minimax[>[<item>]<]minimax[>[</tags>]<]minimax[>[<days>3]<]minimax[>[\
+     </day>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
     "</mm:think>Hello, no call.]<]minimax[>[ And a stray separator.",
     "Plain prose with no marker at all.",
     "<mm:think>Only a thought.",
@@ -2921,10 +2933,16 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
                 ) && text.text.is_empty();
                 after_the_stops_word = stops_word;
                 // A word of a reading that costs the call nothing (a closing tag that names
-                // nothing open, ignored): the call stays whole, and its end checks its arguments
-                // as for a call no word was said about. No quote with nothing behind it follows.
-                let costs_nothing =
-                    matches!(why, MalformedReason::StrayClosingTag) && text.text.is_empty();
+                // nothing open, ignored; an element left open, or closed by a closing tag of
+                // another name, closed with what it holds): the call stays whole unless a refusal
+                // says otherwise, and its end checks its arguments as for a call no word was said
+                // about. No quote with nothing behind it follows.
+                let costs_nothing = matches!(
+                    why,
+                    MalformedReason::StrayClosingTag
+                        | MalformedReason::OpenAtTheParentsClose
+                        | MalformedReason::MisnamedClosingTag
+                ) && text.text.is_empty();
                 for index in &started {
                     if !ended.contains(index)
                         && !malformed_inside.contains(index)
