@@ -118,9 +118,10 @@ In the third terminal, start the gateway with this line:
   --grand-central on --policy-spec policy.yaml
 ```
 
-About 100 lines come out at once, and none names Grand Central.
-The line `Policy: document policy.yaml` names your file, and comes out before the gateway reads it.
-A start that refuses the spec prints that line too, then an `Error:` line that holds `Grand Central:` and the reason.
+About 100 lines come out at once.
+Look for the one that ends `Grand Central decides in process, by the policy spec policy.yaml`: the gateway has read your spec and taken it.
+A start that refuses the spec never prints that line: it ends with an `Error:` line that holds `Grand Central:` and the reason.
+
 Three other lines look wrong but are not:
 
 - "Workers initialized: 0 total, 0 healthy" comes before the workers register.

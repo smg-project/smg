@@ -95,8 +95,9 @@ Some facts about the file:
 - The gateway reads it once, at the start; an edit needs a restart, and a restart empties the kept decisions.
 - A relative path is read from the folder you start the gateway in.
 - A file with the extension `json`, in any letter case, is read as JSON, and any other name as YAML.
-- The start prints `Policy: document policy.yaml` as soon as it has read the command line.
+- The start prints `Policy: spec policy.yaml` as soon as it has read the command line.
   A start that refuses the file prints that line too, then an `Error:` line that holds `Grand Central:` and the reason.
+- Once the gateway has taken the spec, one log line says `Grand Central decides in process, by the policy spec policy.yaml`.
 - Under `--enable-igw`, or a discovery flag that turns IGW mode on, the start prints no `Policy:` line.
 
 ## What the start refuses
