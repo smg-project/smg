@@ -30,6 +30,7 @@ use tracing::{debug, error, warn};
 use super::{
     cache_partition::{self, CachePartitionDemand},
     context_length::{output_budget, pair_context_length},
+    encode::PreparedInputPlan,
     helpers,
     pd_protocol::{EncodeHandoff, PdProtocol},
     ContextRequirements,
@@ -156,6 +157,18 @@ type EncodePrefillDecodeWorkerSelection = (
 /// An EPD selection as the placement answers its pair: the prefill and the
 /// decode each as a [`Placed`], which that side's load guard is made from.
 type PlacedEpdSelection = (Vec<EncodeWorkerAssignment>, Placed, Placed, RuntimeType);
+
+/// Whether SGLang Managed EPD (`PreparedInput`) selection/retry may fall back
+/// to Managed Prefill local vision encoding when no healthy/compatible Encode
+/// pipeline is available.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum LocalEncodeFallbackDemand {
+    /// Local encode fallback is disabled for this request.
+    #[default]
+    Disabled,
+    /// Allow falling back to Managed Prefill local encoding when compatible Encode workers are unavailable.
+    Enabled,
+}
 
 /// Grand Central's ask of an encode request with items, to make again with
 /// another filter in the request's filter's place: its arm lends it to the
@@ -957,6 +970,10 @@ impl WorkerSelectionStage {
                         ));
                     }
                 };
+                let local_fallback_demand = match ctx.state.encode_outputs.as_ref() {
+                    Some(EncodeOutputs::PreparedInput(_)) => LocalEncodeFallbackDemand::Enabled,
+                    _ => LocalEncodeFallbackDemand::Disabled,
+                };
                 // A request of this mode that carries no item is a pair's,
                 // and an admission of a pair's plan may hold it. It waits
                 // for its turn here as the pair mode's does, and is asked
@@ -970,12 +987,12 @@ impl WorkerSelectionStage {
                     let request: &RequestContext = ctx;
                     let placement = PlacementInputs {
                         hold: self.lends_a_pair_hold().then_some(&hold),
-                        ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
+                        ..inputs.placement(None)
                     };
                     let admitting = self.admit_selection_within_budget(
                         ctx,
                         accepted,
-                        self.admit_encode_prefill_decode_workers(
+                        Box::pin(self.admit_encode_prefill_decode_workers_with_fallback(
                             model_id,
                             placement,
                             ctx.state.sticky_key.as_deref(),
@@ -987,6 +1004,7 @@ impl WorkerSelectionStage {
                                 image_fanout: ctx.state.image_anchor.is_some(),
                                 partition,
                             },
+                            local_fallback_demand,
                             // This mode captures no context requirements, so
                             // this call reads the budget off the body, and
                             // the media's counts off what the stage holds of
@@ -996,14 +1014,14 @@ impl WorkerSelectionStage {
                             // decides. The call takes its references by
                             // value.
                             move || EncodeStated {
-                                stated: caller()
-                                    .limited(output_budget(&request.input.request_type)),
+                                stated:
+                                    caller().limited(output_budget(&request.input.request_type)),
                                 media: multimodal::media_counts(
                                     request.state.multimodal_intermediate.as_ref(),
                                     request.state.multimodal_refs.as_ref(),
                                 ),
                             },
-                        ),
+                        )),
                     );
                     let admitted = admitting.await;
                     let Some(turn) = placement::turn(hold, &self.policy_registry) else {
@@ -1012,6 +1030,16 @@ impl WorkerSelectionStage {
                     drop(admitted);
                     (hold, accepted) = held_turn(turn, accepted).await?;
                 };
+                let local_encode_fallback =
+                    !encode_item_hashes.is_empty() && encode_assignments.is_empty();
+                ctx.state.local_encode_fallback = local_encode_fallback;
+                if local_encode_fallback {
+                    self.record_selection_local_fallback(
+                        inputs.model_id,
+                        prefill.as_ref(),
+                        decode.worker().as_ref(),
+                    );
+                }
                 (
                     WorkerSelection::Disaggregated {
                         encode_assignments: if encode_assignments.is_empty() {
@@ -1063,11 +1091,12 @@ impl WorkerSelectionStage {
         }
 
         if let Some(plan) = ctx.state.multimodal_refs.as_ref() {
-            if let Err(err) = multimodal::ensure_selection_supports_media_refs(
+            if let Err(err) = multimodal::ensure_selection_supports_media_refs_with_fallback(
                 &workers,
                 plan,
                 ctx.state.media_refs_pipeline,
                 inputs.demand.refs_stripped_decode,
+                ctx.state.local_encode_fallback,
             ) {
                 return Err(err.into_response());
             }
@@ -1320,6 +1349,136 @@ impl WorkerSelectionStage {
         };
         ensure_selection_meets_partition(&workers, partition, model_id)?;
 
+        ctx.workers = Some(workers);
+        Ok(())
+    }
+
+    /// Re-select workers after a Managed EPD encode RPC failure (before client output):
+    /// - `allow_local_fallback = false`: switch once to another healthy compatible E (`ctx.tried`
+    ///   excludes failed E URL(s) without excluding P/D), keeping external-encode mode.
+    /// - `allow_local_fallback = true`: fall back directly to a compatible `local_encode_fallback`
+    ///   Prefill/Decode pair without selecting any external E.
+    pub(crate) async fn reselect_epd_on_encode_failure(
+        &self,
+        ctx: &mut DispatchContext,
+        plan: &ExecutionPlan,
+        prepared_plan: &PreparedInputPlan,
+        allow_local_fallback: bool,
+    ) -> Result<(), Response> {
+        let text = ctx.routing.routing_text.as_deref();
+        let tokens = Some(plan.routing_token_ids()).filter(|ids| !ids.is_empty());
+        let rid_key = if ctx.routing.rid.is_none() {
+            None
+        } else if let Some(key) = self
+            .policy_registry
+            .derive_rid_key(ctx.routing.rid.as_deref())
+        {
+            Some(key)
+        } else {
+            ctx.routing.rid = None;
+            None
+        };
+        let cache_namespace = ctx.routing.cache_namespace;
+        let headers = ctx.headers.as_ref();
+        let model_id = ctx.model_id.as_str();
+        let wire = Some(ctx.wire);
+        let media_refs = ctx.wire.requires_media_refs;
+        let partition = ctx.routing.cache_partition;
+        let media = retry_media(ctx).with_refs_stripped_decode(
+            self.refs_stripped_decode(media_refs, ctx.routing.language_model_reads_grids),
+        );
+        let ledger = &ctx.ledger;
+        let decided_on = ctx.constraint_decided_on;
+        let pinned = |worker: &dyn Worker| {
+            let needs_refs_check = match worker.worker_type() {
+                WorkerType::Encode => true,
+                WorkerType::Prefill => allow_local_fallback,
+                WorkerType::Decode | WorkerType::Regular => false,
+            };
+            (!media_refs || !needs_refs_check || media.accepts_refs(worker))
+                && ledger.admits(worker)
+                && decided_on.is_none_or(|decoding| decoding.decides_alike(worker))
+                && partition.met_by(worker)
+        };
+        let inputs = PlacementInputs {
+            text,
+            tokens,
+            headers,
+            rid_key,
+            rid: ctx.routing.rid.as_deref(),
+            cache_namespace,
+            candidate_filter: Some(&pinned),
+            tried: &ctx.tried,
+            hold: None,
+            asked_again: false,
+        };
+        let before = &ctx.workers;
+        let policies = &self.policy_registry;
+        let caller = ctx.caller.as_ref();
+        let media_counts = prepared_plan.media_counts();
+        let restated = move || {
+            let kept = before
+                .as_ref()
+                .and_then(WorkerSelection::decode)
+                .map_or_else(placement::Stated::nothing, Placed::stated);
+            EncodeStated {
+                stated: policies.callers().states(kept, headers, caller),
+                media: media_counts,
+            }
+        };
+        let demand = EpdDemands {
+            wire,
+            encode: media,
+            decode_vision: false,
+            image_fanout: false,
+            partition,
+        };
+        if !allow_local_fallback {
+            let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+            if !self.has_compatible_encode_for_pd(&snapshot, demand, &inputs) {
+                return Err(self.selection_failure(model_id, &[WorkerType::Encode], wire, media));
+            }
+        }
+        let ((encode_assignments, prefill, decode, runtime_type), guard) = if allow_local_fallback {
+            self.admit_local_encode_fallback_workers(
+                model_id,
+                inputs,
+                ctx.sticky_key.as_deref(),
+                demand,
+                LocalEncodeFallbackDemand::Enabled,
+                || restated().stated,
+            )
+            .await
+            .map_err(|refusal| {
+                self.report_refusal(
+                    "WorkerSelectionStage::reselect_epd_on_encode_failure",
+                    ctx.request_id.as_deref(),
+                    &ctx.model_id,
+                    refusal,
+                )
+            })?
+        } else {
+            self.admit_encode_prefill_decode_workers_with_fallback(
+                model_id,
+                inputs,
+                ctx.sticky_key.as_deref(),
+                prepared_plan.hashes(),
+                demand,
+                LocalEncodeFallbackDemand::Disabled,
+                &restated,
+            )
+            .await?
+        };
+        let local_encode_fallback = encode_assignments.is_empty();
+        ctx.local_encode_fallback = local_encode_fallback;
+        ctx.pd_prefill_guard = Some(guard);
+        let workers = WorkerSelection::Disaggregated {
+            encode_assignments: (!encode_assignments.is_empty()).then_some(encode_assignments),
+            prefill,
+            decode,
+            runtime_type,
+        };
+        ensure_selection_meets_partition(&workers, partition, model_id)?;
         ctx.workers = Some(workers);
         Ok(())
     }
@@ -1788,6 +1947,7 @@ impl WorkerSelectionStage {
     /// a classic pair does at the pair stage ([`Self::pair_decider`]). A
     /// classic request pinned to a wire reads the cell and nothing more of
     /// who decides.
+    #[cfg(any(test, feature = "test-util"))]
     async fn admit_encode_prefill_decode_workers(
         &self,
         model_id: &str,
@@ -1797,28 +1957,226 @@ impl WorkerSelectionStage {
         demand: EpdDemands,
         stated: impl Fn() -> EncodeStated + Sync,
     ) -> Result<(AdmittedEpdSelection, PrefillAhead), Response> {
-        // The route keeps its controller's side until the answer is placed:
-        // the ask borrows it.
+        self.admit_encode_prefill_decode_workers_with_fallback(
+            model_id,
+            inputs,
+            sticky_key,
+            encode_item_hashes,
+            demand,
+            LocalEncodeFallbackDemand::Disabled,
+            stated,
+        )
+        .await
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_selection_local_fallback(
+        &self,
+        model_id: &str,
+        prefill: &dyn Worker,
+        decode: &dyn Worker,
+    ) {
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let reason = if Self::available_workers(&snapshot, RoutingPool::GrpcEncode).is_empty() {
+            "no_healthy_encode_worker"
+        } else {
+            "no_compatible_encode_worker"
+        };
+        Metrics::record_epd_encode_fallback(model_id, STAGE_SELECTION, reason);
+        warn!(
+            model_id,
+            prefill = %prefill.redacted_url(),
+            decode = %decode.redacted_url(),
+            reason,
+            "SGLang Managed EPD selection fell back to Prefill local vision encoding"
+        );
+    }
+
+    /// Determine whether a Controller-managed EPD request should bypass `ask_encode`
+    /// straight to `ask_pd_pair` and whether local fallback is available on `NoEndpoints` shed.
+    fn controller_encode_fallback_mode(
+        &self,
+        model_id: &str,
+        demand: EpdDemands,
+        inputs: &PlacementInputs<'_>,
+        local_fallback: LocalEncodeFallbackDemand,
+    ) -> (bool, bool) {
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let fallback_available =
+            self.has_available_local_encode_fallback(&snapshot, demand, local_fallback);
+        let prefer_fallback_pd =
+            fallback_available && !self.has_compatible_encode_for_pd(&snapshot, demand, inputs);
+        (prefer_fallback_pd, fallback_available)
+    }
+
+    /// Map failed Prefill/Decode/Encode acquisition to an HTTP error, omitting Encode
+    /// from missing roles when no external encode items remain (`no_encode_items`).
+    fn map_epd_acquire_failure(
+        &self,
+        model_id: &str,
+        no_encode_items: bool,
+        error: PrefillAcquireError<EpdSelectionFailure>,
+    ) -> Response {
+        Self::acquire_failure(model_id, error, |failure| {
+            match failure {
+                EpdSelectionFailure::EncodeNotSupported => {
+                    return multimodal::MmRefsError::EncodeNotSupported.into_response()
+                }
+                EpdSelectionFailure::EncodeVisionUnsupported => {
+                    return self.vision_refusal(model_id, "encode workers")
+                }
+                EpdSelectionFailure::HintsNotApplied => {
+                    return multimodal::MmRefsError::HintsNotAppliedBySelection.into_response()
+                }
+                EpdSelectionFailure::Placement(failure) => {
+                    return self.pair_failure(model_id, *failure)
+                }
+                EpdSelectionFailure::EcIncompatible => {
+                    warn!(model_id, "No compatible EC producer/consumer pair; check EC connector and role metadata");
+                    let mut response = error::service_unavailable("ec_incompatible_pair", "No compatible EC producer/consumer pair; check E/P connector and role configuration and update servicer/proto metadata");
+                    mark_non_retryable(&mut response);
+                    return response;
+                }
+                EpdSelectionFailure::DecodeVisionUnsupported => {
+                    return self.vision_refusal(model_id, "decode workers")
+                }
+                EpdSelectionFailure::CachePartitionUnsupported(partition) => {
+                    return partition
+                        .refusal(model_id, "prefill/decode pairs that meet the other demands")
+                }
+                EpdSelectionFailure::Unavailable => {}
+            }
+            // Encode is a demanded role only when external encode items remain;
+            // an idle-but-vetoed encode pool must not shed text or P-local fallback.
+            let roles: &[WorkerType] = if no_encode_items {
+                &[WorkerType::Prefill, WorkerType::Decode]
+            } else {
+                &[WorkerType::Prefill, WorkerType::Decode, WorkerType::Encode]
+            };
+            self.selection_failure(model_id, roles, None, MediaDemands::NONE)
+        })
+    }
+
+    /// Select and admit a compatible Managed Prefill+Decode pair directly for local-encode fallback.
+    async fn admit_local_encode_fallback_workers(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        sticky_key: Option<&str>,
+        demand: EpdDemands,
+        local_fallback: LocalEncodeFallbackDemand,
+        stated: impl Fn() -> placement::Stated + Sync,
+    ) -> Result<(AdmittedEpdSelection, PrefillAhead), Response> {
         let decider;
         let mut answer = None;
         let own = placement::OwnPlacer(self.policy_registry.engine());
         if demand.wire.is_none() || own.0.is_some() {
             decider = own.decider(&self.policy_registry);
             if let placement::Decider::Controller(asking) = &decider {
-                let ask = if encode_item_hashes.is_empty() {
-                    self.ask_pd_pair(asking, model_id, inputs, demand.wire, stated().stated)
+                if let Some(ask) = self.ask_pd_pair(asking, model_id, inputs, demand.wire, stated())
+                {
+                    answer = Some(ask.await);
+                }
+            }
+        }
+        let mut ran = false;
+        acquire_prefill(
+            self.prefill_admission.as_deref(),
+            sticky_key,
+            |(_, prefill, _, _): &PlacedEpdSelection| prefill,
+            |capacity| {
+                let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+                self.select_local_encode_fallback(
+                    &snapshot,
+                    model_id,
+                    inputs.at_run(&mut ran),
+                    demand,
+                    local_fallback,
+                    capacity,
+                    || EncodeStated {
+                        stated: stated(),
+                        media: MediaCounts::NONE,
+                    },
+                    false,
+                    answer.take(),
+                    EpdSelectionFailure::Unavailable,
+                )
+            },
+            |(assignments, prefill, decode, runtime)| {
+                let (prefill, unsent) = prefill.unsent();
+                ((assignments, prefill, decode, runtime), unsent)
+            },
+        )
+        .await
+        .map_err(|error| self.map_epd_acquire_failure(model_id, true, error))
+    }
+
+    /// Select and admit an EPD pipeline, falling back to `local_encode_fallback`
+    /// when no compatible healthy Encode pipeline is available.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the controller-ask path keeps the fallback retry boxed out of the hot future"
+    )]
+    async fn admit_encode_prefill_decode_workers_with_fallback(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        sticky_key: Option<&str>,
+        encode_item_hashes: &[Vec<u8>],
+        demand: EpdDemands,
+        local_fallback: LocalEncodeFallbackDemand,
+        stated: impl Fn() -> EncodeStated + Sync,
+    ) -> Result<(AdmittedEpdSelection, PrefillAhead), Response> {
+        // The route keeps its controller's side until the answer is placed:
+        // the ask borrows it.
+        let decider;
+        let (mut answer, mut controller_local_fallback) = (None, false);
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        if demand.wire.is_none() || own.0.is_some() {
+            decider = own.decider(&self.policy_registry);
+            if let placement::Decider::Controller(asking) = &decider {
+                if encode_item_hashes.is_empty() {
+                    if let Some(ask) =
+                        self.ask_pd_pair(asking, model_id, inputs, demand.wire, stated().stated)
+                    {
+                        answer = Some(ask.await);
+                    }
                 } else {
-                    self.ask_encode(
+                    let (prefer_fallback_pd, fallback_available) = self
+                        .controller_encode_fallback_mode(model_id, demand, &inputs, local_fallback);
+                    if prefer_fallback_pd {
+                        if let Some(ask) =
+                            self.ask_pd_pair(asking, model_id, inputs, demand.wire, stated().stated)
+                        {
+                            answer = Some(ask.await);
+                            controller_local_fallback = true;
+                        }
+                    } else if let Some(ask) = self.ask_encode(
                         asking,
                         model_id,
                         inputs,
                         encode_item_hashes,
                         demand,
                         stated(),
-                    )
-                };
-                if let Some(ask) = ask {
-                    answer = Some(ask.await);
+                    ) {
+                        let first = ask.await;
+                        if first.is_no_endpoints_shed() && fallback_available {
+                            drop(first);
+                            if let Some(pd_ask) = self.ask_pd_pair(
+                                asking,
+                                model_id,
+                                inputs,
+                                demand.wire,
+                                stated().stated,
+                            ) {
+                                answer = Some(pd_ask.await);
+                                controller_local_fallback = true;
+                            }
+                        } else {
+                            answer = Some(first);
+                        }
+                    }
                 }
             }
         }
@@ -1829,14 +2187,16 @@ impl WorkerSelectionStage {
             sticky_key,
             |(_, prefill, _, _): &PlacedEpdSelection| prefill,
             |capacity| {
-                self.placed_encode_prefill_decode_workers(
+                self.placed_encode_prefill_decode_workers_with_fallback(
                     model_id,
                     inputs.at_run(&mut ran),
                     encode_item_hashes,
                     demand,
+                    local_fallback,
                     capacity,
                     &stated,
                     answer.take(),
+                    controller_local_fallback,
                 )
             },
             // As for a PD pair: what the prefill's answer owes its send goes
@@ -1849,45 +2209,7 @@ impl WorkerSelectionStage {
         )
         .await
         .map_err(|error| {
-            Self::acquire_failure(model_id, error, |failure| {
-                match failure {
-                    EpdSelectionFailure::EncodeNotSupported => {
-                        return multimodal::MmRefsError::EncodeNotSupported.into_response()
-                    }
-                    EpdSelectionFailure::EncodeVisionUnsupported => {
-                        return self.vision_refusal(model_id, "encode workers")
-                    }
-                    EpdSelectionFailure::HintsNotApplied => {
-                        return multimodal::MmRefsError::HintsNotAppliedBySelection
-                            .into_response()
-                    }
-                    EpdSelectionFailure::Placement(failure) => {
-                        return self.pair_failure(model_id, *failure)
-                    }
-                    EpdSelectionFailure::EcIncompatible => {
-                        warn!(model_id, "No compatible EC producer/consumer pair; check EC connector and role metadata");
-                        let mut response = error::service_unavailable("ec_incompatible_pair", "No compatible EC producer/consumer pair; check E/P connector and role configuration and update servicer/proto metadata");
-                        mark_non_retryable(&mut response);
-                        return response
-                    }
-                    EpdSelectionFailure::DecodeVisionUnsupported => {
-                        return self.vision_refusal(model_id, "decode workers")
-                    }
-                    EpdSelectionFailure::CachePartitionUnsupported(partition) => {
-                        return partition.refusal(model_id, "prefill/decode pairs that meet the other demands")
-                    }
-                    EpdSelectionFailure::Unavailable => {}
-                }
-                // Encode is a demanded role only when the request carries
-                // encode items; an idle-but-vetoed encode pool must not shed
-                // a text-only request.
-                let roles: &[WorkerType] = if encode_item_hashes.is_empty() {
-                    &[WorkerType::Prefill, WorkerType::Decode]
-                } else {
-                    &[WorkerType::Prefill, WorkerType::Decode, WorkerType::Encode]
-                };
-                self.selection_failure(model_id, roles, None, MediaDemands::NONE)
-            })
+            self.map_epd_acquire_failure(model_id, encode_item_hashes.is_empty(), error)
         })
     }
 
@@ -3718,6 +4040,7 @@ impl WorkerSelectionStage {
     ///
     /// The generation is read here, once, and the selection runs over it
     /// ([`Self::encode_selection_over`]).
+    #[cfg(any(test, feature = "test-util"))]
     #[expect(
         clippy::too_many_arguments,
         reason = "the encode selection's own arguments, and the answer it is handed"
@@ -3732,13 +4055,57 @@ impl WorkerSelectionStage {
         stated: impl FnOnce() -> EncodeStated,
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
+        self.placed_encode_prefill_decode_workers_with_fallback(
+            model_id,
+            inputs,
+            encode_item_hashes,
+            demand,
+            LocalEncodeFallbackDemand::Disabled,
+            prefill_capacity,
+            stated,
+            answer,
+            false,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the encode selection's own arguments plus optional local fallback demand"
+    )]
+    fn placed_encode_prefill_decode_workers_with_fallback(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        encode_item_hashes: &[Vec<u8>],
+        demand: EpdDemands,
+        local_fallback: LocalEncodeFallbackDemand,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+        stated: impl FnOnce() -> EncodeStated,
+        answer: Option<placement::AskedPair<'_>>,
+        controller_local_fallback: bool,
+    ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        if controller_local_fallback {
+            return self.select_local_encode_fallback(
+                &snapshot,
+                model_id,
+                inputs,
+                demand,
+                local_fallback,
+                prefill_capacity,
+                stated,
+                false,
+                answer,
+                EpdSelectionFailure::Unavailable,
+            );
+        }
         self.encode_selection_over(
             snapshot,
             model_id,
             inputs,
             encode_item_hashes,
             demand,
+            local_fallback,
             prefill_capacity,
             stated,
             None,
@@ -3834,6 +4201,7 @@ impl WorkerSelectionStage {
         inputs: PlacementInputs<'_>,
         encode_item_hashes: &[Vec<u8>],
         demand: EpdDemands,
+        local_fallback: LocalEncodeFallbackDemand,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: EncodeStated,
         answer: Option<placement::AskedPair<'_>>,
@@ -3940,6 +4308,7 @@ impl WorkerSelectionStage {
                 inputs,
                 encode_item_hashes,
                 demand,
+                local_fallback,
                 prefill_capacity,
                 || stated,
                 Some(&ask),
@@ -4040,6 +4409,199 @@ impl WorkerSelectionStage {
     ///
     /// Inlined by force into its two callers, where `again` is a constant:
     /// a classic request's lines hold no test of it.
+    /// Return `true` when at least one `local_encode_fallback`-capable Prefill+Decode pair
+    /// satisfies wire and cache-partition requirements.
+    fn local_encode_pair_exists(
+        pairs: &PdPairIndex,
+        wire: Option<WireConstraint>,
+        partition: CachePartitionDemand,
+        available_only: bool,
+        shedding: bool,
+    ) -> bool {
+        let worker_admitted = |w: &dyn Worker| {
+            !available_only
+                || w.is_available()
+                || (!shedding && overload::vetoed_by_overload_alone(w))
+        };
+        pairs
+            .prefill
+            .iter()
+            .zip(&pairs.partners)
+            .filter(|(prefill, _)| {
+                WireConstraint::admits(wire, prefill.as_ref())
+                    && partition.met_by(prefill.as_ref())
+                    && worker_admitted(prefill.as_ref())
+                    && prefill
+                        .prepared_input()
+                        .is_some_and(|cap| cap.local_encode_fallback)
+            })
+            .any(|(prefill, partners)| {
+                partners.iter().any(|decode| {
+                    WireConstraint::admits(wire, decode.as_ref())
+                        && partition.met_by(decode.as_ref())
+                        && worker_admitted(decode.as_ref())
+                        && prepared_input::local_encode_compatible(
+                            prefill.as_ref(),
+                            decode.as_ref(),
+                        )
+                })
+            })
+    }
+
+    /// Return `true` when an available `local_encode_fallback` pair can serve the request.
+    fn has_available_local_encode_fallback(
+        &self,
+        snapshot: &ModelWorkerSnapshot,
+        demand: EpdDemands,
+        local_fallback: LocalEncodeFallbackDemand,
+    ) -> bool {
+        if local_fallback != LocalEncodeFallbackDemand::Enabled {
+            return false;
+        }
+        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        Self::local_encode_pair_exists(
+            &pairs,
+            demand.wire,
+            demand.partition,
+            true,
+            self.worker_registry.overload_shed_enabled(),
+        )
+    }
+
+    /// Return `true` when at least one admitted Encode worker is compatible with an admitted P+D pair.
+    fn has_compatible_encode_for_pd(
+        &self,
+        snapshot: &ModelWorkerSnapshot,
+        demand: EpdDemands,
+        inputs: &PlacementInputs<'_>,
+    ) -> bool {
+        let shedding = self.worker_registry.overload_shed_enabled();
+        let admits_worker = |w: &dyn Worker| {
+            w.is_available() || (!shedding && overload::vetoed_by_overload_alone(w))
+        };
+        let capable = |worker: &Arc<dyn Worker>| {
+            !inputs.tried.iter().any(|u| u == worker.url())
+                && admits_worker(worker.as_ref())
+                && WireConstraint::admits(demand.wire, worker.as_ref())
+                && demand.encode.accepts(worker.as_ref())
+                && match PdProtocol::encode_handoff(worker.metadata().spec.runtime_type) {
+                    Some(EncodeHandoff::PreparedInput) => worker.prepared_input().is_some(),
+                    Some(EncodeHandoff::Push) => ec_role(worker.as_ref(), "ec_producer"),
+                    Some(EncodeHandoff::Rendezvous) => !demand.encode.media_refs,
+                    None => false,
+                }
+        };
+        let encoders: Vec<&Arc<dyn Worker>> = snapshot
+            .pool(RoutingPool::GrpcEncode)
+            .iter()
+            .filter(|w| capable(w))
+            .collect();
+        if encoders.is_empty() {
+            return false;
+        }
+        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        pairs
+            .prefill
+            .iter()
+            .zip(&pairs.partners)
+            .filter(|(prefill, _)| {
+                admits_worker(prefill.as_ref())
+                    && WireConstraint::admits(demand.wire, prefill.as_ref())
+                    && demand.partition.met_by(prefill.as_ref())
+            })
+            .any(|(prefill, partners)| {
+                partners.iter().any(|decode| {
+                    admits_worker(decode.as_ref())
+                        && WireConstraint::admits(demand.wire, decode.as_ref())
+                        && demand.partition.met_by(decode.as_ref())
+                        && encoders.iter().any(|e| {
+                            let runtime = prefill.metadata().spec.runtime_type;
+                            e.metadata().spec.runtime_type == runtime
+                                && decode.metadata().spec.runtime_type == runtime
+                                && (PdProtocol::encode_handoff(runtime)
+                                    != Some(EncodeHandoff::PreparedInput)
+                                    || (prepared_input::compatible(e.as_ref(), prefill.as_ref())
+                                        && prepared_input::compatible(e.as_ref(), decode.as_ref())))
+                                && (PdProtocol::encode_handoff(runtime)
+                                    != Some(EncodeHandoff::Push)
+                                    || ec_pair(e.as_ref(), prefill.as_ref()))
+                        })
+                })
+            })
+    }
+
+    /// Place a compatible Managed Prefill+Decode pair supporting local vision encoding fallback.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fallback pair selection reuses placement inputs, demand, and optional controller answer"
+    )]
+    fn select_local_encode_fallback(
+        &self,
+        snapshot: &ModelWorkerSnapshot,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        demand: EpdDemands,
+        local_fallback: LocalEncodeFallbackDemand,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+        stated: impl FnOnce() -> EncodeStated,
+        asked_engine_once: bool,
+        answer: Option<placement::AskedPair<'_>>,
+        original_failure: EpdSelectionFailure,
+    ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
+        if local_fallback != LocalEncodeFallbackDemand::Enabled {
+            return Err(original_failure);
+        }
+        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        if !Self::local_encode_pair_exists(
+            &pairs,
+            demand.wire,
+            demand.partition,
+            false,
+            self.worker_registry.overload_shed_enabled(),
+        ) {
+            return Err(original_failure);
+        }
+        let caller = inputs.candidate_filter;
+        let fallback_candidate = |worker: &dyn Worker| {
+            caller.is_none_or(|accepts| accepts(worker))
+                && WireConstraint::admits(demand.wire, worker)
+                && demand.partition.met_by(worker)
+                && match worker.worker_type() {
+                    WorkerType::Prefill => {
+                        (!demand.encode.media_refs || demand.encode.accepts_refs(worker))
+                            && worker
+                                .prepared_input()
+                                .is_some_and(|cap| cap.local_encode_fallback)
+                    }
+                    WorkerType::Decode => worker.prepared_input().is_some(),
+                    WorkerType::Encode | WorkerType::Regular => false,
+                }
+        };
+        let pair = placement::select_pair(
+            &self.worker_registry,
+            &self.policy_registry,
+            model_id,
+            &pairs,
+            demand.wire,
+            prefill_capacity,
+            PlacementInputs {
+                candidate_filter: Some(&fallback_candidate),
+                asked_again: asked_engine_once || inputs.asked_again,
+                ..inputs
+            },
+            || stated().stated,
+            answer,
+        )
+        .map_err(EpdSelectionFailure::Placement)?;
+        if !prepared_input::local_encode_compatible(
+            pair.prefill.worker().as_ref(),
+            pair.decode.worker().as_ref(),
+        ) {
+            return Err(EpdSelectionFailure::EcIncompatible);
+        }
+        Ok((Vec::new(), pair.prefill, pair.decode, pair.runtime))
+    }
+
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -4052,6 +4614,7 @@ impl WorkerSelectionStage {
         inputs: PlacementInputs<'_>,
         encode_item_hashes: &[Vec<u8>],
         demand: EpdDemands,
+        local_fallback: LocalEncodeFallbackDemand,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: impl FnOnce() -> EncodeStated,
         again: Option<AskedAgain<'_>>,
@@ -4070,17 +4633,84 @@ impl WorkerSelectionStage {
                     inputs,
                     encode_item_hashes,
                     demand,
+                    local_fallback,
                     prefill_capacity,
                     stated(),
                     answer,
                 );
             }
         }
+        let mut stated_fn = Some(stated);
+        let mut cached_stated: Option<EncodeStated> = None;
+        let mut stated_once = || {
+            *cached_stated.get_or_insert_with(|| match stated_fn.take() {
+                Some(f) => f(),
+                None => EncodeStated::default(),
+            })
+        };
+        let outcome = self.encode_selection_classic_over(
+            Arc::clone(&snapshot),
+            model_id,
+            inputs,
+            encode_item_hashes,
+            demand,
+            prefill_capacity,
+            &mut stated_once,
+            again,
+            answer,
+        );
+        match outcome {
+            Ok(placed) => Ok(placed),
+            Err(failure)
+                if needs_encode
+                    && !matches!(
+                        &failure,
+                        EpdSelectionFailure::Placement(pf)
+                            if placement_answers(pf) || pf.is_at_capacity()
+                    ) =>
+            {
+                self.select_local_encode_fallback(
+                    &snapshot,
+                    model_id,
+                    inputs,
+                    demand,
+                    local_fallback,
+                    prefill_capacity,
+                    stated_once,
+                    again.is_some(),
+                    None,
+                    failure,
+                )
+            }
+            Err(failure) => Err(failure),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the classic encode selection's own arguments"
+    )]
+    fn encode_selection_classic_over(
+        &self,
+        snapshot: Arc<ModelWorkerSnapshot>,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        encode_item_hashes: &[Vec<u8>],
+        demand: EpdDemands,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+        stated: &mut dyn FnMut() -> EncodeStated,
+        again: Option<AskedAgain<'_>>,
+        answer: Option<placement::AskedPair<'_>>,
+    ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
+        let needs_encode = !encode_item_hashes.is_empty();
         let mut available_encode = if needs_encode {
             Self::available_workers(&snapshot, RoutingPool::GrpcEncode)
         } else {
             Vec::new()
         };
+        if !inputs.tried.is_empty() {
+            available_encode.retain(|w| !inputs.tried.iter().any(|u| u == w.url()));
+        }
         // An encoder serves the request by its runtime's encode handoff: a
         // push encoder must advertise the producer role of a connector and
         // may take references (it processes the media itself); a rendezvous
@@ -4109,7 +4739,9 @@ impl WorkerSelectionStage {
             available_encode = registered_encode
                 .iter()
                 .filter(|worker| {
-                    capable(worker) && overload::vetoed_by_overload_alone(worker.as_ref())
+                    capable(worker)
+                        && overload::vetoed_by_overload_alone(worker.as_ref())
+                        && !inputs.tried.iter().any(|u| u == worker.url())
                 })
                 .cloned()
                 .collect();
@@ -4260,7 +4892,9 @@ impl WorkerSelectionStage {
             fallback_encode = registered_encode
                 .iter()
                 .filter(|worker| {
-                    capable(worker) && overload::vetoed_by_overload_alone(worker.as_ref())
+                    capable(worker)
+                        && overload::vetoed_by_overload_alone(worker.as_ref())
+                        && !inputs.tried.iter().any(|u| u == worker.url())
                 })
                 .cloned()
                 .collect();
@@ -4305,10 +4939,6 @@ impl WorkerSelectionStage {
                 asked_again: again.is_some() || inputs.asked_again,
                 ..inputs
             },
-            // The request as its caller states it, for Grand Central
-            // alone: under the engine these lines place the pair of a
-            // request that carries no item, and of one the engine placed
-            // nobody for.
             || stated().stated,
             // The controller's answer for a request with no item, where
             // the route asked for its pair. The ask made once more hands
@@ -9134,6 +9764,7 @@ mod tests {
             workers: None,
             sticky_key: None,
             clients: None,
+            local_encode_fallback: false,
             encode_outputs: None,
             encode_watch: None,
             dispatch: None,
@@ -21226,6 +21857,160 @@ mod tests {
             assert_eq!(prefill_sel.url(), "grpc://127.0.0.1:8972");
             assert_eq!(decode_sel.url(), "grpc://127.0.0.1:8973");
         }
+    }
+
+    #[tokio::test]
+    async fn prepared_epd_selection_falls_back_to_capable_prefill_on_encode_absence_or_incompatibility(
+    ) {
+        use smg_worker::worker::WorkerStatus;
+
+        let build_prepared = |url: &str,
+                              role: WorkerType,
+                              revision: &str,
+                              local_fallback: bool|
+         -> Arc<dyn Worker> {
+            let mut cap = super::super::encode::test_capability(role, 1);
+            cap.model_revision = revision.into();
+            cap.local_encode_fallback = local_fallback;
+            let mut builder = BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("epd-local-fallback-model"))
+                .worker_type(role)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .health_config(no_health_check())
+                .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
+                .label("sglang_prepared_key", "pd-contract");
+            if role == WorkerType::Encode || local_fallback {
+                builder = builder
+                    .label("mm_processor", "smg")
+                    .label("mm_media_ref_schemes", "http,https,data");
+            }
+            Arc::new(builder.build())
+        };
+
+        let demand = EpdDemands {
+            wire: None,
+            encode: MediaDemands {
+                media_refs: false,
+                vision: true,
+                pipeline: PipelinePin::Any,
+                refs_stripped_decode: false,
+                hints: false,
+            },
+            decode_vision: false,
+            image_fanout: false,
+            partition: CachePartitionDemand::default(),
+        };
+
+        // 1. Healthy compatible E present -> always selects E (no fallback).
+        let registry = Arc::new(WorkerRegistry::new());
+        let e1 = build_prepared(
+            "grpc://127.0.0.1:9601",
+            WorkerType::Encode,
+            "weights",
+            false,
+        );
+        let p_no_fallback = build_prepared(
+            "grpc://127.0.0.1:9602",
+            WorkerType::Prefill,
+            "weights",
+            false,
+        );
+        let p_fallback = build_prepared(
+            "grpc://127.0.0.1:9603",
+            WorkerType::Prefill,
+            "weights",
+            true,
+        );
+        let decode = build_prepared(
+            "grpc://127.0.0.1:9604",
+            WorkerType::Decode,
+            "weights",
+            false,
+        );
+        let e1_id = registry.register(Arc::clone(&e1)).unwrap();
+        for w in [&p_no_fallback, &p_fallback, &decode] {
+            registry.register(Arc::clone(w)).unwrap();
+        }
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let ((assigned, _p, _d, _), _) = stage
+            .admit_encode_prefill_decode_workers_with_fallback(
+                "epd-local-fallback-model",
+                PlacementInputs::default(),
+                None,
+                &[vec![1, 2]],
+                demand,
+                LocalEncodeFallbackDemand::Enabled,
+                EncodeStated::default,
+            )
+            .await
+            .expect("healthy E must be preferred over fallback");
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(assigned[0].worker.url(), e1.url());
+
+        // 2. Plain text ALWAYS bypasses E even when E is down and selecting non-fallback P.
+        registry.transition_status(&e1_id, WorkerStatus::NotReady);
+        let ((assigned, _p, _d, _), _) = stage
+            .admit_encode_prefill_decode_workers_with_fallback(
+                "epd-local-fallback-model",
+                PlacementInputs::default(),
+                None,
+                &[],
+                demand,
+                LocalEncodeFallbackDemand::Disabled,
+                EncodeStated::default,
+            )
+            .await
+            .expect("pure text bypasses E even when E is down");
+        assert!(assigned.is_empty());
+
+        // 3. E down + Enabled fallback picks ONLY `local_encode_fallback` P (`9603`), never `9602`.
+        for _ in 0..4 {
+            let ((assigned, p, d, _), _) = stage
+                .admit_encode_prefill_decode_workers_with_fallback(
+                    "epd-local-fallback-model",
+                    PlacementInputs::default(),
+                    None,
+                    &[vec![1, 2]],
+                    demand,
+                    LocalEncodeFallbackDemand::Enabled,
+                    EncodeStated::default,
+                )
+                .await
+                .expect("fallback selects capable P");
+            assert!(assigned.is_empty());
+            assert_eq!(p.url(), p_fallback.url());
+            assert_eq!(d.url(), decode.url());
+        }
+
+        // 4. Incompatible healthy E (wrong revision) triggers fallback too.
+        let e_incompat = build_prepared(
+            "grpc://127.0.0.1:9605",
+            WorkerType::Encode,
+            "other-weights",
+            false,
+        );
+        registry.register(Arc::clone(&e_incompat)).unwrap();
+        let ((assigned, p, _, _), _) = stage
+            .admit_encode_prefill_decode_workers_with_fallback(
+                "epd-local-fallback-model",
+                PlacementInputs::default(),
+                None,
+                &[vec![1, 2]],
+                demand,
+                LocalEncodeFallbackDemand::Enabled,
+                EncodeStated::default,
+            )
+            .await
+            .expect("incompatible E falls back to capable P");
+        assert!(assigned.is_empty());
+        assert_eq!(p.url(), p_fallback.url());
     }
 }
 

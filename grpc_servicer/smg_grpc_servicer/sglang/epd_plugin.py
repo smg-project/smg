@@ -211,6 +211,22 @@ def initialized(result, scheduler, *args, **kwargs):
     global _sender, _context
     from smg_grpc_servicer.sglang.zmq_plugin import _state
 
+    if (
+        os.environ.get(ROLE_ENV) == "prefill"
+        and getattr(
+            getattr(scheduler, "server_args", None),
+            "enable_adaptive_dispatch_to_encoder",
+            False,
+        )
+        and getattr(scheduler, "_mm_processor", None) is None
+    ):
+        mm_processor = getattr(getattr(scheduler, "mm_receiver", None), "mm_processor", None)
+        if mm_processor is not None:
+            scheduler._mm_processor = mm_processor
+            logging.getLogger(__name__).info(
+                "attached mm_receiver.mm_processor to managed prefill scheduler for local encode fallback"
+            )
+
     if _state.sender is None:
         native.verify_contract(scheduler)
         return None
@@ -227,6 +243,178 @@ def initialized(result, scheduler, *args, **kwargs):
         _sender.setsockopt(zmq.LINGER, 0)
         _sender.connect(endpoint)
     return None
+
+
+def _has_local_vision_tower(scheduler) -> bool:
+    """Return True when the native rank keeps a loaded local vision tower."""
+    model = getattr(
+        getattr(getattr(scheduler, "tp_worker", None), "model_runner", None),
+        "model",
+        None,
+    )
+    if model is None:
+        return False
+    if getattr(model, "language_model_only", False) or getattr(
+        getattr(model, "config", None), "language_model_only", False
+    ):
+        return False
+    return any(
+        getattr(model, attr, None) is not None
+        for attr in ("visual", "vision_tower", "vision_model")
+    )
+
+
+def _slice_mm_value(value, start, end):
+    """Slice tensor or list metadata along dim 0 without mutating the source."""
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        return value[start:end]
+    if isinstance(value, (list, tuple)):
+        return list(value[start:end])
+    return value
+
+
+def _prepare_local_encode_mm_inputs(mm_inputs):
+    """Normalize SMG preprocessed batches into per-item SGLang items for ViT + layout export."""
+    import copy
+
+    import torch
+
+    mm_items = getattr(mm_inputs, "mm_items", None)
+    if not mm_items:
+        raise ValueError("managed P local encode requires non-empty mm_items")
+
+    expanded = []
+    for item in mm_items:
+        modality_name = getattr(getattr(item, "modality", None), "name", None)
+        if modality_name not in ("IMAGE", "VIDEO"):
+            raise ValueError(
+                f"managed P local encode supports image/video only, got {modality_name!r}"
+            )
+        is_video = modality_name == "VIDEO"
+        offsets = list(getattr(item, "offsets", None) or ())
+        if not offsets:
+            raise ValueError("managed P local encode media item lacks offsets")
+
+        data = dict(getattr(item, "model_specific_data", None) or {})
+        if is_video and "video_second_per_grid" in data:
+            legacy_spg = data.pop("video_second_per_grid")
+            data.setdefault("second_per_grid_ts", legacy_spg)
+        data.pop("patches_per_video" if is_video else "patches_per_image", None)
+
+        grid_key = "video_grid_thw" if is_video else "image_grid_thw"
+        grid = data.get(grid_key)
+        if isinstance(grid, torch.Tensor) and grid.ndim == 1 and grid.numel() == 3:
+            grid = grid.unsqueeze(0)
+            data[grid_key] = grid
+
+        feature = getattr(item, "feature", None)
+        if feature is None and getattr(item, "precomputed_embeddings", None) is None:
+            raise ValueError("managed P local encode media item lacks pixel features")
+
+        if grid is None:
+            if len(offsets) == 1:
+                single = copy.copy(item)
+                single.offsets = offsets
+                single.model_specific_data = data
+                if hasattr(single, "clear_identity"):
+                    single.clear_identity()
+                expanded.append(single)
+                continue
+            raise ValueError(f"managed P local encode missing {grid_key} for multi-item batch")
+
+        if isinstance(grid, torch.Tensor):
+            rows = grid.detach().cpu().reshape(-1, 3)
+            num_media = int(rows.shape[0])
+            data[grid_key] = grid.reshape(num_media, 3)
+            grid_list = rows.tolist()
+        else:
+            grid_list = [list(r) for r in grid]
+            num_media = len(grid_list)
+
+        if num_media <= 0:
+            raise ValueError(f"managed P local encode empty {grid_key}")
+
+        if is_video:
+            frames_per_video = [int(r[0]) for r in grid_list]
+            total_frames = sum(frames_per_video)
+            if len(offsets) == total_frames:
+                frame_spans = []
+                pos = 0
+                for count in frames_per_video:
+                    frame_spans.append((pos, pos + count))
+                    pos += count
+            elif len(offsets) == num_media:
+                frame_spans = [(i, i + 1) for i in range(num_media)]
+            else:
+                raise ValueError(
+                    f"managed P local encode video offsets ({len(offsets)}) do not match "
+                    f"videos ({num_media}) or frames ({total_frames})"
+                )
+        else:
+            if len(offsets) != num_media:
+                raise ValueError(
+                    f"managed P local encode image offsets ({len(offsets)}) do not match "
+                    f"{grid_key} rows ({num_media})"
+                )
+            frame_spans = [(i, i + 1) for i in range(num_media)]
+
+        patches_per_item = [int(r[0]) * int(r[1]) * int(r[2]) for r in grid_list]
+        total_patches = sum(patches_per_item)
+        feature_len = (
+            int(feature.shape[0])
+            if isinstance(feature, torch.Tensor)
+            else (len(feature) if feature is not None else None)
+        )
+        if feature_len is not None and total_patches != feature_len:
+            raise ValueError(
+                f"managed P local encode feature rows ({feature_len}) do not match "
+                f"{grid_key} patches ({total_patches})"
+            )
+
+        if num_media == 1:
+            single = copy.copy(item)
+            single.offsets = offsets[frame_spans[0][0] : frame_spans[0][1]]
+            single.model_specific_data = data
+            if hasattr(single, "clear_identity"):
+                single.clear_identity()
+            expanded.append(single)
+            continue
+
+        patch_offset = 0
+        for idx in range(num_media):
+            p_start = patch_offset
+            p_end = p_start + patches_per_item[idx]
+            patch_offset = p_end
+            f_start, f_end = frame_spans[idx]
+
+            new_item = copy.copy(item)
+            if feature is not None:
+                new_item.feature = _slice_mm_value(feature, p_start, p_end)
+            new_item.offsets = offsets[f_start:f_end]
+
+            sliced_data = {}
+            for key, val in data.items():
+                val_len = (
+                    int(val.shape[0])
+                    if isinstance(val, torch.Tensor) and val.ndim >= 1
+                    else (len(val) if isinstance(val, (list, tuple)) else None)
+                )
+                if val_len == num_media:
+                    sliced_data[key] = _slice_mm_value(val, idx, idx + 1)
+                elif feature_len is not None and val_len == feature_len:
+                    sliced_data[key] = _slice_mm_value(val, p_start, p_end)
+                else:
+                    sliced_data[key] = val
+            new_item.model_specific_data = sliced_data
+            if hasattr(new_item, "clear_identity"):
+                new_item.clear_identity()
+            expanded.append(new_item)
+
+    expanded.sort(key=lambda it: it.offsets[0][0] if getattr(it, "offsets", None) else 0)
+    mm_inputs.mm_items = expanded
+    return mm_inputs
 
 
 def _decode_hex_field(raw, label):
@@ -262,12 +450,13 @@ def _ordinary_text(req, media_field="mm_inputs"):
 
 
 def prepare_request(original, scheduler, recv_req, *args, **kwargs):
-    """Apply validated D metadata before the native handler; no raw-media fallback."""
+    """Apply validated D metadata or P local-encode normalization before the native handler."""
     if _ordinary_text(recv_req):
         return original(scheduler, recv_req, *args, **kwargs)
     try:
         envelope, binding = _envelope(recv_req)
-        if envelope["role"] == "decode" and envelope.get("manifest"):
+        role = envelope["role"]
+        if role == "decode" and envelope.get("manifest"):
             manifest = native._proto().PreparedDecodeInput.FromString(
                 _decode_hex_field(envelope["manifest"], "manifest")
             )
@@ -288,6 +477,41 @@ def prepare_request(original, scheduler, recv_req, *args, **kwargs):
                 binding.bootstrap.room,
                 len(manifest.images),
             )
+        elif role == "prefill" and envelope.get("local_encode"):
+            if envelope.get("text_only") or envelope.get("manifest"):
+                raise ValueError("managed P local encode envelope mismatch")
+            if getattr(recv_req, "need_wait_for_mm_inputs", False):
+                raise ValueError("managed P local encode cannot wait for encoder")
+            if not getattr(
+                getattr(scheduler, "server_args", None),
+                "enable_adaptive_dispatch_to_encoder",
+                False,
+            ):
+                raise ValueError(
+                    "managed P local encode requires --enable-adaptive-dispatch-to-encoder"
+                )
+            if not _has_local_vision_tower(scheduler):
+                raise ValueError("managed P lacks a loaded local vision tower")
+            if getattr(recv_req, "mm_inputs", None) is None:
+                raise ValueError("managed P local encode missing mm_inputs")
+            recv_req.mm_inputs = _prepare_local_encode_mm_inputs(recv_req.mm_inputs)
+            logging.getLogger(__name__).info(
+                "managed P local encode prepared rid=%s room=%s items=%s",
+                recv_req.rid,
+                binding.bootstrap.room,
+                len(recv_req.mm_inputs.mm_items),
+            )
+        elif role == "prefill" and not envelope.get("text_only"):
+            mm_inputs = getattr(recv_req, "mm_inputs", None)
+            if mm_inputs is not None and (
+                not getattr(recv_req, "need_wait_for_mm_inputs", False)
+                or not getattr(mm_inputs, "mm_items", ())
+                or any(
+                    getattr(item, "precomputed_embeddings", None) is None
+                    for item in getattr(mm_inputs, "mm_items", ())
+                )
+            ):
+                raise ValueError("managed P remote encode refuses inline pixels")
     except Exception as error:
         logging.getLogger(__name__).warning("managed input refused rid=%s: %s", recv_req.rid, error)
         kwargs["mm_input_error"] = f"managed input refused: {error}"

@@ -748,6 +748,113 @@ async fn prepared_epd_readiness_requires_compatible_pipeline() {
     );
 }
 
+#[tokio::test]
+async fn prepared_epd_readiness_local_encode_fallback_and_recovery() {
+    use openai_protocol::worker::RuntimeType;
+    use smg_worker::worker::WorkerStatus;
+
+    let prepared_worker = |url: &str, role: WorkerType, kv: &str| -> Arc<dyn Worker> {
+        let mut cap = test_capability(role, 1);
+        cap.kv_backend = kv.into();
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(PREPARED_MODEL))
+                .worker_type(role)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
+                .build(),
+        )
+    };
+
+    let state = probe_state();
+    let registry = WorkerRegistry::new();
+    let tokenizers = TokenizerRegistry::new();
+    let mut router_config = prepared_config();
+
+    let encode = prepared_worker("grpc://127.0.0.1:9511", WorkerType::Encode, "mooncake");
+    let prefill_plain = prepared_worker("grpc://127.0.0.1:9512", WorkerType::Prefill, "mooncake");
+    let decode = prepared_worker("grpc://127.0.0.1:9513", WorkerType::Decode, "mooncake");
+    let encode_id = registry.register(Arc::clone(&encode)).unwrap();
+    registry.register(Arc::clone(&prefill_plain)).unwrap();
+    registry.register(Arc::clone(&decode)).unwrap();
+
+    // 1. Healthy E+P+D -> ready with no degraded_mode.
+    for grand_central in [false, true] {
+        router_config.grand_central = grand_central;
+        state.recompute(&registry, &tokenizers, &router_config);
+        let snapshot = state.readiness();
+        assert!(snapshot.workers_ready);
+        assert!(snapshot.degraded_mode.is_none());
+        assert!(snapshot.models[0].degraded_mode.is_none());
+    }
+
+    // 2. E down + P without local_encode_fallback -> 503 NotReady.
+    registry.transition_status(&encode_id, WorkerStatus::NotReady);
+    for grand_central in [false, true] {
+        router_config.grand_central = grand_central;
+        state.recompute(&registry, &tokenizers, &router_config);
+        let snapshot = state.readiness();
+        assert!(!snapshot.workers_ready);
+        assert_eq!(snapshot.models[0].reason, Some("no_healthy_encode_worker"));
+        assert!(snapshot.degraded_mode.is_none());
+        let resp = state.readiness_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    // 3. Register P with `local_encode_fallback: true` (matching KV backend) -> 200 degraded!
+    let mut fallback_cap = test_capability(WorkerType::Prefill, 1);
+    fallback_cap.kv_backend = "mooncake".into();
+    fallback_cap.local_encode_fallback = true;
+    let prefill_fallback: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9514")
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label(
+                prepared_input::CAPABILITY_LABEL,
+                serde_json::to_string(&fallback_cap).unwrap(),
+            )
+            .build(),
+    );
+    registry.register(Arc::clone(&prefill_fallback)).unwrap();
+    for grand_central in [false, true] {
+        router_config.grand_central = grand_central;
+        state.recompute(&registry, &tokenizers, &router_config);
+        let snapshot = state.readiness();
+        assert!(snapshot.workers_ready);
+        assert_eq!(snapshot.degraded_mode, Some("local_encode_fallback"));
+        assert_eq!(
+            snapshot.models[0].degraded_mode,
+            Some("local_encode_fallback")
+        );
+        assert!(snapshot.models[0].ready);
+        let resp = state.readiness_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_of(resp).await;
+        assert_eq!(body["degraded_mode"], "local_encode_fallback");
+    }
+
+    // 4. E recovers -> clears degraded_mode back to normal 200 OK.
+    registry.transition_status(&encode_id, WorkerStatus::Ready);
+    state.recompute(&registry, &tokenizers, &router_config);
+    let snapshot = state.readiness();
+    assert!(snapshot.workers_ready);
+    assert!(snapshot.degraded_mode.is_none());
+    assert!(snapshot.models[0].degraded_mode.is_none());
+}
+
 /// A pool the two words tell apart ([`prepared_pool`], one fitting
 /// pipeline). Its workers report no transfer backend, so its prefill pairs
 /// with its decode under every pairing mode but strict. Its decode is

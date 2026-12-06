@@ -53,7 +53,8 @@ use engine_zmq_adapter::{
 pub use native::ManagedConfig;
 use native::ManagedNativeRuntime;
 use smg_grpc_client::{
-    sglang_managed::Limits, sglang_proto::sglang_scheduler_server::SglangSchedulerServer,
+    sglang_managed::{proto as managed_proto, Limits},
+    sglang_proto::{self, sglang_scheduler_server::SglangSchedulerServer},
 };
 use tonic::service::Routes;
 
@@ -274,8 +275,30 @@ pub trait SglangMediaProcessor: Send + Sync {
     /// Resolve references before dispatch, preserving the request's generation options.
     fn process(
         &self,
-        request: smg_grpc_client::sglang_proto::GenerateRequest,
-    ) -> crate::BoxFuture<Result<smg_grpc_client::sglang_proto::GenerateRequest, tonic::Status>>;
+        request: sglang_proto::GenerateRequest,
+    ) -> crate::BoxFuture<Result<sglang_proto::GenerateRequest, tonic::Status>>;
+
+    /// Resolve Managed Prefill local-encode fallback items with per-item options.
+    fn process_local_media(
+        &self,
+        mut request: sglang_proto::GenerateRequest,
+        items: &[managed_proto::LocalMediaItem],
+    ) -> crate::BoxFuture<Result<sglang_proto::GenerateRequest, tonic::Status>> {
+        let mut image_urls = Vec::new();
+        let mut video_urls = Vec::new();
+        for item in items {
+            match item.modality.as_str() {
+                "video" => video_urls.push(item.url.clone()),
+                _ => image_urls.push(item.url.clone()),
+            }
+        }
+        request.mm_inputs = Some(Box::new(sglang_proto::MultimodalInputs {
+            image_urls,
+            video_urls,
+            ..Default::default()
+        }));
+        self.process(request)
+    }
 }
 
 /// How to bind, where the engines dial in, and what to advertise.
@@ -372,7 +395,11 @@ impl SglangServicerServer {
         managed
             .validate()
             .map_err(|e| ServicerError::InvalidConfig(e.to_string()))?;
-        if config.encode_dispatcher.is_some() || config.media_processor.is_some() {
+        if config.encode_dispatcher.is_some()
+            || (config.media_processor.is_some()
+                && !(managed.capabilities.role == "prefill"
+                    && managed.capabilities.local_encode_fallback))
+        {
             return Err(ServicerError::InvalidConfig(
                 "managed workers cannot install legacy media dispatch or processing".into(),
             ));

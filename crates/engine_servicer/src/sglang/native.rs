@@ -121,20 +121,41 @@ pub(super) fn generate(
         return Err(Status::invalid_argument("invalid prepared timeout"));
     }
     let deadline = Instant::now() + Duration::from_millis(control.timeout_ms);
-    let (external, manifest) = if config.capabilities.role == "prefill" {
+    let (external, manifest, local_media) = if config.capabilities.role == "prefill" {
         if request.request_id != binding.prefill_rid || !request.prepared_input.is_empty() {
             return Err(Status::invalid_argument("invalid prepared prefill request"));
         }
         let external = parse_external_encode(&control, limits)?;
-        (Some(external), None)
+        let local_media = if control.local_encode {
+            if !config.capabilities.local_encode_fallback {
+                return Err(Status::failed_precondition(
+                    "prefill local encode fallback is not supported",
+                ));
+            }
+            let processor = state.media.clone().ok_or_else(|| {
+                Status::failed_precondition("prefill local encode processor unavailable")
+            })?;
+            Some(LocalMediaSpec {
+                processor,
+                items: control.local_media_items.clone(),
+            })
+        } else {
+            None
+        };
+        (Some(external), None, local_media)
     } else {
+        if control.local_encode {
+            return Err(Status::invalid_argument(
+                "decode does not accept local encode",
+            ));
+        }
         if request.request_id != binding.decode_rid || request.prepared_input.is_empty() {
             return Err(Status::invalid_argument("invalid prepared decode request"));
         }
         let manifest = proto::PreparedDecodeInput::decode(request.prepared_input.as_slice())
             .map_err(|_| Status::invalid_argument("malformed prepared input"))?;
         runtime.validate_layout(&manifest, &binding)?;
-        (None, Some(Box::new(manifest)))
+        (None, Some(Box::new(manifest)), None)
     };
     request.prepared_control.clear();
     request.prepared_input.clear();
@@ -144,6 +165,7 @@ pub(super) fn generate(
             binding,
             external,
             manifest,
+            local_media,
             deadline,
         },
         registration,
@@ -163,6 +185,9 @@ fn parse_external_encode(
         return Err(Status::invalid_argument("invalid prepared encode plan"));
     }
     validate_encode_plan(control)?;
+    if control.local_encode {
+        return Ok(ManagedExternalEncode::local());
+    }
     if control.encoder_receive_endpoints.is_empty() {
         return Ok(ManagedExternalEncode::single(
             control.encoder_receive_endpoint.clone(),
@@ -174,7 +199,14 @@ fn parse_external_encode(
         encoder_urls: control.encoder_receive_endpoints.clone(),
         image_counts: control.encoder_image_counts.clone(),
         video_counts: control.encoder_video_counts.clone(),
+        local_encode: false,
     })
+}
+
+/// Local media preprocessing bundle for Managed Prefill local-encode fallback.
+pub(crate) struct LocalMediaSpec {
+    pub(crate) processor: Arc<dyn super::SglangMediaProcessor>,
+    pub(crate) items: Vec<proto::LocalMediaItem>,
 }
 
 /// Validated request passed from prepared admission to its independent native owner.
@@ -183,6 +215,7 @@ pub(crate) struct PreparedRequest {
     pub(crate) binding: proto::InputBinding,
     pub(crate) external: Option<ManagedExternalEncode>,
     pub(crate) manifest: Option<Box<proto::PreparedDecodeInput>>,
+    pub(crate) local_media: Option<LocalMediaSpec>,
     pub(crate) deadline: Instant,
 }
 
@@ -527,14 +560,43 @@ async fn run_native(
     abort_grace: Duration,
 ) -> (bool, bool) {
     let PreparedRequest {
-        request,
+        mut request,
         binding,
         external,
         manifest,
+        local_media,
         deadline,
     } = input;
     if *cancel.borrow() || output.is_closed() {
         return (true, false);
+    }
+    if let Some(LocalMediaSpec { processor, items }) = local_media {
+        let mut fut = processor.process_local_media(request, &items);
+        let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+        tokio::pin!(sleep);
+        request = tokio::select! {
+            _ = cancel.wait_for(|cancelled| *cancelled) => {
+                return (true, false);
+            }
+            () = &mut sleep => {
+                push_terminal_error(
+                    &output,
+                    &terminal_error,
+                    Status::deadline_exceeded("prepared request deadline expired during media preprocessing"),
+                );
+                return (true, false);
+            }
+            res = &mut fut => match res {
+                Ok(processed) => processed,
+                Err(status) => {
+                    push_terminal_error(&output, &terminal_error, status);
+                    return (true, false);
+                }
+            }
+        };
+        if *cancel.borrow() || output.is_closed() {
+            return (true, false);
+        }
     }
     if Instant::now() >= deadline {
         push_terminal_error(

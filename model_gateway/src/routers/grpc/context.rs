@@ -351,6 +351,9 @@ pub(crate) struct ProcessingState {
     /// request execution `take()`s the plan (a push plan's encode call runs before
     /// the prefill/decode dispatch).
     pub encode_outputs: Option<EncodeOutputs>,
+    /// Set when the SGLang Managed EPD pipeline falls back to P-local vision
+    /// encoding without an encode worker assignment.
+    pub local_encode_fallback: bool,
 
     /// Share of the in-flight media budget this request holds until the
     /// engines have its body.
@@ -522,6 +525,9 @@ pub(crate) struct DispatchContext {
     /// prefill/decode sides against the already-running encode jobs (a push plan
     /// carrying media is not retried).
     pub encode_outputs: Option<EncodeOutputs>,
+    /// Set when the SGLang Managed EPD pipeline falls back to P-local vision
+    /// encoding without an encode worker assignment.
+    pub local_encode_fallback: bool,
     /// The watch on a rendezvous plan's encode dispatch, made when the first
     /// attempt launched the encode jobs beside its pair (see
     /// `request_execution::launch_encode_dispatch`); a replay's prefill side
@@ -1502,6 +1508,7 @@ impl RequestContext {
             workers: self.state.workers,
             sticky_key: self.state.sticky_key,
             clients: self.state.clients,
+            local_encode_fallback: self.state.local_encode_fallback,
             encode_outputs: self.state.encode_outputs,
             encode_watch: None,
             multimodal_inflight: self.state.multimodal_inflight,

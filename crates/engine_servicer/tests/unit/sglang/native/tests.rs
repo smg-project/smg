@@ -193,3 +193,41 @@ fn a_split_plan_passes_with_its_lists_as_given() {
         [0, 1]
     );
 }
+
+#[test]
+fn local_encode_plan_parses_within_limit_and_refuses_invalid() {
+    let valid = proto::PrefillStart {
+        image_count: 1,
+        video_count: 1,
+        local_encode: true,
+        local_media_items: vec![
+            proto::LocalMediaItem {
+                url: "https://example.com/img.png".into(),
+                modality: "image".into(),
+                detail: Some("high".into()),
+            },
+            proto::LocalMediaItem {
+                url: "https://example.com/clip.mp4".into(),
+                modality: "video".into(),
+                detail: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let parsed = accepted(&valid);
+    assert!(parsed.local_encode);
+    assert!(parsed.has_media());
+    assert!(parsed.encoder_urls.is_empty());
+
+    let mut over_limit = valid.clone();
+    over_limit.image_count = 8;
+    over_limit.local_media_items.resize(
+        9,
+        proto::LocalMediaItem {
+            url: "https://example.com/extra.png".into(),
+            modality: "image".into(),
+            detail: None,
+        },
+    );
+    assert_refused(&over_limit);
+}
