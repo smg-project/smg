@@ -2986,7 +2986,7 @@ class TestGroupedDpSticky:
         assert RouterArgs().grouped_dp_sticky == "off"
         assert parse_router_args([]).grouped_dp_sticky == "off"
 
-    @pytest.mark.parametrize("mode", ["off", "hash"])
+    @pytest.mark.parametrize("mode", ["off", "hash", "balanced"])
     def test_each_choice_parses(self, mode):
         assert parse_router_args(["--grouped-dp-sticky", mode]).grouped_dp_sticky == mode
         assert _prefixed(["--router-grouped-dp-sticky", mode]).grouped_dp_sticky == mode
