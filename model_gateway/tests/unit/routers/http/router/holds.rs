@@ -9,6 +9,12 @@
 //! The cases' worker holds each answer until its case lets one go. Every
 //! wait is for a step of another task ([`until`]), on the runtime's own
 //! clock: the engine's upkeep comes once a second.
+//!
+//! The cases of the module `under_controller` run the same steps on a
+//! gateway under a served controller. The controller's admission holds the
+//! chat there, and its own file counts the line's one send. Room opens
+//! only where this router's word of a request's end reaches the lease on
+//! that file.
 
 use std::{
     cell::Cell,
@@ -201,4 +207,193 @@ async fn a_held_chat_passes_where_the_whole_answer_ahead_of_it_ends() {
 #[tokio::test]
 async fn a_held_chat_passes_where_the_stream_ahead_of_it_ends() {
     a_held_chat_passes_at_the_end_of_the_chat_ahead(true).await;
+}
+
+/// The cases of a chat that the admission of a served controller holds.
+/// They stand on the two targets that build the controller's client.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod under_controller {
+    use std::net::SocketAddr;
+
+    use super::{
+        super::realtime_under_controller::{booked, gateway, tell, under_a_controller, Served},
+        *,
+    };
+    use crate::{
+        app_context::worker_follower_tests::MODEL, routers::common::placement::hold::holding_spec,
+        server::http_client_builder,
+    };
+
+    /// One chat of [`MODEL`] through `router`, which asks for a stream
+    /// where `streamed` says so: the route's answer, with its body unread.
+    /// The controller is told a worker of that model, and the gateway
+    /// routes the chat among the model's workers.
+    async fn chat_of_the_model(router: &Router, streamed: bool) -> Response {
+        let written = json!({
+            "model": MODEL,
+            "stream": streamed,
+            "messages": [{"role": "user", "content": "hello"}],
+        });
+        let request: ChatCompletionRequest =
+            serde_json::from_value(written).expect("a chat request");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let answer = router.route_chat(None, &tenant, Arc::new(request), MODEL);
+        answer.await
+    }
+
+    /// The admin page of a served controller, which tells the series its
+    /// engine keeps, and the one client a case asks for it by.
+    struct Page {
+        url: String,
+        client: reqwest::Client,
+    }
+
+    impl Page {
+        /// The page of the controller whose admin listener is `admin`.
+        fn of(admin: SocketAddr) -> Self {
+            let client = http_client_builder().no_proxy().build();
+            Self {
+                url: format!("http://{admin}/metrics"),
+                client: client.expect("a client"),
+            }
+        }
+
+        /// What the controller's engine reads of its admission `batch`: the
+        /// use of the spec's one line over its limit, and the tickets that
+        /// wait now.
+        async fn line_and_held(&self) -> (Vec<f64>, Vec<f64>) {
+            let page = self.client.get(&self.url).send().await;
+            let page = page.expect("the admin listener answers").text().await;
+            let page = page.expect("the page's text");
+            let rows = |family: &str| -> Vec<f64> {
+                let named = format!("{family}{{admission=\"batch\"");
+                let rows = page.lines().filter(|row| row.starts_with(&named));
+                let value = |row: &str| row.rsplit(' ').next().and_then(|value| value.parse().ok());
+                rows.map(|row| value(row).expect("a row ends in its value"))
+                    .collect()
+            };
+            (
+                rows("smg_policy_admission_line_use_ratio"),
+                rows("smg_policy_admission_held"),
+            )
+        }
+
+        /// Waits until the page reads one line at `line` and `held` tickets
+        /// ([`Self::line_and_held`]), or panics with `what` and the page's
+        /// last read once twenty seconds have passed.
+        async fn until_reads(&self, what: &str, (line, held): (f64, f64)) {
+            let wanted = (vec![line], vec![held]);
+            let reads = async {
+                while self.line_and_held().await != wanted {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            if tokio::time::timeout(Duration::from_secs(20), reads)
+                .await
+                .is_err()
+            {
+                let last = self.line_and_held().await;
+                panic!("timed out waiting for {what}: the page reads {last:?}");
+            }
+        }
+    }
+
+    /// A chat that the admission of a served controller holds passes where
+    /// the chat ahead of it ends. The gateway runs the controller's spec as
+    /// pushed, so the controller decides both chats: an ask with no answer
+    /// in time waits for that answer on a ticket of the gateway's own. The
+    /// first chat's send fills the line on the controller's file, and its
+    /// worker holds its answer open. The second chat is asked then: the
+    /// controller answers it a ticket, and it reaches no worker. The worker
+    /// then ends the first answer. This router says that request's end over
+    /// the link, and the held chat is at no worker ahead of the end its
+    /// client reads. The lease ends on the controller's file at that word,
+    /// its send leaves the line, and the controller tells the ticket's
+    /// turn. The held chat reaches the worker then, and the line reads its
+    /// send alone. With both answers read to their ends the line reads no
+    /// send, and no lease stands on the controller's file.
+    ///
+    /// The wait for the held chat at its worker is the case's proof. It
+    /// runs out under a controller whose line keeps a send past the word
+    /// of its end. Every lease here ends by its gateway's word: a lease
+    /// that its controller ends by a word of its own is no part of the
+    /// case.
+    async fn a_chat_its_controller_holds_passes_at_the_end_of_the_chat_ahead(streamed: bool) {
+        let spec = holding_spec(60_000, false);
+        let pushed = spec.digest().expect("the spec's digest");
+        let spec = serde_json::to_string(&spec).expect("the spec's text");
+        let case = |served: Served| async move {
+            let (url, taken, let_go) = holding_worker().await;
+            let row = tell(&served, &url, false);
+            let (app, router) = gateway(served.address, 1).await;
+            let engine = app.policy_registry.engine().expect("the engine runs");
+            let in_force = || engine.spec().digest() == Some(pushed);
+            until("the controller's spec in force", in_force).await;
+            let (page, at_worker) = (Page::of(served.admin), || taken.load(Ordering::SeqCst));
+            // The first chat's answer stands open at its worker, and its
+            // send fills the controller's line.
+            let (answered, filled) = (Cell::new(false), Cell::new(false));
+            let open = || at_worker() == 1 && (answered.get() || !streamed);
+
+            let ahead = async {
+                let answer = chat_of_the_model(&router, streamed).await;
+                assert_eq!(answer.status(), StatusCode::OK);
+                answered.set(true);
+                let read = answer.into_body().collect().await;
+                read.expect("the answer to its end");
+                assert_eq!(
+                    at_worker(),
+                    1,
+                    "the held chat is at no worker ahead of this end"
+                );
+            };
+            let behind = async {
+                until("the first chat's send on the line", || filled.get()).await;
+                let answer = chat_of_the_model(&router, streamed).await;
+                assert_eq!(answer.status(), StatusCode::OK);
+                let read = answer.into_body().collect().await;
+                read.expect("the answer to its end");
+            };
+            let steps = async {
+                until("the first chat's open answer", open).await;
+                page.until_reads("the first chat's send on the line", (1.0, 0.0))
+                    .await;
+                filled.set(true);
+                page.until_reads("the second chat's ticket", (1.0, 1.0))
+                    .await;
+                assert_eq!(at_worker(), 1, "a held chat reaches no worker");
+                assert_eq!(booked(&served, row), 1, "a ticket books no worker");
+                let_go.notify_one();
+                until("the held chat at its worker", || at_worker() == 2).await;
+                assert_eq!(
+                    page.line_and_held().await,
+                    (vec![1.0], vec![0.0]),
+                    "the first chat's send left the line at its end"
+                );
+                let_go.notify_one();
+            };
+            tokio::join!(ahead, behind, steps);
+            page.until_reads("a line that reads no send", (0.0, 0.0))
+                .await;
+            let left = || booked(&served, row) == 0;
+            until("every lease to leave the controller's file", left).await;
+        };
+        under_a_controller(&spec, case).await;
+    }
+
+    /// The chat ahead is answered whole
+    /// ([`a_chat_its_controller_holds_passes_at_the_end_of_the_chat_ahead`]):
+    /// this router says its end where the route has read the whole answer.
+    #[tokio::test]
+    async fn a_chat_its_controller_holds_passes_where_the_whole_answer_ahead_of_it_ends() {
+        a_chat_its_controller_holds_passes_at_the_end_of_the_chat_ahead(false).await;
+    }
+
+    /// The chat ahead is answered a stream
+    /// ([`a_chat_its_controller_holds_passes_at_the_end_of_the_chat_ahead`]):
+    /// this router says its end at the end of the body its client reads.
+    #[tokio::test]
+    async fn a_chat_its_controller_holds_passes_where_the_stream_ahead_of_it_ends() {
+        a_chat_its_controller_holds_passes_at_the_end_of_the_chat_ahead(true).await;
+    }
 }

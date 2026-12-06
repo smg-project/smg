@@ -68,10 +68,11 @@ const PLAIN: &str = "http://told-plain:8000";
 const HERE: &str = "http://held-here:8000";
 
 /// What a case holds of a served controller: the address of its gateway
-/// listener, its store, the holder of its worker objects, and the word
-/// that stops it ahead of the case's end.
-struct Served {
-    address: SocketAddr,
+/// listener, the address of its admin listener, its store, the holder of
+/// its worker objects, and the word that stops it ahead of the case's end.
+pub(super) struct Served {
+    pub(super) address: SocketAddr,
+    pub(super) admin: SocketAddr,
     store: Arc<MemoryStore>,
     holder: Arc<Objects<Members>>,
     stop: Arc<Notify>,
@@ -87,7 +88,7 @@ const TURNS_ISSUING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-tal
 
 /// Serves a controller for the time of `cases`, leading, over the policy
 /// spec `spec`. It takes a gateway's name as told.
-async fn under_a_controller<Cases: Future<Output = ()>>(
+pub(super) async fn under_a_controller<Cases: Future<Output = ()>>(
     spec: &str,
     cases: impl FnOnce(Served) -> Cases,
 ) {
@@ -103,8 +104,8 @@ async fn under_a_controller<Cases: Future<Output = ()>>(
         .spec_file(file.path())
         .await
         .expect("the controller takes the file's spec");
-    let address = controller
-        .addresses()
+    let addresses = controller.addresses();
+    let address = addresses
         .of(Scope::Gateway)
         .expect("the gateway scope is mounted");
     let mut readiness = controller.readiness();
@@ -118,6 +119,7 @@ async fn under_a_controller<Cases: Future<Output = ()>>(
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let served = Served {
             address,
+            admin: addresses.admin,
             store,
             holder,
             stop: Arc::clone(&stop),
@@ -134,7 +136,7 @@ async fn under_a_controller<Cases: Future<Output = ()>>(
 /// there as a registration makes one, and answers the id of the row it
 /// keeps of it. The worker advertises the `realtime` label where
 /// `realtime` says so, as a registration's label states one.
-fn tell(served: &Served, url: &str, realtime: bool) -> WorkerId {
+pub(super) fn tell(served: &Served, url: &str, realtime: bool) -> WorkerId {
     let mut stated = WorkerFacts {
         key: url.to_owned(),
         engine: url.to_owned(),
@@ -163,7 +165,7 @@ fn tell(served: &Served, url: &str, realtime: bool) -> WorkerId {
 /// A gateway under the controller at `address`, started, with its regular
 /// HTTP router: it follows the `told` workers of its controller, each
 /// ready, and its session stands.
-async fn gateway(address: SocketAddr, told: usize) -> (Arc<AppContext>, Router) {
+pub(super) async fn gateway(address: SocketAddr, told: usize) -> (Arc<AppContext>, Router) {
     let config = RouterConfig {
         grand_central: true,
         grand_central_address: Some(address.to_string()),
@@ -294,7 +296,7 @@ fn selection_rows(recorder: &PrometheusRecorder) -> usize {
 /// The controller's own count on its object of the worker `row`, which its
 /// leases step: a side that is issued or dispatched books one there, and
 /// its end or its release gives the count back.
-fn booked(served: &Served, row: WorkerId) -> usize {
+pub(super) fn booked(served: &Served, row: WorkerId) -> usize {
     let object = served.holder.object(row);
     let object = object.expect("the controller holds the row's object");
     let worker = served.holder.registry().get(&object);
