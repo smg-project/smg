@@ -202,7 +202,7 @@ impl PoolRecords {
     /// canary of the binding it finds ([`Engine::decide_by_request`]).
     ///
     /// The word of the rows written whole is read where a pass kept every
-    /// row ([`Self::whole_rows`]). A request held to places keeps them all
+    /// row ([`Self::say_whole`]). A request held to places keeps them all
     /// only where its places are the whole list, and every row was written
     /// then. A standing veto stated beside the records is written into
     /// them first ([`vetoes::written`]).
@@ -219,7 +219,7 @@ impl PoolRecords {
         scratch: &mut Scratch,
     ) -> Decision {
         if engine.turns_a_set() {
-            scratch.whole(self.whole_rows(rows));
+            self.say_whole(rows, scratch);
         }
         let written;
         let cx = if cx.stalled.is_empty() {
@@ -645,7 +645,7 @@ fn by_canary_as<const VETOED: bool>(
         let (whole, stands) = (&mut buffers.whole, &mut buffers.stands);
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
         if engine.turns_a_set() {
-            buffers.scratch.whole(pool.whole_rows(rows));
+            pool.say_whole(rows, &mut buffers.scratch);
         }
         let written;
         let cx = if VETOED {
