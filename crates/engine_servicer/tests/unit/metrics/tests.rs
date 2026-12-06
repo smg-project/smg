@@ -137,13 +137,14 @@ fn a_request_records_its_families_when_the_last_holder_drops() {
         ),
         Some(1.0)
     );
+    // The second chunk's two tokens are two inter-token samples.
     assert_eq!(
         sample(
             &body,
             &format!("{}_count", names::INTER_TOKEN_LATENCY_SECONDS),
             "rank=\"0\""
         ),
-        Some(1.0)
+        Some(2.0)
     );
     assert_eq!(
         sample(
@@ -377,7 +378,7 @@ fn ranks_have_their_own_series_and_an_unannounced_one_lands_under_other() {
 fn the_inter_token_sampler_drops_and_counts_above_the_bound() {
     let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
     for _ in 0..(ITL_PENDING_BOUND + 10) {
-        metrics.inter_token(0, Duration::from_millis(1));
+        metrics.inter_token(0, Duration::from_millis(1), 1);
     }
     assert_eq!(metrics.inter_token_dropped.load(Ordering::Relaxed), 10);
     assert_eq!(
@@ -403,8 +404,36 @@ fn the_inter_token_sampler_drops_and_counts_above_the_bound() {
     );
     // The scrape drained the samples: the sampler starts over.
     assert_eq!(metrics.inter_token_pending.load(Ordering::Relaxed), 0);
-    metrics.inter_token(0, Duration::from_millis(1));
+    metrics.inter_token(0, Duration::from_millis(1), 1);
     assert_eq!(metrics.inter_token_dropped.load(Ordering::Relaxed), 10);
+}
+
+/// A chunk of k tokens that took d seconds is k samples of d / k, as
+/// SGLang's tokenizer records it: the count is the tokens and the sum
+/// the seconds, so count / sum is the tokens per second a stream got.
+/// One sample of d / k for the chunk read a stream whose chunk sizes
+/// vary (speculative decoding) slower than it ran: 1 token in 50 ms
+/// then 4 in 80 ms read 2 / 0.07 = 28.6 tokens/s for 5 / 0.13 = 38.5.
+#[test]
+fn a_chunk_is_one_inter_token_sample_for_each_token() {
+    let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
+    metrics.inter_token(0, Duration::from_millis(50), 1);
+    metrics.inter_token(0, Duration::from_millis(20), 4);
+    let body = metrics.render(snapshot());
+    let count = sample(
+        &body,
+        &format!("{}_count", names::INTER_TOKEN_LATENCY_SECONDS),
+        "rank=\"0\"",
+    );
+    let sum = sample(
+        &body,
+        &format!("{}_sum", names::INTER_TOKEN_LATENCY_SECONDS),
+        "rank=\"0\"",
+    )
+    .unwrap();
+    assert_eq!(count, Some(5.0));
+    assert!((sum - 0.13).abs() < 1e-9, "sum {sum}, want 0.13");
+    assert_eq!(metrics.inter_token_pending.load(Ordering::Relaxed), 0);
 }
 
 /// The render time of a scrape at one rank and at eight (the handle
