@@ -31,6 +31,7 @@ use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughpu
 use engine_servicer::{
     kv_events::{
         KvEventRelay, RankSource, RelayConfig, DEFAULT_HISTORY_BATCHES, DEFAULT_HISTORY_BYTES,
+        DEFAULT_SNAPSHOT_RATE, DEFAULT_SNAPSHOT_STALL, DEFAULT_SNAPSHOT_STREAMS,
     },
     kv_history::{EncodedBatch, History},
     kv_state::LiveState,
@@ -229,6 +230,9 @@ fn relay_over_zmq() {
             load_tick: Duration::from_millis(100),
             heartbeat_interval: Duration::from_secs(1),
             heartbeat_backoff: Duration::from_secs(5),
+            snapshot_streams: DEFAULT_SNAPSHOT_STREAMS,
+            snapshot_rate: DEFAULT_SNAPSHOT_RATE,
+            snapshot_stall: DEFAULT_SNAPSHOT_STALL,
         });
         relay.start();
         let frame = |seq: u64, body: &[u8]| {

@@ -1959,6 +1959,65 @@ mod tests {
         assert_eq!(backoff.delay_ms(), grown_delay);
     }
 
+    /// A stream the servicer ends with `RESOURCE_EXHAUSTED` mid-snapshot (it
+    /// took back the snapshot permit of a stream not read for its stall
+    /// time) abandons the partial snapshot and backs off without counting
+    /// against the worker's liveness: no transport failure noted, no veto.
+    /// `UNAVAILABLE` in the same place notes a transport failure, on which a
+    /// sweep vetoes the worker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_permit_taken_back_is_no_transport_failure() {
+        let chunk = |sequence_number, index| KvEventBatch {
+            sequence_number,
+            snapshot: Some(KvSnapshotChunk {
+                index,
+                count: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ended =
+            |status: Status| Script::Stream(vec![Ok(chunk(6, 0)), Ok(chunk(7, 1)), Err(status)]);
+
+        let (worker, _engine) = connected(ended(Status::resource_exhausted(
+            "the snapshot permit went to the next stream",
+        )));
+        let sink = Said::default();
+        let sub = said_subscription(&worker, &sink);
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+        let mut backoff = Backoff::new();
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        assert!(matches!(round, Round::Backoff));
+        let said: Vec<String> = sink
+            .calls()
+            .into_iter()
+            .filter(|call| !call.starts_with("cursor"))
+            .collect();
+        assert_eq!(
+            said.last().map(String::as_str),
+            Some("resync 7 None snapshot_abandoned"),
+            "{said:?}"
+        );
+        let state = worker.runtime_state().expect("a runtime state");
+        assert!(!state.transport_failure_pending());
+        // A sweep at a zero stall threshold vetoes a worker silent since a
+        // transport failure at once: none here.
+        let long = Duration::from_secs(3_600);
+        liveness::sweep_with(&worker, Duration::ZERO, long, long);
+        assert_eq!(worker.stall_reason(), None);
+
+        let (worker, _engine) = connected(ended(Status::unavailable("the connection broke")));
+        let sink = Said::default();
+        let sub = said_subscription(&worker, &sink);
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        assert!(matches!(round, Round::Backoff));
+        let state = worker.runtime_state().expect("a runtime state");
+        assert!(state.transport_failure_pending(), "the control case");
+        liveness::sweep_with(&worker, Duration::ZERO, long, long);
+        assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    }
+
     /// A subscribe call the engine refuses as out of range is an expired
     /// replay cursor: the collector says so to the sink, starts the backoff
     /// over and subscribes again at once.
