@@ -308,7 +308,9 @@ mod tests {
         let processor = Lfm2VlProcessor::from_config(&sizes).unwrap();
         let image = DynamicImage::ImageRgb8(RgbImage::new(width, height));
         let preprocessed = processor.preprocess(&[&image]).unwrap();
-        let mut replacements = Lfm2VlSpec::replacements(&metadata, &preprocessed, &sizes).unwrap();
+        let mut replacements = Lfm2VlSpec
+            .prompt_replacements_with_media(&metadata, &preprocessed, Modality::Image, &[], &sizes)
+            .unwrap();
         assert_eq!(replacements.len(), 1);
         replacements.remove(0).tokens
     }
