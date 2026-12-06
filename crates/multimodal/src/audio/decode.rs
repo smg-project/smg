@@ -525,7 +525,11 @@ fn codebook_table_bytes(bits: &mut LsbBits<'_>) -> Option<Result<usize, u8>> {
 /// one for every distinct prefix of a multiple of `b` bits that a longer
 /// codeword passes through. In the complete code the decoder takes, the
 /// prefixes of `d` bits number the sum of 2^(d - n) over codewords longer
-/// than `d`; a length past 32 is no codeword the decoder takes.
+/// than `d`; a length past 32 is no codeword the decoder takes. The decoder
+/// grows the table block after block on one vector and keeps it as grown, and
+/// a growth at most doubles what the vector holds, so a table past its root
+/// block counts twice its entries; the root block alone is one exact
+/// allocation and counts as it is.
 fn codeword_table_bytes(lengths: &[u32; 256]) -> usize {
     let Some(longest) = (1..=32).rev().find(|&n| lengths[n] > 0) else {
         return 0;
@@ -538,7 +542,8 @@ fn codeword_table_bytes(lengths: &[u32; 256]) -> usize {
             .sum();
         blocks += (below >> (32 - depth)).min(1 << depth);
     }
-    usize::try_from(blocks << block_bits)
+    let kept = if blocks > 1 { blocks * 2 } else { blocks };
+    usize::try_from(kept << block_bits)
         .unwrap_or(usize::MAX)
         .saturating_mul(8)
 }
@@ -1435,10 +1440,11 @@ mod tests {
         assert_eq!(vorbis_table_bytes(&cut[..37]), None);
     }
 
-    /// The codeword table the decoder builds for a codebook counts: one
-    /// codebook without a lookup table whose 512 codewords take 9 bits builds
-    /// a root block and a block for each 8-bit prefix, 2^8 entries each, and
-    /// passes a cap that holds its root block alone.
+    /// The codeword table the decoder builds for a codebook counts as the
+    /// decoder keeps it: one codebook without a lookup table whose 512
+    /// codewords take 9 bits builds a root block and a block for each 8-bit
+    /// prefix, 2^8 entries each, grown on one vector that may hold twice
+    /// those entries, and passes a cap that holds the table's entries alone.
     #[test]
     fn the_codeword_table_of_a_vorbis_codebook_is_held_to_the_decoded_cap() {
         let setup = vorbis_setup(1, |bits| {
@@ -1451,18 +1457,19 @@ mod tests {
             bits.put(0, 4);
         });
         let root_block = 256 * 8;
-        let codeword_table = (1 + 256) * root_block;
+        let table_entries = (1 + 256) * root_block;
+        let codeword_table = 2 * table_entries;
         assert_eq!(vorbis_table_bytes(&setup), Some(Ok(codeword_table)));
         let mut params = AudioCodecParameters::default();
         params
             .for_codec(CODEC_ID_VORBIS)
             .with_extra_data(setup.into_boxed_slice());
-        let error = ensure_vorbis_tables_within(&params, root_block).unwrap_err();
+        let error = ensure_vorbis_tables_within(&params, table_entries).unwrap_err();
         assert!(
             matches!(
                 error,
                 TransformError::DecodedTooLarge { bytes, limit, .. }
-                    if bytes == codeword_table && limit == root_block
+                    if bytes == codeword_table && limit == table_entries
             ),
             "{error}"
         );
