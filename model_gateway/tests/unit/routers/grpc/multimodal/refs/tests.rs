@@ -2458,9 +2458,12 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
 /// run `mm_processor=smg` (`mm_item_hints` / `mm_item_detail`) and whose
 /// EC-consumer prefill advertises `mm_processor=inprocess` judges the encode
 /// workers consistently in both `fleet_applies_media_hints` and
-/// `fleet_runs_gateway_pipeline`: hinted and detail requests forward cleanly
-/// instead of failing with `ModelNotOptedIn`. When an encoder itself runs
-/// `inprocess`, hinted/detail requests fall back to the router instead.
+/// `fleet_runs_gateway_pipeline`: unhinted, hinted, and detail requests forward
+/// cleanly (even when the prefill advertises `inprocess` or carries no
+/// `mm_processor` label) instead of failing with `ModelNotOptedIn` or falling
+/// back to the router. When an encoder itself runs `inprocess`, hinted/detail
+/// requests fall back to the router and unhinted requests fall back under
+/// `auto` or return `ModelNotOptedIn` under `worker`.
 #[test]
 fn vllm_epd_pipeline_pinned_fleet_judges_encode_workers_consistently() {
     let mut pipeline_pinned_resizing = PlaceholderTokens::default();
@@ -2505,9 +2508,21 @@ fn vllm_epd_pipeline_pinned_fleet_judges_encode_workers_consistently() {
             .label(MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data")
             .build(),
     );
+    let unlabeled_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9954")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .build(),
+    );
 
-    let smg_epd_with_inprocess_prefill =
-        registry_with(vec![smg_push_encoder, Arc::clone(&inprocess_prefill)]);
+    let smg_epd_with_inprocess_prefill = registry_with(vec![
+        Arc::clone(&smg_push_encoder),
+        Arc::clone(&inprocess_prefill),
+    ]);
+    let smg_epd_with_unlabeled_prefill = registry_with(vec![smg_push_encoder, unlabeled_prefill]);
     let inprocess_epd = registry_with(vec![inprocess_push_encoder, inprocess_prefill]);
 
     let epd_components = |mode| {
@@ -2515,6 +2530,12 @@ fn vllm_epd_pipeline_pinned_fleet_judges_encode_workers_consistently() {
         comp.pixels_go_to = WorkerType::Encode;
         comp
     };
+    let unhinted = plan(vec![MediaContentPart::ImageUrl {
+        url: "https://a/1.png".to_string().into(),
+        detail: None,
+        uuid: None,
+        max_long_side_pixel: None,
+    }]);
     let hinted = plan(vec![MediaContentPart::ImageUrl {
         url: "https://a/1.png".to_string().into(),
         detail: None,
@@ -2528,43 +2549,89 @@ fn vllm_epd_pipeline_pinned_fleet_judges_encode_workers_consistently() {
         max_long_side_pixel: None,
     }]);
 
-    // Worker mode: SMG encoder + inprocess prefill forwards both hinted and
-    // detail-only plans rather than hitting ModelNotOptedIn.
+    // Worker mode: SMG encoder forwards unhinted, hinted, and detail-only plans
+    // regardless of whether the prefill runs `inprocess` or has no `mm_processor`.
     let worker_epd = epd_components(MmProcessingMode::Worker);
-    assert_eq!(
-        resolve_mm_processing(
-            &worker_epd,
-            &smg_epd_with_inprocess_prefill,
-            MODEL,
-            &hinted,
-            &pipeline_pinned_resizing,
-        ),
-        Ok(MmProcessing::Worker)
-    );
-    assert_eq!(
-        resolve_mm_processing(
-            &worker_epd,
-            &smg_epd_with_inprocess_prefill,
-            MODEL,
-            &detailed,
-            &pipeline_pinned_resizing,
-        ),
-        Ok(MmProcessing::Worker)
-    );
-    // Auto mode: detail-only plan also forwards via auto_pipeline.
     let auto_epd = epd_components(MmProcessingMode::Auto);
+    for fleet in [
+        &smg_epd_with_inprocess_prefill,
+        &smg_epd_with_unlabeled_prefill,
+    ] {
+        assert_eq!(
+            resolve_mm_processing(
+                &worker_epd,
+                fleet,
+                MODEL,
+                &unhinted,
+                &pipeline_pinned_resizing,
+            ),
+            Ok(MmProcessing::Worker)
+        );
+        assert_eq!(
+            resolve_mm_processing(
+                &auto_epd,
+                fleet,
+                MODEL,
+                &unhinted,
+                &pipeline_pinned_resizing,
+            ),
+            Ok(MmProcessing::Worker)
+        );
+        assert_eq!(
+            resolve_mm_processing(
+                &worker_epd,
+                fleet,
+                MODEL,
+                &hinted,
+                &pipeline_pinned_resizing,
+            ),
+            Ok(MmProcessing::Worker)
+        );
+        assert_eq!(
+            resolve_mm_processing(
+                &worker_epd,
+                fleet,
+                MODEL,
+                &detailed,
+                &pipeline_pinned_resizing,
+            ),
+            Ok(MmProcessing::Worker)
+        );
+        // Auto mode: detail-only plan also forwards via auto_pipeline.
+        assert_eq!(
+            resolve_mm_processing(
+                &auto_epd,
+                fleet,
+                MODEL,
+                &detailed,
+                &pipeline_pinned_resizing,
+            ),
+            Ok(MmProcessing::Worker)
+        );
+    }
+    // When the encoder itself runs `inprocess`, unhinted plans fall back to the
+    // router under `auto` and return ModelNotOptedIn under `worker`, while
+    // hinted and detail plans fall back to router preprocessing.
     assert_eq!(
         resolve_mm_processing(
             &auto_epd,
-            &smg_epd_with_inprocess_prefill,
+            &inprocess_epd,
             MODEL,
-            &detailed,
+            &unhinted,
             &pipeline_pinned_resizing,
         ),
-        Ok(MmProcessing::Worker)
+        Ok(MmProcessing::Router)
     );
-    // When the encoder itself runs `inprocess`, hinted and detail plans fall
-    // back to router preprocessing instead of returning ModelNotOptedIn.
+    assert_eq!(
+        resolve_mm_processing(
+            &worker_epd,
+            &inprocess_epd,
+            MODEL,
+            &unhinted,
+            &pipeline_pinned_resizing,
+        ),
+        Err(MmRefsError::ModelNotOptedIn(Modality::Image))
+    );
     assert_eq!(
         resolve_mm_processing(
             &worker_epd,

@@ -240,24 +240,27 @@ not add an `/v1/audio/transcriptions` endpoint. The Rust worker's `smg` mode
 still has the audio-reference limitation described below.
 
 On the router side, `--mm-processing` selects `auto` (default: forward when
-every registered worker of the model advertises `mm_processor` and the model's
-spec opts in, or every one of those workers runs the router's own pipeline,
-`mm_processor=smg`, which expands any spec's image or video anchor itself), `router` (always
+every registered worker of the model — or, on an EPD router whose encode
+workers take references under a push handoff, every registered encode worker —
+advertises `mm_processor` and the model's spec opts in, or every one of those
+reference-target workers runs the router's own pipeline, `mm_processor=smg`,
+which expands any spec's image or video anchor itself), `router` (always
 preprocess) or `worker` (strict: 400 when a request cannot be forwarded, and
 `503 no_media_ref_capable_worker` for a model none of whose registered workers
 advertises `mm_processor`, answered before any worker is chosen, except a model
-with an encode worker among them: on the encode-prefill-decode pipeline media
-references never travel, a request that would forward them is answered its own
-400 `multimodal_not_supported`, and such a model is not named under
-`models_without_media_processing` either; a family
-without the opt-in forwards when every media-processing worker of the model
-runs `smg`, and its requests are placed on `smg` workers only, so a worker on
-the engine's own processor never receives an anchor it cannot expand; while a
-model whose workers report a vision encoder has no worker advertising
-`mm_processor`, the ready body of `/readiness` names the model under
-`models_without_media_processing`, the pod staying ready for its text requests
-and its other models, and each vision worker without a media processor is
-warned about once at registration); the outcome is counted in
+with an encode worker among them: on an EPD pool whose encode workers do not
+support push-handoff references, media references do not travel and a request
+that would forward them is answered its own 400 `multimodal_not_supported`, and
+such a model is not named under `models_without_media_processing` either; a
+family without the opt-in forwards when every media-processing worker
+references reach — encode workers only on an EPD router, otherwise every
+media-processing worker of the model — runs `smg`, and its requests are placed
+on `smg` workers only, so a worker on the engine's own processor never receives
+an anchor it cannot expand; while a model whose workers report a vision encoder
+has no worker advertising `mm_processor`, the ready body of `/readiness` names
+the model under `models_without_media_processing`, the pod staying ready for
+its text requests and its other models, and each vision worker without a media
+processor is warned about once at registration); the outcome is counted in
 `smg_mm_processing_total{model,mode,reason}` (`pipeline_workers` and
 `auto_pipeline` name the forwarded-by-the-pipeline case, `hints_forwarded` a
 request whose per-item hints or detail rode its references on a uniform fleet,
