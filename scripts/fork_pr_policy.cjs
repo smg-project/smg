@@ -41,6 +41,7 @@ async function checkPull(github, repo, pr, now) {
     const {data: current} = await github.rest.pulls.get(pull);
     if (openFork(current) && await hasWrite(github, repo, current.user.login)) {
       await github.rest.pulls.update({...pull, state: 'closed'});
+      return warning;
     }
   }
 }
@@ -51,11 +52,18 @@ module.exports = async function enforce({github, context, core}, now = Date.now(
     ? [(await github.rest.pulls.get({...repo, pull_number: context.payload.number})).data]
     : await github.paginate(github.rest.pulls.list, {...repo, state: 'open', per_page: 100});
 
+  const closed = [];
   for (const pr of pulls) {
     try {
-      await checkPull(github, repo, pr, now);
+      const warning = await checkPull(github, repo, pr, now);
+      if (warning) {
+        closed.push(pr.number);
+        await github.rest.issues.createComment({...repo, issue_number: pr.number,
+          body: `Closed after the seven-day [warning](${warning.html_url}) because the author still has write access. Please continue in a PR from a branch in \`${repo.owner}/${repo.repo}\`.`});
+      }
     } catch (error) {
       core.setFailed(`Fork policy for PR #${pr.number}: ${error.message}`);
     }
   }
+  return closed;
 };
