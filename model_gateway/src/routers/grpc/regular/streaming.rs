@@ -1430,7 +1430,7 @@ impl StreamingProcessor {
         ctx: GenerateStreamContext,
         tx: &SseSender,
         pd_timing: context::PdTiming,
-        prefill_input_logprobs: Option<ProtoInputLogProbs>,
+        prefill_input_logprobs: Option<ProtoInputLogProbs<'static>>,
         prefill_guards: Vec<Option<PrefillLoadGuard>>,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
