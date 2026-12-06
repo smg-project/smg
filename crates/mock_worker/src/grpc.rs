@@ -1448,19 +1448,8 @@ impl MockScheduler {
                     .unwrap_or(100 + i)
             })
             .collect();
-        let mut items: Vec<Result<Frame, Status>> = Vec::with_capacity(ids.len() + 1);
-        for id in &ids {
-            items.push(Ok(Frame::Chunk(Chunk {
-                token_ids: vec![*id],
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-                logprobs: None,
-                index: 0,
-            })));
-        }
-        items.push(Ok(Frame::Complete(Complete {
-            output_ids: ids,
+        let complete = Frame::Complete(Complete {
+            output_ids: ids.clone(),
             finish_reason: "stop".to_string(),
             prompt_tokens: 1,
             completion_tokens: self.cfg.output_tokens,
@@ -1468,8 +1457,23 @@ impl MockScheduler {
             logprobs: None,
             matched_stop: None,
             index: 0,
-        })));
-        Ok(Box::pin(in_flight.until_done(stream::iter(items))))
+        });
+        // Each chunk is built when the stream is polled, not held up front.
+        let frames = ids
+            .into_iter()
+            .map(|id| {
+                Frame::Chunk(Chunk {
+                    token_ids: vec![id],
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                    logprobs: None,
+                    index: 0,
+                })
+            })
+            .chain(std::iter::once(complete))
+            .map(Ok);
+        Ok(Box::pin(in_flight.until_done(stream::iter(frames))))
     }
 
     /// The admin fan-out's flush: every rank's cache cleared at once, whatever
