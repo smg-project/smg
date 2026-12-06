@@ -2,7 +2,7 @@
 
 How Grand Central is built: its parts, the data it reads and keeps, and what happens to a request.
 It is written for a reader who knows the gateway and has not followed the work.
-The README beside this folder is the user's first page (how a decision works, how to run the service).
+The README beside this folder is the user's first page (the gateway's three modes, how a decision works).
 A policy document's fields stand on a page of their own, `crates/grand_central/docs/policy-spec.md`, and `crates/grand_central/REFERENCE.md` holds the rest of the guide.
 This file is the design.
 

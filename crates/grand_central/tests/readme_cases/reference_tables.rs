@@ -4,7 +4,7 @@
 //! flags stand on the service's page. Its refusal names, the ones a row of
 //! its table explains and the ones a sentence behind the table lists, are
 //! the names the engine keeps, each once. The page's three stage tables are
-//! held in the root, with the README's.
+//! held in the root, with the stages' page's.
 
 use std::{fs, path::Path};
 
