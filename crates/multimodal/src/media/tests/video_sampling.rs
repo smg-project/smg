@@ -869,6 +869,30 @@ fn up_to_sampling_takes_every_frame_or_spreads_the_budget() {
     assert_eq!(sampled_frame_indices(0, 30.0, up_to_cfg(32)), vec![0]);
 }
 
+/// A budget under the clip's length is spread with numpy's two roundings
+/// (`i x step`, then truncation), not the exact quotient: at 31 frames and
+/// 23 picks, `11 x (30 / 22)` falls just short of 15 in float64, so the
+/// loader's position 11 is frame 14.
+#[test]
+fn a_short_budget_is_spread_with_numpys_roundings() {
+    let picks = vec![
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 19, 20, 21, 23, 24, 25, 27, 28, 30,
+    ];
+    assert_eq!(sampled_frame_indices(31, 30.0, up_to_cfg(23)), picks);
+    assert_eq!(loader_frames(31, 31, 30.0, up_to_cfg(23)), (31, picks));
+    // A stated rate lowers the budget the same way: 741 frames at 8 a second
+    // under a rate of 0.25 are 23 picks, position 11 frame 369.
+    let stated = VideoFetchConfig {
+        loader_fps: Some(0.25),
+        ..up_to_cfg(32)
+    };
+    let picks = sampled_frame_indices(741, 8.0, stated);
+    assert_eq!(
+        (picks.len(), picks[10], picks[11], picks[12]),
+        (23, 336, 369, 403)
+    );
+}
+
 #[test]
 fn the_loader_sizes_a_clip_by_what_it_can_see() {
     // The claim holds: the usual spread; nothing claimed: the first frame.

@@ -2633,9 +2633,17 @@ fn torch_linspace_indices(total_frames: usize, count: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Spread the frames kept by the engine loader's budget rule.
+/// Spread the frames kept by the engine loader's budget rule: every frame
+/// where the budget covers the clip, else `numpy.linspace(0, n - 1, count,
+/// dtype=int)` with numpy's two roundings, which can land a pick one frame
+/// below the exact quotient (31 frames, 23 picks: position 11 is frame 14).
 fn up_to_frame_indices(total_frames: usize, max_frames: usize) -> Vec<usize> {
-    spread_evenly(total_frames, up_to_frame_count(total_frames, max_frames))
+    let count = up_to_frame_count(total_frames, max_frames);
+    if count < total_frames {
+        numpy_linspace_indices(0.0, (total_frames - 1) as f64, count)
+    } else {
+        spread_evenly(total_frames, count)
+    }
 }
 
 /// The loader keeps one frame even when the clip's frame count is unknown.
