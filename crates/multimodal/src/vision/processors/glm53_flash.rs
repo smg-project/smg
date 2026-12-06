@@ -1707,4 +1707,19 @@ mod tests {
             .input_geometry(false, params.temporal, false, 5_600, 5_600)
             .is_err());
     }
+
+    #[test]
+    fn an_image_is_counted_and_sized_over_its_whole_temporal_patch() {
+        // The token count and the element count of an image read the canvas
+        // as an image, not as a video frame: with the resize off, one of
+        // 5600 by 5600 laid over the temporal patch of two passes the limit
+        // the image decoder admits for one decoded image and both refuse it;
+        // one of 560 by 560 reads as before. No buffer is built.
+        let config = PreProcessorConfig::from_json(r#"{"do_resize":false}"#).unwrap();
+        let processor = Glm53FlashProcessor::from_config_for(&config, Modality::Image).unwrap();
+        assert!(processor.calculate_num_tokens(5_600, 5_600).is_err());
+        assert!(processor.image_input_elements(5_600, 5_600).is_none());
+        assert!(processor.calculate_num_tokens(560, 560).is_ok());
+        assert!(processor.image_input_elements(560, 560).is_some());
+    }
 }
