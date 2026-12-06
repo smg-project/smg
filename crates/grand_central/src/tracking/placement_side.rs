@@ -457,9 +457,10 @@ impl Placement<'static> {
         }));
         let shared = Arc::clone(&pair);
         if !told {
-            // As a single request's side above: each side is written where
-            // the pair is returned. Handed through a call, a side is copied
-            // whole on the way: one shared pointer in a placement's room.
+            // As a single request's side in `Self::sides`: each side is
+            // written where the pair is returned. Handed through a call, a
+            // side is copied whole on the way: one shared pointer in a
+            // placement's room.
             return (
                 PlacementSide {
                     side: Side::Prefill,
