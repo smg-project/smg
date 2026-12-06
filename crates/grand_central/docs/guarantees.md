@@ -496,6 +496,8 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   A file that changes between two holds can keep a lease the pages omit: it stays until its end, or until its gateway leaves.
   The word's release reads so too.
 
+- A session that a newer one replaced releases nothing more that its pages omit: it asks ahead of each release, so it ends no lease of the newer one.
+
 **How a pair's lease returns.**
 
 - Its sides are two entries under one id, joined whatever their pages and their order.
