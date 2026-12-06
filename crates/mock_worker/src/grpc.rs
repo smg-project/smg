@@ -4778,6 +4778,32 @@ mod tests {
         drop(tx);
     }
 
+    /// A stream dropped before the engine's first token for it (a caller
+    /// gone during prefill) settles its share, whether it reads the engine
+    /// itself or its relay drops with the request.
+    #[test]
+    fn a_stream_dropped_before_its_first_token_settles_the_share() {
+        let pending = Arc::new(AtomicU64::new(7));
+        let mut relays = Vec::new();
+        let (_one_tx, rx) = mpsc::unbounded_channel();
+        let share = PrefillShare(Some((Arc::clone(&pending), 5)));
+        drop(choice_stream(rx, share, 1, &mut relays, true, None, 0));
+        assert_eq!(
+            pending.load(Ordering::Relaxed),
+            2,
+            "the dropped stream settled its share"
+        );
+        let (_two_tx, rx) = mpsc::unbounded_channel();
+        let share = PrefillShare(Some((Arc::clone(&pending), 2)));
+        drop(choice_stream(rx, share, 2, &mut relays, true, None, 1));
+        drop(relays);
+        assert_eq!(
+            pending.load(Ordering::Relaxed),
+            0,
+            "the dropped relay settled its share"
+        );
+    }
+
     #[tokio::test]
     async fn a_cut_stream_ends_with_the_status_after_the_given_tokens() {
         let (tx, rx) = mpsc::unbounded_channel();
