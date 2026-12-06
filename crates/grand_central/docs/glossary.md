@@ -135,7 +135,7 @@ Every word here is one the crate's own pages use.
 | holder | A worker that the index or a prediction says holds a part of a prompt's prefix. | On the embedding page, the holder of worker objects: the part of a host that keeps an object for each worker. |
 | cache events | What a worker reports of the token blocks its cache holds; the index of cache events keeps, for each block, the workers that hold it. | |
 | record of sent prefixes | Grand Central's own record of the prefixes it sent to its workers; `source: predictor` reads this record alone. | |
-| index | A model's prefix index, set under `index` by a model pattern: its `kind` is `tree`, the default, or `hash`. | Under `source: index`, the index of cache events alone. |
+| index | A model's prefix index, set under `index` by a model pattern: its `kind` is `tree`, the default, or `hash`. The design says tree index and hash index. | Under `source: index`, the index of cache events alone. |
 | column | In the cache stages, an entry for every worker a decision may choose: what that worker holds of the request's prefix. Rows cover only the holders, or a sample. | |
 | spill rule | The limits `spill.abs` and `spill.rel` of `prefix-affinity`: the stage favors the deepest holders that are within them. The pages also say spill gate. | |
 | KV pressure gate | A profile's limits on the spread and the peak of reported active KV occupancy, set by `kv-pressure`; `prefix-affinity` and `warmup-slice` read the gate. | |
@@ -157,7 +157,7 @@ Every word here is one the crate's own pages use.
 | `rule_placed` | For a request that the sessions rule placed by itself: `told`, the default, reports it to the profile's stages like any request, and `untold` leaves out its issue and dispatch. | |
 | `manual` | The picker that picks the worker the binding's sessions rule assigns or pins. | The preset `manual`, which places a new routing key at random and then keeps it there. |
 | client entry | A routing key source marked `client`: its value places a request that has no session key on a plain ring, and does nothing else. | |
-| target entry | A routing key source whose header names a worker by a number, counted from 0 among the workers that can serve the request. | |
+| target entry | A routing key source whose header names a worker by a number, counted from 0 among the workers that can serve the request. The pages also say target source. | |
 | `issue_session_id` | The sessions rule's setting that gives a request with no key one of its own: 32 hex digits, passed on to the client. | |
 
 ## Trying a change safely
@@ -240,3 +240,25 @@ Every word here is one the crate's own pages use.
 |---|---|---|
 | not in this build | The validator's refusal of a field that the host running the spec does not support. | |
 | stage catalog | The list of stages a host offers: the built-in ones and those it registers. It also declares what the host supports, which decides whether some spec fields are accepted. | |
+
+## In the design
+
+[The design](design.md) uses these words, beside the ones above.
+
+| Term | What it means | Not to be confused with |
+|---|---|---|
+| load guard | The gateway's guard of one request on its worker (`WorkerLoadGuard`): every route keeps it for as long as the request is on that worker. | |
+| sheet | A file of recorded lines: for one set of workers and one request, the answer classic's code gave. A recorder, an ignored test beside that code, writes it. | |
+| shed word | A binding's `overload.shed_when_all_vetoed` setting. Where the overload veto refuses every usable worker, `true` sheds the request and `false` falls back to one, the default. Such a binding sheds, or steers. | |
+| held document | For a binding that says `override: allowed`: the document with that binding's profile written as a profile a request can name. The engine holds one for each such profile. | |
+| list's cell | A cell the host keeps beside each worker list it publishes, and lends with the list: the engine makes its value for the list there at the list's first ask. | |
+| route's rule | A test a host's route states with a request: whether a worker can take it, by what the route alone knows. The engine asks it of its pick. | |
+| placement map | Under a hash index, a model's map its host keeps in the trees' place and lends to a single request. Each sweep drops placements older than the entry's `ttl_s` seconds. | |
+| session table | The engine's table of the pins of every key a sessions rule placed: one table for the engine's life. | |
+| hard demand | What a request needs of the worker that takes it, such as its runtime, vision or a context window: a worker that fails one does not take the request. | |
+| claim | The pin a decision writes for a key that had no pin to follow. | |
+| term | The number a replica leads under: each take of the leader's lease stands at a term above every term its election read or was told. | |
+| pages of a hello | The `HelloPage` frames a gateway sends behind its `Hello`: they list the leases and the session pins the gateway holds, for a controller to restore. | |
+| reference client | The crate's own client of the service (`src/service/client.rs`). The design calls its link to a controller the reference link. | |
+| presence sweep | A controller's pass over its table of gateways, once a second: a tenth of a gateway's grace after a disconnect. The engine's upkeep runs at each pass. | |
+| lease event | A lease's issue, or what its host says of it after: `Dispatched`, the request was sent; `Completed`, a side ended; `Released`, it was given up before completion. | |

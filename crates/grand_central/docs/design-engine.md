@@ -152,7 +152,7 @@ It keeps the value in a cell that the host lends:
 
 - In a build that follows a controller, a cell also holds the places of its list's workers by the address of their objects, for a list of more than 21 workers.
   A host under a controller makes them at the first answer it places over the list, and finds an answer's workers by them.
-  The cell is four words in such a build and two in every other.
+  The cell is four machine words in such a build and two in every other.
 
 - A host that puts a document in force while its lists stand publishes them again behind it.
   The gateway does so behind each document a worker's label puts in force (section 3.3).
@@ -259,7 +259,7 @@ A snapshot's reports are converted once for a list and cached.
 Until the list holds them, a record written alone takes its report by one read of the snapshot, which looks among the kept reports too where it holds no entry of the worker: a drawn worker's, a worker's that a routing key names, and the held prefill's of a decode decided again.
 
 A pair's decision and an encode request's fill their records with no read of a worker object where every worker of their lists has published that it is available and nothing the decision runs reads a count: the records are written ready (`PoolRecords::stands`).
-That word is the binding's own (`Engine::rows_stand_under`): the profiles of its pair's two sides and the shadow each names, its rule's placing assignment, and the encode side's profile too for a request that side lays its pass for.
+That answer is the binding's own (`Engine::rows_stand_under`): the profiles of its pair's two sides and the shadow each names, its rule's placing assignment, and the encode side's profile too for a request that side lays its pass for.
 Of the crate's own stages, the pickers `random`, `round-robin` and `passthrough` read none, and `manual` reads none under a rule that assigns at random.
 The hash ring with no load bound reads none on a pair's side under the `best` picker.
 Neither does `bucket` there: it leads a prefill by its own book of the tokens it booked, and of a record it reads the worker's id and its place.
@@ -364,7 +364,7 @@ A side the demand leaves nobody sheds the request under that demand's stage, the
 
 One list alone is no pair.
 A pair one of whose two lists holds no worker is shed with no endpoint under the stage `none`, ahead of its demand.
-The door that lends the decision its lists makes that shed (`PairLists::decide`).
+The call that lends the decision its lists makes that shed (`PairLists::decide`).
 The shed names that list's side, the prefills' first.
 The refusals a pair's decision makes before it reads a list stand ahead of that shed: among them the decline of a model with no pair plan bound (`binding`).
 
@@ -688,7 +688,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Under both the worker is handed with no second read of it.
 
    The one call for a request (`InProcess::place`) asks that pick ahead of its own maker, so that nothing of the request is gathered for it.
-   It does so where one pick decides every single place of the document, no binding names a target source, no stage, count of sends or session table takes a lease's events and no sample is kept.
+   It does so where one pick decides every single place of the document, no binding names a target source (a key source whose header names a worker by a number), no stage, count of sends or session table takes a lease's events and no sample is kept.
    A place whose admission states a limit of tokens is answered no pick there: its request is built, and takes its whole decision.
    Where the session table alone takes a lease's events, no sample is kept and one pick decides every single place for a request that states no key, the call asks first whether its request states one, by the sources its binding names.
    A request that states none is picked there.

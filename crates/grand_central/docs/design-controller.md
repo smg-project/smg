@@ -7,7 +7,7 @@ Section 10 of [the design](design.md), on a page of its own: section 10 and its 
 The controller is the binary `smg-grand-central`.
 [Run as a service](run-as-a-service.md) says how to start one, and [the reference tables](reference-tables.md#the-controllers-flags) list its flags.
 This section fixes the direction.
-The switch is made in steps: 10.1 says what is on main.
+The switch to worker objects is made in steps: 10.1 says what is on main.
 
 ### 10.1 On main
 
@@ -16,7 +16,7 @@ It serves gRPC on three listeners (gateways, operators, standbys) and HTTP on an
 It elects a leader by a leader lease, held in the process, in a file, or in a Kubernetes Lease object.
 That lease is not the lease of section 6.
 
-A take of the lease stands above every term its election read or was told.
+A replica that takes the lease leads under a term, a number above every term its election read or was told.
 Three witnesses can show a leader a term its lease's record never did: a gateway's term floor, a standby's hello and the leader's own log.
 The leader then leaves the lease, and the next take stands above that term.
 A floor or a hello's term is believed within a range, and the terms one process moves this way have a budget.
@@ -38,7 +38,7 @@ Its data stands in an in-memory store (`store/memory.rs`), in the worker crate's
 #### The notes of the data, row by row
 
 - worker records: discovery is behind a feature the image builds;
-  a record it writes asks for the worker's cache events where the document in force at the find reads them for the worker's first model, and behind a document applied later the leader's discovery states that word again for the records it wrote
+  a record it writes asks for the worker's cache events where the document in force at the find reads them for the worker's first model, and behind a document applied later the leader's discovery states again for the records it wrote whether each asks for them
 
 - worker objects: a second form of the same workers, of the worker crate's type;
   each states its registration's overload thresholds over one default, which its start states (8 queued requests and 0.8 usage by its flags' defaults), an external record's over none, as every record's is while the document in force switches the default off, and the load monitor judges by them while the replica leads;
@@ -53,7 +53,7 @@ Its data stands in an in-memory store (`store/memory.rs`), in the worker crate's
   Under a tree index a single request reads no record, unless its profile is named no row and is handed its column whole.
   While the index holds no block, a single request of token blocks that is named its rows can be decided in the controller's own tree of sent prefixes (section 4.5)
 
-- leases: not replicated to a standby: a replica that takes the lead learns a gateway's single leases and its pairs' from the pages behind its hello, where they list them;
+- leases: not replicated to a standby: a replica that takes the lead learns a gateway's single leases and its pairs' from the pages behind its hello (the `HelloPage` frames that follow its `Hello`), where they list them;
   a lease that counts for its session key steps that key's count on its worker's object, which a controller's in-flight cap reads (10.2);
   a single request's session pins are the engine's own table, one for the store's life, and a replica that takes the lead restores the ones a gateway's pages list
 
@@ -81,7 +81,7 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
   The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters.
   The gateway's answer is kept.
   A controller restores the single leases and the pairs' sides a gateway lists on the pages behind its hello, on protocol 3 ([what each call does](service.md#what-each-call-does)), and the session pins they list behind them.
-  The reference link lists its single leases there and each side of its pairs', and its sessions' pins behind them, a pair's side's too.
+  The link of the reference client (`service/client/link.rs`) lists its single leases there and each side of its pairs', and its sessions' pins behind them, a pair's side's too.
   A hello says whether it and its pages state all its gateway holds (`Hello.resume`), and the reference link says so where its list is whole.
   Behind one that says so on protocol 3 and counts nothing, a controller releases each dispatched side it still holds of that gateway.
   A gateway under a controller's address says its hello on it, puts each pushed document in force and reports the requests its controller placed, and the end of one its own engine decided behind an ask.
@@ -268,7 +268,7 @@ A standby holds that stream too, so a take finds it open.
 
 The contract has no call that would push the same data to a controller.
 
-What leaves the crate with that switch: the store's copies of the worker data that a worker object holds, and the adapters that write worker state into the store.
+What leaves the crate with the switch to worker objects: the store's copies of the worker data that a worker object holds, and the adapters that write worker state into the store.
 The crate's own load poller has left.
 Some facts of a worker are not carried to its worker object today, and some stand there in a narrower form than a registration states: 10.3 names them and where they are kept.
 
@@ -553,7 +553,7 @@ The seventh is a status event the store follows: it is written only where its re
 No decision reads it.
 An operator's read of a few records is read as a first copy is cut, in the keeper's turn and with each record's told status, and the store's own read for it is deleted.
 The store's own cut of its table is deleted too.
-The cases read the table by a road of their own, which ends with step 4.
+The tests read the table by a road of their own, which ends with step 4.
 
 **A watcher's events through the worker objects [built].**
 A gateway's watcher hands each event of a controller's worker watch, and the watch's first copy at its last page, to the code that keeps the gateway's worker objects (the third part of step 2), as a standby's applier does.
@@ -601,7 +601,7 @@ A record the write left or changed in place keeps its status, and a worker of th
 A control call's record with its checks on was dialed by nobody: it is pending until a probe passes.
 
 A replica whose first take finds no record in its store leads a list that nobody has proven: its registrations are still to come, and a record may wait for its probes.
-The store holds one word for that list, said at the take ahead of the term's rise, and the word goes one way.
+The store holds one flag for that list, set at the take ahead of the term's rise, and the flag goes one way.
 The list is unproven from that take, and its bound counts from where the replica's lead first opens: no record is written ahead of that.
 It is proven once a record stands, none is pending, and no record and no status has been written for 5 seconds: the task that wakes the worker watch's streams looks once a second while the word stands.
 It is proven 120 seconds after that opening whatever the records read, and each reader holds the word to that bound itself.

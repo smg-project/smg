@@ -35,7 +35,7 @@ A published list is never changed.
 The gateway's `G` holds the model's workers and its lists by role and protocol (prefill workers over gRPC, regular workers over HTTP, and so on).
 The controller's `G` holds its lists by role alone, with the workers of every protocol in one list.
 
-The controller's holder lends each role's list with its cell and with what its rows state of each worker (`Objects::lent`).
+The controller's holder lends each role's list with its cell (section 5.2) and with what its rows state of each worker (`Objects::lent`).
 
 Beside a pair's two lists it hands their pair classes (`Objects::pair_classes`): each worker's class by its place in the list as lent, under the store's own pairing rule over what the rows state.
 On a wire that carries one runtime's request, a pair with a worker whose runtime is unknown goes behind every other pair: the rule states a prefill's partners in those other pairs as its first partners.
@@ -52,7 +52,7 @@ The gRPC encode stage places an encode request's answer so too.
 The crate's call for a pair reads that admission where it places the answer: of the target's two places (`Asked::place`).
 A host that queues a pair at an admission of its own reads the controller's refusal first (`Asked::refused`) and places it at once: a pair its controller refused takes no place in that queue.
 
-All of it stands in a build with the `worker-host` and `in-process` features, as a controller's is.
+All of it stands in a build with the `worker-host` and `in-process` features, as a controller's is ([Cargo features](embedding.md#cargo-features) lists the crate's).
 A controller's decision of a pair, at its prefill and at its decode call, reads it (section 10.1).
 
 Beside its encoder list and its prefill list the holder hands the two columns an encode request's decision reads (`Objects::encode_columns`).
@@ -353,7 +353,7 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
 
   The engine reads an index that holds no block as no index.
   The gateway hands the engine a model's index whenever the model has one, and the index says whether it holds a block (`CacheIndex::holds_a_block`).
-  A decision asks that word where it takes its list's table, and a word that moved reads the table again.
+  A decision asks whether the index holds a block where it takes its list's table, and an answer that moved reads the table again.
   So a model's first block, and its last block's leaving, decide the next request.
   Classic asks its index ahead of its trees too, for a request of token ids under a tree index that it does not shed for KV pressure first.
 
@@ -371,8 +371,8 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   It is neither read nor written there.
   A host of its own that asks a side's phase alone is named by its index or by the tree it lends for that phase, else by nobody.
 
-  The hash table has left a side of a pair that walks the token tree its host lends, two items below, and no other side of a pair.
-  Nor has it left a single decision whose profile is named no row and is handed its column whole: a tree's match fills the column of a pair's side alone.
+  A side of a pair that walks the token tree its host lends no longer uses the hash table, two items below, and every other side of a pair still does.
+  So does a single decision whose profile is named no row and is handed its column whole: a tree's match fills the column of a pair's side alone.
   Under a hash index it left a single request that is decided inside a placement map its host lends (above).
   Another decision can still read it there: where the host lends no map, at a phase other than the single one, or for a profile that is handed its column whole.
 - **[built]** A prefill-decode pair decided over worker lists reads the host's index of cache events and the hash table for each side, by the side's own list: the index, where the request has token ids, for the workers it holds a block for, and the hash table for the others.
@@ -424,7 +424,7 @@ Where the model's index holds a block, a side reads the index and the hash table
 
 **A controller keeps a tree of its own [built].**
 Its worker host keeps one token tree a model (`SentTrees`) and lends the model's tree to its engine for a single request.
-No token id crosses the contract (section 11), so the tree is keyed by block hashes.
+No token id crosses the contract between a gateway and a controller, `contracts/grand_central.proto` (section 11), so the tree is keyed by block hashes.
 A frame of token blocks names its entry by the block hashes it carries, as deep as the decision reads them.
 Each block stands as its hash.
 The tree's page is two ids, the hash's two halves, and a block is one page, whatever its size.

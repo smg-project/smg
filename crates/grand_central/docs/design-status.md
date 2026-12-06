@@ -31,7 +31,7 @@ The record writer and its tests are 3,354 more.
 
 | Part | Mark | What is missing |
 |---|---|---|
-| The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
+| The policy document: profiles, bindings by model and phase, plans, a binding's shed word (`overload.shed_when_all_vetoed`) and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
 | Bindings by a fact of the request: its prompt size, its estimated uncached tokens, tenant, priority or a header (`match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A binding that holds its workers to labels (`match.labels`) | **[partly]** | [below](#what-is-missing-part-by-part) |
@@ -125,7 +125,7 @@ The record writer and its tests are 3,354 more.
 - The engine over worker lists (`InProcess`): refuses a subset hint, and a request that states protocols where a worker of its list is dialed over one it does not state;
   of the recorded lines only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families`, `ruled_turns` and `ruled_pair_turns` (196), and 31 lines of `prefix_hash`, replay through it
 
-- `round_robin`, `random`, `passthrough`, `least_load`, `power_of_two` on that engine: no sheet over a healthy pool for three of them: `round_robin`'s turns, of single requests with a route's rule and with none, replay as recorded (`ruled_turns`, 8 lines), and so do a pair's and an encode request's (`ruled_pair_turns`, 15 lines).
+- `round_robin`, `random`, `passthrough`, `least_load`, `power_of_two` on that engine: no sheet (section 13.1) over a healthy pool for three of them, `random`, `passthrough` and `least_load`: `round_robin`'s turns, of single requests with a route's rule and with none, replay as recorded (`ruled_turns`, 8 lines), and so do a pair's and an encode request's (`ruled_pair_turns`, 15 lines).
   A pair or an encode request whose rule takes no worker of a list, or whose prefills pair with no decode, takes no turn of a list.
   Classic asks no policy for such a request.
   Cases of the crate hold that, and no sheet's line.
@@ -180,7 +180,7 @@ The record writer and its tests are 3,354 more.
   it hands the engine no worker lists by model yet (section 8.1's step 4);
   on the gRPC encode stage three parts are planned: the gateway's whole rule at the first ask of a request that names its worker, the class rule's read of a decode, which ends the stage's second ask, and one fleet that differs from classic still, an encoder over its thresholds beside one under them (section 9)
 
-- The controller: service, election, replication, document apply and roll back: a session restores a gateway's single leases and its pairs' sides from the pages behind its hello, and the reference link lists both;
+- The controller: service, election, replication, document apply and roll back: a session restores a gateway's single leases and its pairs' sides from the pages behind its hello (the `HelloPage` frames that follow its `Hello`), and the reference client's link lists both;
   a session restores the pins those pages list too, and the reference link lists them, for at least the 32,768 keys it sent last and 65,536 at the most;
   a controller started anew numbers its workers anew, and restores both on the workers it has registered again, by the fingerprint of the registration key a page states beside each worker's id;
   a standby serves the snapshot's worker rows, spec status and cache index summary, and refuses its leader's health, loads, sessions, leases and gateways by name, since no entry of the log carries them (section 10.1)
@@ -278,5 +278,5 @@ Change 2 is a series, each behind the one before.
 
 One more change ran beside them: the types both engines share moved out of the old engine's file and the store's lease file into the kept engine's modules, with no behaviour change (section 5.7).
 
-Behind them, in the crate: `random` and `round_robin` details of the short path; pairs and encode requests over worker lists; the hash ring a host lends (decision 3).
+After them, in the crate: `random` and `round_robin` details of the short path; pairs and encode requests over worker lists; the hash ring a host lends (decision 3).
 Waiting for a decision: new recorders (2), round robin's order across deciding threads (14), the workers a session's first request reads (15).

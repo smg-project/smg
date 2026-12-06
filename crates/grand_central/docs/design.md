@@ -44,6 +44,8 @@ Paths without a crate name are under `crates/grand_central/src/`.
 | single request, pair, encode request | The three shapes of a request. One worker serves a single request. A prefill worker and a decode worker serve a pair. An encode request is a pair that also carries items for encode workers. |
 | routing key | A value read from a request, where its binding says. Policies use it to keep the requests of one key on one worker. |
 
+[The glossary](glossary.md) holds the other words of the crate's pages, and the design's own under [In the design](glossary.md#in-the-design).
+
 ## 1. What it is
 
 Grand Central chooses the worker that serves a request.
@@ -90,7 +92,7 @@ Everything below follows from seven rules.
 
 5. **Switched off, it costs a test.**
    With the option off no engine is built and classic's own selection decides.
-   A request then pays two things: the test of the option where it is placed, and what the four placement functions and the load guard cost for carrying an answer of either side.
+   A request then pays two things: the test of the option where it is placed, and what the four placement functions (section 9.1) and the load guard cost for carrying an answer of either side.
    That cost is counted for each policy in the gateway's decision bench and shown on the page of each change to those functions (section 13.2).
 
 6. **Classic is the reference.**
@@ -98,7 +100,7 @@ Everything below follows from seven rules.
    A difference is a defect, or a decision written in section 15.
 
 7. **The crate first.**
-   A behaviour is built and proven inside the crate, against classic's recorded answers and at classic's speed, before any host code is written for it.
+   A behaviour is built and proven inside the crate, against classic's recorded answers (the sheets of section 13.1) and at classic's speed, before any host code is written for it.
 
 ## 2. The parts
 

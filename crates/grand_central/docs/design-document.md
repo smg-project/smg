@@ -45,7 +45,7 @@ pub struct BindingSpec {
     pub profile: Option<String>,             // the profile of a single decision
     pub plan: Option<PlanName>,              // `single` (default), `pd-pair` or `epd`
     pub profiles: BTreeMap<String, String>,  // a profile for each side of a pair
-    pub overload: Option<OverloadSpec>,      // the overload switch and shed word of these workers
+    pub overload: Option<OverloadSpec>,      // the overload switch (`enabled`) and shed word (`shed_when_all_vetoed`) of these workers
     pub routing_key: Option<RoutingKeySpec>, // where a request's routing key is read from
     pub sessions: Option<SessionsSpec>,      // sticky sessions
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
@@ -77,7 +77,7 @@ They choose no request: the binding takes the requests its other fields take.
 The engine over worker lists holds each one to the workers whose rows carry every label, as places of the request (`Constraints::places`), behind the one call the function that decides a made single request makes and ahead of every way that decision runs (`engine/in_process/binding_labels.rs`).
 Such a request is made, but for one place.
 A binding that asks nothing but its labels is decided by one pick where the call that places a request states it (`InProcess::place`), under four of the crate's own pickers.
-Under round robin the pick is the next turn of the list's cut, a rotation that a whole decision held to those workers turns too while it keeps them all.
+Under round robin the pick is the next turn of the list's cut (its workers that carry the labels), a rotation that a whole decision held to those workers turns too while it keeps them all.
 A turn that lands on a worker out of service is left to a pass over the cut.
 Under `passthrough` the pick is the cut's first worker that is eligible, the one a whole decision held to the cut names.
 Under `random`, and under `best` where no scorer orders the rows, it is a draw among the cut's workers, eight draws at the most: a uniform draw over the eligible ones, as that whole decision draws.
@@ -98,8 +98,8 @@ A labelled pair whose decode's side alone reads a number counts it among the dec
 A number that reaches another sheds the pair under `target-worker`, for the decodes.
 The validator takes the field under every plan, over a catalog that says its host holds labels (`StageRegistry::holding_labels`): the stock controller's and the SMG gateway's.
 A binding that says `override: allowed` lets a request name the profile that decides it.
-The validator takes the word in the build of a host that says it hands names (`StageRegistry::naming_profiles`), and refuses it in any other.
-For each profile the binding could name, the engine holds the document with that binding's profile written as that one, over the same stage objects and the same session table.
+The validator takes that field in the build of a host that says it hands names (`StageRegistry::naming_profiles`), and refuses it in any other.
+For each profile the binding could name, the engine holds the document with that binding's profile written as that one, the *held document* of that name, over the same stage objects and the same session table.
 A request that names the profile is decided under it (`InProcess::place_overriding`), so every step of its decision reads one profile.
 `InProcess::place` reads none of it.
 One name speaks for both sides of a pair.
@@ -114,7 +114,7 @@ The frame states it (`DecideRequest.named_profile`) over a session of protocol 3
 A pair's decode call states it again, by the number its placement kept.
 The controller decides a named frame under the document its engine holds for the name.
 A host reads the name from a header of its own naming by one call of the engine (`InProcess::named_profile`): an SMG gateway names the request header `x-smg-policy-profile`.
-The call reads the header under a document that says the word, and under no other (`InProcess::takes_profile_names`).
+The call reads the header under a document that says `override: allowed`, and under no other (`InProcess::takes_profile_names`).
 It hands a value longer than a frame carries on as the name of no profile, so the host's own engine and its controller answer such a request alike.
 A named request reads what its profile reads.
 So for such a binding the engine's `needs_for`, `needs_for_phase` and `needs_rows` hold every profile's needs.
@@ -122,11 +122,11 @@ Under a document a binding of which states a fact of the request, the binding a 
 The call asks the model first.
 Where no one binding answers for the model, it finds the binding by what a match reads of the request: the prompt's size, the tenant, the priority band and the headers the view shows.
 It makes no request for that.
-It looks only under a document a binding of which says the word: under any other the name is ignored, and the call decides as it does for a request that names none.
+It looks only under a document a binding of which says `override: allowed`: under any other the name is ignored, and the call decides as it does for a request that names none.
 The decision finds the same binding again under the held document: the two documents differ in that binding's profile alone, and no field of a match reads a word a profile makes.
-A `pd-pair` binding or an `epd` binding of such a document can say the word too.
+A `pd-pair` binding or an `epd` binding of such a document can say `override: allowed` too.
 A held document writes the name on that one binding's two sides, and the bindings one model's requests can take may name a decode profile each.
-Beside a pair's canary the word stands too: a held document writes no canary on its binding, so no canary draws a request that names another profile.
+Beside a pair's canary `override: allowed` stands too: a held document writes no canary on its binding, so no canary draws a request that names another profile.
 A sessions rule that says `issue_session_id` has a request that brings no key issued one.
 The id is one more source of the binding's key, read behind its own under a name no request header bears: `ISSUED_SESSION`, a colon and the header the id comes back under, as in `:session:x-session-id`.
 An issued key names that source.
@@ -135,8 +135,8 @@ The engine asks it under that name alone, and it answers an id derived of the ho
 The rule pins the id as it pins any key.
 A request that is lent no value holds none under the name.
 The id is no draw: one own id is one session id at every call.
-The validator takes the word in the build of a host that says it issues ids (`StageRegistry::issuing_session_ids`), and refuses it in any other.
-There it refuses the word beside a rule with no expiry (`ttl_s: 4294967295`): the pin of an id that never comes back would not leave the table.
+The validator takes `issue_session_id` in the build of a host that says it issues ids (`StageRegistry::issuing_session_ids`), and refuses it in any other.
+There it refuses `issue_session_id` beside a rule with no expiry (`ttl_s: 4294967295`): the pin of an id that never comes back would not leave the table.
 An SMG gateway says that it issues ids.
 The stock controller says so by its clients' word: it issues none, and a frame states the issued id as its request's key.
 The engine walks the bindings of a document where `WALKED_ID_BINDINGS` of them or fewer name an id.
@@ -204,7 +204,7 @@ Where none of them takes that request, the first decides: the prefill has run.
 A served controller finds a pair's binding by the request as well, and an encode request's: each frame states the request's facts.
 It keeps a pair's record and its decode call's each under the binding its own frame's facts resolve to.
 
-A `pd-pair` binding's `canary` stands beside such a field.
+A `pd-pair` binding's `canary` stands beside a fact of the request that its `match` states.
 Each binding's canary takes its own pairs at their first decision.
 A later decode follows what its pair says.
 A pair a canary took reads the canary of the binding its own request finds, and that binding's own decode profile where it names none.
@@ -303,7 +303,7 @@ The mode and the gateway decide what the document binds:
 | many routers | encode-prefill-decode | three profiles under one binding of the `epd` plan, over the encode, prefill and decode phases; behind it, the main policy's profile, bound to every other request |
 
 A gateway of many routers serves pairs and single workers, however it reaches them, so its document binds both.
-It also mounts its three-sided router in every mode, and a model with an encode pool goes to it.
+It also mounts its three-sided router, the one for encode, prefill and decode workers, in every mode, and a model with an encode pool goes to it.
 So the first binding plans an encode side beside the pair's two.
 Where that plan of three sides has no document, the settings say what they said before it, and an encode request meets no binding with an encode side.
 
@@ -322,7 +322,7 @@ On one side of the two it runs under that plan too: the rule names that side, an
 Beside a main policy the sticky override places, the manual pair keeps that plan under its own rule, and the main policy's binding behind it takes the override's rule.
 The override's header list then holds the routing key header, or the settings are refused by that setting's name, as they were.
 
-In a gateway of one router the second binding of a prefill-decode mode is there for one request, the token count.
+In a gateway of one router the second binding of a prefill-decode mode is there for one request, the call that only counts a prompt's tokens.
 Over HTTP the gateway still places it as a single request, on one prefill worker, and classic places it by the model's policy, which is the main policy unless a worker's label names another (below).
 Over gRPC or ZMQ the mode counts with no worker, as the encode mode does, so the document binds no single request.
 The settings state how the gateway reaches its workers.
@@ -370,7 +370,7 @@ Any other profile keys by its own blocks, and the check holds its rings to them 
 The settings write one ring a profile at most and name no shadow.
 So they write a prefix ring beside any block size, and both families are bound.
 A gateway says the word at the one place that makes its catalog.
-Every document it checks is checked over that catalog: its start's, a worker label's and the launcher's print.
+Every document it checks is checked over that catalog: its start's, a worker label's and the launcher's print, the document that `--print-policy-spec` writes out.
 It lends the ring on every road to the engine: a single request, a pair, three sides, a later attempt and a decode asked again.
 A library host that says no word is answered as it was, and so is a controller, which keeps its own prefix ring.
 
@@ -400,7 +400,7 @@ For a prefill-decode mode of one router over HTTP that is the token count.
 
 **`--selection-temperature`.**
 Where the flag is above zero, the settings write it as the `temperature` of the `cache_aware` profile's `prefix-affinity` stage, and the preset's picker stays.
-The page of the stages holds that stage's rule for both flags, for a spec's author ([`prefix-affinity`](stages.md#prefix-affinity)).
+The page of the stages holds that stage's rule for this flag and for `--overlap-decay` below, for a spec's author ([`prefix-affinity`](stages.md#prefix-affinity)).
 The stage then draws as classic does (`model_gateway/src/policies/cost/default.rs`).
 The draw weighs every holder, as classic reads each one under a temperature.
 The stage says so (`Scorer::weighs_every_holder`), and its profile keeps its sample and is named every holder.
@@ -410,7 +410,7 @@ Classic tempers the overlap alone, among the workers that hold the request's pre
 A holder weighs `exp((held - deepest) / (spread * temperature))` by the blocks it holds, where the spread is the deepest match less the shallowest.
 
 The holder drawn names its match.
-Every holder of that match stands first under the spill gate, and the load settles among them with no draw.
+Every holder of that match stands first under the spill gate, the stage's limits `spill.abs` and `spill.rel`, and the load settles among them with no draw.
 Holders of one match are one group, and a tree's match names one group, so nothing is drawn there.
 Under a `decay`, `held` is the decayed match, as classic's effective score is.
 
@@ -659,9 +659,9 @@ One is what a caller of the program's requests can be (`StageRegistry::resolving
 The other is that the program asks a single request at the `single` phase alone (`StageRegistry::asking_singles_at_the_single_phase`): the check refuses a shadow by one profile on a binding whose phase list leaves `single` out.
 A table that says neither is asked nothing.
 
-**[built]** One default method is shown, `balances_load_against_affinity`: a scorer of a program's own that weighs load against affinity must answer it, because a pair's lift rests on it.
+**[built]** One default method is shown, `balances_load_against_affinity`: a scorer of a program's own that weighs load against affinity must answer it, because a pair's lift rests on it: the decision of its prefill with the overload filter lifted.
 A scorer that answers yes places a request by who holds the prompt's beginning, and a gate of its own bounds where it sends the request by the workers' load: `prefix-affinity` moves a request off that worker once it is loaded well past the others.
-Under a binding that steers, a pair's prefill profile with such a scorer is decided with the overload filter lifted, so a prompt stays on the prefill that holds its beginning while that worker is over its thresholds.
+Under a binding that steers, one whose `shed_when_all_vetoed` is false, a pair's prefill profile with such a scorer is decided with the overload filter lifted, so a prompt stays on the prefill that holds its beginning while that worker is over its thresholds.
 The lift rests on that answer alone, as classic's rests on its policy's answer of the same name: `LoadBalancingPolicy::balances_load_against_affinity` (`model_gateway/src/policies/mod.rs`), read where `select_pair` places a pair (`model_gateway/src/routers/common/placement.rs`).
 `prefix-affinity` and `warmup-slice` answer yes, by their spill gate.
 What a stage reads says nothing of a gate: a stage that reads the cache records and answers no keeps the filter for its profile, a scorer a program adds answers for itself, and a plugin's stage answers no.
