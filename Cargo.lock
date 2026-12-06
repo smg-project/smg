@@ -7496,6 +7496,7 @@ dependencies = [
  "smg",
  "smg-auth",
  "smg-external-router",
+ "smg-gateway-api",
  "smg-grand-central",
  "smg-grpc-client",
  "smg-mcp",
@@ -7628,11 +7629,19 @@ dependencies = [
 name = "smg-gateway-api"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
+ "blake3",
+ "futures",
+ "http",
  "k8s-openapi",
  "kube",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

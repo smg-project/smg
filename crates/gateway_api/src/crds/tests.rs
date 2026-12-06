@@ -401,6 +401,140 @@ fn resource_identities_match_the_upstream_apis() {
         "inference.networking.k8s.io/v1"
     );
     assert_eq!(InferencePool::plural(&()), "inferencepools");
+    assert_eq!(
+        ReferenceGrant::api_version(&()),
+        "gateway.networking.k8s.io/v1beta1"
+    );
+    assert_eq!(ReferenceGrant::kind(&()), "ReferenceGrant");
+    assert_eq!(ReferenceGrant::plural(&()), "referencegrants");
+    assert_eq!(
+        BackendTLSPolicy::api_version(&()),
+        "gateway.networking.k8s.io/v1"
+    );
+    assert_eq!(BackendTLSPolicy::kind(&()), "BackendTLSPolicy");
+    assert_eq!(BackendTLSPolicy::plural(&()), "backendtlspolicies");
+}
+
+#[test]
+fn backend_tls_policy_reads_target_refs_validation_and_status() {
+    const POLICY: &str = r"
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: llama-backend-tls
+  namespace: ml-serving
+spec:
+  targetRefs:
+  - group: inference.networking.k8s.io
+    kind: InferencePool
+    name: llama3-stable
+  - group: ''
+    kind: Service
+    name: fallback
+    sectionName: https
+  validation:
+    caCertificateRefs:
+    - group: ''
+      kind: ConfigMap
+      name: model-ca
+    hostname: llama.ml-serving.svc.cluster.local
+    subjectAltNames:
+    - type: Hostname
+      hostname: llama.ml-serving.svc.cluster.local
+    - type: URI
+      uri: spiffe://cluster.local/ns/ml-serving/sa/vllm
+status:
+  ancestors:
+  - ancestorRef:
+      group: gateway.networking.k8s.io
+      kind: Gateway
+      namespace: ml-serving
+      name: inference-gateway
+    controllerName: smg.ai/gateway-controller
+    conditions:
+    - type: Accepted
+      status: 'True'
+      reason: Accepted
+      message: ''
+      observedGeneration: 1
+      lastTransitionTime: '2025-01-01T00:00:00Z'
+";
+    let policy: BackendTLSPolicy = serde_yaml::from_str(POLICY).unwrap();
+    assert_eq!(policy.spec.target_refs.len(), 2);
+    assert_eq!(policy.spec.target_refs[0].group, INFERENCE_API_GROUP);
+    assert_eq!(policy.spec.target_refs[0].kind, "InferencePool");
+    assert_eq!(
+        policy.spec.target_refs[1].section_name.as_deref(),
+        Some("https")
+    );
+    assert_eq!(
+        policy.spec.validation.hostname,
+        "llama.ml-serving.svc.cluster.local"
+    );
+    assert_eq!(
+        policy.spec.validation.ca_certificate_refs.as_ref().unwrap()[0].name,
+        "model-ca"
+    );
+    let sans = policy.spec.validation.subject_alt_names.as_ref().unwrap();
+    assert_eq!(sans[0].type_, SubjectAltNameType::Hostname);
+    assert_eq!(sans[1].type_, SubjectAltNameType::Uri);
+    let status = policy.status.as_ref().unwrap();
+    assert_eq!(status.ancestors[0].ancestor_ref.name, "inference-gateway");
+    let json = serde_json::to_value(status).unwrap();
+    let back: PolicyStatus = serde_json::from_value(json).unwrap();
+    assert_eq!(back, *status);
+
+    let system_policy: BackendTLSPolicy = serde_json::from_value(serde_json::json!({
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "BackendTLSPolicy",
+        "metadata": {"name": "sys", "namespace": "ml-serving"},
+        "spec": {
+            "targetRefs": [{"group": "", "kind": "Service", "name": "api"}],
+            "validation": {
+                "wellKnownCACertificates": "System",
+                "hostname": "api.example.com"
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        system_policy.spec.validation.well_known_ca_certificates,
+        Some(WellKnownCACertificatesType::System)
+    );
+}
+
+#[test]
+fn reference_grant_reads_from_and_to_entries() {
+    const GRANT: &str = r"
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-gateway-certs
+  namespace: certs
+spec:
+  from:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    namespace: ml-serving
+  to:
+  - group: ''
+    kind: Secret
+    name: shared-tls
+  - group: inference.networking.k8s.io
+    kind: InferencePool
+";
+    let grant: ReferenceGrant = serde_yaml::from_str(GRANT).unwrap();
+    assert_eq!(grant.metadata.namespace.as_deref(), Some("certs"));
+    assert_eq!(grant.spec.from.len(), 1);
+    assert_eq!(grant.spec.from[0].group, GATEWAY_API_GROUP);
+    assert_eq!(grant.spec.from[0].kind, "Gateway");
+    assert_eq!(grant.spec.from[0].namespace, "ml-serving");
+    assert_eq!(grant.spec.to.len(), 2);
+    assert_eq!(grant.spec.to[0].group, CORE_GROUP);
+    assert_eq!(grant.spec.to[0].kind, "Secret");
+    assert_eq!(grant.spec.to[0].name.as_deref(), Some("shared-tls"));
+    assert_eq!(grant.spec.to[1].group, INFERENCE_API_GROUP);
+    assert_eq!(grant.spec.to[1].name, None);
 }
 
 #[test]
@@ -564,6 +698,13 @@ fn custom_resource_definitions_generate() {
             "inferencepools",
             "Namespaced",
         ),
+        (
+            BackendTLSPolicy::crd(),
+            GATEWAY_API_GROUP,
+            "BackendTLSPolicy",
+            "backendtlspolicies",
+            "Namespaced",
+        ),
     ];
     for (crd, group, kind, plural, scope) in cases {
         assert_eq!(crd.spec.group, group);
@@ -589,4 +730,16 @@ fn custom_resource_definitions_generate() {
             "{kind} should declare a status subresource"
         );
     }
+    // ReferenceGrant has no status, so it declares no status subresource.
+    let grant_crd = ReferenceGrant::crd();
+    assert_eq!(grant_crd.spec.group, GATEWAY_API_GROUP);
+    assert_eq!(grant_crd.spec.names.plural, "referencegrants");
+    assert_eq!(grant_crd.spec.scope, "Namespaced");
+    let version = &grant_crd.spec.versions[0];
+    assert_eq!(version.name, "v1beta1");
+    assert!(version
+        .schema
+        .as_ref()
+        .and_then(|v| v.open_api_v3_schema.as_ref())
+        .is_none());
 }
