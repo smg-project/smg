@@ -905,6 +905,11 @@ fn estimate(
 /// request the step answers has no stage asked, and its naming stores
 /// nothing: it leaves its ticket or its refusal, and its count.
 ///
+/// Behind a step that passes, a keyed request is answered by the rows its
+/// key names where they answer ([`single::BehindStep`]), as under load
+/// limits of any other term. A request the step answers reads none of them,
+/// so it renews no pin.
+///
 /// The step is taken once ([`once`]). A decision that reaches no naming,
 /// which declines the request ahead of its rows, takes the step behind it
 /// at the whole prompt, so every first ask is judged and counted once. A

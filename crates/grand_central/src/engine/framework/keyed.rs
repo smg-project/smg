@@ -58,6 +58,20 @@ pub trait PoolRows {
 }
 
 impl Engine {
+    /// Whether the keyed decision ([`Self::decide_keyed_among`]) can answer
+    /// the request of `facts` at all: a binding of its phase under the
+    /// single plan pins a key or walks a ring, and the request carries a
+    /// session key or states a place on a ring. A pin is followed for a
+    /// session key alone, and a ring is walked from a place the request
+    /// states, so every answer of that decision stands behind this word. A
+    /// caller that would pay to ask it asks this first: a request with no
+    /// key then pays these tests and nothing else.
+    #[inline]
+    pub(crate) fn may_key(&self, facts: &RequestFacts<'_>) -> bool {
+        self.keyed[slot(facts.phase)]
+            && (!facts.session_key.is_none() || !facts.ring_positions.is_empty())
+    }
+
     /// The decision of a keyed request of the single plan, over rows read
     /// one at a time: [`Self::decide`]'s answer for it, at the cost of the
     /// rows the key names.
@@ -237,6 +251,7 @@ impl Engine {
         rows: &R,
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
+        debug_assert!(self.may_key(facts), "a pin is followed for a session key");
         let key = facts.session();
         let test = self.row_test_at(index, facts, cx)?;
         let pins = self.sessions.pins_renewed(key, facts.now_micros, rule);
@@ -299,6 +314,7 @@ impl Engine {
         kept: bool,
         first_alone: bool,
     ) -> Option<Decision> {
+        debug_assert!(self.may_key(facts), "a ring is walked from a stated place");
         let weighted = profile.scorers.first()?;
         let stage = &weighted.scorer;
         // The stage's share of the profile's weights, as the whole pass
