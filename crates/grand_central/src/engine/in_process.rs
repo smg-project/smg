@@ -490,7 +490,27 @@ pub(crate) struct PoolMembers {
     /// asked yet, yes or no. An encode request reads it off its prefills'
     /// list ([`Self::may_gate_encoders`]).
     encoders_load_limit: AtomicU8,
+    /// What the list says of the labelled pick of its single requests
+    /// ([`Self::skips_labelled`]): nothing ([`LABELLED_UNSAID`]), that no
+    /// request over it is asked one ([`LABELLED_SKIPPED`]), or that every
+    /// request is asked ([`LABELLED_ASKED`]). The fill of the list's
+    /// labelled word says the second ([`Self::labelled_first`]), and a
+    /// request of another model than the list's first says the third
+    /// ([`Self::alone_other`]).
+    unlabelled: AtomicU8,
 }
+
+/// A list's word of the labelled pick that says nothing: a single request
+/// over it is asked, as before. It stands until a request asks, and behind
+/// a first ask whose word names a labelled place.
+const LABELLED_UNSAID: u8 = 0;
+/// A list's word that no single request over it is asked a labelled pick:
+/// the model of its first single request asked first, that model's single
+/// place is no labelled one, and no request of another model came.
+const LABELLED_SKIPPED: u8 = 1;
+/// A list's word that every single request over it is asked: a request of
+/// another model than the list's first came over it. It never turns back.
+const LABELLED_ASKED: u8 = 2;
 
 /// A word every pick over a pool writes, on cache lines of its own: what
 /// stands beside it, in this value and in the gateway's snapshot that keeps
@@ -624,8 +644,24 @@ impl PoolMembers {
         if **named == *model {
             (*alone, *at, *fingerprint)
         } else {
-            (Self::alone_found(spec, model), None, ModelFingerprint::NONE)
+            (self.alone_other(spec, model), None, ModelFingerprint::NONE)
         }
+    }
+
+    /// Whether a single request over the list is asked no labelled pick:
+    /// the list's first model asked first and its single place is no
+    /// labelled one, charged or not ([`Self::labelled_first`]), and every
+    /// single request over the list so far was of that model. One read of
+    /// what stands: no name is compared. The labelled pick asks it ahead
+    /// of its word ([`single::labelled`]), so behind the list's first
+    /// request that asked, a request made for another cause reads no word
+    /// of that pick and compares no name for it. That first request reads
+    /// the word and the list keeps it, as it always did. The charged pick
+    /// behind it reads its own word, as before
+    /// ([`place::labelled_made`]).
+    #[inline]
+    fn skips_labelled(&self) -> bool {
+        self.unlabelled.load(Ordering::Relaxed) == LABELLED_SKIPPED
     }
 
     /// [`Self::alone`] as the list keeps it, where it keeps the word of
@@ -663,6 +699,22 @@ impl PoolMembers {
         (word.1 != AloneAsks::Bare || bare_stands(spec, model)).then_some(word)
     }
 
+    /// [`Self::alone_found`] for a request of another model than the
+    /// list's first. Its place may be a labelled one, so the list's word
+    /// that no request over it is asked a labelled pick ends here, for
+    /// good ([`LABELLED_ASKED`]). A request that reads the word said
+    /// already writes nothing: the first such requests alone write the
+    /// list's line, and every later one reads it. Out of line, as that
+    /// lookup is.
+    #[cold]
+    #[inline(never)]
+    fn alone_other(&self, spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
+        if self.unlabelled.load(Ordering::Relaxed) != LABELLED_ASKED {
+            self.unlabelled.store(LABELLED_ASKED, Ordering::Relaxed);
+        }
+        Self::alone_found(spec, model)
+    }
+
     /// Keeps the word of `model` for the list, with the place of the
     /// model's binding and the fingerprint of the model's name: asked once
     /// a list, at its first single request ([`Self::alone_at`]).
@@ -690,7 +742,9 @@ impl PoolMembers {
     /// pick ([`single::labelled`]).
     fn labelled(&self, spec: &AppliedSpec, model: &str) -> Option<LabelledWord> {
         let find = || Self::labelled_found(spec, model);
-        let (named, [free, _]) = self.labelled.get_or_init(|| (model.into(), find()));
+        let (named, [free, _]) = self
+            .labelled
+            .get_or_init(|| self.labelled_first(spec, model));
         if **named == *model {
             *free
         } else {
@@ -705,12 +759,49 @@ impl PoolMembers {
     /// nobody ([`place::labelled_made`]).
     fn labelled_charged(&self, spec: &AppliedSpec, model: &str) -> Option<LabelledWord> {
         let find = || Self::labelled_found(spec, model);
-        let (named, [_, charged]) = self.labelled.get_or_init(|| (model.into(), find()));
+        let (named, [_, charged]) = self
+            .labelled
+            .get_or_init(|| self.labelled_first(spec, model));
         if **named == *model {
             *charged
         } else {
             find()[1]
         }
+    }
+
+    /// The labelled word that the list keeps, found at the first request
+    /// that asks it, for that request's `model`: what [`Self::labelled`]
+    /// and [`Self::labelled_charged`] keep, as they always did.
+    ///
+    /// It says one thing more. Where that model is the list's first, its
+    /// place is no labelled one, charged or not, and no request of another
+    /// model came over the list, no request over the list is asked a
+    /// labelled pick from here ([`Self::skips_labelled`]): each would be
+    /// answered this word, which names nobody. A request of another model
+    /// ends that for good ([`Self::alone_other`]), and one that came
+    /// already keeps it from being said at all.
+    ///
+    /// Out of line and cold: asked once a list.
+    #[cold]
+    #[inline(never)]
+    fn labelled_first(
+        &self,
+        spec: &AppliedSpec,
+        model: &str,
+    ) -> (Box<str>, [Option<LabelledWord>; 2]) {
+        let found = Self::labelled_found(spec, model);
+        let first = self.alone.get();
+        let first = first.is_some_and(|(named, ..)| **named == *model);
+        if first && found.iter().all(Option::is_none) {
+            // Said only where nothing was said yet: a request of another
+            // model that came first has ended it, and it stays ended.
+            let (unsaid, skipped) = (LABELLED_UNSAID, LABELLED_SKIPPED);
+            let relaxed = Ordering::Relaxed;
+            let _ = self
+                .unlabelled
+                .compare_exchange(unsaid, skipped, relaxed, relaxed);
+        }
+        (model.into(), found)
     }
 
     /// The document's word of the labelled place of `model`
@@ -1440,6 +1531,7 @@ impl InProcess {
             affinity: PoolAffinity::default(),
             load_limits: Default::default(),
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
+            unlabelled: AtomicU8::new(LABELLED_UNSAID),
         }
     }
 }
