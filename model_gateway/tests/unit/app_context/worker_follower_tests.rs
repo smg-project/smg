@@ -5509,6 +5509,98 @@ pub(crate) fn limits_refusal((status, code, hint): Refusal) {
     assert!((1..=60).contains(&secs), "{secs}");
 }
 
+/// The sides of a pair's first decision, as a controller's page names
+/// them.
+pub(crate) const SIDES: [&str; 2] = ["prefill", "decode"];
+
+/// A spec, in a spec's words, whose one pair binding names a shadow on
+/// each side: `twin`, a twin of its live profile `live`. Where `canary`
+/// gives a canary's rule, the binding names a canary by it too: its
+/// profile `next` takes each side of the pairs that rule names, and each
+/// side's shadow is asked beside every pair the canary does not decide.
+/// Each profile takes its workers in turn. The binding is under the plan
+/// `pd-pair`, or under `epd` where `epd` says so: its encode side then
+/// runs the live profile.
+pub(crate) fn shadowed_pair(epd: bool, canary: Option<serde_json::Value>) -> serde_json::Value {
+    let in_turn = || serde_json::json!({ "filter": ["healthy"], "pick": "round-robin" });
+    let on_each_side = |profile: &str| serde_json::json!({ "prefill": profile, "decode": profile });
+    let mut profiles = serde_json::json!({ "live": in_turn(), "twin": in_turn() });
+    let mut binding = serde_json::json!({
+        "match": { "model": "*" },
+        "plan": if epd { "epd" } else { "pd-pair" },
+        "profiles": on_each_side("live"),
+        "shadow": on_each_side("twin"),
+    });
+    if epd {
+        binding["profiles"]["encode"] = "live".into();
+    }
+    if let Some(rule) = canary {
+        profiles["next"] = in_turn();
+        binding["canary"] = rule;
+        binding["canary"]["profiles"] = on_each_side("next");
+    }
+    serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": profiles,
+        "bindings": [binding],
+    })
+}
+
+/// What `page`, a read of a controller's admin page, tells of the series
+/// family `family`: the sum of the family's rows that hold every label of
+/// `labels`.
+pub(crate) fn counted_in(page: &str, family: &str, labels: &[&str]) -> u64 {
+    let held = |row: &&str| labels.iter().all(|label| row.contains(*label));
+    let rows = page
+        .lines()
+        .filter(|row| row.starts_with(family))
+        .filter(held);
+    let count = |row: &str| -> u64 {
+        let count = row.rsplit(' ').next().and_then(|count| count.parse().ok());
+        count.expect("a series row ends in its count")
+    };
+    rows.map(count).sum()
+}
+
+/// The shadow decisions `page` tells of the first binding's `single` side
+/// ([`side_shadows_in`]).
+pub(crate) fn shadows_in(page: &str, kind: Option<&str>) -> u64 {
+    side_shadows_in(page, "single", kind)
+}
+
+/// The shadow decisions `page` tells of the first binding's side `side`
+/// ([`counted_in`]): under `kind` where one is named, and else under every
+/// kind.
+pub(crate) fn side_shadows_in(page: &str, side: &str, kind: Option<&str>) -> u64 {
+    let side = format!(r#"side="{side}""#);
+    let kind = kind.map(|kind| format!(r#"kind="{kind}""#));
+    let mut labels = vec![r#"binding="0""#, side.as_str()];
+    labels.extend(kind.as_deref());
+    counted_in(page, "smg_policy_shadow_decisions_total{", &labels)
+}
+
+/// Holds what `page` tells of each side's shadow of a pair: one decision
+/// for each pair the controller decided, `least` at the least and `asked`
+/// at the most, and none that picked another worker or made another
+/// outcome.
+pub(crate) fn each_side_is_shadowed(page: &str, least: u64, asked: u64) {
+    for side in SIDES {
+        let all = side_shadows_in(page, side, None);
+        assert!(
+            (least..=asked).contains(&all),
+            "one {side} shadow for each pair its controller decides: {all} of {asked} asked"
+        );
+        let apart = ["other-target", "other-outcome"];
+        let apart = apart.map(|kind| side_shadows_in(page, side, Some(kind)));
+        assert_eq!(
+            apart,
+            [0, 0],
+            "the {side} twin picks its live side's worker"
+        );
+    }
+}
+
 /// A controller that holds `spec`, bound and not served yet, with the
 /// addresses of its gateway scope and of its admin listener, and the file
 /// its spec stands in: a case keeps the file for the controller's time.

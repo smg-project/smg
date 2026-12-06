@@ -43,7 +43,8 @@ use super::{
 };
 use crate::{
     app_context::worker_follower_tests::{
-        controller_config, gateway_no_controller_answers, until_one_waits,
+        controller_config, each_side_is_shadowed, gateway_no_controller_answers, shadowed_pair,
+        side_shadows_in, until_one_waits, SIDES,
     },
     config::{RouterConfig, RoutingMode},
     middleware::request_id::OWN_REQUEST_ID,
@@ -954,46 +955,19 @@ async fn a_controller_decodes_a_pair_of_the_pair_route_by_the_key_of_its_own_bin
 /// The tenant whose pairs the canary of [`shadowed_by_side`] takes.
 const CANARIED: &str = "auth:canaried";
 
-/// The two sides of a pair, as the controller's shadow series names them.
-const SIDES: [&str; 2] = ["prefill", "decode"];
-
-/// A spec whose one `pd-pair` binding names a shadow on each side: `twin`,
-/// a twin of its live profile `live`. Where `canaried`, the binding names
-/// a canary by `tenants` too: its profile `next` takes each side of the
-/// pairs of [`CANARIED`], and each side's shadow is asked beside every
-/// pair the canary does not decide. Each profile takes its workers in
-/// turn.
+/// The spec of [`shadowed_pair`] under the plan `pd-pair`: a shadow on
+/// each side of its one binding. Where `canaried`, the binding names a
+/// canary by `tenants` too, which takes the pairs of [`CANARIED`].
 fn shadowed_by_side(canaried: bool) -> PolicySpec {
-    let in_turn = || json!({ "filter": ["healthy"], "pick": "round-robin" });
-    let on_each_side = |profile: &str| json!({ "prefill": profile, "decode": profile });
-    let mut profiles = json!({ "live": in_turn(), "twin": in_turn() });
-    let mut binding = json!({
-        "match": { "model": "*" },
-        "plan": "pd-pair",
-        "profiles": on_each_side("live"),
-        "shadow": on_each_side("twin"),
-    });
-    if canaried {
-        profiles["next"] = in_turn();
-        binding["canary"] = json!({
-            "profiles": on_each_side("next"),
-            "tenants": [CANARIED],
-        });
-    }
-    let spec = json!({
-        "apiVersion": "smg.policy/v1",
-        "generation": 1,
-        "profiles": profiles,
-        "bindings": [binding],
-    });
-    serde_json::from_value(spec).expect("a policy spec")
+    let canary = canaried.then(|| json!({ "tenants": [CANARIED] }));
+    serde_json::from_value(shadowed_pair(false, canary)).expect("a policy spec")
 }
 
 /// A gateway of the pair mode under a controller that holds `document`,
 /// started, with its pair router. The controller is told one prefill and
 /// one decode, each a stub that answers every chat, and the gateway runs
-/// the controller's spec as pushed. `listeners` are the controller's
-/// gateway listener and its control listener.
+/// the controller's spec as pushed. `address` and `control` are the
+/// controller's gateway listener and its control listener.
 async fn pair_under(
     document: &PolicySpec,
     (store, holder): (&Arc<MemoryStore>, &Objects<Members>),
@@ -1023,23 +997,6 @@ async fn page_of(admin: SocketAddr) -> String {
         .get(format!("http://{admin}/metrics"));
     let page = page.send().await.expect("the admin listener answers");
     page.text().await.expect("the page's text")
-}
-
-/// The shadow decisions `page` tells of the side `side` of the spec's one
-/// binding: under `kind` where one is named, and else under every kind.
-fn side_shadows_in(page: &str, side: &str, kind: Option<&str>) -> u64 {
-    let side = format!(r#"side="{side}""#);
-    let kind = kind.map(|kind| format!(r#"kind="{kind}""#));
-    let told = |row: &&str| {
-        row.starts_with("smg_policy_shadow_decisions_total{")
-            && row.contains(&side)
-            && kind.as_ref().is_none_or(|kind| row.contains(kind))
-    };
-    let count = |row: &str| -> u64 {
-        let count = row.rsplit(' ').next().and_then(|count| count.parse().ok());
-        count.expect("a series row ends in its count")
-    };
-    page.lines().filter(told).map(count).sum()
 }
 
 /// One chat by the caller `tenant` through the pair route, counted in
@@ -1080,22 +1037,6 @@ async fn chats_until_answered(
         "its controller answers {wanted} chats: {answered} of {asked} asked"
     );
     asked
-}
-
-/// Holds what `page` tells of each side's shadow: one decision for each
-/// pair the controller decided, `least` at the least and `asked` at the
-/// most, and none that picked another worker or made another outcome.
-fn each_side_is_shadowed(page: &str, least: u64, asked: u64) {
-    for side in SIDES {
-        let all = side_shadows_in(page, side, None);
-        assert!(
-            (least..=asked).contains(&all),
-            "one {side} shadow for each pair its controller decides: {all} of {asked} asked"
-        );
-        let apart = side_shadows_in(page, side, Some("other-target"))
-            + side_shadows_in(page, side, Some("other-outcome"));
-        assert_eq!(apart, 0, "the {side} twin picks its live side's worker");
-    }
 }
 
 /// Under a controller whose spec names a shadow on each side of its
