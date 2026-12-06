@@ -14,7 +14,7 @@ use crate::{
         RegistryResult,
     },
     types::{FieldLayout, Modality, PromptReplacement, TokenId},
-    vision::{PixtralProcessor, PreProcessorConfig, VisionPreProcessor},
+    vision::{PixtralProcessor, PreProcessorConfig, TransformError, VisionPreProcessor},
 };
 
 pub(super) struct Mistral3Spec;
@@ -23,14 +23,24 @@ pub(super) struct Mistral3Spec;
 /// no `spatial_merge_size` (the family's default).
 const DEFAULT_SPATIAL_MERGE: u32 = 2;
 
-/// The `spatial_merge_size` of `config.json`.
-fn spatial_merge(config: &Value) -> u32 {
-    config
-        .get("spatial_merge_size")
-        .and_then(Value::as_u64)
+/// The `spatial_merge_size` of `config.json`. A value that is present but
+/// is no positive `u32` is refused rather than replaced: a stand-in merge
+/// would size and count every image by a grid the tower does not merge.
+fn spatial_merge(config: &Value) -> RegistryResult<u32> {
+    let Some(value) = config.get("spatial_merge_size") else {
+        return Ok(DEFAULT_SPATIAL_MERGE);
+    };
+    value
+        .as_u64()
         .and_then(|merge| u32::try_from(merge).ok())
-        .unwrap_or(DEFAULT_SPATIAL_MERGE)
-        .max(1)
+        .filter(|&merge| merge > 0)
+        .ok_or_else(|| ModelRegistryError::InvalidConfigField {
+            field: "spatial_merge_size".to_string(),
+            reason: format!(
+                "expected a positive integer of at most {}, found {value}",
+                u32::MAX
+            ),
+        })
 }
 
 impl ModelProcessorSpec for Mistral3Spec {
@@ -81,15 +91,16 @@ impl ModelProcessorSpec for Mistral3Spec {
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
             Modality::Image => {
-                let processor = PixtralProcessor::from_preprocessor_config(preprocessor_config)
-                    .with_patch_merge(spatial_merge(model_config));
-                processor.validate().map_err(|error| {
-                    ModelRegistryError::InvalidPreprocessorConfig {
+                let invalid =
+                    |error: TransformError| ModelRegistryError::InvalidPreprocessorConfig {
                         spec: self.name(),
                         modality,
                         reason: error.to_string(),
-                    }
-                })?;
+                    };
+                let processor = PixtralProcessor::from_preprocessor_config(preprocessor_config)
+                    .with_patch_merge(spatial_merge(model_config)?)
+                    .map_err(invalid)?;
+                processor.validate().map_err(invalid)?;
                 Ok(Box::new(processor))
             }
             _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
@@ -104,7 +115,12 @@ impl ModelProcessorSpec for Mistral3Spec {
         let patch = metadata
             .config_u32(&["vision_config", "patch_size"])
             .unwrap_or(PIXTRAL_PATCH_SIZE);
-        let merged = patch.saturating_mul(spatial_merge(metadata.config)) as usize;
+        let merge = spatial_merge(metadata.config)?;
+        let overflow = || ModelRegistryError::InvalidConfigField {
+            field: "spatial_merge_size".to_string(),
+            reason: format!("{patch}-pixel patches merged {merge} to a side overflow u32"),
+        };
+        let merged = patch.checked_mul(merge).ok_or_else(overflow)? as usize;
         let token_id = self.placeholder_token_id(metadata)?;
         pixtral_replacements(
             metadata,
@@ -127,8 +143,11 @@ mod tests {
     use image::{DynamicImage, Rgb, RgbImage};
     use serde_json::json;
 
+    use super::Mistral3Spec;
     use crate::{
-        registry::{test_helpers::*, ModelMetadata, ModelRegistry},
+        registry::{
+            test_helpers::*, ModelMetadata, ModelProcessorSpec, ModelRegistry, ModelRegistryError,
+        },
         types::FieldLayout,
         vision::PreProcessorConfig,
         Modality,
@@ -242,5 +261,41 @@ mod tests {
         let replacements = spec.prompt_replacements(&metadata, &preprocessed).unwrap();
         let lens: Vec<_> = replacements.iter().map(|r| r.tokens.len()).collect();
         assert_eq!(lens, vec![10 * 11, 28 * 38]);
+    }
+
+    /// A `spatial_merge_size` that is present but no positive `u32` is
+    /// refused, and so is one that merges the 14-pixel patch past a side of
+    /// the 1540-pixel box, rather than a processor built with a stand-in
+    /// merge or a merged patch no image fits.
+    #[test]
+    fn a_malformed_spatial_merge_size_is_refused() {
+        for (merge, refused_by_the_processor) in [
+            (json!(0), false),
+            (json!(-2), false),
+            (json!(2.5), false),
+            (json!("2"), false),
+            (json!(null), false),
+            (json!(u64::from(u32::MAX) + 1), false),
+            (json!(111), true),
+            (json!(u32::MAX), true),
+        ] {
+            let mut config = config();
+            config["spatial_merge_size"] = merge.clone();
+            let result =
+                Mistral3Spec.vision_processor(&config, &preprocessor_config(), Modality::Image);
+            let refused = if refused_by_the_processor {
+                matches!(
+                    result,
+                    Err(ModelRegistryError::InvalidPreprocessorConfig { .. })
+                )
+            } else {
+                matches!(
+                    result,
+                    Err(ModelRegistryError::InvalidConfigField { ref field, .. })
+                        if field == "spatial_merge_size"
+                )
+            };
+            assert!(refused, "spatial_merge_size {merge} must be refused");
+        }
     }
 }

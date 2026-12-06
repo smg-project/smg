@@ -133,10 +133,22 @@ impl PixtralProcessor {
     /// The processor of a tower that merges `merge` x `merge` patches into
     /// one token: the image is sized to whole merged patches and counted by
     /// them, as the reference processor hands the merged patch to its image
-    /// processor.
-    pub(crate) fn with_patch_merge(mut self, merge: u32) -> Self {
-        self.patch_size = self.patch_size.saturating_mul(merge.max(1));
-        self
+    /// processor. A merged patch larger than a side of the box is refused:
+    /// the image is fitted into the box and cut into whole merged patches,
+    /// so the resized size stays bounded by the box.
+    pub(crate) fn with_patch_merge(mut self, merge: u32) -> Result<Self, TransformError> {
+        let (max_height, max_width) = self.max_size;
+        match self.patch_size.checked_mul(merge) {
+            Some(merged) if merged <= max_height.min(max_width) => {
+                self.patch_size = merged;
+                Ok(self)
+            }
+            _ => Err(TransformError::ShapeError(format!(
+                "Pixtral patch_size {} merged {merge} to a side does not fit the \
+                 {max_height}x{max_width} image box",
+                self.patch_size
+            ))),
+        }
     }
 
     /// Refuse a patch size of zero: the output size divides by it.
