@@ -109,6 +109,50 @@ async fn the_hosts_own_ticket_counts_as_held_at_its_mint_and_as_full_at_the_cap(
     assert_eq!(counted(&host), full);
 }
 
+/// The host's own ticket makes no load limit of its admission: its mint
+/// reads the admission's own table. So the upkeep's pass says no warning of
+/// a load limit that counts no worker, the host's engine tells no load
+/// limit of the model, and its page shows neither series of a load limit.
+/// The ticket counts as it did. The model's load limit is made where the
+/// host's own engine decides a request of the model, and is told from there
+/// with the workers it counts.
+#[tokio::test(start_paused = true)]
+async fn the_hosts_own_ticket_makes_no_load_limit_of_its_admission() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let request = host.request();
+    let told = || {
+        let mut workers = Vec::new();
+        host.engine
+            .admission_load_limits(|line| workers.push(line.workers));
+        workers
+    };
+    own_ticket(&host, &mut peer, &request).await;
+    let said = logged(|| host.engine.upkeep(Instant::now()));
+    assert_eq!(said, "", "no load limit stands for the pass to say");
+    assert!(told().is_empty(), "the mint made no load limit");
+    let shown = page(&host);
+    for series in [
+        "smg_policy_admission_load_limit_use_ratio",
+        "smg_policy_admission_load_limit_workers",
+    ] {
+        assert!(!shown.contains(series), "{series}: {shown}");
+    }
+    let minted = Counted {
+        held: 1,
+        waiting: 1,
+        ..Counted::default()
+    };
+    assert_eq!(counted(&host), minted, "the ticket counts as it did");
+
+    // The host's own engine decides a request of the model: its judge
+    // asks the list, and the load limit counts the list's two workers.
+    let placement = host.engine.place(&request).expect("room");
+    assert_eq!(told(), [2], "the load limit the engine's judge reads");
+    drop(placement);
+}
+
 /// A controller's answer to the ask that states the host's own ticket
 /// ends that ticket as a `turn`: its ticket, its pick and its shed alike.
 /// The host's own hold is over there, so the gauge lets the request go,
