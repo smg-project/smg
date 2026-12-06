@@ -28,7 +28,8 @@
 //! steps on a gateway under a served controller. The controller's
 //! admission holds the chat there, and its own file counts the load limit's one
 //! send. Room opens only where this router's word of a request's end
-//! reaches the lease on that file.
+//! reaches the lease on that file. Two more cases of that module chat beside
+//! a shadow of the controller's spec, and under its canary by `tenants`.
 
 use std::{
     cell::Cell,
@@ -452,14 +453,19 @@ async fn a_line_of_the_tokens_left_counts_a_streamed_chat_less_its_held_part() {
     a_line_of_the_tokens_left_holds_a_chat_until_they_fall(true, Chats::held()).await;
 }
 
-/// The cases of a chat that the admission of a served controller holds.
-/// They stand on the two targets that build the controller's client.
+/// The cases of a chat under a served controller: one that its admission
+/// holds, one beside a shadow of its spec, and one under its canary by
+/// `tenants`. They stand on the two targets that build the controller's
+/// client.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod under_controller {
     use std::net::SocketAddr;
 
     use super::{
-        super::realtime_under_controller::{booked, gateway, tell, under_a_controller, Served},
+        super::{
+            realtime_under_controller::{booked, gateway, tell, under_a_controller, Served},
+            tests::fixed_status_upstream,
+        },
         *,
     };
     use crate::{
@@ -639,5 +645,251 @@ mod under_controller {
     #[tokio::test]
     async fn a_chat_its_controller_holds_passes_where_the_stream_ahead_of_it_ends() {
         a_chat_its_controller_holds_passes_at_the_end_of_the_chat_ahead(true).await;
+    }
+
+    /// The tenant whose chats the canary of [`shadowed`] takes.
+    const CANARIED: &str = "auth:canaried";
+
+    /// A spec whose one `single` binding names a shadow: `twin`, a twin of
+    /// its live profile `live`. Where `canaried`, the binding names a
+    /// canary by `tenants` too: its profile `next` takes the chats of
+    /// [`CANARIED`], and the shadow is asked beside every chat the canary
+    /// does not decide. Each profile takes its workers in turn.
+    fn shadowed(canaried: bool) -> PolicySpec {
+        let in_turn = || json!({ "filter": ["healthy"], "pick": "round-robin" });
+        let mut profiles = json!({ "live": in_turn(), "twin": in_turn() });
+        let mut binding = json!({
+            "match": { "model": "*" },
+            "profile": "live",
+            "shadow": "twin",
+        });
+        if canaried {
+            profiles["next"] = in_turn();
+            binding["canary"] = json!({ "profile": "next", "tenants": [CANARIED] });
+        }
+        let spec = json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": profiles,
+            "bindings": [binding],
+        });
+        serde_json::from_value(spec).expect("a policy spec")
+    }
+
+    /// A gateway under `served`, a controller that holds `spec`, started,
+    /// with its regular HTTP router. The controller is told one worker, a
+    /// stub that answers every chat, and the gateway runs the controller's
+    /// spec as pushed.
+    async fn chatting_under(served: &Served, spec: &PolicySpec) -> (Arc<AppContext>, Router) {
+        let paths = ["/v1/chat/completions"];
+        let (url, _hits) = fixed_status_upstream(&paths, StatusCode::OK).await;
+        tell(served, &url, false);
+        let (app, router) = gateway(served.address, 1).await;
+        let pushed = spec.digest().expect("the spec's digest");
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        let in_force = || engine.spec().digest() == Some(pushed);
+        until("the controller's spec in force", in_force).await;
+        (app, router)
+    }
+
+    /// Whether a session stands on the gateway's one link to its
+    /// controller.
+    fn stands(app: &AppContext) -> bool {
+        let under = app.policy_registry.controller();
+        under.expect("the registry's cell is set").link.stands()
+    }
+
+    impl Page {
+        /// One read of the page, as its text. A case that holds two counts
+        /// against each other reads both off one read.
+        async fn read(&self) -> String {
+            let page = self.client.get(&self.url).send().await;
+            let page = page.expect("the admin listener answers").text().await;
+            page.expect("the page's text")
+        }
+    }
+
+    /// The shadow decisions `page`, a read of the controller's page, tells
+    /// of the `single` side of the spec's one binding: under `kind` where
+    /// one is named, and else under every kind.
+    fn shadows_in(page: &str, kind: Option<&str>) -> u64 {
+        let kind = kind.map(|kind| format!(r#"kind="{kind}""#));
+        let told = |row: &&str| {
+            row.starts_with("smg_policy_shadow_decisions_total{")
+                && row.contains(r#"side="single""#)
+                && kind.as_ref().is_none_or(|kind| row.contains(kind))
+        };
+        let count = |row: &str| -> u64 {
+            let count = row.rsplit(' ').next().and_then(|count| count.parse().ok());
+            count.expect("a series row ends in its count")
+        };
+        page.lines().filter(told).map(count).sum()
+    }
+
+    /// One chat of [`MODEL`] by the caller `tenant` through `router`, its
+    /// answer read whole: its status, and whether the controller's own
+    /// answer placed it. The selection series says who placed it: a
+    /// controller's placement is counted there under the policy value
+    /// `controller`. The chat runs under a recorder of its own, since a
+    /// selection counts where its future is polled.
+    async fn chat_by(router: &Router, tenant: &str) -> (StatusCode, bool) {
+        let written = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hello"}],
+        });
+        let request: ChatCompletionRequest =
+            serde_json::from_value(written).expect("a chat request");
+        let tenant = TenantRequestMeta::new(TenantKey::new(tenant));
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let chat = async {
+            let answer = router.route_chat(None, &tenant, Arc::new(request), MODEL);
+            let answer = answer.await;
+            let status = answer.status();
+            let read = answer.into_body().collect().await;
+            drop(read.expect("the answer to its end"));
+            status
+        };
+        let mut chat = std::pin::pin!(chat);
+        let polled = std::future::poll_fn(|context| {
+            let poll = || Future::poll(chat.as_mut(), context);
+            ::metrics::with_local_recorder(&recorder, poll)
+        });
+        let status = polled.await;
+        let counted = recorder.handle().render();
+        let mut selections = counted
+            .lines()
+            .filter(|line| line.starts_with("smg_worker_selection_total{"));
+        let by_controller = selections.any(|line| line.contains("policy=\"controller\""));
+        (status, by_controller)
+    }
+
+    /// One chat by the caller `tenant` ([`chat_by`]), counted in `asked`.
+    /// The route must answer it 200, whoever places it. Says whether its
+    /// controller's own answer placed it. A chat the gateway's own engine
+    /// placed is followed by a short wait: its controller's answer came
+    /// behind the route's wait, or the link held no credit for the ask.
+    async fn chat_once(router: &Router, tenant: &str, asked: &mut u64) -> bool {
+        let (status, answered) = chat_by(router, tenant).await;
+        *asked += 1;
+        assert_eq!(status, StatusCode::OK, "chat {asked}");
+        if !answered {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        answered
+    }
+
+    /// Chats through `router`, one behind the other, until its controller's
+    /// own answer has placed `wanted` of them ([`chat_once`]): the chats it
+    /// asked. Each is by the caller `tenant` names for it. The controller
+    /// counts a chat whose answer came late too, so a case holds a count
+    /// between `wanted` and the chats asked.
+    async fn chats_until_answered(
+        router: &Router,
+        wanted: u64,
+        mut tenant: impl FnMut() -> &'static str,
+    ) -> u64 {
+        let (mut asked, mut answered) = (0_u64, 0_u64);
+        let all = async {
+            while answered < wanted {
+                answered += u64::from(chat_once(router, tenant(), &mut asked).await);
+            }
+        };
+        let all = tokio::time::timeout(Duration::from_secs(20), all).await;
+        assert!(
+            all.is_ok(),
+            "its controller answers {wanted} chats: {answered} of {asked} asked"
+        );
+        asked
+    }
+
+    /// Under a controller whose spec names a shadow on its `single`
+    /// binding, the shadow is decided beside each chat of this router. The
+    /// gateway runs that spec as pushed and asks its controller for each
+    /// chat's worker. The controller's admin page tells the shadow's
+    /// decisions: the case chats until that page tells five under `agreed`,
+    /// and the route answers every chat. That read holds the decisions
+    /// between the chats its controller's own answer placed and the chats
+    /// asked. The twin takes the one worker its live profile takes, so no
+    /// decision picked another worker.
+    #[tokio::test]
+    async fn a_shadow_of_its_controllers_spec_is_decided_beside_each_http_chat() {
+        const AGREED: u64 = 5;
+        let spec = shadowed(false);
+        let text = serde_json::to_string(&spec).expect("the spec's text");
+        let case = |served: Served| async move {
+            let (app, router) = chatting_under(&served, &spec).await;
+            let page = Page::of(served.admin);
+            let (mut asked, mut answered) = (0_u64, 0_u64);
+            let mut read = page.read().await;
+            let told = async {
+                while shadows_in(&read, Some("agreed")) < AGREED {
+                    if chat_once(&router, "auth:third", &mut asked).await {
+                        answered += 1;
+                        read = page.read().await;
+                    }
+                }
+            };
+            let told = tokio::time::timeout(Duration::from_secs(20), told).await;
+            let all = shadows_in(&read, None);
+            assert!(
+                told.is_ok(),
+                "the page tells {AGREED} shadows that agreed: {all} of {answered} answered, {asked} asked"
+            );
+            assert!(
+                (answered..=asked).contains(&all),
+                "one shadow for each chat its controller decides: {all} of {asked} asked"
+            );
+            let apart =
+                shadows_in(&read, Some("other-target")) + shadows_in(&read, Some("other-outcome"));
+            assert_eq!(apart, 0, "the twin picks the live profile's worker");
+            assert!(stands(&app), "the session stood throughout");
+        };
+        under_a_controller(&text, case).await;
+    }
+
+    /// Under a controller whose spec gives the chats of [`CANARIED`] to a
+    /// canary by `tenants`, the canary takes that tenant's chats of this
+    /// router, and no others. The route's ask states its caller's tenant.
+    /// A chat the canary decides asks no shadow, so the shadow's count says
+    /// who decided: the listed tenant's chats first, until the controller's
+    /// own answer has placed four, and the page tells no shadow. Then chats
+    /// of two other tenants, until it has placed four more: the shadow's
+    /// decisions stand between four and the chats asked, and none picked
+    /// another worker. The route answers every chat.
+    #[tokio::test]
+    async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_http_chats() {
+        const ANSWERED: u64 = 4;
+        let spec = shadowed(true);
+        let text = serde_json::to_string(&spec).expect("the spec's text");
+        let case = |served: Served| async move {
+            let (app, router) = chatting_under(&served, &spec).await;
+            let page = Page::of(served.admin);
+
+            chats_until_answered(&router, ANSWERED, || CANARIED).await;
+            let beside = shadows_in(&page.read().await, None);
+            assert_eq!(beside, 0, "no shadow beside the canary's own chats");
+
+            let mut turns = 0_u32;
+            let others = || {
+                turns += 1;
+                if turns % 2 == 1 {
+                    "auth:third"
+                } else {
+                    "auth:other"
+                }
+            };
+            let asked = chats_until_answered(&router, ANSWERED, others).await;
+            let read = page.read().await;
+            let all = shadows_in(&read, None);
+            assert!(
+                (ANSWERED..=asked).contains(&all),
+                "one shadow for each other chat its controller decides: {all} of {asked} asked"
+            );
+            let apart =
+                shadows_in(&read, Some("other-target")) + shadows_in(&read, Some("other-outcome"));
+            assert_eq!(apart, 0, "the twin picks the live profile's worker");
+            assert!(stands(&app), "the session stood throughout");
+        };
+        under_a_controller(&text, case).await;
     }
 }
