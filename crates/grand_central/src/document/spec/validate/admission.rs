@@ -444,6 +444,15 @@ fn check_bands(admission: &Admission, at: &At) -> Result<(), SpecError> {
         if let Some(ms) = entry.queue_timeout_ms.filter(waits) {
             return Err(at.bad("queue_timeout_ms", ms, "a whole number from 1 to 3599999"));
         }
+        // A ticket ends at its longest wait: a threshold at or over the
+        // wait of the entry's bands, its own or the admission's, is an age
+        // that no ticket reaches.
+        let wait = entry.queue_timeout_ms.or(admission.queue_timeout_ms);
+        let never = |ms: &u32| *ms == 0 || wait.is_some_and(|wait| *ms >= wait);
+        if let Some(ms) = entry.starvation_threshold_ms.filter(never) {
+            let reason = "a whole number from 1 to under the longest wait of the entry's bands";
+            return Err(at.bad("starvation_threshold_ms", ms, reason));
+        }
     }
     Ok(())
 }

@@ -181,8 +181,10 @@ Every other load limit refuses it.
 | `priority` | map of `min` and `max` | Inside the admission's `priority`; no band in two entries | Required | The entry's bands. |
 | `queue_size` | integer | 1 to the admission's `queue_size` | The admission's | The most tickets of the entry's bands at one time, beside the admission's own cap over every band. |
 | `queue_timeout_ms` | integer | 1 to 3599999 | The admission's | The longest a held request of the entry's bands waits. |
+| `starvation_threshold_ms` | integer | 1 to under the longest wait of the entry's bands | Unset: no ageing | The age at which the first waiting request of the entry's bands is tried ahead of every higher band. |
 
 A band that no entry names reads the admission's own `queue_size` and `queue_timeout_ms`.
+It does not age.
 
 ### `admissions.<name>.rate_limits[]`
 

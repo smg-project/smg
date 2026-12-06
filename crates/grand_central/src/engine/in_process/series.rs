@@ -38,8 +38,11 @@ impl InProcess {
     ///   file at [`Self::close_admission`], a turn not yet taken up too,
     ///   `client` where its host gave it up ([`Self::give_up`]), and
     ///   `abandoned` where no ask took its turn up within the turn's
-    ///   bound. A band keeps its rows behind a
-    ///   spec whose range leaves it out, where a ticket of it ended.
+    ///   bound. An admission whose entries of `bands` state a
+    ///   `starvation_threshold_ms` writes a sixth end, `aged`: a taken-up
+    ///   turn that came to its ticket starved, in the place of `turn`. A
+    ///   band keeps its rows behind a spec whose range leaves it out,
+    ///   where a ticket of it ended.
     /// - `smg_policy_admission_held{admission}`, a gauge: the tickets
     ///   that wait now, the count the admission's `queue_size` bounds, or
     ///   two such counts in a host under a controller (below). A ticket

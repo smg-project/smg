@@ -64,6 +64,12 @@
 //! beside the same run without the switch is what a band's own words cost
 //! a ticket.
 //!
+//! `--bands 2`: that entry ages too, at 400 milliseconds, under its wait.
+//! No ticket of the run waits so long, so none is starved: where an order
+//! that holds a ticket is woken, and ahead of an arrival's own booking,
+//! the entry's first ticket is asked its age and the order goes on. The
+//! count beside `--bands 1` is what an entry that ages costs such a turn.
+//!
 //! `--line tokens|uncached`: each load limit of the run's admission reads
 //! another term of its side's sends than their number. Under `tokens` it
 //! reads the sends' prompt tokens, each send whole. Under `uncached` it
@@ -375,10 +381,16 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             written.push(r#""priority":{"max":0}"#.to_owned());
         }
         // An entry for the band of the run's requests, inside the cap and
-        // under the wait that the admission states below.
+        // under the wait that the admission states below. Where it ages,
+        // its threshold stands under its own wait.
         if run.bands {
-            let entry = r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500}"#;
-            written.push(format!(r#""bands":[{entry}]"#));
+            let entry = r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500"#;
+            let ages = if run.ages {
+                r#","starvation_threshold_ms":400"#
+            } else {
+                ""
+            };
+            written.push(format!(r#""bands":[{entry}{ages}}}]"#));
         }
         written.push(format!(
             r#""load_limits":[{}],"queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{{"min":1,"max":2}}"#,
@@ -556,7 +568,11 @@ pub(super) fn word(run: &Run) -> String {
         Some(false) => " admission=unheld",
         None => "",
     };
-    let bands = if run.bands { " bands=1" } else { "" };
+    let bands = match (run.bands, run.ages) {
+        (true, true) => " bands=2",
+        (true, false) => " bands=1",
+        (false, _) => "",
+    };
     let load_limit = match (run.admission, run.line) {
         (Some(_), Term::Tokens) => " load limit=tokens",
         (Some(_), Term::Uncached) => " load limit=uncached",
