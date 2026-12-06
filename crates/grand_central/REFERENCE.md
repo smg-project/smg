@@ -186,13 +186,13 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   One whose own maker asks `AppliedSpec::key_sources_of` says the word itself.
 
 - A routing key in a document that matches on a fact of the request, under a host that reads a key's sources by the model.
-  The engine takes the key, on a binding of one profile, from a host whose stage catalog says it keys a request by the request's own binding: `StageRegistry::keying_by_binding`.
+  The engine takes the key, on a binding of one profile or of the `pd-pair` plan, from a host whose stage catalog says it keys a request by the request's own binding: `StageRegistry::keying_by_binding`.
+  Each of a pair's two decisions reads the key off the binding that takes its own request.
   Over any other catalog the validator refuses it by its path (`bindings[N].routing_key`).
 
-- A routing key on a `pd-pair` or an `epd` binding of such a document, in any host.
+- A routing key on an `epd` binding of such a document, in any host.
   The validator refuses it by its path.
-  No case of this build holds a pair's two decisions to one key read by its own binding's sources.
-  The reason holds for an `epd` binding, whose pair is decided as a pair's is.
+  No case of this build holds an encode request's pass to one key read by its own binding's sources.
   The refusal names the binding's plan under a host that keys a request by its own binding.
 
 - A `pd-pair` or an `epd` side's shadow that reads who holds a prompt or a hash ring, in such a document, in any host.

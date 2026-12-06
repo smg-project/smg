@@ -379,9 +379,9 @@ Where none of them takes that request, it asks the shadow of the first, which th
 Each of those decisions hands its sides' shadows the place of the binding it ran under: no lookup stands beside the decision's own, under any document.
 A side's shadow that reads who holds a prompt is refused there, and so is one that reads the hash ring, each at the side's own path under the binding's `shadow` and in words that name the binding's plan.
 
-Every host refuses these things beside such a field, on a binding of either plan.
-They are a side that reads who holds a prompt and a routing key.
-A routing key is refused since no case of this build holds a pair's two decisions to one key read by its own binding's sources.
+Every host refuses a side that reads who holds a prompt beside such a field, on a binding of either plan.
+A routing key stands there on a `pd-pair` binding, under a host that keys a request by the request's own binding: each of a pair's two decisions reads the key off the sources of the binding its own request takes.
+On an `epd` binding every host refuses it: no case of this build holds an encode request's pass to one key read by its own binding's sources.
 An `epd` binding's `canary` is refused there too: no encode request's pair is decided under one beside such a field yet.
 A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a ring side on such a binding.
 On a binding that names no canary such a side is taken, beside another binding's canary too: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them, or, where the model's bindings read the ring by two rules, such a profile of the request's own binding.
@@ -5400,10 +5400,10 @@ The CPU and the bytes are a request's, with the controller's idle use taken off;
   two bindings of either plan may list labels of their own: each of a pair's decisions holds its sides to the labels of its request's own binding, and an encode request's holds its three lists to them;
   a `pd-pair` binding's `canary` stands there, and the canaries of those bindings may name a decode profile each: a later decode of a canary's pair runs the canary's of the binding its own call's request finds;
   a `pd-pair` binding's shadow and an `epd` binding's stand there by side, in a host's own process and through a served controller, where no side's shadow reads who holds a prompt or a hash ring: each of a pair's decisions, an encode request's too, asks the shadows of its request's own binding;
-  not built: a routing key on a binding of such a plan there, and a `canary` on an `epd` binding there;
+  not built on an `epd` binding there: a routing key and a `canary`;
   a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it;
   a sessions rule stands beside such a field on a binding of one profile, on one of the `pd-pair` plan and on one of the `epd` plan;
-  over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`) the bindings one request can be taken by may name two keys, and a binding of one profile may state a routing key, where the key is read off the binding that takes the request, and a decode decided after its prefill and an encode request's pass find that binding too;
+  over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`) the bindings one request can be taken by may name two keys, and a binding of one profile or of the `pd-pair` plan may state a routing key, where the key is read off the binding that takes the request, and a decode decided after its prefill and an encode request's pass find that binding too;
   over any other catalog they name one key, which the read by the model answers (`AppliedSpec::key_sources_for`), two of them that name two keys are refused by the later binding's `sessions` path, with the earlier binding's place, and a routing key by its own path;
   a shadow stands there on a binding of one profile, under every catalog, and decides behind the binding the request's decision finds;
   the gateway says the word in the sum of the placing calls (`StageRegistry::asking_by_placing_calls`), and the stock controller says it by its clients' word: a decision takes the key a client's frame states, and a client that reads a key's sources by the model states none for a model whose bindings name two keys and whose first binding asks such a fact, so no request of that model is pinned;
