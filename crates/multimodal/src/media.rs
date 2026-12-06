@@ -5618,8 +5618,9 @@ impl FrameSelection {
     ///
     /// `None` unless it picks out exactly the selection it is standing in for,
     /// so a selection it cannot describe still gets the explicit list and the
-    /// caller's existing fallback. Two spreads are described: the floored one
-    /// (`Even`) and the nearest-frame one (`EvenRounded`). The connector
+    /// caller's existing fallback. Three spreads are described: the floored one
+    /// (`Even`), the nearest-frame one (`EvenRounded`) and numpy's truncated
+    /// one (`UpTo`, below). The connector
     /// rounds the nearest frame's ties to even, as the reference does, where
     /// ffmpeg's `round` is half away from zero, and a tie whose floor is even
     /// is common (about one clip in five between 101 and 767 picks), so the
@@ -5628,7 +5629,10 @@ impl FrameSelection {
     /// Its position is `step * (last / denom)`, the picker's own arithmetic
     /// (`i * step` with the stride rounded once, as the reference's linspace
     /// computes it): `(step * last) / denom` lands on the other side of a tie
-    /// for some steps, and ffmpeg evaluates in the same doubles.
+    /// for some steps, and ffmpeg evaluates in the same doubles. The truncated
+    /// expression floors the same position and takes the last frame itself at
+    /// the last step, as numpy does, since the product can fall just short of
+    /// it (`200 * (402 / 200)` is `401.99999999999994`).
     fn spread_select_filter(&self) -> Option<String> {
         let unique: Vec<usize> = self.unique_frames.iter().map(|(index, _)| *index).collect();
         let last = self.total_frames.checked_sub(1).filter(|last| *last > 0)?;
@@ -5637,9 +5641,10 @@ impl FrameSelection {
             .len()
             .checked_sub(1)
             .filter(|steps| *steps > 0)?;
-        // The spread of `denom` steps over the stream, as the floored and the
-        // nearest-frame formula, matched against `selected`: exact, or with a
-        // few explicit frames beyond it; `bound` closes the expression.
+        // The spread of `denom` steps over the stream, as the floored, the
+        // nearest-frame and the truncated formula, matched against `selected`:
+        // exact, or with a few explicit frames beyond it; `bound` closes the
+        // expression.
         let spread = |denom: usize, selected: &[usize], bound: &str| {
             let floored = |step: f64| (step * last as f64 / denom as f64).floor() as usize;
             let stride = last as f64 / denom as f64;
@@ -5650,14 +5655,27 @@ impl FrameSelection {
             let nearest_expr = format!(
                 "eq(n\\,floor({x})+gt({x}-floor({x})\\,0.5)+eq({x}-floor({x})\\,0.5)*mod(floor({x})\\,2)){bound}"
             );
+            let truncated = |step: f64| {
+                if step as usize == denom {
+                    last
+                } else {
+                    (step * stride).floor() as usize
+                }
+            };
+            let truncated_expr = format!(
+                "eq(n\\,max(floor({x})\\,eq(round(n*{denom}/{last})\\,{denom})*{last})){bound}"
+            );
             let floored_extra = spread_misses(selected, last, denom, floored);
             let nearest_extra = spread_misses(selected, last, denom, nearest_to_even);
-            match (floored_extra, nearest_extra) {
-                (Some(extra), _) if extra.is_empty() => Some((floored_expr, extra)),
-                (_, Some(extra)) if extra.is_empty() => Some((nearest_expr, extra)),
-                (Some(extra), _) => Some((floored_expr, extra)),
-                (_, Some(extra)) => Some((nearest_expr, extra)),
-                (None, None) => None,
+            let truncated_extra = spread_misses(selected, last, denom, truncated);
+            match (floored_extra, nearest_extra, truncated_extra) {
+                (Some(extra), _, _) if extra.is_empty() => Some((floored_expr, extra)),
+                (_, Some(extra), _) if extra.is_empty() => Some((nearest_expr, extra)),
+                (_, _, Some(extra)) if extra.is_empty() => Some((truncated_expr, extra)),
+                (Some(extra), _, _) => Some((floored_expr, extra)),
+                (_, Some(extra), _) => Some((nearest_expr, extra)),
+                (_, _, Some(extra)) => Some((truncated_expr, extra)),
+                (None, None, None) => None,
             }
         };
         // The picker's own spread (its steps over the whole stream).

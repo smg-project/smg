@@ -893,6 +893,36 @@ fn a_short_budget_is_spread_with_numpys_roundings() {
     );
 }
 
+/// Past the list cutoff those picks are described, not listed: 403 frames
+/// under a budget of 201 are `i x (402 / 200)` truncated (position 100 is
+/// frame 200, not 201), and the last step falls just short of frame 402,
+/// which numpy takes all the same.
+#[test]
+fn a_budget_past_the_list_cutoff_is_described_with_numpys_roundings() {
+    let selection = FrameSelection::from_metadata(metadata(Some(30.0), Some(403)), up_to_cfg(201))
+        .expect("frame rate and count are known");
+    assert!(selection.unique_count() > FFMPEG_MAX_SELECT_TERMS);
+    assert_eq!(
+        selection.select_filter().expect("described"),
+        r"select='eq(n\,max(floor(round(n*200/402)*(402/200))\,eq(round(n*200/402)\,200)*402))'"
+    );
+    // The frames that expression picks, read as ffmpeg reads it, are the picks.
+    let picked: Vec<usize> = (0..403_usize)
+        .filter(|index| {
+            let step = (*index as f64 * 200.0 / 402.0).round();
+            let pinned = usize::from(step as usize == 200) * 402;
+            ((step * (402.0 / 200.0)).floor() as usize).max(pinned) == *index
+        })
+        .collect();
+    let listed: Vec<usize> = selection
+        .unique_frames
+        .iter()
+        .map(|(index, _)| *index)
+        .collect();
+    assert_eq!((listed[100], listed.last()), (200, Some(&402)));
+    assert_eq!(picked, listed);
+}
+
 #[test]
 fn the_loader_sizes_a_clip_by_what_it_can_see() {
     // The claim holds: the usual spread; nothing claimed: the first frame.
