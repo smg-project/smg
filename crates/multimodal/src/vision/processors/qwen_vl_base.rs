@@ -1314,17 +1314,19 @@ impl QwenVLProcessorBase {
                     let (green, blue) = rest.split_at_mut(channel);
                     for (tp, frame) in frames.iter().enumerate() {
                         let raw = frame.data.as_ref();
-                        for py in 0..patch_size {
-                            let row = (y0 + mh * patch_size + py) * width + x0 + mw * patch_size;
-                            let pixels = &raw[row * 3..(row + patch_size) * 3];
-                            let at = tp * patch_size * patch_size + py * patch_size;
-                            splitter.split(
-                                pixels,
-                                &mut red[at..at + patch_size],
-                                &mut green[at..at + patch_size],
-                                &mut blue[at..at + patch_size],
-                            );
-                        }
+                        // The patch's rows lie a frame width apart.
+                        let first = (y0 + mh * patch_size) * width + x0 + mw * patch_size;
+                        let end = first + (patch_size - 1) * width + patch_size;
+                        let at = tp * patch_size * patch_size;
+                        let plane = at..at + patch_size * patch_size;
+                        splitter.split_rows(
+                            &raw[first * 3..end * 3],
+                            width,
+                            &mut red[plane.clone()],
+                            &mut green[plane.clone()],
+                            &mut blue[plane],
+                            patch_size,
+                        );
                     }
                 }
             }
