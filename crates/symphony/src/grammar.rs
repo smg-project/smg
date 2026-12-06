@@ -1320,7 +1320,9 @@ impl Format {
     /// once.
     pub fn left_inside(&self, prompt: &str) -> Option<Emits> {
         let state = self.prompt_state(prompt);
-        if self.emits(state) == Emits::Reasoning {
+        if self.emits(state) == Emits::Reasoning
+            || (self.start().is_some() && self.reasoning_open(prompt))
+        {
             Some(Emits::Reasoning)
         } else if state != 0 && self.answer_state() == Some(state) {
             Some(Emits::Content)

@@ -239,7 +239,7 @@ async fn placed_by(
             &[],
         ));
     }
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         registry.clone(),
         policies,
         None,

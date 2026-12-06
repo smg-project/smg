@@ -32,7 +32,9 @@ pub const INVOKE_JSON: &str = "<|content_invoke_tool_json|>";
 
 /// The Inkling table.
 pub fn inkling() -> Format {
-    rows(Format::new("inkling"))
+    // With no prompt replay the model can spell the opener of the header
+    // itself, just as it does between two messages.
+    rows(Format::new("inkling")).accepts_written_opener("message")
 }
 
 /// The family's rows on `format`: Inkling's terminals, states, transitions, call syntax and turn
@@ -81,6 +83,18 @@ mod tests {
 
     /// The generation prompt's tail: the turn's first message opened, and nothing more.
     const PROMPT: &str = "<|message_model|>";
+
+    #[test]
+    fn a_generated_turn_opener_is_not_part_of_the_json_answer() {
+        let json = r#"{"value":"<|content_thinking|>quoted<|end_message|>"}"#;
+        let raw = format!("<|message_model|><|content_text|>{json}<|end_message|>");
+        for format in [inkling(), inkling().without_calls()] {
+            let mut engine = Engine::new(format, Declared::default()).reads_json_answer();
+            let events = drive(&mut engine, "", &[&raw]);
+            assert_eq!(bytes(&events), raw);
+            assert_eq!(content(&events), json);
+        }
+    }
 
     /// A recorded output: the thought, an empty answer, one call.
     const OUTPUT: &str = concat!(

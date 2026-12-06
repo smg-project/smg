@@ -14,7 +14,9 @@ use crate::format::{Emits, Format};
 
 /// The plain table.
 pub fn plain() -> Format {
-    Format::new("plain").state("content", Emits::Content)
+    Format::new("plain")
+        .state("content", Emits::Content)
+        .keeps("content")
 }
 
 #[cfg(test)]
@@ -70,6 +72,11 @@ mod tests {
         let by_char: Vec<String> = output.chars().map(String::from).collect();
         let pieces: Vec<&str> = by_char.iter().map(String::as_str).collect();
         assert_eq!(content(&run("", &pieces)), whole);
+    }
+
+    #[test]
+    fn whitespace_alone_is_literal_content() {
+        assert_eq!(content(&run("", &[" ", "\n", " "])), " \n ");
     }
 
     #[test]

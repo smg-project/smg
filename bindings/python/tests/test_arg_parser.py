@@ -2139,56 +2139,29 @@ class TestControlPlaneApiKeyEntryErrors:
         assert "'bad'" not in text
 
 
-class TestParserFlag:
-    """--parser picks the gateway's chat parser: symphony by default, or legacy."""
-
-    def test_defaults_to_symphony_and_takes_legacy(self):
-        parser = argparse.ArgumentParser()
-        RouterArgs.add_cli_args(parser)
-        assert RouterArgs().parser == "symphony"
-        assert RouterArgs.from_cli_args(parser.parse_args([])).parser == "symphony"
-        chosen = RouterArgs.from_cli_args(parser.parse_args(["--parser", "legacy"]))
-        assert chosen.parser == "legacy"
-        chosen = RouterArgs.from_cli_args(parser.parse_args(["--parser", "symphony"]))
-        assert chosen.parser == "symphony"
-
-    def test_refuses_an_unknown_parser(self):
-        parser = argparse.ArgumentParser()
-        RouterArgs.add_cli_args(parser)
-        with pytest.raises(SystemExit):
-            parser.parse_args(["--parser", "fast"])
-
-
 class TestParserNames:
-    """--tool-call-parser and --reasoning-parser take the legacy parsers' names, Symphony's tables'
-    names, and every name a table answers to: a legacy parser's of either kind, and one a
-    launcher passes for a model family whose table has no older parser."""
+    """The CLI accepts the Symphony registry's public names."""
 
-    def test_a_tables_name_without_a_legacy_parser_is_a_choice_of_both_flags(self):
+    def test_native_formats_and_aliases_are_choices_of_both_flags(self):
         for choices in (get_available_tool_call_parsers(), get_available_reasoning_parsers()):
             assert choices == sorted(set(choices))
-            assert "muse" in choices
-            assert "muse_spark" in choices
-            assert "hf" in choices
-        # A legacy parser's name a table answers to is a choice of both flags; one no table
-        # answers to stays a choice of its own flag only.
-        assert "qwen_xml" in get_available_tool_call_parsers()
-        assert "qwen_xml" in get_available_reasoning_parsers()
-        assert "minimax" in get_available_tool_call_parsers()
-        assert "pythonic" in get_available_tool_call_parsers()
-        assert "pythonic" not in get_available_reasoning_parsers()
+            assert {
+                "muse",
+                "muse_spark",
+                "hf",
+                "qwen_xml",
+                "minimax",
+                "pythonic",
+                "sarashina",
+            } <= set(choices)
         parser = argparse.ArgumentParser()
         RouterArgs.add_cli_args(parser)
         args = RouterArgs.from_cli_args(
-            parser.parse_args(
-                ["--parser", "symphony", "--reasoning-parser", "muse", "--tool-call-parser", "muse"]
-            )
+            parser.parse_args(["--reasoning-parser", "muse", "--tool-call-parser", "muse"])
         )
-        assert (args.parser, args.tool_call_parser, args.reasoning_parser) == (
-            "symphony",
-            "muse",
-            "muse",
-        )
+        assert (args.tool_call_parser, args.reasoning_parser) == ("muse", "muse")
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--parser", "legacy"])
 
 
 class TestDrainSettleSecs:

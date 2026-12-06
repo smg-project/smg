@@ -61,6 +61,7 @@ enum Closed {
 #[repr(C)]
 pub struct Engine {
     scanner: Scanner,
+    generated_opener: Option<usize>,
     /// The table, shared with every engine that runs it.
     format: Arc<Format>,
     /// The request's tools, which type a tagged call's values and say which functions a call may
@@ -578,6 +579,7 @@ impl Engine {
         let at_turn_start = format.start().is_some();
         let mut engine = Self {
             scanner: format.scanner(),
+            generated_opener: format.generated_opener,
             format,
             declared,
             names: None,
@@ -1044,6 +1046,7 @@ impl Engine {
     /// Text of the state the engine is in: borrowed from the delta when it came whole or the scan
     /// cut it from the delta alone, owned when the engine held, joined or re-scanned it.
     fn text<'d>(&mut self, text: Cow<'d, str>, out: &mut Events<'d>) {
+        self.generated_opener = None;
         if self.json_answer && self.emits() == Emits::Content && self.in_json() {
             if self.format.hands_on_json(self.state) {
                 self.hold_handed(&text);
@@ -1515,6 +1518,15 @@ impl Engine {
     /// a request's schema forces it is the value's text
     /// ([`CallAssembler::markers_are_text`]).
     fn terminal(&mut self, index: usize, out: &mut Events) {
+        if self.generated_opener.take() == Some(index) {
+            out.push(Event::Dropped {
+                text: self
+                    .tokens
+                    .text(self.format.terminal_text(index).to_owned()),
+                why: DropReason::Wrapper,
+            });
+            return;
+        }
         if self.quoted() {
             // Inside a string of the JSON answer: the answer's text, no row and no count, a
             // terminal the table ignores included ([`Self::reads_json_answer`]).
@@ -2005,6 +2017,9 @@ impl Engine {
     /// row. An arguments state is not entered from the prompt: the engine rests where the turn
     /// started.
     fn seed(&mut self, prompt: &str, out: &mut Events) {
+        if !prompt.is_empty() {
+            self.generated_opener = None;
+        }
         let Replay {
             state,
             at_turn_start,

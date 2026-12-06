@@ -499,15 +499,12 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_the_template_rendere
 
     use llm_tokenizer::{traits::Tokenizer, HuggingFaceTokenizer, TokenizerRegistry};
 
-    use crate::{
-        config::ParserChoice,
-        routers::{
-            common::snapshot::WorkerRegistry,
-            grpc::{
-                context::PreparationOutput,
-                regular::{stages::testing::components_over, symphony},
-                utils::{forced_calls, PREPARED_TOOLS_SERIAL},
-            },
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            context::PreparationOutput,
+            regular::{stages::testing::components_over, symphony},
+            utils::{forced_calls, PREPARED_TOOLS_SERIAL},
         },
     };
 
@@ -565,11 +562,7 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_the_template_rendere
             .load(MODEL, MODEL, "test", || async move { Ok(tokenizer) })
             .await
             .unwrap();
-        let components = components_over(
-            tokenizer_registry,
-            Arc::new(WorkerRegistry::new()),
-            ParserChoice::Symphony,
-        );
+        let components = components_over(tokenizer_registry, Arc::new(WorkerRegistry::new()));
         let mut behind_each = Vec::new();
         for asked in &rounds {
             let mut ctx =

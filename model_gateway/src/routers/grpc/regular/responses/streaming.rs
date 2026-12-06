@@ -62,17 +62,17 @@ use crate::{
         common::{
             mcp_utils::DEFAULT_MAX_ITERATIONS,
             openai_bridge::{self, FormatRegistry, ResponseFormat},
+            placement::IssuedHeader,
             sse::{sse_channel, SseSender},
         },
         error,
         grpc::{
             common::{
                 responses::{
-                    await_stream_startup, build_sse_response, naming_parser,
-                    persist_response_if_needed, signal_stream_startup, stored_foreground,
-                    stream_startup_channel,
+                    await_stream_startup, build_sse_response, persist_response_if_needed,
+                    signal_stream_startup, stored_foreground, stream_startup_channel,
                     streaming::{
-                        attach_mcp_server_label, ChatChunkParts, Relayed,
+                        attach_mcp_server_label, with_issued_session, ChatChunkParts,
                         ResponseStreamEventEmitter, StreamStartupSender, ToolCallParts,
                     },
                     BackgroundStream, ResponsesContext,
@@ -136,10 +136,8 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
         return chat_response;
     }
 
-    // The chat answer's body, and what this answer carries of it as the
-    // chat route does: the parser that read it, and the session id its
-    // request was issued.
-    let relayed = Relayed::of(&chat_response);
+    // Keep the placement policy's header before consuming the chat response.
+    let issued = chat_response.extensions().get::<IssuedHeader>().cloned();
     let body = chat_response.into_body();
 
     // Create channel for transformed SSE events
@@ -200,7 +198,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
     }
 
     // Build SSE response with transformed stream
-    naming_parser(build_sse_response(rx), relayed)
+    with_issued_session(build_sse_response(rx), issued)
 }
 
 /// The text of one frame of the chat stream's body: the gateway's own

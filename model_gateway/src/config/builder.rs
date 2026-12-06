@@ -9,9 +9,9 @@ use smg_worker::identity::basic::{ConnectionMode, RuntimeType};
 use super::{
     validation::ConfigValidator, AccessLogField, CircuitBreakerConfig, ConfigError, ConfigResult,
     DiscoveryConfig, GroupedDpSticky, HealthCheckConfig, HistoryBackend, KubernetesDiscoveryConfig,
-    MemoryConfig, MetricsConfig, OracleConfig, ParserChoice, PdPairingMode, PdReadinessConfig,
-    PolicyConfig, PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig,
-    RoutingMode, TenantApiKeyEntry, TokenizerCacheConfig, TraceConfig,
+    MemoryConfig, MetricsConfig, OracleConfig, PdPairingMode, PdReadinessConfig, PolicyConfig,
+    PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig, RoutingMode,
+    TenantApiKeyEntry, TokenizerCacheConfig, TraceConfig,
 };
 
 /// A policy document's bytes from its opened source, where `stated` is the
@@ -789,12 +789,6 @@ impl RouterConfigBuilder {
 
     pub fn disable_tokenizer_autoload(mut self, disable: bool) -> Self {
         self.config.disable_tokenizer_autoload = disable;
-        self
-    }
-
-    /// Which parser reads a chat completion's output unless a request's header says otherwise.
-    pub fn parser(mut self, parser: ParserChoice) -> Self {
-        self.config.parser = parser;
         self
     }
 

@@ -20,7 +20,6 @@ use smg_worker::identity::{
     basic::{Worker, DEFAULT_BOOTSTRAP_PORT},
     sampling_defaults::{SamplingDefaults, DEFAULT_SAMPLING_PARAMS_LABEL},
 };
-use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, error, warn};
 
 use super::pd_protocol::{DpPlacement, PdProtocol, PdRendezvous};
@@ -515,23 +514,13 @@ pub(crate) trait TagForStart: fmt::Debug + Send + Sync {
     }
 }
 
-/// A request's tool constraint as each attempt's worker must take it. Request
-/// building gives the first attempt's worker the shape its engine needs; a
-/// retry gives the worker it selects the same treatment, since a tag already
-/// shaped for one engine cannot be shaped for another: the registry's tags
-/// from the unshaped form preparation produced, the table's from what derives
-/// them for a start.
+/// The tool constraint carried across attempts. A retry reuses a fixed tag or
+/// derives a new tag from the table for the selected worker's grammar start and vocabulary.
 #[derive(Clone, Debug)]
 pub(crate) enum ToolConstraintStamp {
-    /// A forced tool call's constraint as preparation built it (the older
-    /// registry's, or the table's tag for the start the model's workers name
-    /// together), with the name of the tool parser that shapes the registry's
-    /// (`utils::tool_constraints_for_worker`).
-    Registry {
-        /// The `(kind, value)` pair preparation produced, before any worker shaped it.
-        constraint: (String, String),
-        /// The configured tool parser the shaping reads its reasoning prefix from.
-        parser: Option<String>,
+    /// A tag that the table already built for the model's common grammar start.
+    Fixed {
+        tag: String,
         /// The table built the tag for an engine that starts the grammar at
         /// the first token: the shaping leaves such a tag as it is, so every
         /// retry says so with it (`regular::symphony::Prepared::Constraint`).
@@ -572,7 +561,6 @@ impl ToolConstraintStamp {
     /// before any first-token grammar suppression.
     pub(crate) fn capture(
         unshaped: Option<(String, String)>,
-        parser: Option<&str>,
         first_token: bool,
         require_reasoning: bool,
         request: &ProtoGenerateRequest,
@@ -588,9 +576,8 @@ impl ToolConstraintStamp {
                 return None;
             }
         }
-        Some(Self::Registry {
-            constraint,
-            parser: parser.map(str::to_string),
+        Some(Self::Fixed {
+            tag: constraint.1,
             first_token,
             require_reasoning,
         })
@@ -625,7 +612,6 @@ impl ToolConstraintStamp {
         &self,
         request: &mut ProtoGenerateRequest,
         workers: &WorkerSelection,
-        tool_parser_factory: &ToolParserFactory,
     ) -> Result<(), Response> {
         let failed = |e: String| {
             error!(
@@ -644,23 +630,13 @@ impl ToolConstraintStamp {
         // behind a reasoning parser, as the first attempt's build did
         // (`GenerateRequestBuildOptions`).
         let (first_token, require_reasoning) = match self {
-            Self::Registry {
-                constraint,
-                parser,
+            Self::Fixed {
+                tag,
                 first_token,
                 require_reasoning,
             } => {
-                let (shaped, led) = utils::tool_constraints_for_worker(
-                    tool_parser_factory,
-                    parser.as_deref(),
-                    Some(constraint.clone()),
-                    Some(workers),
-                )
-                .map_err(failed)?;
-                if let Some((_, tag)) = shaped {
-                    request.set_structural_tag(tag);
-                }
-                (led || *first_token, *require_reasoning)
+                request.set_structural_tag(tag.clone());
+                (*first_token, *require_reasoning)
             }
             Self::Table {
                 tag,
@@ -704,7 +680,6 @@ pub(crate) fn restamp_plan_for_attempt(
     plan: &mut ExecutionPlan,
     stamp: &AttemptStamp,
     workers: &WorkerSelection,
-    tool_parser_factory: &ToolParserFactory,
 ) -> Result<(), Response> {
     stamp.id.restamp(plan)?;
     for request in plan.generate_requests_mut() {
@@ -713,7 +688,7 @@ pub(crate) fn restamp_plan_for_attempt(
             apply_sampling_defaults_with_mask(request, mask, Some(workers));
         }
         if let Some(tool_constraint) = &stamp.tool_constraint {
-            tool_constraint.restamp(request, workers, tool_parser_factory)?;
+            tool_constraint.restamp(request, workers)?;
         }
         if stamp.inject_pd_metadata {
             maybe_inject_pd_metadata(request, workers);

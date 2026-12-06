@@ -17,7 +17,7 @@ import httpx
 import openai
 import pytest
 import smg_client
-from infra.constants import effective_parser, get_runtime
+from infra.constants import get_runtime
 from infra.streams import collect_streamed_chat
 
 logger = logging.getLogger(__name__)
@@ -474,16 +474,8 @@ class TestOpenAIServerFunctionCalling:
 
         - When tool_choice is a specific ToolChoice, the model should return one or more tool_calls.
         """
-        # Under a named choice the gateway constrains the engine to the call it
-        # names: Symphony's json table, this model's under the default, gives
-        # the forced call its own structural tag, the list holding that one
-        # call, which the table reads; the legacy path constrains the engine to
-        # the function's parameters object and names the call itself.
-        mock_answers.enqueue(
-            '[{"name": "get_weather", "parameters": {"city": "Paris"}}]'
-            if effective_parser() == "symphony"
-            else '{"city": "Paris"}'
-        )
+        # The JSON table constrains this named call to a list containing just that tool.
+        mock_answers.enqueue('[{"name": "get_weather", "parameters": {"city": "Paris"}}]')
         tools = [
             {
                 "type": "function",
@@ -755,9 +747,7 @@ class TestOpenAIServerFunctionCalling:
 class TestOpenAIPythonicFunctionCalling:
     """Tests for pythonic function calling format.
 
-    The gateway-wide ``pythonic`` name reads this model ahead of the registry's own table
-    (``json``) under Symphony too: no table answers to it, so it keeps the legacy parsers, whose
-    pythonic parser reads the list, as on the ``--parser legacy`` lane.
+    The explicit ``pythonic`` format reads Python-style tool calls for this model.
     """
 
     def test_pythonic_tool_call_prompt(self, model, api_client):
@@ -1000,8 +990,7 @@ def get_travel_messages():
 
 
 # Two tools whose `$defs` give one name, DataType, two definitions. The pair is valid, since each
-# tool's parameters is its own schema document. The legacy path merges every tool into one schema
-# and refuses the pair with a 400; a structural-tag path serves it with each tool's own definition.
+# tool's parameters is its own schema document. A structural tag carries each tool's definition.
 CONFLICTING_DEFS_TOOLS = [
     {
         "type": "function",
@@ -1120,12 +1109,10 @@ class _TestToolChoiceBase:
         """State the mock engine's next answer: ``calls`` in the class's syntax.
 
         The forced syntaxes are the shapes Symphony's tables constrain the engine to;
-        the legacy path constrains it to others, which the mock classes do not state.
+        the mock returns the same shapes as the constrained engine.
         """
         if not mock_answers.active:
             return
-        if forced and effective_parser() != "symphony":
-            pytest.skip("the forced answers are stated in the shapes Symphony constrains")
         write = self._forced_calls_text if forced else self._calls_text
         assert write is not None, "a class on the mock engine states its model's tool-call syntax"
         mock_answers.enqueue(write(calls))
@@ -1734,8 +1721,7 @@ class _TestToolChoiceBase:
     def _assert_conflicting_defs_served(self, model, api_client, mock_answers):
         """Under a table whose forced call carries each tool's own `$defs`, the pair is served
         and the call's arguments follow the called tool's definition (a string for tool1, a
-        number for tool2). The subclasses whose parser name Symphony answers to call this under
-        --parser symphony; the base test keeps the legacy path's refusal."""
+        number for tool2). The subclasses with a per-tool grammar use this assertion."""
         self._answer_calls(mock_answers, [("tool1", {"data": {"value": "one"}})], forced=True)
         response = api_client.chat.completions.create(
             model=model,
@@ -1790,12 +1776,7 @@ class TestToolChoiceLlama(_TestToolChoiceBase):
     }
 
     def test_conflicting_defs_required_tool_choice(self, model, api_client, mock_answers):
-        """Under --parser symphony the pair is served: the `llama` name reads the json table,
-        whose forced call carries each tool's own `$defs`. On the legacy path the merged schema
-        refuses the pair, as the base test expects."""
-        if effective_parser() != "symphony":
-            super().test_conflicting_defs_required_tool_choice(model, api_client)
-            return
+        """Each forced tool keeps its own schema definitions."""
         self._assert_conflicting_defs_served(model, api_client, mock_answers)
 
 
@@ -1825,12 +1806,7 @@ class TestToolChoiceQwen(_TestToolChoiceBase):
     _forced_calls_text = staticmethod(_qwen_calls_text)
 
     def test_conflicting_defs_required_tool_choice(self, model, api_client, mock_answers):
-        """Under --parser symphony the pair is served: the Qwen3 table gives the forced call a
-        structural tag that carries each tool's own `$defs`. On the legacy path the merged schema
-        refuses the pair, as the base test expects."""
-        if effective_parser() != "symphony":
-            super().test_conflicting_defs_required_tool_choice(model, api_client)
-            return
+        """Each forced tool keeps its own schema definitions."""
         self._assert_conflicting_defs_served(model, api_client, mock_answers)
 
 
@@ -2031,9 +2007,7 @@ class TestMultiTurnToolCall:
 @pytest.mark.engine("tokenspeed")
 @pytest.mark.gpu(1)
 @pytest.mark.model("Qwen/Qwen3-4B-Instruct-2507")
-@pytest.mark.gateway(
-    extra_args=["--parser", "symphony", "--tool-call-parser", "qwen", "--history-backend", "memory"]
-)
+@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen", "--history-backend", "memory"])
 @pytest.mark.parametrize("setup_backend", ["grpc"], indirect=True)
 @pytest.mark.parametrize("api_client", ["openai"], indirect=True)
 class TestConstrainedDecodingAlways:

@@ -395,6 +395,10 @@ impl Eq for TurnOpener {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Format {
     name: String,
+    /// A model may write its first header when the caller replayed no prompt.
+    pub(crate) generated_opener: Option<usize>,
+    /// A reason-only selector with explicit delimiters need not infer an opener from a closing tag.
+    infer_open_thought: bool,
     terminals: Vec<Terminal>,
     /// The terminals' texts as the engine's scanner takes them ([`Self::terminal_texts`]), built
     /// once here and shared by every scanner the format makes, so that a request copies nothing.
@@ -556,6 +560,8 @@ impl Format {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            generated_opener: None,
+            infer_open_thought: true,
             terminals: Vec::new(),
             scanner_markers: Arc::from([]),
             states: Vec::new(),
@@ -1905,7 +1911,25 @@ impl Format {
     /// opener: Qwen 3.5's and DeepSeek's templates open the thought there, and a template with
     /// thinking turned off opens and closes it there.
     pub fn reasoning_open(&self, prompt: &str) -> bool {
-        self.emits(self.prompt_state(prompt)) == Emits::Reasoning
+        let replay = self.replayed(prompt);
+        self.emits(replay.state) == Emits::Reasoning
+            || (replay.at_turn_start
+                && self
+                    .start
+                    .is_some_and(|s| self.emits(s) == Emits::Reasoning))
+    }
+
+    /// A format that starts inside a thought without a written marker needs an
+    /// explicit replay of that state when its answer becomes a forced JSON call.
+    pub fn implicit_thought_opener(&self, prompt: &str) -> Option<&str> {
+        let start = self.start?;
+        if self.emits(start) != Emits::Reasoning || !self.reasoning_open(prompt) {
+            return None;
+        }
+        self.transitions
+            .iter()
+            .find(|row| row.from == 0 && row.to == start)
+            .map(|row| self.terminal_text(row.on))
     }
 
     /// The prompt to replay in the place of the one a caller does not have, for a whole `text`
@@ -1935,6 +1959,15 @@ impl Format {
     /// is lost there as it is with no prompt at all. A caller that has the prompt replays the
     /// prompt.
     pub fn unprompted(&self, text: &str) -> String {
+        if self
+            .generated_opener
+            .is_some_and(|opener| text.starts_with(self.terminal_text(opener)))
+        {
+            return String::new();
+        }
+        if !self.infer_open_thought {
+            return String::new();
+        }
         let opener = self.turn_opener().unwrap_or_default();
         if let Some(unopened) = &self.unopened {
             let read = |row: &Transition| {
@@ -2103,6 +2136,16 @@ impl Format {
                 .transitions
                 .iter()
                 .any(|row| self.states[row.to].emits == Emits::Arguments)
+    }
+
+    pub(crate) fn accepts_written_opener(mut self, terminal: &str) -> Self {
+        self.generated_opener = Some(self.terminal_named(terminal));
+        self
+    }
+
+    pub(crate) fn explicit_thought_markers(mut self) -> Self {
+        self.infer_open_thought = false;
+        self
     }
 
     fn state_named(&self, name: &str) -> usize {

@@ -27,7 +27,7 @@ use super::*;
 use crate::{
     config::{
         test_support::{epd_routing_mode, pd_routing_mode, regular_routing_mode},
-        GroupedDpSticky, ParserChoice, RoutingMode,
+        GroupedDpSticky, RoutingMode,
     },
     rate_limit::{
         RateLimitBackend, ReserveOutcome, ReserveRequest, SharedReservationHandle, UsageSettlement,
@@ -37,7 +37,7 @@ use crate::{
         common::stages::RateLimitOutcome,
         test_engine::serve_on_loopback,
         testing::{
-            grpc_config, grpc_ctx, grpc_ctx_from, grpc_ctx_over_stores, grpc_ctx_with_parsers,
+            grpc_config, grpc_ctx, grpc_ctx_from, grpc_ctx_over_stores, grpc_ctx_with_tool_parser,
             mcp_orchestrator, unreadable_model_dir,
         },
     },
@@ -1859,11 +1859,10 @@ const V13_OUTPUT_ID: u32 = 101;
 const V13_CHAT_TEMPLATE: &str =
     "{% for message in messages %}[INST]{{ message.content }}[/INST]{% endfor %}";
 
-/// One gateway serving two families under `--parser symphony
-/// --tool-call-parser mistral_v13`, in both modes: the fleet-wide name's
+/// One gateway serving two families under `--tool-call-parser mistral_v13`, in both modes: the fleet-wide name's
 /// table reads the model the registry knows, whose workers label no parser,
 /// ahead of the registry's own table, as it reads the model the registry
-/// does not know; both answers name Symphony.
+/// does not know; both answers carry the thought, content and call.
 #[tokio::test]
 async fn the_fleet_wide_names_read_a_model_the_registry_knows_ahead_of_its_table() {
     assert_eq!(
@@ -1872,12 +1871,7 @@ async fn the_fleet_wide_names_read_a_model_the_registry_knows_ahead_of_its_table
     );
     assert_eq!(::symphony::formats::table_for(UNKNOWN_MODEL), None);
     for mode in [Mode::Regular, Mode::PrefillDecode] {
-        let ctx = grpc_ctx_with_parsers(
-            routing_mode(mode),
-            ParserChoice::Symphony,
-            Some("mistral_v13"),
-        )
-        .await;
+        let ctx = grpc_ctx_with_tool_parser(routing_mode(mode), Some("mistral_v13")).await;
         for model in [KNOWN_MODEL, UNKNOWN_MODEL] {
             register_tokenizer_for(&ctx, model, V13_CHAT_TEMPLATE, (V13_OUTPUT, V13_OUTPUT_ID))
                 .await;
@@ -1897,11 +1891,7 @@ async fn the_fleet_wide_names_read_a_model_the_registry_knows_ahead_of_its_table
         for model in [KNOWN_MODEL, UNKNOWN_MODEL] {
             let (status, parser, answer) = chat(&router, model, &HeaderMap::new()).await;
             assert_eq!(status, StatusCode::OK, "{mode:?} {model}: {answer}");
-            assert_eq!(
-                parser.as_deref(),
-                Some("symphony"),
-                "{mode:?} {model}: {answer}"
-            );
+            assert_eq!(parser.as_deref(), None, "{mode:?} {model}: {answer}");
             let message = &answer["choices"][0]["message"];
             assert_eq!(
                 message["reasoning_content"], "plan",
@@ -1931,12 +1921,7 @@ async fn the_fleet_wide_names_read_a_model_the_registry_knows_ahead_of_its_table
 /// the caller got wrong.
 #[tokio::test]
 async fn an_answer_above_the_receive_bound_reads_502_through_the_router() {
-    let ctx = grpc_ctx_with_parsers(
-        routing_mode(Mode::Regular),
-        ParserChoice::Symphony,
-        Some("mistral_v13"),
-    )
-    .await;
+    let ctx = grpc_ctx_with_tool_parser(routing_mode(Mode::Regular), Some("mistral_v13")).await;
     register_tokenizer_for(
         &ctx,
         KNOWN_MODEL,
@@ -1958,15 +1943,11 @@ async fn an_answer_above_the_receive_bound_reads_502_through_the_router() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
 }
 
-/// One gateway under `--parser symphony` with no parser names: the model the registry does
-/// not know is read by the legacy parsers, its answer says so, and the request is counted
-/// once, under `no_table` and no table; a second request counts a second; the model the
-/// registry knows is read by its table and counts nothing. The count is the pipeline's one
-/// per request, where request building decides the reader.
+/// A served name absent from the table registry preserves ordinary content.
 #[tokio::test]
-async fn a_request_the_legacy_parsers_read_under_symphony_is_counted_once_through_the_pipeline() {
-    let ctx =
-        grpc_ctx_with_parsers(routing_mode(Mode::Regular), ParserChoice::Symphony, None).await;
+async fn an_unknown_model_returns_its_content_under_symphony() {
+    let unknown = "acme/unlisted-checkpoint";
+    let ctx = grpc_ctx_with_tool_parser(routing_mode(Mode::Regular), None).await;
     register_tokenizer_for(
         &ctx,
         KNOWN_MODEL,
@@ -1976,15 +1957,12 @@ async fn a_request_the_legacy_parsers_read_under_symphony_is_counted_once_throug
     .await;
     register_tokenizer_for(
         &ctx,
-        UNKNOWN_MODEL,
+        unknown,
         V13_CHAT_TEMPLATE,
         (V13_OUTPUT, V13_OUTPUT_ID),
     )
     .await;
-    for (model, output_id) in [
-        (KNOWN_MODEL, TABLE_OUTPUT_ID),
-        (UNKNOWN_MODEL, V13_OUTPUT_ID),
-    ] {
+    for (model, output_id) in [(KNOWN_MODEL, TABLE_OUTPUT_ID), (unknown, V13_OUTPUT_ID)] {
         let port = spawn_engine(vec![output_id]).await;
         register_worker(
             &ctx,
@@ -1994,50 +1972,20 @@ async fn a_request_the_legacy_parsers_read_under_symphony_is_counted_once_throug
         );
     }
     let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
-    // A recorder of this test's own: the runtime is single-threaded, so it sees every
-    // record of the requests below.
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    let guard = metrics::set_default_local_recorder(&recorder);
-    let fallback_lines = |scrape: &str| -> Vec<String> {
-        scrape
-            .lines()
-            .filter(|line| line.starts_with("smg_symphony_fallback_total"))
-            .map(str::to_string)
-            .collect()
-    };
-    for count in [" 1", " 2"] {
-        let (status, parser, answer) = chat(&router, UNKNOWN_MODEL, &HeaderMap::new()).await;
-        assert_eq!(status, StatusCode::OK, "{answer}");
-        assert_eq!(parser.as_deref(), Some("legacy"), "{answer}");
-        let lines = fallback_lines(&handle.render());
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].contains("reason=\"no_table\"")
-                && lines[0].contains("table=\"none\"")
-                && lines[0].ends_with(count),
-            "{}",
-            lines[0]
-        );
-    }
+    let (status, parser, answer) = chat(&router, unknown, &HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(parser.as_deref(), None, "{answer}");
+    assert_eq!(answer["choices"][0]["message"]["content"], V13_OUTPUT);
     let (status, parser, answer) = chat(&router, KNOWN_MODEL, &HeaderMap::new()).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(parser.as_deref(), Some("symphony"), "{answer}");
-    let lines = fallback_lines(&handle.render());
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].ends_with(" 2"), "{}", lines[0]);
-    drop(guard);
+    assert_eq!(parser.as_deref(), None, "{answer}");
 }
 
-/// A Responses turn names the parser that read it as the chat route does,
-/// on its JSON answer and on its SSE answer, in both modes: Symphony under
-/// the default (the registry's table for the model), the legacy parsers
-/// under the request's `X-SMG-Parser: legacy`; the chat answer of the same
-/// request says the same.
+/// Chat and Responses omit parser-selection metadata on buffered and streamed responses.
 #[tokio::test]
-async fn a_responses_answer_names_the_parser_the_chat_route_names() {
+async fn chat_and_responses_omit_the_parser_header() {
     for mode in [Mode::Regular, Mode::PrefillDecode] {
-        let ctx = grpc_ctx_with_parsers(routing_mode(mode), ParserChoice::Symphony, None).await;
+        let ctx = grpc_ctx_with_tool_parser(routing_mode(mode), None).await;
         register_tokenizer_for(
             &ctx,
             KNOWN_MODEL,
@@ -2055,34 +2003,14 @@ async fn a_responses_answer_names_the_parser_the_chat_route_names() {
             );
         }
         let router = GrpcRouter::new(&ctx, mode).expect("router");
-        let mut legacy = HeaderMap::new();
-        legacy.insert("x-smg-parser", HeaderValue::from_static("legacy"));
-        for (headers, reader) in [(HeaderMap::new(), "symphony"), (legacy, "legacy")] {
-            let (status, parser, answer) = chat(&router, KNOWN_MODEL, &headers).await;
-            assert_eq!(status, StatusCode::OK, "{mode:?} {reader}: {answer}");
-            assert_eq!(
-                parser.as_deref(),
-                Some(reader),
-                "{mode:?} chat under {reader}: {answer}"
-            );
-            for stream in [false, true] {
-                let (status, parser, answer) =
-                    responses(&router, KNOWN_MODEL, &headers, stream).await;
-                assert_eq!(
-                    status,
-                    StatusCode::OK,
-                    "{mode:?} {reader}, stream {stream}: {answer}"
-                );
-                assert_eq!(
-                    parser.as_deref(),
-                    Some(reader),
-                    "{mode:?} responses under {reader}, stream {stream}: {answer}"
-                );
-                assert!(
-                    answer.contains("lookup"),
-                    "{mode:?} {reader}, stream {stream}: {answer}"
-                );
-            }
+        let (status, header, answer) = chat(&router, KNOWN_MODEL, &HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(header.is_none());
+        for stream in [false, true] {
+            let (status, header, answer) =
+                responses(&router, KNOWN_MODEL, &HeaderMap::new(), stream).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert!(header.is_none());
         }
     }
 }
@@ -2104,7 +2032,7 @@ async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
     };
 
     let mode = Mode::Regular;
-    let ctx = grpc_ctx_with_parsers(routing_mode(mode), ParserChoice::Symphony, None).await;
+    let ctx = grpc_ctx(routing_mode(mode)).await;
     register_tokenizer_for(
         &ctx,
         KNOWN_MODEL,
@@ -2162,18 +2090,16 @@ const MARKED_CHAT_TEMPLATE: &str = "{% for message in messages %}<|start|>{{ mes
                                     <|message|>{{ message.content }}<|end|>{% endfor %}\
                                     {% if add_generation_prompt %}<|start|>assistant{% endif %}";
 
-/// One chat completion for the marked model through a router started under
-/// `flag`, sent under `headers`, in both modes: the marked table reads the
-/// answer (the thought and the call leave apart) and the answer names
-/// Symphony.
-async fn the_marked_table_reads_under(flag: ParserChoice, headers: &HeaderMap) {
+/// The marked table separates the thought and tool call on regular and PD workers.
+#[tokio::test]
+async fn a_model_with_a_marked_card_uses_its_table() {
     assert_eq!(
         ::symphony::formats::table_for_card::<&str>(&[], None, MARKED_MODEL)
             .map(|table| table.name()),
         Some("gpt_oss")
     );
     for mode in [Mode::Regular, Mode::PrefillDecode] {
-        let ctx = grpc_ctx_with_parsers(routing_mode(mode), flag, None).await;
+        let ctx = grpc_ctx_with_tool_parser(routing_mode(mode), None).await;
         register_tokenizer_for(
             &ctx,
             MARKED_MODEL,
@@ -2191,9 +2117,9 @@ async fn the_marked_table_reads_under(flag: ParserChoice, headers: &HeaderMap) {
             );
         }
         let router = GrpcRouter::new(&ctx, mode).expect("router");
-        let (status, parser, answer) = chat(&router, MARKED_MODEL, headers).await;
+        let (status, parser, answer) = chat(&router, MARKED_MODEL, &HeaderMap::new()).await;
         assert_eq!(status, StatusCode::OK, "{mode:?}: {answer}");
-        assert_eq!(parser.as_deref(), Some("symphony"), "{mode:?}: {answer}");
+        assert_eq!(parser.as_deref(), None, "{mode:?}: {answer}");
         let message = &answer["choices"][0]["message"];
         assert_eq!(message["reasoning_content"], "plan", "{mode:?}: {answer}");
         let call = &message["tool_calls"][0]["function"];
@@ -2207,23 +2133,6 @@ async fn the_marked_table_reads_under(flag: ParserChoice, headers: &HeaderMap) {
             "{mode:?}: {answer}"
         );
     }
-}
-
-/// A model whose cards mark a table is read by that table where the gateway
-/// starts under `--parser legacy`: no legacy parser reads its format, which
-/// would leave as content.
-#[tokio::test]
-async fn a_model_the_cards_mark_is_read_by_its_table_under_the_legacy_flag() {
-    the_marked_table_reads_under(ParserChoice::Legacy, &HeaderMap::new()).await;
-}
-
-/// The same model is read by its table where the request's
-/// `X-SMG-Parser: legacy` asks for the legacy parsers.
-#[tokio::test]
-async fn a_model_the_cards_mark_is_read_by_its_table_under_the_legacy_header() {
-    let mut legacy = HeaderMap::new();
-    legacy.insert("x-smg-parser", HeaderValue::from_static("legacy"));
-    the_marked_table_reads_under(ParserChoice::Symphony, &legacy).await;
 }
 
 /// The marked table's two stop tokens as one token each of a tokenizer, under
@@ -2292,7 +2201,7 @@ async fn the_pair_is_asked_with_the_stops(
     sent: &[u32],
 ) {
     let mode = Mode::EncodePrefillDecode;
-    let ctx = grpc_ctx_with_parsers(routing_mode(mode), ParserChoice::Symphony, flag).await;
+    let ctx = grpc_ctx_with_tool_parser(routing_mode(mode), flag).await;
     let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(
         llm_tokenizer::mock::MockTokenizer::new()
             .with_chat_template(MARKED_CHAT_TEMPLATE)
@@ -2326,11 +2235,7 @@ async fn the_pair_is_asked_with_the_stops(
     let router = GrpcRouter::new(&ctx, mode).expect("router");
     let (status, parser, answer) = chat(&router, model, &HeaderMap::new()).await;
     assert_eq!(status, StatusCode::OK, "{model} under {held:?}: {answer}");
-    assert_eq!(
-        parser.as_deref(),
-        Some("symphony"),
-        "{model} under {held:?}: {answer}"
-    );
+    assert_eq!(parser.as_deref(), None, "{model} under {held:?}: {answer}");
     assert_eq!(
         answer["choices"][0]["finish_reason"], "tool_calls",
         "{model} under {held:?}: {answer}"
@@ -2350,51 +2255,6 @@ async fn the_pair_is_asked_with_the_stops(
             Some(sent),
             "{worker_type:?} of {model} under {held:?}: {answer}"
         );
-    }
-}
-
-/// A model no card marks keeps its legacy reading under the legacy choice,
-/// by the flag and by the header, in both modes: the legacy parsers read
-/// it, one the registry knows too.
-#[tokio::test]
-async fn a_model_no_card_marks_keeps_its_legacy_reading_under_the_legacy_choice() {
-    assert_eq!(
-        ::symphony::formats::table_for_card::<&str>(&[], None, KNOWN_MODEL),
-        None
-    );
-    let mut legacy = HeaderMap::new();
-    legacy.insert("x-smg-parser", HeaderValue::from_static("legacy"));
-    for (way, flag, headers) in [
-        ("the flag", ParserChoice::Legacy, HeaderMap::new()),
-        ("the header", ParserChoice::Symphony, legacy),
-    ] {
-        for mode in [Mode::Regular, Mode::PrefillDecode] {
-            let ctx = grpc_ctx_with_parsers(routing_mode(mode), flag, None).await;
-            register_tokenizer_for(
-                &ctx,
-                KNOWN_MODEL,
-                CHAT_TEMPLATE,
-                (TABLE_OUTPUT, TABLE_OUTPUT_ID),
-            )
-            .await;
-            for worker_type in roles(mode) {
-                let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
-                register_worker(
-                    &ctx,
-                    &format!("grpc://127.0.0.1:{port}"),
-                    *worker_type,
-                    ModelCard::new(KNOWN_MODEL),
-                );
-            }
-            let router = GrpcRouter::new(&ctx, mode).expect("router");
-            let (status, parser, answer) = chat(&router, KNOWN_MODEL, &headers).await;
-            assert_eq!(status, StatusCode::OK, "{mode:?} by {way}: {answer}");
-            assert_eq!(
-                parser.as_deref(),
-                Some("legacy"),
-                "{mode:?} by {way}: {answer}"
-            );
-        }
     }
 }
 

@@ -873,6 +873,30 @@ fn shaped_tags() -> Box<dyn Parser> {
 
 const FORMATS: &[Subject] = &[
     Subject {
+        name: "base",
+        new: || Box::new(Engine::new(Table::Base.format(), Declared::default())),
+        outputs: &["<think>why</think>yes", "plain"],
+        table: Some(Table::Base),
+    },
+    Subject {
+        name: "deepseek_r1",
+        new: || Box::new(Engine::new(Table::DeepSeekR1.format(), Declared::default())),
+        outputs: &["why</think>yes", "<think>reason</think>ok"],
+        table: Some(Table::DeepSeekR1),
+    },
+    Subject {
+        name: "pythonic",
+        new: || Box::new(Engine::new(Table::Pythonic.format(), Declared::default())),
+        outputs: &["[get_weather()]", "hello"],
+        table: Some(Table::Pythonic),
+    },
+    Subject {
+        name: "sarashina",
+        new: || Box::new(Engine::new(Table::Sarashina.format(), Declared::default())),
+        outputs: &["hello", "[]"],
+        table: Some(Table::Sarashina),
+    },
+    Subject {
         name: "ripple",
         new: ripple,
         outputs: RIPPLE_OUTPUTS,
