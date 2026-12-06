@@ -2088,6 +2088,9 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Only the records of the workers the key names are read.
    On the first ask of the engine's own call the ring's answer is its first worker alone, for a request that states no rule of its route under a document where nobody reads a decision's best rows: that call sends to the first target or decides again.
    One record is read.
+   The ring is asked for that one worker, and its walk ends there: the answer stands whatever the ring names behind it.
+   A request that keeps its key's worker over the overload veto reads on in one case: where that worker is over its thresholds, the workers behind it are read until one is not.
+   A host's scorer has that bound where it writes the walk held to its most (`Scorer::own_by_place_most`).
    Where the call cannot send to that worker, the ask is none of the call's three decisions: three follow it, so the call reaches no fewer workers than three answers of four do.
    Every other caller is answered up to four workers.
 

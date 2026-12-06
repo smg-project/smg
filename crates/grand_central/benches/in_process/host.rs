@@ -22,12 +22,20 @@
 //! The page's scorer and its picker say one word more: neither turns a
 //! request away by a late report (`refuses_by_reports`). A served
 //! controller reads that word, and no cell of this bench does.
+//!
+//! One stage more is none of that page's: a scorer that places a keyed
+//! request by itself ([`OwnsHead`]), in the place of the hash ring's
+//! ([`owner`]). It writes the walk with no bound, so its cell counts what
+//! the engine pays to reach such a scorer.
 
 use serde::Deserialize;
 use serde_json::json;
 use smg_grand_central::{
-    document::{AppliedSpec, FilterSpec, PickSpec, PolicySpec, ScoreSpec},
-    engine::{Candidate, Constraints, Filter, Picker, RequestFacts, Scorer, Targets, TieBand},
+    document::{AppliedSpec, FilterSpec, Needs, PickSpec, PolicySpec, ScoreSpec},
+    engine::{
+        Candidate, Constraints, Filter, Picker, RequestFacts, Scorer, Targets, TieBand, WorkerId,
+        MAX_TARGETS,
+    },
     stages::{Best, Lifecycle, StageRegistry},
 };
 
@@ -137,6 +145,63 @@ impl Picker for PastFirst {
     }
 }
 
+/// A scorer that places a keyed request by itself, as a host writes one
+/// with the walk that has no bound ([`Scorer::own_by_place`]): it names
+/// the list's rows from its head, until it hands out as many as a decision
+/// names, and scores a row higher the nearer it stands to that head. The
+/// engine reaches it through the walk held to its most, as the trait
+/// provides it ([`Scorer::own_by_place_most`]).
+#[derive(Debug)]
+struct OwnsHead;
+
+impl Lifecycle for OwnsHead {}
+
+impl Scorer for OwnsHead {
+    fn name(&self) -> &'static str {
+        OWNER
+    }
+
+    fn score(
+        &self,
+        _: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+    ) -> TieBand {
+        for (&row, score) in kept.iter().zip(out) {
+            *score = 1.0 / (1.0 + candidates[row as usize].position as f32);
+        }
+        TieBand::NORMALIZED
+    }
+
+    fn owns(&self) -> bool {
+        true
+    }
+
+    /// The keyed entry asks a scorer that places by itself where its
+    /// profile reads the ring a host lends.
+    fn needs(&self) -> Needs {
+        Needs::NONE.with_ring()
+    }
+
+    fn own_by_place(
+        &self,
+        _: &RequestFacts<'_>,
+        rows: usize,
+        _: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        let mut kept = 0;
+        for place in 0..rows as u32 {
+            kept += usize::from(keep(place));
+            if kept == MAX_TARGETS {
+                break;
+            }
+        }
+        kept
+    }
+}
+
 /// A stage of this file under another name and with no word of its own:
 /// each declaration of its trait stands at the default, as in a stage
 /// whose author wrote its name and its one method.
@@ -203,9 +268,11 @@ pub(super) const SILENT_FILTER: &str = "min-free-silent";
 pub(super) const PICKER: &str = "past-first";
 /// The picker with no word of its own.
 pub(super) const SILENT_PICKER: &str = "past-first-silent";
+/// The scorer that places a keyed request by itself.
+const OWNER: &str = "owns-head";
 
 /// A cell's document validated as its host validates it: over the stock
-/// catalog and the six stages of this file. The catalog holds a binding's
+/// catalog and the seven stages of this file. The catalog holds a binding's
 /// labels, as every cell's does (`--labels N`), and says a later decode's
 /// word, by which a pair's cell takes a canary (`--canary N`).
 pub(super) fn validated(document: &PolicySpec) -> AppliedSpec {
@@ -241,8 +308,9 @@ pub(super) fn validated(document: &PolicySpec) -> AppliedSpec {
                     build.params::<PastFirst>()?,
                 )))
             })
-        });
-    added.expect("six free names");
+        })
+        .and_then(|stages| stages.scorer(OWNER, || Box::new(OwnsHead)));
+    added.expect("seven free names");
     AppliedSpec::validate_in(document, &stages, &[]).expect("a valid document")
 }
 
@@ -278,6 +346,15 @@ pub(super) fn picker(mut document: PolicySpec, name: &str) -> PolicySpec {
             name: name.to_owned(),
             written: json!({ "rows": 0 }),
         };
+    }
+    document
+}
+
+/// `document` with the scorer that places a keyed request by itself as
+/// each profile's one scorer, in the place of its own.
+pub(super) fn owner(mut document: PolicySpec) -> PolicySpec {
+    for profile in document.profiles.values_mut() {
+        profile.score = vec![ScoreSpec::Name(OWNER.to_owned())];
     }
     document
 }
