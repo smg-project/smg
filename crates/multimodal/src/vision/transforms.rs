@@ -5125,6 +5125,8 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     // summed and never copied out. A value still adds its own taps in the
     // order above, so no bit moves.
     const BAND: usize = 8;
+    // The pixels of the band filled together: 8 KiB of it.
+    const BAND_TILE: usize = 64;
     // The height pass reads a source row only while the taps of an output
     // row cover it, and an output row's taps never start or end before those
     // of the row above. So the width pass keeps a window of `kept` rows, the
@@ -5157,12 +5159,27 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     let (mut written, mut in_strip) = (0, 0);
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
         let dst = &mut rows[(index * BAND % kept) * out_w * 3..][..src.len() / in_w * out_w];
+        // The band is filled `BAND_TILE` pixels at a time, every row of them
+        // before the next pixels. The rows of a pixel lie side by side, so a
+        // row filled across the whole width writes one value a cache line,
+        // and on a wide image the band has left the first cache level before
+        // the next row comes back to the same lines.
+        for first in (0..in_w).step_by(BAND_TILE) {
+            let tile = first..(first + BAND_TILE).min(in_w);
+            for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                let (pixels, _) = src.as_chunks::<3>();
+                let nexts = pixels.get(first + 1..).unwrap_or_default();
+                for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
+                    .iter_mut()
+                    .zip(&pixels[tile.clone()])
+                    .zip(nexts)
+                {
+                    values[row] = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                }
+            }
+        }
         for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
             let (pixels, _) = src.as_chunks::<3>();
-            let nexts = pixels.get(1..).unwrap_or_default();
-            for ((values, &[r, g, b]), &[next, _, _]) in band.iter_mut().zip(pixels).zip(nexts) {
-                values[row] = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
-            }
             if let (Some(values), Some(&[r, g, b])) = (band.get_mut(in_w - 1), pixels.last()) {
                 values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
             }
@@ -8396,6 +8413,12 @@ mod tests {
             (4, 8),
             (7, 5),
             (9, 16),
+            // The band is filled 64 pixels at a time: a last group of one
+            // pixel, two whole groups, and three groups over two whole bands
+            // and a short one.
+            (65, 9),
+            (128, 3),
+            (131, 17),
         ] {
             let data: Vec<u8> = (0..width * height * 3)
                 .map(|i| u8::try_from(i * 89 % 256).unwrap())
