@@ -405,6 +405,7 @@ pub struct QwenVLProcessorBase {
     config: QwenVLConfig,
     allow_video_dimensions_below_factor: bool,
     raise_rounded_sides_to_factor: bool,
+    lift_short_side_to_factor: bool,
     video_timing: QwenVideoTiming,
     /// A frame size `(height, width)` the family planned for one clip, taken
     /// in place of the size `smart_resize_video` gives.
@@ -460,6 +461,7 @@ impl QwenVLProcessorBase {
             config,
             allow_video_dimensions_below_factor: false,
             raise_rounded_sides_to_factor: false,
+            lift_short_side_to_factor: false,
             video_timing: QwenVideoTiming::SampledRate,
             video_frame_target: None,
         }
@@ -549,6 +551,20 @@ impl QwenVLProcessorBase {
     /// scale-up. This opt-in selects the latter; the default is the Qwen rule.
     pub(crate) fn raise_rounded_sides_to_factor(mut self) -> Self {
         self.raise_rounded_sides_to_factor = true;
+        self
+    }
+
+    /// Take a side under one factor to the factor, and the other side to the
+    /// same ratio, before the aspect test of [`smart_resize`](Self::smart_resize).
+    ///
+    /// The Qwen-VL reference processor rounds such a side as it stands, and
+    /// the pixel budget then scales both sides up from the original
+    /// dimensions (a 1x190 image becomes 28x5292). The `paddleocr_vl`
+    /// reference lifts the short side first and rounds the long side of
+    /// that ratio (28x5320). This opt-in selects the latter; the default is
+    /// the Qwen rule.
+    pub(crate) fn lift_short_side_to_factor(mut self) -> Self {
+        self.lift_short_side_to_factor = true;
         self
     }
 
@@ -748,6 +764,20 @@ impl QwenVLProcessorBase {
                 expected: "non-zero dimensions".to_string(),
                 actual: vec![height, width],
             });
+        }
+
+        // The short side first, the height ahead of the width, each new long
+        // side rounded half to even as the reference rounds it.
+        let (mut height, mut width) = (height, width);
+        if self.lift_short_side_to_factor {
+            if height < factor {
+                width = round_half_to_even((width * factor) as f64 / height as f64) as usize;
+                height = factor;
+            }
+            if width < factor {
+                height = round_half_to_even((height * factor) as f64 / width as f64) as usize;
+                width = factor;
+            }
         }
 
         // Validate aspect ratio
@@ -2316,6 +2346,46 @@ mod tests {
                 .as_array()
                 .map(|r| (as_usize(&r[0]), as_usize(&r[1])));
             assert_eq!(got, want, "{height}x{width}");
+        }
+    }
+
+    /// A side under one factor is lifted to it, the other side kept to the
+    /// same ratio, before the rounding and the pixel budget: the sizes the
+    /// `paddleocr_vl` reference plans, where the Qwen rule scales a short
+    /// side up from its original dimensions. A size with no short side
+    /// resizes the same under both.
+    #[test]
+    fn smart_resize_lifting_the_short_side_plans_the_paddleocr_vl_sizes() {
+        let config = || QwenVLConfig {
+            patch_size: 14,
+            merge_size: 2,
+            min_pixels: 147_384,
+            max_pixels: 2_822_400,
+            video_min_pixels: 147_384,
+            video_max_pixels: 2_822_400,
+            video_resize_mode: QwenVideoResizeMode::PerFrame,
+            temporal_patch_size: 1,
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            model_name: "paddleocr_vl",
+        };
+        let lifted = QwenVLProcessorBase::new(config()).lift_short_side_to_factor();
+        let qwen = QwenVLProcessorBase::new(config());
+        for (height, width, want_lifted, want_qwen) in [
+            (1, 190, (28, 5320), (28, 5292)),
+            (190, 1, (5320, 28), (5292, 28)),
+            (480, 640, (476, 644), (476, 644)),
+        ] {
+            assert_eq!(
+                lifted.smart_resize(height, width).unwrap(),
+                want_lifted,
+                "{height}x{width} lifted"
+            );
+            assert_eq!(
+                qwen.smart_resize(height, width).unwrap(),
+                want_qwen,
+                "{height}x{width} by the Qwen rule"
+            );
         }
     }
 

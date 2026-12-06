@@ -41,6 +41,7 @@ pub(crate) mod minimax_m3;
 pub(crate) mod moonvit;
 pub(crate) mod muse_spark;
 pub mod nemotron_omni;
+pub(crate) mod paddleocr_vl;
 pub mod phi3_vision;
 pub(crate) mod pixtral;
 pub(crate) mod qwen2_vl;

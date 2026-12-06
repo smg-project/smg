@@ -15,6 +15,7 @@ mod minimax_m3;
 mod muse_spark;
 mod nemotron_omni;
 mod nemotron_transcribe;
+mod paddleocr_vl;
 mod phi3_v;
 mod qwen2_5_omni;
 pub mod qwen3_asr;
@@ -43,6 +44,7 @@ use muse_spark::MuseSparkSpec;
 use nemotron_omni::NemotronOmniSpec;
 use nemotron_transcribe::NemotronTranscribeSpec;
 use once_cell::sync::Lazy;
+use paddleocr_vl::PaddleOcrVlSpec;
 use phi3_v::Phi3VisionSpec;
 use qwen2_5_omni::Qwen25OmniSpec;
 use qwen3_asr::Qwen3AsrSpec;
@@ -87,6 +89,8 @@ impl ModelRegistry {
                 // Nemotron-H Omni matches its own model_type only.
                 LazySpec::new(|| Box::new(NemotronOmniSpec::Packed)),
                 LazySpec::new(|| Box::new(NemotronTranscribeSpec)),
+                // paddleocr_vl matches its own model_type only.
+                LazySpec::new(|| Box::new(PaddleOcrVlSpec)),
                 // LlavaNext must be registered before Llava so "llava_next" model_type matches first.
                 LazySpec::new(|| Box::new(LlavaNextSpec)),
                 LazySpec::new(|| Box::new(LlavaSpec)),
@@ -391,6 +395,13 @@ mod tests {
                 "hunyuan_vl",
                 "hunyuan_vl",
                 "hunyuan_vl",
+                None,
+            ),
+            (
+                "/models/checkpoint",
+                "paddleocr_vl",
+                "paddleocr_vl",
+                "paddleocr_vl",
                 None,
             ),
             // A LLaVA config under an id that names a LLaVA-NeXT release.

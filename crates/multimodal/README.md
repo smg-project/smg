@@ -65,6 +65,7 @@ the name its `name()` returns, with the processors it builds:
 | `muse_spark` | `MuseSparkVisionProcessor` (image, video) | `MuseSparkAudioProcessor` |
 | `nemotron_omni` | `NemotronOmniProcessor` (image, video) | `ParakeetAudioProcessor` |
 | `nemotron_transcribe` | | `NemotronTranscribeAudioProcessor` |
+| `paddleocr_vl` | `PaddleOcrVlProcessor` (image) | |
 | `llava_next` | `LlavaNextProcessor` (image) | |
 | `llava` | `LlavaProcessor`, or `PixtralProcessor` where the config's vision tower is `pixtral` (image) | |
 | `qwen2_5_omni` | `Qwen2VLProcessor` (image, video) | |
