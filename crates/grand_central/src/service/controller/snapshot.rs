@@ -233,7 +233,7 @@ use tonic::Status;
 use super::{
     decide::Streams,
     gateways::{Gateways, Seen},
-    generations::Generations,
+    policy::generations::Generations,
     watch_workers::Readers,
     wire,
 };

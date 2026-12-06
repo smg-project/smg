@@ -1528,6 +1528,7 @@ fn a_pinned_wire_narrows_to_its_runtime_and_transport() {
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
         hints: false,
+        detail: false,
     });
 
     assert_eq!(
@@ -1648,6 +1649,7 @@ fn a_pinned_pair_keeps_the_retained_runtime_and_transport() {
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
             hints: false,
+            detail: false,
         }),
         None,
         PlacementInputs::default(),
@@ -1788,6 +1790,7 @@ fn a_pool_with_no_worker_on_the_pinned_wire_keeps_its_verdict_under_a_filter() {
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
         hints: false,
+        detail: false,
     });
     let only_p1 = |w: &dyn Worker| w.url() == "grpc://p:1";
     let failure = select_pair(
@@ -4935,6 +4938,7 @@ fn the_engine_places_a_retrys_wire_over_the_pools_own_list() {
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
         hints: false,
+        detail: false,
     };
     let mut on_wire = BTreeMap::new();
     let inputs = PlacementInputs::default();
@@ -5017,6 +5021,7 @@ fn pinned_to(runtime: RuntimeType, connection: ConnectionMode) -> WireConstraint
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
         hints: false,
+        detail: false,
     }
 }
 
@@ -5923,6 +5928,7 @@ fn the_engine_walks_the_models_ring_over_a_part_of_a_pool() {
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
         hints: false,
+        detail: false,
     };
 
     let (mut by_rule, mut on_wire) = (BTreeMap::new(), BTreeMap::new());
@@ -6619,7 +6625,7 @@ fn an_encode_requests_ring_is_the_one_of_the_generation_it_holds() {
 
     let encode = EncodeAsk {
         generation: &held,
-        columns: held.encode_columns(false, |_| Default::default()),
+        columns: held.encode_columns(false, false, |_| Default::default()),
         items: EncodeItems::default(),
         media: MediaCounts::default(),
         references: References::None,
@@ -8355,6 +8361,7 @@ fn the_engines_pair_keeps_to_a_retrys_wire_and_to_its_routes_rule() {
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
         hints: false,
+        detail: false,
     };
     let refuses_one = |worker: &dyn Worker| worker.url() != "grpc://d:2";
     let placed_over = |wire: Option<WireConstraint>, rule: Option<CandidateFilter<'_>>| {
@@ -8602,6 +8609,7 @@ fn a_pinned_pair_asked_again_is_held_to_its_wire_and_to_its_routes_rule() {
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
         hints: false,
+        detail: false,
     };
     let taken = ["grpc://pv:0", "grpc://dv:0", "grpc://p:12", "grpc://d:12"];
     let takes = |worker: &dyn Worker| taken.contains(&worker.url());

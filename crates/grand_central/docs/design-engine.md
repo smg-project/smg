@@ -276,6 +276,7 @@ The spread takes the encoders by their count of requests under every profile, an
 A decision whose records do not rest reads no worker object's routing state either, where every worker of the list has published that it is available: a single request's decision under any document, and a pair's or an encode request's that reads a count.
 The list keeps the handle of each worker's own state from its making (`Worker::runtime_state`).
 The record is written ready, and its count of requests in flight is one load of that state (`PoolRecords::counted`).
+Where no stage of the document reads a count of sessions, a write from those states over rows that stand names no worker object for its records.
 A list that holds a worker of a host's own type, or a worker under a published veto, is read object by object.
 The decision reads the process's word of published states once, ahead of its records: a state published behind that read is read by the next decision.
 A read of one record reads its own worker's object, as before, and asks no worker of the list.
@@ -463,7 +464,7 @@ pub struct Trace {
 ```
 
 `Queue` (the request waits) is answered by the engine over worker lists under an admission in `enforce`, where its host holds requests ([the admission step](admission.md)).
-No built-in stage issues one **[partly]**.
+No built-in stage issues one.
 
 A pair's refusal names the side it is for (`Shed::side`): the role the gateway's own pair selection names in the same refusal, for which a host answers.
 It is the prefill side where the prefill's picker declined, and where the prefills stand at their admission limit.
@@ -754,7 +755,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Where the draw is not asked, the decision runs whole over the same facts, under the same binding.
    A request no binding takes is built and declined as before.
 4. **The binding.**
-   The first binding in document order whose model pattern and phase match gives the plan and the profile.
+   The first binding in document order that takes the request gives the plan and the profile: its model pattern and phase match, and every fact of the request that its `match` states holds.
    No match is a refusal, `PolicyDeclined`, naming `binding`.
 
 5. **Short answers for a routing key.**

@@ -79,14 +79,14 @@ pub(crate) mod template;
 #[path = "../../../../../tests/unit/routers/grpc/regular/symphony/testing.rs"]
 pub(crate) mod testing;
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderName};
 pub(crate) use symphony::event::reasoning_text_tokens;
 
 use crate::{config::ParserChoice, routers::grpc::utils::StreamFailure};
 
 /// The request header that names the parser for one request, `legacy` or `symphony`, over the
 /// gateway's `--parser` flag.
-pub(crate) const HEADER: &str = "x-smg-parser";
+pub(crate) const HEADER: HeaderName = HeaderName::from_static("x-smg-parser");
 
 /// Why the seam refused a request or failed to read an output, as six classes a caller can match
 /// on. Every caller but one takes the text, which is the one the gateway answered or logged before

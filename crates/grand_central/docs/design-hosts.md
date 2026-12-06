@@ -17,7 +17,7 @@ The gateway and a controller keep it differently on main.
   The gateway makes the one call of section 8.2 and keeps the placement.
   A controller states worker ids of its own and keeps no placement: it calls the entry that issues nothing and files its own record.
 
-### 8.1 On main today **[built]**
+### 8.1 On main today
 
 A host's start has these steps.
 
@@ -231,6 +231,8 @@ A key stated as a hash states no place, and the encode stage's own ring places i
 The ring is a generation's: its first decision that reads the ring lays it, 150 hashes a worker.
 
 ### 8.2 The contract as designed **[partly]**
+
+Section 14 says what of it is missing, under the host contract.
 
 Everything in the list above that is the same for every host moves into the crate.
 A host does three things.

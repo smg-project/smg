@@ -468,6 +468,86 @@ fn an_aliased_model_is_swapped_inside_the_direct_bytes() {
 }
 
 #[test]
+fn an_aliased_model_beside_a_dp_rank_is_laid_as_the_value_path_lays_it() {
+    let worker = dp_worker();
+    let generate = generate_request(json!({}));
+    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "alias-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": true
+    }))
+    .unwrap();
+    let names_rank: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "alias-model",
+        "messages": [{"role": "user", "content": "what is data_parallel_rank?"}]
+    }))
+    .unwrap();
+
+    for raw_len in [None, Some(4096)] {
+        let body = serialize_request_body(&generate, Some("canonical-model"), &worker, raw_len);
+        let body = body.unwrap();
+        assert_eq!(
+            body,
+            value_path_bytes(&generate, Some("canonical-model"), &worker)
+        );
+        let body = serialize_request_body(&chat, Some("canonical-model"), &worker, raw_len);
+        let body = body.unwrap();
+        assert_eq!(
+            body,
+            value_path_bytes(&chat, Some("canonical-model"), &worker)
+        );
+        assert!(body.ends_with(b",\"data_parallel_rank\":3}"));
+        let body = serialize_request_body(&names_rank, Some("canonical-model"), &worker, raw_len);
+        assert_eq!(
+            body.unwrap(),
+            value_path_bytes(&names_rank, Some("canonical-model"), &worker)
+        );
+        // A body that already names the id has no value to lay over: the
+        // rank comes off again and the raw editor writes the body.
+        let body = serialize_request_body(&generate, Some("alias-model"), &worker, raw_len);
+        let body = body.unwrap();
+        assert_eq!(
+            body,
+            value_path_bytes(&generate, Some("alias-model"), &worker)
+        );
+        assert!(body.ends_with(b",\"data_parallel_rank\":3}"));
+    }
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn an_aliased_model_beside_a_dp_rank_stays_inside_the_direct_bytes() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let worker = dp_worker();
+    let req = generate_request(json!({"text": "word ".repeat(16 << 10)}));
+    let raw_len = Some(serde_json::to_vec(&req).unwrap().len());
+
+    let body = serialize_request_body(&req, Some("canonical-model"), &worker, raw_len).unwrap();
+    assert_eq!(
+        body,
+        value_path_bytes(&req, Some("canonical-model"), &worker)
+    );
+
+    let direct = bytes_allocated_during(|| {
+        serialize_json_sized(&req, raw_len).unwrap();
+    });
+    let routed = bytes_allocated_during(|| {
+        serialize_request_body(&req, Some("canonical-model"), &worker, raw_len).unwrap();
+    });
+
+    // The id goes in place and the rank into the spare room, never a second body.
+    assert!(
+        routed < direct + body.len() as u64,
+        "{routed} bytes allocated against {direct} for the body alone"
+    );
+}
+
+#[test]
 fn canonical_model_already_in_the_body_reuses_the_direct_serialization() {
     let worker = worker();
     let req = generate_request(json!({}));

@@ -45,13 +45,13 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | [`match.labels`](policy-spec.md#the-workers-labels) | Yes | Yes | Yes | `holding_labels` |
 | [`override: allowed`](policy-spec.md#a-request-that-names-its-profile) | Yes | Yes | Yes | `naming_profiles` |
 | [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues) | Yes | Yes | Yes: it uses the id that a gateway issued | `issuing_session_ids` |
-| A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Not yet proved | Yes | `keying_by_binding` |
+| A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
 | A `routing_key` on a `pd-pair` or `epd` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
 | A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant or a header. Not yet proved by a prompt size or a priority | Yes | Yes |
-| A [shadow](policy-spec.md#a-shadow-profile) | Yes | Yes over gRPC, on a `single` binding and each side of a `pd-pair` binding at the pair's first decision. A later decode's shadow and an `epd` binding: not yet proved | Yes | Yes |
+| A [shadow](policy-spec.md#a-shadow-profile) | Yes | Yes over gRPC, on a `single` binding and each side of a `pd-pair` or `epd` binding at the pair's first decision. A later decode's shadow, and HTTP: not yet proved | Yes | Yes |
 | A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Yes by `tenants`, over gRPC. By `percent` or by a header: not yet proved | Yes | Yes |
-| A canary by `tenants` | Yes | Yes on a `single` and on a `pd-pair` binding, over gRPC. On an `epd` binding, and over HTTP: not yet proved | Yes | `stating_tenants` |
-| A canary on a `pd-pair` or `epd` binding | Yes | Yes on a `pd-pair` binding by `tenants`, over gRPC, at the pair's first decision. A later decode, an `epd` binding, `percent` and a header: not yet proved | Yes | `following_first_decisions` |
+| A canary by `tenants` | Yes | Yes over gRPC, on a `single`, a `pd-pair` and an `epd` binding. Over HTTP: not yet proved | Yes | `stating_tenants` |
+| A canary on a `pd-pair` or `epd` binding | Yes | Yes by `tenants`, over gRPC, at the pair's first decision. A later decode, an encode side's own canary profile, `percent` and a header: not yet proved | Yes | `following_first_decisions` |
 | A canary profile whose hash ring differs from its binding's profile: in its form, in `prefix_tokens`, or in having one at all | Yes, on a `single` binding in a spec with no match on the request | No | No | Yes, on a `single` binding in a spec with no match on the request, unless the program hands the engine its own ring and builds its requests itself |
 | An [admission](policy-spec.md#admissions) under `count-only` | Yes | Yes | Yes | Yes |
 | An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
@@ -59,7 +59,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `holding_requests` |
 | An admission's load limit of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Yes. A request counts whole under a profile that names no holders, and less what its worker holds under one that names them | No | No | Yes |
 | A rate limit, `count-only` or `enforce` | Yes | Yes under `enforce`. Under `count-only`: yes over gRPC, by admission. Over HTTP and by tenant: not yet proved | Yes | Yes |
-| A rate limit's [budget for one kind of token](rate-limit-tenants.md#a-budget-for-one-kind-of-token) | Not yet proved. A route that reads no cached part counts a whole prompt as uncached | Not yet proved on a `single` binding. No on a `pd-pair` binding: the controller refuses the spec | Yes on a `single` binding. No on a `pd-pair` binding: it refuses the spec | Yes |
+| A rate limit's [budget for one kind of token](rate-limit-tenants.md#a-budget-for-one-kind-of-token) | Not yet proved. A route that reads no cached part counts a whole prompt as uncached | Not yet proved on a `single` binding. No on a `pd-pair` or an `epd` binding: the controller refuses the spec | Yes on a `single` binding. No on a `pd-pair` or an `epd` binding: it refuses the spec | Yes |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
 | An [audit](guarantees.md#an-audit) of a whole spec | No | The controller runs it | Yes | No |
 | A spec change without a restart | No | Yes: the controller pushes its spec | Yes | Yes, by `InProcess::apply` |
@@ -94,9 +94,9 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 - A rate limit that counts a response's tokens, where the controller decides a prefill-decode pair or an encode request: it charges the prompt alone.
   The controller counts them for a single request, and a gateway or a library program for its own decisions.
   [The design's counter](rate-limit.md#the-counter) has the exceptions.
-- A rate limit's budget for one kind of token, for a prefill-decode pair.
-  The controller refuses a spec that sets one in an admission that is on and that a `pd-pair` binding names.
-  A gateway alone or a library program runs it, and each refuses one under an `epd` binding.
+- A rate limit's budget for one kind of token, for a prefill-decode pair or an encode request.
+  The controller refuses a spec that sets one in an admission that is on and that a `pd-pair` or an `epd` binding names.
+  A gateway alone or a library program runs it.
 - A gateway that presents a certificate of its own to the controller, or a client certificate to a worker.
 - HTTP/2 over clear text to a worker the controller told the gateway about, even under `--upstream-http2`.
   The exception is a worker that the controller's [discovery](service.md#worker-discovery) found at an `http://` address.

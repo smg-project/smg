@@ -6709,10 +6709,9 @@ where
 /// conversion is the clip with the key ignored, while the decoder here
 /// expands the key into an alpha channel. So a greyscale-with-alpha layout
 /// from a PNG whose header declares no alpha channel (`bytes`, colour type
-/// 0) drops that alpha and clips. (The loader's conversion to RGBA is not
-/// matched: it keys the clipped samples on the key's low byte; a reference
-/// that converts such an image to RGBA itself would need the key read from
-/// `tRNS` and applied to the clipped value.) A PNG that stores greyscale with
+/// 0) drops that alpha and clips. (The loader's conversion to RGBA keys the
+/// clipped samples on the key's low byte: [`apply_transparency`] reads the
+/// key from `tRNS` for a policy that composites.) A PNG that stores greyscale with
 /// alpha (colour type 4) is another layout to that loader, unpacked by its
 /// high bytes: it is left to [`narrow_sixteen_bit_colour`].
 fn clip_sixteen_bit_grey(image: image::DynamicImage, bytes: &[u8]) -> image::DynamicImage {
@@ -6760,40 +6759,72 @@ fn clip_sixteen_bit_grey(image: image::DynamicImage, bytes: &[u8]) -> image::Dyn
 /// paste-through-mask blend (exact rounding of the real blend, checked
 /// against the reference for every value and alpha). A truecolour PNG whose
 /// `tRNS` chunk names a colour key is composited too: that loader takes an
-/// image with a transparency key to RGBA first. At 16 bits a sample the
-/// stored RGB is kept: that loader compares each narrowed sample with the
-/// low byte of the key's, a test the key's own pixels need not meet, while
-/// the decoder here keys the whole sample; a picture whose high bytes equal
-/// the key's low bytes is not matched (as with a 16-bit greyscale key).
+/// image with a transparency key to RGBA first; at 16 bits a sample it keys
+/// the samples it narrowed or clipped (see [`lay_sixteen_bit_key_over_white`]).
 /// `bytes` is the encoded image the pixels came from.
 pub(crate) fn apply_transparency(
     image: image::DynamicImage,
     bytes: &[u8],
     policy: TransparencyPolicy,
 ) -> image::DynamicImage {
+    let image = if policy == TransparencyPolicy::CompositeOverWhite {
+        lay_sixteen_bit_key_over_white(image, bytes)
+    } else {
+        image
+    };
     if !image.color().has_alpha() {
         return image;
     }
     let flattened = match policy {
         TransparencyPolicy::KeepAlpha => return image,
         TransparencyPolicy::DropAlpha => image.to_rgb8(),
-        TransparencyPolicy::CompositeOverWhite => {
-            if png_colour_type(bytes) == Some(PNG_COLOUR_TYPE_TRUECOLOUR)
-                && png_is_sixteen_bit(bytes)
-            {
-                image.to_rgb8()
-            } else {
-                match &image {
-                    image::DynamicImage::ImageRgba8(rgba) => composite_over_white(rgba),
-                    other => composite_over_white(&other.to_rgba8()),
-                }
-            }
-        }
+        TransparencyPolicy::CompositeOverWhite => match &image {
+            image::DynamicImage::ImageRgba8(rgba) => composite_over_white(rgba),
+            other => composite_over_white(&other.to_rgba8()),
+        },
     };
     // The frame holds the flattened image from here on, so nothing later
     // would return the decoder's buffer to the pool.
     buffer_pool::recycle_image(image);
     image::DynamicImage::ImageRgb8(flattened)
+}
+
+/// A 16-bit PNG with a `tRNS` colour key flattened as the compositing loader
+/// flattens it: that loader compares each sample it narrowed (truecolour: the
+/// high byte) or clipped (greyscale: to 255) with the low byte of the key's,
+/// a test the key's own pixels need not meet, while the decoder here keys the
+/// whole sample. Each pixel that meets the loader's test is laid over white
+/// and every other keeps its stored colour; any other image is returned as
+/// it is.
+fn lay_sixteen_bit_key_over_white(image: image::DynamicImage, bytes: &[u8]) -> image::DynamicImage {
+    if !png_is_sixteen_bit(bytes) {
+        return image;
+    }
+    match (png_colour_type(bytes), png_transparency_chunk(bytes), image) {
+        (
+            Some(PNG_COLOUR_TYPE_GREYSCALE),
+            Some(&[_, key]),
+            image::DynamicImage::ImageLuma8(mut grey),
+        ) => {
+            for sample in grey.iter_mut() {
+                if *sample == key {
+                    *sample = 255;
+                }
+            }
+            image::DynamicImage::ImageLuma8(grey)
+        }
+        (Some(PNG_COLOUR_TYPE_TRUECOLOUR), Some(&[_, red, _, green, _, blue]), image) => {
+            let mut rgb = image.to_rgb8();
+            for pixel in rgb.pixels_mut() {
+                if pixel.0 == [red, green, blue] {
+                    pixel.0 = [255; 3];
+                }
+            }
+            buffer_pool::recycle_image(image);
+            image::DynamicImage::ImageRgb8(rgb)
+        }
+        (_, _, image) => image,
+    }
 }
 
 /// The eight-byte PNG signature.
@@ -6809,6 +6840,15 @@ fn png_is_sixteen_bit(bytes: &[u8]) -> bool {
     png_colour_type(bytes).is_some() && bytes.get(24) == Some(&16)
 }
 
+/// The data of a PNG's `tRNS` chunk, which stands ahead of the image data;
+/// `None` without one, or for any other container.
+fn png_transparency_chunk(bytes: &[u8]) -> Option<&[u8]> {
+    png_colour_type(bytes)?;
+    let chunk = next_chunk(bytes, 0, PNG_SIGNATURE.len(), *b"tRNS")?;
+    // The data stands between the length and type and the CRC.
+    bytes.get(chunk.start + 8..chunk.end - 4)
+}
+
 /// The colour type from a PNG's IHDR chunk; `None` for any other container.
 fn png_colour_type(bytes: &[u8]) -> Option<u8> {
     let is_png = bytes.starts_with(&PNG_SIGNATURE) && bytes.get(12..16) == Some(&b"IHDR"[..]);
@@ -6819,11 +6859,16 @@ fn png_colour_type(bytes: &[u8]) -> Option<u8> {
     }
 }
 
-/// The first colour profile chunk from the chunk that starts at `at` on, of
-/// the PNG that starts at `start` in `bytes`: its chunks are walked by their
-/// lengths up to the image data, and a chunk whose length runs past the input
-/// ends the walk.
-fn next_profile(bytes: &[u8], start: usize, mut at: usize) -> Option<std::ops::Range<usize>> {
+/// The first chunk of `kind` (its length, type, data and CRC) from the chunk
+/// that starts at `at` on, of the PNG that starts at `start` in `bytes`: its
+/// chunks are walked by their lengths up to the image data, and a chunk whose
+/// length runs past the input ends the walk.
+fn next_chunk(
+    bytes: &[u8],
+    start: usize,
+    mut at: usize,
+    kind: [u8; 4],
+) -> Option<std::ops::Range<usize>> {
     let header = start.checked_add(PNG_SIGNATURE.len())?;
     if !bytes
         .get(start..)
@@ -6832,8 +6877,8 @@ fn next_profile(bytes: &[u8], start: usize, mut at: usize) -> Option<std::ops::R
         return None;
     }
     while let Some(&[l0, l1, l2, l3, k0, k1, k2, k3]) = bytes.get(at..at.checked_add(8)?) {
-        let kind = [k0, k1, k2, k3];
-        if (at == header && &kind != b"IHDR") || &kind == b"IDAT" || &kind == b"IEND" {
+        let found = [k0, k1, k2, k3];
+        if (at == header && &found != b"IHDR") || &found == b"IDAT" || &found == b"IEND" {
             return None;
         }
         // The length, the type, the data and the CRC.
@@ -6841,7 +6886,7 @@ fn next_profile(bytes: &[u8], start: usize, mut at: usize) -> Option<std::ops::R
             .ok()
             .and_then(|length| at.checked_add(12)?.checked_add(length))
             .filter(|&end| end <= bytes.len())?;
-        if &kind == b"iCCP" {
+        if found == kind {
             return Some(at..end);
         }
         at = end;
@@ -6916,7 +6961,7 @@ impl<'a> PngInput<'a> {
         Self {
             bytes,
             png: Some(0),
-            next: next_profile(bytes, 0, PNG_SIGNATURE.len()),
+            next: next_chunk(bytes, 0, PNG_SIGNATURE.len(), *b"iCCP"),
             at: 0,
             position: 0,
             entry: None,
@@ -6931,7 +6976,13 @@ impl<'a> PngInput<'a> {
     /// the entry's PNG reads from it on as [`PngInput::new`] reads a PNG.
     fn icon(bytes: &'a [u8]) -> Self {
         let entry = ico_decoder_entry(bytes).filter(|&start| {
-            next_profile(bytes, start, start.saturating_add(PNG_SIGNATURE.len())).is_some()
+            next_chunk(
+                bytes,
+                start,
+                start.saturating_add(PNG_SIGNATURE.len()),
+                *b"iCCP",
+            )
+            .is_some()
         });
         Self {
             bytes,
@@ -6947,10 +6998,11 @@ impl<'a> PngInput<'a> {
     /// from the PNG's header.
     fn left_out_from(&self, at: Option<usize>) -> Option<std::ops::Range<usize>> {
         let png = self.png?;
-        next_profile(
+        next_chunk(
             self.bytes,
             png,
             at.unwrap_or_else(|| png.saturating_add(PNG_SIGNATURE.len())),
+            *b"iCCP",
         )
     }
 

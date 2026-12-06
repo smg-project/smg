@@ -1957,16 +1957,19 @@ async fn run(
         // The step's outputs become observable only after its simulated time,
         // plus the fixed per-request overhead when one is calibrated (every
         // event of a stream shifts by the same amount, so order is kept).
+        let mut sends = step.sends;
         if params.request_overhead_ms > 0.0 {
             let at = Instant::now() + Duration::from_secs_f64(params.request_overhead_ms / 1000.0);
-            for (tx, ev) in step.sends {
+            for (tx, ev) in sends.drain(..) {
                 let _ = shared.deliver_tx.send((at, tx, ev));
             }
         } else {
-            for (tx, ev) in step.sends {
+            for (tx, ev) in sends.drain(..) {
                 let _ = tx.send(ev);
             }
         }
+        // The emptied vector goes back for the next pass to fill.
+        state.spare_sends = sends;
         if step.cleared || !step.inserted.is_empty() || !step.evicted.is_empty() {
             let mut mirror = shared
                 .cache_mirror
@@ -2108,9 +2111,11 @@ fn handle_msg(
 ) {
     match msg {
         EngineMsg::Request(req, key_ids) => {
+            // The prompt is hashed once: the oracle reads its keys, the
+            // waiting request holds them.
+            let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
+            let (keys, rolling_hash) = prompt_blocks(ids, params.block_size as usize);
             let oracle_tokens = if params.prefix_cache {
-                let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
-                let keys = prompt_blocks(ids, params.block_size as usize).0;
                 let fleet_best = fleet_shared()
                     .iter()
                     .map(|e| e.match_prefix(&keys))
@@ -2151,7 +2156,7 @@ fn handle_msg(
             if state.is_idle() {
                 shared.note_output();
             }
-            state.enqueue_with_oracle(req, key_ids, params, oracle_tokens);
+            state.enqueue_with_oracle(req, key_ids, (keys, rolling_hash), params, oracle_tokens);
             shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
         }
         EngineMsg::Abort(request_id) => {
@@ -2473,6 +2478,10 @@ struct SchedulerState {
     /// The longest prompt any pass has run: the shapes the engine has built
     /// for (the cold-shape hook holds before a longer one).
     longest_run: u32,
+    /// The sends vector of the last pass, emptied and handed back by the
+    /// engine loop: the next pass fills it, so a pass that sends allocates
+    /// no new vector.
+    spare_sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
 }
 
 /// The result of one pass.
@@ -2540,6 +2549,7 @@ impl SchedulerState {
             preemptions: 0,
             reset_pending: false,
             longest_run: 0,
+            spare_sends: Vec::new(),
         }
     }
 
@@ -2670,22 +2680,31 @@ impl SchedulerState {
     /// Queue a request with no oracle information (tests).
     #[cfg(test)]
     fn enqueue(&mut self, req: NewRequest, p: &EngineParams) {
-        self.enqueue_with_oracle(req, None, p, 0);
+        self.enqueue_hashed(req, p, 0);
+    }
+
+    /// Hash the prompt, then queue the request with `oracle_tokens` (tests).
+    #[cfg(test)]
+    fn enqueue_hashed(&mut self, req: NewRequest, p: &EngineParams, oracle_tokens: u32) {
+        let (keys, rolling_hash) = prompt_blocks(&req.prompt_token_ids, p.block_size as usize);
+        self.enqueue_with_oracle(req, None, (keys, rolling_hash), p, oracle_tokens);
     }
 
     /// Queue a request, recording the queued token-work it contributes, together
     /// with the fleet oracle's cached-token count at arrival (what the
-    /// best-informed router could have obtained).
+    /// best-informed router could have obtained). `blocks` are the block keys
+    /// and the rolling hash of the prompt (or of `key_ids` where given), as
+    /// [`prompt_blocks`] reads them.
     fn enqueue_with_oracle(
         &mut self,
         req: NewRequest,
         key_ids: Option<Vec<u32>>,
+        blocks: (Vec<u64>, u64),
         p: &EngineParams,
         oracle_tokens: u32,
     ) {
         let prompt_tokens = req.prompt_token_ids.len() as u32;
-        let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
-        let (keys, rolling_hash) = prompt_blocks(ids, p.block_size as usize);
+        let (keys, rolling_hash) = blocks;
         let cached_blocks = if p.prefix_cache {
             self.pool.match_prefix(&keys, p)
         } else {
@@ -2773,7 +2792,7 @@ impl SchedulerState {
         let mut spans: Vec<(usize, Vec<u32>)> = Vec::new();
         let mut inserted: Vec<u64> = Vec::new();
         let mut evicted: Vec<u64> = Vec::new();
-        let mut sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)> = Vec::new();
+        let mut sends = std::mem::take(&mut self.spare_sends);
         let mut admitted: Vec<Admitted> = Vec::new();
         let bs = p.block_size.max(1);
 
@@ -4065,7 +4084,8 @@ mod tests {
         let p = EngineParams::default();
         let mut st = SchedulerState::new();
         let mut events = Vec::new();
-        for (id, max_new) in [("a", 8), ("b", 2), ("c", 8)] {
+        // With two requests behind b, a swap_remove of b would read a, d, c.
+        for (id, max_new) in [("a", 8), ("b", 2), ("c", 8), ("d", 8)] {
             let (r, rx) = req(id, vec![7; 8], max_new);
             st.enqueue(r, &p);
             events.push(rx);
@@ -4079,7 +4099,7 @@ mod tests {
             "the requests that go on stay in their vector"
         );
         let ids: Vec<&str> = st.running.iter().map(|r| &*r.request_id).collect();
-        assert_eq!(ids, ["a", "c"], "b finished and left, the order held");
+        assert_eq!(ids, ["a", "c", "d"], "b finished and left, the order held");
     }
 
     /// The snapshot's prefill rate: none before any pass prefilled, then
@@ -5041,7 +5061,7 @@ mod tests {
         let p = EngineParams::default();
         let mut st = SchedulerState::new();
         let (r1, rx1) = req("first", vec![9; 64], 1);
-        st.enqueue_with_oracle(r1, None, &p, 48);
+        st.enqueue_hashed(r1, &p, 48);
         let step = st.step(&p);
         assert_eq!(step.admitted.len(), 1);
         assert_eq!(step.admitted[0].prompt_tokens, 64);
@@ -5057,7 +5077,7 @@ mod tests {
         // The same prompt again: every block is cached, and the last one is
         // recomputed anyway (vLLM's rule), so 48 of 64 tokens are served.
         let (r2, rx2) = req("second", vec![9; 64], 1);
-        st.enqueue_with_oracle(r2, None, &p, 0);
+        st.enqueue_hashed(r2, &p, 0);
         let step = st.step(&p);
         let admitted = step
             .admitted
@@ -5822,6 +5842,8 @@ mod tests {
         assert_eq!(prompt_blocks(&ids[..4], 2), (keys, after(&ids[..4])));
         assert_eq!(prompt_blocks(&ids, 0), (vec![], after(&ids)));
         assert_eq!(prompt_blocks(&[], 4), (vec![], FNV_OFFSET));
+        // The keys are sized once, to the full blocks: no growth on the way.
+        assert_eq!(prompt_blocks(&ids, 2).0.capacity(), 2);
     }
 
     #[test]
@@ -5905,6 +5927,62 @@ mod tests {
             let room = st.running[0].pending.capacity();
             assert!(
                 (4..8).contains(&room),
+                "pass {pass}: one block of room, not {room}"
+            );
+        }
+    }
+
+    /// A prompt chunk fills its blocks as the output does: behind a stored
+    /// block inside the chunk the room of the next block is taken at once,
+    /// behind the stored block that ends the chunk none is left, a block that
+    /// is not stored is cleared in place, and a chunk that starts on a part
+    /// block reserves only the rest of it, so a long prompt keeps one block of
+    /// room. Each prompt here is longer than its passes, so no output token
+    /// makes the room.
+    #[test]
+    fn a_prompt_chunk_keeps_one_block_of_room_and_none_behind_its_last_block() {
+        let on = EngineParams {
+            block_size: 8,
+            max_batched_tokens: 10,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("on", (0..30).collect(), 1);
+        st.enqueue(r, &on);
+        st.step(&on);
+        assert_eq!(st.running[0].pending, vec![8, 9]);
+        let room = st.running[0].pending.capacity();
+        assert!(
+            (8..16).contains(&room),
+            "one block of room behind a stored block, not {room}"
+        );
+
+        let tight = EngineParams {
+            max_batched_tokens: 8,
+            ..on.clone()
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("tight", (0..30).collect(), 1);
+        st.enqueue(r, &tight);
+        st.step(&tight);
+        assert_eq!(
+            st.running[0].pending.capacity(),
+            0,
+            "no room behind the stored block that ends the chunk"
+        );
+
+        let off = EngineParams {
+            prefix_cache: false,
+            ..on
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("off", (0..30).collect(), 1);
+        st.enqueue(r, &off);
+        for pass in 1..=2 {
+            st.step(&off);
+            let room = st.running[0].pending.capacity();
+            assert!(
+                (8..16).contains(&room),
                 "pass {pass}: one block of room, not {room}"
             );
         }

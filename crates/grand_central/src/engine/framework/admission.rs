@@ -114,7 +114,10 @@
 //!   limit's flag behind its read ([`LoadLimits::latched`]). It stores a
 //!   load limit's flag by an exchange from the value it read, and behind
 //!   its open it reads the flags once more and closes the latch where one
-//!   is set.
+//!   is set. Under entries of `bands` that reserve a share, a load limit
+//!   crosses and clears for each level of bands by that level's own
+//!   ceiling: its flag and the latch keep one bit a level, and each bit is
+//!   marked, stored and opened so.
 //! - *A load limit reopens, or an empty pool counts its first worker.* The
 //!   sums move first, and the pass opens the latch behind them. A
 //!   request between the two reads the latch closed.
@@ -277,7 +280,7 @@
 use std::{
     sync::{
         atomic::{
-            AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
+            AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release},
         },
         Arc, Weak,
@@ -314,12 +317,30 @@ pub(crate) mod edges;
 pub(crate) use booked::{BandEntries, BandTerms, Hold, DECODES, ENCODERS, FIRST};
 
 /// The bit of a model's latch that says a load limit is crossed
-/// ([`LoadLimits::book`]).
+/// ([`LoadLimits::book`]): for a band of the highest level, which reads a
+/// load limit's whole ceiling. A band under an entry's reserve reads the
+/// bit of its own level ([`crossed_for`]).
 const CROSSED: u32 = 1;
 /// The bit of a model's latch that says a ticket of the admission waits
 /// for the model ([`LoadLimits::waits`]): a request of a held band that reads
-/// it goes to the file of tickets, and passes no ticket there.
-const WAITS: u32 = 2;
+/// it goes to the file of tickets, and passes no ticket there. It stands
+/// over the bits of the levels.
+const WAITS: u32 = 1 << BandEntries::LEVELS;
+/// The bit of a model's latch that says an entry of the admission's `bands`
+/// reserves room. It stands as long as the load limits do, over [`WAITS`]:
+/// the latch of such an admission is never zero, so its request reads its
+/// band's level behind the one word every request reads first
+/// ([`LoadLimits::open`]), and an admission that reserves nothing pays no
+/// test for it there.
+const RESERVES: u32 = WAITS << 1;
+
+/// The bit that says a load limit is crossed for the bands of `level`
+/// ([`BandEntries::level_of`]), in the load limit's own flag and in its
+/// model's latch: by the level's own ceiling ([`BandEntries::ceiling_of`]).
+/// An admission that reserves nothing has the one level, of [`CROSSED`].
+const fn crossed_for(level: usize) -> u32 {
+    CROSSED << level
+}
 
 /// The bit of a pool's count of members that says no list of the pool
 /// stands ([`LoadLimits::unlisted`]): its host dropped the list that was
@@ -606,10 +627,12 @@ struct LoadLimitSums {
     turn: AtomicUsize,
     /// The workers the load limit counts.
     workers: AtomicU32,
-    /// Whether the load limit is crossed: while it counts no worker, and from
-    /// the moment its use reaches its ceiling until it is at or under its
-    /// reopen mark.
-    crossed: AtomicBool,
+    /// The levels the load limit is crossed for, one bit a level
+    /// ([`crossed_for`]): each while the load limit counts no worker, and
+    /// from the moment its use reaches the level's ceiling until it is at
+    /// or under that ceiling's reopen mark. An admission that reserves
+    /// nothing has one level, of the whole ceiling.
+    crossed: AtomicU32,
 }
 
 impl LoadLimitSums {
@@ -648,7 +671,7 @@ impl LoadLimitSums {
                     // pass's latch reads the load limit's use against its
                     // ceiling ([`LoadLimits::latched`]). The reopen mark
                     // clears a crossing by use.
-                    self.crossed.store(false, Relaxed);
+                    self.crossed.store(0, Relaxed);
                 }
                 workers
             }
@@ -821,7 +844,11 @@ fn held_bands((least, most): (i32, i32)) -> [bool; BANDS.len() + 1] {
 #[derive(Debug)]
 pub(crate) struct LoadLimits {
     /// Zero while every load limit is open: the one word a request of a held
-    /// band reads first.
+    /// band reads first. A bit a level says that a load limit is crossed
+    /// for it ([`crossed_for`]), and one over them that a ticket waits
+    /// ([`WAITS`]). Under entries that reserve room one more stands for
+    /// good ([`RESERVES`]): such an admission is never open by this word,
+    /// and its request reads the bits of its own band.
     latch: AtomicU32,
     /// The bands the admission holds, both inclusive.
     bands: (i32, i32),
@@ -879,15 +906,19 @@ impl LoadLimits {
         hold: Hold,
         counts: &Arc<Counts>,
     ) -> Self {
+        // Crossed for every level the entries make: one where none reserves.
+        let every = hold.entries.every_level();
+        // The latch's own word of the entries, which no pass takes down.
+        let reserves = if hold.entries.reserves() { RESERVES } else { 0 };
         // Each word starts at zero: the bits of `0.0`.
         let sums = rules.iter().map(|_| LoadLimitSums {
             pairs: Default::default(),
             turn: AtomicUsize::new(0),
             workers: AtomicU32::new(0),
-            crossed: AtomicBool::new(true),
+            crossed: AtomicU32::new(every),
         });
         Self {
-            latch: AtomicU32::new(CROSSED),
+            latch: AtomicU32::new(every | reserves),
             bands,
             rules: Arc::clone(rules),
             sums: sums.collect(),
@@ -1023,50 +1054,77 @@ impl LoadLimits {
     /// differs from the flag it read: where the two agree it stores
     /// nothing, so a mark laid behind that read stands. Behind its open it
     /// reads the flags once more, and closes the latch where one is set.
+    ///
+    /// Under entries that reserve a share, each level is crossed and clears
+    /// by its own ceiling ([`BandEntries::ceiling_of`]): one bit a level in
+    /// a load limit's flag and in the latch ([`crossed_for`]). A load limit
+    /// that is crossed for a band is crossed for every band under it, whose
+    /// ceiling is the lower. An admission that reserves nothing has one
+    /// level, and the pass is the one of a single flag.
     fn latched(&self) {
-        let mut crossed = false;
+        let entries = &self.hold.entries;
+        let every = entries.every_level();
+        let mut crossed = 0;
         for (rule, sums) in self.rules.iter().zip(&self.sums) {
             // The flag is read ahead of the load limit: where the pass's
             // word is the flag it read, it stores nothing, and a mark laid
             // behind this read stands.
             let was = sums.crossed.load(Relaxed);
             let (used, ceiling) = self.used(rule, sums);
-            let mut is = if sums.workers.load(Relaxed) == 0 {
+            let mut is = 0;
+            if sums.workers.load(Relaxed) == 0 {
                 // A load limit that counts no worker is crossed. A load
                 // limit of the encoders whose pool holds no list with a
                 // worker is not: it closes nothing, and its flag clears
                 // with its list.
-                !(rule.pool == Self::ENCODERS && self.encoders_absent())
-            } else if was {
-                used > rule.reopen * ceiling
+                if !(rule.pool == Self::ENCODERS && self.encoders_absent()) {
+                    is = every;
+                }
             } else {
-                used >= ceiling
-            };
+                // From the highest level down: a level that is crossed
+                // closes every level under it.
+                let mut over = false;
+                for level in 0..entries.levels() {
+                    let ceiling = entries.ceiling_of(level, ceiling);
+                    over |= if was & crossed_for(level) == 0 {
+                        used >= ceiling
+                    } else {
+                        used > rule.reopen * ceiling
+                    };
+                    is |= if over { crossed_for(level) } else { 0 };
+                }
+            }
             // Beside this pass a request alone writes the flag, and it only
-            // sets it: the exchange fails only where the pass sets a flag
-            // that a mark set first, and its arm changes nothing then. It
-            // is the guard against a later writer that clears a flag: the
-            // load limit counts as crossed for this pass.
+            // sets bits: the exchange fails only where a mark set one
+            // behind the pass's read, and the pass then adds its own word
+            // to the flag. It is the guard against a later writer that
+            // clears a bit: the load limit counts as crossed for this pass
+            // at every level the flag held or the mark left.
             if is != was
                 && sums
                     .crossed
                     .compare_exchange(was, is, Relaxed, Relaxed)
                     .is_err()
             {
-                is = true;
+                is |= was | sums.crossed.fetch_or(is, Relaxed);
             }
             crossed |= is;
         }
-        if crossed {
-            self.latch.fetch_or(CROSSED, Relaxed);
-        } else {
-            // Every flag stood clear above. One that is set behind the
-            // open is a request's mark, and its close may stand under the
-            // open: the latch closes again. The open acquires what that
-            // close released, so it reads the mark it wrote over.
-            self.latch.fetch_and(!CROSSED, Acquire);
-            if self.sums.iter().any(|sums| sums.crossed.load(Relaxed)) {
-                self.latch.fetch_or(CROSSED, Relaxed);
+        if crossed != 0 {
+            self.latch.fetch_or(crossed, Relaxed);
+        }
+        let open = every & !crossed;
+        if open != 0 {
+            // Every flag stood clear of these levels above. A bit that is
+            // set behind the open is a request's mark, and its close may
+            // stand under the open: the latch closes again. The open
+            // acquires what that close released, so it reads the mark it
+            // wrote over.
+            self.latch.fetch_and(!open, Acquire);
+            let marked = self.sums.iter().map(|sums| sums.crossed.load(Relaxed));
+            let marked = marked.fold(0, |all, flag| all | flag) & open;
+            if marked != 0 {
+                self.latch.fetch_or(marked, Relaxed);
             }
         }
     }

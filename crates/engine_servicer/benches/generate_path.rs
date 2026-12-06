@@ -369,6 +369,7 @@ impl Server {
         match wire {
             Wire::Vllm => Self::Vllm(
                 VllmServicerServer::start(VllmServicerConfig {
+                    parallel_config: Default::default(),
                     servicer,
                     model: VllmModelInfo {
                         model_path,

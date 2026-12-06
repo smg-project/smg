@@ -190,16 +190,85 @@ fn an_admission_with_no_load_limit_that_lists_an_entry_is_refused() {
     assert_eq!(refused, bad("admissions.held.bands", "1 entry"));
 }
 
-/// An entry takes no word but its three.
+/// An entry takes no word but its four.
 #[test]
 fn an_entry_takes_no_unknown_word() {
     let written = json!({
         "apiVersion": "smg.policy/v1",
         "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
         "admissions": { "held": admission(json!({
-            "bands": [{ "priority": { "max": -1 }, "reserved_share": 0.25 }]
+            "bands": [{ "priority": { "max": -1 }, "can_preempt": true }]
         })) }
     });
     let refused = serde_json::from_value::<PolicySpec>(written).expect_err("an unknown word");
-    assert!(refused.to_string().contains("reserved_share"), "{refused}");
+    assert!(refused.to_string().contains("can_preempt"), "{refused}");
+}
+
+/// An entry's reserve runs from 0 to under 1. The document writes a
+/// reserve back as it was written, and writes none where it is 0.
+#[test]
+fn an_entrys_reserve_is_held_to_its_range() {
+    let entry = |share: Value| {
+        banded(json!([
+            { "priority": { "min": 100, "max": 100 }, "reserved_share": share }
+        ]))
+    };
+    assert!(entry(json!(0)).validate().is_ok());
+    assert!(entry(json!(0.25)).validate().is_ok());
+    assert!(entry(json!(0.999)).validate().is_ok());
+    let path = "admissions.held.bands[0].reserved_share";
+    assert_eq!(refused_field(&entry(json!(-0.1))), bad(path, "-0.1"));
+    assert_eq!(refused_field(&entry(json!(1))), bad(path, "1"));
+    assert_eq!(refused_field(&entry(json!(1.5))), bad(path, "1.5"));
+    let written = |share: Value| {
+        let document = entry(share);
+        serde_json::to_value(&document.admissions["held"]).expect("JSON")
+    };
+    assert_eq!(
+        written(json!(0.25))["bands"][0]["reserved_share"],
+        json!(0.25)
+    );
+    assert_eq!(written(json!(0))["bands"][0].get("reserved_share"), None);
+}
+
+/// The reserves of an admission's entries sum under 1: the bands under
+/// them all keep a part of every load limit.
+#[test]
+fn reserves_that_sum_to_a_whole_load_limit_are_refused_at_the_list() {
+    let entries = |shares: [f64; 2]| {
+        banded(json!([
+            { "priority": { "min": 100, "max": 100 }, "reserved_share": shares[0] },
+            { "priority": { "min": 0, "max": 0 }, "reserved_share": shares[1] }
+        ]))
+    };
+    assert!(entries([0.25, 0.1]).validate().is_ok());
+    assert!(entries([0.5, 0.25]).validate().is_ok());
+    let path = "admissions.held.bands";
+    assert_eq!(refused_field(&entries([0.5, 0.5])), bad(path, "1"));
+    assert_eq!(refused_field(&entries([0.75, 0.5])), bad(path, "1.25"));
+}
+
+/// A reserve keeps room from the held bands under its entry. Where no
+/// held band lies under the entry, a reserve above 0 is refused: the entry
+/// reaches the admission's least band, written or left open. Such an entry
+/// is taken with no reserve, and a reserve is taken one band above that
+/// end.
+#[test]
+fn a_reserve_with_no_held_band_under_its_entry_is_refused() {
+    // An admission that holds the bands from -50 to 100.
+    let within = |entries: Value| {
+        holding(admission(
+            json!({ "priority": { "min": -50, "max": 100 }, "bands": entries }),
+        ))
+    };
+    let path = "admissions.held.bands[0].reserved_share";
+    let least = json!([{ "priority": { "min": -50, "max": 0 }, "reserved_share": 0.25 }]);
+    assert_eq!(refused_field(&within(least)), bad(path, "0.25"));
+    let above = json!([{ "priority": { "min": -49, "max": 0 }, "reserved_share": 0.25 }]);
+    assert!(within(above).validate().is_ok());
+    let no_reserve = json!([{ "priority": { "min": -50, "max": 0 } }]);
+    assert!(within(no_reserve).validate().is_ok());
+    // Both least bands left open: the entry holds the admission's lowest.
+    let open = json!([{ "priority": { "max": 100 }, "reserved_share": 0.25 }]);
+    assert_eq!(refused_field(&banded(open)), bad(path, "0.25"));
 }

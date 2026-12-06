@@ -559,6 +559,62 @@ fn a_json_value_takes_its_keys_in_the_schemas_order() {
     assert_eq!(keys, ["start", "end"]);
 }
 
+/// A required list that names one parameter many times is read once: whether each declared
+/// parameter is required costs one comparison with the one name, in the grammar and in the
+/// strict check, and every answer is that of the list naming it once.
+#[test]
+fn a_repeated_required_name_is_compared_once_a_parameter() {
+    let spelling = spelling();
+    let schema = |required: Vec<&str>| {
+        json!({"type": "object", "properties": {
+            "a": {"type": "integer"}, "b": {"type": "integer"}, "c": {"type": "integer"}
+        }, "required": required})
+    };
+    let (once, repeated) = (schema(vec!["a"]), schema(vec!["a"; 64]));
+    let comparisons = || REQUIRED_COMPARED.with(|compared| compared.replace(0));
+
+    comparisons();
+    let parameters = spelling.parameters(&repeated, Syntax::Closed);
+    assert_eq!(comparisons(), 3, "one comparison a declared parameter");
+    let required: Vec<(&str, bool)> = parameters
+        .declared
+        .iter()
+        .map(|parameter| (parameter.key.as_str(), parameter.required))
+        .collect();
+    assert_eq!(required, [("a", true), ("b", false), ("c", false)]);
+
+    let strict = |parameters: &Value| -> Tool {
+        serde_json::from_value(json!({"type": "function", "function": {
+            "name": "f", "strict": true, "parameters": parameters
+        }}))
+        .unwrap()
+    };
+    let unenforced = |tool: Tool| {
+        let tools = [tool];
+        spelling.unenforced(&output(
+            OutputPosition::Start,
+            &tools,
+            OutputChoice::Auto,
+            None,
+        ))
+    };
+    comparisons();
+    assert_eq!(unenforced(strict(&repeated)), None);
+    assert_eq!(comparisons(), 3, "one comparison a declared parameter");
+
+    let grammar = |parameters: &Value| {
+        let tools = [tool("f", parameters.clone())];
+        json_of(spelling.grammar(&output(
+            OutputPosition::Start,
+            &tools,
+            OutputChoice::Required,
+            None,
+        )))
+    };
+    assert_eq!(grammar(&repeated), grammar(&once));
+    assert_eq!(spelling.arguments(&repeated), spelling.arguments(&once));
+}
+
 #[test]
 fn free_keys_and_closed_values_where_the_next_key_closes_none() {
     let closed_table = table(false).output_spelling().unwrap();

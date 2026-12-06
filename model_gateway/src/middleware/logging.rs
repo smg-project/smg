@@ -382,13 +382,15 @@ pub fn trace_context_on_response(mut response: Response) -> Response {
     inject_trace_context_http(headers);
     // The propagator writes `tracestate` even when there is none to carry.
     if headers
-        .get("tracestate")
+        .get(&TRACESTATE)
         .is_some_and(|state| state.is_empty())
     {
-        headers.remove("tracestate");
+        headers.remove(&TRACESTATE);
     }
     response
 }
+
+static TRACESTATE: HeaderName = HeaderName::from_static("tracestate");
 
 /// The response headers that describe how the gateway served a request: the
 /// worker that served it (`x-smg-routed-worker-id`, its address and

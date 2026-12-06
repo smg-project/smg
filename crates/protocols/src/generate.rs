@@ -578,6 +578,53 @@ mod tests {
     }
 
     #[test]
+    fn an_id_batch_is_counted_by_its_lists_not_its_ids() {
+        let mut r = req();
+        r.input_ids = Some(InputIds::Batch(vec![
+            vec![1, 2];
+            crate::common::MAX_BATCH_PROMPTS
+        ]));
+        assert!(validate_generate_request(&r).is_ok());
+    }
+
+    #[test]
+    fn an_embeds_batch_is_counted_by_its_prompts_not_their_vectors() {
+        let mut r = req();
+        r.input_embeds = Some(Value::Array(vec![
+            serde_json::json!([[0.5], [0.5]]);
+            crate::common::MAX_BATCH_PROMPTS
+        ]));
+        assert!(validate_generate_request(&r).is_ok());
+    }
+
+    #[test]
+    fn an_embeds_list_led_by_an_empty_prompt_is_a_batch() {
+        let mut prompts = vec![serde_json::json!([])];
+        prompts.extend(vec![
+            serde_json::json!([[0.5]]);
+            crate::common::MAX_BATCH_PROMPTS
+        ]);
+        let mut r = req();
+        r.input_embeds = Some(Value::Array(prompts));
+        let err = validate_generate_request(&r).expect_err("one prompt past the bound");
+        assert_eq!(err.code, "array_above_max_length");
+        assert_eq!(
+            err.params.get("field").map(ToString::to_string).as_deref(),
+            Some("\"input_embeds\"")
+        );
+    }
+
+    #[test]
+    fn an_embeds_list_of_bare_values_is_no_batch() {
+        let mut r = req();
+        r.input_embeds = Some(Value::Array(vec![
+            serde_json::json!(0.5);
+            crate::common::MAX_BATCH_PROMPTS + 1
+        ]));
+        assert!(validate_generate_request(&r).is_ok());
+    }
+
+    #[test]
     fn routing_tokens_prefer_input_ids_over_text() {
         let mut r = req();
         r.text = Some("hello".to_string());

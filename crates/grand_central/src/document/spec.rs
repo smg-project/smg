@@ -1774,9 +1774,10 @@ impl AdmissionRateLimit {
 }
 
 /// One entry of an admission's `bands`: what the admission says of the
-/// tickets of a range of its bands. Its words are the hold's, so only an
-/// admission with a load limit lists an entry. A band that no entry names reads
-/// the admission's own words.
+/// tickets of a range of its bands, and the share of its load limits that
+/// the bands under them leave free. Its words are the hold's, so only an
+/// admission with a load limit lists an entry. A band that no entry names
+/// reads the admission's own words, and reserves nothing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1795,6 +1796,13 @@ pub struct AdmissionBand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub queue_timeout_ms: Option<u32>,
+    /// The share of every load limit's ceiling that the bands under the
+    /// entry leave free: from 0 to under 1 (default 0). An admission's
+    /// shares sum under 1, and an entry reserves only where a held band
+    /// lies under it.
+    #[serde(default, skip_serializing_if = "is_default")]
+    #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
+    pub reserved_share: f64,
 }
 
 /// An admission of a document's `admissions`, which its bindings name: a

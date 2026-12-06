@@ -164,7 +164,7 @@ const README_DOCUMENTS: usize = 1;
 const DOCUMENTS: usize = 2;
 
 /// The documents the policy spec's page shows running, counted the same way.
-const PAGE_DOCUMENTS: usize = 10;
+const PAGE_DOCUMENTS: usize = 11;
 
 /// The documents the stages' page shows running, counted the same way.
 const STAGES_DOCUMENTS: usize = 1;
@@ -217,7 +217,8 @@ const IN_GATEWAY_DOCUMENTS: usize = 0;
 /// every page there is, and to links that resolve. No other walk of this
 /// file reads a page of this list, and each name of the list is a page: the
 /// case of the links refuses a name that `docs/` does not hold.
-const DESIGN: [&str; 13] = [
+const DESIGN: [&str; 14] = [
+    "admission-spec.md",
     "admission.md",
     "design-controller.md",
     "design-decisions.md",
@@ -262,8 +263,8 @@ const TENANT_DOCUMENTS: usize = 2;
 const HOLDS: &str = "<!-- a host that holds requests -->";
 
 /// The documents the pages show under that mark: the three worked examples
-/// of the page of a hold.
-const HOLD_DOCUMENTS: usize = 3;
+/// of the page of a hold, and its written entry of `bands`.
+const HOLD_DOCUMENTS: usize = 4;
 
 /// The commands the README shows, counted as its documents are: the run of
 /// the example program.

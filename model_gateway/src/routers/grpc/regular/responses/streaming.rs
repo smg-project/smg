@@ -505,7 +505,7 @@ async fn record_departure(
             conversation_storage,
             conversation_item_storage,
             response_storage,
-            &final_response,
+            Cow::Owned(final_response),
             original_request,
             tenant,
             request_context,
@@ -513,7 +513,7 @@ async fn record_departure(
         .await
         {
             debug!(
-                response_id = %final_response.id,
+                response_id = %event_emitter.response_id,
                 error = %e.message,
                 "The record of a stream its client left could not be written"
             );
@@ -548,7 +548,7 @@ async fn process_and_transform_sse_stream(
     let model = original_request.model.clone();
     let created_at = chrono::Utc::now().timestamp() as u64;
     let mut event_emitter = ResponseStreamEventEmitter::new(response_id, model, created_at);
-    event_emitter.set_original_request(ResponsesRequest::clone(&original_request));
+    event_emitter.set_original_request(Arc::clone(&original_request));
     event_emitter.set_effective_tools(effective_tools);
 
     // Emit initial response.created and response.in_progress events (a
@@ -674,7 +674,7 @@ async fn process_and_transform_sse_stream(
         conversation_storage,
         conversation_item_storage,
         response_storage,
-        &final_response,
+        Cow::Owned(final_response),
         &original_request,
         tenant.as_deref(),
         request_context,
@@ -695,7 +695,7 @@ async fn process_and_transform_sse_stream(
             .emit_terminal(usage_json, terminal_error.as_ref(), &tx)
             .await?;
         if let Err(e) = persist.await {
-            debug!(response_id = %final_response.id, error = %e.message, "Response not stored");
+            debug!(response_id = %event_emitter.response_id, error = %e.message, "Response not stored");
         }
     }
 
@@ -990,7 +990,7 @@ impl Turns {
 async fn execute_tool_loop_streaming_internal(
     ctx: &ResponsesContext,
     mut current_request: ResponsesRequest,
-    original_request: &ResponsesRequest,
+    original_request: &Arc<ResponsesRequest>,
     params: ResponsesCallContext,
     mcp_servers: Vec<McpServerBinding>,
     tx: SseSender,
@@ -1024,7 +1024,7 @@ async fn execute_tool_loop_streaming_internal(
         .as_secs();
     let mut emitter =
         ResponseStreamEventEmitter::new(response_id, current_request.model.clone(), created_at);
-    emitter.set_original_request(original_request.clone());
+    emitter.set_original_request(Arc::clone(original_request));
     emitter.set_effective_tools(current_request.tools.clone());
 
     // Emit initial response.created and response.in_progress events (a
@@ -1110,8 +1110,9 @@ async fn execute_tool_loop_streaming_internal(
         // it ends, a refused or failed start closes it with its debit kept.
         let startup_pending = startup.is_some();
         let reservation = Arc::new(RateLimitCell::new());
+        let chat_request = Arc::new(chat_request);
         let generation = ctx.pipeline.execute_chat(
-            Arc::new(chat_request),
+            Arc::clone(&chat_request),
             params.headers.clone(),
             params.model_id.clone(),
             ctx.components.clone(),
@@ -1162,6 +1163,7 @@ async fn execute_tool_loop_streaming_internal(
                 }
                 Err(error) => break Turns::Failed(error),
             };
+        folded.take_back(chat_request);
         state.record_usage(accumulated_response.usage.as_ref());
         // Truncated or failed generation cannot request MCP execution.
         if accumulated_response
@@ -1299,7 +1301,7 @@ async fn execute_tool_loop_streaming_internal(
         ctx.conversation_storage.clone(),
         ctx.conversation_item_storage.clone(),
         ctx.response_storage.clone(),
-        &final_response,
+        Cow::Owned(final_response),
         original_request,
         tenant.as_deref(),
         ctx.request_context.clone(),
@@ -1317,7 +1319,7 @@ async fn execute_tool_loop_streaming_internal(
             .emit_terminal(terminal_usage, terminal_error.as_ref(), &tx)
             .await?;
         if let Err(e) = persist.await {
-            debug!(response_id = %final_response.id, error = %e.message, "Response not stored");
+            debug!(response_id = %emitter.response_id, error = %e.message, "Response not stored");
         }
     }
     Ok(())

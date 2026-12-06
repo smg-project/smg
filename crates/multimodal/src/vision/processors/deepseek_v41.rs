@@ -27,6 +27,7 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
+        scratch,
         transforms::{
             buffer_over_decoder_limit, pad_to_size_pil_rgb, resize_bicubic_pil_rgb, rgb_bytes,
             TransformError, TENSOR_PIXEL_BYTES,
@@ -534,11 +535,10 @@ impl VisionPreProcessor for DeepseekV41Processor {
         let total_patches: usize = plans.iter().map(|plan| plan.n_vit_h * plan.n_vit_w).sum();
         let p = self.patch_size;
         // Every image's patches land in the one buffer the engine reads, in
-        // order; no per-image copy.
-        let mut encoder_input = Vec::new();
-        encoder_input
-            .try_reserve_exact(output_len(&[total_patches, 3, p, p])?)
-            .map_err(refused)?;
+        // order; no per-image copy. The buffer comes from the thread's float
+        // pool, where the tensor a sent request wrote out went back.
+        let mut encoder_input =
+            scratch::try_take_f32_cap(output_len(&[total_patches, 3, p, p])?).map_err(refused)?;
         let table = value_table();
         for (image, plan) in images.iter().zip(&plans) {
             let transformed = self.transform(image, plan)?;
