@@ -111,8 +111,8 @@ pub fn hash_video_with_sampling(
 
 /// [`hash_video_with_sampling`] for the frames a clip decodes to under `cfg`:
 /// a rate stated for the engine's loader ([`VideoFetchConfig::loader_fps`])
-/// moves the picks of [`FrameSampling::UpTo`], so its 8 bytes join the digest
-/// there. With none stated, and under every other placement, the digest is
+/// moves the picks of [`FrameSampling::UpTo`] and
+/// [`FrameSampling::UpToThenSegments`], so its 8 bytes join the digest there. With none stated, and under every other placement, the digest is
 /// the one [`hash_video_with_sampling`] gives.
 pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -> String {
     const DEFAULT_SAMPLE_FPS: f64 = 2.0;
@@ -184,6 +184,20 @@ pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -
             hasher.update(&[7]);
             hasher.update(&(temporal_patch_size as u64).to_le_bytes());
             hasher.update(&(max_frames as u64).to_le_bytes());
+        }
+        FrameSampling::UpToThenSegments {
+            max_frames,
+            segment_min_frames,
+            segment_max_frames,
+        } => {
+            hasher.update(&[8]);
+            hasher.update(&(max_frames as u64).to_le_bytes());
+            hasher.update(&(segment_min_frames as u64).to_le_bytes());
+            hasher.update(&(segment_max_frames as u64).to_le_bytes());
+            // A request's rate is this placement's loader rate.
+            if let Some(rate) = loader_fps {
+                hasher.update(&rate.to_le_bytes());
+            }
         }
     }
     hasher.finalize().to_hex().to_string()
@@ -280,6 +294,14 @@ mod video_sampling_hash_tests {
         );
         assert_ne!(under(budget, Some(2.0)), under(budget, None));
         assert_ne!(under(budget, Some(2.0)), under(budget, Some(1.0)));
+        // The request's rate is the loader's under the segment sampler too.
+        let segments = FrameSampling::UpToThenSegments {
+            max_frames: 32,
+            segment_min_frames: 4,
+            segment_max_frames: 100,
+        };
+        assert_ne!(under(segments, Some(1.0)), under(segments, None));
+        assert_ne!(under(segments, None), under(budget, None));
         assert_eq!(
             under(FrameSampling::Interval, Some(1.0)),
             under(FrameSampling::Interval, None)
