@@ -63,6 +63,10 @@ bindings:
 
 The line adds two values for each worker: its queued requests, `load.queued`, and the requests sent to it since its last load report that have not ended, `sent.requests`.
 `view.max_report_age_ms` is the longest age at which a load report still counts.
+Set it above the time between two reports, or each report goes stale before the next comes.
+A gateway that runs alone polls each worker's load every 10 seconds by default: `--load-monitor-interval` sets that in seconds, and `--load-monitor-interval-ms` in milliseconds.
+Under a controller the controller polls, every 10 seconds by default, and its own `--load-monitor-interval` sets that.
+
 A client marks a request as batch work with the header `x-smg-priority: bulk`, which puts it in band -100.
 
 With two workers, the line's limit is 8: a capacity of 4 for each worker.
@@ -76,6 +80,11 @@ The use counts whole requests, so the line clears when later reports or the ends
 
 An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`, and leave `--priority-scheduler-enabled` off.
 [Run Grand Central inside the gateway](run-in-the-gateway.md) has the flags, and [Try it in five minutes](try-it.md) shows a start over two mock workers.
+
+The spec takes the place of the gateway's routing flags, and the start refuses each of them beside it.
+To keep the routing that you run now, start from the spec that your flags mean: `--print-policy-spec` prints it.
+Add the `admissions` block to that file, and name the admission on each binding whose requests may wait.
+A line that reads a `load.` name needs `view.max_report_age_ms` there too.
 
 ## Keep each worker under its size
 
@@ -206,6 +215,7 @@ Some rules of a line:
 
 - Where an admission has lines, at least one reads `sent.requests`, `sent.tokens` or `sent.uncached_tokens`.
   Such a line counts a request from the moment it is sent, ahead of the next report.
+- An SMG gateway is a host that tells a request's end: it does so for each request of a binding whose admission has lines and is on.
 - A line that reads a `load.` name needs `view.max_report_age_ms`, the longest age of a report that still counts.
   A report no older than that is *fresh*.
   A line that reads a signal needs that signal's `max_age_ms`.
@@ -280,6 +290,12 @@ Both lines must have room for a request, or it is held.
 4. Change `capacity` or `headroom` until `would-hold` counts the requests that you mean to hold.
 5. Then write `mode: enforce`.
 
+The hold begins where a line's use reaches its limit.
+So the limit to look for is the use at which your interactive requests begin to wait, and you find it on live traffic.
+A line's ratio shows its use over its limit at any hour, and `would-hold` is counted by admission and band.
+A gateway that runs alone reads its spec once, at its start, so each change needs a restart.
+Under a controller, the controller pushes a changed spec, and no gateway restarts.
+
 Three things skew the `log-only` counts:
 
 - At a `share` of 1, the default, requests that arrive together are checked against the same room, so `would-hold` reads low under a burst.
@@ -287,6 +303,10 @@ Three things skew the `log-only` counts:
 - No request waits under `log-only`, so a request that fits counts as `passed`.
   Under `enforce` it would wait behind a request already held for its model.
 - Work that `enforce` would have held stays on the workers, and keeps the lines crossed for longer.
+
+To go back from `enforce`, write `mode: log-only` again, or `enabled: false`.
+A gateway that runs alone needs a restart for that too, and it refuses the requests it still holds at its shutdown.
+Under a controller the push ends the hold at once, and each held request's turn comes.
 
 ## What the client sees
 
@@ -320,11 +340,13 @@ Under `enforce` they work with a hold like this:
 | The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | It stays, after the hold: a request whose turn has come waits for a prefill slot like any other. |
 
 A gateway alone refuses a spec whose `enforce` admissions' `queue_size` values add up to `--max-concurrent-requests` or more, where that bound is on.
+That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.
 Under a controller `queue_size` counts for all the gateways, so no gateway refuses a spec by it.
 Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
 It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 second.
 
-Write a prefill line that is crossed before that limit of prefill requests is reached, so a held request does not wait twice.
+A request whose turn has come can wait a second time, for a prefill slot under `--prefill-max-inflight-requests-per-worker`.
+That limit is off unless its flag is above zero, and it counts the requests in flight on each prefill worker.
 
 ## Several gateways
 
@@ -381,6 +403,7 @@ The gateway also writes a log entry where a line crosses or clears, and a warnin
 | Requests end sooner than reports come. | A line counts a send past its request's end where the host tells no end or the profile sets `sent_ttl_ms`, and reads high; read loads more often with `--load-monitor-interval`. |
 | One worker fills while others have room. | A line counts the pool, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |
 | Higher bands keep arriving, and the lowest never gets its turn. | `queue_timeout_ms` bounds the wait; the counts by band show it. |
+| The hold fills. | A new request that would wait is refused: 429 `policy_hold_full`, counted as `full`. Alert on `full` rising, or on `smg_policy_admission_held` near `queue_size`: the controller's series, where there is one. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep `queue_timeout_ms` under that proxy's idle time. |
 | One request is larger than a line's whole limit. | By an exception, the line has room for it while its use is at most `reopen` times the limit. Until then it waits, with the requests behind it. |
 | Work that nobody marked floods the workers. | The default range does not hold band 0; widen `priority`, or mark the batch work `bulk`. |
