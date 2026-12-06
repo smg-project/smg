@@ -306,7 +306,7 @@ struct Pin {
     decode_large: Frames,
     copy: (usize, usize),
     preprocess_calls: Calls,
-    preprocess_large: usize,
+    preprocess_large: Large,
     serialize_calls: usize,
 }
 
@@ -353,6 +353,24 @@ impl Calls {
             "avx2" => self.avx2,
             "avx512" => self.avx512,
             _ => self.scalar,
+        }
+    }
+}
+
+/// A large-buffer count of the preprocess per architecture: on x86-64 the banded passes take
+/// a resized photo's bytes from the pool, which serves them in the steady state; the torch
+/// module's rows elsewhere allocate their own.
+struct Large {
+    x86_64: usize,
+    other: usize,
+}
+
+impl Large {
+    fn here(&self) -> usize {
+        if cfg!(target_arch = "x86_64") {
+            self.x86_64
+        } else {
+            self.other
         }
     }
 }
@@ -404,11 +422,14 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 23,
             neon: 22,
-            portable: 22,
-            avx2: 22,
-            avx512: 22,
+            portable: 21,
+            avx2: 21,
+            avx512: 21,
         },
-        preprocess_large: 2,
+        preprocess_large: Large {
+            x86_64: 1,
+            other: 2,
+        },
         serialize_calls: 0,
     },
     Pin {
@@ -425,7 +446,10 @@ const PINS: &[Pin] = &[
             avx2: 30,
             avx512: 29,
         },
-        preprocess_large: 0,
+        preprocess_large: Large {
+            x86_64: 0,
+            other: 0,
+        },
         serialize_calls: 0,
     },
     Pin {
@@ -438,11 +462,14 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 26,
-            avx2: 30,
-            avx512: 29,
+            portable: 24,
+            avx2: 28,
+            avx512: 27,
         },
-        preprocess_large: 2,
+        preprocess_large: Large {
+            x86_64: 0,
+            other: 2,
+        },
         serialize_calls: 0,
     },
     Pin {
@@ -459,7 +486,10 @@ const PINS: &[Pin] = &[
             avx2: 30,
             avx512: 29,
         },
-        preprocess_large: 0,
+        preprocess_large: Large {
+            x86_64: 0,
+            other: 0,
+        },
         serialize_calls: 0,
     },
     Pin {
@@ -472,11 +502,14 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 22,
             neon: 21,
-            portable: 21,
-            avx2: 21,
-            avx512: 21,
+            portable: 20,
+            avx2: 20,
+            avx512: 20,
         },
-        preprocess_large: 1,
+        preprocess_large: Large {
+            x86_64: 0,
+            other: 1,
+        },
         serialize_calls: 0,
     },
     Pin {
@@ -493,7 +526,10 @@ const PINS: &[Pin] = &[
             avx2: 15,
             avx512: 15,
         },
-        preprocess_large: 0,
+        preprocess_large: Large {
+            x86_64: 0,
+            other: 0,
+        },
         serialize_calls: 0,
     },
 ];
@@ -554,7 +590,7 @@ fn every_stage_allocates_what_it_allocates_today() {
             (
                 "preprocess large buffers",
                 measured.preprocess.large,
-                pin.preprocess_large,
+                pin.preprocess_large.here(),
             ),
             (
                 "serialize calls",
