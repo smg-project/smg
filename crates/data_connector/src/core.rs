@@ -872,7 +872,8 @@ pub trait ResponseStorage: Send + Sync {
     /// (`in_progress`, `cancelled`, `failed`, the terminal
     /// object) is one conditional write, so a record closed on one gateway
     /// is never rewritten by another whatever the timing. An open record of
-    /// another tenant is refused as [`Self::store_response`] refuses it.
+    /// another tenant is refused with [`ResponseStorageError::StorageError`]
+    /// and that record stays.
     ///
     /// The default reads then writes, two round trips with a window between
     /// them; every backend of this crate overrides it with one atomic
