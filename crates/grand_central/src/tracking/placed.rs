@@ -187,8 +187,9 @@ impl PlacedPair {
         let runtime = prefill.metadata().spec.runtime_type;
         // Each side goes into its box out of the pair as the engine hands
         // it. Bound by itself first, or asked through `?`, a side is
-        // copied whole once more on the way.
-        let sides = placement.kept().sides();
+        // copied whole once more on the way. The placement names a decode
+        // worker here, so its sides are asked where a pair's are made.
+        let sides = placement.kept().pair_sides();
         let prefill_side = Box::new(sides.0);
         #[expect(
             clippy::question_mark,
