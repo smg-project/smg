@@ -628,16 +628,14 @@ fn a_side_s_lease_names_the_worker_its_record_books() {
     };
     assert_eq!(told(&both, Side::Prefill), Some(p));
     assert_eq!(told(&both, Side::Decode), Some(d));
-    // A pair's end is lent once a side, the prefill's first: the lease
+    // A release of both sides is lent once, as it is said: the lease
     // names the prefill, and the target's pair the decode.
     let mut ended = Vec::new();
     both.with_held_pair(whole, |held, said| {
         let decode = held.target.pair.map(|pair| pair.decode_id);
         ended.push((said, held.lease.booked, decode));
     });
-    let of = |side| Said::Released(Some(side), ReleaseReason::ClientGone);
-    let sides = [Side::Prefill, Side::Decode].map(|side| (of(side), p, Some(d)));
-    assert_eq!(ended, sides);
+    assert_eq!(ended, [(whole, p, Some(d))]);
 }
 
 #[test]

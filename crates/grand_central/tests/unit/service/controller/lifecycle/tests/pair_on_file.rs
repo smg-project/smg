@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{Decision, DecodePlacing, Pair, Pick, Target, Targets, Trace},
+        decision::{Decision, DecodePlacing, Pair, Pick, Target, Targets, Trace, MAX_TARGETS},
         decision_engine::{HeldDecision, HeldDecode},
         lease_events,
         sticky_sessions::{Claim, DecodeVerdict, SessionVerdict},
@@ -47,8 +47,18 @@ const D1: WorkerId = WorkerId(9);
 const DECODE_KEY: Session = Session::from_raw(43);
 /// The prompt size every decode side here states.
 const DECODE_TOKENS: u32 = 60;
-/// The reason of every release here, a frame's and a guard's.
+/// The reason of the releases here, a frame's and a guard's: all but the
+/// ones a case draws from `REASONS`.
 const GONE: ReleaseReason = ReleaseReason::ClientGone;
+/// Every reason a release states.
+const REASONS: [ReleaseReason; 6] = [
+    ReleaseReason::Abandoned,
+    ReleaseReason::LateDecision,
+    ReleaseReason::ClientGone,
+    ReleaseReason::CommitFailed,
+    ReleaseReason::Expired,
+    ReleaseReason::WorkerRemoved,
+];
 
 /// The pick of every pair here as its decision made it: the prefill with
 /// the first decode, then with the second, each at a position of its
@@ -690,9 +700,20 @@ fn a_chosen_decodes_dispatch_is_its_issue_under_the_pick_on_file() {
 /// the word: the prefill side's lease, the index and the target the word
 /// is about in a pair's form, the decode side as the file keeps it, and a
 /// pick. A word of the prefill side is lent a pick of no target where no
-/// decode stands chosen, as none does here, and a word
-/// of the decode side the pick's first target alone: the decode the side's
-/// lease books, with the side's verdict. A single's lease lends nothing
+/// decode stands chosen. A word of a decode side that was issued is lent
+/// the pick's first target alone. Where the side stands on the worker it
+/// was issued on, that is the decode its lease books, with the side's
+/// verdict. A side that states a claim keeps it on the claimed worker:
+/// behind a dispatch on another worker its completion is lent the claimed
+/// worker with the claim, and its release the worker the side went to
+/// with none. A side that states no claim is lent the worker it stands on
+/// with its verdict. A release that names no side is lent once where both
+/// sides live: as it is said, with that first target and under the
+/// prefill's index. So it is as issued, behind either side's dispatch or
+/// both, under each index a prefill's lease can name, for every reason
+/// and for a side that states no claim. Where one side ended it is the
+/// other side's word, and where the decode stands chosen it is the
+/// prefill's word with the first target. A single's lease lends nothing
 /// here.
 #[test]
 fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
@@ -703,14 +724,15 @@ fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
     };
     let lent = |found: Sides, said: Said| {
         let mut calls: Vec<Lent> = Vec::new();
+        let chosen = found.decode.is_some_and(|side| side.state.is_chosen());
         found.with_held_pair(said, |held, said| {
-            assert_eq!(*held.lease, prefill(1));
+            assert_eq!(*held.lease, prefill(found.record.lease.id.0));
             let own = HeldDecode {
                 session: DECODE_KEY,
                 tokens: DECODE_TOKENS,
                 chars: found.record.lease.chars,
                 bytes: found.record.lease.bytes,
-                chosen: false,
+                chosen,
             };
             assert_eq!(held.decode, own);
             let pick = held.decision.pick().expect("a pick");
@@ -744,13 +766,31 @@ fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
         let past = Said::Dispatched(dispatch(side, 3), bed.now);
         assert!(lent(issued, past).is_empty());
     }
+    // A release that names no side is lent once, as it is said: under the
+    // prefill's index, with the first target under the side's claim.
+    let whole = Said::Released(None, GONE);
     assert_eq!(
-        lent(issued, Said::Released(None, GONE)),
-        [
-            (of(Side::Prefill), 0, paired(D0, 0), None),
-            (of(Side::Decode), 0, paired(D0, 0), claimed(D0)),
-        ]
+        lent(issued, whole),
+        [(whole, 0, paired(D0, 0), claimed(D0))]
     );
+    // So it is for every reason a release states.
+    for reason in REASONS {
+        let whole = Said::Released(None, reason);
+        assert_eq!(
+            lent(issued, whole),
+            [(whole, 0, paired(D0, 0), claimed(D0))]
+        );
+    }
+    // The index is the prefill's, whichever of a decision's targets its
+    // lease names.
+    let last = u8::try_from(MAX_TARGETS - 1).expect("a decision's targets are few");
+    for index in 1..=last {
+        let mut other = issued;
+        other.record.lease.target_index = index;
+        let mut calls = Vec::new();
+        other.with_held_pair(whole, |held, said| calls.push((said, held.index)));
+        assert_eq!(calls, [(whole, index)]);
+    }
 
     // Behind the decode's dispatch on the second target: its completion
     // is lent the claim's worker as the first, and its release the worker
@@ -767,6 +807,37 @@ fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
         lent(moved, of(Side::Decode)),
         [(of(Side::Decode), 1, paired(D1, 2), unclaimed)]
     );
+    // The whole release names the worker the side went to as well, under no
+    // claim, and still under the prefill's index.
+    assert_eq!(lent(moved, whole), [(whole, 0, paired(D1, 2), unclaimed)]);
+    // A side that states no claim is lent the worker it stands on with its
+    // verdict: as issued, and behind its dispatch on another worker at
+    // each of its ends.
+    for verdict in [
+        SessionVerdict::None,
+        SessionVerdict::Pinned,
+        SessionVerdict::Respill,
+    ] {
+        let stating = |found: Sides| Sides {
+            decode: found.decode.map(|side| DecodeSide {
+                session_verdict: verdict,
+                ..side
+            }),
+            ..found
+        };
+        let (first, went) = (Some((D0, verdict)), Some((D1, verdict)));
+        assert_eq!(
+            lent(stating(issued), whole),
+            [(whole, 0, paired(D0, 0), first)]
+        );
+        assert_eq!(
+            lent(stating(moved), whole),
+            [(whole, 0, paired(D1, 2), went)]
+        );
+        for end in [done(Side::Decode), of(Side::Decode)] {
+            assert_eq!(lent(stating(moved), end), [(end, 1, paired(D1, 2), went)]);
+        }
+    }
     assert_eq!(
         lent(moved, done(Side::Prefill)),
         [(done(Side::Prefill), 0, paired(D1, 2), None)]
@@ -780,8 +851,28 @@ fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
         assert!(lent(half, none).is_empty());
     }
     assert_eq!(
-        lent(half, Said::Released(None, GONE)),
+        lent(half, whole),
         [(of(Side::Prefill), 0, paired(D1, 2), None)]
+    );
+    // A decode still chosen leaves with its prefill: the release is the
+    // prefill's word, with the first target.
+    bed.file_pair(2, LeaseState::Chosen);
+    assert_eq!(
+        lent(sides(2), whole),
+        [(of(Side::Prefill), 0, paired(D0, 0), claimed(D0))]
+    );
+    // Behind the prefill's dispatch both sides still live: one call.
+    bed.file_pair(3, LeaseState::ISSUED);
+    bed.frame(3, Said::Dispatched(dispatch(Side::Prefill, 0), bed.now));
+    assert_eq!(
+        lent(sides(3), whole),
+        [(whole, 0, paired(D0, 0), claimed(D0))]
+    );
+    // Behind the decode's dispatch too, with both sides sent: one call.
+    bed.frame(3, Said::Dispatched(dispatch(Side::Decode, 0), bed.now));
+    assert_eq!(
+        lent(sides(3), whole),
+        [(whole, 0, paired(D0, 0), claimed(D0))]
     );
 
     // A frame states a count and no text's length, so a controller files a
