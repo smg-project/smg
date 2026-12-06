@@ -401,6 +401,7 @@ The gateway also writes a log entry where a line crosses or clears, and a warnin
 | What | What happens, and what to do |
 |---|---|
 | The load reports stop. | A line that reads a `load.` name has no room: under `enforce` each request of a band that may wait waits. Alert on `smg_policy_admission_line_workers` at 0 with `smg_policy_admission_line_use_ratio` at 1. |
+| A gateway under a controller shows a line with no worker. | It hears no load report, so its own page can read `smg_policy_admission_line_workers` 0 and `smg_policy_admission_line_use_ratio` 1, with one warning in its log. Alert on the controller's series. |
 | Requests end sooner than reports come. | A line counts a send past its request's end where the host tells no end or the profile sets `sent_ttl_ms`, and reads high; read loads more often with `--load-monitor-interval`. |
 | A worker's load figures lag behind its work. | A report then misses the newest sends, and the line reads low until one states them. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag, where a stage reads the tally. |
 | `sent_report_delay_ms` is longer than that lag. | The line counts a send beside the report that states it, and reads high by each such send until a report sampled past the delay: requests that fit wait. |
