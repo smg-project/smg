@@ -10,10 +10,6 @@ on:
         description: 'amd64-only fast build (skips the QEMU-emulated arm64 half and the floating :nightly tag)'
         type: boolean
         default: false
-      runner:
-        description: 'Runner label to build on (default self-hosted cpu-e5; any self-hosted label or a GitHub-hosted size works, x86_64 assumed)'
-        type: string
-        default: 'cpu-e5'
 
 concurrency:
   # Express builds run in their own lane so a fast one-off never cancels
@@ -33,12 +29,15 @@ jobs:
   build-and-push:
     name: Build nightly Docker image
     if: github.repository == 'smg-project/smg'
-    runs-on: ${{ inputs.runner || vars.SMG_RUNNER_DOCKER || 'cpu-e5' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v7
+
+      - name: Free disk space for Docker layers
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
 
       - name: Set up QEMU
         if: env.EXPRESS != 'true'

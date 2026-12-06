@@ -62,7 +62,7 @@ on:
 jobs:
   build-and-push:
     if: github.repository == 'smg-project/smg'
-    runs-on: ${{ vars.SMG_RUNNER_DOCKER || 'cpu-e5' }}
+    runs-on: ubuntu-latest
     steps:
       - name: Print inputs to summary
         env:
@@ -94,6 +94,9 @@ jobs:
 
       - name: Checkout SMG
         uses: actions/checkout@v7
+
+      - name: Free disk space for Docker layers
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
 
       - name: Validate inputs
         env:
