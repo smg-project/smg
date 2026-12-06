@@ -2162,12 +2162,19 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Stamped {
 /// again. The gateway opens its watch again at once behind that word,
 /// whatever wait its failed dials left.
 ///
-/// The case reads the two instants in the controller's own lines: the word
+/// The case reads the two instants in the new run's own lines: the word
 /// that its list is proven, and the next watch it opens. The keeper's wait
-/// stands at its cap of five seconds by then: the dials that found nobody
-/// behind the gateway's address doubled it, and the case lets the new run
-/// in once the keeper says a wait of four seconds. A gateway that slept
-/// its wait behind the word would open the watch five seconds later.
+/// stands at its cap of five seconds by then. The keeper dials a controller
+/// that is away each second for its first thirty seconds, and its wait
+/// doubles behind them: the case lets the new run in once the keeper says
+/// a wait of four seconds, and the dial behind that wait leaves the cap. A
+/// gateway that slept its wait behind the word would open the watch five
+/// seconds later.
+///
+/// The new run is told its worker once the gateway's session stands. Its
+/// list holds no row until then, so it is unproven however long the run has
+/// led, and it holds the gateway's watch. Its word comes the settle time
+/// behind that row.
 ///
 /// The case holds how soon the watch opens behind the word, and then one
 /// request that the new run's answer places. It shows no dropped answer.
@@ -2214,7 +2221,8 @@ async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() 
         let led = link(&app).term_floor();
 
         // The first run stops, and nobody stands behind the gateway's
-        // address: each dial of the keeper fails, and its wait doubles.
+        // address: each dial of the keeper fails. It dials each second for
+        // its first thirty seconds, and its wait doubles behind them.
         stop.send(()).expect("the first run still serves");
         until("the session's end", || !link(&app).stands()).await;
 
@@ -2233,19 +2241,29 @@ async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() 
         let under_it = async {
             let leads = tokio::time::timeout(WITHIN, readiness.wait_for(State::Leader)).await;
             assert_eq!(leads, Ok(Some(State::Leader)), "it takes the lease");
-            tell(&store, &holder, &url, Role::Single, MODEL);
             // It stands behind the gateway's address once the keeper waits
             // four seconds for its next dial. That dial reaches it, and
-            // leaves the keeper's wait at its cap.
+            // leaves the keeper's wait at its cap. The wait of four seconds
+            // comes behind the keeper's thirty seconds of a dial each second
+            // and one wait of two, so it has that room beside a step's own.
             let waits = || lines.at("delay=4s", began).is_some();
-            until("the keeper's wait of four seconds", waits).await;
+            let four = tokio::time::timeout(Duration::from_secs(32) + WITHIN, async {
+                while !waits() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            four.await
+                .expect("the keeper's wait of four seconds, behind its dials each second");
             behind.send_replace(address);
             until("the session with the new run", || link(&app).stands()).await;
             assert!(link(&app).term_floor() > led, "a take above term {led}");
 
-            // The new run holds the gateway's watch until its list is
-            // proven, and then says the word.
-            let word = || lines.at("a held watch is told to start again", began);
+            // The new run holds the gateway's watch, for its list has no
+            // row. It is told its worker now, and says the word once that
+            // row has stood for the settle time.
+            let stood = Instant::now();
+            tell(&store, &holder, &url, Role::Single, MODEL);
+            let word = || lines.at("a held watch is told to start again", stood);
             let said = || word().is_some();
             until("the new run's word that its list is proven", said).await;
             let told = word().expect("the word's line");
