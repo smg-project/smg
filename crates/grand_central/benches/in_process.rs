@@ -67,7 +67,10 @@
 //! enforced-turn` time a ticket under such an admission, whose one load
 //! limit a single request fills: a request that takes a ticket and gives it
 //! up, and a ticket's turn taken up. One caller asks the one call (`--entry
-//! place`) of a single request's cell. `--admission shared` names one under
+//! place`) of a single request's cell. `--bands 1` has the admission of
+//! such a run list an entry of `bands` for the requests' band, with a cap
+//! and a longest wait of its own: each ticket then reads its entry's words
+//! and is counted under its entry. `--admission shared` names one under
 //! `count-only` at a `share` under 1 that holds their band: each request
 //! books its part as under `enforced`. `--admission shared-unheld` names
 //! that one where it holds no band of theirs. `--admission elsewhere` names
@@ -1903,6 +1906,10 @@ struct Run {
     elsewhere: bool,
     /// Whether that other model's admission keeps a load limit of its encoders.
     elsewhere_encoders: bool,
+    /// Whether the admission of a run that times a ticket lists an entry
+    /// of `bands` for the band of the cell's requests: the bench's
+    /// `admitted` file reads it.
+    bands: bool,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -1995,6 +2002,7 @@ fn run() -> Run {
         shared: false,
         elsewhere: false,
         elsewhere_encoders: false,
+        bands: false,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -2050,6 +2058,7 @@ fn run() -> Run {
                     other => panic!("no admission {other}"),
                 };
             }
+            "--bands" => run.bands = number() != 0,
             "--callers" => run.callers = number() as usize,
             "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),

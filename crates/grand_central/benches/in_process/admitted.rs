@@ -57,6 +57,13 @@
 //! with it ([`turn`]). Such a turn is a pass, two issues, a give-up and a
 //! turn taken up.
 //!
+//! `--bands 1`: the admission of a run that times a ticket lists one entry
+//! of `bands`, for band 0 alone, with a cap of 4 tickets and a longest
+//! wait of half a second: each ticket of the run reads its entry's two
+//! words and is counted under its entry. No run reaches the cap. The count
+//! beside the same run without the switch is what a band's own words cost
+//! a ticket.
+//!
 //! `--line tokens|uncached`: each load limit of the run's admission reads
 //! another term of its side's sends than their number. Under `tokens` it
 //! reads the sends' prompt tokens, each send whole. Under `uncached` it
@@ -158,7 +165,8 @@ pub(super) fn ticketed(value: &str) -> Ticketed {
 /// cell, by one caller at the one call: the load limit holds one request, so a
 /// second caller's turn would find it full. And one that names its
 /// admission at another model's binding anywhere but in an encode
-/// request's cell.
+/// request's cell, and one that lists an entry of `bands` where it times
+/// no ticket.
 pub(super) fn fits(run: &Run) {
     let by_its_file = ["pair_", "encode_"]
         .iter()
@@ -175,6 +183,10 @@ pub(super) fn fits(run: &Run) {
     assert!(
         run.line == Term::Requests || run.ticketed == Ticketed::No,
         "--line: a run that times a ticket keeps its load limit of requests"
+    );
+    assert!(
+        !run.bands || run.ticketed != Ticketed::No,
+        "--bands: a run that times a ticket"
     );
     assert!(
         run.line != Term::Uncached || !by_its_file,
@@ -362,6 +374,12 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         if held {
             written.push(r#""priority":{"max":0}"#.to_owned());
         }
+        // An entry for the band of the run's requests, inside the cap and
+        // under the wait that the admission states below.
+        if run.bands {
+            let entry = r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500}"#;
+            written.push(format!(r#""bands":[{entry}]"#));
+        }
         written.push(format!(
             r#""load_limits":[{}],"queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{{"min":1,"max":2}}"#,
             load_limits.join(",")
@@ -538,6 +556,7 @@ pub(super) fn word(run: &Run) -> String {
         Some(false) => " admission=unheld",
         None => "",
     };
+    let bands = if run.bands { " bands=1" } else { "" };
     let load_limit = match (run.admission, run.line) {
         (Some(_), Term::Tokens) => " load limit=tokens",
         (Some(_), Term::Uncached) => " load limit=uncached",
@@ -567,5 +586,5 @@ pub(super) fn word(run: &Run) -> String {
         Some(_) if run.limit_elsewhere => " limit_elsewhere=1",
         _ => "",
     };
-    format!("{admission}{load_limit}{limit}{mode}{tokens}{kinds}{at}")
+    format!("{admission}{bands}{load_limit}{limit}{mode}{tokens}{kinds}{at}")
 }

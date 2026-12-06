@@ -41,7 +41,9 @@
 //! can mend the cause: one that states a ticket its controller issued,
 //! and a first ask of a band the host's own document holds. That ticket
 //! of the host's own keeps the first ask while it is out. Its frame states
-//! the admission's longest wait, and the request's next ask sends no frame:
+//! the longest wait of the request's band, which is the admission's but
+//! for a band that an entry of its `bands` names, and the request's next
+//! ask sends no frame:
 //! it waits for the first frame's answer. Where no ask is out, the next
 //! ask sends a new frame. A
 //! controller's shed and its queue are the request's answer, but for an
@@ -310,7 +312,7 @@ impl InProcess {
     /// One ask is kept behind `wait`: the first ask of a request whose
     /// band the host's own document holds under `enforce`. With no
     /// answer its host places no such request, so its frame states the
-    /// longest wait of the band's admission, where that is longer than
+    /// band's longest wait under its admission, where that is longer than
     /// `wait`. The call still waits `wait` at most. With no answer by
     /// then the ask stays out, and the request's ticket of the host's own
     /// keeps it ([`Asked::place`]). The request's next ask states that
@@ -529,11 +531,12 @@ impl InProcess {
 
 /// The road of a held band's first ask, apart from its call's future
 /// ([`Ask::Apart`]). `None` for a request this host's own document does
-/// not hold so, and where the band's admission holds a request no longer
-/// than `wait`: such a request asks by its frame, as every other.
+/// not hold so, and where the band's admission holds a request of the
+/// band no longer than `wait`: such a request asks by its frame, as every
+/// other.
 ///
-/// The frame is made as any first ask's, and states the longest wait of
-/// the band's admission. A frame that cannot leave is the call's own
+/// The frame is made as any first ask's, and states the band's longest
+/// wait under its admission. A frame that cannot leave is the call's own
 /// refusal, as on the other road. The road waits `wait` for the answer.
 /// With none by then it answers the cause, and beside it the ask's end,
 /// kept ([`KeptAsk`]).
@@ -1750,14 +1753,15 @@ impl<G: Generation> Asked<'_, G> {
     /// ([`Unplaced::Held`]), whatever the admission's load limits read. No
     /// controller tells that ticket's turn: the request asks again as
     /// one that kept its ticket, and no word of the ticket crosses the
-    /// wire. Its wait ends at the admission's longest wait, with the
+    /// wire. Its wait ends at its band's longest wait, with the
     /// admission's retry hint, or at the host's close
     /// ([`InProcess::turn`]). The ticket keeps the request's first ask
     /// where that ask is out still: its turn then comes at once, and the
     /// ask that states it waits for the first frame's answer, with no
     /// second frame ([`InProcess::place_asked`]). The admission's cap
     /// bounds those tickets in
-    /// one host, and a request over it is shed under the admission's
+    /// one host, and the cap of an entry of its `bands` those of the
+    /// entry's bands: a request over either is shed under the admission's
     /// name. The host's engine counts such a request and its ticket in
     /// the admission's series ([`InProcess::render_series`]), and its
     /// controller counts the request once a frame: again where a new

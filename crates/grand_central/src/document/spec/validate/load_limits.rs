@@ -32,11 +32,11 @@ use super::{
 };
 use crate::{
     document::spec::{
-        AdmissionLoadLimit, AdmissionMode, AdmissionRateLimit, BindingAdmission, BindingSpec,
-        PolicySpec, SpecError,
+        AdmissionBand, AdmissionLoadLimit, AdmissionMode, AdmissionRateLimit, BindingAdmission,
+        BindingSpec, PolicySpec, SpecError, MAX_ADMISSION_BANDS,
     },
     engine::framework::{
-        admission::{Admitted, Hold, LoadLimitRule},
+        admission::{Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
         limits::Limit,
     },
     load::signals::SignalColumn,
@@ -54,6 +54,10 @@ const ENCODE_LOAD_LIMIT_COUNTS_SENDS: &str =
 /// counts of sends on one side: an admission's load limit reads one count.
 const SECOND_TALLY: &str = "an admission that is on, whose bindings' profiles of one side state \
                             another `sent_ttl_ms` or `sent_report_delay_ms`";
+
+// The engine keeps as many entries as a document may list: a list that
+// the shape's check takes is held whole, and no entry of it is dropped.
+const _: () = assert!(BandEntries::MOST >= MAX_ADMISSION_BANDS);
 
 /// Whether `binding` names the admission `name`.
 fn names(binding: &BindingSpec, name: &str) -> bool {
@@ -209,12 +213,25 @@ pub(super) fn admitted_of(
             let retry = admission.retry_after_s.as_ref();
             let least = retry.and_then(|retry| retry.min).unwrap_or(1);
             let most = retry.and_then(|retry| retry.max).unwrap_or(least);
+            let queue_timeout_ms = admission.queue_timeout_ms.unwrap_or(0);
+            let queue_size = admission.queue_size.unwrap_or(0);
+            // An entry of `bands` reads the admission's word where it
+            // states none of its own.
+            let entry = |entry: &AdmissionBand| BandTerms {
+                bands: (
+                    entry.priority.min.unwrap_or(i32::MIN),
+                    entry.priority.max.unwrap_or(i32::MAX),
+                ),
+                queue_timeout_ms: entry.queue_timeout_ms.unwrap_or(queue_timeout_ms),
+                queue_size: entry.queue_size.unwrap_or(queue_size),
+            };
             let hold = Hold {
                 enforce,
                 share: if reads_share { admission.share } else { 1.0 },
-                queue_timeout_ms: admission.queue_timeout_ms.unwrap_or(0),
-                queue_size: admission.queue_size.unwrap_or(0),
+                queue_timeout_ms,
+                queue_size,
                 retry_after_s: (least, most.max(least)),
+                entries: BandEntries::of(admission.bands.iter().map(entry)),
             };
             admitted.admit(name, bands, rules, hold, places());
         }

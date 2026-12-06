@@ -71,7 +71,7 @@ use super::{document::InForce, unplaced::Turn, InProcess};
 use crate::tracking::lease::ReleaseReason;
 use crate::{
     engine::{
-        framework::admission::{booked::Left, LoadLimits, Part, TicketEnd, DECODES},
+        framework::admission::{booked::Left, BandEntries, LoadLimits, Part, TicketEnd, DECODES},
         view::Phase,
     },
     store::{membership, GatewayId},
@@ -103,6 +103,12 @@ pub(crate) trait Room {
     fn waits(&self, any: bool);
     /// The admission's longest wait, its cap and its retry range.
     fn terms(&self) -> Terms;
+    /// What the entries of the admission's `bands` say of their bands'
+    /// tickets: a band's own longest wait and its own cap. None where the
+    /// document lists no entry.
+    fn entries(&self) -> &BandEntries {
+        &BandEntries::NONE
+    }
     /// Counts one ticket of `band` that ended so, behind a wait of
     /// `waited`.
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration);
@@ -140,6 +146,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn terms(&self) -> Terms {
         (**self).terms()
+    }
+
+    fn entries(&self) -> &BandEntries {
+        (**self).entries()
     }
 
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
@@ -191,6 +201,10 @@ impl Room for LoadLimits {
             queue_size: hold.queue_size,
             retry_after: hold.retry_after_s,
         }
+    }
+
+    fn entries(&self) -> &BandEntries {
+        &self.hold().entries
     }
 
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
@@ -647,6 +661,55 @@ struct Held {
     orders: FxHashMap<Arc<str>, BTreeSet<(Reverse<i32>, u64)>>,
 }
 
+/// What the entries of an admission's `bands` say of the next ticket of
+/// one band ([`Held::of_entry`]).
+#[derive(Clone, Copy, Debug)]
+enum OfEntry {
+    /// No entry names the band: its ticket reads the admission's words.
+    Unnamed,
+    /// The band's entry has room: the ticket waits so many milliseconds
+    /// at the most, the entry's `queue_timeout_ms`.
+    Waits(u32),
+    /// The band's entry holds its `queue_size` of waiting tickets.
+    Full,
+}
+
+impl Held {
+    /// What `entries` say of the next ticket of `band`, where `held` is
+    /// the waiting tickets of their admission.
+    ///
+    /// An entry's cap bounds the tickets that wait in its own bands, over
+    /// every model. They are counted here, off the orders, and the file
+    /// keeps no count of them: an order stands the higher band first, so
+    /// an entry's bands are one run of it, and the count ends at the cap.
+    /// Where fewer tickets wait over every band, none is counted.
+    ///
+    /// So the entries of the document that decides count every ticket on
+    /// file by its band, whichever document filed it. A later document
+    /// that lists other entries, or moves a band to another one, puts no
+    /// ticket out.
+    ///
+    /// Out of line: a document that lists no entry runs none of it.
+    #[cold]
+    #[inline(never)]
+    fn of_entry(held: Option<&Self>, band: i32, entries: &BandEntries) -> OfEntry {
+        let Some(own) = entries.of_band(band) else {
+            return OfEntry::Unnamed;
+        };
+        let cap = usize::from(own.queue_size);
+        let (lowest, highest) = own.bands;
+        let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
+        let held = held.filter(|held| held.waiting >= u32::from(own.queue_size));
+        let orders = held.into_iter().flat_map(|held| held.orders.values());
+        let waiting = orders.flat_map(|order| order.range(run.clone()));
+        if waiting.take(cap).count() >= cap {
+            OfEntry::Full
+        } else {
+            OfEntry::Waits(own.queue_timeout_ms)
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct File {
     /// Set at the close: no ticket is issued behind it.
@@ -886,6 +949,12 @@ impl Tickets {
     /// ([`Asked::holds`]) is refused where it would take a ticket, as at
     /// the cap.
     ///
+    /// A band that an entry of the admission's `bands` names reads the
+    /// entry's own two words ([`Held::of_entry`]). Its ticket waits the
+    /// entry's longest wait. And it takes a ticket up to the entry's cap,
+    /// counted over the entry's bands alone, beside the admission's cap
+    /// over every band: at either, the admission's own refusal.
+    ///
     /// Under a controller a new arrival may state a ticket that an older
     /// leader minted ([`of_an_older_term`]), of which this file holds no
     /// ticket. It keeps that number: where it waits it is filed under
@@ -988,9 +1057,9 @@ impl Tickets {
         if room.unstaffed() {
             return Admitted::Arrived { booked: None };
         }
-        let terms = room.terms();
+        let mut terms = room.terms();
         let held = file.held.get(asked.admission);
-        let full = held.is_some_and(|held| held.waiting >= u32::from(terms.queue_size));
+        let mut full = held.is_some_and(|held| held.waiting >= u32::from(terms.queue_size));
         let first = held
             .and_then(|held| held.orders.get(asked.model))
             .and_then(BTreeSet::first)
@@ -1001,6 +1070,19 @@ impl Tickets {
             Some(kept) => (Reverse(band), id) < (Reverse(asked.band), kept),
             None => band >= asked.band,
         });
+        // A band's own words, where the admission's `bands` lists an
+        // entry: its ticket's longest wait, and its entry's cap, which
+        // refuses as the admission's does.
+        let entries = room.entries();
+        if !entries.is_empty() {
+            match Held::of_entry(held, asked.band, entries) {
+                OfEntry::Unnamed => {}
+                OfEntry::Waits(millis) => {
+                    terms.queue_timeout = Duration::from_millis(millis.into());
+                }
+                OfEntry::Full => full = true,
+            }
+        }
         // The word first: a report that opens room behind the test below
         // reads it and wakes the order.
         room.waits(true);

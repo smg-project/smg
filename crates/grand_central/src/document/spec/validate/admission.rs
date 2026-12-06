@@ -23,8 +23,8 @@ use crate::{
     document::spec::{
         Admission, AdmissionLoadLimit, AdmissionMode, AdmissionRateLimit, BindingAdmission,
         BindingSpec, Bounds, Capacity, PlanName, PolicySpec, ProfileSpec, RateLimitBy, SpecError,
-        COST_PARAMETER_LIMIT, MAX_ADMISSIONS, MAX_ADMISSION_LIMITS, MAX_ADMISSION_LOAD_LIMITS,
-        MAX_ADMISSION_WAIT_MS, SIDES,
+        COST_PARAMETER_LIMIT, MAX_ADMISSIONS, MAX_ADMISSION_BANDS, MAX_ADMISSION_LIMITS,
+        MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_WAIT_MS, SIDES,
     },
     engine::framework::{Binding, OfOneModel, RequestMatch},
     load::signals::SignalColumn,
@@ -301,7 +301,20 @@ fn check_no_hold(admission: &Admission, at: &At) -> Result<(), SpecError> {
             HOLD_WORD_WITH_NO_LOAD_LIMIT,
         ));
     }
+    if !admission.bands.is_empty() {
+        let listed = entries(admission.bands.len());
+        return Err(at.bad("bands", listed, HOLD_WORD_WITH_NO_LOAD_LIMIT));
+    }
     Ok(())
+}
+
+/// A count of the entries of `bands`, for a refusal's words.
+fn entries(count: usize) -> String {
+    if count == 1 {
+        "1 entry".to_owned()
+    } else {
+        format!("{count} entries")
+    }
 }
 
 /// A range as a document writes it, for a refusal's words.
@@ -342,7 +355,7 @@ fn check_limits(limits: &[AdmissionRateLimit], at: &At) -> Result<(), SpecError>
 
 /// The words of the hold in an admission with a load limit: its load
 /// limits, of which one counts the engine's own sends, then the longest
-/// wait, the cap and the retry range.
+/// wait, the cap, the retry range and the entries of `bands`.
 fn check_hold(
     admission: &Admission,
     spec: &PolicySpec,
@@ -387,6 +400,49 @@ fn check_hold(
                 value: UNSET.to_owned(),
                 reason: BOTH_ENDS,
             });
+        }
+    }
+    check_bands(admission, at)
+}
+
+/// The entries of an admission's `bands`, under `at`: four at the most,
+/// each a range of bands inside the admission's own, with no band in two
+/// of them, and each of an entry's two words in its range. An entry that
+/// states `priority` alone reads the admission's two. The admission's own
+/// range and its cap passed their checks ahead of this.
+fn check_bands(admission: &Admission, at: &At) -> Result<(), SpecError> {
+    let listed = admission.bands.len();
+    if listed > MAX_ADMISSION_BANDS {
+        let reason = "a list of at most 4 entries";
+        return Err(at.bad("bands", entries(listed), reason));
+    }
+    let ends = |range: &Bounds<i32>| {
+        let least = range.min.unwrap_or(i32::MIN);
+        (least, range.max.unwrap_or(i32::MAX))
+    };
+    let held = ends(&admission.priority);
+    let cap = admission.queue_size.unwrap_or(u16::MAX);
+    for (index, entry) in admission.bands.iter().enumerate() {
+        let at = At::new(format!("{}.bands[{index}]", at.0));
+        check_bounds(&entry.priority, &at.sub("priority"))?;
+        let (least, most) = ends(&entry.priority);
+        if least < held.0 || most > held.1 {
+            let reason = "a range inside the admission's `priority`";
+            return Err(at.bad("priority", written(&entry.priority), reason));
+        }
+        let earlier = admission.bands.iter().take(index);
+        let mut earlier = earlier.map(|other| ends(&other.priority));
+        if earlier.any(|(min, max)| least <= max && min <= most) {
+            let reason = "a range that shares no band with an earlier entry";
+            return Err(at.bad("priority", written(&entry.priority), reason));
+        }
+        if let Some(size) = entry.queue_size.filter(|size| *size == 0 || *size > cap) {
+            let reason = "a whole number from 1 to the admission's `queue_size`";
+            return Err(at.bad("queue_size", size, reason));
+        }
+        let waits = |ms: &u32| !(1..=MAX_ADMISSION_WAIT_MS).contains(ms);
+        if let Some(ms) = entry.queue_timeout_ms.filter(waits) {
+            return Err(at.bad("queue_timeout_ms", ms, "a whole number from 1 to 3599999"));
         }
     }
     Ok(())

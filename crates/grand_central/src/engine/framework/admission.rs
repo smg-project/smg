@@ -311,7 +311,7 @@ use crate::{
 pub(crate) mod booked;
 pub(crate) mod edges;
 
-pub(crate) use booked::{Hold, DECODES, ENCODERS, FIRST};
+pub(crate) use booked::{BandEntries, BandTerms, Hold, DECODES, ENCODERS, FIRST};
 
 /// The bit of a model's latch that says a load limit is crossed
 /// ([`LoadLimits::book`]).
@@ -1620,16 +1620,19 @@ impl Admitted {
         Some(of.hold.retry_after_s)
     }
 
-    /// The longest wait of `admission` (`queue_timeout_ms`), where it
-    /// holds requests of the band `priority` under `enforce`: `None` for
-    /// any other band or mode, and for a place that holds no admission.
-    /// Read off the document's own table: no load limit is made for it, and no
-    /// lock taken ([`Self::load_limits`]).
+    /// The longest wait of `admission` (`queue_timeout_ms`), where it holds
+    /// requests of the band `priority` under `enforce`: the word of the
+    /// band's entry of `bands`, or the admission's own for a band that no
+    /// entry names. `None` for any other band or mode, and for a place that
+    /// holds no admission. Read off the document's own table: no load limit
+    /// is made for it, and no lock taken ([`Self::load_limits`]).
     #[cfg(feature = "follower")]
     pub(crate) fn held_wait(&self, admission: usize, priority: i32) -> Option<Duration> {
         let of = self.admissions.get(admission)?;
         let holds = of.hold.enforce && of.bands.0 <= priority && priority <= of.bands.1;
-        holds.then(|| Duration::from_millis(of.hold.queue_timeout_ms.into()))
+        let own = of.hold.entries.of_band(priority);
+        let wait = own.map_or(of.hold.queue_timeout_ms, |entry| entry.queue_timeout_ms);
+        holds.then(|| Duration::from_millis(wait.into()))
     }
 
     /// The load limits of `admission` for `model`, made at the model's first

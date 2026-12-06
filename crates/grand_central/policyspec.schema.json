@@ -1387,6 +1387,14 @@
             }
           ]
         },
+        "bands": {
+          "description": "What the admission says of the tickets of a range of its bands, by\nentry: at most 4. A band that no entry names reads the admission's\nown `queue_size` and `queue_timeout_ms`, and the admission's\n`queue_size` bounds the tickets of every band together. A word of\nthe hold: an admission with no load limit lists no entry.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AdmissionBand"
+          },
+          "maxItems": 4
+        },
         "share": {
           "description": "The part of a load limit's room and of a rate limit's budget one\nhost may use, where several hosts decide alone: above 0, at most 1\n(default 1).",
           "type": "number",
@@ -1516,6 +1524,40 @@
         }
       },
       "additionalProperties": false
+    },
+    "AdmissionBand": {
+      "description": "One entry of an admission's `bands`: what the admission says of the\ntickets of a range of its bands. Its words are the hold's, so only an\nadmission with a load limit lists an entry. A band that no entry names reads\nthe admission's own words.",
+      "type": "object",
+      "properties": {
+        "priority": {
+          "description": "The entry's bands: `min` and `max`, both inclusive, inside the\nadmission's `priority`. Write one bound or both. No band stands in\ntwo entries.",
+          "$ref": "#/$defs/Bounds_for_int32"
+        },
+        "queue_size": {
+          "description": "The most tickets of the entry's bands in one host: from 1 to the\nadmission's `queue_size`. Left out, it is the admission's.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "queue_timeout_ms": {
+          "description": "The longest a ticket of the entry's bands waits, from its issue, in\nmilliseconds: from 1 to 3599999. Left out, it is the admission's.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 3599999
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "priority"
+      ]
     },
     "AdmissionRateLimit": {
       "description": "One limit of an admission's `rate_limits`: a budget for a minute, in\nrequests, in tokens, in the tokens of one kind, or in several of them.\nThe validator holds its shape. The engine over worker lists runs a\nlimit of an admission that is on: it counts each request, and refuses\none over a budget in `enforce`.",

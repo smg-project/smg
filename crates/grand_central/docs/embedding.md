@@ -562,7 +562,7 @@ So for a request that states its ticket the asked call waits as long as the tick
 A pick that comes more than a lease's dispatch deadline behind its ask is not placed all the same.
 
 The first ask of a band that the host's own spec holds under `enforce` is kept behind the host's wait, while it is out.
-Its frame states the admission's longest wait, and the call still returns at the host's wait, with the host's own ticket.
+Its frame states its band's longest wait, and the call still returns at the host's wait, with the host's own ticket.
 That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
 So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
 The link's credit and the admission's `queue_size` bound the asks that tickets keep.

@@ -432,6 +432,9 @@ The engine does so in a host that says it holds requests, as an SMG gateway whos
 A held request waits on a ticket for `queue_timeout_ms` at most, the higher band first and then the earlier arrival.
 At `queue_size` tickets the next request is shed under `admission`.
 
+An entry of `bands` states the two for a range of the held bands: a longest wait of their own, and a cap of their own beside the admission's.
+A band at its entry's cap is shed the same way, while the other bands still take tickets.
+
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
 Such a gateway asks the controller again at the turn the controller tells, with the ticket.
@@ -460,6 +463,7 @@ It keeps fewer held requests than that bound instead: the next one that would wa
 | `queue_timeout_ms` | The longest a ticket waits, from 1 to 3599999. | Required with a load limit |
 | `queue_size` | The most requests the admission holds in one host, from 1 to 65535. | Required with a load limit |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required with a load limit |
+| `bands` | What a range of the held bands states of its own tickets, at most 4 entries. With none, every band reads the admission's two. | None |
 | `share` | A host's part of a load limit's room and of a rate limit's budget: above 0, at most 1. Under 1, a `count-only` pass stays booked until its send. | `1` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
@@ -486,6 +490,14 @@ A limit is a budget for a minute:
 | `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | `count-only` |
 
+An entry of `bands` states what the hold keeps for the tickets of a range of its bands:
+
+| Field | What it holds | Default |
+|---|---|---|
+| `priority` | The entry's bands, from `min` to `max`, inside the admission's `priority`. Write one bound or both. | Required |
+| `queue_size` | The most tickets of those bands in one host, from 1 to the admission's `queue_size`. | The admission's |
+| `queue_timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | The admission's |
+
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
 
@@ -506,6 +518,20 @@ A limit is a budget for a minute:
   One that is on with neither is refused.
 
 - With no load limit, `mode` and `priority` stay at their defaults, and `queue_timeout_ms`, `queue_size` and `retry_after_s` stay unwritten.
+  `bands` then lists no entry.
+
+- No band stands in two entries of `bands`.
+  A band that no entry names reads the admission's own `queue_size` and `queue_timeout_ms`.
+
+- The admission's `queue_size` still bounds the tickets of every band together.
+  A band at its entry's `queue_size` is refused as at a full hold: the same shed, retry hint and count.
+
+- Under a controller an entry's `queue_size` is the fleet's, as the admission's is.
+  A gateway bounds by entry the tickets of its own that it takes where its controller gives no answer.
+
+- A pushed spec that changes `bands` puts no ticket out, and each ticket keeps the wait it was told.
+  The later entries count the tickets that wait, each by its band.
+  A band over its later `queue_size` takes no new ticket until enough of them leave.
 
 - A limit states one amount at least, of the five.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.

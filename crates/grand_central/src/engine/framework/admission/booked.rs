@@ -66,6 +66,75 @@ use crate::{
 /// beside its pair's two. No part is booked on it.
 pub(crate) const ENCODERS: u8 = 1 << LoadLimits::ENCODERS;
 
+/// What one entry of an admission's `bands` says of the tickets of its
+/// bands: each word is the entry's own, or the admission's where the entry
+/// states none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BandTerms {
+    /// The entry's bands, both inclusive.
+    pub(crate) bands: (i32, i32),
+    /// The longest a ticket of those bands waits, in milliseconds
+    /// (`queue_timeout_ms`).
+    pub(crate) queue_timeout_ms: u32,
+    /// The most tickets of those bands in one host (`queue_size`).
+    pub(crate) queue_size: u16,
+}
+
+impl BandTerms {
+    /// Whether `band` is one of the entry's.
+    pub(crate) const fn names(&self, band: i32) -> bool {
+        self.bands.0 <= band && band <= self.bands.1
+    }
+}
+
+/// The entries of an admission's `bands`, in the document's order. A band
+/// that no entry names reads the admission's own words.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BandEntries {
+    entries: [BandTerms; Self::MOST],
+    /// How many of them the document lists.
+    listed: u8,
+}
+
+impl BandEntries {
+    /// The most entries an admission lists: the shape's check holds a
+    /// document to it.
+    pub(crate) const MOST: usize = 4;
+
+    /// No entry: every band reads the admission's own words.
+    pub(crate) const NONE: Self = Self {
+        entries: [BandTerms {
+            bands: (0, 0),
+            queue_timeout_ms: 0,
+            queue_size: 0,
+        }; Self::MOST],
+        listed: 0,
+    };
+
+    /// The entries of `listed`, in their order: the first four stand.
+    pub(crate) fn of(listed: impl IntoIterator<Item = BandTerms>) -> Self {
+        let mut entries = Self::NONE;
+        for (kept, entry) in entries.entries.iter_mut().zip(listed) {
+            *kept = entry;
+            entries.listed += 1;
+        }
+        entries
+    }
+
+    /// Whether the document lists no entry.
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.listed == 0
+    }
+
+    /// What the entry that names `band` says: `None` for a band that no
+    /// entry names. No band stands in two entries, so the first that
+    /// names it is the one.
+    pub(crate) fn of_band(&self, band: i32) -> Option<BandTerms> {
+        let mut listed = self.entries.iter().take(usize::from(self.listed));
+        listed.find(|entry| entry.names(band)).copied()
+    }
+}
+
 /// What an admission's document says of the requests it holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Hold {
@@ -75,13 +144,17 @@ pub(crate) struct Hold {
     /// The part of a load limit's room this host may use (`share`): the whole
     /// of it for a host that reads no share.
     pub(crate) share: f64,
-    /// The longest a ticket waits, in milliseconds (`queue_timeout_ms`).
+    /// The longest a ticket waits, in milliseconds (`queue_timeout_ms`):
+    /// the word of every band that no entry of `bands` names.
     pub(crate) queue_timeout_ms: u32,
-    /// The most tickets the admission holds in one host (`queue_size`).
+    /// The most tickets the admission holds in one host (`queue_size`),
+    /// over every band.
     pub(crate) queue_size: u16,
     /// The range a refusal's retry hint is drawn from, in seconds
     /// (`retry_after_s`).
     pub(crate) retry_after_s: (u16, u16),
+    /// What the entries of `bands` say of their bands' tickets.
+    pub(crate) entries: BandEntries,
 }
 
 impl Hold {

@@ -35,8 +35,8 @@
 //!
 //! A request whose first ask gets no answer is not placed by its host
 //! where the host's own document holds its band: only a controller places
-//! such a request. Its first frame states the longest wait of the band's
-//! admission as its budget ([`InProcess::asked_first_wait`]). With no
+//! such a request. Its first frame states the band's longest wait under
+//! its admission as its budget ([`InProcess::asked_first_wait`]). With no
 //! answer inside its host's wait the request waits on a ticket of the
 //! host's own ([`InProcess::asked_own`]), filed here, and the ticket
 //! keeps that ask: the link gives nothing back yet. The request's next
@@ -437,8 +437,8 @@ impl InProcess {
     /// controller the host hears no load report, and its counts are one
     /// gateway's.
     ///
-    /// The request waits on a ticket this file mints ([`UNANSWERED`]), the
-    /// admission's longest wait at most. `first` is the end of the
+    /// The request waits on a ticket this file mints ([`UNANSWERED`]), its
+    /// band's longest wait at most. `first` is the end of the
     /// request's first ask, where no answer came inside its host's wait
     /// and the ask is out still: the ticket keeps it, and its wait counts
     /// from the instant that ask's frame left. The ticket holds the ask
@@ -453,6 +453,11 @@ impl InProcess {
     /// admission's cap bounds how many of the admission's requests wait
     /// so. Behind the host's close the request reads the close's shed.
     /// A request that is shed here lets its first ask go.
+    ///
+    /// A band that an entry of the admission's `bands` names reads the
+    /// entry's own words here too: its ticket waits the entry's longest
+    /// wait, and the entry's cap bounds how many requests of its bands
+    /// wait so, beside the admission's cap over every band.
     ///
     /// The host's own engine counts the ticket whole, by the calls that
     /// count its own file's tickets. Among the requests it is `held` at
@@ -477,7 +482,7 @@ impl InProcess {
         first: Option<Box<KeptAsk>>,
     ) -> Option<Unplaced> {
         let document = self.in_force();
-        let (admission, _) = Self::asked_holding(&document, request)?;
+        let (admission, longest) = Self::asked_holding(&document, request)?;
         let admitted = document.spec.engine().admitted()?;
         let load_limits = admitted.load_limits(admission, request.model)?;
         let terms = Room::terms(&*load_limits);
@@ -486,7 +491,7 @@ impl InProcess {
         // mint: the spec in force may hold a request no longer than the
         // frame stated. A ticket with nothing left keeps no ask.
         let since = first.as_ref().map_or_else(Instant::now, |kept| kept.left());
-        let until = since + terms.queue_timeout;
+        let until = since + longest;
         let left = until.saturating_duration_since(Instant::now());
         let mut first = first.filter(|_| !left.is_zero());
         if let Some(kept) = first.as_mut() {
@@ -496,9 +501,23 @@ impl InProcess {
         file.minted += 1;
         let seed = file.minted;
         let waiting = file.own.get(load_limits.name()).copied().unwrap_or(0);
+        // An entry of the admission's `bands` that names the band bounds
+        // the tickets of its own bands that the file minted itself: they
+        // are counted here, up to the entry's cap, and none is counted
+        // while the admission's own tickets are fewer than that. A band
+        // that no entry names counts none. The admission's cap bounds
+        // them over every band.
+        let own = load_limits.hold().entries.of_band(request.priority);
+        let full_entry = own.is_some_and(|entry| {
+            let cap = usize::from(entry.queue_size);
+            let theirs =
+                |mine: &&Own| entry.names(mine.band) && *mine.admission == *load_limits.name();
+            let minted = file.held.values().filter_map(|held| held.own.as_ref());
+            waiting >= u32::from(entry.queue_size) && minted.filter(theirs).take(cap).count() >= cap
+        });
         let refused = if file.closed {
             Some((Judged::Closed, ShedReason::PolicyDeclined, ADMISSION_CLOSED))
-        } else if waiting >= u32::from(terms.queue_size) {
+        } else if waiting >= u32::from(terms.queue_size) || full_entry {
             Some((Judged::Full, ShedReason::FlowLimit, ADMISSION))
         } else {
             None
@@ -537,7 +556,7 @@ impl InProcess {
         file.held.insert(id, held);
         drop(file);
         load_limits.count(request.priority, Judged::Held);
-        let wait = terms.queue_timeout.as_micros();
+        let wait = longest.as_micros();
         let ticket = Ticket {
             id,
             max_wait_micros: u32::try_from(wait).unwrap_or(u32::MAX),
@@ -548,10 +567,12 @@ impl InProcess {
     }
 
     /// The admission that holds `request` for its controller alone under
-    /// `document` ([`Self::asked_own`]), by its place there, and its
-    /// longest wait: the one that every binding of the request's model
-    /// names, in `enforce`, for the request's band, under a host that
-    /// holds requests. `None` where this host places the request itself.
+    /// `document` ([`Self::asked_own`]), by its place there: the one that
+    /// every binding of the request's model names, in `enforce`, for the
+    /// request's band, under a host that holds requests. Beside it, the
+    /// longest wait of the request's band there: the admission's, or the
+    /// one that an entry of its `bands` states for the band. `None` where
+    /// this host places the request itself.
     /// A band outside the one range that the document's admissions hold
     /// leaves ahead of its model's bindings. The document alone is read:
     /// no load limit is made, and no lock taken.
@@ -572,7 +593,7 @@ impl InProcess {
 
     /// The budget the first frame of `request` states, where the host's
     /// own document holds the request's band ([`Self::asked_own`]): its
-    /// admission's longest wait. Only its controller places such a
+    /// band's longest wait. Only its controller places such a
     /// request, and the frame's answer is the request's for that long:
     /// the host's own ticket keeps the ask behind the host's wait
     /// ([`Self::asked_first`]). A second frame would be a new arrival to

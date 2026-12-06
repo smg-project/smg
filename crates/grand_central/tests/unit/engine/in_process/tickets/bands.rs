@@ -1,0 +1,255 @@
+//! A band's own words in the file of tickets: the longest wait and the cap
+//! that an entry of an admission's `bands` states for its bands, beside the
+//! admission's own two, and what a later document's entries do to the
+//! tickets on file.
+
+use super::*;
+use crate::engine::framework::admission::BandTerms;
+
+/// One entry: the bands from `bands.0` to `bands.1`, a cap of `cap`
+/// tickets and a longest wait of `wait_ms` milliseconds.
+fn entry(bands: (i32, i32), cap: u16, wait_ms: u32) -> BandTerms {
+    BandTerms {
+        bands,
+        queue_timeout_ms: wait_ms,
+        queue_size: cap,
+    }
+}
+
+/// A document whose one room has no free place and states `entries`. The
+/// admission's own words are the cases' terms: a wait of ten seconds and a
+/// cap of three tickets.
+fn banded(entries: &[BandTerms]) -> Spec {
+    let pool = Pool {
+        entries: BandEntries::of(entries.iter().copied()),
+        ..Pool::with_room(0)
+    };
+    Spec::default().with(ADMISSION, MODEL, pool)
+}
+
+/// The wait a held request was told, in microseconds.
+fn told(admitted: Admitted) -> u32 {
+    match admitted {
+        Admitted::Held {
+            max_wait_micros, ..
+        } => max_wait_micros,
+        other => panic!("no ticket: {other:?}"),
+    }
+}
+
+/// A ticket of a band that an entry names waits the entry's longest wait,
+/// shorter or longer than the admission's. A band that no entry names
+/// waits the admission's. The wait a request states is left still bounds
+/// a ticket it takes again.
+#[test]
+fn a_ticket_waits_its_bands_own_longest_wait() {
+    let spec = banded(&[entry((-100, -100), 3, 250), entry((-50, -40), 3, 60_000)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let short = tickets.admit(&asked(-100, 1), spec.pool(), &spec, now);
+    let Admitted::Held {
+        id,
+        max_wait_micros,
+        filed: true,
+    } = short
+    else {
+        panic!("{short:?}");
+    };
+    assert_eq!(max_wait_micros, 250_000);
+    let waiter = tickets.waiter(id).expect("the ticket is on file");
+    assert_eq!(waiter.deadline, now + Duration::from_millis(250));
+
+    let long = tickets.admit(&asked(-45, 2), spec.pool(), &spec, now);
+    assert_eq!(told(long), 60_000_000, "an entry may wait longer");
+    let unnamed = tickets.admit(&asked(-10, 3), spec.pool(), &spec, now);
+    assert_eq!(told(unnamed), 10_000_000, "the admission's own wait");
+}
+
+/// A request that hands a ticket back was told a wait with it: the ticket
+/// it takes again waits that long at most, under its band's own wait too.
+#[test]
+fn a_bands_own_wait_stands_beside_the_wait_a_request_has_left() {
+    let spec = banded(&[entry((-100, -100), 3, 250)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let less = Asked {
+        wait_left: Some(Duration::from_millis(100)),
+        ..asked(-100, 1)
+    };
+    assert_eq!(told(tickets.admit(&less, spec.pool(), &spec, now)), 100_000);
+    let more = Asked {
+        wait_left: Some(Duration::from_secs(5)),
+        ..asked(-100, 2)
+    };
+    assert_eq!(told(tickets.admit(&more, spec.pool(), &spec, now)), 250_000);
+}
+
+/// At its entry's cap a band is refused the next ticket, by the
+/// admission's own refusal and hint, while a band that no entry names
+/// still takes one. The admission's cap bounds the tickets of every band
+/// together, and no ticket is put out.
+#[test]
+fn a_band_at_its_own_cap_is_refused_while_another_band_takes_a_ticket() {
+    let spec = banded(&[entry((-100, -100), 1, 10_000)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let full = tickets.admit(&asked(-100, 6), spec.pool(), &spec, now);
+    assert_eq!(
+        full,
+        Admitted::Full {
+            retry_after_secs: 4
+        }
+    );
+
+    held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+    held(tickets.admit(&asked(-10, 3), spec.pool(), &spec, now));
+    let over = tickets.admit(&asked(-10, 4), spec.pool(), &spec, now);
+    assert!(matches!(over, Admitted::Full { .. }), "{over:?}");
+    assert_eq!(stands(&tickets, first), None, "no ticket was put out");
+    assert_eq!(tickets.waiting(), [(Arc::from(ADMISSION), 3)]);
+}
+
+/// The admission's cap stands over its entries: three tickets of two
+/// entries fill it, though neither entry holds its own cap.
+#[test]
+fn the_admissions_cap_bounds_the_bands_of_every_entry_together() {
+    let spec = banded(&[entry((-100, -51), 3, 10_000), entry((-50, -1), 3, 10_000)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+    held(tickets.admit(&asked(-10, 3), spec.pool(), &spec, now));
+    for band in [-100, -10] {
+        let over = tickets.admit(&asked(band, 4), spec.pool(), &spec, now);
+        assert!(matches!(over, Admitted::Full { .. }), "{band}: {over:?}");
+    }
+}
+
+/// A ticket that waits no more gives its band's place back: one that its
+/// host gave up, one whose longest wait passed, and one whose turn came.
+#[test]
+fn a_ticket_that_waits_no_more_gives_its_bands_place_back() {
+    let spec = banded(&[entry((-100, -100), 1, 250)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let full = |tickets: &Tickets, seed: u64| {
+        let over = tickets.admit(&asked(-100, seed), spec.pool(), &spec, now);
+        assert!(matches!(over, Admitted::Full { .. }), "{seed}: {over:?}");
+    };
+    let given = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    full(&tickets, 2);
+    tickets.give_up(given, &spec, now);
+
+    let late = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+    full(&tickets, 4);
+    let past = now + Duration::from_millis(251);
+    assert!(tickets.waited(late, &spec, past).is_some());
+
+    let turned = held(tickets.admit(&asked(-100, 5), spec.pool(), &spec, now));
+    full(&tickets, 6);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, turned), Some(Wait::Now));
+
+    held(tickets.admit(&asked(-100, 7), spec.pool(), &spec, now));
+    full(&tickets, 8);
+}
+
+/// A later document may list other entries, or move a band to another
+/// one. The tickets on file keep the wait they were told, the later
+/// entries count them by their bands, and no cap puts one out.
+#[test]
+fn a_later_documents_entries_count_the_tickets_on_file_and_put_none_out() {
+    let before = banded(&[entry((-100, -1), 3, 500)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = tickets.admit(&asked(-60, 1), before.pool(), &before, now);
+    let second = tickets.admit(&asked(-60, 2), before.pool(), &before, now);
+    let waits = [held(first), held(second)];
+
+    // The later document gives the band of both tickets a cap of one.
+    let after = banded(&[entry((-100, -76), 3, 10_000), entry((-75, -1), 1, 10_000)]).later();
+    tickets.applied(&after, now);
+    let full = tickets.admit(&asked(-60, 3), after.pool(), &after, now);
+    assert!(matches!(full, Admitted::Full { .. }), "{full:?}");
+    for id in waits {
+        assert_eq!(stands(&tickets, id), None, "no ticket was put out");
+        let waiter = tickets.waiter(id).expect("the ticket is on file");
+        let told = now + Duration::from_millis(500);
+        assert_eq!(waiter.deadline, told, "it keeps the wait it was told");
+    }
+    // The other entry counts none of them: its band takes a ticket.
+    held(tickets.admit(&asked(-90, 4), after.pool(), &after, now));
+
+    // A document that lists no entry counts by the admission's cap alone.
+    let last = Spec::of(0).later().later();
+    tickets.applied(&last, now);
+    let over = tickets.admit(&asked(-60, 5), last.pool(), &last, now);
+    assert!(
+        matches!(over, Admitted::Full { .. }),
+        "three tickets wait: {over:?}"
+    );
+    tickets.give_up(waits[0], &last, now);
+    held(tickets.admit(&asked(-60, 6), last.pool(), &last, now));
+}
+
+/// An entry counts the tickets of its own bands, both ends of its range
+/// among them, and no ticket of a band on either side of it: the bands
+/// just above and just below fill the admission's cap alone.
+#[test]
+fn an_entry_counts_the_tickets_of_its_own_bands_alone() {
+    let spec = banded(&[entry((-60, -40), 2, 10_000)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    // The band above the entry's and the one below it: neither is its own.
+    held(tickets.admit(&asked(-39, 1), spec.pool(), &spec, now));
+    held(tickets.admit(&asked(-61, 2), spec.pool(), &spec, now));
+    held(tickets.admit(&asked(-40, 3), spec.pool(), &spec, now));
+    assert_eq!(tickets.waiting(), [(Arc::from(ADMISSION), 3)]);
+
+    // A larger admission, so the entry's cap is the one that refuses.
+    let spec = Spec::default().with(
+        ADMISSION,
+        MODEL,
+        Pool {
+            entries: BandEntries::of([entry((-60, -40), 2, 10_000)]),
+            terms: Terms {
+                queue_size: 8,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        },
+    );
+    held(tickets.admit(&asked(-60, 4), spec.pool(), &spec, now));
+    for band in [-60, -50, -40] {
+        let full = tickets.admit(&asked(band, 5), spec.pool(), &spec, now);
+        assert!(matches!(full, Admitted::Full { .. }), "{band}: {full:?}");
+    }
+    held(tickets.admit(&asked(-39, 6), spec.pool(), &spec, now));
+    held(tickets.admit(&asked(-61, 7), spec.pool(), &spec, now));
+    assert_eq!(tickets.waiting(), [(Arc::from(ADMISSION), 6)]);
+}
+
+/// An entry's cap bounds the tickets of its bands over every model of the
+/// admission: one model's ticket fills it for another model's request.
+#[test]
+fn an_entrys_cap_counts_its_bands_over_every_model() {
+    let other = "model-b";
+    let entries = [entry((-100, -100), 1, 10_000)];
+    let pool = Pool {
+        entries: BandEntries::of(entries),
+        ..Pool::with_room(0)
+    };
+    let spec = banded(&entries).with(ADMISSION, other, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let room = spec
+        .room(ADMISSION, other, 1)
+        .expect("the other model's room");
+    let elsewhere = |band: i32, seed: u64| Asked {
+        model: other,
+        ..asked(band, seed)
+    };
+    let full = tickets.admit(&elsewhere(-100, 2), room, &spec, now);
+    assert!(matches!(full, Admitted::Full { .. }), "{full:?}");
+    // A band that no entry names still takes a ticket there.
+    held(tickets.admit(&elsewhere(-10, 3), room, &spec, now));
+
+    // The first model's ticket goes: the entry has room for the other's.
+    tickets.give_up(first, &spec, now);
+    held(tickets.admit(&elsewhere(-100, 4), room, &spec, now));
+}
