@@ -55,6 +55,63 @@ fn what_was_written_behind_a_write_never_shows_in_the_next() {
     }
 }
 
+/// A list that stands and hands its workers' states is written over its
+/// standing rows by one of two walks, chosen once a write: by each state
+/// alone where no stage of the document counts sessions, and by each
+/// worker's object too where one does. Either walk writes a record a
+/// worker, and what a fresh write gives, with every count moved between
+/// the two writes, under a snapshot of reports and under none.
+#[test]
+fn a_standing_list_is_written_by_its_states_alone_where_no_session_is_counted() {
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    let mut document = PolicySpec::preset("manual").expect("a built-in preset");
+    for binding in &mut document.bindings {
+        if let Some(rule) = &mut binding.sessions {
+            rule.assignment = Assignment::MinGroup;
+        }
+    }
+    let (grouped, plain) = (applied_of(document), applied("least_load"));
+    let pool = PoolRecords::new(&workers, &grouped, &clock);
+    assert!(
+        pool.counted(&workers).is_some(),
+        "the list hands its states"
+    );
+    let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
+    let at = Instant::now();
+    let counting = Live::at(grouped.engine(), &clock, at, Some(&loads), None);
+    let live = Live::at(plain.engine(), &clock, at, Some(&loads), None);
+    let keyed = Live {
+        counted_key: Some("key-a"),
+        ..live
+    };
+    for (live, asked) in [(live, false), (counting, true), (keyed, true)] {
+        assert_eq!(live.counts_sessions(), asked);
+        for live in [
+            live,
+            Live {
+                loads: None,
+                ..live
+            },
+        ] {
+            let (mut rows, mut stands) = (Vec::new(), Standing::default());
+            let _ = pool.write_over::<true, false>(&workers, &live, &mut rows, &mut stands);
+            // Every count a record carries moves behind the first write, and
+            // a mark in a field no write changes tells that the rows stood.
+            workers[0].increment_load();
+            workers[1].increment_routing_key_load("key-a");
+            rows[0].zone = 9;
+            let before = RECORDS_WRITTEN.get();
+            let (written, _) =
+                pool.write_over::<true, false>(&workers, &live, &mut rows, &mut stands);
+            assert_eq!(RECORDS_WRITTEN.get() - before, 3, "a record a worker");
+            assert_eq!(mem::replace(&mut written[0].zone, 0), 9, "the rows stood");
+            let texts: Vec<_> = written.iter().map(text).collect();
+            assert_eq!(texts, fresh(&pool, &workers, &live));
+        }
+    }
+}
+
 #[test]
 fn a_callers_own_write_leaves_no_rows_standing() {
     let clock = DecisionClock::new();
