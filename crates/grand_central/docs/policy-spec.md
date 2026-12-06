@@ -560,8 +560,7 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 
 - A budget of one kind of token runs in a host's own process, and under a controller for single requests: [the rate limit](rate-limit.md#three-kinds-of-tokens) says what each kind is.
 
-- A controller refuses such a budget in an admission that is on and that a `pd-pair` binding names.
-  Every host refuses it in an admission that is on and that an `epd` binding names.
+- A controller refuses such a budget in an admission that is on and that a `pd-pair` or an `epd` binding names.
 
 - A binding names an admission of the section: `admission: NAME`.
 

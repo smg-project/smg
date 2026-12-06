@@ -653,16 +653,18 @@ fn a_kinds_budget_is_told_under_a_pairs_binding_where_requests_are_made_of_frame
     assert!(counted.validate_in(&frames, &[]).is_ok());
 }
 
-/// A request with an item to encode is charged and not trued up, so a
-/// kind's budget would take its body whole and nothing of what its end
-/// tells. An admission that is on and that a binding of the plan `epd`
-/// names is told of the first kind's word of its first limit that states
-/// one, by its path, as not in this build: beside a binding of another
-/// plan too. One that bindings of other plans alone name states a kind,
-/// and a limit with no kind is counted under such a binding as it was.
+/// A host's own process trues up a request with an item to encode at its
+/// decode's end, so it takes a kind's budget in an admission that is on
+/// and that a binding of the plan `epd` names. A host whose requests are
+/// made of frames charges such a request and does not true it up: a kind's
+/// budget would take its body whole and nothing of what its end tells.
+/// There the admission is told of the first kind's word of its first limit
+/// that states one, by its path, as not in this build: beside a binding of
+/// another plan too, and ahead of a pair's word. A limit with no kind is
+/// counted under such a binding as it was.
 #[cfg(feature = "in-process")]
 #[test]
-fn a_kinds_budget_is_told_under_a_binding_of_the_plan_epd() {
+fn a_kinds_budget_under_an_epd_binding_is_told_where_requests_are_made_of_frames() {
     let stock = StageRegistry::builtin();
     let by_kind = json!([
         { "by": "admission", "requests_per_minute": 600 },
@@ -682,21 +684,27 @@ fn a_kinds_budget_is_told_under_a_binding_of_the_plan_epd() {
         "admission": "held"
     });
     let single = json!({ "profile": "p", "admission": "held" });
-    let told = || SpecError::NotInBuild {
-        path: "admissions.held.rate_limits[1].output_tokens_per_minute".to_owned(),
-        what: KIND_ON_EPD,
-    };
+    let plain = json!([{ "by": "admission", "tokens_per_minute": 1000 }]);
     for bindings in [
         json!([epd]),
         json!([epd, single]),
         json!([pair, epd, single]),
     ] {
-        let checked = document(held(&by_kind), bindings.clone()).validate_in(&stock, &[]);
-        assert_eq!(checked.err(), Some(told()), "{bindings}");
+        let written = document(held(&by_kind), bindings.clone());
+        assert!(written.validate_in(&stock, &[]).is_ok(), "{bindings}");
+        #[cfg(feature = "controller")]
+        {
+            let frames = StageRegistry::builtin().stating_places_by_frames();
+            let told = SpecError::NotInBuild {
+                path: "admissions.held.rate_limits[1].output_tokens_per_minute".to_owned(),
+                what: KIND_ON_EPD_BY_FRAMES,
+            };
+            let checked = written.validate_in(&frames, &[]);
+            assert_eq!(checked.err(), Some(told), "{bindings}");
+            let counted = document(held(&plain), bindings.clone());
+            assert!(counted.validate_in(&frames, &[]).is_ok(), "{bindings}");
+        }
     }
-    let others = document(held(&by_kind), json!([pair, single]));
-    assert!(others.validate_in(&stock, &[]).is_ok());
-    let plain = json!([{ "by": "admission", "tokens_per_minute": 1000 }]);
     let counted = document(held(&plain), json!([epd, single]));
     assert!(counted.validate_in(&stock, &[]).is_ok());
     // An admission that is off states a kind under such a binding too.
