@@ -808,3 +808,360 @@ bindings:
         );
     }
 }
+
+#[test]
+fn prefer_labels_borrow_in_flight_boundaries_and_degraded_fallback() {
+    let facts = RequestFacts::default();
+    let cx = Constraints::default();
+    // Preferred = without bit 0 (main pool: positions 0, 1);
+    // non-preferred = bit 0 set (long pool: positions 2, 3).
+    let make_pool = |loads: [u32; 4]| -> Vec<Candidate> {
+        [0u64, 0, 0b1, 0b1]
+            .into_iter()
+            .zip(loads)
+            .enumerate()
+            .map(|(pos, (labels, in_flight))| Candidate {
+                labels,
+                ..candidate(pos as u32, in_flight)
+            })
+            .collect()
+    };
+    let borrow = prefer_labels_borrowing(
+        0,
+        0b1,
+        HasRoomRule::new(&[(CostTerm::InFlight, 1.0)], 0.0, 0.0, 1.0, 0.0, None),
+        2.0,
+        Box::new([]),
+        None,
+        None,
+    );
+    assert_eq!(borrow.name(), "prefer-labels");
+    assert!(borrow.soft());
+    assert!(!borrow.row_wise());
+    assert!(!borrow.refuses_by_reports());
+    assert_eq!(borrow.needs(), Needs::default());
+
+    // main=[0, 0], long=[0, 0] -> keeps main only.
+    let pool = make_pool([0, 0, 0, 0]);
+    let mut k = kept(4);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+    assert!(borrow.keep(&facts, &pool[0], &cx));
+    assert!(!borrow.keep(&facts, &pool[2], &cx));
+
+    // main=[3, 1], long=[0, 0] -> main[1] < at_least(2), so warm holder main[0]
+    // stays routable while long stays excluded.
+    let pool = make_pool([3, 1, 0, 0]);
+    let mut k = kept(4);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+
+    // main=[2, 2], long=[0, 1] -> every main >= 2, so idle long[0] (< 1) joins;
+    // long[1] (== 1) stays excluded.
+    let pool = make_pool([2, 2, 0, 1]);
+    let mut k = kept(4);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1, 2]);
+
+    // Once long[0] rises to 1 (main=[2, 2], long=[1, 1]), borrowing stops -> main only.
+    let pool = make_pool([2, 2, 1, 1]);
+    let mut k = kept(4);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+
+    // Degraded: main absent, long=[0, 2] -> keeps idle long[0] alone.
+    let pool = make_pool([0, 0, 0, 2]);
+    let mut k = vec![2, 3];
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [2]);
+
+    // Degraded: main absent, long=[2, 2] -> no idle non-preferred worker, so soft
+    // fallback leaves all remaining workers untouched.
+    let pool = make_pool([0, 0, 2, 2]);
+    let mut k = vec![2, 3];
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [2, 3]);
+
+    // Only preferred workers present -> untouched.
+    let mut k = vec![0, 1];
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+
+    // Interleaved layout preserves ascending candidate order when borrowing.
+    let interleaved = vec![
+        Candidate {
+            labels: 0b1,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0,
+            ..candidate(1, 2)
+        },
+        Candidate {
+            labels: 0b1,
+            ..candidate(2, 1)
+        },
+        Candidate {
+            labels: 0,
+            ..candidate(3, 3)
+        },
+    ];
+    let mut k = kept(4);
+    borrow.retain(&facts, &interleaved, &cx, &mut k);
+    assert_eq!(k, [0, 1, 3]);
+}
+
+#[test]
+fn prefer_labels_borrow_handles_unreported_and_stale_load_reports() {
+    let cx = Constraints::default();
+    let now = 5_000_000u64;
+    let facts = RequestFacts {
+        now_micros: now,
+        ..RequestFacts::default()
+    };
+    let report = |running: u32| {
+        Some(LoadRow {
+            running,
+            ..LoadRow::default()
+        })
+    };
+    let borrow = prefer_labels_borrowing(
+        0,
+        0b1,
+        HasRoomRule::new(
+            &[(CostTerm::named("load.running").expect("term"), 1.0)],
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            None,
+        ),
+        2.0,
+        Box::new([]),
+        None,
+        Some(1_000),
+    );
+    assert!(borrow.needs().loads);
+    assert!(!borrow.needs().signal_cells);
+
+    // Preferred 0 is busy (running=3), preferred 1 has a stale report (age 2s > 1s):
+    // preferred 1 is not confirmed busy, so borrowing must NOT trigger.
+    let pool = vec![
+        Candidate {
+            labels: 0,
+            load: report(3),
+            load_sampled_at_micros: now - 100_000,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0,
+            load: report(5),
+            load_sampled_at_micros: now - 2_000_000,
+            ..candidate(1, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            load: report(0),
+            load_sampled_at_micros: now - 100_000,
+            ..candidate(2, 0)
+        },
+    ];
+    let mut k = kept(3);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+
+    // When both preferred workers have fresh busy reports, an unreported non-preferred
+    // worker is NOT borrowed as idle, while a fresh idle non-preferred worker IS borrowed.
+    let pool = vec![
+        Candidate {
+            labels: 0,
+            load: report(2),
+            load_sampled_at_micros: now - 100_000,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0,
+            load: report(4),
+            load_sampled_at_micros: now - 100_000,
+            ..candidate(1, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            load: None,
+            load_sampled_at_micros: now,
+            ..candidate(2, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            load: report(0),
+            load_sampled_at_micros: now - 100_000,
+            ..candidate(3, 0)
+        },
+    ];
+    let mut k = kept(4);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1, 3]);
+}
+
+#[test]
+fn prefer_labels_borrow_counts_dispatch_credit_sent_requests() {
+    use crate::{
+        engine::Target,
+        tracking::{dispatch_credit::SentSettings, Lease, Side},
+    };
+
+    let cx = Constraints::default();
+    let now = 10_000_000u64;
+    let facts = RequestFacts {
+        now_micros: now,
+        ..RequestFacts::default()
+    };
+    let credit = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: Some(5_000),
+        ..SentSettings::default()
+    }));
+    let pool = vec![
+        Candidate {
+            labels: 0,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            ..candidate(1, 0)
+        },
+    ];
+    let borrow = prefer_labels_borrowing(
+        0,
+        0b1,
+        HasRoomRule::new(
+            &[(CostTerm::SentRequests, 1.0)],
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            Some(Arc::clone(&credit)),
+        ),
+        2.0,
+        Box::new([]),
+        None,
+        None,
+    );
+    assert!(borrow.needs().loads);
+    let target_for = |row: &Candidate| Target {
+        position: row.position,
+        id: row.id,
+        dp_rank: row.dp_rank,
+        ..Target::default()
+    };
+    let lease = Lease {
+        issued_micros: now - 1_000,
+        tokens: 256,
+        ..Lease::default()
+    };
+
+    // 1 dispatch on preferred 0 (< at_least=2): no borrowing yet.
+    credit.dispatched(&lease, &target_for(&pool[0]), Side::Single, 0, || true);
+    let mut k = kept(2);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0]);
+
+    // 2nd dispatch on preferred 0 (== at_least=2): idle non-preferred 1 (0 < 1) joins.
+    credit.dispatched(&lease, &target_for(&pool[0]), Side::Single, 0, || true);
+    let mut k = kept(2);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+
+    // 1 dispatch onto borrowed worker 1 (== under=1): borrowing caps immediately.
+    credit.dispatched(&lease, &target_for(&pool[1]), Side::Single, 0, || true);
+    let mut k = kept(2);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0]);
+}
+
+#[test]
+fn prefer_labels_borrow_reads_signals_in_used_and_under() {
+    use crate::load::signals::{SignalCell, SignalCells};
+
+    let cx = Constraints::default();
+    let now = 2_000_000u64;
+    let load_col = SignalColumn::new("queue_depth", "requests", 0, Some(1_000));
+    let under_col = SignalColumn::new("borrow_cap", "requests", 1, Some(1_000));
+    let borrow = prefer_labels_borrowing(
+        0,
+        0b1,
+        HasRoomRule::new(&[], 0.0, 0.0, 1.0, 0.0, None),
+        2.0,
+        Box::new([(load_col, 1.0)]),
+        Some(under_col),
+        None,
+    );
+    assert!(borrow.needs().signal_cells);
+    assert!(!borrow.needs().loads);
+
+    let pool = vec![
+        Candidate {
+            labels: 0,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            ..candidate(1, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            ..candidate(2, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            ..candidate(3, 0)
+        },
+    ];
+    // Preferred 0: depth=2.0 >= at_least(2.0), borrow_cap=NONE (not required on preferred).
+    // Other 1: depth=0.0, borrow_cap=1.0 -> idle, borrowed.
+    // Other 2: depth=1.0, borrow_cap=1.0 -> at cap, not borrowed.
+    // Other 3: depth=0.0, borrow_cap=0.0 -> non-positive cap, not borrowed.
+    let cells = SignalCells::new(
+        vec![
+            SignalCell::of(2.0, now),
+            SignalCell::NONE,
+            SignalCell::of(0.0, now),
+            SignalCell::of(1.0, now),
+            SignalCell::of(1.0, now),
+            SignalCell::of(1.0, now),
+            SignalCell::of(0.0, now),
+            SignalCell::of(0.0, now),
+        ],
+        2,
+    );
+    let facts = RequestFacts {
+        now_micros: now,
+        signal_cells: Some(&cells),
+        ..RequestFacts::default()
+    };
+    let mut k = kept(4);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+
+    // Missing/stale depth signal on preferred 0 must not trigger borrowing.
+    let stale_cells = SignalCells::new(
+        vec![
+            SignalCell::of(5.0, now - 2_000_000),
+            SignalCell::NONE,
+            SignalCell::of(0.0, now),
+            SignalCell::of(1.0, now),
+            SignalCell::NONE,
+            SignalCell::NONE,
+            SignalCell::NONE,
+            SignalCell::NONE,
+        ],
+        2,
+    );
+    let stale_facts = RequestFacts {
+        now_micros: now,
+        signal_cells: Some(&stale_cells),
+        ..RequestFacts::default()
+    };
+    let mut k = kept(4);
+    borrow.retain(&stale_facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0]);
+}

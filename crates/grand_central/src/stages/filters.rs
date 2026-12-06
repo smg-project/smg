@@ -17,7 +17,7 @@ use crate::{
 pub(crate) mod prefer_labels;
 
 pub use prefer_labels::PreferLabels;
-pub(crate) use prefer_labels::{prefer_labels, prefer_labels_capped};
+pub(crate) use prefer_labels::{prefer_labels, prefer_labels_borrowing, prefer_labels_capped};
 
 /// Ready, breaker closed, not stalled, not draining.
 #[derive(Debug)]

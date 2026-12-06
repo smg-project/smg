@@ -1,5 +1,6 @@
 //! Soft worker-label preference (`prefer-labels`) with optional load-bounded
-//! spillover (`cap`). None of these filters allocates per decision.
+//! spillover (`cap`) or bounded idle borrowing (`borrow`). None of these
+//! filters allocates per decision.
 
 use crate::{
     document::spec::Needs,
@@ -433,6 +434,377 @@ impl Filter for PreferLabelsCapSignals {
     }
 }
 
+/// `prefer-labels` with a `borrow` rule (`busy` when `used >= at_least`,
+/// `idle` when `used < under`): keeps preferred rows alone while any preferred
+/// row is not confirmed busy; once every preferred row reports `used >= at_least`,
+/// keeps preferred rows together with idle non-preferred rows in ascending order;
+/// when no preferred row is present, keeps idle non-preferred rows or falls back
+/// softly to all remaining rows.
+#[derive(Debug)]
+struct PreferLabelsBorrow {
+    labels: PreferLabels,
+    rule: HasRoomRule,
+    at_least: f64,
+}
+
+impl PreferLabelsBorrow {
+    fn retain_with(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &mut Vec<u32>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    ) {
+        self.retain_by(
+            facts,
+            candidates,
+            kept,
+            load,
+            |_, used| used >= self.at_least,
+            |_, used| used < self.rule.bound,
+        );
+    }
+
+    fn retain_by(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &mut Vec<u32>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+        busy: impl Fn(&Candidate, f64) -> bool,
+        idle: impl Fn(&Candidate, f64) -> bool,
+    ) {
+        let sends = self
+            .rule
+            .sent
+            .as_ref()
+            .map(|sent| sent.pass(facts))
+            .filter(|sends| sends.holds_any());
+        match &sends {
+            Some(sends) => by_names!(
+                self,
+                self.rule,
+                retain_rows_by(
+                    facts,
+                    candidates,
+                    kept,
+                    load,
+                    |row| Some(sends.counts(row)),
+                    busy,
+                    idle
+                )
+            ),
+            None => by_names!(
+                self,
+                self.rule,
+                retain_rows_by(facts, candidates, kept, load, |_| None, busy, idle)
+            ),
+        }
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path closure parameters mirror HasRoomRule::rows_by without boxing"
+    )]
+    fn retain_rows_by<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &mut Vec<u32>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+        sent: impl Fn(&Candidate) -> Option<DispatchCounts>,
+        busy: impl Fn(&Candidate, f64) -> bool,
+        idle: impl Fn(&Candidate, f64) -> bool,
+    ) {
+        let asked = self.rule.asked(facts);
+        let mut saw_preferred = false;
+        let mut saw_other = false;
+        let mut all_preferred_busy = true;
+        for &i in kept.iter() {
+            let row = &candidates[i as usize];
+            if !self.labels.prefers(row) {
+                saw_other = true;
+                if saw_preferred && !all_preferred_busy {
+                    break;
+                }
+                continue;
+            }
+            saw_preferred = true;
+            if all_preferred_busy {
+                let is_busy = self.rule.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                    asked,
+                    facts,
+                    row,
+                    load(row),
+                    || sent(row),
+                    |used| busy(row, used),
+                );
+                if !is_busy {
+                    all_preferred_busy = false;
+                    if saw_other {
+                        break;
+                    }
+                }
+            }
+        }
+        if !saw_other {
+            return;
+        }
+        if saw_preferred {
+            if all_preferred_busy {
+                kept.retain(|&i| {
+                    let row = &candidates[i as usize];
+                    self.labels.prefers(row)
+                        || self.rule.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                            asked,
+                            facts,
+                            row,
+                            load(row),
+                            || sent(row),
+                            |used| idle(row, used),
+                        )
+                });
+            } else {
+                kept.retain(|&i| self.labels.prefers(&candidates[i as usize]));
+            }
+            return;
+        }
+        // Degraded: no preferred row remains. Keep idle non-preferred rows if
+        // any exist, otherwise leave `kept` untouched (soft fallback).
+        for at in 0..kept.len() {
+            let i = kept[at];
+            let row = &candidates[i as usize];
+            let is_idle = self.rule.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                asked,
+                facts,
+                row,
+                load(row),
+                || sent(row),
+                |used| idle(row, used),
+            );
+            if is_idle {
+                kept[0] = i;
+                let mut held = 1;
+                for rest in (at + 1)..kept.len() {
+                    let j = kept[rest];
+                    let next = &candidates[j as usize];
+                    let keep = self.rule.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                        asked,
+                        facts,
+                        next,
+                        load(next),
+                        || sent(next),
+                        |used| idle(next, used),
+                    );
+                    kept[held] = j;
+                    held += usize::from(keep);
+                }
+                kept.truncate(held);
+                return;
+            }
+        }
+    }
+}
+
+impl Filter for PreferLabelsBorrow {
+    fn name(&self) -> &'static str {
+        PreferLabels::NAME
+    }
+
+    fn soft(&self) -> bool {
+        true
+    }
+
+    fn row_wise(&self) -> bool {
+        false
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    fn needs(&self) -> Needs {
+        self.rule.needs()
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+        self.labels.prefers(c)
+    }
+
+    fn retain(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        _: &Constraints<'_>,
+        kept: &mut Vec<u32>,
+    ) {
+        self.retain_with(facts, candidates, kept, |row| row.load.as_ref());
+    }
+}
+
+/// [`PreferLabelsBorrow`] under the view's report age limit: reports older than
+/// `max_age_ms` read as absent.
+#[derive(Debug)]
+struct PreferLabelsBorrowWithin {
+    inner: PreferLabelsBorrow,
+    max_age_ms: u64,
+}
+
+impl Filter for PreferLabelsBorrowWithin {
+    fn name(&self) -> &'static str {
+        PreferLabels::NAME
+    }
+
+    fn soft(&self) -> bool {
+        true
+    }
+
+    fn row_wise(&self) -> bool {
+        false
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    fn needs(&self) -> Needs {
+        self.inner.rule.needs()
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+        self.inner.labels.prefers(c)
+    }
+
+    fn retain(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        _: &Constraints<'_>,
+        kept: &mut Vec<u32>,
+    ) {
+        let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
+        self.inner
+            .retain_with(facts, candidates, kept, |row| cutoff.load(row));
+    }
+}
+
+/// [`PreferLabelsBorrow`] where the borrow rule names at least one signal in
+/// `used`, as `under`, or both.
+#[derive(Debug)]
+struct PreferLabelsBorrowSignals {
+    inner: PreferLabelsBorrow,
+    signals: Box<[SignalTerm]>,
+    under_signal: Option<SignalColumn>,
+    max_age_ms: Option<u64>,
+}
+
+impl PreferLabelsBorrowSignals {
+    fn new(
+        labels: PreferLabels,
+        rule: HasRoomRule,
+        at_least: f64,
+        signals: Box<[SignalTerm]>,
+        under_signal: Option<SignalColumn>,
+        max_age_ms: Option<u64>,
+    ) -> Self {
+        let max_age_ms = max_age_ms.filter(|_| rule.loads);
+        Self {
+            inner: PreferLabelsBorrow {
+                labels,
+                rule,
+                at_least,
+            },
+            signals,
+            under_signal,
+            max_age_ms,
+        }
+    }
+
+    #[inline(always)]
+    fn under(&self, used: f64, limit: impl FnOnce(&SignalColumn) -> Option<f64>) -> bool {
+        match &self.under_signal {
+            Some(signal) => limit(signal).is_some_and(|cap| cap > 0.0 && used < cap),
+            None => used < self.inner.rule.bound,
+        }
+    }
+
+    fn retain_with(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &mut Vec<u32>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    ) {
+        let sums = SignalSums::new(facts, &self.signals);
+        let under_oldest = self
+            .under_signal
+            .as_ref()
+            .map_or(0, |under| under.oldest(facts));
+        self.inner.retain_by(
+            facts,
+            candidates,
+            kept,
+            load,
+            |row, used| {
+                let cells = sums.row(row);
+                let (used, whole) = sums.add(used, cells);
+                whole && used >= self.inner.at_least
+            },
+            |row, used| {
+                let cells = sums.row(row);
+                let (used, whole) = sums.add(used, cells);
+                whole && self.under(used, |under| under.among(cells?, under_oldest))
+            },
+        );
+    }
+}
+
+impl Filter for PreferLabelsBorrowSignals {
+    fn name(&self) -> &'static str {
+        PreferLabels::NAME
+    }
+
+    fn soft(&self) -> bool {
+        true
+    }
+
+    fn row_wise(&self) -> bool {
+        false
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            signal_cells: true,
+            ..self.inner.rule.needs()
+        }
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+        self.inner.labels.prefers(c)
+    }
+
+    fn retain(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        _: &Constraints<'_>,
+        kept: &mut Vec<u32>,
+    ) {
+        match self.max_age_ms {
+            Some(max_age_ms) => {
+                let cutoff = LoadReportCutoff::new(facts.now_micros, max_age_ms);
+                self.retain_with(facts, candidates, kept, |row| cutoff.load(row));
+            }
+            None => self.retain_with(facts, candidates, kept, |row| row.load.as_ref()),
+        }
+    }
+}
+
 /// Builds an unbounded `prefer-labels` filter.
 pub(crate) fn prefer_labels(with_mask: u64, without_mask: u64) -> Box<dyn Filter> {
     Box::new(PreferLabels::new(with_mask, without_mask))
@@ -465,5 +837,44 @@ pub(crate) fn prefer_labels_capped(
             max_age_ms,
         }),
         None => Box::new(PreferLabelsCap { labels, rule }),
+    }
+}
+
+/// Builds a `prefer-labels` filter with a `borrow` rule
+/// (`busy` when `used >= at_least`, `idle` when `used < under`).
+pub(crate) fn prefer_labels_borrowing(
+    with_mask: u64,
+    without_mask: u64,
+    rule: HasRoomRule,
+    at_least: f64,
+    signals: Box<[SignalTerm]>,
+    under_signal: Option<SignalColumn>,
+    max_age_ms: Option<u64>,
+) -> Box<dyn Filter> {
+    let labels = PreferLabels::new(with_mask, without_mask);
+    if !signals.is_empty() || under_signal.is_some() {
+        return Box::new(PreferLabelsBorrowSignals::new(
+            labels,
+            rule,
+            at_least,
+            signals,
+            under_signal,
+            max_age_ms,
+        ));
+    }
+    match max_age_ms.filter(|_| rule.loads) {
+        Some(max_age_ms) => Box::new(PreferLabelsBorrowWithin {
+            inner: PreferLabelsBorrow {
+                labels,
+                rule,
+                at_least,
+            },
+            max_age_ms,
+        }),
+        None => Box::new(PreferLabelsBorrow {
+            labels,
+            rule,
+            at_least,
+        }),
     }
 }

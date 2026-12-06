@@ -748,7 +748,7 @@ impl From<FilterStage> for FilterSpec {
 
 /// A built-in filter with its parameters, keyed by the filter's name:
 /// `{ has-room: { used, capacity } }` or `{ prefer-labels: { labels,
-/// without, cap } }`. One key per entry.
+/// without, cap, borrow } }`. One key per entry.
 #[derive(Clone, Debug, PartialEq, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -768,9 +768,10 @@ impl FilterStage {
 }
 
 /// Soft worker-label preference with optional load-bounded spillover
-/// (`cap`). Keeps preferred workers where `labels` match and `without`
-/// do not, spilling over when no preferred worker stands under `cap` or
-/// when none remains.
+/// (`cap`) or bounded idle borrowing (`borrow`). Keeps preferred workers
+/// where `labels` match and `without` do not, spilling over under `cap`
+/// when no preferred worker fits or borrowing idle non-preferred workers
+/// under `borrow` when every preferred worker is busy.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[serde(expecting = "a rule with `labels` or `without`")]
@@ -789,6 +790,11 @@ pub struct PreferLabelsParams {
     /// workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<LoadCapParams>,
+    /// Optional bounded idle borrowing: once every preferred worker's load
+    /// is at least `at_least`, non-preferred workers under `under` join the
+    /// candidates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borrow: Option<BorrowParams>,
 }
 
 /// Load bound for `prefer-labels.cap`: keeps preferred workers where `used < under`.
@@ -822,6 +828,43 @@ pub struct LoadCapParams {
     pub used: BTreeMap<String, f64>,
     /// Upper bound (exclusive) in the units of `used`: a number above zero,
     /// or `signal.<name>`.
+    pub under: Capacity,
+}
+
+/// Bounded idle borrowing rule for `prefer-labels.borrow`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct BorrowParams {
+    /// What a worker holds: field names and their coefficients, summed. At
+    /// least one is required. A name written `signal.<name>` reads a
+    /// signal the document declares. A field or signal of the worker is
+    /// required beside the request's own values. A worker that lacks a
+    /// named value is neither treated as busy nor borrowed as idle.
+    #[serde(deserialize_with = "keyed_once")]
+    #[schemars(extend(
+        "minProperties" = 1,
+        "propertyNames" = {
+            "anyOf": [
+                { "enum": room_fields() },
+                { "pattern": signal_pattern() }
+            ]
+        },
+        "additionalProperties" = {
+            "type": "number",
+            "format": "double",
+            "minimum": -COST_PARAMETER_LIMIT,
+            "maximum": COST_PARAMETER_LIMIT,
+            "not": { "const": 0 }
+        }
+    ))]
+    pub used: BTreeMap<String, f64>,
+    /// Borrowing starts when every preferred worker's `used` is at or above
+    /// this threshold; above zero.
+    #[schemars(extend("exclusiveMinimum" = 0))]
+    pub at_least: f64,
+    /// Non-preferred workers whose `used` is strictly under this bound join
+    /// the candidates: a number above zero, or `signal.<name>`.
     pub under: Capacity,
 }
 

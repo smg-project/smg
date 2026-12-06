@@ -21,7 +21,7 @@ use crate::{
         RELATIVE_MARGIN_LIMIT, SAMPLING_PICKERS, TYPED_FILTERS, TYPED_PICKERS,
     },
     engine::framework::{Filter, Picker, Profile, Scorer, WeightedScorer},
-    load::signals::{column_named, SignalColumn},
+    load::signals::{column_named, SignalColumn, SignalTerm},
     policies::{
         bucket::Bucket,
         cache_aware::{Gates, KvPressure, PrefixAffinity, WarmupSlice},
@@ -31,8 +31,8 @@ use crate::{
     stages::{
         cost_terms::{signal_named, CostTerm},
         filters::{
-            has_room_rule, prefer_labels, prefer_labels_capped, HasRoomRule, HasRoomSignals,
-            PreferLabels,
+            has_room_rule, prefer_labels, prefer_labels_borrowing, prefer_labels_capped,
+            HasRoomRule, HasRoomSignals, PreferLabels,
         },
         pickers::{BestWithTemperature, SampledBest},
         registry::{
@@ -967,8 +967,59 @@ fn has_room_of(
     )
 }
 
+struct BoundRule {
+    rule: HasRoomRule,
+    signals: Box<[SignalTerm]>,
+    under_signal: Option<SignalColumn>,
+}
+
+/// Builds the shared `HasRoomRule` and signal terms for `prefer-labels.cap` and
+/// `prefer-labels.borrow`.
+fn bound_rule_of(
+    used_map: &BTreeMap<String, f64>,
+    at_least: Option<f64>,
+    under_cap: &Capacity,
+    require_worker_for_signal_under: bool,
+    signals: &[SignalColumn],
+    sent: impl FnOnce() -> Arc<DispatchCredit>,
+    at: &At,
+) -> Result<BoundRule, SpecError> {
+    let (first, used) = validate_used_terms(used_map, signals, at)?;
+    if let Some(threshold) = at_least {
+        if !threshold.is_finite() || threshold <= 0.0 {
+            return Err(at.bad("at_least", threshold, "a finite number above zero"));
+        }
+    }
+    let (under, under_signal) = capacity_of_field(under_cap, "under", signals, at)?;
+    let lacks_worker_term = used.terms.is_empty()
+        && used.signal_terms.is_empty()
+        && (require_worker_for_signal_under || under_signal.is_none());
+    if lacks_worker_term {
+        return Err(at.bad(
+            "used",
+            first,
+            "at least one field or signal of the worker beside the request's own values",
+        ));
+    }
+    let reads_sent = used.terms.iter().any(|&(term, _)| term.reads_sent());
+    let rule = HasRoomRule::new(
+        &used.terms,
+        used.request_tokens,
+        used.output_tokens,
+        under,
+        0.0,
+        reads_sent.then(sent),
+    );
+    Ok(BoundRule {
+        rule,
+        signals: used.signal_terms.into_boxed_slice(),
+        under_signal,
+    })
+}
+
 /// Validates `prefer-labels` against `view.labels` and the document's signals,
-/// building the bitmask filter and optional bounded spillover rule.
+/// building the bitmask filter and optional bounded spillover (`cap`) or idle
+/// borrowing (`borrow`) rule.
 fn prefer_labels_of(
     p: &PreferLabelsParams,
     view_labels: &[String],
@@ -1015,36 +1066,52 @@ fn prefer_labels_of(
             ));
         }
     }
-    let Some(cap) = &p.cap else {
-        return Ok(prefer_labels(with_mask, without_mask));
-    };
-    let cap_at = at.sub("cap");
-    let (first, used) = validate_used_terms(&cap.used, signals, &cap_at)?;
-    let (under, under_signal) = capacity_of_field(&cap.under, "under", signals, &cap_at)?;
-    if used.terms.is_empty() && used.signal_terms.is_empty() && under_signal.is_none() {
-        return Err(cap_at.bad(
-            "used",
-            first,
-            "at least one field or signal of the worker beside the request's own values",
-        ));
+    match (&p.cap, &p.borrow) {
+        (Some(_), Some(_)) => Err(SpecError::BadStage {
+            path: at.0.clone(),
+            reason: "`cap` and `borrow` cannot both be set on one `prefer-labels` entry".to_owned(),
+        }),
+        (Some(cap), None) => {
+            let bound = bound_rule_of(
+                &cap.used,
+                None,
+                &cap.under,
+                false,
+                signals,
+                sent,
+                &at.sub("cap"),
+            )?;
+            Ok(prefer_labels_capped(
+                with_mask,
+                without_mask,
+                bound.rule,
+                bound.signals,
+                bound.under_signal,
+                max_age_ms,
+            ))
+        }
+        (None, Some(borrow)) => {
+            let bound = bound_rule_of(
+                &borrow.used,
+                Some(borrow.at_least),
+                &borrow.under,
+                true,
+                signals,
+                sent,
+                &at.sub("borrow"),
+            )?;
+            Ok(prefer_labels_borrowing(
+                with_mask,
+                without_mask,
+                bound.rule,
+                borrow.at_least,
+                bound.signals,
+                bound.under_signal,
+                max_age_ms,
+            ))
+        }
+        (None, None) => Ok(prefer_labels(with_mask, without_mask)),
     }
-    let reads_sent = used.terms.iter().any(|&(term, _)| term.reads_sent());
-    let rule = HasRoomRule::new(
-        &used.terms,
-        used.request_tokens,
-        used.output_tokens,
-        under,
-        0.0,
-        reads_sent.then(sent),
-    );
-    Ok(prefer_labels_capped(
-        with_mask,
-        without_mask,
-        rule,
-        used.signal_terms.into_boxed_slice(),
-        under_signal,
-        max_age_ms,
-    ))
 }
 
 /// What a score entry stands for.
@@ -1250,13 +1317,13 @@ type BuiltProfile = (Profile, bool, Option<Arc<DispatchCredit>>);
 /// its pick. `depth` is
 /// deepened to what the built stages read of a request's block hashes.
 ///
-/// The build reads four values of the view and no header: the block size,
-/// the boundaries and the bound of block hashes off `view`, and the age
-/// limit of load reports through `from`, whose reading the document's
-/// build makes of the view's field. The keep of a profile across a new
-/// header list rests on that (`AppliedSpec::keep_from`). `shared` answers
-/// the count of sends that an earlier profile's stages asked for under the
-/// same two send settings.
+/// The build reads five values of the view and no header: the block size,
+/// the boundaries, the bound of block hashes, the label selectors off
+/// `view`, and the age limit of load reports through `from`, whose reading
+/// the document's build makes of the view's field. The keep of a profile
+/// across a new header list rests on that (`AppliedSpec::keep_from`). `shared`
+/// answers the count of sends that an earlier profile's stages asked for
+/// under the same two send settings.
 pub(super) fn check_profile(
     name: &str,
     p: &ProfileSpec,
