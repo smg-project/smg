@@ -1586,8 +1586,9 @@ const MAX_ADMISSION_LOAD_LIMITS: usize = 4;
 /// under one hour.
 const MAX_ADMISSION_WAIT_MS: u32 = 3_599_999;
 
-/// The most limits an admission lists.
-const MAX_ADMISSION_LIMITS: usize = 4;
+/// The most limits an admission lists. The engine's word of a request's
+/// charge names each limit of a list in one bit of four.
+pub(crate) const MAX_ADMISSION_LIMITS: usize = 4;
 
 /// The most entries an admission's `bands` lists.
 const MAX_ADMISSION_BANDS: usize = 4;

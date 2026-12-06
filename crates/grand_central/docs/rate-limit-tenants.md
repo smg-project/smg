@@ -124,14 +124,17 @@ The three kinds cost a fleet differently, so each can have a number of its own:
 | Cached input | The part of a prompt that the worker takes from its cache. | `cached_tokens_per_minute` |
 | Output | The tokens of the answer. | `output_tokens_per_minute` |
 
-- The first time a worker is sought for a request, its whole prompt is charged to the uncached budget.
-- The other two budgets are charged nothing then, and the request only needs each of them out of debt.
+- The first time a worker is sought for a request, the gateway estimates how much of its prompt a worker already holds.
+- That part is charged to the cached budget, and the rest of the prompt to the uncached budget.
+- The estimate is taken where the request's profile reads which workers hold a prompt, as the `cache_aware` preset does.
+- With no estimate the whole prompt is charged to the uncached budget: under any other profile, and for a request sent to a prefill worker and a decode worker.
+- A budget that is charged nothing then refuses the request only while it is below zero: the output budget always, and the cached budget with no estimate.
 - When the request succeeds, the counts of the worker's answer correct each budget, where the route reports them: the cached part, the rest of the prompt, and the answer.
 - A long answer can take the output budget into debt, and the next requests are refused until the refill has paid it.
 
-Size the uncached budget for whole prompts, cached or not.
-A prompt over `uncached_tokens_per_minute` times the admission's `share` is refused each time, with no time to retry.
-Until their ends correct it, the requests in flight hold their whole prompts on that budget.
+Size the uncached budget for whole prompts: a prompt that no worker holds is charged whole, and so is every prompt with no estimate.
+A charge over `uncached_tokens_per_minute` times the admission's `share` is refused each time, with no time to retry.
+Until their ends correct it, the requests in flight hold what they were charged on that budget.
 
 Not every route of the gateway reads a cached part.
 A gRPC generation states it, and so does an HTTP answer with usage, where the worker writes it.
