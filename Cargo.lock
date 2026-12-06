@@ -7625,6 +7625,8 @@ dependencies = [
 name = "smg-gateway-api"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
+ "futures",
  "http",
  "k8s-openapi",
  "kube",
@@ -7633,6 +7635,8 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
