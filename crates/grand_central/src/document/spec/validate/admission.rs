@@ -58,8 +58,10 @@ const BOTH_ENDS: &str = "a range with both min and max";
 
 /// What a load limit that is refused its own term is told
 /// ([`AdmissionLoadLimit::UNCACHED_TOKENS`]): which load limit takes the name.
+/// The standalone service takes it there too, so the reason names the
+/// build and no host.
 const UNCACHED_ELSEWHERE: &str =
-    "a name this load limit takes: a load limit of the `single` side reads it, in a host's own process";
+    "a name this load limit takes: a load limit of the `single` side reads it, in a build with the engine over worker lists";
 
 /// What a build lacks under an admission that is on and states a limit:
 /// without the engine over worker lists no engine counts a limit.
@@ -127,9 +129,11 @@ pub(super) struct Host {
     /// Whether the host states each request's tenant.
     pub(super) states_tenants: bool,
     /// Whether the host's engine sizes a held request by its estimate of
-    /// the prompt left to prefill: the engine over worker lists, in a
-    /// host's own process. A load limit of such a host takes the name of the
-    /// load limit's own term ([`AdmissionLoadLimit::UNCACHED_TOKENS`]).
+    /// the prompt left to prefill: the engine over worker lists does, in a
+    /// host's own process and in the standalone service. It is the build's
+    /// word, and no catalog's: a build without that engine sizes none. A
+    /// load limit of such a host takes the name of the load limit's own
+    /// term ([`AdmissionLoadLimit::UNCACHED_TOKENS`]).
     pub(super) sizes_by_estimate: bool,
     /// Whether the host's requests are made of frames: the limits of such
     /// a host correct a kind at a single request's end, and at no pair's.

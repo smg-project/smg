@@ -267,4 +267,3 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
-| Size a held request by the tokens its worker still has to compute | A controller refuses a spec whose load limit reads `sent.uncached_tokens`. |

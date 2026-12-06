@@ -1295,11 +1295,11 @@ fn the_bindings_of_one_admission_state_the_same_labels() {
 /// that names it alone counts the engine's own sends, and its coefficient
 /// is held as theirs. The name is taken where the host's engine sizes a
 /// held request by its estimate: the engine over worker lists, in a host's
-/// own process. Everywhere else it is refused as any name that a load limit
+/// own process and in a host that reads no `share`, as the standalone
+/// service is. Everywhere else it is refused as any name that a load limit
 /// does not know, at the same path and in the same kind: on a load limit of
-/// a pair's side or of the encoders, under a host that reads no `share`, as
-/// the standalone service is, and in a build without that engine. The
-/// reason says which load limit takes the name.
+/// a pair's side or of the encoders, under either host, and in a build
+/// without that engine. The reason says which load limit takes the name.
 #[test]
 fn a_load_limit_of_the_single_side_names_the_tokens_left_to_prefill() {
     let named = |pool: Option<&str>, coefficient: f64| {
@@ -1331,12 +1331,20 @@ fn a_load_limit_of_the_single_side_names_the_tokens_left_to_prefill() {
             let document = named(None, coefficient);
             assert_eq!(refused_field(&document), bad(path, written));
         }
+        // A host that reads no `share` takes the name on the same side,
+        // and refuses it on the others.
         let serves = StageRegistry::builtin().reading_no_share();
-        let refused = named(None, 1.0).validate_in(&serves, &[]);
-        let refused = match refused.expect_err("a refused document") {
-            SpecError::BadField { path, value, .. } => (path, value),
-            other => (other.field_path(), other.to_string()),
-        };
-        assert_eq!(refused, unknown, "a host that reads no share");
+        for side in [None, Some("single")] {
+            let taken = named(side, 1.0).validate_in(&serves, &[]);
+            assert!(taken.is_ok(), "{side:?} under a host that reads no share");
+        }
+        for side in ["prefill", "decode", "encode"] {
+            let refused = named(Some(side), 1.0).validate_in(&serves, &[]);
+            let refused = match refused.expect_err("a refused document") {
+                SpecError::BadField { path, value, .. } => (path, value),
+                other => (other.field_path(), other.to_string()),
+            };
+            assert_eq!(refused, unknown, "{side} under a host that reads no share");
+        }
     }
 }
