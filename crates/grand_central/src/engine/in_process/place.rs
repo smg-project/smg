@@ -130,6 +130,7 @@ use super::{
     encode::{splits, EncodeLists},
     made::{leads_a_prompt, ready, Made, Sent, Stated},
     request::{matched_of, plain_of, shown, ByKeptName, PlaceRequest, Ticket},
+    sheds::Owed,
     unplaced::{GivenUp, Turn, Unplaced},
     InProcess, Loaded, WorkerLists,
 };
@@ -1698,6 +1699,12 @@ impl InProcess {
     /// of every read of it, and a first attempt whose band was cut is
     /// counted ([`Self::render_series`]).
     ///
+    /// A call that answers a shed counts it, by its reason and by the name
+    /// it is answered under ([`Self::render_series`]): once a call, whatever
+    /// number of decisions the call made, and under the name the call
+    /// answers. Every request pays one test of the call's answer for it,
+    /// where the answer is final.
+    ///
     /// # Errors
     ///
     /// [`Unplaced`]: why the request has no worker. Where a decision
@@ -1708,6 +1715,31 @@ impl InProcess {
     ///
     /// [`Prompt::entry`]: super::request::Prompt::entry
     pub fn place<'a>(&'static self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
+        let placed = self.placed(request);
+        // The call's answer is final here. A shed's two words are copied
+        // out of the answer where it stands, and its count is owed until
+        // the answer is handed on. No address of the answer is taken and
+        // no call stands between its making and its hand-over, so it is
+        // written once, into the host's room.
+        let _owed = if let Err(Unplaced::Shed {
+            reason, emptied_by, ..
+        }) = placed
+        {
+            Some(Owed {
+                engine: self,
+                reason,
+                name: emptied_by,
+            })
+        } else {
+            None
+        };
+        placed
+    }
+
+    /// What [`Self::place`] answers, with nothing counted: the request's
+    /// decision under the document in force where the call began. It has
+    /// the one caller, which tests the answer as one value.
+    fn placed<'a>(&'static self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
         if request.encode.is_some() && !matches!(request.lists, WorkerLists::Encode(_)) {
             return Err(declined(ENCODE_ITEMS));
         }

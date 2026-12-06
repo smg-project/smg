@@ -956,16 +956,17 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 /// spells such a name there: a refusal reads a constant of the list or a
 /// stage's own name. A new word written at one of those places then enters
 /// by the list. No other file of the two folders declares a constant of
-/// one bare word but ten, none a name the engine refuses under: the names
-/// of the stock filter `has-capacity`, of the stock pickers `round-robin`,
-/// `manual`, `best` and `passthrough` and of the stock scorers
-/// `consistent-hash`, `bucket` and `least-cost`, which the stock table
-/// holds, a header's name, and the word of a room that no road wrote,
-/// which no decision leaves the engine with.
+/// one bare word but eleven, none a name the engine refuses under: the
+/// names of the stock filter `has-capacity`, of the stock pickers
+/// `round-robin`, `manual`, `best` and `passthrough` and of the stock
+/// scorers `consistent-hash`, `bucket` and `least-cost`, which the stock
+/// table holds, a header's name, the word of a room that no road wrote,
+/// which no decision leaves the engine with, and the label `other`, under
+/// which the series of the sheds counts each name past its sixty-fourth.
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     // Each by its file and what the guard says of it behind the line.
-    const OTHER_WORDS: [(&str, &str); 10] = [
+    const OTHER_WORDS: [(&str, &str); 11] = [
         (
             "src/engine/framework.rs:",
             ": the constant UNWRITTEN spells \"unwritten\"",
@@ -1001,6 +1002,10 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
         (
             "src/engine/in_process/pair/mod.rs:",
             ": the constant HAS_CAPACITY spells \"has-capacity\"",
+        ),
+        (
+            "src/engine/in_process/sheds.rs:",
+            ": the constant OTHER spells \"other\"",
         ),
         (
             "src/service/protocol.rs:",

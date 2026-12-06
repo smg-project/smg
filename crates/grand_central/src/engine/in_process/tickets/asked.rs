@@ -318,6 +318,9 @@ impl InProcess {
         if file.closed {
             drop(file);
             gone(link, id);
+            // The close's shed is this host's own answer, and is counted
+            // as one.
+            self.count_shed(ShedReason::PolicyDeclined, ADMISSION_CLOSED);
             return Unplaced::Shed {
                 reason: ShedReason::PolicyDeclined,
                 emptied_by: ADMISSION_CLOSED,
@@ -543,6 +546,9 @@ impl InProcess {
         if let Some((judged, reason, emptied_by)) = refused {
             drop(file);
             admitted.judged(admission, request.priority, judged);
+            // The host refuses its own ticket here: the shed is its own
+            // answer, and is counted as one.
+            self.count_shed(reason, emptied_by);
             return Some(Unplaced::Shed {
                 reason,
                 emptied_by,

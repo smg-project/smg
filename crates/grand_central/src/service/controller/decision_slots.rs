@@ -1128,7 +1128,10 @@ impl Deciding {
 
     /// One request's decision with the term both reads of the fence showed
     /// and, where it is a pick, the lease issued for it with what is left
-    /// of its dispatch span, or the reason its answer is `Busy`.
+    /// of its dispatch span, or the reason its answer is `Busy`. A shed
+    /// that leaves is counted on the engine's page, by its reason and by
+    /// the name it was shed under. A decode call's shed is not: it refuses
+    /// no request.
     fn decide(&mut self, request: &Checked, gateway: GatewayId, received: Instant) -> Answered {
         let Reads {
             store,
@@ -1248,10 +1251,24 @@ impl Deciding {
             };
             let Some((busy, ended)) = failed else {
                 return match filed {
-                    Ok(lease) => Ok((
+                    // No lease: a shed, or a ticket. The answer leaves from
+                    // here, so a shed is counted here, by its reason and by
+                    // the name it was shed under: one that `Busy` answers
+                    // in its stead, above and below, counts nothing. A
+                    // decode call behind a pair's held prefill counts
+                    // nothing either: its pair stands as it stood, and its
+                    // gateway keeps the decode first decided. A pick runs
+                    // none of this arm.
+                    Ok(None) => {
+                        if !matches!(entry, Entry::Decode(_)) {
+                            world.front().count_answered(&decision);
+                        }
+                        Ok((term, decision, None))
+                    }
+                    Ok(Some(lease)) => Ok((
                         term,
                         decision,
-                        lease.map(|lease| wire::Leased {
+                        Some(wire::Leased {
                             lease,
                             beside: match beside {
                                 FiledBeside::Alone => wire::Beside::Alone,

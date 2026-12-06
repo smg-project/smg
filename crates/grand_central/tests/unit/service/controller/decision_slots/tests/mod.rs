@@ -764,6 +764,15 @@ fn declined(reason: proto::ShedReason, stage: &str) -> Outcome {
     })
 }
 
+/// The rows of the sheds' family on the page of `store`'s engine, as a
+/// scrape of its controller reads them.
+pub(crate) fn sheds(store: &MemoryStore) -> Vec<String> {
+    let mut page = String::new();
+    store.deciding(|world| world.applied().render_series(&mut page));
+    let family = |row: &&str| row.starts_with("smg_policy_sheds_total{");
+    page.lines().filter(family).map(str::to_owned).collect()
+}
+
 #[tokio::test]
 async fn a_decision_names_a_registered_worker_under_the_leaders_term() {
     let mut bed = leading([]);

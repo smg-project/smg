@@ -34,7 +34,8 @@ async fn a_first_ask_with_no_answer_waits_on_the_hosts_own_ticket() {
 /// close ends them. A request over the cap is shed under the admission's
 /// name, until a ticket given up frees its place. One behind the close
 /// is shed under the close's name. The close's line counts the tickets
-/// it ended, and the controller is told of none.
+/// it ended, and the controller is told of none. Each of the two sheds is
+/// the host's own answer: its page counts each once, by reason and name.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_tickets_keep_the_admissions_cap_and_end_at_its_close() {
     // A window for each ask of the case: an ask with no credit sends none.
@@ -69,6 +70,12 @@ async fn the_hosts_own_tickets_keep_the_admissions_cap_and_end_at_its_close() {
     let declined = shed(ShedReason::PolicyDeclined, ADMISSION_CLOSED);
     let refused = unanswered(&host, &mut peer, &request).await;
     assert_eq!(refused.err(), Some(declined));
+    // The host answered both sheds itself, and counts each once.
+    let sheds = [
+        r#"smg_policy_sheds_total{reason="flow-limit",name="admission"} 1"#,
+        r#"smg_policy_sheds_total{reason="policy-declined",name="admission-closed"} 1"#,
+    ];
+    assert_eq!(shed_rows(host.engine), sheds);
 }
 
 /// The host decides by itself a request its own document does not hold:

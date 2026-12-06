@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::InProcess;
-use crate::engine::framework::render_spec;
+use crate::engine::{framework::render_spec, Engine};
 
 /// The documents an engine was handed, by what became of each: the two
 /// counts of `smg_policy_spec_apply_total`. The engine's own, for its
@@ -175,6 +175,39 @@ impl InProcess {
     ///   the host places behind a pick it gave up counts nothing there:
     ///   its controller judged that request.
     ///
+    /// The sheds' one, under any document, from the engine's first shed on:
+    ///
+    /// - `smg_policy_sheds_total{reason,name}`, a counter: the sheds the
+    ///   engine answered. `reason` is `saturated`, `flow-limit`,
+    ///   `no-endpoints`, `policy-declined` or `deadline`. `name` is the
+    ///   stage or the check that stopped the decision, as the shed states
+    ///   it: a built-in stage's kind, a check's own name, or a stage's
+    ///   name as the document writes it. No label names a model, a
+    ///   binding or a tenant. A row stands from its first shed on, so no
+    ///   row reads zero, and the family is not written before the first
+    ///   shed. The engine keeps 64 names for its life, in the order their
+    ///   first shed came, and counts a shed under a later name as `other`.
+    ///   The counts are the engine's own, so they go on across the
+    ///   documents put in force.
+    ///
+    ///   A placing call counts the shed it answers its host, once a call
+    ///   and under the name the call answers: a decision's shed that the
+    ///   call takes back counts nothing ([`Self::place`],
+    ///   [`Self::place_overriding`]). A whole decision that a host asks for
+    ///   counts its shed where it is handed over ([`Self::decide_at`],
+    ///   [`Self::decide_encode_at`]). A pair's decode decided again counts
+    ///   nothing: a call that takes no decode leaves the pair as it stood,
+    ///   and refuses no request. A shadow profile's decision is no answer,
+    ///   and counts nothing. An entry that decides over a host's lists and
+    ///   issues no lease counts nothing: its caller answers the request.
+    ///
+    ///   The engine that decides a shed counts it. A controller counts
+    ///   each shed that leaves it, but for a decode call's, and none that
+    ///   `Busy` answers in its stead. A host under a controller counts
+    ///   nothing for a shed that its controller's answer states. It counts
+    ///   the sheds of its own engine, where that engine decides the
+    ///   request, and the refusal of a ticket of its own.
+    ///
     /// The spec's two, under every document, behind the others:
     ///
     /// - `smg_policy_spec_generation`, a gauge with no label: the
@@ -202,7 +235,8 @@ impl InProcess {
     /// line ahead of its rows, and a family with no row is not written.
     /// A label's value is escaped as the format asks: a backslash, a
     /// quote and a line feed. Under a document that asks for none of the
-    /// other families the spec's two are all that `out` gains.
+    /// other families, the spec's two are all that `out` gains from an
+    /// engine that answered no shed.
     ///
     /// The call is a scrape's, and no request's path makes it. A read
     /// that holds a lock copies its rows out under it and writes their
@@ -217,24 +251,29 @@ impl InProcess {
     }
 
     /// Appends every family of [`Self::render_series`] but the spec's two
-    /// to `out`: the admissions' and the tenants' cut. It is the page of a
-    /// host whose recorder writes the spec's two names itself, as a
-    /// controller's does of the spec its source keeps: a family is one
+    /// to `out`: the admissions', the tenants' cut and the sheds. It is the
+    /// page of a host whose recorder writes the spec's two names itself, as
+    /// a controller's does of the spec its source keeps: a family is one
     /// writer's on a page. Under a document that asks for none of these
-    /// families `out` is left as it was, to the byte.
+    /// families, an engine that answered no shed leaves `out` as it was,
+    /// to the byte.
     pub(crate) fn render_admissions(&self, out: &mut String) {
         let document = self.in_force();
         let engine = document.spec.engine();
         engine.render_tenant_cuts(self.band_cuts.load(Ordering::Relaxed), out);
-        if engine.admitted().is_none() {
-            return;
+        if engine.admitted().is_some() {
+            let waiting = self.tickets.waiting();
+            // A host under a controller files the tickets it minted itself
+            // beside the engine's own: the gauge reads both.
+            #[cfg(feature = "follower")]
+            let waiting = self.asked_waiting(waiting);
+            engine.render_series(&waiting, out);
         }
-        let waiting = self.tickets.waiting();
-        // A host under a controller files the tickets it minted itself
-        // beside the engine's own: the gauge reads both.
-        #[cfg(feature = "follower")]
-        let waiting = self.asked_waiting(waiting);
-        engine.render_series(&waiting, out);
+        // The sheds stand behind the admissions', under any document: the
+        // counts are the engine's own, and no document's.
+        let mut sheds = Vec::new();
+        self.sheds_told(|reason, name, count| sheds.push((reason, name, count)));
+        Engine::render_sheds(&sheds, out);
     }
 }
 

@@ -4,6 +4,7 @@
 //! lost to a panic.
 
 use super::*;
+use crate::engine::in_process::sheds::tests::rows as shed_rows;
 
 /// The engine's entry answers as the three lists' own decision and issues
 /// the pair's lease alone: of two engines made alike, the one asked through
@@ -135,6 +136,10 @@ async fn the_engines_entries_read_the_load_reports_a_pairs_first_decision_reads(
 /// the other workers' wire by them. The engine declines that request, as it
 /// declines a pair one of whose workers is dialed on a wire the request
 /// does not state.
+///
+/// The entry that issues a lease counts each shed and each decline it
+/// hands over, by reason and name, on the engine's page. The entry that
+/// issues nothing counts none: its caller answers the request.
 #[test]
 fn a_request_shed_or_declined_by_its_wires_issues_nothing_and_places_no_key() {
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
@@ -157,6 +162,8 @@ fn a_request_shed_or_declined_by_its_wires_issues_nothing_and_places_no_key() {
     assert!(decided.lease.is_none() && placed.encoders().is_empty());
     assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN);
     assert!(heard.lock().is_empty());
+    let shed = r#"smg_policy_sheds_total{reason="no-endpoints",name="encoders"} 1"#;
+    assert_eq!(shed_rows(entry), [shed], "the shed handed over");
     // In each of the pair's two lists in turn, the first worker is dialed
     // over gRPC. Every other worker of the three lists is dialed over HTTP.
     for list in 0..2 {
@@ -197,6 +204,12 @@ fn a_request_shed_or_declined_by_its_wires_issues_nothing_and_places_no_key() {
         // The decided requests alone took an id and were told.
         assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN + 3);
         assert_eq!(*heard.lock(), [Side::Prefill, Side::Decode].repeat(3));
+        // The entry that issues a lease handed four declines over: one a
+        // wire, and the request with no item. The other entry's three
+        // count nothing.
+        let declines =
+            format!("smg_policy_sheds_total{{reason=\"policy-declined\",name=\"{WIRES}\"}} 4");
+        assert_eq!(shed_rows(entry), [declines], "list {list}");
     }
 }
 
