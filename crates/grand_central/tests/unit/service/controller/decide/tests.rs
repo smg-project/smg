@@ -1657,7 +1657,7 @@ async fn a_stream_reads_whether_its_gateway_takes_tickets_off_its_sessions_versi
     let Outcome::Queue(queue) = outcome(&answer) else {
         panic!("a ticket over a session that takes one: {answer:?}");
     };
-    assert_eq!(queue.ticket, 1 << LeaseId::MINTED_UNDER | 1, "term 1");
+    assert_eq!(queue.ticket >> LeaseId::MINTED_UNDER, 1, "term 1");
 
     // A session that replaces that one under the same term is read by
     // the same stream's next frame: no word yet, then an older version.
@@ -1683,5 +1683,5 @@ async fn a_stream_reads_whether_its_gateway_takes_tickets_off_its_sessions_versi
     assert_eq!(shed_by(&older.answer().await), "admission", "an older one");
 }
 
-/// The first ticket the bed's file mints under term 1.
+/// A ticket's number under term 1: the term over a count of one.
 const FIRST: u64 = 1 << LeaseId::MINTED_UNDER | 1;

@@ -40,9 +40,10 @@
 //! requests with no answer wait on a ticket instead, where a later ask
 //! can mend the cause: one that states a ticket its controller issued,
 //! and a first ask of a band the host's own document holds. That ticket
-//! of the host's own keeps the first ask, whose frame states the
-//! admission's longest wait: the request's next ask sends no frame, and
-//! waits for the first frame's answer. A
+//! of the host's own keeps the first ask while it is out. Its frame states
+//! the admission's longest wait, and the request's next ask sends no frame:
+//! it waits for the first frame's answer. Where no ask is out, the next
+//! ask sends a new frame. A
 //! controller's shed and its queue are the request's answer, but for an
 //! encode request stated again beside a table of another length than its
 //! list, which the host's own engine declines. A host reads the cause of

@@ -298,7 +298,7 @@ fn a_held_pair_takes_a_ticket_under_its_term_on_each_road() {
             pair_answered(&bed, frame, older)
         };
         let ticket = ticket_of(&asking(None, false));
-        assert_eq!(ticket, TERM << LeaseId::MINTED_UNDER | 1, "{road}");
+        assert_eq!(ticket >> LeaseId::MINTED_UNDER, TERM, "{road}");
         assert_eq!(ticket_of(&asking(Some(ticket), false)), ticket, "{road}");
         assert_eq!(booked_on(&bed.0).1, 2, "{road}: a held pair books none");
 
@@ -320,7 +320,7 @@ fn a_pair_that_would_wait_at_the_admissions_cap_is_shed() {
     }
     let held = |n: u8| ticket_of(&pair_answered(&bed, pair_frame(n, false), false));
     let tickets: Vec<u64> = (3..=10).map(held).collect();
-    assert_eq!(tickets[7], TERM << LeaseId::MINTED_UNDER | 8, "eight wait");
+    assert_eq!(tickets[7], tickets[0] + 7, "eight wait");
     let over = pair_answered(&bed, pair_frame(11, false), false);
     let shed = Some((ShedReason::FlowLimit, ADMISSION));
     assert_eq!(shed_of(&over), shed, "the ninth is shed");

@@ -236,7 +236,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 - This time the gateway waits for the answer as long as the ticket still has time, not 5 ms.
   With no answer the request keeps its ticket, and the gateway asks again.
 - When its first question gets no answer, the gateway does not decide by itself a request in a priority class that its own spec holds.
-  It holds the request on its own ticket, which keeps that first question: it waits for the answer and sends no second question meanwhile.
+  It holds the request on its own ticket, which keeps a question still out: it waits for that answer, and asks again where none is.
 - A gateway holds at most one request fewer than its limit on requests in flight (`--max-concurrent-requests`).
   A request over that count gets a 429 `policy_hold_full` at once, with the header `Retry-After: 1`.
 - A gateway's admission metrics count a request held on the gateway's own ticket as `held`.

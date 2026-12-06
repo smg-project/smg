@@ -55,8 +55,8 @@
 //! it decides under the document its controller runs. A request that
 //! states its controller's ticket is not decided so: it keeps the ticket
 //! and asks again. Nor is a first ask of a band that the document holds
-//! under `enforce`: it waits on a ticket of the gateway's own, and asks
-//! again too. The `Welcome` tells
+//! under `enforce`: it waits on a ticket of the gateway's own, which keeps
+//! an ask still out, and asks again where none is. The `Welcome` tells
 //! the number of the generation that stands. Behind it the session pushes
 //! that generation's document, whatever number the `Hello` states: a
 //! controller that starts again counts its generations anew, so a number

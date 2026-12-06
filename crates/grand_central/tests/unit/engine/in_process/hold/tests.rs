@@ -688,7 +688,11 @@ fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() 
         panic!("the line is full: {waits:?}");
     };
     let ticket = queue.ticket;
-    assert_eq!(ticket, term | 1, "the term over the file's count");
+    assert_eq!(
+        ticket >> LeaseId::MINTED_UNDER,
+        term >> LeaseId::MINTED_UNDER,
+        "the term over the file's count"
+    );
     let again = ask(1, Some(ticket), true);
     let Decision::Queue(queue) = &again else {
         panic!("the ticket still waits: {again:?}");
