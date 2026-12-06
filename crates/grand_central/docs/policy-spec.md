@@ -435,6 +435,7 @@ At `queue_size` tickets the next request is shed under `admission`.
 
 An entry of `bands` sets `queue_timeout_ms` and `queue_size` for a range of the held bands: a longest wait of their own, and a cap of their own beside the admission's.
 A band at its entry's cap is shed the same way, while the other bands still take tickets.
+An entry may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it takes the next room ahead of every higher band.
 
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
@@ -498,6 +499,7 @@ An entry of `bands` states what the hold keeps for the tickets of a range of its
 | `priority` | The entry's bands, from `min` to `max`, inside the admission's `priority`. Write one bound or both. | Required |
 | `queue_size` | The most tickets of those bands in one host, from 1 to the admission's `queue_size`. | The admission's |
 | `queue_timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | The admission's |
+| `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under their longest wait. | Unset: no ageing |
 
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
@@ -538,6 +540,17 @@ An entry of `bands` states what the hold keeps for the tickets of a range of its
 - A pushed spec that changes `bands` puts no ticket out, and each ticket keeps the wait it was told.
   The later entries count the tickets that wait, each by its band.
   A band over its later `queue_size` takes no new ticket until enough of them leave.
+
+- Once the first ticket of an entry's bands has waited the entry's `starvation_threshold_ms`, it is starved.
+  Only that ticket is asked its age: a ticket behind it in the entry waits.
+  Where room opens, the starved tickets are tried first, the lowest band's before the others.
+
+- A starved ticket that fits takes its turn ahead of every higher band, and ahead of a request that arrives.
+  Where none fits, the order goes on without them.
+  A starved turn that is taken up counts as `aged` among the tickets' ends.
+
+- An entry that states no threshold does not age, and neither does a band that no entry names.
+  A threshold stands under the longest wait of its entry's bands, since a ticket ends at that wait.
 
 - A limit states one amount at least, of the five.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.

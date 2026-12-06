@@ -18,6 +18,7 @@ An admission can also set rate limits: [Rate limit tenants](rate-limit-tenants.m
 5. A request in a band that may wait is placed at once while every load limit has room for it, and no request for its model waits ahead of it.
 6. Otherwise the gateway holds the request, and sends its client nothing yet.
 7. Held requests wait in order: the higher band first, then the earlier arrival.
+   Once the first held request of an entry of `bands` has waited the entry's `starvation_threshold_ms`, it goes ahead of that order where it fits.
 8. When there is room again, the first held request is placed like any other.
 9. A request that waits past its longest wait is refused, and so is a new one that finds the hold full.
 10. At a shutdown, the gateway refuses every request that it still holds.
@@ -183,6 +184,10 @@ An entry of the admission's `bands` sets a longest wait and a cap for a range of
 The entry names its bands by `priority`, and states `queue_timeout_ms`, `queue_size` or both for them.
 A request of a band at its entry's cap is refused as at a full hold, while the other bands' requests are still held.
 A band that no entry names keeps the admission's two, and the admission's `queue_size` still bounds every band together.
+
+An entry can also state `starvation_threshold_ms`: the age at which its first waiting request is starved.
+Where room opens, a starved request that fits goes ahead of every higher band, and ahead of a request that arrives.
+An entry that states no threshold does not age, and neither does a band that no entry names.
 [Admissions](policy-spec.md#admissions) has the entry's fields and rules.
 
 ## Load limits
@@ -399,6 +404,7 @@ The values of `end`:
 | `end` | How the wait ended |
 |---|---|
 | `turn` | The request's turn came, and the gateway asked again for a worker. |
+| `aged` | The same, where the turn came to a starved request ahead of the order. It counts in the place of `turn`. |
 | `waited` | The request waited past its longest wait. |
 | `closed` | The request was still held at the gateway's shutdown. |
 | `client` | The gateway gave the ticket up, as when the client left. |
@@ -420,7 +426,7 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 | A worker's load figures lag behind its work. | A report then misses the newest sends, and the load limit reads low until one does. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag, where a stage reads the tally. |
 | `sent_report_delay_ms` is longer than that lag. | The load limit counts a send beside the report that states it, and reads high by each such send until a report sampled past the delay: requests that fit wait. |
 | One worker fills while others have room. | A load limit counts the pool, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |
-| Higher bands keep arriving, and the lowest never gets its turn. | `queue_timeout_ms`, or the band's own, bounds the wait; the counts by band show it. |
+| Higher bands keep arriving, and the lowest never gets its turn. | `queue_timeout_ms`, or the band's own, bounds the wait; the counts by band show it. A `starvation_threshold_ms` in the band's entry lets the entry's first request go ahead. |
 | The hold fills. | A new request that would wait is refused: 429 `policy_hold_full`, counted as `full`. Alert on `full` rising, or on `smg_policy_admission_held` near `queue_size`: the controller's series, where there is one. |
 | A band reaches its entry's `queue_size`. | Its next request is refused the same way and counted as `full` under its band, while the other bands still take tickets. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep `queue_timeout_ms`, and each band's own, under that proxy's idle time. |

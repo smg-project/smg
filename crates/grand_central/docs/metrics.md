@@ -417,6 +417,11 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - `turn` is a turn that the request's next ask took up, and `abandoned` one that no ask took up within the turn's bound.
   `waited` is a ticket past its longest wait, `closed` one that was on file at the host's shutdown, and `client` one its host gave up.
 
+- An admission whose entries of `bands` state a `starvation_threshold_ms` writes a sixth end, `aged`.
+  It is a taken-up turn that came to its ticket starved, ahead of the order, and it counts in the place of `turn`.
+
+- An admission that states no threshold writes that row only where its name counted one under an earlier spec.
+
 - A turn that no ask took up before the shutdown counts as `closed` there, by the wait to its turn.
   The ask that takes it up counts none.
 

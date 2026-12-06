@@ -70,7 +70,9 @@
 //! place`) of a single request's cell. `--bands 1` has the admission of
 //! such a run list an entry of `bands` for the requests' band, with a cap
 //! and a longest wait of its own: each ticket then reads its entry's words
-//! and is counted under its entry. `--admission shared` names one under
+//! and is counted under its entry. `--bands 2` has that entry state the age
+//! at which its first ticket is starved too: no ticket of the run waits so
+//! long, and each turn asks. `--admission shared` names one under
 //! `count-only` at a `share` under 1 that holds their band: each request
 //! books its part as under `enforced`. `--admission shared-unheld` names
 //! that one where it holds no band of theirs. `--admission elsewhere` names
@@ -1920,6 +1922,9 @@ struct Run {
     /// of `bands` for the band of the cell's requests: the bench's
     /// `admitted` file reads it.
     bands: bool,
+    /// Whether that entry states the age at which its first ticket is
+    /// starved, too (`--bands 2`).
+    ages: bool,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -2013,6 +2018,7 @@ fn run() -> Run {
         elsewhere: false,
         elsewhere_encoders: false,
         bands: false,
+        ages: false,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -2068,7 +2074,7 @@ fn run() -> Run {
                     other => panic!("no admission {other}"),
                 };
             }
-            "--bands" => run.bands = number() != 0,
+            "--bands" => (run.bands, run.ages) = (number() != 0, number() == 2),
             "--callers" => run.callers = number() as usize,
             "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),
