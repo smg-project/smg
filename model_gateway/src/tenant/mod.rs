@@ -2,7 +2,7 @@
 
 use std::{
     fmt::{self, Write as _},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     sync::{Arc, LazyLock},
 };
 
@@ -33,6 +33,7 @@ impl TenantIdentity {
         match self {
             Self::Authenticated(id) => prefixed_key("auth:", &id),
             Self::Header(id) => prefixed_key("header:", &id),
+            Self::IpAddress(IpAddr::V4(addr)) => ipv4_key(addr),
             Self::IpAddress(addr) => prefixed_key("ip:", &addr),
             Self::Anonymous => ANONYMOUS_TENANT_KEY.clone(),
             Self::Explicit(key) => TenantKey::from(key),
@@ -54,6 +55,38 @@ fn prefixed_key(prefix: &str, id: &dyn fmt::Display) -> TenantKey {
         }
     }
     TenantKey::from(format!("{prefix}{id}"))
+}
+
+/// The longest key of an IPv4 caller: `ip:` and four three-digit octets.
+const IPV4_KEY_LEN: usize = "ip:255.255.255.255".len();
+
+/// `ip:<a.b.c.d>`, the text [`prefixed_key`] writes for the address, with
+/// the octets laid out as digits by hand: every request that names no tenant
+/// takes this key, and the format machinery cost about twice the rest of it.
+fn ipv4_key(addr: Ipv4Addr) -> TenantKey {
+    let mut text = [0u8; IPV4_KEY_LEN];
+    text[..3].copy_from_slice(b"ip:");
+    let mut len = 3;
+    for (i, octet) in addr.octets().into_iter().enumerate() {
+        if i > 0 {
+            text[len] = b'.';
+            len += 1;
+        }
+        if octet >= 100 {
+            text[len] = b'0' + octet / 100;
+            len += 1;
+        }
+        if octet >= 10 {
+            text[len] = b'0' + octet / 10 % 10;
+            len += 1;
+        }
+        text[len] = b'0' + octet % 10;
+        len += 1;
+    }
+    match std::str::from_utf8(&text[..len]) {
+        Ok(text) => TenantKey::new(text),
+        Err(_) => prefixed_key("ip:", &addr),
+    }
 }
 
 /// A fixed-capacity text buffer on the stack, written through [`fmt::Write`];
