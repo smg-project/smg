@@ -697,6 +697,40 @@ fn the_kv_event_set_renders_the_same_through_kept_handles() {
     }
 }
 
+/// The records of an applied batch, taken through one lookup of the
+/// worker's handles, render as its separate records of blocks, lag and
+/// batch do, kept and built; a count of zero and an unknown lag record
+/// nothing.
+#[test]
+fn an_applied_batch_renders_as_its_separate_records() {
+    let separate = || {
+        Metrics::record_kv_event_blocks("grpc://w:1", "stored", 3);
+        Metrics::record_kv_event_blocks("grpc://w:1", "removed", 1);
+        Metrics::record_kv_event_lag("grpc://w:1", 0.25);
+        Metrics::record_kv_event_batch("grpc://w:1", "applied");
+        Metrics::record_kv_event_batch("grpc://w:2", "load_only");
+    };
+    let applied = || {
+        Metrics::record_kv_event_applied("grpc://w:1", "stored", 3, 1, Some(0.25), "applied");
+        Metrics::record_kv_event_applied("grpc://w:2", "stored", 0, 0, None, "load_only");
+    };
+    for keep in [false, true] {
+        let render = |records: &dyn Fn()| {
+            render_with_recorder(|| {
+                handles::force_on_this_thread(Some(keep));
+                records();
+                handles::reset();
+            })
+        };
+        let (got, want) = (render(&applied), render(&separate));
+        assert_eq!(sorted_series(&got), sorted_series(&want), "keep {keep}");
+        assert!(
+            got.contains("smg_kv_event_lag_seconds_count{worker=\"grpc://w:1\"} 1"),
+            "keep {keep}:\n{got}"
+        );
+    }
+}
+
 /// The KV-event set is per-worker series: through kept handles a batch's
 /// records land on the recorder's own series, a retirement drops the kept
 /// handles (a batch racing the removal feeds nothing), and a

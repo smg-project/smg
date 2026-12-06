@@ -209,14 +209,14 @@ pub fn apply_counted<I: BlockIndex>(
     apply_events(&batch.events, worker_id, indexer, worker_blocks);
     let took = started.elapsed();
     record_not_indexed(worker_url, &worker_blocks.counters, &counters_before);
-    if stored_blocks > 0 {
-        Metrics::record_kv_event_blocks(worker_url, stored_op, stored_blocks);
-    }
-    if removed_blocks > 0 {
-        Metrics::record_kv_event_blocks(worker_url, "removed", removed_blocks);
-    }
-    record_lag(worker_url, batch.timestamp);
-    Metrics::record_kv_event_batch(worker_url, disposition);
+    Metrics::record_kv_event_applied(
+        worker_url,
+        stored_op,
+        stored_blocks,
+        removed_blocks,
+        batch_lag(batch.timestamp),
+        disposition,
+    );
     took
 }
 
@@ -238,19 +238,18 @@ fn record_not_indexed(worker_url: &str, after: &WorkerIndexCounters, before: &Wo
     }
 }
 
-/// Age of a batch when applied, from the publisher's wall-clock stamp.
-fn record_lag(worker_url: &str, published_at: f64) {
+/// Age of a batch when applied, from the publisher's wall-clock stamp; none
+/// for an unstamped batch or a stamp ahead of this clock.
+fn batch_lag(published_at: f64) -> Option<f64> {
     if published_at <= 0.0 {
-        return;
+        return None;
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
     let lag = now - published_at;
-    if lag.is_finite() && lag >= 0.0 {
-        Metrics::record_kv_event_lag(worker_url, lag);
-    }
+    (lag.is_finite() && lag >= 0.0).then_some(lag)
 }
 
 /// Convert proto `KvBlocksStored` and apply to the indexer.
