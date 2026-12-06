@@ -1284,7 +1284,9 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   holds it, on the commentary channel or the analysis channel, and the name runs to the next space
   or marker, so a name with a dash or a dot is read whole.
 - **Everything between two messages is framing.** The headers, `<|start|>assistant` and a channel
-  the table does not name are dropped; the body of an unnamed channel is content.
+  the table does not name are dropped; the body of an unnamed channel is content. The table names
+  `analysis` and `commentary` by their prefix, so a channel whose name begins with either and runs
+  on (`analysisX`) is read as that channel: its body is the thought.
 - **A preamble and the model's own tools are the thought.** A commentary message with no recipient,
   a message to `python`, `browser` or `container` on any channel, and an analysis or commentary
   message to any other recipient that is no function read as reasoning, as the gateway's former
