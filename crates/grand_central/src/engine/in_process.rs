@@ -1975,6 +1975,27 @@ impl Loaded<'_, '_> {
         self.decide_without_lease_beside(maker, None, now, None)
     }
 
+    /// [`Self::decide_without_lease`] for a host that states who asks
+    /// ([`Asker`]): a controller, of a frame it decides over one list.
+    ///
+    /// Out of line, unlike [`Self::decide_without_lease_beside`]: laid in
+    /// each call of a frame's decision, the entry's body cost a served
+    /// request more than a call to it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::decide_without_lease`].
+    #[cfg(feature = "controller")]
+    #[inline(never)]
+    pub(crate) fn decide_without_lease_asked(
+        self,
+        maker: &impl LendsLists,
+        asker: &Asker,
+        now: Instant,
+    ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
+        self.decide_without_lease_beside(maker, Some(asker), now, None)
+    }
+
     /// [`Self::decide_without_lease`], lent `sides` for what a pair's
     /// sides' shadows say beside its first decision, the prefill's word
     /// then the decode's: under a document that names a shadow, each side
@@ -1985,7 +2006,8 @@ impl Loaded<'_, '_> {
     /// ([`Self::count_sides`]). A request that is no pair at its prefill
     /// leaves the room as it found it, and so does every request under a
     /// document that names no shadow, which pays one test of that word.
-    /// An entry lent no room is the entry above.
+    /// An entry lent no room is [`Self::decide_without_lease`], or the
+    /// entry a controller calls for a stated asker.
     ///
     /// The entry is stated `asker` too, by a host that states what the
     /// admission step reads of the request's asker ([`Asker`]): a
@@ -2008,8 +2030,8 @@ impl Loaded<'_, '_> {
     /// passes it. A pair that a limit in `enforce` refuses is answered its
     /// shed, ahead of that step.
     ///
-    /// In line in its callers: the entry lent no room keeps the code it
-    /// had.
+    /// In line in its callers: [`Self::decide_without_lease`] keeps the
+    /// code it had.
     ///
     /// # Errors
     ///

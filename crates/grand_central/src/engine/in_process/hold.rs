@@ -123,7 +123,7 @@ use crate::{
 /// What a request's host says of the admission step beside the request.
 /// A host's own process says it by its placing call ([`Self::own`]). A
 /// controller says it of each ask of a gateway, at its own entries: a
-/// single request's and a pair's
+/// single request's (`decide_without_lease_asked`), a pair's
 /// ([`Loaded::decide_without_lease_beside`]), and an encode request's
 /// ([`Loaded::decide_encode_without_lease`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
