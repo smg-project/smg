@@ -2552,17 +2552,14 @@ impl PolicySpec {
         // The admissions, behind the profiles and ahead of the bindings
         // that name them. One that is on asks four words of the host.
         // The engine over worker lists sizes a held request by its
-        // estimate, in a host's own process. The standalone controller's
-        // does not yet: its catalog is the one that reads no share.
-        #[cfg(feature = "in-process")]
-        let sizes_by_estimate = catalog.reads_share();
-        #[cfg(not(feature = "in-process"))]
-        let sizes_by_estimate = false;
+        // estimate wherever a build has it: in a host's own process, and
+        // in the standalone controller by its own index of cache events.
+        // The catalog's word of an admission's share says nothing of it.
         let host = Host {
             states_bands: stated.priorities,
             holds_requests: catalog.holds_requests(),
             states_tenants: stated.tenants,
-            sizes_by_estimate,
+            sizes_by_estimate: cfg!(feature = "in-process"),
             asks_by_frames: catalog.states_places_by_frames(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;

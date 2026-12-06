@@ -81,7 +81,7 @@ flowchart TD
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and the worker's overload state. `has-room` judges one worker. A controller's regime frame sums a model's workers for autoscalers. | The reports' feed in a host that does not spawn the engine's task. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A load limit's `sent.requests` and `sent.tokens` read it, each send at its whole prompt. | Nothing more. |
-| A send at the prompt left to prefill | A load limit of the `single` side reads `sent.uncached_tokens` in a host's own process: [A request's size](#a-requests-size). | That term on a pair's sides, and under a controller. |
+| A send at the prompt left to prefill | A load limit of the `single` side reads `sent.uncached_tokens`, in a host's own process and at a controller: [A request's size](#a-requests-size). | That term on a pair's sides, and a gateway's case of it under a controller. |
 | Count-only | A `shadow` profile decides beside the live one and is only counted. `count-only` judges and counts a request and holds none. A gateway and the standalone service show the counts. | Nothing more. |
 | The gateway's own holds | The priority scheduler, the prefill admission and the request queue. Each gateway runs its own. [The SMG gateway](#the-smg-gateway) keeps the rule for which one holds under the engine. | Nothing more. |
 
@@ -120,8 +120,8 @@ A binding that takes one class by a header can name an admission that its neighb
 ## A request's size
 
 **One new term, by which a load limit sizes a request at the tokens that its worker must compute.**
-Built: the term on a load limit of the `single` side in a host's own process, as far as [Build order](#build-order) says.
-Proposed and not built: a pair's sides, an encode request's part and a controller.
+Built: the term on a load limit of the `single` side, in a host's own process and at a controller, as far as [Build order](#build-order) says.
+Proposed and not built: a pair's sides and an encode request's part.
 A prompt has two parts, and an answer is a third number.
 
 | Kind | What it is | Ahead of the answer, an estimate | At the request's end, a count |
@@ -147,8 +147,8 @@ A profile whose `prefix-affinity` says `spill.uncached_credit: true` keeps a sec
 There a send to a holder counts the prompt left to prefill, and that profile's stages read it.
 
 **A term of a load limit, `sent.uncached_tokens`.**
-A load limit of the `single` side reads it in a host's own process: [Build order](#build-order), piece 12.
-A pair's sides and a controller are still to come: every other load limit refuses the name.
+A load limit of the `single` side reads it, in a host's own process and at a controller: [Build order](#build-order), pieces 12 and 13.
+A pair's sides are still to come: every other load limit refuses the name.
 
 - A load limit that reads it counts a send at its tokens less what the picked worker holds.
   That is the credit's own rule, with its two bounds: never under the floor, never over the whole prompt.
@@ -189,7 +189,8 @@ The request's end is counted by its worker's own numbers, which [a limit](rate-l
 **Where the estimate is taken, and how deep it reads.**
 Built, for a match in a host's own process: the model's index of cache events alone.
 Built, for a load limit of the `single` side there: each road of a host's own process, below.
-No match takes an estimate from a tree or from the record of sent prefixes, and no build takes one under a controller.
+Built, for a load limit of the `single` side at a controller: the controller's own index of cache events, as far as [Build order](#build-order) says.
+No match takes an estimate from a tree or from the record of sent prefixes, and no match takes one under a controller.
 
 | Road | Who takes it, and from what | Its unit, turned into tokens | How deep it reads |
 |---|---|---|---|
@@ -1816,7 +1817,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
 
 Each piece lands alone.
 The crate comes first, count-only before enforce, and the wire late.
-Pieces 8 to 13 are proposed with their sections, pieces 8, 11 and 12 are built in part, and piece 14 is built.
+Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are built in part, and piece 14 is built.
 
 1. **The section's shape.**
    On main: pull request #9834.
@@ -1893,6 +1894,13 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11 and 12 are built i
     The WARN of a read depth of 256 hashes or fewer is said for such a load limit too.
 
 13. **Both under a controller**, whose frame already carries the prompt's tokens and its block hashes.
+
+    Built so far: the term on a load limit of the `single` side, with a request's part at its estimate by the controller's own index of cache events.
+    The cases are the controller's own, over frames that hash tokens: no case of the gateway runs the term under a controller yet.
+
+    A frame that hashes text matches no block of that index.
+    A gateway under a controller hears no cache event, so it hashes a prompt by `view.block_size`, or by 16 tokens where the spec states none.
+    Where a model's workers publish another size, no block of a frame matches the controller's index.
 
 14. **The two new words**: one piece, a marked break of main, and no word of the wire.
 

@@ -530,7 +530,7 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
 
-- A load limit of the `single` side takes one name more, `sent.uncached_tokens`, in a host's own process.
+- A load limit of the `single` side takes one name more, `sent.uncached_tokens`.
   A send counts there at the tokens its worker still has to compute, and a held request at its estimate of that.
   Any other refuses the name: [A request's size](admission.md#a-requests-size) has the rule.
 
