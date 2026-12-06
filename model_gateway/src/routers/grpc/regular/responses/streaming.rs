@@ -548,7 +548,7 @@ async fn process_and_transform_sse_stream(
     let model = original_request.model.clone();
     let created_at = chrono::Utc::now().timestamp() as u64;
     let mut event_emitter = ResponseStreamEventEmitter::new(response_id, model, created_at);
-    event_emitter.set_original_request(ResponsesRequest::clone(&original_request));
+    event_emitter.set_original_request(Arc::clone(&original_request));
     event_emitter.set_effective_tools(effective_tools);
 
     // Emit initial response.created and response.in_progress events (a
@@ -990,7 +990,7 @@ impl Turns {
 async fn execute_tool_loop_streaming_internal(
     ctx: &ResponsesContext,
     mut current_request: ResponsesRequest,
-    original_request: &ResponsesRequest,
+    original_request: &Arc<ResponsesRequest>,
     params: ResponsesCallContext,
     mcp_servers: Vec<McpServerBinding>,
     tx: SseSender,
@@ -1024,7 +1024,7 @@ async fn execute_tool_loop_streaming_internal(
         .as_secs();
     let mut emitter =
         ResponseStreamEventEmitter::new(response_id, current_request.model.clone(), created_at);
-    emitter.set_original_request(original_request.clone());
+    emitter.set_original_request(Arc::clone(original_request));
     emitter.set_effective_tools(current_request.tools.clone());
 
     // Emit initial response.created and response.in_progress events (a
