@@ -369,7 +369,8 @@ pub(super) fn ensure_audio_byte_limit(
 
 /// Holds to `max_decoded_bytes` the tables a Vorbis decoder builds from the
 /// codebooks of its setup header when it is made, before the first packet is
-/// read.
+/// read, and refuses a codebook of codewords of a length the decoder does not
+/// take.
 /// A header that does not reach its codebooks is left to the decoder.
 fn ensure_vorbis_tables_within(
     params: &AudioCodecParameters,
@@ -379,17 +380,22 @@ fn ensure_vorbis_tables_within(
         return Ok(());
     }
     match params.extra_data.as_deref().and_then(vorbis_table_bytes) {
-        Some(bytes) => ensure_decoded_byte_limit(bytes, max_decoded_bytes),
+        Some(Ok(bytes)) => ensure_decoded_byte_limit(bytes, max_decoded_bytes),
+        Some(Err(length)) => Err(TransformError::ShapeError(format!(
+            "Vorbis codebook has codewords of {length} bits; the decoder takes 1 to 32"
+        ))),
         None => Ok(()),
     }
 }
 
 /// The bytes of the tables the Vorbis setup header in `extra_data` makes the
-/// decoder build, codebook by codebook. The decoder keeps every table it
-/// builds until a codebook does not read; the sum stops at the first codebook
-/// whose fields do not read. The extra data is the identification header
-/// followed by the setup header, or the three headers in Xiph lacing.
-fn vorbis_table_bytes(extra_data: &[u8]) -> Option<usize> {
+/// decoder build, codebook by codebook, or the length of the first codeword
+/// the decoder does not take (see [`codebook_table_bytes`]). The decoder keeps
+/// every table it builds until a codebook does not read; the sum stops at the
+/// first codebook whose fields do not read. The extra data is the
+/// identification header followed by the setup header, or the three headers
+/// in Xiph lacing.
+fn vorbis_table_bytes(extra_data: &[u8]) -> Option<Result<usize, u8>> {
     let setup = if extra_data.first() == Some(&2) {
         let (ident, rest) = xiph_lace(extra_data.get(1..)?)?;
         let (comment, rest) = xiph_lace(rest)?;
@@ -400,20 +406,24 @@ fn vorbis_table_bytes(extra_data: &[u8]) -> Option<usize> {
     let mut bits = LsbBits::new(setup.strip_prefix(b"\x05vorbis")?);
     let mut bytes = 0_usize;
     for _ in 0..=bits.read(8)? {
-        let Some(table) = codebook_table_bytes(&mut bits) else {
-            break;
-        };
-        bytes = bytes.saturating_add(table);
+        match codebook_table_bytes(&mut bits) {
+            Some(Ok(table)) => bytes = bytes.saturating_add(table),
+            Some(Err(length)) => return Some(Err(length)),
+            None => break,
+        }
     }
-    Some(bytes)
+    Some(Ok(bytes))
 }
 
 /// The bytes the decoder builds for the codebook at the front of `bits`: the
 /// codeword table of its used entries and its lookup table, where it carries
-/// one; or `None` where a field the walk reads (the sync, the bounds, the
-/// lengths, the lookup type) does not read. The walk does not check that the
-/// lengths form a code the decoder takes.
-fn codebook_table_bytes(bits: &mut LsbBits<'_>) -> Option<usize> {
+/// one; `Err` with the length where a run of entries stands at a length the
+/// decoder does not take (a byte, as it stores a length, outside 1 to 32, the
+/// lengths its own table holds); or `None` where a field the walk reads (the
+/// sync, the bounds, the lengths, the lookup type) does not read. Past that
+/// bound, the walk does not check that the lengths form a code the decoder
+/// takes.
+fn codebook_table_bytes(bits: &mut LsbBits<'_>) -> Option<Result<usize, u8>> {
     if bits.read(24)? != 0x56_4342 {
         return None;
     }
@@ -432,7 +442,11 @@ fn codebook_table_bytes(bits: &mut LsbBits<'_>) -> Option<usize> {
         let mut entry = 0;
         while entry < entries {
             let run = bits.read(32 - (entries - entry).leading_zeros())?;
-            lengths[length as u8 as usize] += run;
+            let byte = length as u8;
+            if run > 0 && !(1..=32).contains(&byte) {
+                return Some(Err(byte));
+            }
+            lengths[usize::from(byte)] += run;
             entry += run;
             length += 1;
         }
@@ -449,7 +463,7 @@ fn codebook_table_bytes(bits: &mut LsbBits<'_>) -> Option<usize> {
     }
     let bytes = codeword_table_bytes(&lengths);
     let values = match bits.read(4)? {
-        0 => return Some(bytes),
+        0 => return Some(Ok(bytes)),
         1 => (entries as f32).powf(1.0 / dimensions as f32).floor() as u32,
         2 => entries * dimensions,
         _ => return None,
@@ -460,7 +474,9 @@ fn codebook_table_bytes(bits: &mut LsbBits<'_>) -> Option<usize> {
     let value_bits = bits.read(4)? + 1;
     bits.read(1)?;
     bits.skip(u64::from(values) * u64::from(value_bits))?;
-    Some(bytes.saturating_add(entries as usize * dimensions as usize * size_of::<f32>()))
+    Some(Ok(bytes.saturating_add(
+        entries as usize * dimensions as usize * size_of::<f32>(),
+    )))
 }
 
 /// The bytes of the codeword table the decoder builds for a codebook with
@@ -1337,7 +1353,7 @@ mod tests {
             "{error}"
         );
         let cut = vorbis_extra_data(&[1, 0, 1]);
-        assert_eq!(vorbis_table_bytes(&cut[..40]), Some(0));
+        assert_eq!(vorbis_table_bytes(&cut[..40]), Some(Ok(0)));
         assert_eq!(vorbis_table_bytes(&cut[..37]), None);
     }
 
@@ -1358,7 +1374,7 @@ mod tests {
         });
         let root_block = 256 * 8;
         let codeword_table = (1 + 256) * root_block;
-        assert_eq!(vorbis_table_bytes(&setup), Some(codeword_table));
+        assert_eq!(vorbis_table_bytes(&setup), Some(Ok(codeword_table)));
         let mut params = AudioCodecParameters::default();
         params
             .for_codec(CODEC_ID_VORBIS)
@@ -1372,6 +1388,43 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// A codebook whose lengths in order leave 1 to 32 bits, as the decoder
+    /// stores a length (a byte), is refused before the decoder is built,
+    /// whatever the cap. After a first length of 32, runs of no entries up to
+    /// a run of two leave two codewords of 33 bits, or of 0 bits where the
+    /// length wraps to 256; where it wraps to 257, two codewords of 1 bit are a
+    /// code the decoder takes, and the codebook passes.
+    #[test]
+    fn a_vorbis_codebook_of_codewords_past_32_bits_is_refused() {
+        let check = |last: u32| {
+            let setup = vorbis_setup(1, |bits| {
+                bits.put(0x56_4342, 24);
+                bits.put(1, 16);
+                bits.put(2, 24);
+                bits.put(1, 1);
+                bits.put(31, 5);
+                for _ in 32..last {
+                    bits.put(0, 2);
+                }
+                bits.put(2, 2);
+                bits.put(0, 4);
+            });
+            let mut params = AudioCodecParameters::default();
+            params
+                .for_codec(CODEC_ID_VORBIS)
+                .with_extra_data(setup.into_boxed_slice());
+            ensure_vorbis_tables_within(&params, usize::MAX)
+        };
+        for (last, words) in [(33, "of 33 bits"), (256, "of 0 bits")] {
+            let error = check(last).unwrap_err();
+            assert!(
+                matches!(&error, TransformError::ShapeError(message) if message.contains(words)),
+                "{error}"
+            );
+        }
+        check(257).unwrap_or_else(|error| panic!("a length that wraps to 1 bit: {error}"));
     }
 
     /// One Ogg page: the header type `flags` (2 opens a stream, 4 ends it),
