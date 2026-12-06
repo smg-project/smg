@@ -95,7 +95,7 @@
   ],
   "$defs": {
     "ViewSpec": {
-      "description": "What the host builds into every decision's view beyond the facts it\nderives itself: the request headers a stage may read, the hashing\ninputs a host keeps until it learns them from its engines, and the\nlists a worker's row names its labels, its zone and its engine family\nby.",
+      "description": "What the host builds into every decision's view beyond the facts it\nderives itself: the request headers a stage may read, the hashing\ninputs a host keeps until it learns them from its engines, and the\nlists a worker's row names its labels, its zone and its runtime family\nby.",
       "type": "object",
       "properties": {
         "headers": {
@@ -166,8 +166,8 @@
           "maxItems": 256,
           "uniqueItems": true
         },
-        "engines": {
-          "description": "The engine families a stage may tell apart, each named as the host\nnames a worker's family. A host that keeps worker objects names a\nfamily as the worker crate names the worker's runtime, in whatever\nspelling it registered. A worker's row names its family by its\nposition in this list, from 1; a worker whose family this list does\nnot name reads 0. At most 64; empty for none, where every row reads\n0.",
+        "runtimes": {
+          "description": "The runtime families a stage may tell apart, each named as the host\nnames a worker's family. A host that keeps worker objects names a\nfamily as the worker crate names the worker's runtime, in whatever\nspelling it registered. A worker's row names its family by its\nposition in this list, from 1; a worker whose family this list does\nnot name reads 0. At most 64; empty for none, where every row reads\n0. A document writes the list under `runtimes`. The key's first\nname, `engines`, is still read for one release, as this list; a\ndocument that writes both keys is refused.",
           "type": "array",
           "items": {
             "type": "string",
@@ -175,9 +175,26 @@
           },
           "maxItems": 64,
           "uniqueItems": true
+        },
+        "engines": {
+          "description": "The first name of `runtimes`, still read for one release, as that list. A document writes the list under one of the two keys.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "maxItems": 64,
+          "uniqueItems": true,
+          "deprecated": true
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "runtimes",
+          "engines"
+        ]
+      }
     },
     "IndexSpec": {
       "description": "A model's prefix-index settings. They are per model, never per profile,\nso two profiles bound to one model never carry two settings.\nTwo keys matching one model resolve by specificity, see\n[`PolicySpec::index_for`].",

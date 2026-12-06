@@ -91,7 +91,7 @@ A host's registration and removal steps write rows at a membership door, `worker
   The row keeps its own word of every fact that object holds narrower.
 
 - The pair rule and the encode classes read a row's runtime name as that object does.
-  So do the controller's count of members outside the `engines` list and its registration's check of a scrape family.
+  So do the controller's count of members outside the `runtimes` list and its registration's check of a scrape family.
 
 - A name that is not empty and that the worker crate does not know is the exception.
   The object holds no runtime for it, and the four readers compare it as written.

@@ -94,7 +94,7 @@ fn generations() -> (Arc<MemoryStore>, DocumentManager) {
 #[test]
 fn a_document_applied_through_the_door_stands_with_its_lists() {
     let (store, generations) = generations();
-    let document = format!("{RANDOM}view:\n  engines: [alpha]\n");
+    let document = format!("{RANDOM}view:\n  runtimes: [alpha]\n");
     yaml(&generations, document).expect("a valid document");
     let outside =
         |family: &str| store.deciding(|world| world.spec().lists().outside(family, Some("west")));

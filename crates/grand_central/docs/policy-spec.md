@@ -139,7 +139,7 @@ The `view` block bounds what a decision reads of a request and of a worker.
 | `max_report_age_ms` | A limit on a load report's age, in milliseconds. | 1 to 3599999. | Unset |
 | `labels` | The worker labels a stage may read and a binding may list. | Up to 64 unique names. | Empty |
 | `zones` | The zones a stage may tell apart. | Up to 256 unique names. | Empty |
-| `engines` | The engine families a stage may tell apart. | Up to 64 unique names. | Empty |
+| `runtimes` | The runtime families a stage may tell apart. | Up to 64 unique names. | Empty |
 
 Some fields have rules of their own:
 
@@ -162,11 +162,17 @@ Some fields have rules of their own:
 - **`labels`.**
   A label is `key` or `key=value`, with no empty side.
 
-- **`engines`.**
+- **`runtimes`.**
   A family is a runtime, named as the worker crate names it.
   The standalone controller reads a registered runtime that way.
   An entry in another spelling names no worker.
   Unless the list holds that crate's name too, the runtime's workers read position 0, and `smg_grand_central_members_outside_list` counts them.
+
+- **`engines`.**
+  The first name of `runtimes`, still read for one release, as the same list.
+  A spec that writes both keys is refused.
+  What the crate writes back says `runtimes`: a spec it prints, and a refusal of the list.
+  A spec keeps its digest under either key.
 
 An applied spec can read fewer block hashes than `max_block_hashes`:
 
@@ -2648,7 +2654,7 @@ Workers of the standalone service pair by their labels:
   That crate's word for no runtime states none, like a row that names none.
   Another name it does not know is compared as written.
 
-- The controller's count of members outside the `engines` list reads the name the same way.
+- The controller's count of members outside the `runtimes` list reads the name the same way.
   So does its registration's check of a scrape family against the runtime.
 
 - A worker registered this way, or found by the controller's own discovery, pairs by what its labels report, as a gateway reads them.

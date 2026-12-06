@@ -38,7 +38,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `max_report_age_ms` | integer | 1 to 3599999 | Unset: no limit | The age past which a load report counts as missing for the stages that read it. |
 | `labels` | list of strings | At most 64, unique; each `key` or `key=value` | `[]` | The worker labels a stage may read. |
 | `zones` | list of strings | At most 256, unique; each not empty | `[]` | The zones a stage may tell apart. |
-| `engines` | list of strings | At most 64, unique; each not empty | `[]` | The engine families a stage may tell apart. |
+| `runtimes` | list of strings | At most 64, unique; each not empty | `[]` | The runtime families a stage may tell apart. The key's first name, `engines`, is still read for one release. |
 
 ## `index.<pattern>`
 

@@ -252,7 +252,7 @@ fn the_lists_read_a_worker_by_position_and_by_bit() {
         pairs.iter().map(owned).collect()
     };
     let spec = spec_with_view(
-        r#"{"labels":["tier","tier=gold","note=a=b"],"zones":["east","west"],"engines":["alpha","beta"]}"#,
+        r#"{"labels":["tier","tier=gold","note=a=b"],"zones":["east","west"],"runtimes":["alpha","beta"]}"#,
     );
     let applied = AppliedSpec::validate(&spec).expect("the document validates");
     let lists = applied.lists();

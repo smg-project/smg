@@ -133,9 +133,25 @@ impl Format {
     }
 }
 
+/// What a reader says, at `view.engines`, of a document that writes its
+/// view's runtime list under both of the list's keys.
+const TWO_KEYS: &str =
+    "the first name of `view.runtimes`, which the document writes too: take this key out";
+
 /// The typed read of a document's values: a refusal carries the path of the
-/// field the read refused.
+/// field the read refused. A view that writes its runtime list under both
+/// of the list's keys is refused ahead of that read, at the key's first
+/// name and by a text that names the other ([`TWO_KEYS`]): the typed read
+/// takes either key as the one field, and would name one.
 fn placed(values: Value) -> Result<PolicySpec, Refused> {
+    let view = values.get("view").and_then(Value::as_object);
+    if view.is_some_and(|view| view.contains_key("runtimes") && view.contains_key("engines")) {
+        return Err(Refused {
+            path: "view.engines".to_owned(),
+            message: TWO_KEYS.to_owned(),
+            item: false,
+        });
+    }
     serde_path_to_error::deserialize(values).map_err(|refused| {
         let item = matches!(refused.path().iter().next_back(), Some(Segment::Seq { .. }));
         let path = refused.path().to_string();

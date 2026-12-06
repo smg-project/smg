@@ -385,6 +385,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     assert_eq!(field("ViewSpec", "headers")["maxItems"], MAX_HEADERS);
     assert_eq!(field("ViewSpec", "labels")["maxItems"], MAX_LABELS);
     assert_eq!(field("ViewSpec", "zones")["maxItems"], MAX_ZONES);
+    assert_eq!(field("ViewSpec", "runtimes")["maxItems"], MAX_ENGINES);
     assert_eq!(field("ViewSpec", "engines")["maxItems"], MAX_ENGINES);
     assert_eq!(
         field("ViewSpec", "max_block_hashes")["maximum"],
@@ -494,7 +495,7 @@ fn the_schema_states_a_header_name_wherever_a_document_writes_one() {
 #[test]
 fn the_schema_refuses_an_empty_name() {
     let schema = serde_json::to_value(PolicySpec::schema()).expect("a JSON value");
-    for list in ["zones", "engines"] {
+    for list in ["zones", "runtimes", "engines"] {
         assert_eq!(
             property(&schema, "ViewSpec", list)["items"]["minLength"],
             1,
@@ -516,6 +517,7 @@ fn the_schema_refuses_a_name_listed_twice() {
         ("ViewSpec", "headers"),
         ("ViewSpec", "labels"),
         ("ViewSpec", "zones"),
+        ("ViewSpec", "runtimes"),
         ("ViewSpec", "engines"),
         ("SessionsSpec", "headers"),
         ("RoutingKeySpec", "sources"),
@@ -529,6 +531,26 @@ fn the_schema_refuses_a_name_listed_twice() {
             "{def}.{list}"
         );
     }
+}
+
+/// The view's runtime list has two keys in the schema: `runtimes`, and the
+/// key's first name `engines`, the same list marked as deprecated. A view
+/// that writes both is no document: the schema says so, as the reader does.
+#[test]
+fn the_schema_lists_the_runtime_lists_first_key_as_deprecated() {
+    let schema = serde_json::to_value(PolicySpec::schema()).expect("a JSON value");
+    let named = property(&schema, "ViewSpec", "runtimes");
+    let first = property(&schema, "ViewSpec", "engines");
+    assert_eq!(first["deprecated"], true);
+    assert!(named.get("deprecated").is_none());
+    for bound in ["type", "items", "maxItems", "uniqueItems"] {
+        assert_eq!(first[bound], named[bound], "{bound}");
+    }
+    assert_ne!(first["description"], named["description"]);
+    assert_eq!(
+        schema["$defs"]["ViewSpec"]["not"],
+        serde_json::json!({ "required": ["runtimes", "engines"] })
+    );
 }
 
 #[test]
