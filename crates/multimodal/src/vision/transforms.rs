@@ -3671,8 +3671,21 @@ fn pil_resample_horizontal<const C: usize>(
     kernel: &FixedKernel,
     buffers: Buffers,
 ) -> Vec<u8> {
+    let mut out = buffers.output(rows * out_w * C);
+    pil_resample_horizontal_into::<C>(src, rows, in_w, out_w, kernel, &mut out);
+    out
+}
+
+/// [`pil_resample_horizontal`] written into `out`, `rows * out_w * C` bytes.
+fn pil_resample_horizontal_into<const C: usize>(
+    src: &[u8],
+    rows: usize,
+    in_w: usize,
+    out_w: usize,
+    kernel: &FixedKernel,
+    out: &mut [u8],
+) {
     let row_out = out_w * C;
-    let mut out = buffers.output(rows * row_out);
     let pass = &WidthPass::new::<C>(kernel);
     let tasks = par_threads(out.len(), rows);
     if tasks <= 1 {
@@ -3682,14 +3695,14 @@ fn pil_resample_horizontal<const C: usize>(
             in_w,
             out_w,
             0,
-            &mut out,
+            out,
             &mut BandScratch::default(),
         );
-        return out;
+        return;
     }
     let band_rows = rows.div_ceil(tasks);
     parallel_scope(|scope| {
-        let mut rest = out.as_mut_slice();
+        let mut rest = out;
         let mut y0 = 0;
         while y0 < rows {
             let n = band_rows.min(rows - y0);
@@ -3710,7 +3723,6 @@ fn pil_resample_horizontal<const C: usize>(
             y0 += n;
         }
     });
-    out
 }
 
 /// `src` (rows of `width` interleaved pixels of `C` channels) resampled along
@@ -3723,17 +3735,29 @@ fn pil_resample_vertical<const C: usize>(
     kernel: &FixedKernel,
     buffers: Buffers,
 ) -> Vec<u8> {
+    let mut out = buffers.output(out_h * width * C);
+    pil_resample_vertical_into::<C>(src, out_h, width, kernel, &mut out);
+    out
+}
+
+/// [`pil_resample_vertical`] written into `out`, `out_h * width * C` bytes.
+fn pil_resample_vertical_into<const C: usize>(
+    src: &[u8],
+    out_h: usize,
+    width: usize,
+    kernel: &FixedKernel,
+    out: &mut [u8],
+) {
     let row_len = width * C;
-    let mut out = buffers.output(out_h * row_len);
     let pass = HeightPass::new();
     let tasks = par_threads(out.len(), out_h);
     if tasks <= 1 {
-        pass.rows(src, 0, kernel, row_len, 0, &mut out);
-        return out;
+        pass.rows(src, 0, kernel, row_len, 0, out);
+        return;
     }
     let band_rows = out_h.div_ceil(tasks);
     parallel_scope(|scope| {
-        let mut rest = out.as_mut_slice();
+        let mut rest = out;
         let mut y0 = 0;
         while y0 < out_h {
             let n = band_rows.min(out_h - y0);
@@ -3744,7 +3768,6 @@ fn pil_resample_vertical<const C: usize>(
             y0 += n;
         }
     });
-    out
 }
 
 /// Bytes of width-pass rows a band of the height pass reads at a time when
@@ -3862,8 +3885,31 @@ fn pil_resample_both<const C: usize>(
     band_bytes: usize,
     buffers: Buffers,
 ) -> Vec<u8> {
+    let mut out = buffers.output(out_h * out_w * C);
+    pil_resample_both_into::<C>(
+        src,
+        (in_w, in_h),
+        (out_w, out_h),
+        (width, height),
+        band_bytes,
+        buffers,
+        &mut out,
+    );
+    out
+}
+
+/// [`pil_resample_both`] written into `out`, `out_h * out_w * C` bytes; the
+/// band buffers are `buffers`'.
+fn pil_resample_both_into<const C: usize>(
+    src: &[u8],
+    (in_w, in_h): (usize, usize),
+    (out_w, out_h): (usize, usize),
+    (width, height): (&FixedKernel, &FixedKernel),
+    band_bytes: usize,
+    buffers: Buffers,
+    out: &mut [u8],
+) {
     let row_len = out_w * C;
-    let mut out = buffers.output(out_h * row_len);
     let passes = &BandedPasses::<C> {
         src,
         in_w,
@@ -3878,12 +3924,12 @@ fn pil_resample_both<const C: usize>(
     };
     let tasks = par_threads(out.len(), out_h);
     if tasks <= 1 {
-        passes.rows(0, &mut out);
-        return out;
+        passes.rows(0, out);
+        return;
     }
     let band_rows = out_h.div_ceil(tasks);
     parallel_scope(|scope| {
-        let mut rest = out.as_mut_slice();
+        let mut rest = out;
         let mut y0 = 0;
         while y0 < out_h {
             let n = band_rows.min(out_h - y0);
@@ -3894,7 +3940,6 @@ fn pil_resample_both<const C: usize>(
             y0 += n;
         }
     });
-    out
 }
 
 /// Pillow-exact BICUBIC resize (RGB8), matching
@@ -4111,21 +4156,25 @@ pub fn resize_bilinear_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> Dyna
     )
 }
 
-/// [`resize_bilinear_pil`] with the result and the passes' band buffers
-/// taken from the crate's pool, for a caller that offers the image back to
-/// the pool once it has read it.
-pub(crate) fn resize_bilinear_pil_pooled(
+/// [`resize_bilinear_pil`]'s bytes written into `out` (`out_w * out_h * 3`
+/// bytes, every one of them written) in place of a buffer of their own, for
+/// a caller that lays the image inside a larger buffer; the passes' band
+/// buffers are taken from the crate's pool.
+pub(crate) fn resize_bilinear_pil_pooled_into(
     image: &DynamicImage,
     out_w: u32,
     out_h: u32,
-) -> DynamicImage {
-    resize_pil_image(
-        image,
-        out_w,
-        out_h,
-        PilResizeFilter::Bilinear,
+    out: &mut [u8],
+) {
+    let (in_w, in_h, rgb) = rgb_bytes(image);
+    resize_pil_bytes_into::<3>(
+        &rgb,
+        (in_w as u32, in_h as u32),
+        (out_w, out_h),
+        (PilResizeFilter::Bilinear, KernelQuantization::Pillow),
         Buffers::Pooled,
-    )
+        out,
+    );
 }
 
 /// `data` (`in_w` x `in_h` interleaved pixels of `C` channels) resampled to
@@ -4152,9 +4201,44 @@ fn resize_pil_bytes_in<const C: usize>(
     data: &[u8],
     (in_w, in_h): (u32, u32),
     (out_w, out_h): (u32, u32),
-    (filter, quantization): (PilResizeFilter, KernelQuantization),
+    kernel: (PilResizeFilter, KernelQuantization),
     buffers: Buffers,
 ) -> Vec<u8> {
+    let len = out_w as usize * out_h as usize * C;
+    if len == 0 {
+        // A zero-sized target has no pixels; the band resamplers would panic
+        // on a zero chunk size. The fallible entry points
+        // (`resize_bicubic_pil_rgb`, `pad_to_size_pil_rgb`) reject it up
+        // front; the infallible ones are only called with planned, non-zero
+        // sizes.
+        return Vec::new();
+    }
+    if (in_w, in_h) == (out_w, out_h) {
+        return data.to_vec();
+    }
+    let mut out = buffers.output(len);
+    resize_pil_bytes_into::<C>(
+        data,
+        (in_w, in_h),
+        (out_w, out_h),
+        kernel,
+        buffers,
+        &mut out,
+    );
+    out
+}
+
+/// [`resize_pil_bytes_in`] written into `out` (`out_w * out_h * C` bytes,
+/// every one of them written) in place of a buffer of its own; the passes'
+/// band buffers are taken from `buffers`.
+fn resize_pil_bytes_into<const C: usize>(
+    data: &[u8],
+    (in_w, in_h): (u32, u32),
+    (out_w, out_h): (u32, u32),
+    (filter, quantization): (PilResizeFilter, KernelQuantization),
+    buffers: Buffers,
+    out: &mut [u8],
+) {
     const {
         assert!(
             C == 1 || C == 3 || C == 4,
@@ -4162,33 +4246,29 @@ fn resize_pil_bytes_in<const C: usize>(
         );
     }
     let (in_w, in_h, out_w, out_h) = (in_w as usize, in_h as usize, out_w as usize, out_h as usize);
-    if out_w == 0 || out_h == 0 {
-        // A zero-sized target has no pixels; the band resamplers would panic
-        // on a zero chunk size. The fallible entry points
-        // (`resize_bicubic_pil_rgb`, `pad_to_size_pil_rgb`) reject it up
-        // front; the infallible ones are only called with planned, non-zero
-        // sizes.
-        Vec::new()
+    debug_assert_eq!(out.len(), out_w * out_h * C);
+    if out.is_empty() {
+        // A zero-sized target has no pixels to write.
     } else if in_w == out_w && in_h == out_h {
-        data.to_vec()
+        out.copy_from_slice(data);
     } else if in_w == out_w {
         let kernel = FixedKernel::new(in_h, out_h, filter, quantization);
-        pil_resample_vertical::<C>(data, out_h, in_w, &kernel, buffers)
+        pil_resample_vertical_into::<C>(data, out_h, in_w, &kernel, out);
     } else if in_h == out_h {
         let kernel = FixedKernel::new(in_w, out_w, filter, quantization);
-        pil_resample_horizontal::<C>(data, in_h, in_w, out_w, &kernel, buffers)
+        pil_resample_horizontal_into::<C>(data, in_h, in_w, out_w, &kernel, out);
     } else {
         let width = FixedKernel::new(in_w, out_w, filter, quantization);
         let height = FixedKernel::new(in_h, out_h, filter, quantization);
-        pil_resample_both::<C>(
+        pil_resample_both_into::<C>(
             data,
             (in_w, in_h),
             (out_w, out_h),
-            &width,
-            &height,
+            (&width, &height),
             PIL_BAND_BYTES,
             buffers,
-        )
+            out,
+        );
     }
 }
 
