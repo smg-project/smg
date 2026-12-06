@@ -40,7 +40,8 @@
 //! requests and no others: the binding's shadow counts the others alone.
 //!
 //! Each side of a pair is shadowed beside each pair the controller decides,
-//! and a canary by `tenants` takes its tenant's pairs whole.
+//! and a canary by `tenants` takes its tenant's pairs whole: a pair's own
+//! request's, and an encode request's.
 //!
 //! The cases stand on the two targets that build the controller's client.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -524,8 +525,22 @@ async fn select_held_of(
         }
         stated
     };
+    let selected = select_held_stating(stage, inputs, items, demand, pictured).await;
+    selected.map_err(|refusal| refusal.status())
+}
+
+/// [`select_held_of`] of a request that states `stated` to Grand Central,
+/// its caller with it: what the stage's own call makes of a request's
+/// context. A refusal is answered whole.
+async fn select_held_stating(
+    stage: &WorkerSelectionStage,
+    inputs: PlacementInputs<'_>,
+    items: &[Vec<u8>],
+    demand: EpdDemands,
+    stated: impl Fn() -> EncodeStated + Sync,
+) -> Result<(Selected, Held), Response> {
     let admitted =
-        stage.admit_encode_prefill_decode_workers(MODEL, inputs, None, items, demand, pictured);
+        stage.admit_encode_prefill_decode_workers(MODEL, inputs, None, items, demand, stated);
     let mut admitted = std::pin::pin!(admitted);
     // The stage counts where it selects, behind its wait: each poll runs
     // under the case's own recorder.
@@ -535,7 +550,7 @@ async fn select_held_of(
         polls += 1;
         metrics::with_local_recorder(&recorder, || admitted.as_mut().poll(context))
     });
-    let held: Held = polled.await.map_err(|refusal| refusal.status())?;
+    let held: Held = polled.await?;
     let ((encoders, prefill, decode, _), _) = &held;
     let counted = recorder.handle().render();
     let prefills = counted.lines().filter(|line| {
@@ -2691,16 +2706,53 @@ async fn turn_in_class(
 
 /// One turn of `stage` for a generate request of [`MODEL`] whose caller is
 /// the tenant of the key `tenant`, or that states no caller. Its answer is
-/// [`turned`]'s.
+/// [`turned`]'s. A stage of the encode mode is asked for an encode request
+/// of that caller instead ([`encode_turn_as`]).
 async fn turn_as(
     stage: &WorkerSelectionStage,
     app: &AppContext,
     tenant: Option<&'static str>,
 ) -> Result<bool, (StatusCode, String)> {
-    let mut ctx = accepted_now(app);
     let meta = |key| TenantRequestMeta::new(TenantKey::new(key));
-    ctx.input.tenant_request_meta = tenant.map(meta);
+    let caller = tenant.map(meta);
+    if stage.mode == WorkerSelectionMode::EncodePrefillDecode {
+        return encode_turn_as(stage, app, caller.as_ref()).await;
+    }
+    let mut ctx = accepted_now(app);
+    ctx.input.tenant_request_meta = caller;
     turned(stage, ctx).await
+}
+
+/// One encode request of [`MODEL`] asked of `stage`, a stage of the encode
+/// mode, as the stage's own call asks it ([`select_held_stating`]). The
+/// request carries one image and states `caller`, its route's meta, where
+/// it has one. For a request the stage placed the answer is whether its
+/// controller's answer placed its pair, as the selection series counts the
+/// prefill. For one the stage refused it is the refusal's status and code.
+/// The selection is let go here: a case asks again.
+async fn encode_turn_as(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    caller: Option<&TenantRequestMeta>,
+) -> Result<bool, (StatusCode, String)> {
+    let stated = || {
+        let callers = app.policy_registry.callers();
+        let mut stated = EncodeStated {
+            stated: callers.states(placement::Stated::default(), None, caller),
+            ..EncodeStated::default()
+        };
+        stated.media.images = 1;
+        stated
+    };
+    let (inputs, items) = (PlacementInputs::default(), [vec![7]]);
+    let selected = select_held_stating(stage, inputs, &items, one_image(None), stated);
+    match selected.await {
+        Ok((selected, _held)) => Ok(selected.placed.0 > 0),
+        Err(refusal) => {
+            let code = error::extract_error_code_from_response(&refusal).to_owned();
+            Err((refusal.status(), code))
+        }
+    }
 }
 
 /// A request under a controller is taken by the binding its caller's band
@@ -3076,17 +3128,21 @@ async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_grpc_requ
 /// a canary by `tenants` too: its profile `next` takes each side of the
 /// pairs of [`OWN_TENANT`], and each side's shadow is asked beside every
 /// pair the canary does not decide. Each profile takes its workers in
-/// turn.
-fn pair_shadowed_by_side(canaried: bool) -> PolicySpec {
+/// turn. Where `epd`, the binding is under the plan `epd` instead, and its
+/// encode side runs the live profile.
+fn pair_shadowed_by_side(epd: bool, canaried: bool) -> PolicySpec {
     let in_turn = || serde_json::json!({ "filter": ["healthy"], "pick": "round-robin" });
     let on_each_side = |profile: &str| serde_json::json!({ "prefill": profile, "decode": profile });
     let mut profiles = serde_json::json!({ "live": in_turn(), "twin": in_turn() });
     let mut binding = serde_json::json!({
         "match": { "model": "*" },
-        "plan": "pd-pair",
+        "plan": if epd { "epd" } else { "pd-pair" },
         "profiles": on_each_side("live"),
         "shadow": on_each_side("twin"),
     });
+    if epd {
+        binding["profiles"]["encode"] = "live".into();
+    }
     if canaried {
         profiles["next"] = in_turn();
         binding["canary"] = serde_json::json!({
@@ -3103,24 +3159,39 @@ fn pair_shadowed_by_side(canaried: bool) -> PolicySpec {
     serde_json::from_value(spec).expect("a policy spec")
 }
 
-/// A gateway's pair stage under a controller that serves the spec of
-/// [`pair_shadowed_by_side`], over the one prefill and the one decode its
-/// controller told: their ports are `ports`, in that order.
+/// A gateway's stage of `mode`, the pair mode or the encode mode, under a
+/// controller that serves the spec of [`pair_shadowed_by_side`] for that
+/// mode. The pair mode's stage stands over the one prefill and the one
+/// decode its controller told, at `port` and the port behind it. The
+/// encode mode's stands over an encoder, a prefill and a decode at the
+/// three ports from `port` on ([`fleet`]).
 async fn pair_stage_under(
+    mode: WorkerSelectionMode,
     canaried: bool,
-    ports: [u16; 2],
-) -> (Served, AppContext, WorkerSelectionStage) {
-    let spec = pair_shadowed_by_side(canaried);
+    port: u16,
+) -> (Served, Arc<AppContext>, WorkerSelectionStage) {
+    let epd = mode == WorkerSelectionMode::EncodePrefillDecode;
+    let spec = pair_shadowed_by_side(epd, canaried);
     let pushed = spec.digest().expect("the spec's digest");
     let served = served_under(spec).await;
+    if epd {
+        for worker in fleet(port) {
+            served.tell(worker.as_ref());
+        }
+        let (app, stage) = encode_gateway(Some(served.address)).await;
+        joined(&app, 3).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        let taken = || engine.spec().digest() == Some(pushed);
+        until("the controller's spec in force", taken).await;
+        return (served, app, stage);
+    }
     let (store, holder) = (&served.store, &served.holder);
-    for (port, role) in ports.into_iter().zip([Role::Prefill, Role::Decode]) {
+    for (port, role) in (port..).zip([Role::Prefill, Role::Decode]) {
         let url = format!("grpc://127.0.0.1:{port}");
         tell_over(store, holder, &url, role, MODEL, WireModes::GRPC);
     }
-    let mode = WorkerSelectionMode::PrefillDecode;
     let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 2, mode).await;
-    (served, app, stage)
+    (served, Arc::new(app), stage)
 }
 
 /// The sides of a pair's first decision, as the controller's page names
@@ -3162,10 +3233,13 @@ fn each_side_is_shadowed(page: &str, least: u64, asked: u64) {
 /// another worker or made another outcome ([`each_side_is_shadowed`]). A
 /// wait that runs out says the counts. The stage places each pair, whoever
 /// decides it: a shadow serves none.
-#[tokio::test]
-async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_grpc_pair() {
+///
+/// The pairs are a pair's own requests in a stage of the pair mode, and
+/// encode requests of one image each in a stage of the encode mode: `mode`
+/// says which, and `port` the first port of the workers.
+async fn each_sides_shadow_is_decided_beside_each_pair(mode: WorkerSelectionMode, port: u16) {
     const AGREED: u64 = 5;
-    let (served, app, stage) = pair_stage_under(false, [8447, 8448]).await;
+    let (served, app, stage) = pair_stage_under(mode, false, port).await;
 
     let (mut asked, mut answered) = (0_u64, 0_u64);
     let mut page = String::new();
@@ -3190,6 +3264,18 @@ async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_grpc_p
     served.stopped().await;
 }
 
+#[tokio::test]
+async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_grpc_pair() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(each_sides_shadow_is_decided_beside_each_pair(mode, 8447)).await;
+}
+
+#[tokio::test]
+async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_encode_request() {
+    let mode = WorkerSelectionMode::EncodePrefillDecode;
+    Box::pin(each_sides_shadow_is_decided_beside_each_pair(mode, 8451)).await;
+}
+
 /// A canary by `tenants` of its controller's spec takes its tenant's gRPC
 /// pairs whole and no others. The controller's spec gives each side of the
 /// pairs of [`OWN_TENANT`] to a canary and names a shadow on each side of
@@ -3207,10 +3293,13 @@ async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_grpc_p
 /// decided, and none that picked another worker or made another outcome
 /// ([`each_side_is_shadowed`]). The stage places each pair, whoever
 /// decides it.
-#[tokio::test]
-async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_grpc_pairs() {
+///
+/// The pairs are a pair's own requests in a stage of the pair mode, and
+/// encode requests of one image each in a stage of the encode mode: `mode`
+/// says which, and `port` the first port of the workers.
+async fn a_canary_by_tenants_takes_its_tenants_pairs_whole(mode: WorkerSelectionMode, port: u16) {
     const ANSWERED: u64 = 4;
-    let (served, app, stage) = pair_stage_under(true, [8449, 8450]).await;
+    let (served, app, stage) = pair_stage_under(mode, true, port).await;
 
     asked_until_answered(&stage, &app, ANSWERED, || Some(OWN_TENANT)).await;
     let page = served.page().await;
@@ -3227,4 +3316,22 @@ async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_grpc_pair
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
+}
+
+#[tokio::test]
+async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_grpc_pairs() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(a_canary_by_tenants_takes_its_tenants_pairs_whole(
+        mode, 8449,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_encode_requests() {
+    let mode = WorkerSelectionMode::EncodePrefillDecode;
+    Box::pin(a_canary_by_tenants_takes_its_tenants_pairs_whole(
+        mode, 8454,
+    ))
+    .await;
 }
