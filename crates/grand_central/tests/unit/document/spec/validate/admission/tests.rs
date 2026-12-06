@@ -613,9 +613,9 @@ fn a_kinds_budget_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     assert!(holding(json!({ "rate_limits": limits })).validate().is_ok());
 }
 
-/// A host whose requests are made of frames trues up a single request
-/// alone, so a pair's end corrects no kind there. An admission that is on
-/// and that a binding of the plan `pd-pair` names is told of the first
+/// No case of a host whose requests are made of frames runs a kind's
+/// budget through a pair's end yet. An admission that is on and that a
+/// binding of the plan `pd-pair` names is told of the first
 /// kind's word of its first limit that states one, by its path, as not in
 /// this build: beside a single request's binding too. A host's own process
 /// takes that document, and a limit with no kind is counted under a pair's

@@ -1010,11 +1010,20 @@ impl Admitted {
     #[inline(never)]
     pub(crate) fn never_went(&self, held: &HeldDecision<'_>) {
         if let Some(key) = key(held.decision, held.lease) {
-            let mut kept = self.bookings.of(key).lock();
-            kept.chosen.remove(&key);
-            if let Some(word) = kept.asked.remove(&key) {
-                kept.charged.entry(key).or_insert(word);
-            }
+            self.never_went_under(key);
+        }
+    }
+
+    /// [`Self::never_went`] by the key that the word stands under: the
+    /// pair's prefill said its last word, and the word of a pair whose
+    /// decode never went ends here, untrued. A controller's file tells a
+    /// lease's words under no seed, so it names the key itself: the
+    /// number of the pair's lease.
+    pub(crate) fn never_went_under(&self, key: Key) {
+        let mut kept = self.bookings.of(key).lock();
+        kept.chosen.remove(&key);
+        if let Some(word) = kept.asked.remove(&key) {
+            kept.charged.entry(key).or_insert(word);
         }
     }
 
@@ -1030,14 +1039,24 @@ impl Admitted {
     #[inline(never)]
     pub(crate) fn decode_given_up(&self, held: &HeldDecision<'_>) {
         if let Some(key) = key(held.decision, held.lease) {
-            let mut kept = self.bookings.of(key).lock();
-            match kept.asked.remove(&key) {
-                Some(word) => {
-                    kept.chosen.entry(key).or_insert(word);
-                }
-                None => {
-                    kept.charged.remove(&key);
-                }
+            self.decode_given_up_under(key);
+        }
+    }
+
+    /// [`Self::decode_given_up`] by the key that the word stands under:
+    /// the pair's decode was given up alone, ahead of its send. A word
+    /// that waits behind a decode call stands chosen again, and any other
+    /// ends untrued. A controller names the key itself, the number of the
+    /// pair's lease: at the release its file tells of the decode's side,
+    /// and where a decider takes its own decode call's issue back.
+    pub(crate) fn decode_given_up_under(&self, key: Key) {
+        let mut kept = self.bookings.of(key).lock();
+        match kept.asked.remove(&key) {
+            Some(word) => {
+                kept.chosen.entry(key).or_insert(word);
+            }
+            None => {
+                kept.charged.remove(&key);
             }
         }
     }
