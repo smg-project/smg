@@ -1514,10 +1514,17 @@ fn tensor_first_dim_span(
 }
 
 fn slice_1d<T>(values: &[T], start: usize, len: usize) -> AnyhowResult<&[T]> {
-    Ok(&values[span_1d(values.len(), start, len)?.elements])
+    Ok(&values[range_1d(values.len(), start, len)?])
 }
 
 fn span_1d(values_len: usize, start: usize, len: usize) -> AnyhowResult<FirstDimSpan> {
+    Ok(FirstDimSpan {
+        elements: range_1d(values_len, start, len)?,
+        shape: vec![len],
+    })
+}
+
+fn range_1d(values_len: usize, start: usize, len: usize) -> AnyhowResult<Range<usize>> {
     let end = start
         .checked_add(len)
         .ok_or_else(|| anyhow::anyhow!("slice range overflow"))?;
@@ -1525,10 +1532,7 @@ fn span_1d(values_len: usize, start: usize, len: usize) -> AnyhowResult<FirstDim
         end <= values_len,
         "slice range {start}..{end} exceeds {values_len}"
     );
-    Ok(FirstDimSpan {
-        elements: start..end,
-        shape: vec![len],
-    })
+    Ok(start..end)
 }
 
 /// Preprocessed encoder inputs ready for model consumption.

@@ -41,7 +41,7 @@ use image::{DynamicImage, ImageReader, RgbImage, Rgba, RgbaImage};
 use llm_multimodal::{
     buffer_pool::{self, recycled_bytes},
     configure_parallelism,
-    encoder_inputs::{EncoderDtype, EncoderInput, PreprocessedEncoderInputs},
+    encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PreprocessedEncoderInputs},
     jpeg_turbo::turbojpeg_available,
     minimax_resize::SGLANG_RESIZE_KEY,
     types::{ImageDetail, ImageFrame, ImageSize, ImageSource, TransparencyPolicy},
@@ -118,6 +118,23 @@ fn a_counted_window_reads_its_own_thread_alone() {
             "a thread beside the window allocated 1,000 times"
         );
     });
+}
+
+/// A slice of a 1-D value allocates its copy of the rows and nothing beside it.
+#[test]
+fn a_one_dim_slice_allocates_its_copy_alone() {
+    let _window = window();
+    let values = [
+        ModelSpecificValue::IntVec(vec![4, 5, 6]),
+        ModelSpecificValue::UintVec(vec![4, 5, 6]),
+        ModelSpecificValue::FloatVec(vec![4.0, 5.0, 6.0]),
+        ModelSpecificValue::TupleVec(vec![(1, 2), (3, 4), (5, 6)]),
+    ];
+    for value in &values {
+        let (sliced, count) = counted(|| value.slice_first_dim(1, 2));
+        let sliced = sliced.unwrap();
+        assert_eq!(count.calls, 1, "{value:?} sliced to {sliced:?}");
+    }
 }
 
 /// The Qwen3-VL family's image preprocessing settings (its checkpoint's
