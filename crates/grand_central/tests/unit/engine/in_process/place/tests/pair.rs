@@ -11,6 +11,7 @@ mod named;
 mod no_block;
 mod overriding;
 mod owed_nothing;
+mod prefer_labels;
 pub(super) mod ring_by_request;
 #[path = "pair/lent/ring_words.rs"]
 mod ring_words;

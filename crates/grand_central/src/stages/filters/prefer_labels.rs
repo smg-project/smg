@@ -1,0 +1,469 @@
+//! Soft worker-label preference (`prefer-labels`) with optional load-bounded
+//! spillover (`cap`). None of these filters allocates per decision.
+
+use crate::{
+    document::spec::Needs,
+    engine::{
+        framework::Filter,
+        view::{Candidate, Constraints, LoadReportCutoff, LoadRow, RequestFacts},
+    },
+    load::signals::{SignalColumn, SignalSums, SignalTerm},
+    stages::filters::{by_names, HasRoomRule},
+    tracking::rank_credit::DispatchCounts,
+};
+
+/// Soft worker-label preference: keeps candidates whose label bitmask carries
+/// every bit in `with_mask` and lacks every bit in `without_mask`.
+///
+/// Soft and pool-wide (`row_wise() == false`): when no kept candidate matches,
+/// `kept` stands untouched so the profile falls back to the remaining workers
+/// without shedding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreferLabels {
+    mask: u64,
+    wanted: u64,
+}
+
+impl PreferLabels {
+    pub const NAME: &'static str = "prefer-labels";
+
+    /// Unbounded soft label preference: keeps rows where
+    /// `(row.labels & mask) == wanted`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `with_mask` and `without_mask` share any bit
+    /// (`with_mask & without_mask != 0`).
+    #[must_use]
+    pub const fn new(with_mask: u64, without_mask: u64) -> Self {
+        assert!(
+            with_mask & without_mask == 0,
+            "with_mask and without_mask must be disjoint"
+        );
+        Self {
+            mask: with_mask | without_mask,
+            wanted: with_mask,
+        }
+    }
+
+    #[inline(always)]
+    const fn prefers(&self, row: &Candidate) -> bool {
+        (row.labels & self.mask) == self.wanted
+    }
+}
+
+impl Filter for PreferLabels {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn soft(&self) -> bool {
+        true
+    }
+
+    fn row_wise(&self) -> bool {
+        false
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+        self.prefers(c)
+    }
+
+    fn retain(
+        &self,
+        _: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        _: &Constraints<'_>,
+        kept: &mut Vec<u32>,
+    ) {
+        let Some(first) = kept
+            .iter()
+            .position(|&i| self.prefers(&candidates[i as usize]))
+        else {
+            return;
+        };
+        let mut held = 0;
+        for at in first..kept.len() {
+            let i = kept[at];
+            let keep = self.prefers(&candidates[i as usize]);
+            kept[held] = i;
+            held += usize::from(keep);
+        }
+        kept.truncate(held);
+    }
+}
+
+/// `prefer-labels` with a `cap` rule (`used < under`): prefers matching rows
+/// whose load stands strictly under the cap, spills over to non-matching rows
+/// when none does, and leaves `kept` untouched when no non-matching row exists.
+#[derive(Debug)]
+struct PreferLabelsCap {
+    labels: PreferLabels,
+    rule: HasRoomRule,
+}
+
+impl PreferLabelsCap {
+    fn keep_with(&self, facts: &RequestFacts<'_>, row: &Candidate, load: Option<&LoadRow>) -> bool {
+        self.labels.prefers(row)
+            && by_names!(
+                self.rule,
+                keep_row(facts, row, load, |used| used < self.rule.bound)
+            )
+    }
+
+    fn retain_with(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &mut Vec<u32>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    ) {
+        self.retain_by(facts, candidates, kept, load, |_, used| {
+            used < self.rule.bound
+        });
+    }
+
+    /// One pass over `kept`: loads dispatch credits once per pass and
+    /// dispatches the report-field flags once per pass.
+    fn retain_by(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &mut Vec<u32>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+        within: impl Fn(&Candidate, f64) -> bool,
+    ) {
+        let sends = self
+            .rule
+            .sent
+            .as_ref()
+            .map(|sent| sent.pass(facts))
+            .filter(|sends| sends.holds_any());
+        match &sends {
+            Some(sends) => by_names!(
+                self,
+                self.rule,
+                retain_rows_by(
+                    facts,
+                    candidates,
+                    kept,
+                    load,
+                    |row| Some(sends.counts(row)),
+                    within
+                )
+            ),
+            None => by_names!(
+                self,
+                self.rule,
+                retain_rows_by(facts, candidates, kept, load, |_| None, within)
+            ),
+        }
+    }
+
+    /// In-place zero-allocation pass over `kept` preserving ascending order:
+    /// - retains preferred rows that satisfy `within` if at least one does;
+    /// - otherwise retains non-preferred rows if both groups are present;
+    /// - otherwise leaves `kept` untouched.
+    #[inline(always)]
+    fn retain_rows_by<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &mut Vec<u32>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+        sent: impl Fn(&Candidate) -> Option<DispatchCounts>,
+        within: impl Fn(&Candidate, f64) -> bool,
+    ) {
+        let asked = self.rule.asked(facts);
+        let mut saw_preferred = false;
+        let mut saw_other = false;
+        for at in 0..kept.len() {
+            let i = kept[at];
+            let row = &candidates[i as usize];
+            if !self.labels.prefers(row) {
+                saw_other = true;
+                continue;
+            }
+            saw_preferred = true;
+            let fits = self.rule.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                asked,
+                facts,
+                row,
+                load(row),
+                || sent(row),
+                |used| within(row, used),
+            );
+            if fits {
+                kept[0] = i;
+                let mut held = 1;
+                for rest in (at + 1)..kept.len() {
+                    let j = kept[rest];
+                    let next = &candidates[j as usize];
+                    let keep = self.labels.prefers(next)
+                        && self.rule.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                            asked,
+                            facts,
+                            next,
+                            load(next),
+                            || sent(next),
+                            |used| within(next, used),
+                        );
+                    kept[held] = j;
+                    held += usize::from(keep);
+                }
+                kept.truncate(held);
+                return;
+            }
+        }
+        if saw_preferred && saw_other {
+            kept.retain(|&i| !self.labels.prefers(&candidates[i as usize]));
+        }
+    }
+}
+
+impl Filter for PreferLabelsCap {
+    fn name(&self) -> &'static str {
+        PreferLabels::NAME
+    }
+
+    fn soft(&self) -> bool {
+        true
+    }
+
+    fn row_wise(&self) -> bool {
+        false
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    fn needs(&self) -> Needs {
+        self.rule.needs()
+    }
+
+    fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+        self.keep_with(facts, c, c.load.as_ref())
+    }
+
+    fn retain(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        _: &Constraints<'_>,
+        kept: &mut Vec<u32>,
+    ) {
+        self.retain_with(facts, candidates, kept, |row| row.load.as_ref());
+    }
+}
+
+/// [`PreferLabelsCap`] under the view's report age limit: reports older than
+/// `max_age_ms` read as absent.
+#[derive(Debug)]
+struct PreferLabelsCapWithin {
+    inner: PreferLabelsCap,
+    max_age_ms: u64,
+}
+
+impl Filter for PreferLabelsCapWithin {
+    fn name(&self) -> &'static str {
+        PreferLabels::NAME
+    }
+
+    fn soft(&self) -> bool {
+        true
+    }
+
+    fn row_wise(&self) -> bool {
+        false
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    fn needs(&self) -> Needs {
+        self.inner.rule.needs()
+    }
+
+    fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+        let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
+        self.inner.keep_with(facts, c, cutoff.load(c))
+    }
+
+    fn retain(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        _: &Constraints<'_>,
+        kept: &mut Vec<u32>,
+    ) {
+        let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
+        self.inner
+            .retain_with(facts, candidates, kept, |row| cutoff.load(row));
+    }
+}
+
+/// [`PreferLabelsCap`] where the cap rule names at least one signal in `used`,
+/// as `under`, or both.
+#[derive(Debug)]
+struct PreferLabelsCapSignals {
+    inner: PreferLabelsCap,
+    signals: Box<[SignalTerm]>,
+    under_signal: Option<SignalColumn>,
+    max_age_ms: Option<u64>,
+}
+
+impl PreferLabelsCapSignals {
+    fn new(
+        labels: PreferLabels,
+        rule: HasRoomRule,
+        signals: Box<[SignalTerm]>,
+        under_signal: Option<SignalColumn>,
+        max_age_ms: Option<u64>,
+    ) -> Self {
+        let max_age_ms = max_age_ms.filter(|_| rule.loads);
+        Self {
+            inner: PreferLabelsCap { labels, rule },
+            signals,
+            under_signal,
+            max_age_ms,
+        }
+    }
+
+    #[inline(always)]
+    fn under(&self, used: f64, limit: impl FnOnce(&SignalColumn) -> Option<f64>) -> bool {
+        match &self.under_signal {
+            Some(signal) => limit(signal).is_some_and(|cap| cap > 0.0 && used < cap),
+            None => used < self.inner.rule.bound,
+        }
+    }
+
+    fn keep_with(&self, facts: &RequestFacts<'_>, row: &Candidate, load: Option<&LoadRow>) -> bool {
+        if !self.inner.labels.prefers(row) {
+            return false;
+        }
+        by_names!(
+            self.inner.rule,
+            keep_row(facts, row, load, |mut used| {
+                for (signal, coefficient) in &self.signals {
+                    let Some(value) = signal.read(facts, row) else {
+                        return false;
+                    };
+                    used += value * coefficient;
+                }
+                self.under(used, |under| under.read(facts, row))
+            })
+        )
+    }
+
+    fn retain_with(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &mut Vec<u32>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    ) {
+        let sums = SignalSums::new(facts, &self.signals);
+        let under_oldest = self
+            .under_signal
+            .as_ref()
+            .map_or(0, |under| under.oldest(facts));
+        self.inner
+            .retain_by(facts, candidates, kept, load, |row, used| {
+                let cells = sums.row(row);
+                let (used, whole) = sums.add(used, cells);
+                whole && self.under(used, |under| under.among(cells?, under_oldest))
+            });
+    }
+}
+
+impl Filter for PreferLabelsCapSignals {
+    fn name(&self) -> &'static str {
+        PreferLabels::NAME
+    }
+
+    fn soft(&self) -> bool {
+        true
+    }
+
+    fn row_wise(&self) -> bool {
+        false
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            signal_cells: true,
+            ..self.inner.rule.needs()
+        }
+    }
+
+    fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+        match self.max_age_ms {
+            Some(max_age_ms) => {
+                let cutoff = LoadReportCutoff::new(facts.now_micros, max_age_ms);
+                self.keep_with(facts, c, cutoff.load(c))
+            }
+            None => self.keep_with(facts, c, c.load.as_ref()),
+        }
+    }
+
+    fn retain(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        _: &Constraints<'_>,
+        kept: &mut Vec<u32>,
+    ) {
+        match self.max_age_ms {
+            Some(max_age_ms) => {
+                let cutoff = LoadReportCutoff::new(facts.now_micros, max_age_ms);
+                self.retain_with(facts, candidates, kept, |row| cutoff.load(row));
+            }
+            None => self.retain_with(facts, candidates, kept, |row| row.load.as_ref()),
+        }
+    }
+}
+
+/// Builds an unbounded `prefer-labels` filter.
+pub(crate) fn prefer_labels(with_mask: u64, without_mask: u64) -> Box<dyn Filter> {
+    Box::new(PreferLabels::new(with_mask, without_mask))
+}
+
+/// Builds a `prefer-labels` filter with a `cap` rule (`used < under`),
+/// choosing the plain, report-age-limited, or signal-backed runtime type
+/// at validation time so non-signal rules pay zero signal overhead.
+pub(crate) fn prefer_labels_capped(
+    with_mask: u64,
+    without_mask: u64,
+    rule: HasRoomRule,
+    signals: Box<[SignalTerm]>,
+    under_signal: Option<SignalColumn>,
+    max_age_ms: Option<u64>,
+) -> Box<dyn Filter> {
+    let labels = PreferLabels::new(with_mask, without_mask);
+    if !signals.is_empty() || under_signal.is_some() {
+        return Box::new(PreferLabelsCapSignals::new(
+            labels,
+            rule,
+            signals,
+            under_signal,
+            max_age_ms,
+        ));
+    }
+    match max_age_ms.filter(|_| rule.loads) {
+        Some(max_age_ms) => Box::new(PreferLabelsCapWithin {
+            inner: PreferLabelsCap { labels, rule },
+            max_age_ms,
+        }),
+        None => Box::new(PreferLabelsCap { labels, rule }),
+    }
+}

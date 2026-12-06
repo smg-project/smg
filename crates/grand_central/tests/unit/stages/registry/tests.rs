@@ -657,10 +657,12 @@ fn each_stock_stage_answers_the_name_it_is_held_under() {
     let stock = StageRegistry::builtin();
     for name in FILTERS {
         match stock.find_filter(name).expect("a stock filter") {
-            // Every stock filter is built by its factory.
             Found::Built(filter) => assert_eq!(filter.name(), name),
+            // The one filter the validator builds from its parameters.
+            Found::Typed => assert_eq!(name, "prefer-labels"),
+            Found::With(_) => panic!("{name}: no stock filter reads a map of its own"),
+            Found::Kept => panic!("{name}: no stock filter bears a name the engine keeps"),
             Found::Misnamed(answers) => panic!("{name}: its factory answers {answers}"),
-            _ => panic!("{name}: a stock filter takes no parameter"),
         }
     }
     for name in PICKERS {
