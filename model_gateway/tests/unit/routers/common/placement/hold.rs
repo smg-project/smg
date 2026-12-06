@@ -18,11 +18,18 @@
 //! kept. In the second that send leaves the load limit at its request's end,
 //! with no report of a worker.
 //!
-//! Six helpers serve the cases of other modules too. [`holding_spec`] and
-//! [`holding_spec_by`] write a spec that holds, and [`limited_spec`] puts
-//! an admission's limits into a spec. [`holding_engine`] starts an engine
+//! Two cases are of a band's own words, an entry of the admission's
+//! `bands`. The band's longest wait refuses its ticket while another
+//! band's ticket waits on. The band's cap refuses its next request while
+//! another band still takes a ticket.
+//!
+//! Eight helpers serve the cases of other modules too. [`holding_spec`]
+//! and [`holding_spec_by`] write a spec that holds, [`banded_spec`] gives
+//! one band of such a spec its own words, and [`limited_spec`] puts an
+//! admission's limits into a spec. [`holding_engine`] starts an engine
 //! under a spec that holds, and [`engine_under`] starts one under a case's
-//! own spec. [`until`] waits for a step of another task.
+//! own spec. [`read`] reads a refusal, and [`until`] waits for a step of
+//! another task.
 
 use axum::http::StatusCode;
 use smg_grand_central::{
@@ -202,7 +209,7 @@ fn held_behind(registry: &WorkerRegistry, policies: &PolicyRegistry) -> (Placed,
 
 /// The status, the code and the retry hint of a refusal of the spec, which
 /// ends the gateway's own retries.
-fn read(refusal: &Response) -> (StatusCode, &str, Option<&str>) {
+pub(crate) fn read(refusal: &Response) -> (StatusCode, &str, Option<&str>) {
     let ends = !is_retryable_response(refusal);
     assert!(ends, "the answer ends the retries");
     let hint = refusal.headers().get(RETRY_AFTER);
@@ -320,6 +327,103 @@ async fn a_ticket_no_hold_takes_is_given_up_at_once() {
     let hold = RequestHold::default();
     assert!(ask(&registry, &policies, Some(&hold)).is_err());
     assert!(hold.waits(), "no ticket stood on file ahead of this one");
+}
+
+/// The longest wait that the cases' entry of `bands` states for its band,
+/// in milliseconds.
+const BAND_WAIT_MS: u32 = 50;
+
+/// [`holding_spec`] for a single request, for a minute and on two tickets,
+/// with one entry of the admission's `bands`. The entry names the band
+/// -100 and states `words`, the entry's own words as a spec writes them.
+/// The band zero, which the entry does not name, reads the admission's
+/// own. The entry is laid into the spec's text and the text is read back,
+/// so a build that does not know a word refuses the spec here.
+pub(crate) fn banded_spec(words: serde_json::Value) -> PolicySpec {
+    let mut entry = words;
+    entry["priority"] = serde_json::json!({ "min": -100, "max": -100 });
+    let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
+    let batch = &mut text["admissions"]["batch"];
+    batch["queue_size"] = 2.into();
+    batch["bands"] = serde_json::json!([entry]);
+    serde_json::from_value(text).expect("a spec with an entry of bands")
+}
+
+/// A gateway's one regular worker, and its policies under [`banded_spec`]
+/// with `words`.
+fn banded(words: serde_json::Value) -> (Arc<WorkerRegistry>, PolicyRegistry) {
+    let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_engine(engine_under(&registry, &banded_spec(words)));
+    (registry, policies)
+}
+
+/// One ask of the gateway's engine for a request that states no band, the
+/// band zero, with `hold` lent.
+fn ask_in_band_zero(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    hold: &RequestHold,
+) -> Result<Placed, SingleMiss> {
+    let inputs = PlacementInputs {
+        hold: Some(hold),
+        ..PlacementInputs::default()
+    };
+    let stated = Stated::nothing;
+    select_single(registry, policies, MODEL, POOL, None, inputs, stated)
+}
+
+/// A band's own longest wait refuses its ticket while another band's
+/// ticket waits on. The admission holds every band up to zero for a
+/// minute, and its one entry of `bands` gives the band -100 a twentieth of
+/// a second. A request of that band and one of the band zero each take a
+/// ticket. The first one's route answers 429 under the wait's own code,
+/// with the admission's hint, at the entry's time. The other still waits,
+/// and it is placed once room opens.
+#[tokio::test(start_paused = true)]
+async fn a_bands_own_wait_refuses_its_ticket_while_another_bands_waits_on() {
+    let words = serde_json::json!({ "queue_timeout_ms": BAND_WAIT_MS });
+    let (registry, policies) = banded(words);
+    let (first, own) = held_behind(&registry, &policies);
+    let other = RequestHold::default();
+    assert!(ask_in_band_zero(&registry, &policies, &other).is_err());
+    let mut other = turn(other, &policies).expect("the band zero waits");
+    let began = tokio::time::Instant::now();
+    let refusal = own.await.err().expect("no turn came");
+    let limit = StatusCode::TOO_MANY_REQUESTS;
+    assert_eq!(read(&refusal), (limit, HOLD_TIMEOUT_CODE, Some("3")));
+    let waited = began.elapsed();
+    let band = Duration::from_millis(BAND_WAIT_MS.into());
+    let at_its_time = (band..Duration::from_secs(1)).contains(&waited);
+    assert!(at_its_time, "the band's own wait: {waited:?}");
+    let waits = futures::poll!(&mut other).is_pending();
+    assert!(waits, "the other band's ticket still waits");
+    drop(first);
+    let hold = other.await.expect("the turn comes");
+    let placed = ask_in_band_zero(&registry, &policies, &hold);
+    assert!(placed.is_ok(), "the request is placed at its turn");
+}
+
+/// A band's own cap refuses its next request while another band is held.
+/// The admission keeps two tickets, and its one entry of `bands` gives the
+/// band -100 one. A request of that band takes it. The next one of that
+/// band is refused by the engine's typed word: its route answers 429 under
+/// the hold's own code, with the admission's hint, and its hold keeps
+/// nothing. A request of the band zero, which no entry names, still takes
+/// a ticket.
+#[tokio::test(start_paused = true)]
+async fn a_bands_own_cap_refuses_its_next_request_while_another_band_is_held() {
+    let (registry, policies) = banded(serde_json::json!({ "queue_size": 1 }));
+    let (_first, _own) = held_behind(&registry, &policies);
+    let hold = RequestHold::default();
+    let miss = ask(&registry, &policies, Some(&hold)).expect_err("the band's hold is full");
+    assert!(!hold.waits(), "a refusal is no ticket");
+    let refusal = judged(&registry, miss);
+    let limit = StatusCode::TOO_MANY_REQUESTS;
+    assert_eq!(read(&refusal), (limit, HOLD_FULL_CODE, Some("3")));
+    let other = RequestHold::default();
+    assert!(ask_in_band_zero(&registry, &policies, &other).is_err());
+    assert!(other.waits(), "a band that no entry names takes a ticket");
 }
 
 /// The policies of a gateway over `registry` under a controller's address,

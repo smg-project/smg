@@ -83,7 +83,7 @@ use crate::{
             pair_index::PdWire,
             placement::{
                 self,
-                hold::{holding_spec, holding_spec_by},
+                hold::{banded_spec, holding_spec, holding_spec_by},
                 select_pair, PlacementFailure, PlacementInputs, Stated,
             },
             snapshot::{RoutingPool, WorkerRegistryExt},
@@ -2644,6 +2644,108 @@ async fn a_request_no_controller_answers_waits_though_its_line_has_room() {
     assert_eq!(reached, 0, "a held request is sent nowhere");
 }
 
+/// An entry of an admission's `bands` gives its band its own longest wait
+/// under a controller's address too. The spec holds every band up to zero
+/// for a minute, and its entry gives the band -100 three tenths of a
+/// second ([`banded_spec`]). No controller answers, so a request of the
+/// class `bulk`, that band, takes a ticket of the gateway's own. It waits
+/// the entry's time in its route and is answered 429 under the wait's own
+/// code, with the admission's hint. A request of no class, the band zero,
+/// still waits a second later: no entry names its band. No byte of either
+/// reaches the worker.
+#[tokio::test]
+async fn a_request_no_controller_answers_waits_its_bands_own_wait() {
+    let spec = banded_spec(serde_json::json!({ "queue_timeout_ms": 300 }));
+    let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
+    let (url, sent) = counting_worker().await;
+    hold_here(&app, &url);
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let asked = Instant::now();
+    let refusal = generate_asking(&router, "bulk").await;
+    let waited = asked.elapsed();
+    let limit = StatusCode::TOO_MANY_REQUESTS;
+    let late = (limit, placement::HOLD_TIMEOUT_CODE, Some("3"));
+    assert_eq!(placement::hold::read(&refusal), late);
+    let at_its_time = (Duration::from_millis(300)..WITHIN).contains(&waited);
+    assert!(at_its_time, "the band's own wait: {waited:?}");
+    let other = tokio::time::timeout(Duration::from_secs(1), generate(&router)).await;
+    assert!(other.is_err(), "the band zero waits on");
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a held request is sent nowhere");
+}
+
+/// An entry of an admission's `bands` gives its band its own cap under a
+/// controller's address too. The spec keeps two tickets for a minute, and
+/// its entry gives the band -100 one ([`banded_spec`]). No controller
+/// answers, so each request takes a ticket of the gateway's own. The first
+/// request of the class `bulk` waits. The next one of that class is
+/// refused: its route answers 429 under the full hold's own code, with the
+/// admission's hint. A request of no class, the band zero, still takes a
+/// ticket and waits. No byte of the three reaches the worker.
+#[tokio::test]
+async fn a_request_no_controller_answers_is_refused_at_its_bands_own_cap() {
+    let spec = banded_spec(serde_json::json!({ "queue_size": 1 }));
+    let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
+    let (url, sent) = counting_worker().await;
+    hold_here(&app, &url);
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let mut first = Box::pin(generate_asking(&router, "bulk"));
+    let waits = tokio::time::timeout(HELD, &mut first).await;
+    assert!(waits.is_err(), "the band's first request is held");
+    let next = tokio::time::timeout(WITHIN, generate_asking(&router, "bulk")).await;
+    let refusal = next.expect("the band's next request is answered");
+    let limit = StatusCode::TOO_MANY_REQUESTS;
+    let full = (limit, placement::HOLD_FULL_CODE, Some("3"));
+    assert_eq!(placement::hold::read(&refusal), full);
+    let other = tokio::time::timeout(HELD, generate(&router)).await;
+    assert!(other.is_err(), "a band that no entry names takes a ticket");
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a held request is sent nowhere");
+}
+
+/// A request its controller holds waits its band's own longest wait. The
+/// controller's spec holds every band up to zero for a minute, and its
+/// entry of `bands` gives the band -100 one second ([`banded_spec`]). The
+/// gateway takes that spec. A placement ahead keeps the worker's one send,
+/// so a request of the class `bulk` takes a ticket and waits on it: the
+/// controller's, or one of the gateway's own where the controller's
+/// answer came late. Either states the entry's time. At that time the
+/// request's route answers 429 under the wait's own code, with the
+/// admission's hint, and no byte of it reaches the worker.
+#[tokio::test]
+async fn a_request_its_controller_holds_waits_its_bands_own_wait() {
+    let spec = banded_spec(serde_json::json!({ "queue_timeout_ms": 1_000 }));
+    let pushed = spec.digest().expect("the spec's digest");
+    // The file's reader takes JSON as it takes YAML.
+    let written = serde_json::to_vec(&spec).expect("the spec's text");
+    let apart = Apart::serving(written).await;
+    let (url, sent) = counting_worker().await;
+    tell(&apart.store, &apart.holder, &url, Role::Single, MODEL);
+    let app = gateway_of(RouterConfig::default(), apart.address, &url).await;
+    let engine = app.policy_registry.engine().expect("the engine runs");
+    let taken = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", taken).await;
+    let router = Router::new(&app).await.expect("the HTTP router");
+    let ahead = kept_by_the_controller(&app).await;
+    let through = || {
+        let asked = Instant::now();
+        let answered = generate_asking(&router, "bulk");
+        Box::pin(async move { (answered.await, asked.elapsed()) })
+    };
+    let (_, held) = until_one_waits(through).await;
+    let answered = tokio::time::timeout(WITHIN, held).await;
+    let (refusal, waited) = answered.expect("the band's wait ends");
+    let limit = StatusCode::TOO_MANY_REQUESTS;
+    let late = (limit, placement::HOLD_TIMEOUT_CODE, Some("3"));
+    assert_eq!(placement::hold::read(&refusal), late);
+    let at_its_time = (Duration::from_secs(1)..WITHIN).contains(&waited);
+    assert!(at_its_time, "the band's own wait: {waited:?}");
+    let reached = sent.load(Ordering::SeqCst);
+    assert_eq!(reached, 0, "a held request is sent nowhere");
+    drop(ahead);
+    apart.stopped().await;
+}
+
 /// A spec that holds comes into force between a route's making of its
 /// hold and its placing. A route makes its hold for every request, ahead
 /// of its first ask: here under a spec with no admission. The push that
@@ -2960,11 +3062,11 @@ fn fleet_spec() -> PolicySpec {
     serde_json::from_value(text).expect("a policy spec")
 }
 
-/// The status of one `/generate` request of [`MODEL`] that asks the class
-/// `interactive`, through the gateway's regular HTTP router.
-async fn generate_in_a_higher_band(router: &Router) -> StatusCode {
+/// The answer to one `/generate` request of [`MODEL`] that asks the class
+/// `class`, through the gateway's regular HTTP router.
+async fn generate_asking(router: &Router, class: &'static str) -> Response {
     let mut headers = HeaderMap::new();
-    let class = HeaderValue::from_static("interactive");
+    let class = HeaderValue::from_static(class);
     headers.insert(PRIORITY_HEADER, class);
     let caller = RouteRequestMeta::new(TenantKey::new("auth:fleet"));
     let request: GenerateRequest =
@@ -2973,7 +3075,11 @@ async fn generate_in_a_higher_band(router: &Router) -> StatusCode {
     router
         .route_typed_request(Some(&headers), Some(&caller), request, "/generate", MODEL)
         .await
-        .status()
+}
+
+/// The status of one such request that asks the class `interactive`.
+async fn generate_in_a_higher_band(router: &Router) -> StatusCode {
+    generate_asking(router, "interactive").await.status()
 }
 
 /// A fleet of four gateways under one controller, each bounded at 256
