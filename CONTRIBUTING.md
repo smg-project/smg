@@ -161,7 +161,7 @@ edits, so upstream syncs stay conflict-free.
 | Variable | Upstream fallback | Used for |
 | --- | --- | --- |
 | `SMG_RUNNER_CPU` | `k8s-runner-cpu` | lint, build, unit tests, summaries |
-| `SMG_RUNNER_DOCKER` | `cpu-e5` | docker / engine image build and push |
+| `SMG_RUNNER_DOCKER` | `ubuntu-24.04` | optional builder for CI infrastructure images |
 | `SMG_RUNNER_GPU` | `k8s-runner-gpu` | GPU jobs with no fixed GPU count |
 | `SMG_RUNNER_GPU_1` | `1-gpu-h100` | 1-GPU e2e jobs |
 | `SMG_RUNNER_AMD_GPU_1` | `1-gpu-mi300x` | AMD row of the 1-GPU chat e2e job (off unless `SMG_RUN_AMD_LEGS` is `true`) |
@@ -174,6 +174,9 @@ edits, so upstream syncs stay conflict-free.
 
 GitHub-hosted labels (`ubuntu-latest`, `macos-latest`) are left as-is — every
 fork already has those.
+
+Nightly and release builds of the gateway and engine Docker images run on
+GitHub-hosted `ubuntu-latest` runners.
 
 ### Container-mode GPU runners
 
