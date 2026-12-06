@@ -119,7 +119,7 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 |---|---|
 | `smg_policy_faults_total` rises. | Grand Central caught a panic: a decision, an event or its upkeep failed. |
 | No controller shows `leader` in `smg_grand_central_state`. | No controller decides. Each gateway decides by itself, except for the low-priority requests an admission holds under `enforce`: those wait, and get a 429 at their longest wait. |
-| `smg_grand_central_replication_synced` is 0 on a standby. | That standby cannot serve gateways their worker list, and a planned hand-over waits for a standby in sync. |
+| `smg_grand_central_replication_synced` is 0 on a standby, where standbys copy their leader's worker list. A standby that copies nothing, as under TLS, reads 0 for good. | That standby cannot serve gateways their worker list, and a planned hand-over waits for a standby in sync. |
 | `smg_grand_central_decide_busy_total` rises fast. | Gateways are deciding by themselves, without the controller's fleet-wide counts, or keeping held requests waiting and asking again. |
 | `smg_grand_central_decide_no_decision_total{cause="document_awaited"}` rises. | The controller has no spec. |
 | `smg_policy_spec_apply_total{result="rejected"}` rises. | A spec change was refused, and the old spec still runs. |
