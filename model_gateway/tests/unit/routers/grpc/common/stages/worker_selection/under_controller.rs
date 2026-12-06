@@ -21,6 +21,10 @@
 //! The controller steps it aside from the pair it names, and judges a
 //! request for an admission at its first attempt alone.
 //!
+//! A request states its caller's priority band to the controller, and the
+//! controller's spec finds the request's binding by it: a single request's
+//! and a pair's.
+//!
 //! The cases stand on the two targets that build the controller's client.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -32,7 +36,7 @@ use openai_protocol::{
     worker::{RuntimeType, WorkerStatus},
 };
 use smg_grand_central::{
-    document::{DecodePick, PolicySpec},
+    document::{DecodePick, PlanName, PolicySpec},
     engine::{Role, WireModes, WorkerId},
     service::controller::{Controller, Scope, State},
     store::{MemoryStore, Registrant},
@@ -54,10 +58,10 @@ use crate::{
     config::{RouterConfig, RoutingMode},
     routers::{
         common::{
-            place_request::PROFILE_HEADER,
+            place_request::{callers::asking as headers_asking, PROFILE_HEADER},
             placement::{
                 hold::{holding_spec, holding_spec_by},
-                HOLD_TIMEOUT_CODE,
+                HOLD_TIMEOUT_CODE, NO_PLAN_BOUND_CODE,
             },
             snapshot::test_support::grpc_worker,
         },
@@ -1981,21 +1985,16 @@ async fn a_pair_of_the_encode_mode_its_controller_holds_waits_past_the_queue_bou
     Box::pin(a_request_its_controller_holds_waits_past_the_bound(mode)).await;
 }
 
-/// A spec that holds under the plan `epd`: the admission of
-/// [`holding_spec`], named by a binding whose three sides take their
-/// workers in turn. Its one load limit reads the prefills' sends, one a worker.
+/// A spec that holds under the plan `epd`: the pair's spec of
+/// [`holding_spec`], with its binding under the plan `epd` and an encode
+/// side by the pair's one profile. Its three sides take their workers in
+/// turn, and its one load limit reads the prefills' sends, one a worker.
 fn holding_epd_spec(wait_ms: u32) -> PolicySpec {
-    let text = format!(
-        r#"{{"apiVersion":"smg.policy/v1","generation":1,
-            "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
-            "admissions":{{"batch":{{"enabled":true,"mode":"enforce","priority":{{"max":0}},
-                "load_limits":[{{"pool":"prefill","used":{{"sent.requests":1}},"capacity":1}}],
-                "queue_timeout_ms":{wait_ms},"queue_size":1,
-                "retry_after_s":{{"min":3,"max":3}}}}}},
-            "bindings":[{{"match":{{"model":"*"}},"plan":"epd",
-                "profiles":{{"encode":"p","prefill":"p","decode":"p"}},"admission":"batch"}}]}}"#
-    );
-    serde_json::from_str(&text).expect("a policy spec")
+    let mut spec = holding_spec(wait_ms, true);
+    let binding = &mut spec.bindings[0];
+    binding.plan = Some(PlanName::Epd);
+    binding.profiles.insert("encode".to_owned(), "p".to_owned());
+    spec
 }
 
 /// [`select_held`] as the stage asks a request that an admission may hold.
@@ -2053,8 +2052,11 @@ async fn an_encode_request_its_controller_holds_waits_for_its_turn() {
     let policies = &app.policy_registry;
     let turn = || Box::pin(select_at_its_turn(&stage, policies, &items));
     let (ahead, held) = until_one_waits(turn).await;
-    let kept = ahead.iter().flatten().count();
-    assert_eq!(kept, 1, "one request keeps the prefill's one send");
+    let mut kept = ahead.iter().flatten();
+    let (first, _) = kept.next().expect("a request keeps the prefill's send");
+    assert!(kept.next().is_none(), "one request keeps the one send");
+    assert_eq!(first.placed, (1, 0), "the controller's answer placed it");
+    assert_eq!(first.encoder, encoder, "and named its item's encoder");
     drop(ahead);
     let turned = tokio::time::timeout(WITHIN, held).await;
     let turned = turned.expect("the controller tells the turn");
@@ -2086,13 +2088,39 @@ async fn single_under(served: &Served, url: &str) -> (Arc<AppContext>, WorkerSel
     (app, stage)
 }
 
+/// One turn of `stage` for the request of `ctx`, under a recorder of its
+/// own. The stage counts where it selects, behind its wait, so each poll
+/// runs under that recorder. Answers the stage's own answer, and whether
+/// the selection series counted a controller's placement.
+async fn turn_counted(
+    stage: &WorkerSelectionStage,
+    ctx: &mut RequestContext,
+) -> (Result<(), Response>, bool) {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let executed = {
+        let executed = stage.execute(ctx);
+        let mut executed = std::pin::pin!(executed);
+        let polled = std::future::poll_fn(|context| {
+            metrics::with_local_recorder(&recorder, || executed.as_mut().poll(context))
+        });
+        polled.await
+    };
+    let counted = recorder.handle().render();
+    let mut selections = counted
+        .lines()
+        .filter(|line| line.starts_with("smg_worker_selection_total{"));
+    let by_controller = selections.any(|line| line.contains("policy=\"controller\""));
+    (executed, by_controller)
+}
+
 /// One turn of the single stage for a generate request of [`MODEL`], a
 /// tenant's request of three token ids ([`accepted_now`]). A request that
 /// is `sized` carries the tenant limiter's cell, so its ask states its
 /// body's size under a limit of tokens: the count of those ids. For a
 /// request the stage placed the answer is whether its controller's answer
-/// placed it, as the selection series counts it. For one the stage refused
-/// it is the refusal, and the request holds no worker.
+/// placed it, as the selection series counts it ([`turn_counted`]). For
+/// one the stage refused it is the refusal, and the request holds no
+/// worker.
 async fn single_turn(
     stage: &WorkerSelectionStage,
     app: &AppContext,
@@ -2104,17 +2132,7 @@ async fn single_turn(
     if sized {
         ctx.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
     }
-    // The stage counts where it selects, behind its wait: each poll runs
-    // under the turn's own recorder.
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let executed = {
-        let executed = stage.execute(&mut ctx);
-        let mut executed = std::pin::pin!(executed);
-        let polled = std::future::poll_fn(|context| {
-            metrics::with_local_recorder(&recorder, || executed.as_mut().poll(context))
-        });
-        polled.await
-    };
+    let (executed, by_controller) = turn_counted(stage, &mut ctx).await;
     if let Err(refusal) = executed {
         assert!(ctx.state.workers.is_none(), "a refusal takes no worker");
         let code = error::extract_error_code_from_response(&refusal).to_owned();
@@ -2125,11 +2143,7 @@ async fn single_turn(
     let placed = ctx.state.workers.take();
     let single = matches!(placed, Some(WorkerSelection::Single { .. }));
     assert!(single, "a single worker");
-    let counted = recorder.handle().render();
-    let mut selections = counted
-        .lines()
-        .filter(|line| line.starts_with("smg_worker_selection_total{"));
-    Ok(selections.any(|line| line.contains("policy=\"controller\"")))
+    Ok(by_controller)
 }
 
 /// Asks turns of the single stage ([`single_turn`]) until its controller
@@ -2341,4 +2355,146 @@ async fn an_encode_request_is_charged_once_in_a_limit_its_controller_counts() {
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
+}
+
+/// A spec whose one binding takes the requests of a band over `default`,
+/// a pair's where `pair`: a request of any other band is bound to nothing.
+fn binding_the_bands_over_default(pair: bool) -> PolicySpec {
+    let plan = if pair {
+        r#""plan":"pd-pair","profiles":{"prefill":"p","decode":"p"}"#
+    } else {
+        r#""profile":"p""#
+    };
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "bindings":[{{"match":{{"model":"*","priority":{{"min":1}}}},{plan}}}]}}"#
+    );
+    serde_json::from_str(&text).expect("a policy spec")
+}
+
+/// One turn of `stage` for a generate request of [`MODEL`] under the
+/// priority header `class`: a tenant's where `caller`, as [`accepted_now`]
+/// prepares one, and else a request that states no caller. For a request
+/// the stage placed the answer is whether its controller's answer placed it
+/// ([`turn_counted`]). For one the stage refused it is the refusal's status
+/// and code, and the request holds no worker.
+async fn turn_in_class(
+    stage: &WorkerSelectionStage,
+    app: &AppContext,
+    caller: bool,
+    class: Option<&'static str>,
+) -> Result<bool, (StatusCode, String)> {
+    let mut ctx = accepted_now(app);
+    if !caller {
+        ctx.input.tenant_request_meta = None;
+    }
+    ctx.input.headers = class.map(headers_asking);
+    let (executed, by_controller) = turn_counted(stage, &mut ctx).await;
+    match executed {
+        Ok(()) => {
+            assert!(ctx.state.workers.is_some(), "the stage placed it");
+            Ok(by_controller)
+        }
+        Err(refusal) => {
+            assert!(ctx.state.workers.is_none(), "a refusal takes no worker");
+            let code = error::extract_error_code_from_response(&refusal).to_owned();
+            Err((refusal.status(), code))
+        }
+    }
+}
+
+/// A request under a controller is taken by the binding its caller's band
+/// names, in a stage of `mode`. The controller's spec binds the bands over
+/// `default` alone ([`binding_the_bands_over_default`]), and the gateway
+/// takes that spec. Every tenant's highest class is `system` at this
+/// gateway, so a tenant's request under the priority header `interactive`
+/// or `system` is in such a band. The gateway states the band with its ask
+/// and the controller finds the binding by it: the controller's own answer
+/// places such a request.
+///
+/// A tenant's request under no priority header or under `bulk` is bound to
+/// nothing. So is a request that states no caller: it is in band zero under
+/// any header. The stage answers each the 501 of a model with no plan
+/// bound, and the request takes no worker.
+///
+/// An answer that comes behind the stage's wait leaves its request to the
+/// gateway's own engine, which runs the same spec. So the case asks until
+/// the controller's own answer places a request, and a wait that runs out
+/// says the last answer. What is bound holds whoever decides.
+async fn a_request_is_taken_by_the_binding_its_band_names(mode: WorkerSelectionMode) {
+    let pair = !matches!(mode, WorkerSelectionMode::Regular);
+    let spec = binding_the_bands_over_default(pair);
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let tell = |url, role| {
+        let (store, holder) = (&served.store, &served.holder);
+        tell_over(store, holder, url, role, MODEL, WireModes::GRPC);
+    };
+    if pair {
+        tell("grpc://127.0.0.1:8482", Role::Prefill);
+        tell("grpc://127.0.0.1:8483", Role::Decode);
+    } else {
+        tell("grpc://127.0.0.1:8481", Role::Single);
+    }
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some(served.address.to_string()),
+        priority_scheduler_default_max_class: "system".to_owned(),
+        ..RouterConfig::default()
+    };
+    let app = AppContext::from_config(config, 60, None, None).await;
+    let app = app.expect("the gateway starts");
+    joined(&app, if pair { 2 } else { 1 }).await;
+    let engine = app.policy_registry.engine().expect("the engine runs");
+    let taken = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", taken).await;
+    let (workers, policies) = (&app.worker_registry, &app.policy_registry);
+    let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
+    let turn = |caller, class| turn_in_class(&stage, &app, caller, class);
+
+    let mut last = None;
+    let theirs = async {
+        loop {
+            let placed = turn(true, Some("interactive")).await;
+            if placed == Ok(true) {
+                break;
+            }
+            last = Some(placed);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let theirs = tokio::time::timeout(WITHIN, theirs).await;
+    assert!(
+        theirs.is_ok(),
+        "its controller places the band: last {last:?}"
+    );
+    for class in ["interactive", "system"] {
+        let placed = turn(true, Some(class)).await;
+        assert!(placed.is_ok(), "under {class}: {placed:?}");
+    }
+    let unbound = Err((StatusCode::NOT_IMPLEMENTED, NO_PLAN_BOUND_CODE.to_owned()));
+    for (caller, class) in [
+        (true, None),
+        (true, Some("bulk")),
+        (false, Some("interactive")),
+    ] {
+        let refused = turn(caller, class).await;
+        assert_eq!(refused, unbound, "a caller: {caller}, under {class:?}");
+    }
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+#[tokio::test]
+async fn a_single_request_under_a_controller_is_taken_by_the_binding_its_band_names() {
+    let mode = WorkerSelectionMode::Regular;
+    Box::pin(a_request_is_taken_by_the_binding_its_band_names(mode)).await;
+}
+
+#[tokio::test]
+async fn a_pair_under_a_controller_is_taken_by_the_binding_its_band_names() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(a_request_is_taken_by_the_binding_its_band_names(mode)).await;
 }
