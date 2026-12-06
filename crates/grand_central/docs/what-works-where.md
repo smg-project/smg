@@ -39,7 +39,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 |---|---|---|---|---|
 | [Profiles](policy-spec.md#profiles), [bindings](policy-spec.md#bindings), [presets](presets.md), [`view`](policy-spec.md#the-view), [`index`](policy-spec.md#index) | Yes | Yes | Yes | Yes |
 | [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band) | Yes | Yes | Yes | `stating_tenants` |
-| `match.priority` | Yes | Yes over gRPC, on a `single` and on a `pd-pair` binding. Over HTTP: not yet proved | Yes | `stating_priorities` |
+| `match.priority` | Yes | Yes on a `single` and on a `pd-pair` binding, over gRPC and over HTTP | Yes | `stating_priorities` |
 | A tenant's highest band, [`tenants`](policy-spec.md#tenants) | Not yet proved | Not yet proved | Yes | `stating_tenants` and `stating_priorities` |
 | [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) | Yes, on a `single` binding, beside `override: allowed` too, and on a `pd-pair` binding over gRPC. Not yet proved: a `pd-pair` binding over HTTP or beside `override: allowed`, and an `epd` binding. | No | No | `asking_by_placing_calls` |
 | [`match.labels`](policy-spec.md#the-workers-labels) | Yes | Yes | Yes | `holding_labels` |
@@ -47,7 +47,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues) | Yes | Yes | Yes: it uses the id that a gateway issued | `issuing_session_ids` |
 | A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
 | A `routing_key` on a `pd-pair` or `epd` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
-| A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant or a header. Not yet proved by a prompt size or a priority | Yes | Yes |
+| A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant, a header, a prompt size or a priority | Yes | Yes |
 | A [shadow](policy-spec.md#a-shadow-profile) | Yes | Yes over gRPC, on a `single` binding and each side of a `pd-pair` or `epd` binding at the pair's first decision. A later decode's shadow, and HTTP: not yet proved | Yes | Yes |
 | A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Yes by `tenants`, over gRPC. By `percent` or by a header: not yet proved | Yes | Yes |
 | A canary by `tenants` | Yes | Yes over gRPC, on a `single`, a `pd-pair` and an `epd` binding. Over HTTP: not yet proved | Yes | `stating_tenants` |

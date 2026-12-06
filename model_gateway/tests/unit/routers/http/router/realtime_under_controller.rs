@@ -166,11 +166,18 @@ pub(super) fn tell(served: &Served, url: &str, realtime: bool) -> WorkerId {
 /// HTTP router: it follows the `told` workers of its controller, each
 /// ready, and its session stands.
 pub(super) async fn gateway(address: SocketAddr, told: usize) -> (Arc<AppContext>, Router) {
-    let config = RouterConfig {
-        grand_central: true,
-        grand_central_address: Some(address.to_string()),
-        ..RouterConfig::default()
-    };
+    Box::pin(gateway_of(RouterConfig::default(), address, told)).await
+}
+
+/// [`gateway`] with the settings of `config` beside its controller's
+/// address. Its future holds those settings: a case awaits it boxed.
+pub(super) async fn gateway_of(
+    mut config: RouterConfig,
+    address: SocketAddr,
+    told: usize,
+) -> (Arc<AppContext>, Router) {
+    config.grand_central = true;
+    config.grand_central_address = Some(address.to_string());
     let app = AppContext::from_config(config, 60, None, None).await;
     let app = Arc::new(app.expect("the gateway starts"));
     let followed = || {
@@ -602,9 +609,9 @@ async fn an_asked_set_up_is_taken_by_the_binding_its_caller_names() {
 
 /// A set-up that an admission holds waits in its route under a controller's
 /// address too. Nobody serves the address here, so the ask finds no answer
-/// and the gateway's own engine decides the set-up, lent its hold. The
-/// spec's load limit reads a load report, and none reaches a gateway under
-/// a controller: the load limit stands crossed. The set-up takes a ticket
+/// and the gateway places no set-up of a held band by itself: only the
+/// controller places one, and the gateway reads no load limit for it. This
+/// spec's load limit reads a load report. The set-up takes a ticket
 /// of the gateway's own, whose turn never comes, waits its whole wait and
 /// is answered the hold's 429 with the admission's retry hint.
 #[tokio::test]

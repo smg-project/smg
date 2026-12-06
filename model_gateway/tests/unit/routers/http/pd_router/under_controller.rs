@@ -45,7 +45,10 @@ use crate::{
     config::{RouterConfig, RoutingMode},
     middleware::request_id::OWN_REQUEST_ID,
     routers::{
-        common::placement::hold::{holding_spec, holding_spec_by},
+        common::{
+            place_request::callers::asking as under_class,
+            placement::hold::{holding_spec, holding_spec_by},
+        },
         grpc::backend_client::BasicWorkerBuilder,
     },
     tenant::TenantKey,
@@ -243,7 +246,13 @@ async fn pair_gateway_of(config: RouterConfig) -> (Arc<AppContext>, PDRouter) {
 /// with its pair router: it follows the controller's two workers as a pair
 /// its index can pair, and its session stands.
 async fn gateway_following(address: SocketAddr) -> (Arc<AppContext>, PDRouter) {
-    let (app, router) = pair_gateway(Some(address)).await;
+    gateway_following_of(pair_config(Some(address))).await
+}
+
+/// [`gateway_following`] for a gateway of `config`, which names its
+/// controller's address.
+async fn gateway_following_of(config: RouterConfig) -> (Arc<AppContext>, PDRouter) {
+    let (app, router) = pair_gateway_of(config).await;
     let pairs = || router.pd_pairs(MODEL).can_pair();
     until("the pair the controller told", pairs).await;
     until("the session with the controller", || stands(&app)).await;
@@ -356,11 +365,22 @@ async fn chat_through(
     headers: Option<&HeaderMap>,
     model: &str,
 ) -> Response {
+    chat_saying(router, tenant, headers, model, "hi").await
+}
+
+/// [`chat_through`] for a chat whose one message says `content`.
+async fn chat_saying(
+    router: &PDRouter,
+    tenant: &str,
+    headers: Option<&HeaderMap>,
+    model: &str,
+    content: &str,
+) -> Response {
     let tenant = TenantRequestMeta::new(TenantKey::new(tenant));
     let chat: ChatCompletionRequest = serde_json::from_value(json!({
         "model": model,
         "max_tokens": 50,
-        "messages": [{"role": "user", "content": "hi"}],
+        "messages": [{"role": "user", "content": content}],
     }))
     .expect("a chat request");
     router
@@ -661,18 +681,7 @@ async fn a_pair_beside_a_request_match_is_placed_by_its_requests_binding_under_a
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-        // One prefill and one decode a label, each a stub that records the
-        // requests it is sent: a label's prefill stands ahead of its decode.
-        let mut stubs = Vec::new();
-        for tier in ["gold", "talk", "rest"] {
-            for role in [Role::Prefill, Role::Decode] {
-                let (url, sent) = spawn_recording_stub("{}").await;
-                let mut stated = facts(&url, role);
-                stated.labels.extend([("tier".to_owned(), tier.to_owned())]);
-                tell(&holder, &store, stated);
-                stubs.push(sent);
-            }
-        }
+        let stubs = a_pair_a_label(&holder, &store, ["gold", "talk", "rest"]).await;
         let (app, router) = gateway_following(address).await;
         let follows = || {
             let held = app.worker_registry.get_all();
@@ -684,7 +693,6 @@ async fn a_pair_beside_a_request_match_is_placed_by_its_requests_binding_under_a
         let engine = app.policy_registry.engine().expect("the engine runs");
         let held = || engine.spec().digest() == Some(pushed);
         until("the controller's spec in force", held).await;
-        let sent = || -> Vec<usize> { stubs.iter().map(chats).collect() };
 
         let mut talk = HeaderMap::new();
         talk.insert("x-tier", "talk".parse().expect("a header value"));
@@ -698,29 +706,168 @@ async fn a_pair_beside_a_request_match_is_placed_by_its_requests_binding_under_a
         ];
         for (tenant, headers, tier) in rows {
             let row = format!("{tenant}, the header: {}", headers.is_some());
-            let placed = async {
-                let mut placed = 0;
-                while placed < 4 {
-                    let before = sent();
-                    let (status, controllers) = chat_of(&router, tenant, headers).await;
-                    if !controllers {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                        continue;
-                    }
-                    assert_eq!(status, StatusCode::OK, "{row}");
-                    // The label's prefill and its decode took one chat
-                    // each, and no other worker took any.
-                    let lands = |place: usize| usize::from(place / 2 == tier);
-                    let counts = before.iter().enumerate();
-                    let after: Vec<usize> =
-                        counts.map(|(place, count)| count + lands(place)).collect();
-                    assert_eq!(sent(), after, "{row}");
-                    placed += 1;
-                }
-            };
-            let placed = tokio::time::timeout(WITHIN, placed).await;
-            placed
-                .unwrap_or_else(|_| panic!("timed out waiting for the controller to place {row}"));
+            let chat = || chat_of(&router, tenant, headers);
+            four_land_on_a_label(&stubs, tier, &row, chat).await;
+        }
+        assert!(stands(&app), "the session stood throughout");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// One prefill and one decode a label of `tiers`, each a stub that records
+/// the requests it is sent, told to the controller under the label `tier`:
+/// a label's prefill stands ahead of its decode.
+async fn a_pair_a_label(
+    holder: &Objects<Members>,
+    store: &Arc<MemoryStore>,
+    tiers: [&str; 3],
+) -> Vec<Sent> {
+    let mut stubs = Vec::new();
+    for tier in tiers {
+        for role in [Role::Prefill, Role::Decode] {
+            let (url, sent) = spawn_recording_stub("{}").await;
+            let mut stated = facts(&url, role);
+            stated.labels.extend([("tier".to_owned(), tier.to_owned())]);
+            tell(holder, store, stated);
+            stubs.push(sent);
+        }
+    }
+    stubs
+}
+
+/// Asks `chat` until the controller's answer has placed four of its pairs,
+/// [`WITHIN`] at most. A chat answers its status and whether the
+/// controller's answer placed its pair: one whose answer came behind the
+/// wait is the gateway's own and is passed over. Each counted chat lands
+/// on the workers of the label at `tier` among `stubs`
+/// ([`a_pair_a_label`]): that label's prefill and its decode took one chat
+/// each, and no other worker took any. `row` names the chat in a fault.
+async fn four_land_on_a_label<Chat>(stubs: &[Sent], tier: usize, row: &str, chat: impl Fn() -> Chat)
+where
+    Chat: std::future::Future<Output = (StatusCode, bool)>,
+{
+    let sent = || -> Vec<usize> { stubs.iter().map(chats).collect() };
+    let placed = async {
+        let mut placed = 0;
+        while placed < 4 {
+            let before = sent();
+            let (status, controllers) = chat().await;
+            if !controllers {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK, "{row}");
+            let lands = |place: usize| usize::from(place / 2 == tier);
+            let counts = before.iter().enumerate();
+            let after: Vec<usize> = counts.map(|(place, count)| count + lands(place)).collect();
+            assert_eq!(sent(), after, "{row}");
+            placed += 1;
+        }
+    };
+    let placed = tokio::time::timeout(WITHIN, placed).await;
+    placed.unwrap_or_else(|_| panic!("timed out waiting for the controller to place {row}"));
+}
+
+/// A spec of three `pd-pair` bindings that facts of the request tell
+/// apart, each held to the workers of one label: a pair in a band over
+/// `default` to `tier=high`, a pair whose prompt is 256 tokens or more to
+/// `tier=long`, and every other pair to `tier=rest`. Each side takes its
+/// workers in turn.
+fn told_apart_by_band_and_size() -> PolicySpec {
+    let sides = r#""plan":"pd-pair","profiles":{"prefill":"turns","decode":"turns"}"#;
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{{"labels":["tier=high","tier=long","tier=rest"]}},
+            "profiles":{{"turns":{{"pick":"round-robin"}}}},
+            "bindings":[
+                {{"match":{{"model":"*","priority":{{"min":1}},"labels":["tier=high"]}},{sides}}},
+                {{"match":{{"model":"*","prompt_tokens":{{"min":256}},
+                           "labels":["tier=long"]}},{sides}}},
+                {{"match":{{"model":"*","labels":["tier=rest"]}},{sides}}}]}}"#
+    );
+    serde_json::from_str(&text).expect("a policy spec")
+}
+
+/// [`chat_of`] for a chat of the caller `test-tenant` whose one message
+/// says `content`.
+async fn chat_saying_of(
+    router: &PDRouter,
+    headers: Option<&HeaderMap>,
+    content: &str,
+) -> (StatusCode, bool) {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let chat = chat_saying(router, "test-tenant", headers, MODEL, content);
+    let response = counted_under(&recorder, chat).await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    drop(body.expect("the decode's answer"));
+    (status, by_controller(&recorder))
+}
+
+/// Under a controller whose spec tells its `pd-pair` bindings apart by a
+/// priority band and by a prompt's size, a pair of the HTTP pair route is
+/// placed by its request's own binding
+/// ([`a_pair_beside_a_request_match_is_placed_by_its_requests_binding_under_a_controller`]
+/// holds a tenant and a header). Every tenant's highest class is `system`
+/// at this gateway, so a chat under the priority header `interactive` is in
+/// a band over `default`. The route's ask states that band and the size of
+/// the chat's text, at four bytes a token, and the controller's answer
+/// names the two workers that carry that binding's label. A chat in such a
+/// band goes to the band's binding whatever its size: the first binding
+/// that matches decides. A long chat under no header or under `bulk` goes
+/// to the size's binding, and a short one to the last binding. Each counted
+/// request is placed by the controller's answer.
+#[tokio::test]
+async fn a_pair_is_placed_by_its_band_and_its_prompts_size_under_a_controller() {
+    let document = told_apart_by_band_and_size();
+    let pushed = document.digest().expect("the spec's digest");
+    let (controller, [address, control], _file) = controller_holding(&document).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let stubs = a_pair_a_label(&holder, &store, ["high", "long", "rest"]).await;
+        let config = RouterConfig {
+            priority_scheduler_default_max_class: "system".to_owned(),
+            ..pair_config(Some(address))
+        };
+        let (app, router) = gateway_following_of(config).await;
+        let follows = || {
+            let held = app.worker_registry.get_all();
+            held.len() == stubs.len() && held.iter().all(|worker| worker.is_healthy())
+        };
+        until("the six workers the controller told", follows).await;
+        let (_, took, refused) = answer_at(control).await;
+        assert!(took, "the gateway takes the pushed spec: {refused}");
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        let held = || engine.spec().digest() == Some(pushed);
+        until("the controller's spec in force", held).await;
+
+        // 2,000 bytes of text: 500 tokens at four bytes a token.
+        let long = "word ".repeat(400);
+        // The class a chat's priority header names, its message, and the
+        // label whose two workers take its pair: the place of that label
+        // among the three.
+        let rows = [
+            (Some("interactive"), "hi", 0),
+            (Some("interactive"), &long[..], 0),
+            (None, &long[..], 1),
+            (Some("bulk"), &long[..], 1),
+            (None, "hi", 2),
+            (Some("bulk"), "hi", 2),
+        ];
+        for (class, content, tier) in rows {
+            let headers = class.map(under_class);
+            let row = format!("under {class:?}, {} bytes of text", content.len());
+            let chat = || chat_saying_of(&router, headers.as_ref(), content);
+            four_land_on_a_label(&stubs, tier, &row, chat).await;
         }
         assert!(stands(&app), "the session stood throughout");
         stop.send(()).expect("the controller still serves");
@@ -1720,10 +1867,10 @@ async fn two_pairs_of_one_session_at_once_are_each_asked_under_their_own_id() {
 
 /// A pair that an admission holds waits in the pair route under a
 /// controller's address too. Nobody serves the address here, so the ask
-/// finds no answer and the gateway's own engine decides the pair, lent its
-/// hold. The spec's load limit reads a load report of the prefill pool, and
-/// none reaches a gateway under a controller: the load limit stands
-/// crossed. The pair takes a ticket of the gateway's own, whose turn never
+/// finds no answer and the gateway places no pair of a held band by
+/// itself: only the controller places one, and the gateway reads no load
+/// limit for it. This spec's load limit reads a load report of the prefill
+/// pool. The pair takes a ticket of the gateway's own, whose turn never
 /// comes, waits its whole wait and is answered the hold's 429. Neither
 /// worker is sent a byte: no worker stands at either address.
 #[tokio::test]
