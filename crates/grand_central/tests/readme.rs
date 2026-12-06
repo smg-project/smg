@@ -16,7 +16,7 @@
 //! `docs/run-in-the-gateway.md` is the page of the gateway's three flags
 //! and its start, held as the try-it page is. Each page `docs/` gains beside
 //! these is held the same way with no row of its own here: a walk of the
-//! folder finds it, the design's three pages aside, and its own mark states
+//! folder finds it, the design's pages aside, and its own mark states
 //! the documents it shows running. A refused document on such a page still
 //! raises the one count of refusals here.
 //! `REFERENCE.md` holds the rest of the detail. Seventeen things are read:
@@ -215,7 +215,12 @@ const IN_GATEWAY_DOCUMENTS: usize = 0;
 
 /// The design's pages under `docs/`: each is held to one sentence a row,
 /// and no other walk of this file reads it.
-const DESIGN: [&str; 3] = ["admission.md", "design.md", "rate-limit.md"];
+const DESIGN: [&str; 4] = [
+    "admission.md",
+    "design-decisions.md",
+    "design.md",
+    "rate-limit.md",
+];
 
 /// The mark by which a page the folder gained states the documents it
 /// shows running, up to the count. A page without the mark shows none.
