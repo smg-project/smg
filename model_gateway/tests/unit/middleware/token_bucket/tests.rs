@@ -1,3 +1,5 @@
+use std::sync::atomic;
+
 use super::*;
 
 /// With refill, admission spends rate budget and a completion frees a
@@ -575,6 +577,42 @@ async fn the_log_lines_of_an_admission_and_a_release_are_written_unlocked() {
     );
 }
 
+/// A waker that counts its wakes and those that found the bucket locked.
+struct LockProbe {
+    bucket: Arc<TokenBucket>,
+    wakes: atomic::AtomicUsize,
+    locked: atomic::AtomicUsize,
+}
+
+impl LockProbe {
+    fn new(bucket: &Arc<TokenBucket>) -> Arc<Self> {
+        Arc::new(Self {
+            bucket: Arc::clone(bucket),
+            wakes: Default::default(),
+            locked: Default::default(),
+        })
+    }
+
+    /// The wakes so far, and how many of them found the bucket locked.
+    fn counts(&self) -> (usize, usize) {
+        let relaxed = atomic::Ordering::Relaxed;
+        (self.wakes.load(relaxed), self.locked.load(relaxed))
+    }
+}
+
+impl std::task::Wake for LockProbe {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if self.bucket.inner.try_lock().is_none() {
+            self.locked.fetch_add(1, atomic::Ordering::Relaxed);
+        }
+        self.wakes.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+}
+
 /// A grant wakes its waiter with the bucket unlocked, on the path of a
 /// return and on the path of a granted waiter that leaves: a waker that
 /// tries the lock at every wake finds it free.
@@ -582,34 +620,11 @@ async fn the_log_lines_of_an_admission_and_a_release_are_written_unlocked() {
 async fn a_granted_waiter_is_woken_with_the_bucket_unlocked() {
     use std::{
         future::Future,
-        sync::atomic::{AtomicUsize, Ordering},
-        task::{Context, Wake, Waker},
+        task::{Context, Waker},
     };
 
-    // Counts the wakes and those that found the bucket locked.
-    struct LockProbe {
-        bucket: Arc<TokenBucket>,
-        wakes: AtomicUsize,
-        locked: AtomicUsize,
-    }
-    impl Wake for LockProbe {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            if self.bucket.inner.try_lock().is_none() {
-                self.locked.fetch_add(1, Ordering::Relaxed);
-            }
-            self.wakes.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     let bucket = Arc::new(TokenBucket::new(1, 0));
-    let probe = Arc::new(LockProbe {
-        bucket: Arc::clone(&bucket),
-        wakes: AtomicUsize::new(0),
-        locked: AtomicUsize::new(0),
-    });
+    let probe = LockProbe::new(&bucket);
     let waker = Waker::from(Arc::clone(&probe));
     let mut cx = Context::from_waker(&waker);
 
@@ -624,11 +639,62 @@ async fn a_granted_waiter_is_woken_with_the_bucket_unlocked() {
     bucket.return_tokens_sync(1.0);
     drop(first);
 
-    assert_eq!(probe.wakes.load(Ordering::Relaxed), 2);
-    assert_eq!(
-        probe.locked.load(Ordering::Relaxed),
-        0,
-        "a waiter woken with the bucket locked"
-    );
+    let (wakes, locked) = probe.counts();
+    assert_eq!(wakes, 2);
+    assert_eq!(locked, 0, "a waiter woken with the bucket locked");
     assert!(second.as_mut().poll(&mut cx).is_ready());
+}
+
+/// With refill, the return that grants the first waiter also wakes the
+/// second, now the front, so it arms its refill timer. The grant pass and
+/// the return both ask for that wake: the front is woken once, with the
+/// bucket unlocked.
+#[tokio::test(start_paused = true)]
+async fn with_refill_the_front_behind_a_grant_is_woken_once_unlocked() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    let bucket = Arc::new(TokenBucket::new(1, 1));
+    let first_probe = LockProbe::new(&bucket);
+    let front_probe = LockProbe::new(&bucket);
+    let first_waker = Waker::from(Arc::clone(&first_probe));
+    let front_waker = Waker::from(Arc::clone(&front_probe));
+    let mut first_cx = Context::from_waker(&first_waker);
+    let mut front_cx = Context::from_waker(&front_waker);
+
+    assert!(bucket.try_acquire(1.0).is_ok());
+    let mut first = Box::pin(bucket.acquire(1.0));
+    let mut front = Box::pin(bucket.acquire(1.0));
+    assert!(first.as_mut().poll(&mut first_cx).is_pending());
+    assert!(front.as_mut().poll(&mut front_cx).is_pending());
+
+    // A second refills the budget; the slot stays taken until the return.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(bucket.available_tokens(), 1.0);
+    bucket.return_tokens_sync(1.0);
+
+    assert_eq!(first_probe.counts().0, 1);
+    let (wakes, locked) = front_probe.counts();
+    assert_eq!(wakes, 1);
+    assert_eq!(locked, 0, "the front was woken with the bucket locked");
+    // No second wake is left stored for the front to spin on.
+    let front_notify = bucket
+        .inner
+        .lock()
+        .waiters
+        .front()
+        .map(|(_, waiter)| Arc::clone(&waiter.notify))
+        .expect("the second waiter is the front");
+    assert!(
+        pin!(front_notify.notified())
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending(),
+        "the front was woken twice"
+    );
+
+    assert!(first.as_mut().poll(&mut first_cx).is_ready());
+    assert!(front.as_mut().poll(&mut front_cx).is_pending());
 }

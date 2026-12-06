@@ -36,8 +36,10 @@ use super::fifo::Fifo;
 ///   cannot be lost, and new arrivals cannot barge past the queue
 /// - Sync token return for Drop handlers (via `return_tokens_sync`)
 ///
-/// Every waiter parks on its own `Notify` and is woken once granted, with the
-/// bucket unlocked: its first step is to take the lock again. With `refill_rate>0` only the front waiter additionally arms a timer for
+/// Every waiter parks on its own `Notify` and is woken exactly when granted.
+/// The last wake of a pass under the bucket lock is sent once the lock is
+/// released, so that waiter does not meet the lock still held (see `Wakes`).
+/// With `refill_rate>0` only the front waiter additionally arms a timer for
 /// the instant the refill covers its request; it cascades grants to the rest.
 /// There is deliberately no wake-all or periodic polling: with thousands of
 /// queued waiters those turn every token return into a thundering herd on the
@@ -76,18 +78,25 @@ struct Waiter {
     notify: Arc<Notify>,
 }
 
-/// The waiter a pass under the bucket lock granted last, or must wake,
-/// notified once the lock is released, so a wake does not lengthen the hold
-/// and the woken waiter does not meet the lock still held. `notify_one`
-/// keeps a permit: a wake that lands after the waiter looked again is not
-/// lost. The admission queue asks one token a waiter, so a returned token
-/// grants one waiter at most; a pass that grants more (a refill, a larger
-/// return) wakes the earlier ones under the lock, in grant order, as before.
+/// The waiter a pass under the bucket lock must wake last, notified once the
+/// lock is released, so a wake does not lengthen the hold and the woken
+/// waiter does not meet the lock still held. `notify_one` keeps a permit: a
+/// wake that lands after the waiter looked again is not lost. A waiter
+/// pushed again is kept once, so it is woken once; a push of another waiter
+/// wakes the earlier one under the lock, as before. Without refill the
+/// admission queue asks one token a waiter, so a returned token grants one
+/// waiter at most and its grantee is the wake sent unlocked. With refill a
+/// grant that leaves waiters queued also wakes the new front to arm its
+/// timer; that wake comes last, so the grantees are woken under the lock.
 #[derive(Default)]
 struct Wakes(Option<Arc<Notify>>);
 
 impl Wakes {
     fn push(&mut self, notify: Arc<Notify>) {
+        // A grant pass and its caller both push the front: it is woken once.
+        if matches!(&self.0, Some(held) if Arc::ptr_eq(held, &notify)) {
+            return;
+        }
         if let Some(earlier) = self.0.replace(notify) {
             earlier.notify_one();
         }
@@ -249,7 +258,7 @@ impl TokenBucket {
 
     /// With refill enabled, wake the front waiter so it (re)arms the timer
     /// for the instant the refill covers its request. No-op without refill:
-    /// grants only happen on token return, which notifies grantees directly.
+    /// grants only happen on token return, whose grantees join `wakes`.
     fn wake_front_locked(&self, inner: &TokenBucketInner, wakes: &mut Wakes) {
         if self.refill_rate > 0.0 {
             if let Some((_, front)) = inner.waiters.front() {
