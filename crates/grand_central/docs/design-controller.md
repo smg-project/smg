@@ -478,7 +478,7 @@ Four steps, each small:
 
 4. The table of records is taken apart in removals **[partly]**.
    The second copy of the facts, the two conversions between a record and an object, and the task that follows the table are deleted.
-   The road the cases read the table by is not removed yet.
+   The road the crate's own tests read and write the table by is not removed yet: the entries of `MemoryStore` in `tests/unit/store/memory/tests.rs`.
    The removals come in this order.
 
    First the store's log of its changes **[built]**, then a cut's read back **[built]** and the store's own write entries **[built]**.

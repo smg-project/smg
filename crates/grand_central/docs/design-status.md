@@ -90,10 +90,6 @@ The record writer and its tests are 3,354 more.
   an SMG gateway says it too, and its own engine holds a request it decides as its controller holds one it is asked for;
   a request that names its worker by a number counts the workers the labels leave out
 
-- A session id issued by the engine (`issue_session_id`): a host that links the library says that it issues ids (`StageRegistry::issuing_session_ids`), lends each request an `engine::IssuedSession` and hands the id on;
-  an SMG gateway does so over its own id of the request, in its own process and where it asks its controller, and writes the id on its response under the binding's header;
-  the stock controller says the word by its clients' word, issues none itself, and pins the id a frame states as its request's key
-
 - `canary`: built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process or through a served controller, and drawn by the session key, or by the seed of a request that carries none (decision 7);
   also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw;
   a binding may name a shadow too, asked beside the requests the canary does not decide;

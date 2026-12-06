@@ -21,7 +21,7 @@ Its marks are the design's three: **[built]** is on main as described, **[partly
 | 5 | How the controller comes onto the one engine | (a) whole, in one switch | stage 4 | **[partly]**: in steps, a single request first, then a pair and an encode request |
 | 6 | No answer in time under a controller | (b) the gateway decides by itself with the same engine | stage 5 | (b) **[built]** |
 | 7 | Shadow and explain | (a) built on the kept engine before the old one is deleted | stage 4 | (a) **[partly]** |
-| 8 | User stages in WebAssembly and over gRPC | (a) left as library code | nothing now | (a) **[built]**; a stock program's own list of plugins **[planned]** |
+| 8 | User stages in WebAssembly and over gRPC | (a) left as library code | nothing now | (b) **[partly]**: the `plugins` block, through a plugin its host loaded; a stock program's own list of plugins **[planned]** |
 | 9 | The gateway's options | three with stage 3, the address and TLS options with stage 5 | stages 3 and 5 | **[partly]**: the first three, the address and the root's file; a client certificate and its key **[planned]** |
 | 10 | What the controller needs in the worker crate | one list type, and a load monitor that can be stopped; the other worker facts are kept beside the object; recommended: one set of overload thresholds for each worker | stage 4 | **[built]** |
 | 11 | The crate in CI and in the published set | closed inside the crate: the feature `controller` takes the engine's feature; (a) out of the published set until stage 3, and as it went (b): the crate stayed in it | CI's run of the kept engine's tests; stage 0 | **[built]**: `controller` takes the engine's feature, and (b) for the published set |
