@@ -824,6 +824,13 @@ impl LeaseHand {
         hello_pages::release_unlisted(&self.store, &self.hand, pages);
     }
 
+    /// The word of a `Hello` that states all the hand's gateway holds and
+    /// counts nothing ([`hello_pages::release_held`]). `replaced` says
+    /// whether a newer session took the place of the one that said it.
+    pub(crate) fn release_held(&self, replaced: impl Fn() -> bool) {
+        hello_pages::release_held(&self.store, &self.hand, replaced);
+    }
+
     /// One step of the restore of those pages' leases at `now`
     /// ([`hello_pages::restore`]): how many of the step's sides stand.
     pub(crate) fn restored(&self, step: &[Asserted], now: Instant) -> u32 {

@@ -100,7 +100,7 @@ use super::{
     gateways::{
         over_kinds, Refused, SessionPlace, SpecAnswer, Vetoed, ANSWER_ERROR_MAX, KINDS_MAX,
     },
-    hello_pages::{KeysRead, Pages},
+    hello_pages::{holds_nothing, KeysRead, Pages},
     principal::Principal,
     service::{LeaseHand, Shared},
     wire::{millis, spec_push},
@@ -531,6 +531,17 @@ async fn session(
     // steps of its own.
     let mut hand = shared.hand(gateway);
     let (mut leases_restored, mut pins_restored) = (0_u32, 0_u32);
+    // A `Hello` that says it states all its gateway holds, and counts
+    // neither a lease nor a pin: the gateway holds nothing, so each
+    // dispatched side it left on file is released. A `Hello` that counts
+    // nothing and does not say so releases nothing: its gateway may have
+    // cut its list short, or be of a build that never says the word. A
+    // session a newer one replaced releases nothing: it is asked again
+    // behind the file's read and ahead of each release, so no lease that
+    // the newer session dispatched is ended here.
+    if holds_nothing(&hello, protocol) && !seat.replaced() {
+        hand.release_held(|| seat.replaced());
+    }
     if let Some(pages) = pages.as_mut().filter(|_| !seat.replaced()) {
         hand.release_unlisted(pages);
         let mut keys = KeysRead::default();

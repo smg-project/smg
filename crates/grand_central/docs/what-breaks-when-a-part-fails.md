@@ -13,7 +13,7 @@ Read [Run the service](service.md) first for the controller's parts.
 | The controller restarts | Gateways decide most requests by themselves for up to 120 seconds, while it relearns its workers; the first to reach it can get 503. | Register again each worker that a call registered; discovered workers return by themselves. |
 | The leader changes | A standby controller takes over, and restores the requests in flight and sticky sessions that each gateway tells it. | Run a second controller as a standby on the same lease (`--lease-file` or `--lease-name`). Have it copy the leader's worker list: [The leader changes](#the-leader-changes) has the rules. |
 | A gateway's stream of decisions ends | The gateway decides each unanswered request by itself; a held request asks again. | Nothing: a pick that the gateway never read leaves its worker after 5 seconds. |
-| A gateway stops | After 5 seconds the controller frees each worker chosen for a request never sent; a crashed gateway's requests in flight stay counted for 10 to 20 seconds. | Shut gateways down gracefully, so that requests in flight finish first. |
+| A gateway stops | After 5 seconds the controller frees workers chosen for unsent requests; a crashed gateway's requests in flight stay counted 10 to 20 seconds, or until it restarts under its name. | Shut gateways down gracefully, so that requests in flight finish first. |
 | A worker fails | The controller's circuit breaker for that worker opens, and the `healthy` filter keeps it out. | Fix the worker; the controller tries it again after 30 seconds. |
 | Every worker is filtered out | A `single` binding tries again, and lets in workers that are over their load thresholds. | Set the binding's `overload.shed_when_all_vetoed` to refuse instead. |
 | The load reports stop | With `view.max_report_age_ms` set, each load stage treats a worker whose report is older as unreported ([Old reports](route-by-load.md#old-reports)); without it, the last report counts at any age. | Set `view.max_report_age_ms`. |
@@ -113,6 +113,7 @@ A request sent twice without the mark counts as two requests.
 - At its shutdown, each [held request](#a-held-request) that waits at the gateway gets 503 with the code `server_shutting_down`.
 - A gateway that crashes reports no ends, so the controller still counts its requests in flight on their workers.
 - It stops counting them 10 seconds after that stream of reports ended, unless the gateway connects again within that time.
+- A gateway process that starts again under its name within that time holds no request: at its first connection the controller stops counting them at once.
 - That time can run to 20 seconds where the controller has not yet closed an earlier stream of reports from that gateway, and starts anew when the leader changes.
 - It then also drops that gateway's held requests, and forgets which workers the gateway's own breakers shut out.
 

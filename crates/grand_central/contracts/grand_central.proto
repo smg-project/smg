@@ -233,14 +233,22 @@ message Hello {
   uint32 pin_count = 9;
   // The length of `vetoes`: a Hello that counts otherwise is refused.
   uint32 veto_count = 10;
-  // No build reads it. A Hello with pages is restored whole whatever it
-  // says: what the pages list is restored, and of the gateway's single
-  // leases the controller holds that they omit, each that was dispatched
-  // is released (the inverse rule, design 4.3). One that waits for its
-  // dispatch is left to its deadline. Where a page lists a side of a pair,
-  // each dispatched side of the gateway's pairs that no page lists is
-  // released so too, the side alone. Where no page lists one, a pair's
-  // lease stays. A Hello with no page restores and releases nothing. The
+  // The gateway says it where this Hello and its pages state all that it
+  // holds: nothing is cut out of the list. A Hello with pages is restored
+  // whole whatever it says: what the pages list is restored, and of the
+  // gateway's single leases the controller holds that they omit, each
+  // that was dispatched is released (the inverse rule, design 4.3). One
+  // that waits for its dispatch is left to its deadline. Where a page
+  // lists a side of a pair, each dispatched side of the gateway's pairs
+  // that no page lists is released so too, the side alone. Where no page
+  // lists one, a pair's lease stays. A Hello with no page that says it on
+  // protocol 3, and counts neither a lease nor a pin, restores nothing
+  // and releases each dispatched side of the gateway on file, a pair's
+  // sides too: the gateway holds none of them. A Hello with no page that
+  // does not say it restores and releases nothing: a gateway of a build
+  // before this meaning sends it so, and so does one whose list is cut
+  // short. Neither does one on an older protocol, which counts no lease.
+  // A controller of a build before this meaning reads no such word. The
   // vetoes are no page's: `vetoes` below lists them whole.
   bool resume = 11;
   // The gateway's release string, for the audit log.

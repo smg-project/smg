@@ -4190,6 +4190,8 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
   The gateway's answer is kept.
   A controller restores the single leases and the pairs' sides a gateway lists on the pages behind its hello, on protocol 3, and the session pins they list behind them.
   The reference link lists its single leases there and each side of its pairs', and its sessions' pins behind them, a pair's side's too.
+  A hello says whether it and its pages state all its gateway holds (`Hello.resume`), and the reference link says so where its list is whole.
+  Behind one that says so on protocol 3 and counts nothing, a controller releases each dispatched side it still holds of that gateway.
   A gateway under a controller's address says its hello on it, puts each pushed document in force and reports the requests its controller placed, and the end of one its own engine decided behind an ask.
   It says the veto of its own circuit breaker there
 
