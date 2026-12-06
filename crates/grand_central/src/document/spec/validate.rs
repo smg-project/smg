@@ -644,7 +644,7 @@ fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
 /// ([`Engine::match_requests`]). A range's bound left out stands at the end
 /// of its numbers. A field this build does not hold is noted by its path
 /// and asks nothing: the tenant and the band under a host that states
-/// neither, and the estimate where the build lacks it ([`estimate_lacks`]).
+/// neither, and the estimate under a host that takes none.
 fn check_matcher(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
@@ -690,47 +690,18 @@ fn check_matcher(
     }
     if let Some(uncached) = &m.uncached_tokens {
         check_bounds(uncached, &at.sub("uncached_tokens"))?;
-        let plan = b.plan.unwrap_or_default();
-        if let Some(lacks) = estimate_lacks(cx.stated.estimates, plan) {
-            deferred.note(at.field("uncached_tokens"), lacks);
-        } else {
+        // The engine's own placing calls take the estimate, of a request
+        // over any lists, and their catalog says so
+        // (`StageRegistry::asking_by_placing_calls`). Under any other host
+        // no request states one: the field is refused under every plan.
+        if cx.stated.estimates {
             let least = uncached.min.unwrap_or(0);
             asked.uncached = Some((least, uncached.max.unwrap_or(u32::MAX)));
+        } else {
+            deferred.note(at.field("uncached_tokens"), "the uncached-tokens matcher");
         }
     }
     Ok(asked)
-}
-
-/// What this build lacks for a binding that matches by a request's
-/// estimated uncached tokens (`match.uncached_tokens`), as the refusal
-/// prints it ahead of "is not in this build". `None` where the build holds
-/// the field.
-///
-/// The engine's own placing calls take the estimate, and their catalog
-/// says so (`estimates`, `StageRegistry::asking_by_placing_calls`). Under
-/// any other host no request states one: the field is refused under every
-/// plan, in the words of a matcher this build lacks.
-///
-/// The estimate is one number a request, taken at its first call: the
-/// request's own first send moves the record it is read of. A pair's decode
-/// decided again finds its request's binding by a call of its own, and
-/// states the number its pair's guard keeps of the first. A request that
-/// names its profile (`override: allowed`) finds its binding ahead of its
-/// placing, and the placing states the number that lookup took
-/// (`InProcess::place_overriding`). An encode
-/// request's three lists are estimated by no call yet. So the field stands
-/// on a binding of the `single` plan and of the `pd-pair` plan, and a
-/// binding of the `epd` plan is refused in words that name its plan.
-fn estimate_lacks(estimates: bool, plan: PlanName) -> Option<&'static str> {
-    if !estimates {
-        return Some("the uncached-tokens matcher");
-    }
-    match plan {
-        PlanName::Single | PlanName::PdPair => None,
-        PlanName::Epd => {
-            Some("a match by a request's estimated uncached tokens on a binding of the epd plan")
-        }
-    }
 }
 
 /// Checks the labels of the `match` of the binding `b` (`match.labels`).
@@ -862,19 +833,15 @@ fn check_callers(bindings: &[BindingSpec], callers: &dyn Callers) -> Result<(), 
 /// (`match.prompt_tokens`, `match.header`, and under a host that states
 /// the fact `match.tenant`, `match.priority` and `match.uncached_tokens`).
 /// A field its host does not state is refused by its own name
-/// ([`check_matcher`]), ahead of what stands beside a match. So is the
-/// estimate on a binding of a plan that does not take it: the field counts
-/// where the build holds it for its binding ([`estimate_lacks`]), and a
-/// document whose one such field is refused reads that refusal, not one
-/// of what stands beside a match on an earlier binding.
+/// ([`check_matcher`]), ahead of what stands beside a match: a document
+/// whose one such field is refused reads that refusal, not one of what
+/// stands beside a match on an earlier binding.
 fn matches_requests(bindings: &[BindingSpec], stated: Stated) -> bool {
     bindings.iter().any(|binding| {
         let m = &binding.matcher;
         let tenant = stated.tenants && m.tenant.is_some();
         let priority = stated.priorities && m.priority.is_some();
-        let plan = binding.plan.unwrap_or_default();
-        let estimate =
-            m.uncached_tokens.is_some() && estimate_lacks(stated.estimates, plan).is_none();
+        let estimate = stated.estimates && m.uncached_tokens.is_some();
         m.prompt_tokens.is_some() || m.header.is_some() || tenant || priority || estimate
     })
 }

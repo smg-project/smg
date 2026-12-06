@@ -287,9 +287,10 @@ impl Call {
     /// The count the call took for its request's estimated uncached tokens
     /// ([`Made::held_blocks`]), as the call's value of the prompt's hashes
     /// keeps it: zero where no statement of the request took one. A pair's
-    /// ask reads it for the pair's lease (`pair::ask`). Out of line and
-    /// cold: a call under a document no binding of which matches by the
-    /// estimate runs none of it.
+    /// ask reads it for the pair's lease (`pair::ask`), and so does an
+    /// encode request's (`encode::ask`). Out of line and cold: a call under
+    /// a document no binding of which matches by the estimate runs none of
+    /// it.
     ///
     /// [`Made::held_blocks`]: super::made::Made::held_blocks
     #[cold]

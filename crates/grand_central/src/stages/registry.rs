@@ -1048,14 +1048,14 @@ impl StageRegistry {
     /// a host with a maker of its own states no estimate.
     ///
     /// The validator takes over this catalog a binding that matches by the
-    /// estimate (`match.uncached_tokens`), on a binding of the `single`
-    /// plan or of the `pd-pair` plan: a pair is estimated over its prefill
-    /// list. Over any other it refuses the field as not in this build, by
-    /// its path: under a host that states no estimate such a binding would
-    /// take no request, or every one. So it does over the standalone
-    /// controller's catalog, whose requests are made of frames
-    /// (`Self::stating_places_by_frames`, in a build with the `controller`
-    /// feature).
+    /// estimate (`match.uncached_tokens`), of any plan: a pair is estimated
+    /// over its prefill list, and so is an encode request, over the
+    /// prefill list of its three. Over any other it refuses the field as
+    /// not in this build, by its path: under a host that states no
+    /// estimate such a binding would take no request, or every one. So it
+    /// does over the standalone controller's catalog, whose requests are
+    /// made of frames (`Self::stating_places_by_frames`, in a build with
+    /// the `controller` feature).
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn estimating_uncached_tokens(mut self) -> Self {
         self.estimates_uncached_tokens = true;

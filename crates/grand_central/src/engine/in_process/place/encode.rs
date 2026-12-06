@@ -96,7 +96,10 @@ thread_local! {
 /// The placement names the request's routing value, the profile of its
 /// decode side by its label, and each item's encoder. For a pair its
 /// binding's canary took, the label is the canary's profile of the decode
-/// side, as a pair's is ([`decode_label_under`]).
+/// side, as a pair's is ([`decode_label_under`]). Under a spec a binding
+/// of which matches by a request's estimated uncached tokens, the
+/// placement keeps the call's one count for its decode decided again, as
+/// a pair's does.
 ///
 /// `None` where an item's encoder cannot be sent to, or no target of the
 /// pair holds. The decision is then given up by name, and each worker that
@@ -267,6 +270,14 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         // nothing for one.
         if !workers.is_empty() {
             placement.encoders = Encoders::named(workers, placed.one());
+        }
+        // Under a spec a binding of which matches by a request's estimated
+        // uncached tokens, the call's one count goes with the pair's lease,
+        // as a pair's does ([`pair::ask`]): the decode decided again states
+        // it. A request under any other spec pays this one test of the
+        // spec's byte.
+        if engine.document.spec.engine().matches_by_estimate() {
+            placement.keep_held_blocks(call.held_taken());
         }
     }
     taken
@@ -536,17 +547,33 @@ pub(super) fn three<'a>(
     request: &PlaceRequest<'a>,
     lists: &EncodeLists<'_>,
 ) -> Result<Placement<'a>, Unplaced> {
+    three_in(engine, request, lists, &mut Call::default())
+}
+
+/// [`three`] in `call`, for a caller that holds the request's call: the
+/// placing of a request that names its profile states there the count its
+/// name's lookup took ([`super::overriding`]). Laid into both of its
+/// callers.
+#[inline(always)]
+pub(super) fn three_in<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &EncodeLists<'_>,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
     match request.encode {
         Some(items) => {
             let items = ringed(request, items);
-            place(engine, request, lists, items, &mut Call::default())
+            place(engine, request, lists, items, call)
         }
         // No item stated: the three lists are placed as their pair. Under
         // a document a load limit of which reads the encoders' pool, their list
         // is asked its word first: the pair's road asks its two lists
         // alone.
-        None if engine.document.load_limits_encoders => asked_then_paired(engine, request, lists),
-        None => pair::place(engine, request, &lists.pair, &mut Call::default()),
+        None if engine.document.load_limits_encoders => {
+            asked_then_paired(engine, request, lists, call)
+        }
+        None => pair::place(engine, request, &lists.pair, call),
     }
 }
 
@@ -565,10 +592,11 @@ fn asked_then_paired<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &EncodeLists<'_>,
+    call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
     if engine.members_of(lists.pair.prefill).may_gate_encoders() {
         let encoders = engine.members_of(lists.encoders);
         super::super::admitted::encoders_asked(engine, encoders, request.model);
     }
-    pair::place(engine, request, &lists.pair, &mut Call::default())
+    pair::place(engine, request, &lists.pair, call)
 }

@@ -1038,7 +1038,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | Reader | The workers it reads over | What it does with the fact |
 |---|---|---|
 | A load limit | Its binding's: the naming that the binding's profile makes. | It sizes a held request's part, on the term `sent.uncached_tokens`. |
-| A match, by `match.uncached_tokens` | The model's, and for a pair its prefills alone: a match stands ahead of its binding. | It chooses the binding: a range from `min` to `max`, as `match.prompt_tokens` is. |
+| A match, by `match.uncached_tokens` | The model's, and for a pair or an encode request its prefills alone: a match stands ahead of its binding. | It chooses the binding: a range from `min` to `max`, as `match.prompt_tokens` is. |
 | A limit | Its binding's, as a load limit's. | Where a limit counts tokens by kind, it charges its cached and its uncached budget by the fact, at the first decision. |
 
 - The fact is an estimate wherever it is read.
@@ -2083,13 +2083,13 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11 and 12 are built i
 11. **The estimate and its match.**
     The fact, the field `match.uncached_tokens` and its lookup of the depth, in a host's own process.
 
-    Built so far: the fact, the field and its lookup of the depth in the model's index of cache events, for a binding of the `single` or the `pd-pair` plan.
+    Built so far: the fact, the field and its lookup of the depth in the model's index of cache events, for a binding of any plan.
     So is the WARN of a read depth of 256 hashes or fewer.
     A pair's lookup reads its prefill list, and its decode decided again states the count that the pair's first call took.
+    An encode request's lookup reads the prefill list of its three lists, with an item or with none, and its decode decided again states its first call's count too.
 
     The field stands beside an `enforce` admission that states a load limit: a ticket keeps the depth that its request's lookup read, and the call at its turn matches by it.
     It stands beside `override: allowed` too: for a request that names its profile, the lookup of its binding takes the call's one estimate, and the placing states that count.
-    In this build the validator refuses the field under the `epd` plan.
     A controller refuses a spec that states it, until piece 13.
 
 12. **A load limit's new term**, with a request's part by the estimate and its bench cells.
