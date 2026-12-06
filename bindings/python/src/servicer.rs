@@ -290,9 +290,10 @@ struct PythonMediaProcessor {
 impl PythonMediaProcessor {
     /// The bridge hands over a reference's modality and URL alone, and the
     /// engine's own processors behind it (`inprocess`, `redis`) take no
-    /// per-item hints: a worker running them never advertises
-    /// `mm_item_hints`.
+    /// per-item hints or detail: a worker running them never advertises
+    /// `mm_item_hints` or `mm_item_detail`.
     const APPLIES_ITEM_HINTS: bool = false;
+    const APPLIES_ITEM_DETAIL: bool = false;
 
     fn new(bridge: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self {
@@ -346,6 +347,11 @@ impl MediaProcessor for PythonMediaProcessor {
 
     fn applies_item_hints(&self) -> bool {
         Self::APPLIES_ITEM_HINTS
+    }
+
+    /// Python media processors do not apply per-item `MediaRef.detail`.
+    fn applies_item_detail(&self) -> bool {
+        Self::APPLIES_ITEM_DETAIL
     }
 
     fn probe(&self) -> BoxFuture<bool> {
@@ -638,9 +644,11 @@ struct SmgMediaProcessor {
 }
 
 impl SmgMediaProcessor {
-    /// The pipeline applies a reference's long-side cap and sampling rate as
-    /// the Router's does ([`smg_worker_media_items`] hands them over).
+    /// The pipeline applies a reference's long-side cap, sampling rate, and
+    /// per-item detail as the Router's does ([`smg_worker_media_items`] hands
+    /// them over).
     const APPLIES_ITEM_HINTS: bool = true;
+    const APPLIES_ITEM_DETAIL: bool = true;
 }
 
 impl MediaProcessor for SmgMediaProcessor {
@@ -668,6 +676,11 @@ impl MediaProcessor for SmgMediaProcessor {
 
     fn applies_item_hints(&self) -> bool {
         Self::APPLIES_ITEM_HINTS
+    }
+
+    /// `SmgMediaProcessor` forwards validated `MediaRef.detail` into `WorkerMediaItem.detail`.
+    fn applies_item_detail(&self) -> bool {
+        Self::APPLIES_ITEM_DETAIL
     }
 
     fn probe(&self) -> BoxFuture<bool> {
@@ -712,7 +725,7 @@ fn smg_media_error(error: WorkerMediaError) -> MediaError {
 }
 
 /// A request's references as smg's pipeline takes them: image and video
-/// items, each with the per-item hints it carried.
+/// items, each with the per-item hints and validated `detail` it carried.
 fn smg_worker_media_items(items: Vec<MediaRefItem>) -> Result<Vec<WorkerMediaItem>, MediaError> {
     items
         .into_iter()
@@ -727,7 +740,16 @@ fn smg_worker_media_items(items: Vec<MediaRefItem>) -> Result<Vec<WorkerMediaIte
                     )))
                 }
             };
+            let detail = match item.hints.detail.as_deref() {
+                None => None,
+                Some(raw) => Some(llm_multimodal::ImageDetail::parse(raw).ok_or_else(|| {
+                    MediaError::Invalid(format!(
+                        "media_refs[{index}]: unsupported detail option {raw:?}"
+                    ))
+                })?),
+            };
             Ok(WorkerMediaItem {
+                detail,
                 hints: item.hints,
                 ..WorkerMediaItem::new(modality, item.url)
             })
@@ -2454,57 +2476,97 @@ mod media_processor_tests {
 
     use super::*;
 
-    /// Only smg's own pipeline applies per-item hints: the bridge to the
-    /// engine's processors (`inprocess`, `redis`) says it does not, so a
-    /// worker running them never advertises `mm_item_hints` and refuses a
-    /// hinted reference.
+    /// Only smg's own pipeline applies per-item hints and detail: the bridge to
+    /// the engine's processors (`inprocess`, `redis`) says it does not, so a
+    /// worker running them never advertises `mm_item_hints` or
+    /// `mm_item_detail` and refuses a hinted or detailed reference.
     #[test]
     fn only_the_smg_processor_applies_item_hints() {
         const {
             assert!(SmgMediaProcessor::APPLIES_ITEM_HINTS);
             assert!(!PythonMediaProcessor::APPLIES_ITEM_HINTS);
+            assert!(SmgMediaProcessor::APPLIES_ITEM_DETAIL);
+            assert!(!PythonMediaProcessor::APPLIES_ITEM_DETAIL);
         }
     }
 
-    /// smg's pipeline gets each reference with the per-item hints it
-    /// carried, and a plain one with none.
+    /// smg's pipeline gets each reference with the per-item hints and detail
+    /// it carried, and rejects unsupported modalities or detail values.
     #[test]
     fn the_smg_processor_hands_each_items_hints_to_the_pipeline() {
-        let item = |modality: &str, max_long_side_pixel, fps| MediaRefItem {
+        let item = |modality: &str, max_long_side_pixel, fps, detail: Option<&str>| MediaRefItem {
             modality: modality.to_string(),
             url: format!("https://example.test/{modality}"),
             hints: MediaItemHints {
                 max_long_side_pixel,
                 fps,
+                detail: detail.map(str::to_string),
             },
         };
         let items = smg_worker_media_items(vec![
-            item("image", Some(504), None),
-            item("video", Some(1008), Some(2.0)),
-            item("image", None, None),
+            item("image", Some(504), None, Some("low")),
+            item("video", Some(1008), Some(2.0), Some("high")),
+            item("image", None, None, Some("HIGH")),
+            item("image", None, None, Some("default")),
+            item("video", None, None, None),
         ])
         .unwrap();
-        let hints: Vec<_> = items
+        let summary: Vec<_> = items
             .iter()
             .map(|item| {
                 (
                     item.modality,
                     item.hints.max_long_side_pixel,
                     item.hints.fps,
+                    item.detail,
                 )
             })
             .collect();
         assert_eq!(
-            hints,
+            summary,
             [
-                (Modality::Image, Some(504), None),
-                (Modality::Video, Some(1008), Some(2.0)),
-                (Modality::Image, None, None),
+                (
+                    Modality::Image,
+                    Some(504),
+                    None,
+                    Some(llm_multimodal::ImageDetail::Low),
+                ),
+                (
+                    Modality::Video,
+                    Some(1008),
+                    Some(2.0),
+                    Some(llm_multimodal::ImageDetail::High),
+                ),
+                (
+                    Modality::Image,
+                    None,
+                    None,
+                    Some(llm_multimodal::ImageDetail::High),
+                ),
+                (
+                    Modality::Image,
+                    None,
+                    None,
+                    Some(llm_multimodal::ImageDetail::Auto),
+                ),
+                (Modality::Video, None, None, None),
             ]
         );
         assert!(matches!(
-            smg_worker_media_items(vec![item("audio", None, None)]),
+            smg_worker_media_items(vec![item("audio", None, None, None)]),
             Err(MediaError::Invalid(message)) if message.contains("unsupported modality audio")
+        ));
+        assert!(matches!(
+            smg_worker_media_items(vec![item("video", None, None, Some("ultra"))]),
+            Err(MediaError::Invalid(message)) if message.contains("unsupported detail option")
+        ));
+        assert!(matches!(
+            smg_worker_media_items(vec![item("image", None, None, Some("ultra"))]),
+            Err(MediaError::Invalid(message)) if message.contains("unsupported detail option")
+        ));
+        assert!(matches!(
+            smg_worker_media_items(vec![item("image", None, None, Some(""))]),
+            Err(MediaError::Invalid(message)) if message.contains("unsupported detail option")
         ));
     }
 

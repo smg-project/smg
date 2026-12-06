@@ -127,6 +127,7 @@ impl GrpcRouter {
         )
         .map_err(|e| format!("multimodal components: {e:#}"))?;
         multimodal.pixels_go_to = mode.pixels_go_to();
+        multimodal.policy_registry = Some(policy_registry.clone());
         let multimodal = Some(Arc::new(multimodal));
 
         // Create shared components for pipeline

@@ -711,6 +711,7 @@ fn fleet_wire() -> WireConstraint {
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
         hints: false,
+        detail: false,
     }
 }
 

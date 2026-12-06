@@ -4049,6 +4049,7 @@ struct MockMediaProcessor {
     max_inflight: usize,
     modalities: &'static [&'static str],
     applies_item_hints: bool,
+    applies_item_detail: bool,
 }
 
 impl MockMediaProcessor {
@@ -4062,11 +4063,28 @@ impl MockMediaProcessor {
         Self::build(outcome, Duration::ZERO, 4, ALL_MODALITIES)
     }
 
-    /// A processor that applies a reference's per-item hints, as smg's
-    /// pipeline does.
+    /// A processor that applies a reference's per-item hints and detail, as
+    /// smg's pipeline does.
     fn applying_hints(outcome: Result<ProcessedMedia, MediaError>) -> Arc<Self> {
         let mut processor = Self::unshared(outcome, Duration::ZERO, 4, PIXEL_MODALITIES);
         processor.applies_item_hints = true;
+        processor.applies_item_detail = true;
+        Arc::new(processor)
+    }
+
+    /// A processor that applies sizing/sampling hints alone, modeling an older
+    /// servicer before `mm_item_detail`.
+    fn applying_sizing_hints_only(outcome: Result<ProcessedMedia, MediaError>) -> Arc<Self> {
+        let mut processor = Self::unshared(outcome, Duration::ZERO, 4, PIXEL_MODALITIES);
+        processor.applies_item_hints = true;
+        Arc::new(processor)
+    }
+
+    /// A processor that takes audio and claims detail support, used to verify
+    /// that the servicer still refuses `detail` on audio items.
+    fn taking_audio_and_detail(outcome: Result<ProcessedMedia, MediaError>) -> Arc<Self> {
+        let mut processor = Self::unshared(outcome, Duration::ZERO, 4, ALL_MODALITIES);
+        processor.applies_item_detail = true;
         Arc::new(processor)
     }
 
@@ -4102,6 +4120,7 @@ impl MockMediaProcessor {
             max_inflight,
             modalities,
             applies_item_hints: false,
+            applies_item_detail: false,
         }
     }
 
@@ -4137,6 +4156,10 @@ impl MediaProcessor for MockMediaProcessor {
 
     fn applies_item_hints(&self) -> bool {
         self.applies_item_hints
+    }
+
+    fn applies_item_detail(&self) -> bool {
+        self.applies_item_detail
     }
 
     fn probe(&self) -> BoxFuture<bool> {
@@ -4724,6 +4747,7 @@ async fn server_info_advertises_item_hints_only_for_a_processor_that_applies_the
         .unwrap()
         .into_inner();
     assert!(info.mm_item_hints);
+    assert!(info.mm_item_detail);
     applying.probe_ok.store(false, Ordering::Release);
     let info = h
         .client
@@ -4733,6 +4757,10 @@ async fn server_info_advertises_item_hints_only_for_a_processor_that_applies_the
         .into_inner();
     assert!(
         !info.mm_item_hints,
+        "a processor that is not serving advertises nothing"
+    );
+    assert!(
+        !info.mm_item_detail,
         "a processor that is not serving advertises nothing"
     );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
@@ -4747,6 +4775,7 @@ async fn server_info_advertises_item_hints_only_for_a_processor_that_applies_the
         .into_inner();
     assert_eq!(info.mm_processor, "mock");
     assert!(!info.mm_item_hints);
+    assert!(!info.mm_item_detail);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -4759,10 +4788,22 @@ async fn hinted_refs_reach_a_processor_that_applies_hints() {
     let image_hints = MediaItemHints {
         max_long_side_pixel: Some(504),
         fps: None,
+        detail: Some("low".to_string()),
     };
     let video_hints = MediaItemHints {
         max_long_side_pixel: Some(1008),
         fps: Some(2.0),
+        detail: Some("HIGH".to_string()),
+    };
+    let high_detail_hints = MediaItemHints {
+        max_long_side_pixel: None,
+        fps: None,
+        detail: Some("HIGH".to_string()),
+    };
+    let default_detail_hints = MediaItemHints {
+        max_long_side_pixel: None,
+        fps: None,
+        detail: Some("DEFAULT".to_string()),
     };
     let reference = |modality: common::Modality, url: &str, hints| {
         let mut reference = vllm::MediaRef {
@@ -4779,12 +4820,22 @@ async fn hinted_refs_reach_a_processor_that_applies_hints() {
             reference(
                 common::Modality::Image,
                 "https://example.com/x.png",
-                image_hints,
+                image_hints.clone(),
             ),
             reference(
                 common::Modality::Video,
                 "https://example.com/x.mp4",
                 video_hints,
+            ),
+            reference(
+                common::Modality::Image,
+                "https://example.com/h.png",
+                high_detail_hints,
+            ),
+            reference(
+                common::Modality::Image,
+                "https://example.com/y.png",
+                default_detail_hints,
             ),
         ],
     });
@@ -4808,7 +4859,29 @@ async fn hinted_refs_reach_a_processor_that_applies_hints() {
             MediaRefItem {
                 modality: "video".to_string(),
                 url: "https://example.com/x.mp4".to_string(),
-                hints: video_hints,
+                hints: MediaItemHints {
+                    max_long_side_pixel: Some(1008),
+                    fps: Some(2.0),
+                    detail: Some("high".to_string()),
+                },
+            },
+            MediaRefItem {
+                modality: "image".to_string(),
+                url: "https://example.com/h.png".to_string(),
+                hints: MediaItemHints {
+                    max_long_side_pixel: None,
+                    fps: None,
+                    detail: Some("high".to_string()),
+                },
+            },
+            MediaRefItem {
+                modality: "image".to_string(),
+                url: "https://example.com/y.png".to_string(),
+                hints: MediaItemHints {
+                    max_long_side_pixel: None,
+                    fps: None,
+                    detail: Some("auto".to_string()),
+                },
             },
         ]
     );
@@ -4830,6 +4903,7 @@ async fn a_processor_that_applies_no_hints_refuses_a_hinted_reference() {
                 url: "https://example.com/x.mp4".to_string(),
                 max_long_side_pixel,
                 fps,
+                detail: None,
             }],
         });
         let status = h.client.generate(request).await.expect_err("refused");
@@ -4845,6 +4919,84 @@ async fn a_processor_that_applies_no_hints_refuses_a_hinted_reference() {
     }
     assert!(processor.requests().is_empty());
     assert_engine_idle(&mut h.engine_in).await;
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// A processor that applies no per-item `detail` (including one that applies
+/// sizing hints alone) refuses a reference carrying `detail`, and a capable
+/// processor refuses invalid `detail` values or `detail` on audio.
+#[tokio::test]
+async fn detail_refs_require_capability_valid_values_and_visual_modality() {
+    let sizing_only = MockMediaProcessor::applying_sizing_hints_only(Ok(processed_media()));
+    let mut h = harness_with(model_info(), None, Some(sizing_only.clone())).await;
+    let mut req = generate_request("mr32", false, Vec::new());
+    req.media_refs = Some(vllm::MediaRefs {
+        items: vec![vllm::MediaRef {
+            modality: common::Modality::Image as i32,
+            url: "https://example.com/x.png".to_string(),
+            detail: Some("low".to_string()),
+            ..Default::default()
+        }],
+    });
+    let status = h.client.generate(req).await.expect_err("refused");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(
+        status.message().contains("does not apply per-item detail")
+            && status.message().contains("--mm-processor smg"),
+        "{}",
+        status.message()
+    );
+    assert!(sizing_only.requests().is_empty());
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    let capable = MockMediaProcessor::applying_hints(Ok(processed_media()));
+    let mut h = harness_with(model_info(), None, Some(capable.clone())).await;
+    for invalid in ["", "ultra", "medium"] {
+        let mut req = generate_request("mr33", false, Vec::new());
+        req.media_refs = Some(vllm::MediaRefs {
+            items: vec![vllm::MediaRef {
+                modality: common::Modality::Image as i32,
+                url: "https://example.com/x.png".to_string(),
+                detail: Some(invalid.to_string()),
+                ..Default::default()
+            }],
+        });
+        let status = h.client.generate(req).await.expect_err("invalid detail");
+        assert_eq!(status.code(), Code::InvalidArgument, "{invalid:?}");
+        assert!(
+            status.message().contains("unsupported detail option"),
+            "{}",
+            status.message()
+        );
+    }
+    assert!(capable.requests().is_empty());
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+
+    let audio_proc = MockMediaProcessor::taking_audio_and_detail(Ok(processed_media()));
+    let mut h = harness_with(model_info(), None, Some(audio_proc.clone())).await;
+    let mut req = generate_request("mr34", false, Vec::new());
+    req.media_refs = Some(vllm::MediaRefs {
+        items: vec![vllm::MediaRef {
+            modality: common::Modality::Audio as i32,
+            url: "https://example.com/x.wav".to_string(),
+            detail: Some("low".to_string()),
+            ..Default::default()
+        }],
+    });
+    let status = h
+        .client
+        .generate(req)
+        .await
+        .expect_err("audio detail refused");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(
+        status
+            .message()
+            .contains("detail is supported for image and video references only, not audio"),
+        "{}",
+        status.message()
+    );
+    assert!(audio_proc.requests().is_empty());
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
