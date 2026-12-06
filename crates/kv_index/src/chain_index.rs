@@ -106,6 +106,7 @@ use crate::{
 };
 
 mod arena;
+mod external;
 mod slab;
 #[cfg(test)]
 #[path = "../tests/unit/chain_index/tests.rs"]
@@ -239,6 +240,18 @@ pub struct ChainIndexStats {
     /// Child-table entries over the live runs, live and tombstoned.
     pub child_entries: usize,
     pub child_tombstones: usize,
+    /// Distinct blocks currently held in the shared external-tier lane.
+    pub external_blocks_live: usize,
+    /// External-tier blocks evicted due to the shared external capacity bound.
+    pub external_evictions: usize,
+    /// External-tier blocks invalidated via content-path invalidation.
+    pub external_invalidations: usize,
+    /// External-tier stored blocks whose engine hash differed from the run's recorded engine hash.
+    pub external_engine_conflicts: usize,
+    /// External-tier operations declined at the arena or slab capacity cap.
+    pub external_cap_refusals: usize,
+    /// Runs split by external-tier hole removals or mid-run external stores.
+    pub external_splits_by_hole: usize,
 }
 
 /// Why a run was split: a hole a worker opens in a run it holds, or the cut at a parent entry
@@ -247,6 +260,62 @@ pub struct ChainIndexStats {
 enum SplitCause {
     Hole,
     MidRunStore,
+}
+
+/// Per-worker counters packed onto one `CachePadded` cache line (64 bytes, identical footprint to
+/// `CachePadded<AtomicUsize>`): zero cross-worker cache-line sharing and zero extra heap memory.
+struct WorkerLane {
+    /// Blocks currently held by this worker.
+    blocks: AtomicUsize,
+    /// Packed `(seq << 16) | active` tracking in-flight publish-before-credit windows so
+    /// `is_empty()` is linearizable across concurrent worker stores and dynamic `0 -> N`
+    /// external-lane enablement.
+    pub_state: AtomicU64,
+}
+
+impl WorkerLane {
+    fn new() -> Self {
+        Self {
+            blocks: AtomicUsize::new(0),
+            pub_state: AtomicU64::new(0),
+        }
+    }
+}
+
+/// RAII guard bracketing a worker store's publication of a linked child or coverage bit until its
+/// `credit()` has updated `worker_lanes[worker].blocks`. Touches only the worker's own
+/// `CachePadded<WorkerLane>` cache line (zero cross-worker sharing, zero heap allocation) so
+/// `is_empty()` sees a linearizable snapshot even when a worker publication crosses the first
+/// dynamic `0 -> N` external-lane enablement.
+struct PendingCreditGuard<'a>(&'a AtomicU64);
+
+impl<'a> PendingCreditGuard<'a> {
+    #[inline]
+    fn enter_for(worker: u32, lanes: &'a [CachePadded<WorkerLane>]) -> Self {
+        let slot: &'a AtomicU64 = &lanes[worker as usize].pub_state;
+        slot.fetch_add(1, Ordering::SeqCst);
+        Self(slot)
+    }
+}
+
+impl Drop for PendingCreditGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_add((1u64 << 16) - 1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static IS_EMPTY_BEFORE_EXT_COUNT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn set_is_empty_before_ext_count_hook(hook: impl FnOnce() + 'static) {
+    IS_EMPTY_BEFORE_EXT_COUNT_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
 }
 
 /// Worker slots: a slot is in use from `intern_worker` until `remove_worker`, after which it is
@@ -268,8 +337,12 @@ pub struct ChainIndex {
     /// Ids handed out a second time ([`Self::ids_reused`]): written where a freed id is
     /// interned for the next name, under the registry's lock.
     ids_reused: AtomicU64,
-    /// Blocks held per worker, one cache line each: the lanes write these on every event.
-    worker_blocks: Box<[CachePadded<AtomicUsize>]>,
+    /// High-water mark of interned worker ids (`0..interned_workers`), used to bound `is_empty()`'s
+    /// slow-path scan to actually interned slots instead of all `max_workers`.
+    interned_workers: AtomicUsize,
+    /// Per-worker block count and publish-in-flight state, one cache line each: the lanes write
+    /// only their own slot on every event (zero cross-worker sharing).
+    worker_lanes: Box<[CachePadded<WorkerLane>]>,
     /// Per-worker signed contributions to the distinct-block count, summed on demand.
     distinct_blocks: Box<[CachePadded<AtomicIsize>]>,
     /// Stored blocks whose engine hash was not the one the index carries.
@@ -287,6 +360,13 @@ pub struct ChainIndex {
     splits_mid_run: AtomicUsize,
     splits_prefix_holders: AtomicUsize,
     runs_died: AtomicUsize,
+    /// Per-worker incarnation counter incremented on `apply_cleared` and `remove_worker`,
+    /// isolating `(worker, incarnation, seq_hash)` external engine aliases across worker ID reuse.
+    /// Lazily initialized on first external-lane enablement (zero heap allocation when disabled)
+    /// and preserved across disable/re-enable so alias identity never resets.
+    worker_incarnation: OnceLock<Box<[AtomicU64]>>,
+    /// Bounded shared external-tier lane (`capacity == 0` by default, zero heap at rest).
+    external: external::ExternalLane,
     /// Drawn once per index and mixed into every child-table key ([`Self::child_key`]), so the
     /// slot a child homes to does not follow from its content hash alone.
     child_key_xor: u64,
@@ -368,6 +448,7 @@ enum InRun<'b> {
 /// `offset`. Recorded under the run lock, written into the lane map after it.
 struct Placed {
     run: u32,
+    generation: u32,
     offset: u32,
     start: usize,
     count: usize,
@@ -411,6 +492,12 @@ impl ChainIndex {
     /// made after that lays the whole ceiling, also once the pool has shrunk: the bound only
     /// rises.
     pub fn with_max_workers(max_workers: usize) -> Self {
+        Self::with_external_capacity(max_workers, 0)
+    }
+
+    /// An index for up to `max_workers` interned workers (at most 1024) with a bounded shared
+    /// external-tier lane retaining at most `external_capacity` distinct blocks (`0` = disabled).
+    pub fn with_external_capacity(max_workers: usize, external_capacity: usize) -> Self {
         let max_workers = max_workers.clamp(1, MAX_WORDS * 64);
         let words = max_workers.div_ceil(64);
         let slab = RunSlab::new(words);
@@ -428,6 +515,7 @@ impl ChainIndex {
                     children: NONE,
                     partials: NONE,
                     forwards: NONE,
+                    external: 0,
                 },
             )
             .expect("a fresh slab has room for its root");
@@ -441,8 +529,9 @@ impl ChainIndex {
             worker_to_id: DashMap::with_hasher(FxBuildHasher),
             registry: Mutex::new(WorkerRegistry::default()),
             ids_reused: AtomicU64::new(0),
-            worker_blocks: (0..max_workers)
-                .map(|_| CachePadded::new(AtomicUsize::new(0)))
+            interned_workers: AtomicUsize::new(0),
+            worker_lanes: (0..max_workers)
+                .map(|_| CachePadded::new(WorkerLane::new()))
                 .collect(),
             distinct_blocks: (0..max_workers)
                 .map(|_| CachePadded::new(AtomicIsize::new(0)))
@@ -456,7 +545,40 @@ impl ChainIndex {
             splits_mid_run: AtomicUsize::new(0),
             splits_prefix_holders: AtomicUsize::new(0),
             runs_died: AtomicUsize::new(0),
+            worker_incarnation: {
+                let lock = OnceLock::new();
+                if external_capacity > 0 {
+                    let _ = lock.set((0..max_workers).map(|_| AtomicU64::new(0)).collect());
+                }
+                lock
+            },
+            external: external::ExternalLane::new(external_capacity),
             child_key_xor: child_keys.hash_one(0u64),
+        }
+    }
+
+    pub(crate) fn ensure_worker_incarnations(&self) {
+        let _ = self
+            .worker_incarnation
+            .get_or_init(|| (0..self.max_workers).map(|_| AtomicU64::new(0)).collect());
+    }
+
+    #[inline]
+    pub(crate) fn worker_incarnation(&self, worker: u32) -> u64 {
+        self.worker_incarnation
+            .get()
+            .and_then(|slice| slice.get(worker as usize))
+            .map_or(0, |inc| inc.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn bump_worker_incarnation(&self, worker: u32) {
+        if let Some(inc) = self
+            .worker_incarnation
+            .get()
+            .and_then(|slice| slice.get(worker as usize))
+        {
+            inc.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -510,6 +632,8 @@ impl ChainIndex {
                         self.slab
                             .live_words
                             .fetch_max(id as usize / 64 + 1, Ordering::Release);
+                        self.interned_workers
+                            .fetch_max(id as usize + 1, Ordering::SeqCst);
                         id
                     }
                     None => return Err(WorkerIdExhausted),
@@ -551,10 +675,7 @@ impl ChainIndex {
         self.ids_reused.load(Ordering::Acquire)
     }
 
-    /// Whether no worker holds any block: the root has no live child, read under the root's
-    /// version. O(1), for a caller that asks before every lookup (`current_size` reads a line
-    /// per worker slot).
-    pub fn is_empty(&self) -> bool {
+    fn root_is_empty(&self) -> bool {
         let root = self.slab.run(ROOT);
         loop {
             let (window, version) = root.snapshot();
@@ -565,11 +686,74 @@ impl ChainIndex {
         }
     }
 
+    /// Whether no worker holds any block: the root has no live child, read under the root's
+    /// version (or only the shared external lane holds or is publishing blocks). O(1) when the
+    /// external lane is idle and empty, for a caller that asks before every lookup
+    /// (`current_size` reads a line per worker slot).
+    pub fn is_empty(&self) -> bool {
+        let before = self.external.epoch();
+        if self.root_is_empty() {
+            return true;
+        }
+        // Read `external_block_count()` BEFORE the second `epoch` load so a concurrent
+        // `clear_external()` finishing between `root_is_empty()` and `external_block_count()`
+        // advances `after != before`.
+        let ext_live = {
+            #[cfg(test)]
+            IS_EMPTY_BEFORE_EXT_COUNT_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().take() {
+                    hook();
+                }
+            });
+            self.external_block_count()
+        };
+        let after = self.external.epoch();
+        // Fast path: external lane has never been written to -> any root child belongs to a
+        // worker.
+        if before == 0 && after == 0 {
+            return false;
+        }
+        // If external blocks are live, or an external store/clear is in flight (odd epoch) or
+        // completed concurrently while inspecting `ROOT` (`before != after`), read a linearizable
+        // `SeqCst` snapshot across interned workers' `worker_lanes`: retry if a new worker was
+        // interned or any worker store completed its credit between `s1` and `s2`.
+        if (before & 1) != 0 || after != before || ext_live > 0 {
+            let read_pub_state = || -> (usize, u64, u64) {
+                let limit = self.interned_workers.load(Ordering::SeqCst);
+                let mut active = 0u64;
+                let mut seq = 0u64;
+                for lane in &self.worker_lanes[..limit] {
+                    let v = lane.pub_state.load(Ordering::SeqCst);
+                    active += v & 0xFFFF;
+                    seq = seq.wrapping_add(v >> 16);
+                }
+                (limit, active, seq)
+            };
+            loop {
+                let (limit1, active1, seq1) = read_pub_state();
+                if active1 != 0 {
+                    return false;
+                }
+                if self.worker_lanes[..limit1]
+                    .iter()
+                    .any(|lane| lane.blocks.load(Ordering::SeqCst) != 0)
+                {
+                    return false;
+                }
+                let (limit2, active2, seq2) = read_pub_state();
+                if limit1 == limit2 && active2 == 0 && seq1 == seq2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Blocks held across all workers (a block two workers hold counts twice).
     pub fn current_size(&self) -> usize {
-        self.worker_blocks
+        self.worker_lanes
             .iter()
-            .map(|count| count.load(Ordering::Relaxed))
+            .map(|lane| lane.blocks.load(Ordering::Relaxed))
             .sum()
     }
 
@@ -588,27 +772,39 @@ impl ChainIndex {
     /// again ([`Self::ids_reused`]): a caller that reads here what an id's next worker
     /// stored reads that count moved behind it.
     pub fn worker_block_count(&self, worker: u32) -> usize {
-        self.worker_blocks
+        self.worker_lanes
             .get(worker as usize)
-            .map_or(0, |count| count.load(Ordering::Acquire))
+            .map_or(0, |lane| lane.blocks.load(Ordering::Acquire))
     }
 
     /// Published to [`Self::worker_block_count`]: a load that reads this add is ordered
-    /// behind it, and so behind the hand-out of `worker`'s id.
+    /// behind it, and so behind the hand-out of `worker`'s id. Uses `SeqCst` on the worker's
+    /// private cache line only once the external lane has been enabled so `is_empty()`'s slow-path
+    /// snapshot is linearizable on weak-memory CPUs (ARMv8).
     fn credit(&self, worker: u32, blocks: usize) {
-        if blocks == 0 {
-            return;
+        if blocks != 0 {
+            let order = if self.external.is_ever_enabled() {
+                Ordering::SeqCst
+            } else {
+                Ordering::Release
+            };
+            self.worker_lanes[worker as usize]
+                .blocks
+                .fetch_add(blocks, order);
         }
-        self.worker_blocks[worker as usize].fetch_add(blocks, Ordering::Release);
     }
 
-    /// `Relaxed` is enough: every write of the count is an add or a take, so a load that reads
-    /// a take made behind a credit is ordered behind that credit as well.
     fn debit(&self, worker: u32, blocks: usize) {
-        if blocks == 0 {
-            return;
+        if blocks != 0 {
+            let order = if self.external.is_ever_enabled() {
+                Ordering::SeqCst
+            } else {
+                Ordering::Relaxed
+            };
+            self.worker_lanes[worker as usize]
+                .blocks
+                .fetch_sub(blocks, order);
         }
-        self.worker_blocks[worker as usize].fetch_sub(blocks, Ordering::Relaxed);
     }
 
     /// `worker` became the first holder of `blocks` distinct blocks.
@@ -715,8 +911,13 @@ impl ChainIndex {
 
     /// Where a block recorded at `at` lives now, with the generation of the run: the end of its
     /// forwarding chain. `None` when nobody holds it any more.
-    fn resolve(&self, mut at: BlockRef) -> Option<(BlockRef, u32)> {
-        let mut expected: Option<u32> = None;
+    fn resolve(&self, at: BlockRef) -> Option<(BlockRef, u32)> {
+        self.resolve_from(at, None)
+    }
+
+    /// As [`Self::resolve`], requiring the first hop's run to still match `expected` generation
+    /// when `Some`.
+    fn resolve_from(&self, mut at: BlockRef, mut expected: Option<u32>) -> Option<(BlockRef, u32)> {
         loop {
             match self.hop(at, expected) {
                 Hop::Next(next, generation) => {
@@ -939,6 +1140,7 @@ impl ChainIndex {
         run.children.store(NONE, Ordering::Relaxed);
         run.partials.store(NONE, Ordering::Relaxed);
         run.forwards.store(NONE, Ordering::Relaxed);
+        run.external.store(0, Ordering::Relaxed);
         run.end_update();
         self.arena.array_release(block);
         self.arena.array_release(engine);
@@ -997,12 +1199,17 @@ impl ChainIndex {
         }
     }
 
-    fn has_holders(&self, run_id: u32) -> bool {
+    fn has_worker_holders(&self, run_id: u32) -> bool {
         !coverage_is_empty(self.slab.coverage(run_id), self.coverage_words())
             || self
                 .arena
                 .table_live(self.slab.run(run_id).partials.load(Ordering::Relaxed))
                 > 0
+    }
+
+    fn has_holders(&self, run_id: u32) -> bool {
+        self.has_worker_holders(run_id)
+            || self.slab.run(run_id).external.load(Ordering::Relaxed) > 0
     }
 
     /// Distinct-block accounting around a change to `run_id` (locked by the caller): the delta
@@ -1168,7 +1375,23 @@ impl ChainIndex {
             .map(|&(worker, cutoff)| (worker, cutoff - at as u32))
             .collect();
         let words = self.coverage_words();
-        let suffix_held = !coverage_is_empty(coverage, words) || !beyond.is_empty();
+        // Track in-flight splits of externally covered runs so `clear_external_locked(full_scan)`
+        // waits for any split that started before `clearing = true` to finish publishing before its
+        // final sweep. Zero overhead when `run.external == 0`.
+        let _ext_split_guard = if run.external.load(Ordering::Relaxed) > 0 {
+            Some(self.external.enter_split())
+        } else {
+            None
+        };
+        let ext = if self.external.is_clearing() {
+            0
+        } else {
+            run.external.load(Ordering::Relaxed) as usize
+        };
+        let prefix_ext = ext.min(at);
+        let suffix_ext = ext.saturating_sub(at);
+        let suffix_held =
+            !coverage_is_empty(coverage, words) || !beyond.is_empty() || suffix_ext > 0;
         // The forwarding record is how a removal past `at` reaches the suffix: its room is taken
         // before anything changes, so a split that could not be recorded is not made.
         let grown_forwards = self.forwards_room(run).ok_or(AtCap)?;
@@ -1196,6 +1419,7 @@ impl ChainIndex {
         }
         let suffix_id = if !suffix_held && moved.is_empty() {
             run.len.store(at as u32, Ordering::Relaxed);
+            run.external.store(prefix_ext as u32, Ordering::Relaxed);
             run.end_update();
             GONE
         } else {
@@ -1217,6 +1441,10 @@ impl ChainIndex {
                         children,
                         partials,
                         forwards: NONE,
+                        // Publish `external` only AFTER copying worker coverage below so a
+                        // concurrent `clear_external_locked` sweep can never observe an
+                        // unpublished suffix with `external > 0` and empty coverage.
+                        external: 0,
                     },
                 ),
                 _ => None,
@@ -1233,6 +1461,13 @@ impl ChainIndex {
             self.arena.array_retain(engine);
             let suffix = self.slab.run(suffix_id);
             coverage.copy_into(self.slab.coverage(suffix_id), words);
+            // Publish the planned positive external cutoff unconditionally: `_ext_split_guard`
+            // keeps `active_splits > 0` until this split finishes, so any concurrent
+            // `clear_external_locked(full_scan = true)` waits before sweeping and will see and
+            // retire `suffix_id` instead of skipping a zero-cutoff holderless suffix.
+            if suffix_ext > 0 {
+                suffix.external.store(suffix_ext as u32, Ordering::Release);
+            }
             for &(_, child, _) in &moved {
                 self.slab
                     .run(child)
@@ -1248,6 +1483,7 @@ impl ChainIndex {
                 self.arena.table_put(table, key, child, generation);
             }
             run.len.store(at as u32, Ordering::Relaxed);
+            run.external.store(prefix_ext as u32, Ordering::Relaxed);
             run.children.store(table, Ordering::Relaxed);
             run.end_update();
             self.arena.free_table(children);
@@ -1303,10 +1539,23 @@ impl ChainIndex {
     }
 
     /// Unlink `run` (locked by the caller, known to be an uncovered leaf) from its parent and
-    /// retire it, then the parent if that leaves it an uncovered leaf too.
+    /// retire it, then iteratively retire any consecutive uncovered leaf ancestors up toward
+    /// `ROOT` with O(1) stack depth.
     fn unlink_locked(&self, run_id: u32, meta: &mut RunMeta, freed: &mut Vec<u32>) {
+        let mut cur = self.unlink_one_locked(run_id, meta, freed);
+        while let Some((cur_id, mut cur_meta)) = cur {
+            cur = self.unlink_one_locked(cur_id, &mut cur_meta, freed);
+        }
+    }
+
+    fn unlink_one_locked(
+        &self,
+        run_id: u32,
+        meta: &mut RunMeta,
+        freed: &mut Vec<u32>,
+    ) -> Option<(u32, MutexGuard<'_, RunMeta>)> {
         if run_id == ROOT || meta.dead {
-            return;
+            return None;
         }
         let run = self.slab.run(run_id);
         loop {
@@ -1314,9 +1563,14 @@ impl ChainIndex {
             let parent = self.slab.run(parent_id);
             // Child-then-parent is the only order in which two run locks are ever held. A split
             // of the parent may have re-parented this run while we waited; check and retry.
-            let mut parent_meta = parent.meta.lock();
+            let parent_meta = parent.meta.lock();
             if run.parent.load(Ordering::Acquire) != parent_id {
                 continue;
+            }
+            // Re-verify under `parent_meta` that `run_id` is still an uncovered leaf before
+            // retiring it (defends against any concurrent publisher holding `parent_meta`).
+            if self.has_holders(run_id) || run.children.load(Ordering::Relaxed) != NONE {
+                return None;
             }
             self.unlink_child(parent, run_id);
             self.kill(run_id, meta, freed);
@@ -1324,9 +1578,9 @@ impl ChainIndex {
                 && parent.children.load(Ordering::Relaxed) == NONE
                 && !self.has_holders(parent_id)
             {
-                self.unlink_locked(parent_id, &mut parent_meta, freed);
+                return Some((parent_id, parent_meta));
             }
-            return;
+            return None;
         }
     }
 
@@ -1347,8 +1601,8 @@ impl ChainIndex {
                 if map.is_empty() {
                     return Err(ApplyError::WorkerNotTracked);
                 }
-                match map.get(hash) {
-                    Some(at) => Some((hash, at)),
+                match map.get_with_generation(hash) {
+                    Some((at, expected_gen)) => Some((hash, at, expected_gen)),
                     None => return Err(ApplyError::ParentBlockNotFound),
                 }
             }
@@ -1373,7 +1627,7 @@ impl ChainIndex {
         &self,
         worker: u32,
         blocks: &[StoredBlock],
-        origin: Option<(SequenceHash, BlockRef)>,
+        origin: Option<(SequenceHash, BlockRef, Option<u32>)>,
         map: &mut ChainBlockMap,
     ) -> Walk {
         let mut pending: Vec<Placed> = Vec::new();
@@ -1417,6 +1671,7 @@ impl ChainIndex {
         pending: Vec<Placed>,
         map: &mut ChainBlockMap,
     ) -> bool {
+        let record_gen = self.external.is_ever_enabled();
         let mut moved: Vec<BlockRef> = Vec::new();
         for placed in pending {
             let first = BlockRef {
@@ -1428,9 +1683,10 @@ impl ChainIndex {
                 self.engine_conflicts
                     .fetch_add(placed.conflicts, Ordering::Relaxed);
             }
-            map.insert_run(
+            map.insert_run_with_gen(
                 range.iter().map(|stored| stored.seq_hash),
                 first,
+                record_gen.then_some(placed.generation),
                 |old, new| {
                     if !self.forwards_to(old, new) {
                         moved.push(old);
@@ -1453,18 +1709,23 @@ impl ChainIndex {
         &self,
         worker: u32,
         blocks: &[StoredBlock],
-        origin: Option<(SequenceHash, BlockRef)>,
+        origin: Option<(SequenceHash, BlockRef, Option<u32>)>,
         map: &mut ChainBlockMap,
         pending: &mut Vec<Placed>,
     ) -> Walk {
         let (mut run_id, mut offset, mut expected) = match origin {
             None => (ROOT, 0usize, self.slab.run(ROOT).generation()),
-            Some((hash, at)) => {
-                let Some((at, generation)) = self.resolve(at) else {
+            Some((hash, at, expected_gen)) => {
+                let Some((at, generation)) = self.resolve_from(at, expected_gen) else {
                     map.remove(hash);
                     return Walk::NoParent;
                 };
-                map.insert(hash, at);
+                map.insert_with_gen(
+                    hash,
+                    at,
+                    expected_gen
+                        .and_then(|_| self.external.is_ever_enabled().then_some(generation)),
+                );
                 (at.run, at.offset as usize + 1, generation)
             }
         };
@@ -1497,9 +1758,10 @@ impl ChainIndex {
                 } else {
                     let data = window.block + window.base + offset as u32;
                     let hashes = self.arena.words(data, len - offset);
-                    let engines = self
-                        .arena
-                        .words(window.engine + window.base + offset as u32, len - offset);
+                    let engines = (window.engine != NONE).then(|| {
+                        self.arena
+                            .words(window.engine + window.base + offset as u32, len - offset)
+                    });
                     let (matched, conflicts) = self.match_run(hashes, engines, remaining, false);
                     if matched > 0 && offset + matched <= held {
                         // Blocks already held: step past them. A divergence after them is the
@@ -1552,6 +1814,7 @@ impl ChainIndex {
                             children: NONE,
                             partials: NONE,
                             forwards: NONE,
+                            external: 0,
                         },
                     ) else {
                         self.arena.array_release(block);
@@ -1559,10 +1822,12 @@ impl ChainIndex {
                         return Walk::AtCap(0);
                     };
                     set(self.slab.coverage(new_id), worker);
+                    let _credit_guard = PendingCreditGuard::enter_for(worker, &self.worker_lanes);
                     match self.insert_child(run_id, new_id, at, head, version) {
                         Claim::Inserted => {
                             pending.push(Placed {
                                 run: new_id,
+                                generation: self.slab.run(new_id).generation(),
                                 offset: 0,
                                 start: block_start,
                                 count: remaining.len(),
@@ -1597,6 +1862,7 @@ impl ChainIndex {
                 Plan::Skip(matched, conflicts) => {
                     pending.push(Placed {
                         run: run_id,
+                        generation: expected,
                         offset: offset as u32,
                         start: block_start,
                         count: matched,
@@ -1656,7 +1922,21 @@ impl ChainIndex {
                         InRun::MoveTo(child, generation) => Ok(Some((child, generation))),
                         InRun::AtCap => Err(AtCap),
                     };
+                    // If a mid-run split during `clearing` cleared the last external coverage on
+                    // `run_id` and the subsequent child allocation hit `AtCap`, `run_id` is now an
+                    // uncovered childless leaf that `clear_external_locked`'s `external > 0` sweep
+                    // would skip. Retire it here before dropping the run lock.
+                    let mut freed = Vec::new();
+                    if next.is_err()
+                        && run_id != ROOT
+                        && !meta.dead
+                        && !self.has_holders(run_id)
+                        && run.children.load(Ordering::Relaxed) == NONE
+                    {
+                        self.unlink_locked(run_id, &mut meta, &mut freed);
+                    }
                     drop(meta);
+                    self.recycle(&mut freed);
                     match next {
                         Ok(Some((child, generation))) => {
                             run_id = child;
@@ -1691,10 +1971,21 @@ impl ChainIndex {
     fn match_run(
         &self,
         contents: &[AtomicU64],
-        engines: &[AtomicU64],
+        engines: Option<&[AtomicU64]>,
         remaining: &[StoredBlock],
         count: bool,
     ) -> (usize, usize) {
+        let Some(engines) = engines else {
+            // Bridge runs created from content hashes alone have no engine chain hashes:
+            // compare content directly so unrelated prefixes never fast-match on a coincidental
+            // trailing engine hash.
+            let matched = remaining
+                .iter()
+                .zip(contents)
+                .take_while(|(stored, slot)| stored.content_hash.0 == slot.load(Ordering::Relaxed))
+                .count();
+            return (matched, 0);
+        };
         let window = remaining.len().min(contents.len()).min(engines.len());
         if window == 0 {
             return (0, 0);
@@ -1789,6 +2080,12 @@ impl ChainIndex {
         }
         let held = self.held_by(run_id, worker);
         if held < offset {
+            if offset > 0 && self.hash_at(run, offset) != remaining[0].content_hash.0 {
+                // Divergent continuation at `offset`: branch directly off `run_id` at `offset`
+                // rather than splitting and linking under any preserved suffix (other holders or
+                // external).
+                return InRun::ContinueAt(remaining, offset);
+            }
             // The parent entry pointed past what this worker holds: the engine re-stored under
             // a stale parent, or named one position by two engine hashes (the same content under
             // the same parent) and removed the one the index filed the position under. Cut here
@@ -1807,9 +2104,8 @@ impl ChainIndex {
         let base = run.base.load(Ordering::Relaxed) + offset as u32;
         let data = run.block.load(Ordering::Relaxed) + base;
         let hashes = self.arena.words(data, len - offset);
-        let engines = self
-            .arena
-            .words(run.engine.load(Ordering::Relaxed) + base, len - offset);
+        let engine = run.engine.load(Ordering::Relaxed);
+        let engines = (engine != NONE).then(|| self.arena.words(engine + base, len - offset));
         let (matched, conflicts) = self.match_run(hashes, engines, remaining, true);
         let available = len - offset;
         let reach = offset + matched;
@@ -1820,6 +2116,7 @@ impl ChainIndex {
         if reach > held {
             // Only a worker that held nothing of the run can miss here (its partial entry finds
             // no room): nothing has changed, and the store is declined as at a cap.
+            let _credit_guard = PendingCreditGuard::enter_for(worker, &self.worker_lanes);
             if !self.set_holding(run_id, worker, reach) {
                 return InRun::AtCap;
             }
@@ -1828,6 +2125,7 @@ impl ChainIndex {
         self.settle_distinct(worker, before, run_id);
         pending.push(Placed {
             run: run_id,
+            generation: run.generation(),
             offset: offset as u32,
             start: block_start,
             count: matched,
@@ -1913,6 +2211,7 @@ impl ChainIndex {
                     children: NONE,
                     partials: NONE,
                     forwards: NONE,
+                    external: 0,
                 },
             ) else {
                 self.arena.array_release(block);
@@ -1920,6 +2219,7 @@ impl ChainIndex {
                 return Err(AtCap);
             };
             set(self.slab.coverage(new_id), worker);
+            let _credit_guard = PendingCreditGuard::enter_for(worker, &self.worker_lanes);
             match self.link_child(run, offset, head, new_id) {
                 Ok(None) => {}
                 Ok(Some(existing)) => {
@@ -1935,10 +2235,21 @@ impl ChainIndex {
                     return Err(AtCap);
                 }
             }
-            (new_id, 0)
+            pending.push(Placed {
+                run: new_id,
+                generation: self.slab.run(new_id).generation(),
+                offset: 0,
+                start: block_start,
+                count: remaining.len(),
+                conflicts: 0,
+            });
+            self.credit(worker, remaining.len());
+            self.distinct_add(worker, remaining.len());
+            return Ok(None);
         };
         pending.push(Placed {
             run: target,
+            generation: self.slab.run(target).generation(),
             offset: first as u32,
             start: block_start,
             count: remaining.len(),
@@ -1979,9 +2290,11 @@ impl ChainIndex {
             for (slot, stored) in slots.iter().zip(blocks) {
                 slot.store(stored.content_hash.0, Ordering::Release);
             }
-            let slots = self.arena.words(engine + end as u32, blocks.len());
-            for (slot, stored) in slots.iter().zip(blocks) {
-                slot.store(stored.seq_hash.0, Ordering::Release);
+            if engine != NONE {
+                let slots = self.arena.words(engine + end as u32, blocks.len());
+                for (slot, stored) in slots.iter().zip(blocks) {
+                    slot.store(stored.seq_hash.0, Ordering::Release);
+                }
             }
             run.len
                 .store((len + blocks.len()) as u32, Ordering::Release);
@@ -2005,17 +2318,23 @@ impl ChainIndex {
             )
             .ok_or(AtCap)?;
         // The engine array must hold at least what the content array can: an in-place append
-        // claims room from the content array's header and writes both.
-        let standing = self.arena.words(engine + base as u32, len);
-        let Some(new_engine) = self.arena.alloc_array(
-            (0..grown).map(|at| match standing.get(at) {
-                Some(slot) => slot.load(Ordering::Relaxed),
-                None => blocks[at - len].seq_hash.0,
-            }),
-            self.arena.array_capacity(new_block),
-        ) else {
-            self.arena.array_release(new_block);
-            return Err(AtCap);
+        // claims room from the content array's header and writes both. Bridge runs (`engine == NONE`)
+        // stay `NONE` so we never fabricate engine chain hashes for content-only prefixes.
+        let new_engine = if engine == NONE {
+            NONE
+        } else {
+            let standing = self.arena.words(engine + base as u32, len);
+            let Some(new_engine) = self.arena.alloc_array(
+                (0..grown).map(|at| match standing.get(at) {
+                    Some(slot) => slot.load(Ordering::Relaxed),
+                    None => blocks[at - len].seq_hash.0,
+                }),
+                self.arena.array_capacity(new_block),
+            ) else {
+                self.arena.array_release(new_block);
+                return Err(AtCap);
+            };
+            new_engine
         };
         run.begin_update();
         run.block.store(new_block, Ordering::Relaxed);
@@ -2159,6 +2478,7 @@ impl ChainIndex {
     pub fn apply_cleared(&self, worker: u32, map: &mut ChainBlockMap) {
         let drained = std::mem::take(map);
         self.drop_worker(worker, drained);
+        self.bump_worker_incarnation(worker);
     }
 
     /// Forget every block of `worker` (the worker left) and free its slot; the same name interns
@@ -2166,6 +2486,7 @@ impl ChainIndex {
     /// next name interned.
     pub fn remove_worker(&self, worker: u32, map: ChainBlockMap) {
         self.drop_worker(worker, map);
+        self.bump_worker_incarnation(worker);
         self.release_worker(worker);
     }
 
@@ -2340,6 +2661,12 @@ impl ChainIndex {
             splits_by_mid_run_store: self.splits_mid_run.load(Ordering::Relaxed),
             splits_by_prefix_holders: self.splits_prefix_holders.load(Ordering::Relaxed),
             runs_died: self.runs_died.load(Ordering::Relaxed),
+            external_blocks_live: self.external.live_blocks(),
+            external_evictions: self.external.evictions(),
+            external_invalidations: self.external.invalidations(),
+            external_engine_conflicts: self.external.engine_conflicts(),
+            external_cap_refusals: self.external.cap_refusals(),
+            external_splits_by_hole: self.external.splits_by_hole(),
             ..ChainIndexStats::default()
         };
         for id in 1..allocated as u32 {

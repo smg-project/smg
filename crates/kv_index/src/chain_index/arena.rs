@@ -251,6 +251,9 @@ impl WordArena {
 
     /// One more run shares this array.
     pub(super) fn array_retain(&self, data: u32) {
+        if data == NONE {
+            return;
+        }
         self.word(data - 1).fetch_add(1, Ordering::Relaxed);
     }
 

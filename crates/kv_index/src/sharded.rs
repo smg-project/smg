@@ -19,6 +19,14 @@
 //! without a table, and with one shard the ids are the chain index's own. Content held by workers
 //! on two shards is stored once per shard (hash arrays and run headers; the lane maps are per
 //! worker either way), which is the price of the split; `entry_count` counts it once per shard.
+//!
+//! When the optional shared external-tier lane is enabled (`external_capacity > 0`), shard 0 hosts
+//! the single shared external lane so all external prefixes live in one bounded LRU. External
+//! writes land in shard 0's slab and arena, and external-only runs under shard 0's root can cause
+//! shard 0's `head_entry` probe in [`ShardedChainIndex::score_into`] to walk shard 0 even when
+//! only external residency is present. [`ShardedChainIndex::deepest_with_external_into`] walks
+//! every shard (mapping worker ids through `shard << SHARD_SHIFT | local`) and takes the shared
+//! external depth from shard 0.
 
 use std::{
     collections::BTreeSet,
@@ -47,6 +55,16 @@ pub struct ShardedChainIndex {
 impl ShardedChainIndex {
     /// `shards` chain indexes (at least one) with `max_workers` worker slots each.
     pub fn new(shards: usize, max_workers: usize) -> Self {
+        Self::with_external_capacity(shards, max_workers, 0)
+    }
+
+    /// `shards` chain indexes (at least one) with `max_workers` worker slots each and a bounded
+    /// shared external-tier lane retaining at most `external_capacity` distinct blocks on shard 0.
+    pub fn with_external_capacity(
+        shards: usize,
+        max_workers: usize,
+        external_capacity: usize,
+    ) -> Self {
         let shards = shards.max(1);
         assert!(
             shards <= 1 << (32 - SHARD_SHIFT),
@@ -55,7 +73,18 @@ impl ShardedChainIndex {
         );
         Self {
             shards: (0..shards)
-                .map(|_| ChainIndex::with_max_workers(max_workers))
+                .map(|shard| {
+                    if shard == 0 {
+                        ChainIndex::with_external_capacity(max_workers, external_capacity)
+                    } else {
+                        let index = ChainIndex::with_max_workers(max_workers);
+                        if external_capacity > 0 {
+                            index.mark_external_enabled();
+                            index.ensure_worker_incarnations();
+                        }
+                        index
+                    }
+                })
                 .collect(),
             next_shard: AtomicUsize::new(0),
         }
@@ -175,6 +204,230 @@ impl ShardedChainIndex {
     pub fn remove_worker(&self, worker: u32, map: ChainBlockMap) {
         self.index_of(worker)
             .remove_worker(Self::local_id(worker), map);
+    }
+
+    /// Configure the shared external-tier capacity bound (hosted on shard 0).
+    pub fn set_external_capacity(&self, capacity: usize) {
+        if capacity > 0 {
+            for shard in &self.shards {
+                shard.mark_external_enabled();
+                shard.ensure_worker_incarnations();
+            }
+        }
+        self.shards[0].set_external_capacity(capacity);
+    }
+
+    /// Maximum distinct blocks retained in the shared external-tier lane (`0` = disabled).
+    pub fn external_capacity(&self) -> usize {
+        self.shards[0].external_capacity()
+    }
+
+    /// Number of distinct blocks currently held in the shared external-tier lane.
+    pub fn external_block_count(&self) -> usize {
+        self.shards[0].external_block_count()
+    }
+
+    /// Whether the shared external-tier lane currently holds at least one block.
+    pub fn has_external_blocks(&self) -> bool {
+        self.shards[0].has_external_blocks()
+    }
+
+    /// Store `blocks` in the shared external lane (hosted on shard 0) after `parent`.
+    ///
+    /// See [`ChainIndex::apply_external_stored`] for parent-resolution and `local_map`
+    /// generation requirements.
+    pub fn apply_external_stored(
+        &self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        local_map: Option<&ChainBlockMap>,
+    ) -> Result<usize, ApplyError> {
+        if blocks.is_empty() || self.shards[0].external_capacity() == 0 {
+            return Ok(0);
+        }
+        let shard = Self::shard_of(worker);
+        let local = Self::local_id(worker);
+        let incarnation = self.shards[shard].worker_incarnation(local);
+        if shard == 0 {
+            return self.shards[0].apply_external_stored_with_incarnation(
+                worker,
+                local,
+                incarnation,
+                blocks,
+                parent,
+                local_map,
+                None,
+                None,
+            );
+        }
+        // Fast path for nonzero shards: try shard 0's external alias map first without walking or
+        // allocating the local prefix chain. Only reconstruct the local prefix from `shards[shard]`
+        // on an alias miss when a `local_map` parent is supplied.
+        let first = self.shards[0].apply_external_stored_with_incarnation(
+            worker,
+            local,
+            incarnation,
+            blocks,
+            parent,
+            None,
+            None,
+            None,
+        );
+        if !matches!(first, Err(ApplyError::ParentBlockNotFound)) {
+            return first;
+        }
+        let Some(parent_hash) = parent else {
+            return first;
+        };
+        let Some((at, expected_gen)) =
+            local_map.and_then(|map| map.get_with_generation(parent_hash))
+        else {
+            return first;
+        };
+        let Some((_, prefix, chain)) =
+            self.shards[shard].local_parent_origin(local, at, expected_gen)
+        else {
+            return first;
+        };
+        self.shards[0].apply_external_stored_with_incarnation(
+            worker,
+            local,
+            incarnation,
+            blocks,
+            parent,
+            None,
+            Some(prefix),
+            Some(chain.as_slice()),
+        )
+    }
+
+    /// Forget `hashes` (named by `worker`'s engine hashes at its current incarnation) from the
+    /// shared external lane.
+    pub fn apply_external_removed(&self, worker: u32, hashes: &[SequenceHash]) {
+        let shard = Self::shard_of(worker);
+        let local = Self::local_id(worker);
+        let incarnation = self.shards[shard].worker_incarnation(local);
+        self.shards[0].apply_external_removed_with_incarnation(worker, incarnation, hashes);
+    }
+
+    /// Forget shared external residency along `content_hashes` starting at `from_block`.
+    pub fn invalidate_external_from<T>(
+        &self,
+        content_hashes: &[T],
+        hash_of: impl Fn(&T) -> u64,
+        from_block: usize,
+    ) -> usize {
+        self.shards[0].invalidate_external_from(content_hashes, hash_of, from_block)
+    }
+
+    /// Empty the shared external lane without disturbing per-worker holdings.
+    pub fn clear_external(&self) {
+        self.shards[0].clear_external();
+    }
+
+    /// Lock-free lookup of consecutive leading blocks held in the shared external lane.
+    pub fn external_depth<T>(&self, content_hashes: &[T], hash_of: impl Fn(&T) -> u64) -> u32 {
+        self.shards[0].external_depth(content_hashes, hash_of)
+    }
+
+    /// Lock-free lookup combining up to `cap` deepest per-worker holders across every shard
+    /// (filtered by global worker ids in `within`, reporting global worker ids in `kept`) and the
+    /// shared external-tier prefix depth hosted on shard 0.
+    ///
+    /// With a single shard (`shards == 1`), delegates directly to shard 0's single-walk lookup
+    /// with zero extra work.
+    pub fn deepest_with_external_into<T>(
+        &self,
+        content_hashes: &[T],
+        hash_of: impl Fn(&T) -> u64,
+        within: &[u64],
+        cap: usize,
+        mut below: impl FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) -> (usize, u32) {
+        if let [only] = &*self.shards {
+            return only.deepest_with_external_into(
+                content_hashes,
+                hash_of,
+                within,
+                cap,
+                below,
+                kept,
+            );
+        }
+        kept.clear();
+        let Some(first) = content_hashes.first() else {
+            return (0, 0);
+        };
+        if cap == 0 || within.is_empty() {
+            return self.shards[0].deepest_with_external_into(
+                content_hashes,
+                hash_of,
+                within,
+                cap,
+                below,
+                kept,
+            );
+        }
+        let within_has = |global: u32| -> bool {
+            within
+                .get((global / 64) as usize)
+                .is_some_and(|word| (word & (1u64 << (global % 64))) != 0)
+        };
+        let (mut walked, ext_depth) = if self.shards[0].has_external_blocks() {
+            self.shards[0].score_with_external_into(content_hashes, &hash_of, |local, depth| {
+                let global = Self::global(0, local);
+                if within_has(global) {
+                    kept.push((global, depth));
+                }
+            })
+        } else {
+            let walked =
+                self.shards[0].score_into(content_hashes, &hash_of, false, |local, depth| {
+                    let global = Self::global(0, local);
+                    if within_has(global) {
+                        kept.push((global, depth));
+                    }
+                });
+            (walked, 0)
+        };
+        let first_hash = hash_of(first);
+        for (shard, index) in self.shards.iter().enumerate().skip(1) {
+            let Some(entry) = index.head_entry(first_hash) else {
+                continue;
+            };
+            walked += index.score_from(entry, content_hashes, &hash_of, false, |local, depth| {
+                let global = Self::global(shard, local);
+                if within_has(global) {
+                    kept.push((global, depth));
+                }
+            });
+        }
+        if kept.len() > cap {
+            kept.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let cutoff = kept[cap - 1].1;
+            let deeper = kept.partition_point(|&(_, depth)| depth > cutoff);
+            let slots = cap - deeper;
+            let mut seen = 0u32;
+            for idx in deeper..kept.len() {
+                let entry = kept[idx];
+                if entry.1 < cutoff {
+                    break;
+                }
+                seen += 1;
+                if (seen as usize) <= slots {
+                    kept[deeper + seen as usize - 1] = entry;
+                } else {
+                    let pick = below(seen) as usize;
+                    if pick < slots {
+                        kept[deeper + pick] = entry;
+                    }
+                }
+            }
+            kept.truncate(cap);
+        }
+        (walked, ext_depth)
     }
 
     /// Whether `worker`'s lane map holds the block with engine hash `key`.
@@ -323,6 +576,12 @@ impl ShardedChainIndex {
             total.max_partials = total.max_partials.max(stats.max_partials);
             total.child_entries += stats.child_entries;
             total.child_tombstones += stats.child_tombstones;
+            total.external_blocks_live += stats.external_blocks_live;
+            total.external_evictions += stats.external_evictions;
+            total.external_invalidations += stats.external_invalidations;
+            total.external_engine_conflicts += stats.external_engine_conflicts;
+            total.external_cap_refusals += stats.external_cap_refusals;
+            total.external_splits_by_hole += stats.external_splits_by_hole;
         }
         total
     }

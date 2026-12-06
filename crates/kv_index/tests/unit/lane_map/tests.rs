@@ -190,3 +190,58 @@ fn a_home_slot_does_not_follow_from_the_key_alone() {
         }
     }
 }
+
+#[test]
+fn slot_stays_16_bytes_and_gens_are_lazy_opt_in() {
+    assert_eq!(size_of::<Slot>(), 16);
+
+    // Default worker path (`insert` / `insert_run` / `remove`): `gens` stays unallocated.
+    let mut plain = ChainBlockMap::default();
+    for i in 0..128u64 {
+        plain.insert(SequenceHash(i + 1), at(i));
+    }
+    assert!(
+        plain.gens.is_empty(),
+        "default path must allocate zero generation bytes"
+    );
+    for i in 0..64u64 {
+        assert_eq!(plain.remove(SequenceHash(i + 1)), Some(at(i)));
+    }
+    assert!(plain.gens.is_empty());
+
+    // Opt-in generation path: generations survive growth and backward-shift deletion intact.
+    let mut tracked = ChainBlockMap::default();
+    let mut model: FxHashMap<SequenceHash, (BlockRef, Option<u32>)> = FxHashMap::default();
+    let mut rng = Rng(0x2026_1207);
+    for step in 0..5_000u64 {
+        let k = SequenceHash((rng.next() % 256) + 1);
+        match rng.next() % 5 {
+            0..=2 => {
+                let v = at(rng.next());
+                let g = if step % 4 == 0 {
+                    None
+                } else {
+                    Some((rng.next() % 1000) as u32)
+                };
+                tracked.insert_with_gen(k, v, g);
+                model.insert(k, (v, g));
+            }
+            _ => {
+                assert_eq!(
+                    tracked.remove(k),
+                    model.remove(&k).map(|(v, _)| v),
+                    "remove mismatch at step {step}"
+                );
+            }
+        }
+        if step % 250 == 0 {
+            for (&key, &expected) in &model {
+                assert_eq!(
+                    tracked.get_with_generation(key),
+                    Some(expected),
+                    "gen mismatch at step {step}"
+                );
+            }
+        }
+    }
+}

@@ -1089,6 +1089,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
     let pending = vec![
         Placed {
             run: first.run,
+            generation: index.slab.run(first.run).generation(),
             offset: 0,
             start: 0,
             count: 2,
@@ -1096,6 +1097,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
         },
         Placed {
             run: suffix.run,
+            generation: index.slab.run(suffix.run).generation(),
             offset: 0,
             start: 2,
             count: 6,
@@ -1467,6 +1469,7 @@ fn a_child_insert_planned_before_a_split_gives_up() {
                 children: NONE,
                 partials: NONE,
                 forwards: NONE,
+                external: 0,
             },
         )
         .expect("room");
