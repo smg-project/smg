@@ -24,6 +24,17 @@ use crate::{
     store::EngineFaults,
 };
 
+/// The store's counts alone, for a case that reads no member outside a
+/// list. No scrape is built so: the gauge is never rendered unread.
+impl From<StoreStats> for Scraped<'_> {
+    fn from(store: StoreStats) -> Self {
+        Self {
+            store,
+            ..Self::default()
+        }
+    }
+}
+
 impl Metrics {
     /// Whether the spec series are bound, as a case reads it.
     pub(in crate::service::controller) fn spec_bound(&self) -> bool {
