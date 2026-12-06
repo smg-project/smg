@@ -178,7 +178,8 @@ The three kinds cost a fleet differently, so each can have a number of its own:
 - With no estimate the whole prompt is charged to the uncached budget: under any other profile, and for a request sent to a prefill worker and a decode worker.
 - A budget that is charged nothing then refuses the request only while it is below zero: the output budget always, and the cached budget with no estimate.
 - When the request succeeds, the counts of the worker's answer correct each budget, where the route reports them: the cached part, the rest of the prompt, and the answer.
-- When the request fails or is given up, the part that was charged as cached moves to the uncached budget: no count confirmed the estimate.
+- When the request fails, or is given up after a worker was picked, the part charged as cached moves to the uncached budget: no count confirmed it.
+- A request that is shed or given up while it waits for a worker keeps its charge as it was.
 - A long answer can take the output budget into debt, and the next requests are refused until the refill has paid it.
 
 Size the uncached budget for whole prompts: a prompt that no worker holds is charged whole, and so is every prompt with no estimate.
