@@ -31,6 +31,9 @@ use crate::{
 /// The largest weight a backend reference may carry.
 const MAX_WEIGHT: i32 = 1_000_000;
 
+/// `(group, kind, namespace, name)` identity of a resolved backend.
+pub(crate) type BackendIdentity = (String, String, String, String);
+
 /// What route attachment reads and updates.
 pub(crate) struct RouteContext<'a> {
     pub controller_name: &'a str,
@@ -40,6 +43,9 @@ pub(crate) struct RouteContext<'a> {
     pub namespace_labels: &'a BTreeMap<String, BTreeMap<String, String>>,
     /// The Gateways each pool is routed to from, filled in by attachment.
     pub pool_parents: &'a mut BTreeMap<ObjectKey, BTreeSet<ObjectKey>>,
+    /// The Gateways each backend (Service or InferencePool) is routed to from,
+    /// used to compute `BackendTLSPolicy` ancestors.
+    pub backend_gateways: &'a mut BTreeMap<BackendIdentity, BTreeSet<ObjectKey>>,
     pub now: &'a Time,
 }
 
@@ -56,6 +62,8 @@ struct RouteRefs {
     unresolved: Option<RefError>,
     /// The pools the route sends traffic to (same-namespace or ReferenceGrant-permitted).
     pools: BTreeSet<ObjectKey>,
+    /// All backends (Services and InferencePools) the route targets.
+    backends: BTreeSet<BackendIdentity>,
 }
 
 fn resolve_backend(
@@ -64,7 +72,7 @@ fn resolve_backend(
     pools: &BTreeMap<ObjectKey, (PoolPlan, Option<i64>)>,
     grants: &ReferenceGrantIndex,
     filters: Arc<[RouteFilter]>,
-    referenced_pools: &mut BTreeSet<ObjectKey>,
+    out: &mut RouteRefs,
 ) -> Result<BackendTarget, RefError> {
     let group = backend.group.as_deref().unwrap_or(CORE_GROUP);
     let kind = backend.kind.as_deref().unwrap_or("Service");
@@ -100,6 +108,12 @@ fn resolve_backend(
                 format!("Service {} needs a valid port", backend.name),
             ));
         };
+        out.backends.insert((
+            CORE_GROUP.to_owned(),
+            "Service".to_owned(),
+            target_ns.to_owned(),
+            backend.name.clone(),
+        ));
         return Ok(BackendTarget::Service {
             namespace: target_ns.to_owned(),
             name: backend.name.clone(),
@@ -114,7 +128,13 @@ fn resolve_backend(
             format!("InferencePool {key} does not exist"),
         )),
         Some((plan, _)) => {
-            referenced_pools.insert(key.clone());
+            out.pools.insert(key.clone());
+            out.backends.insert((
+                INFERENCE_API_GROUP.to_owned(),
+                "InferencePool".to_owned(),
+                key.namespace.clone(),
+                key.name.clone(),
+            ));
             match plan {
                 PoolPlan::Native(pool) => Ok(BackendTarget::InferencePool {
                     namespace: key.namespace,
@@ -166,7 +186,7 @@ fn compile_route(
                 ctx.pools,
                 ctx.grants,
                 filters,
-                &mut out.pools,
+                &mut out,
             ) {
                 Ok(target) => Some(target),
                 Err(e) => {
@@ -332,6 +352,12 @@ pub(crate) fn attach_route(
                         for pool in &compiled.pools {
                             ctx.pool_parents
                                 .entry(pool.clone())
+                                .or_default()
+                                .insert(gateway_key.clone());
+                        }
+                        for backend in &compiled.backends {
+                            ctx.backend_gateways
+                                .entry(backend.clone())
                                 .or_default()
                                 .insert(gateway_key.clone());
                         }

@@ -27,6 +27,7 @@ kubernetes = [
 
 [dependencies]
 arc-swap = "1.9.1"
+blake3.workspace = true
 futures = { workspace = true, optional = true }
 http.workspace = true
 k8s-openapi = { version = "0.28.0", features = ["v1_33"] }
