@@ -119,7 +119,7 @@ The docs and the metrics call a refusal a *shed*.
 A refusal names its reason and, as a rule, the stage or check that stopped the decision.
 The gateway's answers:
 
-- A request no worker can take answers 503 `no_available_workers`, or the overload refusal's 503.
+- A request no worker can take answers 503 `no_available_workers`, or the overload refusal's 503 `worker_overload_protection_shed`.
 - A full hold answers 429 `policy_hold_full`, as does a band at its own cap under `bands`, and a wait that ran out answers 429 `policy_hold_timeout`.
   Both carry `Retry-After`.
 - A request over a rate limit answers 429 `policy_rate_limit_exceeded`, with `Retry-After`.
