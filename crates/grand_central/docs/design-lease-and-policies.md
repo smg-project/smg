@@ -109,6 +109,7 @@ Behind a new document the stages that document kept of the ones that stood at th
 Every count of sends in force takes the dispatch (section 5.1).
 A file meets events no guard says.
 An end is told once for each side of a pair that is still live.
+A release that names no side is the exception where both sides are live: it is told once, under the word that names none, and ends both.
 A release of a decode side behind its dispatch names the worker that side went to.
 It states the side's claim only where the side claimed that worker: behind a dispatch on another worker a release takes back no claim.
 

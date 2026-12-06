@@ -28,7 +28,7 @@ use crate::{
     engine::{
         decision::{Decision, Pair, Target, Targets},
         framework::{Picker, TieBand},
-        sticky_sessions::{SessionRule, SessionSides, SessionVerdict},
+        sticky_sessions::{Claim, SessionRule, SessionSides, SessionVerdict},
         view::{Candidate, Health, Phase, RequestFacts, Role, Session, WireModes, WorkerId},
         Constraints, PoolFacts, Scratch,
     },
@@ -311,6 +311,76 @@ fn a_stages_call_that_panics_is_held_and_the_next_frame_is_told() {
     assert_eq!(store.live(A), 0);
 }
 
+/// A pair's release that names no side ends its two live sides in one
+/// word, and the session table hears both ahead of any stage, by the rule
+/// a guard's lease is told by. So inside the stage's call of the prefill's
+/// end the decode side's claim is gone already, behind a commit that
+/// refused every target, and a call that panics there leaves none. No call
+/// of that telling behind the one that panicked is made: no stage hears
+/// the decode side's end.
+#[test]
+fn a_pairs_whole_release_takes_back_its_decodes_claim_ahead_of_a_stage_that_panics() {
+    let store = Arc::new(MemoryStore::new());
+    let now = Instant::now();
+    let heard = hearing(&store, 1);
+    let key = Session::from_raw(43);
+    let (prefill, decode, none) = (WorkerId(3), WorkerId(7), WorkerId(0));
+    // The instant the pair's lease is issued under, which dates its claim.
+    let issued = 1_000;
+    let pins = move |store: &MemoryStore| {
+        let read = store.with_snapshot(|world| world.spec().engine().sessions().pins(key));
+        read.unwrap_or_default()
+    };
+    // The pair's first decision claims the decode for its side's key.
+    let claimed = store.with_snapshot(|world| {
+        let table = world.spec().engine().sessions();
+        table.claim(key, [none, none], decode, issued, &IDLES)
+    });
+    assert_eq!(claimed, Claim::Made(decode));
+    let mut record = lease(A, BURSTS, now);
+    record.lease = Lease {
+        side: Side::Prefill,
+        generation: 1,
+        issued_micros: issued,
+        ..record.lease
+    };
+    record.target = prefill;
+    let side = DecodeSide {
+        target: decode,
+        picked: PickRecord::default(),
+        session: key,
+        session_verdict: SessionVerdict::Claimed(decode),
+        state: LeaseState::ISSUED,
+        tokens: 0,
+        target_index: 0,
+        untold: false,
+    };
+    MemoryStore::issue_pair(&store, record, side).expect("the key is free");
+    assert_eq!(pins(&store), [decode, none], "the claim is the key's pin");
+
+    // The stage reads the key's pins inside its call of the prefill's end,
+    // ahead of its panic.
+    let inside = Arc::new(Mutex::new(None));
+    let (reads, kept) = (Arc::clone(&store), Arc::clone(&inside));
+    AT_RELEASE.set(Some(Box::new(move || {
+        *kept.lock() = Some(pins(&reads));
+    })));
+    let frame = proto::Released {
+        reason: Reason::CommitFailed.into(),
+        ..a_released(BURSTS)
+    };
+    released(&store, &open(&store, A), &frame).expect("the frame reads");
+    assert_eq!(store.lifecycle_faults(), 1, "the stage's call panicked");
+    assert_eq!(*heard.lock(), [("released prefill", BURSTS, none)]);
+    let inside = inside.lock().take();
+    assert_eq!(
+        inside,
+        Some([none, none]),
+        "the table heard both ahead of the stage"
+    );
+    assert_eq!(pins(&store), [none, none], "the claim went with the commit");
+}
+
 #[test]
 fn a_lease_is_told_dispatched_once_and_nothing_once_it_left_the_file() {
     let store = MemoryStore::new();
@@ -410,7 +480,7 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
     released(&store, &open(&store, A), &a_released(1)).expect("the frame reads");
     assert_eq!(heard.lock()[3..], [("released decode", 1, WorkerId(0))]);
     assert_eq!(MemoryStore::get(&store, A, LeaseId(1)), None);
-    // A pair given up whole is told once a side.
+    // The stages hear a pair given up whole once a side.
     MemoryStore::issue_pair(&store, pair(2), side).expect("the key is free");
     released(&store, &open(&store, A), &a_released(2)).expect("the frame reads");
     let whole = ["released prefill", "released decode"].map(|call| (call, 2, WorkerId(0)));
