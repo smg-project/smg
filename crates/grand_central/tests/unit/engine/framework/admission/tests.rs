@@ -17,8 +17,8 @@ use smg_worker::{
 };
 
 use super::{
-    AdmissionCount, AdmissionResult, Admitted, Hold, Judged, LoadLimitRule, LoadLimits, Part, Sums,
-    TicketEnd, BETWEEN, DECODES, ENDS, FIRST,
+    AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged, LoadLimitRule,
+    LoadLimits, Part, Sums, TicketEnd, BETWEEN, DECODES, ENDS, FIRST,
 };
 use crate::{
     engine::{
@@ -49,6 +49,7 @@ const LOG_ONLY: Hold = Hold {
     queue_timeout_ms: 0,
     queue_size: 0,
     retry_after_s: (0, 0),
+    entries: BandEntries::NONE,
 };
 
 /// A load limit of the plan's one pool over `terms`, each worker holding

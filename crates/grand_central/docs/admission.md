@@ -27,7 +27,7 @@ Decision 6 of that design lets a gateway decide by itself when its controller is
 [A request's size](#a-requests-size) proposes a term by which a load limit sizes a request at the tokens its worker must compute.
 [One fact, three readers](#one-fact-three-readers) makes that estimate a fact of the request, which a match can read.
 [Two labelled pools](#two-labelled-pools) notes what a spec states of two pools today, and [A word for lines](#a-word-for-lines) says why a spec writes `load_limits` and `rate_limits`.
-A build has both words, the fact, its match and a `single` load limit's term, as far as [Build order](#build-order) says.
+Built: both words, the fact, its match, a `single` load limit's term and a band's own queue, as far as [Build order](#build-order) says.
 No build has the rest, and this page removes, renames and changes no flag.
 
 ## What the step does
@@ -601,14 +601,15 @@ An admission's fields:
 | `load_limits[].capacity` | One worker's capacity: a number, or `signal.<name>`. | Above zero. | Required |
 | `load_limits[].headroom` | The share of the capacity kept free. | 0 to under 1. | 0 |
 | `load_limits[].reopen` | The share of the ceiling at which a crossed load limit clears. | Above 0, at most 1. | 0.9 |
-| `queue_timeout_ms` | The longest a ticket waits, from its issue. | 1 to 3599999. | Required with a load limit |
+| `queue_timeout_ms` | The longest a ticket waits, from its issue, where its band's entry states no other. | 1 to 3599999. | Required with a load limit |
 | `queue_size` | The most tickets the admission holds in one host. | 1 to 65535. | Required with a load limit |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required with a load limit |
+| `bands` | Entries, each a range of bands with a cap and a longest wait of its own. [A scheduler by band](#a-scheduler-by-band) lists an entry's words. | At most 4. | None |
 | `share` | The part of a load limit's room one host may use, where several hosts decide alone. Under `count-only` a value below 1 keeps a pass booked until its send. | Above 0, at most 1. | 1 |
 | `rate_limits` | The limits, each a budget for a minute. [The rate limit](rate-limit.md#the-spec) lists a limit's words. | At most 4. | None |
 
 **An admission states `load_limits`, `rate_limits` or both.**
-With no load limit it holds no request, and the hold's words stay out: `mode` and `priority` at their defaults, the last three unwritten.
+With no load limit it holds no request, and the hold's words stay out: `mode` and `priority` at their defaults, `queue_timeout_ms`, `queue_size` and `retry_after_s` unwritten, and `bands` with no entry.
 A limit of an admission that is on counts under `count-only` and refuses under `enforce`, and [the rate limit](rate-limit.md) says where.
 
 **A binding's `admission` takes a name of that section.**
@@ -625,7 +626,7 @@ It also refuses these:
 | `admissions.NAME.mode` | `enforce` under a host whose catalog does not say that it holds requests. |
 | `admissions.NAME.enabled` | `true` with a load limit, under a host that states no band: every request there is in band 0. |
 | `admissions.NAME.load_limits` | Load limits of which none names a `sent.` term. |
-| `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `mode`, `priority` | A hold's word with no load limit: the first three where written, the last two where not at their default. |
+| `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `bands`, `mode`, `priority` | A hold's word with no load limit: the first three where written, `bands` where it lists an entry, the last two where not at their default. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME.rate_limits` | A fifth limit, and a limit of an admission that is on in a build that counts none: one without the `in-process` feature. |
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
@@ -785,11 +786,12 @@ This section is a host's own process.
   A host that drops its wait gives the ticket up at once.
 
 - **Longest wait.**
-  A ticket past `queue_timeout_ms` ends.
+  A ticket past its band's longest wait ends: its entry's `queue_timeout_ms`, or the admission's where no entry states one.
   Its host refuses the request, with a retry hint drawn from `retry_after_s` by the request's seed.
 
 - **Cap.**
   At `queue_size` tickets a new request that would take a ticket is shed at once, a high band's too: `FlowLimit`, under the name `admission`.
+  So is a request of a band at its entry's `queue_size`.
   No held ticket is put out for it, and no shed reason is new.
 
 - **Workers that leave.**
@@ -831,7 +833,7 @@ It stays with the admission of its name, as a profile keeps its stages by its na
 | What the later spec does | What a waiting ticket does |
 |---|---|
 | It keeps the name, which still holds the ticket's band under `enforce`. Its load limits may change. | It keeps its place. The later load limits decide its turn. |
-| It changes `queue_timeout_ms`, `queue_size` or `retry_after_s`. | It keeps the wait it was told, and the cap puts no ticket out. A refusal draws from the later range. |
+| It changes `queue_timeout_ms`, `queue_size`, `retry_after_s` or `bands`. | It keeps the wait it was told, and no cap puts a ticket out. A refusal draws from the later range. The later entries count it by its band. |
 | It holds the band no more: by a changed range, `count-only` or `enabled: false`. | Its turn comes at once. So a push that ends a hold releases what it held. |
 | The name leaves, or no binding names it for the ticket's model. | Its turn comes at once. The later spec decides the request and does not hold it again. |
 
@@ -882,7 +884,10 @@ A shed reason of the hold's own would need no kept name, but `ShedReason` is clo
 
 ## A scheduler by band
 
-**Proposed: an admission keeps the words of the gateway's priority scheduler, by band.**
+**An admission keeps the words of the gateway's priority scheduler, by band.**
+Built: the list `bands`, and an entry's `priority`, `queue_size` and `queue_timeout_ms`, as far as [Build order](#build-order) says.
+Proposed and not built: `reserved_share`, `starvation_threshold_ms` and the section `tenants`.
+
 That scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
 An admission states the same in a list `bands`, of at most four entries.
 An entry's words are a hold's words, so each needs a load limit.
@@ -1219,7 +1224,7 @@ For those bands that changes the design's decision 6, which lets a gateway decid
   So such a request gets its own ticket, and never a turn.
 
 - The gateway holds that request, and its own ticket keeps the first ask where that ask is out still.
-  That frame states the admission's longest wait, so its answer is taken for as long as the ticket waits.
+  That frame states its band's longest wait, so its answer is taken for as long as the ticket waits.
 
 - The request's next ask then comes at once and sends no frame: it waits for the first frame's answer.
   A second frame would be charged again by the controller's limits.
@@ -1233,9 +1238,12 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - A gateway knows a held band by its own spec: the admission that every binding of the request's model names, under `enforce`.
   Where only some of them name it, the gateway's own engine decides the request, as it decides a retry.
 
-- The gateway's own ticket waits the admission's longest wait at most.
+- The gateway's own ticket waits its band's longest wait at most.
   `queue_size` bounds such tickets by a count of their own, beside the tickets that the gateway's engine issues.
   A request over it is shed under `admission`, and one behind the gateway's close reads the close's shed.
+
+- An entry's `queue_size` bounds the gateway's own tickets of its bands as well, by a count of their own.
+  A request over it is shed under `admission` too.
 
 - A request that waits on the gateway's own ticket is one of the requests the gateway holds, under its bound on requests in flight.
   The one too many is refused as at a full hold, with the hint of one second, and its own ticket ends there.
@@ -1474,6 +1482,9 @@ A spec lists at most 16, so no label is folded.
 - `model` names one pool where an admission holds many models.
   The two load limit gauges are the first series on the crate's metrics page with a model label, by decision 17.
 
+- A gateway under a controller hears no load report, so a load limit of its own engine that reads one counts no worker.
+  Its two load limit gauges then read no worker and a ratio of 1, and its log warns once: read the load limits on the controller's page.
+
 - A gateway under a controller counts a request that waits on a ticket of its own, as its engine counts its own tickets.
   The request reads `held` where that ticket is issued, and `full` or `closed` where it is shed there.
 
@@ -1646,6 +1657,16 @@ Log lines come at an edge, and none at a request:
   A spec with `tenants` pays one lookup a request.
   Each word lands with its bench cells.
 
+- **A band's own queue, as built.**
+  A request under an entry pays 76.4 instructions more at its ticket's issue than one under none, and 152.7 across its turn.
+  It walks its entry's waiting tickets, `queue_size` of them at most, once the admission holds that many.
+  No cell counts that walk.
+
+- **A spec with no `bands` pays the entries' test at a ticket's issue**: 11 instructions more by the crate's own functions at 64 workers, and 18 across a turn.
+  Those cells read 3.1 more and 13.8 fewer: the C library's compare counts by its operands' addresses.
+
+- **A request that takes no ticket pays nothing for the entries**: an open gate reads fewer by both readings, and main's six cells read level.
+
 - **A request's size, as built on a `single` load limit.**
   A held band's request takes its binding's naming of holders ahead of the load limits, on a load limit that reads the new term.
   [One fact, three readers](#one-fact-three-readers) counts that cost.
@@ -1759,6 +1780,7 @@ The cells to count, head against parent:
 - `pair_least_load` with an admission on: a band that is not held, and a held band with the gate open.
 
 - A ticket's issue and its turn: the `in_process` cells under `--admission enforced-issue` and `enforced-turn`, at `--entry place`.
+  `--bands 1` lists an entry of `bands` for the requests' band there.
   `asked_answered` for a held band under a controller is still to come.
 
 - Piece 5 of the build order changes the gateway's routes.
@@ -1977,7 +1999,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
 
 Each piece lands alone.
 The crate comes first, count-only before enforce, and the wire late.
-Pieces 8 to 13 are proposed with their sections, pieces 11 and 12 are built in part, and piece 14 is built.
+Pieces 8 to 13 are proposed with their sections, pieces 8, 11 and 12 are built in part, and piece 14 is built.
 
 1. **The section's shape.**
    On main: pull request #9834.
@@ -2020,6 +2042,9 @@ Pieces 8 to 13 are proposed with their sections, pieces 11 and 12 are built in p
 8. **The scheduler's words.**
    In the crate, behind enforce: `bands` with a band's queue, its reserve and its ageing, then the section `tenants`.
    Each lands with its checks, the schema and its bench cells.
+
+   Built so far: `bands`, with a band's own `queue_size` and `queue_timeout_ms`, in the engine that a host runs in its own process and that a controller runs.
+   No case asks a controller over the wire with an entry yet, and none of the gateway's own reads one.
 
 9. **`first-fit`**, behind the ageing of piece 8.
 

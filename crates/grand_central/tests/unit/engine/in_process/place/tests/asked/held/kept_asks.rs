@@ -10,7 +10,7 @@ const IDS: [&str; 9] = [
 ];
 
 /// The budget the frame of an ask states.
-fn budget_of(sent: &proto::DecideRequest) -> Duration {
+pub(super) fn budget_of(sent: &proto::DecideRequest) -> Duration {
     let facts = sent.facts.as_ref().expect("the request's facts");
     Duration::from_micros(facts.budget_micros.into())
 }

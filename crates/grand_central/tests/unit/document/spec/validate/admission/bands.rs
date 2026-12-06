@@ -1,0 +1,205 @@
+//! The cases of an admission's `bands`: what an entry may state, each of
+//! its words at an edge of its range, and the refusals of a list that
+//! names a band twice, reaches outside the admission's own bands, or
+//! stands in an admission with no load limit.
+
+use serde_json::json;
+
+use super::*;
+
+/// An admission that holds every band up to 100, with the entries
+/// `entries` under its `bands`.
+fn banded(entries: Value) -> PolicySpec {
+    holding(admission(
+        json!({ "priority": { "max": 100 }, "bands": entries }),
+    ))
+}
+
+/// An entry states its bands and, where it has its own, a cap and a
+/// longest wait. The document writes each entry back as it was written.
+#[test]
+fn an_admission_lists_entries_with_their_own_cap_and_longest_wait() {
+    let entries = json!([
+        { "priority": { "min": 100, "max": 100 }, "queue_size": 2, "queue_timeout_ms": 250 },
+        { "priority": { "min": 0, "max": 0 }, "queue_size": 8 },
+        { "priority": { "max": -1 }, "queue_timeout_ms": 3_599_999 }
+    ]);
+    let document = banded(entries.clone());
+    assert!(document.validate().is_ok());
+    let held = &document.admissions["held"];
+    assert_eq!(held.bands.len(), 3);
+    assert_eq!(held.bands[0].queue_size, Some(2));
+    assert_eq!(held.bands[0].queue_timeout_ms, Some(250));
+    assert_eq!(held.bands[1].queue_timeout_ms, None);
+    assert_eq!(held.bands[2].queue_size, None);
+    assert_eq!(serde_json::to_value(held).expect("JSON")["bands"], entries);
+}
+
+/// An entry that states its bands alone is taken: its bands read the
+/// admission's own two words. So is a list of four entries, and an
+/// admission that lists none writes no `bands` back.
+#[test]
+fn an_entry_of_its_bands_alone_and_a_list_of_four_are_taken() {
+    let alone = banded(json!([{ "priority": { "min": 1, "max": 9 } }]));
+    assert!(alone.validate().is_ok());
+    let four = banded(json!([
+        { "priority": { "min": 100, "max": 100 } },
+        { "priority": { "min": 1, "max": 99 } },
+        { "priority": { "min": 0, "max": 0 } },
+        { "priority": { "max": -1 } }
+    ]));
+    assert!(four.validate().is_ok());
+    let none = holding(least());
+    assert!(none.admissions["held"].bands.is_empty());
+    let written = serde_json::to_value(&none.admissions["held"]).expect("JSON");
+    assert!(written.get("bands").is_none());
+}
+
+/// A fifth entry is refused at the list.
+#[test]
+fn a_fifth_entry_is_refused() {
+    let entry = |band: i32| json!({ "priority": { "min": band, "max": band } });
+    let five: Vec<Value> = (0..5).map(entry).collect();
+    let refused = refused_field(&banded(json!(five)));
+    assert_eq!(refused, bad("admissions.held.bands", "5 entries"));
+}
+
+/// An entry's bands stand inside the admission's own: an end outside
+/// them is refused, and so is an end left open where the admission's is
+/// written.
+#[test]
+fn an_entry_that_reaches_outside_the_admissions_bands_is_refused() {
+    let above = banded(json!([{ "priority": { "min": 100, "max": 101 } }]));
+    let path = "admissions.held.bands[0].priority";
+    assert_eq!(refused_field(&above), bad(path, "{ min: 100, max: 101 }"));
+    let open = banded(json!([{ "priority": { "min": 0 } }]));
+    assert_eq!(refused_field(&open), bad(path, "{ min: 0 }"));
+    let under = holding(admission(json!({
+        "priority": { "min": -100, "max": -1 },
+        "bands": [{ "priority": { "max": -50 } }]
+    })));
+    assert_eq!(refused_field(&under), bad(path, "{ max: -50 }"));
+    // The admission's own two ends are an entry's ends too.
+    let whole = holding(admission(json!({
+        "priority": { "min": -100, "max": -1 },
+        "bands": [{ "priority": { "min": -100, "max": -1 } }]
+    })));
+    assert!(whole.validate().is_ok());
+}
+
+/// No band stands in two entries: the later entry is refused, where the
+/// two share one band or many.
+#[test]
+fn a_band_that_two_entries_name_is_refused_at_the_later_entry() {
+    let one = banded(json!([
+        { "priority": { "min": 0, "max": 10 } },
+        { "priority": { "min": 10, "max": 20 } }
+    ]));
+    let path = "admissions.held.bands[1].priority";
+    assert_eq!(refused_field(&one), bad(path, "{ min: 10, max: 20 }"));
+    let inside = banded(json!([
+        { "priority": { "max": 50 } },
+        { "priority": { "min": 100, "max": 100 } },
+        { "priority": { "min": -5, "max": -5 } }
+    ]));
+    let path = "admissions.held.bands[2].priority";
+    assert_eq!(refused_field(&inside), bad(path, "{ min: -5, max: -5 }"));
+    let apart = banded(json!([
+        { "priority": { "min": 0, "max": 9 } },
+        { "priority": { "min": 10, "max": 20 } }
+    ]));
+    assert!(apart.validate().is_ok());
+}
+
+/// An entry's range is written as a match's is: one bound or both, the
+/// least at or under the most.
+#[test]
+fn an_entrys_range_is_held_to_a_ranges_shape() {
+    let empty = banded(json!([{ "priority": {} }]));
+    assert_eq!(
+        refused_field(&empty),
+        bad("admissions.held.bands[0].priority", "{}")
+    );
+    let turned = banded(json!([{ "priority": { "min": 5, "max": 4 } }]));
+    assert_eq!(
+        refused_field(&turned),
+        bad("admissions.held.bands[0].priority.min", "5")
+    );
+    let unnamed = json!({ "held": admission(json!({ "bands": [{ "queue_size": 1 }] })) });
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
+        "admissions": unnamed
+    });
+    let refused = serde_json::from_value::<PolicySpec>(written).expect_err("no `priority`");
+    assert!(
+        refused.to_string().contains("missing field `priority`"),
+        "{refused}"
+    );
+}
+
+/// An entry's cap runs from 1 to the admission's own, and its longest
+/// wait from 1 to 3599999.
+#[test]
+fn an_entrys_two_words_are_held_to_their_ranges() {
+    let entry = |words: Value| {
+        let mut entry = json!({ "priority": { "min": 0, "max": 0 } });
+        for (word, value) in words.as_object().expect("an object of words") {
+            entry[word] = value.clone();
+        }
+        banded(json!([entry]))
+    };
+    // The least admission's cap is 8.
+    assert!(entry(json!({ "queue_size": 1 })).validate().is_ok());
+    assert!(entry(json!({ "queue_size": 8 })).validate().is_ok());
+    let path = "admissions.held.bands[0].queue_size";
+    assert_eq!(
+        refused_field(&entry(json!({ "queue_size": 0 }))),
+        bad(path, "0")
+    );
+    assert_eq!(
+        refused_field(&entry(json!({ "queue_size": 9 }))),
+        bad(path, "9")
+    );
+    assert!(entry(json!({ "queue_timeout_ms": 1 })).validate().is_ok());
+    assert!(entry(json!({ "queue_timeout_ms": 3_599_999 }))
+        .validate()
+        .is_ok());
+    let path = "admissions.held.bands[0].queue_timeout_ms";
+    assert_eq!(
+        refused_field(&entry(json!({ "queue_timeout_ms": 0 }))),
+        bad(path, "0")
+    );
+    let over = entry(json!({ "queue_timeout_ms": 3_600_000 }));
+    assert_eq!(refused_field(&over), bad(path, "3600000"));
+    // An entry's longest wait may pass the admission's own, which is 1000.
+    assert!(entry(json!({ "queue_timeout_ms": 60_000 }))
+        .validate()
+        .is_ok());
+}
+
+/// An entry's words are the hold's: an admission with no load limit that lists
+/// one is refused at the list.
+#[test]
+fn an_admission_with_no_load_limit_that_lists_an_entry_is_refused() {
+    let limited = json!({
+        "rate_limits": [{ "by": "admission", "requests_per_minute": 60 }],
+        "bands": [{ "priority": { "max": -1 } }]
+    });
+    let refused = refused_field(&holding(limited));
+    assert_eq!(refused, bad("admissions.held.bands", "1 entry"));
+}
+
+/// An entry takes no word but its three.
+#[test]
+fn an_entry_takes_no_unknown_word() {
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
+        "admissions": { "held": admission(json!({
+            "bands": [{ "priority": { "max": -1 }, "reserved_share": 0.25 }]
+        })) }
+    });
+    let refused = serde_json::from_value::<PolicySpec>(written).expect_err("an unknown word");
+    assert!(refused.to_string().contains("reserved_share"), "{refused}");
+}

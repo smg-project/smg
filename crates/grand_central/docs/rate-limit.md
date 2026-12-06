@@ -143,7 +143,7 @@ A limit is one entry of an admission's `rate_limits` list.
   A request needs room in each amount that its limit states.
 
 - **An admission states `load_limits`, `rate_limits` or both**, and `enabled` switches both.
-  Its `mode`, `priority`, `queue_timeout_ms`, `queue_size` and `retry_after_s` are its hold's words: they switch no rate limit, and the table below refuses each with no load limit.
+  Its `mode`, `priority`, `queue_timeout_ms`, `queue_size`, `retry_after_s` and `bands` are its hold's words: they switch no rate limit, and the table below refuses each with no load limit.
 
 - **With no load limit, a hold's rules fall away.**
   The hold's words stay unset or at their defaults, and two refusals do not stand: a host that states no band, and no load limit of a `sent.` term.
@@ -169,7 +169,7 @@ The validator refuses these, each by its path:
 | `admissions.NAME.rate_limits[N]`, at its first kind's word | A kind's budget in an admission that is on, under a controller: it trues no request up yet, so it would correct no kind. |
 | `admissions.NAME.rate_limits[N]`, at its first kind's word | A kind's budget in an admission that is on and that an `epd` binding names: a request with an item to encode is not trued up yet. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
-| `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `mode`, `priority` | A hold's word with no load limit: the first three where written, the last two where not at their default. |
+| `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `bands`, `mode`, `priority` | A hold's word with no load limit: the first three where written, `bands` where it lists an entry, the last two where not at their default. |
 
 An SMG gateway, a host that links the library and the standalone service run the part of a spec below.
 Every number in it is an example.

@@ -156,6 +156,7 @@ The `least-cost` weight is at most 1e15.
 | `queue_timeout_ms` | integer | 1 to 3599999 | Unset; required with a load limit | The longest a held request waits. |
 | `queue_size` | integer | 1 to 65535 | Unset; required with a load limit | The most requests the admission holds at one time: in one gateway, or at a controller for all its gateways. |
 | `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Unset; required with a load limit | The range a refusal's retry hint is drawn from, in seconds. |
+| `bands` | list of entries | At most 4; only with a load limit | `[]` | What a range of the held bands states of its own tickets. |
 | `share` | number | Above 0, at most 1 | `1` | The part of a load limit's room and a rate limit's budget one host may use. |
 | `rate_limits` | list of limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
@@ -171,6 +172,16 @@ The `least-cost` weight is at most 1e15.
 
 One value name of `used` is a load limit's own: `sent.uncached_tokens`, on the `single` side in a host's own process.
 Every other load limit refuses it.
+
+### `admissions.<name>.bands[]`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `priority` | map of `min` and `max` | Inside the admission's `priority`; no band in two entries | Required | The entry's bands. |
+| `queue_size` | integer | 1 to the admission's `queue_size` | The admission's | The most tickets of the entry's bands at one time, beside the admission's own cap over every band. |
+| `queue_timeout_ms` | integer | 1 to 3599999 | The admission's | The longest a held request of the entry's bands waits. |
+
+A band that no entry names reads the admission's own `queue_size` and `queue_timeout_ms`.
 
 ### `admissions.<name>.rate_limits[]`
 

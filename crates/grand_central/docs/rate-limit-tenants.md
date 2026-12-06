@@ -84,7 +84,7 @@ An SMG gateway runs this spec: start it with `--grand-central on --policy-spec F
 A limit sets one amount at least, of the five, and a request needs room in each.
 [A budget for one kind of token](#a-budget-for-one-kind-of-token) covers the last three.
 
-The admission's `mode`, `priority`, `queue_timeout_ms`, `queue_size` and `retry_after_s` are settings of its hold, and switch no limit.
+The admission's `mode`, `priority`, `queue_timeout_ms`, `queue_size`, `retry_after_s` and `bands` are settings of its hold, and switch no limit.
 To give one tenant a budget of its own, write a binding with `match.tenant` that names another admission.
 Put it ahead of the binding with `model: "*"`: the first binding that matches a request decides it.
 That tenant is then counted in the other admission alone: it leaves this one's limits, the limit `by: admission` too.
@@ -239,7 +239,7 @@ When `would-refuse` counts the requests you mean to refuse, write `mode: enforce
 | `admissions.NAME.rate_limits[N].output_tokens_per_minute`, or the field of another kind | A budget for one kind of token in an admission that is on, where a controller runs the spec or an `epd` binding names the admission. |
 | `admissions.NAME` | An admission that is on, with no load limit and no rate limit. |
 | `admissions.NAME.mode`, `admissions.NAME.priority` | A hold setting that is not at its default, in an admission with no load limit. |
-| `admissions.NAME.queue_timeout_ms`, `admissions.NAME.queue_size`, `admissions.NAME.retry_after_s` | A hold setting that is written, in an admission with no load limit. |
+| `admissions.NAME.queue_timeout_ms`, `admissions.NAME.queue_size`, `admissions.NAME.retry_after_s`, `admissions.NAME.bands` | A hold setting that is written, in an admission with no load limit. |
 
 ## What can go wrong
 

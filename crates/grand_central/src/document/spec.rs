@@ -1589,6 +1589,9 @@ const MAX_ADMISSION_WAIT_MS: u32 = 3_599_999;
 /// The most limits an admission lists.
 const MAX_ADMISSION_LIMITS: usize = 4;
 
+/// The most entries an admission's `bands` lists.
+const MAX_ADMISSION_BANDS: usize = 4;
+
 /// How an admission treats a request of a band it may hold, and how one of
 /// its limits treats a request over its budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1770,6 +1773,30 @@ impl AdmissionRateLimit {
     }
 }
 
+/// One entry of an admission's `bands`: what the admission says of the
+/// tickets of a range of its bands. Its words are the hold's, so only an
+/// admission with a load limit lists an entry. A band that no entry names reads
+/// the admission's own words.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AdmissionBand {
+    /// The entry's bands: `min` and `max`, both inclusive, inside the
+    /// admission's `priority`. Write one bound or both. No band stands in
+    /// two entries.
+    pub priority: Bounds<i32>,
+    /// The most tickets of the entry's bands in one host: from 1 to the
+    /// admission's `queue_size`. Left out, it is the admission's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1))]
+    pub queue_size: Option<u16>,
+    /// The longest a ticket of the entry's bands waits, from its issue, in
+    /// milliseconds: from 1 to 3599999. Left out, it is the admission's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
+    pub queue_timeout_ms: Option<u32>,
+}
+
 /// An admission of a document's `admissions`, which its bindings name: a
 /// hold, a list of rate limits, or both. With a load limit it is a hold: it
 /// keeps one cap in a host, and one order and its load limits' sums for
@@ -1818,6 +1845,14 @@ pub struct Admission {
     /// with no load limit that writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<Bounds<u16>>,
+    /// What the admission says of the tickets of a range of its bands, by
+    /// entry: at most 4. A band that no entry names reads the admission's
+    /// own `queue_size` and `queue_timeout_ms`, and the admission's
+    /// `queue_size` bounds the tickets of every band together. A word of
+    /// the hold: an admission with no load limit lists no entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("maxItems" = MAX_ADMISSION_BANDS))]
+    pub bands: Vec<AdmissionBand>,
     /// The part of a load limit's room and of a rate limit's budget one
     /// host may use, where several hosts decide alone: above 0, at most 1
     /// (default 1).

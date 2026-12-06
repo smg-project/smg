@@ -823,7 +823,7 @@ message DecideRequest {
   // arrival. A controller reads the field on such a session. A host
   // states it on an ask whose attempt is 0: a later attempt is not asked
   // of the admission. The wait's bound is the host's own: a ticket taken
-  // again waits the admission's longest wait from its own issue. The
+  // again waits its band's longest wait from its own issue. The
   // library's placing call states it for a request it asks again.
   optional fixed64 ticket = 11;
   // The size of the request's body in tokens, every prompt of it, as its

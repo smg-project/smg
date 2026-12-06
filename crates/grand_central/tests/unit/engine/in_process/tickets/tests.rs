@@ -20,6 +20,7 @@ use crate::{
     tracking::lease::{LeaseId, ReleaseReason},
 };
 
+mod bands;
 mod estimate;
 mod turned;
 
@@ -66,6 +67,9 @@ struct Pool {
     waits: Cell<bool>,
     floor: i32,
     terms: Terms,
+    /// What the entries of the admission's `bands` say: none, but in the
+    /// cases of a band's own words.
+    entries: BandEntries,
     number: u64,
     ended: RefCell<Vec<(i32, TicketEnd, Duration)>>,
 }
@@ -80,6 +84,7 @@ impl Pool {
             waits: Cell::new(false),
             floor: i32::MIN,
             terms: TERMS,
+            entries: BandEntries::NONE,
             number: ROOMS.fetch_add(1, Ordering::Relaxed) + 1,
             ended: RefCell::default(),
         }
@@ -121,6 +126,10 @@ impl Room for Pool {
 
     fn terms(&self) -> Terms {
         self.terms
+    }
+
+    fn entries(&self) -> &BandEntries {
+        &self.entries
     }
 
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {

@@ -4897,8 +4897,8 @@ impl InProcess {
     ///
     /// A ticket the host took for a request its controller gave no
     /// answer (`Asked::place`) waits here as well. No controller tells
-    /// its turn: its wait ends for an ask to make again, at the
-    /// admission's longest wait, or at the close.
+    /// its turn: its wait ends for an ask to make again, at its band's
+    /// longest wait, or at the close.
     pub fn turn(&'static self, ticket: Ticket) -> impl Future<Output = Turn> {
         self.turn_of(ticket.id)
     }

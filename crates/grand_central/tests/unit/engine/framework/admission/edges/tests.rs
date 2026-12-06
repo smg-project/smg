@@ -11,7 +11,7 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    super::{Admitted, Hold, LoadLimitRule, LoadLimits, Part, FIRST},
+    super::{Admitted, BandEntries, Hold, LoadLimitRule, LoadLimits, Part, FIRST},
     Edge, Said,
 };
 use crate::{
@@ -28,6 +28,7 @@ const LOG_ONLY: Hold = Hold {
     queue_timeout_ms: 0,
     queue_size: 0,
     retry_after_s: (0, 0),
+    entries: BandEntries::NONE,
 };
 
 /// One admission, `batch`, with its one load limit for one model. The load

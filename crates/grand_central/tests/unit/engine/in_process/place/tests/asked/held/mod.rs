@@ -12,7 +12,8 @@
 //! counts of that ticket. They cover the first ask that ticket keeps,
 //! and each way that ask ends. They cover the tickets a link remembers
 //! as let go, which no ticket of the host's own enters, and the word a
-//! host reads ahead of that ticket.
+//! host reads ahead of that ticket. They cover the wait and the cap that
+//! an entry of the admission's `bands` states for that ticket's band.
 
 use serde_json::json;
 
@@ -30,6 +31,7 @@ use crate::{
 
 mod asked_again;
 mod kept_asks;
+mod own_bands;
 mod own_counts;
 mod own_ticket;
 mod pauses;
