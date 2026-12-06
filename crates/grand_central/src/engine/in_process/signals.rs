@@ -259,7 +259,7 @@ pub(super) fn decide<'a, 'k>(
                     // word: the controller keeps the word of the charge
                     // under the lease that it files.
                     if own.document.settles {
-                        return decide_settling(
+                        return settling(
                             own, request, members, maker, late, asker, loads, now, said,
                         );
                     }
@@ -298,9 +298,7 @@ pub(super) fn decide<'a, 'k>(
                 // first ask.
                 let asker: Option<&hold::Asker> = asker.into();
                 if asker.is_none() {
-                    return decide_settling(
-                        own, request, members, maker, late, None, loads, now, said,
-                    );
+                    return settling(own, request, members, maker, late, None, loads, now, said);
                 }
             }
         }
@@ -311,6 +309,41 @@ pub(super) fn decide<'a, 'k>(
     lend(
         own, request, members, maker, late, loads, now, said, Unstepped,
     )
+}
+
+/// The road of a request under a document that states a limit of tokens:
+/// [`decide_estimating`] for a host's own request where one of the
+/// document's limits states the budget of an input kind
+/// ([`InForce::limits_estimate`](super::document::InForce::limits_estimate)),
+/// and [`decide_settling`] otherwise. `asker` is what a controller says of
+/// an ask that it decides: such an ask takes [`decide_settling`] under any
+/// document, charged as there.
+///
+/// In line at [`decide`]'s two asks. A document whose limits state no
+/// input kind pays that one test, and a host's own request under one that
+/// states a kind runs no frame of the other road.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision of a request with no cells takes, its host's word of the hold, and the word it leaves beside itself"
+)]
+fn settling<'a>(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'a>,
+    members: &'a PoolMembers,
+    maker: &dyn Maker,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&hold::Asker>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Beside>,
+) -> Decision {
+    if own.document.limits_estimate && asker.is_none() {
+        // A limit states the budget of an input kind: a host's own request
+        // may owe its charge inside its decision.
+        return decide_estimating(own, request, members, maker, late, loads, now, said);
+    }
+    decide_settling(own, request, members, maker, late, asker, loads, now, said)
 }
 
 /// [`decide`] under a document that states a limit of tokens, for each ask
@@ -378,6 +411,35 @@ fn decide_settling<'a>(
         Ok(word) => word,
         Err(refused) => return refused,
     };
+    behind_charge(
+        own, request, members, maker, late, asker, loads, now, said, word,
+    )
+}
+
+/// [`decide_settling`] behind the limits' step: the judge and the hold at
+/// the call's first ask, the labels' road, and the word of the charge kept
+/// behind the request's pick, where it names a limit of tokens. `asker` is
+/// what a controller says of the ask, as [`decide_settling`] takes it: the
+/// word of such a request's charge waits with the deciding thread
+/// ([`left`]). In line at its two callers, each of which charged the
+/// request by a step of its own.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision of a request with no cells takes, its host's word of the hold, the word it leaves beside itself and the word of its charge"
+)]
+fn behind_charge<'a>(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'a>,
+    members: &'a PoolMembers,
+    maker: &dyn Maker,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&hold::Asker>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Beside>,
+    word: Charged,
+) -> Decision {
     let charged = word.any();
     // A controller's request keeps no word under its seed: the word waits
     // with this thread for the filing, and the hold is handed none of it.
@@ -432,6 +494,48 @@ fn left(
     if asker.is_some() {
         hold::charged_unfiled(decision, word);
     }
+}
+
+/// [`decide_settling`] under a document one of whose limits states the
+/// budget of an input kind
+/// ([`InForce::limits_estimate`](super::document::InForce::limits_estimate)).
+/// The limits' step first looks ([`admitted::charge_looking`]). A request
+/// that owes its charge inside its decision takes the road that charges it
+/// there, by the estimate of its cached part, with the hold's step behind
+/// the charge ([`hold::single_estimated`]). Every other request was
+/// charged by that step as under any document that states a limit of
+/// tokens, and is decided as there.
+///
+/// A function of its own, out of line: a document whose limits state no
+/// input kind pays one test for it, and runs none of it.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision of a request with no cells takes, and the word it leaves beside itself"
+)]
+fn decide_estimating<'a>(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'a>,
+    members: &'a PoolMembers,
+    maker: &dyn Maker,
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Beside>,
+) -> Decision {
+    let stated = super::made::body_tokens(late);
+    let word = match admitted::charge_looking(own, &request.facts, stated, FIRST, late, now) {
+        Ok(admitted::Looked::Kept(word)) => word,
+        Ok(admitted::Looked::Owed(owed)) => {
+            return hold::single_estimated(
+                own, &owed, request, members, maker, late, loads, now, said,
+            );
+        }
+        Err(refused) => return refused,
+    };
+    behind_charge(
+        own, request, members, maker, late, None, loads, now, said, word,
+    )
 }
 
 /// One made single request's decision where its profile reads a named

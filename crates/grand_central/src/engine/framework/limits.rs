@@ -53,12 +53,20 @@
 //! a limit keeps five numbers a counter, the order of [`AMOUNTS`], and a
 //! limit that states no kind keeps the two it kept ([`Slot`]). Each runs
 //! bodies of its own, so a limit with no kind pays one test for the
-//! other's slot. A decision charges the whole body to the uncached budget:
-//! a limit takes no estimate of a cached part. It charges nothing to the
-//! other two kinds, and a budget that is asked nothing has room where it
-//! is not in debt ([`asks`]). A good end corrects each kind's budget by
-//! the counts it states ([`Ended`]), and the limit counts those tokens by
+//! other's slot. Where the engine estimates a cached part of the body, a
+//! decision charges that part to the cached budget and the rest to the
+//! uncached one ([`Parted`]). With no estimate the whole body is uncached.
+//! It charges nothing to the output, and a budget that is asked nothing
+//! has room where it is not in debt ([`Size::asks`]). A good end corrects
+//! each kind's budget by the counts it states, less what the decision
+//! charged that budget ([`Ended`]), and the limit counts those tokens by
 //! kind ([`KINDS`]).
+//!
+//! **Ahead of an estimate.** An estimate costs a naming of the request's
+//! prompt. So the engine first asks the limits that enforce whether an
+//! amount that needs no estimate keeps the request out ([`lacks_ahead`]).
+//! Nothing is charged or counted there, and a request that one of them
+//! keeps out is judged as with no estimate.
 
 use std::{
     array,
@@ -74,7 +82,10 @@ use rustc_hash::FxHashMap;
 use tracing::warn;
 
 use super::limit_hint::{Lack, Wait};
-use crate::{document::spec::RateLimitBy, engine::decision::LimitAmount};
+use crate::{
+    document::spec::{RateLimitBy, MAX_ADMISSIONS, MAX_ADMISSION_LIMITS},
+    engine::decision::LimitAmount,
+};
 
 /// The most tenants one limit counts. A new tenant past it passes the
 /// limit uncounted ([`Answer::PastBound`]) until the upkeep's pass drops a
@@ -124,21 +135,66 @@ const EVERY: usize = AMOUNTS.len();
 /// in the order of the counts a limit reads out ([`Counts::told`]).
 pub(crate) const KINDS: [&str; 3] = ["uncached", "cached", "output"];
 
-/// What a request of `tokens` tokens asks of each amount at its decision,
-/// in the order of [`AMOUNTS`]: one request, and its tokens of every kind
-/// together. Of the output it asks nothing: nobody knows an answer's
-/// length. Its whole body is asked of the uncached input, since a limit
-/// takes no estimate of a cached part, and so nothing of the cached input.
-///
-/// An amount that is asked nothing has room where it is not in debt: an
-/// end may take a counter past its budget, and the refill pays that back.
-///
-/// A counter is handed the first `N` alone, the amounts it keeps: one of
-/// two numbers runs its loops over two, as it did.
-#[inline(always)]
-fn asks<const N: usize>(tokens: f64) -> [f64; N] {
-    let every = [1.0, tokens, 0.0, tokens, 0.0];
-    array::from_fn(|at| every[at])
+/// What a request states of its size to the limits that judge it: its
+/// tokens of every kind together, and what the engine knows of their kinds
+/// at its decision. A judge's bodies are compiled once for each form, so a
+/// request with no estimate runs the bodies it ran.
+trait Size: Copy {
+    /// What a request of this size asks of each amount at its decision, in
+    /// the order of [`AMOUNTS`]: one request, and its tokens of every kind
+    /// together. Of the output it asks nothing: nobody knows an answer's
+    /// length.
+    ///
+    /// An amount that is asked nothing has room where it is not in debt:
+    /// an end may take a counter past its budget, and the refill pays that
+    /// back.
+    ///
+    /// A counter is handed the first `N` alone, the amounts it keeps: one
+    /// of two numbers runs its loops over two, as it did.
+    fn asks<const N: usize>(self) -> [f64; N];
+}
+
+/// A body of so many tokens with no estimate of a cached part: the whole
+/// of it is asked of the uncached input, and nothing of the cached input.
+impl Size for f64 {
+    #[inline(always)]
+    fn asks<const N: usize>(self) -> [f64; N] {
+        let every = [1.0, self, 0.0, self, 0.0];
+        array::from_fn(|at| every[at])
+    }
+}
+
+/// A body of `tokens` tokens of which the engine estimates `cached` as
+/// held in a cache ([`Held`]): that part is asked of the cached input, and
+/// the rest of the body of the uncached input.
+#[derive(Clone, Copy, Debug)]
+struct Parted {
+    tokens: f64,
+    cached: f64,
+}
+
+impl Size for Parted {
+    #[inline(always)]
+    fn asks<const N: usize>(self) -> [f64; N] {
+        let uncached = self.tokens - self.cached;
+        let every = [1.0, self.tokens, 0.0, uncached, self.cached];
+        array::from_fn(|at| every[at])
+    }
+}
+
+/// A body of so many tokens ahead of its estimate ([`lacks_ahead`]): the
+/// amounts that need none are asked as ever, and each input kind is asked
+/// nothing, so it keeps the request out where it is in debt and nowhere
+/// else.
+#[derive(Clone, Copy, Debug)]
+struct Ahead(f64);
+
+impl Size for Ahead {
+    #[inline(always)]
+    fn asks<const N: usize>(self) -> [f64; N] {
+        let every = [1.0, self.0, 0.0, 0.0, 0.0];
+        array::from_fn(|at| every[at])
+    }
 }
 
 /// The cause a limit latches where it passes a request that states no
@@ -246,12 +302,12 @@ impl<const N: usize> Counter<N> {
     }
 
     /// Charges one request of `tokens` tokens at `now`, where each amount
-    /// of `budget` has room for what the request asks of it ([`asks`]).
-    /// Returns whether they had: with no room in one, the counter takes
-    /// nothing.
-    fn charge(&mut self, budget: &Budget, tokens: f64, now: u64) -> bool {
+    /// of `budget` has room for what the request asks of it
+    /// ([`Size::asks`]). Returns whether they had: with no room in one,
+    /// the counter takes nothing.
+    fn charge(&mut self, budget: &Budget, tokens: impl Size, now: u64) -> bool {
         self.refill(budget, now);
-        let mut stands = self.spent.iter().zip(asks::<N>(tokens)).zip(&budget.0);
+        let mut stands = self.spent.iter().zip(tokens.asks::<N>()).zip(&budget.0);
         let room = stands.all(|((spent, ask), amount)| spent + ask <= amount.whole);
         if room {
             self.take(tokens);
@@ -265,8 +321,8 @@ impl<const N: usize> Counter<N> {
     /// caller filled it again first ([`Self::refill`]).
     ///
     /// It says no wait exactly where [`Self::charge`] finds room.
-    fn wait(&self, budget: &Budget, tokens: f64) -> Wait {
-        let stands = self.spent.iter().zip(asks::<N>(tokens)).zip(&budget.0);
+    fn wait(&self, budget: &Budget, tokens: impl Size) -> Wait {
+        let stands = self.spent.iter().zip(tokens.asks::<N>()).zip(&budget.0);
         let waits = stands.map(|((spent, asked), amount)| {
             let lack = Lack {
                 asked,
@@ -284,8 +340,8 @@ impl<const N: usize> Counter<N> {
     /// [`Self::charge`]): one of its amounts lacks then, and where the
     /// ones ahead of the counter's last have room, it is the last. The
     /// counter is read as it stands.
-    fn lacks(&self, budget: &Budget, tokens: f64) -> LimitAmount {
-        let stands = AMOUNTS.into_iter().zip(self.spent).zip(asks::<N>(tokens));
+    fn lacks(&self, budget: &Budget, tokens: impl Size) -> LimitAmount {
+        let stands = AMOUNTS.into_iter().zip(self.spent).zip(tokens.asks::<N>());
         let mut named = LimitAmount::Requests;
         for (((amount, spent), ask), of) in stands.zip(&budget.0) {
             named = amount;
@@ -299,14 +355,14 @@ impl<const N: usize> Counter<N> {
     /// The amount that keeps one request of `tokens` tokens out
     /// ([`Self::lacks`]), and `None` where each amount has room for it
     /// ([`Self::wait`]).
-    fn kept_out_by(&self, budget: &Budget, tokens: f64) -> Option<LimitAmount> {
+    fn kept_out_by(&self, budget: &Budget, tokens: impl Size) -> Option<LimitAmount> {
         (self.wait(budget, tokens) != Wait::None).then(|| self.lacks(budget, tokens))
     }
 
     /// Takes one request of `tokens` tokens with no question of room: its
     /// caller looked first ([`Self::wait`]).
-    fn take(&mut self, tokens: f64) {
-        for (spent, ask) in self.spent.iter_mut().zip(asks::<N>(tokens)) {
+    fn take(&mut self, tokens: impl Size) {
+        for (spent, ask) in self.spent.iter_mut().zip(tokens.asks::<N>()) {
             *spent += ask;
         }
     }
@@ -495,7 +551,7 @@ impl<const N: usize> Judged<N> {
         &mut self,
         counter: &mut Counter<N>,
         budget: &Budget,
-        tokens: f64,
+        tokens: impl Size,
         wait: Wait,
         passed: Passed<W>,
     ) -> Passed<W> {
@@ -587,7 +643,7 @@ impl<const N: usize> Tenants<N> {
     /// its shard's lock, and counts the answer there. A tenant the table
     /// does not hold takes a place first, and passes uncounted where the
     /// table is full.
-    fn charge(&self, tenant: u64, budget: &Budget, tokens: f64, now: u64) -> Answer {
+    fn charge(&self, tenant: u64, budget: &Budget, tokens: impl Size, now: u64) -> Answer {
         let mut shard = self.shard(tenant).0.lock();
         let Counted {
             counters,
@@ -627,10 +683,10 @@ impl<const N: usize> Tenants<N> {
     /// its place only where it is charged, so a request that is refused
     /// leaves no counter behind. Where the table is full it is not judged:
     /// it passes uncounted, as under a limit that does not enforce.
-    fn enforce<W: Marks>(
+    fn enforce<W: Marks, S: Size>(
         &self,
         budget: &Budget,
-        ask: Ask,
+        ask: Ask<S>,
         longest: &mut Wait,
         rest: &[Limit],
     ) -> (Passed<W>, bool) {
@@ -759,7 +815,7 @@ impl<const N: usize> Tenants<N> {
     /// counter has no room for it, under the first amount with none.
     /// Nothing is taken. A tenant the table does not hold takes no place:
     /// it has its whole budget, and is not judged where the table is full.
-    fn look(&self, budget: &Budget, ask: Ask) {
+    fn look<S: Size>(&self, budget: &Budget, ask: Ask<S>) {
         let mut shard = self.shard(ask.tenant).0.lock();
         let lacks = match shard.counters.get_mut(&ask.tenant) {
             Some(counter) => {
@@ -772,6 +828,25 @@ impl<const N: usize> Tenants<N> {
         if let Some(amount) = lacks {
             count_by(&mut shard.judged.would_refuse, amount);
         }
+    }
+
+    /// Whether the counter of the tenant of `ask` has no room for the
+    /// request `ask` states, ahead of its estimate ([`Limit::keeps_out`]):
+    /// read under the shard's lock, with nothing counted and nothing
+    /// taken. A tenant the table does not hold has its whole budget and
+    /// takes no place. Where the table is full it is not judged, as a
+    /// limit that enforces passes it uncounted.
+    fn keeps_out(&self, budget: &Budget, ask: Ask<Ahead>) -> bool {
+        let mut shard = self.shard(ask.tenant).0.lock();
+        let wait = match shard.counters.get_mut(&ask.tenant) {
+            Some(counter) => {
+                counter.refill(budget, ask.now);
+                counter.wait(budget, ask.tokens)
+            }
+            None if self.held.load(Relaxed) >= TENANTS => Wait::None,
+            None => Counter::<N>::default().wait(budget, ask.tokens),
+        };
+        wait != Wait::None
     }
 
     /// The upkeep's pass at `now`: drops every counter that has filled
@@ -970,6 +1045,16 @@ impl Limit {
         self.by_kind
     }
 
+    /// Whether the limit states the budget of an input kind, the uncached
+    /// input's or the cached input's: a decision that estimates the cached
+    /// part of its request's body charges such a limit by the estimate
+    /// ([`judge_estimated`]). A limit that states the output's budget alone
+    /// reads no part of a body, and takes none.
+    pub(crate) fn takes_estimate(&self) -> bool {
+        let [.., uncached, cached] = self.budget.states();
+        uncached || cached
+    }
+
     /// The limit's state: its own, made here, where it took over none.
     fn state(&self) -> &Arc<State> {
         self.state
@@ -1011,7 +1096,16 @@ impl Limit {
     /// caller, which would put it out of line for both.
     #[inline(always)]
     pub(crate) fn charge(&self, tenant: u64, tokens: u32, now: u64) -> Answer {
-        let (state, tokens) = (self.state(), f64::from(tokens));
+        self.charge_sized(tenant, f64::from(tokens), now)
+    }
+
+    /// [`Self::charge`] by the size its request states in one of the forms
+    /// a judge hands ([`Size`]): the body alone, or the body with the part
+    /// of it that the engine estimates as cached. In line at each judge,
+    /// as [`Self::charge`] is.
+    #[inline(always)]
+    fn charge_sized(&self, tenant: u64, tokens: impl Size, now: u64) -> Answer {
+        let state = self.state();
         match &state.counters {
             Slot::Plain(counters) => self.charge_in(counters, state, tenant, tokens, now),
             Slot::ByKind(counters) => self.charge_in(counters, state, tenant, tokens, now),
@@ -1025,7 +1119,7 @@ impl Limit {
         counters: &Counters<N>,
         state: &State,
         tenant: u64,
-        tokens: f64,
+        tokens: impl Size,
         now: u64,
     ) -> Answer {
         match counters {
@@ -1064,7 +1158,12 @@ impl Limit {
     /// and so does a new tenant past the table's bound. Each is counted so
     /// where the request goes on: a limit passes no request that another
     /// refuses. Such a limit charged nothing, and the word says so.
-    fn enforce<W: Marks>(&self, ask: Ask, longest: &mut Wait, rest: &[Self]) -> Passed<W> {
+    fn enforce<W: Marks, S: Size>(
+        &self,
+        ask: Ask<S>,
+        longest: &mut Wait,
+        rest: &[Self],
+    ) -> Passed<W> {
         let state = self.state();
         match &state.counters {
             Slot::Plain(counters) => self.enforce_in(counters, state, ask, longest, rest),
@@ -1076,11 +1175,11 @@ impl Limit {
     /// of line, as its true-up is ([`Self::true_up_kinds`]): the judge of a
     /// limit that states none keeps the size it had.
     #[inline(never)]
-    fn enforce_kinds<W: Marks>(
+    fn enforce_kinds<W: Marks, S: Size>(
         &self,
         counters: &Counters<EVERY>,
         state: &State,
-        ask: Ask,
+        ask: Ask<S>,
         longest: &mut Wait,
         rest: &[Self],
     ) -> Passed<W> {
@@ -1088,11 +1187,11 @@ impl Limit {
     }
 
     /// [`Self::enforce`] in `counters`, the limit's own, of `N` amounts.
-    fn enforce_in<W: Marks, const N: usize>(
+    fn enforce_in<W: Marks, S: Size, const N: usize>(
         &self,
         counters: &Counters<N>,
         state: &State,
-        ask: Ask,
+        ask: Ask<S>,
         longest: &mut Wait,
         rest: &[Self],
     ) -> Passed<W> {
@@ -1103,12 +1202,12 @@ impl Limit {
                 counter.refill(&self.budget, ask.now);
                 let wait = counter.wait(&self.budget, ask.tokens);
                 *longest = (*longest).max(wait);
-                let passed = enforced::<W>(rest, ask, longest);
+                let passed = enforced::<W, S>(rest, ask, longest);
                 let passed = judged.settle(counter, &self.budget, ask.tokens, wait, passed);
                 passed.map(|rest| rest.behind(true))
             }
             Counters::Tenants(_) if ask.tenant == 0 => {
-                let passed = enforced::<W>(rest, ask, longest);
+                let passed = enforced::<W, S>(rest, ask, longest);
                 if passed.is_ok() {
                     state.no_tenant.fetch_add(1, Relaxed);
                     self.latch(NO_TENANT);
@@ -1116,7 +1215,8 @@ impl Limit {
                 passed.map(|rest| rest.behind(false))
             }
             Counters::Tenants(tenants) => {
-                let (passed, past_bound) = tenants.enforce::<W>(&self.budget, ask, longest, rest);
+                let (passed, past_bound) =
+                    tenants.enforce::<W, S>(&self.budget, ask, longest, rest);
                 if past_bound {
                     self.latch(PAST_BOUND);
                 }
@@ -1195,7 +1295,7 @@ impl Limit {
     ///
     /// In line at each judge, as [`Self::charge`] is.
     #[inline(always)]
-    fn look(&self, ask: Ask) {
+    fn look<S: Size>(&self, ask: Ask<S>) {
         match &self.state().counters {
             Slot::Plain(counters) => self.look_in(counters, ask),
             Slot::ByKind(counters) => self.look_in(counters, ask),
@@ -1204,7 +1304,7 @@ impl Limit {
 
     /// [`Self::look`] in `counters`, the limit's own, of `N` amounts.
     #[inline(always)]
-    fn look_in<const N: usize>(&self, counters: &Counters<N>, ask: Ask) {
+    fn look_in<S: Size, const N: usize>(&self, counters: &Counters<N>, ask: Ask<S>) {
         match counters {
             Counters::Admission(counter) => {
                 let mut held = counter.lock();
@@ -1216,6 +1316,35 @@ impl Limit {
             }
             Counters::Tenants(tenants) if ask.tenant != 0 => tenants.look(&self.budget, ask),
             Counters::Tenants(_) => {}
+        }
+    }
+
+    /// Whether the limit has no room for the request `ask` states, ahead
+    /// of its estimate ([`lacks_ahead`]): an amount that needs no estimate
+    /// lacks, or a kind's budget is in debt. The limit's lock is taken for
+    /// the read alone. Nothing is counted and nothing is taken: the judge
+    /// that follows counts the request, and charges it where it goes on.
+    ///
+    /// A request that states no tenant passes a limit by tenant, and so
+    /// does a new tenant past the table's bound, as under its judge
+    /// ([`Self::enforce`]).
+    fn keeps_out(&self, ask: Ask<Ahead>) -> bool {
+        match &self.state().counters {
+            Slot::Plain(counters) => self.keeps_out_in(counters, ask),
+            Slot::ByKind(counters) => self.keeps_out_in(counters, ask),
+        }
+    }
+
+    /// [`Self::keeps_out`] in `counters`, the limit's own, of `N` amounts.
+    fn keeps_out_in<const N: usize>(&self, counters: &Counters<N>, ask: Ask<Ahead>) -> bool {
+        match counters {
+            Counters::Admission(counter) => {
+                let mut held = counter.lock();
+                let (counter, ..) = &mut *held;
+                counter.refill(&self.budget, ask.now);
+                counter.wait(&self.budget, ask.tokens) != Wait::None
+            }
+            Counters::Tenants(tenants) => ask.tenant != 0 && tenants.keeps_out(&self.budget, ask),
         }
     }
 
@@ -1444,12 +1573,12 @@ pub(crate) struct NoRoom {
 type Passed<W> = Result<W, Option<LimitAmount>>;
 
 /// What one request asks of the limits of its admission: its tenant's
-/// fingerprint, zero where it states none, its tokens, and the engine's
-/// clock in microseconds.
+/// fingerprint, zero where it states none, its tokens in the form its
+/// judge states them ([`Size`]), and the engine's clock in microseconds.
 #[derive(Clone, Copy, Debug)]
-struct Ask {
+struct Ask<S = f64> {
     tenant: u64,
-    tokens: f64,
+    tokens: S,
     now: u64,
 }
 
@@ -1502,7 +1631,7 @@ pub(crate) fn judge(
         "the list's word"
     );
     let answer = if enforces {
-        enforced::<()>(limits, ask, &mut longest)
+        enforced::<(), f64>(limits, ask, &mut longest)
     } else {
         Ok(())
     };
@@ -1526,28 +1655,64 @@ pub(crate) fn judge(
 /// limit by its place in the list: what the word of its charge is made of
 /// ([`Charged::first`]).
 ///
+/// Always in line: with the estimate's step as a second caller a build
+/// left it out of line, and each charge under a limit that states no
+/// input kind paid 11 to 29 instructions for the call, counted with
+/// Callgrind.
+///
 /// # Errors
 ///
 /// The refusal of a request that a limit in `enforce` refuses: its retry
 /// hint and the first amount with no room ([`NoRoom`]).
+#[inline(always)]
 pub(crate) fn judge_marking(
     limits: &[Limit],
     tenant: u64,
     tokens: u32,
     now: u64,
 ) -> Result<u8, NoRoom> {
+    marking(limits, tenant, f64::from(tokens), now)
+}
+
+/// [`judge_marking`] for a request of whose body the engine estimates a
+/// cached part: `held` is the body and that part, as the word of the
+/// charge keeps it ([`Held`]). Each limit is asked the part of its cached
+/// budget and the rest of the body of its uncached one ([`Parted`]), and
+/// every other amount as ever. It is the request's one charge: the limits
+/// that enforce answer together, and a request that one of them refuses
+/// charges none.
+///
+/// # Errors
+///
+/// The refusal of a request that a limit in `enforce` refuses: its retry
+/// hint and the first amount with no room ([`NoRoom`]).
+pub(crate) fn judge_estimated(
+    limits: &[Limit],
+    tenant: u64,
+    held: Held,
+    now: u64,
+) -> Result<u8, NoRoom> {
+    marking(limits, tenant, held.parted(), now)
+}
+
+/// The one body of the judges that mark ([`judge_marking`],
+/// [`judge_estimated`]), compiled once for each form of a request's size
+/// ([`Size`]) and in line at each: a request with no estimate runs the
+/// body it ran.
+#[inline(always)]
+fn marking<S: Size>(limits: &[Limit], tenant: u64, tokens: S, now: u64) -> Result<u8, NoRoom> {
     let ask = Ask {
         tenant,
-        tokens: f64::from(tokens),
+        tokens,
         now,
     };
     let mut longest = Wait::None;
-    let mut passed = enforced::<u8>(limits, ask, &mut longest);
+    let mut passed = enforced::<u8, S>(limits, ask, &mut longest);
     let counted = limits.iter().enumerate();
     for (place, limit) in counted.filter(|(_, limit)| !limit.enforces) {
         match &mut passed {
             Ok(charged) => {
-                if limit.charge(tenant, tokens, now) == Answer::Passed {
+                if limit.charge_sized(tenant, tokens, now) == Answer::Passed {
                     *charged = charged.with(place);
                 }
             }
@@ -1558,6 +1723,30 @@ pub(crate) fn judge_marking(
         retry_after_secs: longest.hint(),
         amount,
     })
+}
+
+/// Whether a limit of `limits` that enforces has no room at `now` for one
+/// request of `tenant` with `tokens` tokens, ahead of an estimate of its
+/// cached part: an amount that needs no estimate lacks, the requests or
+/// the tokens of every kind together, or a kind's budget is in debt
+/// ([`Ahead`]). Such a request is refused whatever its estimate says. So
+/// its caller takes none, and judges the request as with no estimate
+/// ([`judge_marking`]).
+///
+/// Each limit is read under its own lock, one at a time, with nothing
+/// counted and nothing taken. The judge that follows is the request's one
+/// charge, and its test is the one that counts: a request that passes here
+/// may still be refused there, where another request took the room between
+/// the two. A limit that does not enforce refuses nothing, and is not
+/// asked.
+pub(crate) fn lacks_ahead(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> bool {
+    let ask = Ask {
+        tenant,
+        tokens: Ahead(f64::from(tokens)),
+        now,
+    };
+    let mut enforcing = limits.iter().filter(|limit| limit.enforces);
+    enforcing.any(|limit| limit.keeps_out(ask))
 }
 
 /// Asks each limit of `limits` that enforces, in the list's order,
@@ -1571,14 +1760,14 @@ pub(crate) fn judge_marking(
 /// the list's order and held together, its answer is one, and each limit
 /// settles it under the lock it looked under. A list holds four limits at
 /// the most, so four calls stand on one another at the deepest.
-fn enforced<W: Marks>(limits: &[Limit], ask: Ask, longest: &mut Wait) -> Passed<W> {
+fn enforced<W: Marks, S: Size>(limits: &[Limit], ask: Ask<S>, longest: &mut Wait) -> Passed<W> {
     match limits.split_first() {
         // Behind the last limit: no limit that keeps the request out has
         // settled it yet, so no amount is named here.
         None if *longest == Wait::None => Ok(W::NONE),
         None => Err(None),
         Some((limit, rest)) if limit.enforces => limit.enforce(ask, longest, rest),
-        Some((_, rest)) => enforced::<W>(rest, ask, longest).map(|rest| rest.behind(false)),
+        Some((_, rest)) => enforced::<W, S>(rest, ask, longest).map(|rest| rest.behind(false)),
     }
 }
 
@@ -1627,11 +1816,24 @@ impl Marks for u8 {
     }
 }
 
+/// How many limits a word of a charge names ([`Charged`]): a bit each, the
+/// first of the word's last byte.
+const LIMIT_BITS: usize = 4;
+
+/// Those bits of a word's last byte ([`LIMIT_BITS`]).
+const LIMITS: u8 = (1 << LIMIT_BITS) - 1;
+
+// A word names a list's limits in those bits and its admission's place in
+// one byte. A document's bounds fit both, and a bound that is raised past
+// either fails to build here.
+const _: () = assert!(MAX_ADMISSION_LIMITS <= LIMIT_BITS);
+const _: () = assert!(MAX_ADMISSIONS <= 1 << u8::BITS);
+
 /// The bit of the limit at `place` of an admission's list, in a word of
-/// its limits ([`Charged`]): none past the word's eight, which a list of
-/// four never reaches.
+/// its limits ([`Charged`]): none past the word's four, which a list never
+/// reaches.
 const fn bit(place: usize) -> u8 {
-    if place < 8 {
+    if place < LIMIT_BITS {
         1 << place
     } else {
         0
@@ -1640,14 +1842,16 @@ const fn bit(place: usize) -> u8 {
 
 /// Whether a word of a charge was made again ([`Charged::again`]), with
 /// what size, and whether its end gives back: what its request's good end
-/// settles ([`true_up`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// settles ([`true_up`]). A bit each in the word's last byte, above the
+/// bits of its limits ([`LIMITS`]): each test of how a word was made is
+/// one test of that byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum Again {
     /// The word of the decision that charged the request. It names the
     /// limits that took the request's part, so its end settles both ways:
     /// it gives back, and it takes.
-    #[default]
-    No,
+    No = 0,
     /// Made again, with the size that its request states now, for a
     /// request that the limits in force charged at its first decision: a
     /// later decision of its call, and a ticket's turn under the document
@@ -1656,7 +1860,7 @@ enum Again {
     /// that has passed a tenant uncounted: such a table gives nothing back
     /// to its end ([`Tenants::true_up`]). Every other counter settles both
     /// ways.
-    Sized,
+    Sized = 1 << LIMIT_BITS,
     /// Made again, with the size that its request states now, for a
     /// request whose first decision the engine cannot place under the
     /// limits in force: a retry and an ask that its host states as made
@@ -1665,10 +1869,58 @@ enum Again {
     /// then never charged the request. So the word's end gives nothing
     /// back, in any counter, and takes what the request used beyond its
     /// size.
-    Taking,
+    Taking = 1 << (LIMIT_BITS + 1),
     /// Made again for a request that states no size. The word holds no
     /// prompt part, and its good end settles the output alone.
-    Unsized,
+    Unsized = 1 << (LIMIT_BITS + 2),
+}
+
+/// A body's tokens, and the part of them that a decision charged as cached
+/// in the sixteen bits that the word of a charge keeps for it
+/// ([`Charged`]).
+///
+/// The part is exact where the body states under 65,536 tokens. A longer
+/// body's part is rounded down to a multiple of two to the power of the
+/// body's bits over sixteen ([`shift`]): at most one part in 32,768 of the
+/// body. A decision charges the rounded part to the cached budget and the
+/// remainder to the uncached one, the dearer of the two. So an end
+/// corrects each input budget by exactly what its decision charged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Held {
+    tokens: u32,
+    units: u16,
+}
+
+impl Held {
+    /// The part `cached` of a body of `tokens` tokens: never more than the
+    /// body.
+    pub(crate) fn of(tokens: u32, cached: u32) -> Self {
+        let units = cached.min(tokens) >> shift(tokens);
+        // A body's part in its own units fits sixteen bits: the body does.
+        let units = u16::try_from(units).unwrap_or(u16::MAX);
+        Self { tokens, units }
+    }
+
+    /// The tokens of the part: what the cached budget is charged.
+    pub(crate) const fn cached(self) -> u32 {
+        // Sixteen bits widened: no bit is lost.
+        (self.units as u32) << shift(self.tokens)
+    }
+
+    /// The body as a judge asks it of each amount ([`Parted`]).
+    fn parted(self) -> Parted {
+        Parted {
+            tokens: f64::from(self.tokens),
+            cached: f64::from(self.cached()),
+        }
+    }
+}
+
+/// The bits by which a body of `tokens` tokens runs past sixteen: none
+/// under 65,536 tokens. A part of the body counted in units of two to this
+/// power fits sixteen bits ([`Held`]).
+const fn shift(tokens: u32) -> u32 {
+    (u32::BITS - tokens.leading_zeros()).saturating_sub(u16::BITS)
 }
 
 /// What the limits of one admission charged a request, kept from its
@@ -1686,14 +1938,17 @@ pub(crate) struct Charged {
     /// The tokens charged: the size of its body that the request's host
     /// stated at its first decision, zero where it stated none.
     tokens: u32,
+    /// The part of those tokens that the decision charged as cached, in
+    /// the units of a body of that size ([`Held`]): nothing where the
+    /// decision took no estimate.
+    cached: u16,
     /// The admission's place among those of its document that state a
     /// limit.
-    admission: u16,
+    admission: u8,
     /// The limits of tokens that took the request's part, a bit a limit by
-    /// its place in the admission's list.
-    limits: u8,
-    /// Whether the word was made again, and with what size ([`Again`]).
-    again: Again,
+    /// its place in the admission's list ([`LIMITS`]), and above them
+    /// whether the word was made again, and with what size ([`Again`]).
+    marks: u8,
 }
 
 impl Charged {
@@ -1702,9 +1957,9 @@ impl Charged {
     pub(crate) const NONE: Self = Self {
         tenant: 0,
         tokens: 0,
+        cached: 0,
         admission: 0,
-        limits: 0,
-        again: Again::No,
+        marks: 0,
     };
 
     /// The word of a request that the limits `limits` passed at its first
@@ -1759,13 +2014,31 @@ impl Charged {
             _ if gives => Again::Sized,
             _ => Again::Taking,
         };
-        Self { again, ..word }
+        Self {
+            marks: word.marks | again as u8,
+            ..word
+        }
+    }
+
+    /// The word with the part of its tokens that the request's decision
+    /// charged as cached, `cached` tokens of them ([`Held`]): of the
+    /// decision that took an estimate ([`judge_estimated`]), and of a word
+    /// made again whose caller kept that part, as a ticket does for its
+    /// turn. The request's end then corrects each input budget by what it
+    /// was charged ([`true_up`]). The part is held to the word's tokens,
+    /// so a word of no limit and a word with no prompt part keep none.
+    #[must_use]
+    pub(crate) fn holding(self, cached: u32) -> Self {
+        Self {
+            cached: Held::of(self.tokens, cached).units,
+            ..self
+        }
     }
 
     /// A word of `limits`, and the word of none where it names no limit,
     /// or where the admission's place is past what a word names.
     fn of(admission: usize, limits: u8, tenant: u64, tokens: u32) -> Self {
-        let Ok(admission) = u16::try_from(admission) else {
+        let Ok(admission) = u8::try_from(admission) else {
             return Self::NONE;
         };
         if limits == 0 {
@@ -1774,22 +2047,38 @@ impl Charged {
         Self {
             tenant,
             tokens,
+            cached: 0,
             admission,
-            limits,
-            again: Again::No,
+            marks: limits,
         }
     }
 
     /// Whether a limit of tokens took the request's part: a word of none
-    /// is kept nowhere.
+    /// is kept nowhere. A word that names no limit bears no other mark.
     pub(crate) const fn any(&self) -> bool {
-        self.limits != 0
+        self.marks != 0
     }
 
     /// The admission's place among those of its document that state a
     /// limit.
     pub(crate) const fn admission(&self) -> usize {
         self.admission as usize
+    }
+
+    /// The tokens that the request's decision charged as cached
+    /// ([`Self::holding`]): what a ticket keeps for its request's turn.
+    pub(crate) const fn cached(&self) -> u32 {
+        let held = Held {
+            tokens: self.tokens,
+            units: self.cached,
+        };
+        held.cached()
+    }
+
+    /// Whether the word was made as `again` says: one test of its last
+    /// byte. Asked of the three words made again, and of none else.
+    const fn is(&self, again: Again) -> bool {
+        self.marks & again as u8 != 0
     }
 }
 
@@ -1845,7 +2134,7 @@ pub(crate) fn true_up(
     counts: EndCounts,
     now: impl FnOnce() -> u64,
 ) {
-    let stated = charged.again != Again::Unsized && counts.tokens_in != 0;
+    let stated = !charged.is(Again::Unsized) && counts.tokens_in != 0;
     let prompt = if stated {
         f64::from(counts.tokens_in) - f64::from(charged.tokens)
     } else {
@@ -1857,7 +2146,7 @@ pub(crate) fn true_up(
     // clock. A list with a limit by kind still reads an end that this test
     // would drop where the end states either count: its cached part moves
     // two budgets where its sum moves none.
-    if delta == 0.0 || (delta < 0.0 && charged.again == Again::Taking) {
+    if delta == 0.0 || (delta < 0.0 && charged.is(Again::Taking)) {
         let read = by_kind && (stated || counts.tokens_out != 0);
         if !read {
             return;
@@ -1872,13 +2161,13 @@ pub(crate) fn true_up(
             tokens_in: if stated { counts.tokens_in } else { 0 },
             ..counts
         };
-        let (word, tenant, again) = (charged.limits, charged.tenant, charged.again);
-        true_up_by_kind(limits, word, tenant, again, delta, read, now);
+        let (marks, tenant, cached) = (charged.marks, charged.tenant, charged.cached());
+        true_up_by_kind(limits, marks, tenant, cached, delta, read, now);
         return;
     }
-    let again = charged.again != Again::No;
+    let again = charged.marks & !LIMITS != 0;
     for (place, limit) in limits.iter().enumerate() {
-        if charged.limits & bit(place) != 0 {
+        if charged.marks & bit(place) != 0 {
             limit.true_up(charged.tenant, delta, now, again);
         }
     }
@@ -1886,28 +2175,32 @@ pub(crate) fn true_up(
 
 /// [`true_up`] under a list with a limit that states a kind, out of line:
 /// a list with none runs no instruction of it. The word of the charge
-/// comes in its parts: `word` names the limits that took the request's
-/// part, a bit a limit, `tenant` is the request's, and `again` says how
-/// the word was made. `delta` is what the end adds to the tokens of every
-/// kind together. `read` are the end's counts as the word reads them: its
-/// `tokens_in` is zero where the end states no prompt, and for a word
-/// with no prompt part. Each limit of the word takes its part of the end
-/// ([`Ended`]): one that states no kind the tokens of every kind
-/// together, and one that states a kind each kind's part too, with the
-/// end's tokens counted by kind.
+/// comes in its parts: `marks` names the limits that took the request's
+/// part, a bit a limit, and says how the word was made ([`Again`]),
+/// `tenant` is the request's, and `charged` are the tokens that its
+/// decision charged as cached ([`Charged::cached`]). `delta` is what the
+/// end adds to the tokens of every kind together. `read` are the end's
+/// counts as the word reads them: its `tokens_in` is zero where the end
+/// states no prompt, and for a word with no prompt part. Each limit of the
+/// word takes its part of the end ([`Ended`]): one that states no kind the
+/// tokens of every kind together, and one that states a kind each kind's
+/// part too, with the end's tokens counted by kind.
 ///
 /// The tokens of every kind take `delta`: the answer's tokens and the
 /// prompt's part, its true count less the tokens charged. The output
-/// takes the answer's tokens: its decision charged none. The uncached
-/// input was charged the whole body, so it takes the prompt's part less
-/// the cached tokens. The cached input was charged nothing, and takes the
-/// cached tokens: the count the end states, held to the prompt's own
-/// count.
+/// takes the answer's tokens: its decision charged none. The cached input
+/// was charged the part that its decision estimated, nothing where it took
+/// no estimate: it takes the cached tokens less that part. They are the
+/// count the end states, held to the prompt's own count. The uncached
+/// input was charged the rest of the body, so it takes the prompt's part
+/// less the cached tokens, and the charged part back.
 ///
 /// An end whose sum moves nothing is still read where it states a prompt:
 /// its cached part moves two budgets, and its tokens are counted. One
 /// that states neither count is not handed here: its caller reads no
-/// clock for it, and `now` is the instant it read for this end.
+/// clock for it, and `now` is the instant it read for this end. An end
+/// that states no prompt leaves both input budgets as its decision charged
+/// them.
 ///
 /// A word that takes alone ([`Again::Taking`]) gives no budget anything
 /// back: each part of its end that would give is nothing, and its tokens
@@ -1915,9 +2208,9 @@ pub(crate) fn true_up(
 #[inline(never)]
 fn true_up_by_kind(
     limits: &[Limit],
-    word: u8,
+    marks: u8,
     tenant: u64,
-    again: Again,
+    charged: u32,
     delta: f64,
     read: EndCounts,
     now: u64,
@@ -1928,18 +2221,62 @@ fn true_up_by_kind(
     // The prompt's part: whole numbers under two to the fifty-third, so
     // the difference is exact.
     let prompt = delta - output;
-    let mut deltas = [delta, output, prompt - held, held];
-    if again == Again::Taking {
+    // What the decision charged as cached moves between the two input
+    // budgets where the end states its prompt, and nowhere else.
+    let charged = if input == 0 { 0.0 } else { f64::from(charged) };
+    let mut deltas = [delta, output, prompt - held + charged, held - charged];
+    if marks & Again::Taking as u8 != 0 {
         deltas = deltas.map(|part| part.max(0.0));
     }
     let end = Ended {
         deltas,
         kinds: [input - cached, cached, read.tokens_out].map(u64::from),
     };
-    let again = again != Again::No;
+    let again = marks & !LIMITS != 0;
     for (place, limit) in limits.iter().enumerate() {
-        if word & bit(place) != 0 {
+        if marks & bit(place) != 0 {
             limit.true_up(tenant, &end, now, again);
+        }
+    }
+}
+
+/// The limits' part of a word that ends untrued: `charged` is the word of
+/// a request whose end failed, or that was given up, and `limits` are
+/// those of its admission. Such an end states no count, so the request
+/// keeps its charge. The part that its decision charged as cached was an
+/// estimate ([`Charged::holding`]), and no count confirmed it. The request
+/// may be asked again, by a retry or a later ask of its call, and that
+/// ask's word is handed no part ([`Charged::again`]): its end settles
+/// against a whole body charged as uncached. So each limit of the word
+/// moves the part from its cached budget to its uncached one here, and the
+/// charge stands as with no estimate.
+///
+/// A word that takes alone gives the cached budget nothing back
+/// ([`Again::Taking`]). No token is counted by kind: what a failed attempt
+/// used is never told. A word that holds no part moves nothing and reads
+/// no clock: `now` is asked behind that test alone, as under every list
+/// with no limit by kind.
+#[cold]
+#[inline(never)]
+pub(crate) fn untrued(limits: &[Limit], charged: Charged, now: impl FnOnce() -> u64) {
+    let cached = charged.cached();
+    if cached == 0 {
+        return;
+    }
+    let part = f64::from(cached);
+    let mut deltas = [0.0, 0.0, part, -part];
+    if charged.is(Again::Taking) {
+        deltas = deltas.map(|part| part.max(0.0));
+    }
+    let end = Ended {
+        deltas,
+        kinds: [0; KINDS.len()],
+    };
+    let again = charged.marks & !LIMITS != 0;
+    let now = now();
+    for (place, limit) in limits.iter().enumerate() {
+        if charged.marks & bit(place) != 0 {
+            limit.true_up(charged.tenant, &end, now, again);
         }
     }
 }
