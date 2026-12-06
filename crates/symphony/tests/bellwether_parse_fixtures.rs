@@ -649,6 +649,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ),
     // A bare JSON list of calls, or content; no thought.
     ("llama-xlam-2-8b-fc-r", GenerationPrompt::Plain),
+    ("xlam-2-1b-fc-r", GenerationPrompt::Plain),
     // Command: the prompt ends at the turn opener and the model writes each part's markers itself;
     // Command R v01's template has none of them, and its answer stands bare.
     (
