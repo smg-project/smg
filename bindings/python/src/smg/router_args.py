@@ -794,7 +794,7 @@ class RouterArgs:
     # Absolute per-worker overload thresholds (token usage, waiting requests), as
     # the Rust CLI defaults them; None switches one signal off
     worker_overload_token_usage: float | None = 0.8
-    worker_overload_waiting_requests: int | None = 8
+    worker_overload_waiting_requests: int | None = None
     worker_ports_annotation: str = "smg.ai/worker-ports"
     # Liveness: seconds without any contact from a worker whose KV-event
     # stream pushes load records before it is vetoed as unreachable (0 = off)
@@ -1332,7 +1332,7 @@ class RouterArgs:
         )
         routing_group.add_argument(
             f"--{prefix}worker-overload-waiting-requests",
-            type=int,
+            type=_positive_int,
             default=RouterArgs.worker_overload_waiting_requests,
             help=(
                 "Queued-request count AT OR ABOVE which a worker is considered"
@@ -1345,9 +1345,9 @@ class RouterArgs:
                 " nor is a regular request that consistent_hashing places by"
                 " its routing key, which stays on its ring owner."
                 " The signal is the queued (waiting)"
-                " request count, summed across DP ranks. Must be >= 1: the"
-                " comparison is inclusive, so 0 would veto every worker"
-                " unconditionally. Defaults to 8."
+                " request count, summed across DP ranks. Must be >= 1. Omit to"
+                " leave queue-based overload protection off unless a worker"
+                " sets its own threshold."
             ),
         )
         routing_group.add_argument(
@@ -1374,8 +1374,8 @@ class RouterArgs:
             action="store_true",
             default=None,
             help=(
-                "Worker overload protection is on by default (8 waiting requests,"
-                " 0.8 KV usage); this flag keeps it on and is accepted so older"
+                "Worker overload protection is on by default (0.8 KV usage,"
+                " no queue limit); this flag keeps it on and is accepted so older"
                 " command lines still parse. --disable-worker-overload-protection"
                 " switches both thresholds off."
             ),

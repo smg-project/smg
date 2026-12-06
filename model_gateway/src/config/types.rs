@@ -20,7 +20,7 @@ pub use smg_worker::settings::{
     PdPairingMode, RetryConfig, UnhealthyRemovalScope, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
 };
 use smg_worker::{
-    health::overload::{DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS},
+    health::overload::DEFAULT_TOKEN_USAGE_CEILING,
     identity::{
         basic::{ConnectionMode, RuntimeType},
         endpoint::Endpoint,
@@ -380,8 +380,9 @@ pub struct RouterConfig {
     #[serde(default = "default_worker_overload_protection")]
     pub worker_overload_protection: bool,
     /// Queued (waiting) requests, summed across DP ranks, at or above which a
-    /// worker counts as overloaded. Default 8; `null` switches this signal off.
-    #[serde(default = "default_worker_overload_waiting_requests")]
+    /// worker counts as overloaded. Omitted or `null` leaves the gateway queue
+    /// threshold off. A worker can still set its own threshold.
+    #[serde(default)]
     pub worker_overload_waiting_requests: Option<usize>,
     /// KV-cache token usage (0.0-1.0, averaged across DP ranks) at or above
     /// which a worker counts as overloaded — the same signal
@@ -972,14 +973,6 @@ fn default_worker_overload_protection() -> bool {
 }
 
 // A serde default returns the field's type, `Option` included.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "serde default for an optional field"
-)]
-fn default_worker_overload_waiting_requests() -> Option<usize> {
-    Some(DEFAULT_WAITING_REQUESTS)
-}
-
 #[expect(
     clippy::unnecessary_wraps,
     reason = "serde default for an optional field"
@@ -1831,8 +1824,8 @@ impl<'de> Deserialize<'de> for PolicyConfig {
         if value.get(RETIRED_LEAST_LOAD_CAP_KEY).is_some() {
             return Err(de::Error::custom(format!(
                 "`{RETIRED_LEAST_LOAD_CAP_KEY}` is no longer a least_load setting: the overload \
-                 veto skips a worker at `worker_overload_waiting_requests` waiting requests for \
-                 every policy, and `worker_overload_shed` refuses an all-vetoed pool; remove the key"
+                 veto applies to every policy. Set `worker_overload_waiting_requests` to the desired \
+                 queue limit and `worker_overload_shed` to refuse an all-vetoed pool. Remove the key"
             )));
         }
         PolicyConfig::deserialize(value).map_err(de::Error::custom)
@@ -2098,7 +2091,7 @@ impl Default for RouterConfig {
             disable_pd_admission: false,
             disable_load_monitoring: false,
             worker_overload_protection: default_worker_overload_protection(),
-            worker_overload_waiting_requests: default_worker_overload_waiting_requests(),
+            worker_overload_waiting_requests: None,
             worker_overload_token_usage: default_worker_overload_token_usage(),
             worker_overload_shed: false,
             engine_metrics: false,
@@ -2504,10 +2497,8 @@ mod tests {
         assert!(deserialized.trace_config.is_none());
     }
 
-    /// A switched-off overload signal (`null`) must come back off from a
-    /// serialize/deserialize round-trip. The field's default is `Some`, so
-    /// skipping `None` on serialize would hand the default back on
-    /// deserialize and turn the signal on again.
+    /// Explicit null disables either signal across a round trip. Omitting
+    /// the settings enables only the default KV ceiling.
     #[test]
     fn disabled_overload_signals_survive_a_serde_round_trip() {
         let config = RouterConfig {
@@ -2538,7 +2529,7 @@ mod tests {
             .unwrap()
             .remove("worker_overload_token_usage");
         let defaulted: RouterConfig = serde_json::from_value(without).unwrap();
-        assert_eq!(defaulted.worker_overload_waiting_requests, Some(8));
+        assert_eq!(defaulted.worker_overload_waiting_requests, None);
         assert_eq!(defaulted.worker_overload_token_usage, Some(0.8));
     }
 
