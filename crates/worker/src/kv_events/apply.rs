@@ -1218,6 +1218,11 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
     fn note_stored(&mut self, blocks: &[StoredBlock], tier: IndexedTier) {
         for block in blocks {
             let indexed = self.blocks.contains_key(block.seq_hash);
+            // With no entry open, a device copy of a block the index lacks
+            // opens none: the look-up is skipped, as a removal skips it.
+            if tier == IndexedTier::Device && !indexed && self.copies.is_empty() {
+                continue;
+            }
             let entry = match self.copies.entry(block.seq_hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(vacant) => match tier {
