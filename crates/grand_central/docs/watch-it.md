@@ -124,7 +124,7 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 | `smg_grand_central_decide_no_decision_total{cause="document_awaited"}` rises. | The controller has no spec. |
 | `smg_policy_spec_apply_total{result="rejected"}` rises. | A spec change was refused, and the old spec still runs. |
 | `smg_grand_central_load_poll_failures_total` or `smg_grand_central_load_scrape_failures_total` rises. | Load reports stop arriving: [the section below](#when-load-reports-stop) says what follows. |
-| `smg_policy_admission_load_limit_workers` is 0 while `smg_policy_admission_load_limit_use_ratio` is 1. An `encode` load limit that knows no encode worker reads 0 in both, and holds nothing. | A *load limit*, one check of an admission's `load_limits`, counts no worker, so it reads as over its ceiling: under `enforce`, the admission holds its low-priority requests. |
+| `smg_policy_admission_load_limit_workers` is 0 while `smg_policy_admission_load_limit_use_ratio` is 1: the controller's series, where there is one. An `encode` load limit that knows no encode worker reads 0 in both, and holds nothing. | A *load limit*, one check of an admission's `load_limits`, counts no worker, so it reads as over its ceiling: under `enforce`, the admission holds its low-priority requests. |
 | `smg_policy_admission_rate_limit_requests_total{result="refused"}` rises. | A rate limit refuses requests. The label `amount` says which amount had no room. |
 
 ### When load reports stop
