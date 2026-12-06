@@ -34,9 +34,10 @@ pub use gateway_class::{
     GatewayClass, GatewayClassSpec, GatewayClassStatus, ParametersReference, SupportedFeature,
 };
 pub use http_route::{
-    HTTPBackendRef, HTTPHeader, HTTPHeaderFilter, HTTPHeaderMatch, HTTPPathMatch, HTTPPathModifier,
-    HTTPPathModifierType, HTTPQueryParamMatch, HTTPRequestRedirectFilter, HTTPRoute,
-    HTTPRouteFilter, HTTPRouteFilterType, HTTPRouteMatch, HTTPRouteRule, HTTPRouteSpec,
+    BackendObjectReference, Fraction, HTTPBackendRef, HTTPHeader, HTTPHeaderFilter,
+    HTTPHeaderMatch, HTTPPathMatch, HTTPPathModifier, HTTPPathModifierType, HTTPQueryParamMatch,
+    HTTPRequestMirrorFilter, HTTPRequestRedirectFilter, HTTPRoute, HTTPRouteFilter,
+    HTTPRouteFilterType, HTTPRouteMatch, HTTPRouteRetry, HTTPRouteRule, HTTPRouteSpec,
     HTTPRouteStatus, HTTPRouteTimeouts, HTTPURLRewriteFilter, PathMatchType, StringMatchType,
 };
 pub use inference_pool::{
