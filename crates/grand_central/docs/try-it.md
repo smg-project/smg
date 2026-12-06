@@ -7,7 +7,7 @@ Last, you change one rule and watch the choice change.
 Grand Central is the part of the SMG gateway that chooses a worker for each request.
 A *worker* is one model server that can answer requests.
 On this page Grand Central runs *in process*: inside the gateway's own program.
-It can also run as a standalone service that many gateways ask; that is remote mode, and [Run the service](service.md) covers it.
+It can also run as a standalone service that many gateways ask; that is remote mode, and [Run the service](run-as-a-service.md) covers it.
 
 ## Before you start
 
