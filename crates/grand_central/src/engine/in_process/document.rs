@@ -678,6 +678,16 @@ pub(super) const fn holds_of(words: u8) -> bool {
     words & HOLDS != 0
 }
 
+/// The bit of [`InForce::words`] that is set where a profile of the
+/// document places by a ring.
+const RINGS: u8 = 0b100_0000;
+
+/// Whether the byte `words` says that a profile of its document places by
+/// a ring ([`InForce::words`]).
+pub(super) const fn rings_of(words: u8) -> bool {
+    words & RINGS != 0
+}
+
 /// The read depth, in block hashes, at or under which a document that
 /// reads a request's estimated uncached tokens is warned of at its start
 /// ([`InForce::warn_of_estimate_depth`]): the default of
@@ -951,16 +961,17 @@ impl InForce {
         self.tells_own
     }
 
-    /// The four words of the document that an engine's host reads by one
+    /// The five words of the document that an engine's host reads by one
     /// load, in one byte ([`InProcess::pairing`],
     /// [`InProcess::keeps_sample`], [`InProcess::issues_session_ids`],
-    /// [`InProcess::takes_profile_names`]): the pairing in the bits of
-    /// [`PAIRING`], [`SAMPLES`] where the document keeps a sample
-    /// ([`Self::samples`]), [`ISSUES`] where a binding of it issues a
-    /// session id, and [`NAMES`] where a binding of it says
-    /// `override: allowed`. Under the feature `follower` the byte holds a
-    /// fifth word, which the engine reads itself: the bit `HOLDS`, where
-    /// the document may keep a request on a ticket of its host's own.
+    /// [`InProcess::takes_profile_names`], [`InProcess::needs_ring`]): the
+    /// pairing in the bits of [`PAIRING`], [`SAMPLES`] where the document
+    /// keeps a sample ([`Self::samples`]), [`ISSUES`] where a binding of it
+    /// issues a session id, [`NAMES`] where a binding of it says
+    /// `override: allowed`, and [`RINGS`] where a profile of it places by
+    /// a ring. Under the feature `follower` the byte holds a sixth word,
+    /// which the engine reads itself: the bit `HOLDS`, where the document
+    /// may keep a request on a ticket of its host's own.
     pub(super) fn words(&self) -> u8 {
         let pairing = match self.spec.pairing() {
             Pairing::Off => OFF,
@@ -978,7 +989,8 @@ impl InForce {
         } else {
             0
         };
-        let words = pairing | samples | issues | names;
+        let rings = if self.spec.needs().ring { RINGS } else { 0 };
+        let words = pairing | samples | issues | names | rings;
         #[cfg(feature = "follower")]
         {
             let engine = self.spec.engine();

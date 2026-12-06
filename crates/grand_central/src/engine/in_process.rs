@@ -236,12 +236,13 @@ pub struct InProcess {
     /// last ([`Self::in_force`]). Written behind the document where a new
     /// one is put in force ([`Self::apply`]).
     applied: AtomicU64,
-    /// Four words of the document in force, in one byte
+    /// Five words of the document in force, in one byte
     /// ([`InForce::words`]): its pairing ([`Self::pairing`]), whether it
     /// keeps a sample ([`Self::keeps_sample`]), whether a binding of it
-    /// issues a session id ([`Self::issues_session_ids`]) and whether one
-    /// lets a request name its profile ([`Self::takes_profile_names`]).
-    /// Under the feature `follower` it holds a fifth, which the engine
+    /// issues a session id ([`Self::issues_session_ids`]), whether one
+    /// lets a request name its profile ([`Self::takes_profile_names`]) and
+    /// whether a profile of it places by a ring ([`Self::needs_ring`]).
+    /// Under the feature `follower` it holds a sixth, which the engine
     /// reads itself: whether the document may keep a request on a ticket
     /// of the host's own. Written behind the number where a document is
     /// put in force ([`Self::apply`]), and nowhere else: a host reads each
@@ -1483,23 +1484,27 @@ impl InProcess {
     /// host that lends a model's ring with a request, and reads none where
     /// no decision of the request needs one. A request names the phases it
     /// is decided in: a ring that another phase's profile alone needs is
-    /// not read for it, as the encode side's is not for a pair. The whole
-    /// document's word is read first: where no profile places by a ring it
-    /// is the one read, and no phase is asked. Each is one word, read with
-    /// no counted reference of the document.
+    /// not read for it, as the encode side's is not for a pair.
+    ///
+    /// The whole document's word is read first, by one load, and it turns
+    /// where [`Self::pairing`] turns. Where no profile places by a ring it
+    /// is the one read: no phase is asked, and the calling thread reads no
+    /// document. Under a document with such a profile the phases are asked
+    /// of the document the calling thread keeps.
     ///
     /// The answer is of the document in force when it is read. A placement
     /// that follows can run under a newer one.
     #[must_use]
     pub fn needs_ring(&self, phases: &[Phase]) -> bool {
+        if !document::rings_of(self.words.load(Ordering::Acquire)) {
+            return false;
+        }
         self.with_spec(|spec| {
-            if !spec.needs().ring {
-                return false;
-            }
             let engine = spec.engine();
-            phases
-                .iter()
-                .any(|&phase| engine.needs_for_phase(phase).ring)
+            spec.needs().ring
+                && phases
+                    .iter()
+                    .any(|&phase| engine.needs_for_phase(phase).ring)
         })
     }
 
