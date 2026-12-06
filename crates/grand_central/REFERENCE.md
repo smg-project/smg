@@ -235,7 +235,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The stock controller says both: its clients' frames state the two facts.
   An SMG gateway says both, with its priority scheduler on or off.
 
-- A `sent.` term on a line of the encoders' pool, and a limit that counts a response's tokens.
+- A `sent.` term on a line of the encoders' pool, and under a controller a limit that counts a response's tokens.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states pressure lines, rate limits or both.
   An SMG gateway, the standalone service and a host that links the library run one that is on.
@@ -248,7 +248,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Beside its priority scheduler it refuses `enforce` by the mode's path, at its start and in a pushed spec.
   Under a controller its route asks the controller again with the ticket, at the turn the controller tells.
   With no answer in time a gateway places no request of a band that its own spec holds, and the request gets the gateway's own ticket.
-  A request that has a ticket keeps it, and the gateway asks again.
+  A request that has a ticket keeps it: the ticket keeps an ask that is still out, and the gateway asks again where none is.
   An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
   When a session stands, the gateway asks once for each ticket it holds.
   A new leader files an older leader's tickets by band, then by number, ahead of its own.

@@ -1981,6 +1981,90 @@ async fn a_pair_of_the_encode_mode_its_controller_holds_waits_past_the_queue_bou
     Box::pin(a_request_its_controller_holds_waits_past_the_bound(mode)).await;
 }
 
+/// A spec that holds under the plan `epd`: the admission of
+/// [`holding_spec`], named by a binding whose three sides take their
+/// workers in turn. Its one line reads the prefills' sends, one a worker.
+fn holding_epd_spec(wait_ms: u32) -> PolicySpec {
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "admissions":{{"batch":{{"enabled":true,"mode":"enforce","priority":{{"max":0}},
+                "lines":[{{"pool":"prefill","used":{{"sent.requests":1}},"capacity":1}}],
+                "queue_timeout_ms":{wait_ms},"queue_size":1,
+                "retry_after_s":{{"min":3,"max":3}}}}}},
+            "bindings":[{{"match":{{"model":"*"}},"plan":"epd",
+                "profiles":{{"encode":"p","prefill":"p","decode":"p"}},"admission":"batch"}}]}}"#
+    );
+    serde_json::from_str(&text).expect("a policy spec")
+}
+
+/// [`select_held`] as the stage asks a request that an admission may hold.
+/// Each ask is lent the request's hold. A request that is answered a
+/// ticket waits for its turn and is asked again with the ticket, as the
+/// stage's own loop asks it. Each request carries one image.
+async fn select_at_its_turn(
+    stage: &WorkerSelectionStage,
+    policies: &Arc<PolicyRegistry>,
+    items: &[Vec<u8>],
+) -> Result<(Selected, Held), StatusCode> {
+    let mut hold = placement::RequestHold::default();
+    loop {
+        let inputs = PlacementInputs {
+            hold: Some(&hold),
+            ..PlacementInputs::default()
+        };
+        let selected = select_held_of(stage, inputs, items, one_image(None)).await;
+        let Some(turn) = placement::turn(hold, policies) else {
+            break selected;
+        };
+        drop(selected);
+        hold = turn.await.map_err(|refusal| refusal.status())?;
+    }
+}
+
+/// An encode request its controller's admission holds waits in the stage,
+/// and is asked of the controller again at the turn the controller tells.
+/// The controller's spec holds a request of the plan `epd` behind one send
+/// on its prefill ([`holding_epd_spec`]), and the gateway takes that spec.
+/// Each request carries one image. The request placed ahead keeps the
+/// prefill's one send, and the controller named its encoder. The next
+/// request is answered the controller's ticket and waits on it: it holds
+/// no worker ahead of its turn. Once the request ahead is let go the
+/// controller tells the turn, and its answer places the request that
+/// waited: the pair and the item's encoder.
+#[tokio::test]
+async fn an_encode_request_its_controller_holds_waits_for_its_turn() {
+    let spec = holding_epd_spec(60_000);
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let told = fleet(8970);
+    for worker in &told {
+        served.tell(worker.as_ref());
+    }
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    joined(&app, 3).await;
+    let engine = app.policy_registry.engine();
+    let engine = engine.expect("the gateway's own engine");
+    let taken = || engine.spec().digest() == Some(pushed);
+    until("the controller's spec in force", taken).await;
+    let [encoder, prefill, decode] = told.map(|worker| worker.url().to_owned());
+
+    let items = [vec![7]];
+    let policies = &app.policy_registry;
+    let turn = || Box::pin(select_at_its_turn(&stage, policies, &items));
+    let (ahead, held) = until_one_waits(turn).await;
+    let kept = ahead.iter().flatten().count();
+    assert_eq!(kept, 1, "one request keeps the prefill's one send");
+    drop(ahead);
+    let turned = tokio::time::timeout(WITHIN, held).await;
+    let turned = turned.expect("the controller tells the turn");
+    let (selected, _let_go) = turned.expect("the request is placed at its turn");
+    assert_eq!(selected.placed, (1, 0), "the controller's answer places it");
+    assert_eq!(selected.encoder, encoder, "its item's encoder");
+    assert_eq!(selected.pair, (prefill, decode));
+    served.stopped().await;
+}
+
 /// A gateway under the controller `served`, which is told one regular gRPC
 /// worker of [`MODEL`] at `url`: the gateway follows that worker, its
 /// session stands, and its own engine runs the controller's spec, whose
