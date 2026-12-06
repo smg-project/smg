@@ -903,6 +903,8 @@ def test_advertise_ready_response_completes_zmq_msgpack_handshake(monkeypatch, r
 
     monkeypatch.setattr(plugin.native, "verify_contract", lambda _scheduler: None)
     monkeypatch.setenv(plugin.ROLE_ENV, role)
+    monkeypatch.setattr(wire, "INIT_TIMEOUT_MS", 5_000)
+    monkeypatch.setattr(wire, "INIT_POLL_SLICE_MS", 100)
 
     ready = plugin.advertise(
         wire.WireEngineCoreReadyResponse(
@@ -917,7 +919,9 @@ def test_advertise_ready_response_completes_zmq_msgpack_handshake(monkeypatch, r
 
     context = zmq.Context()
     handshake = input_sock = output_sock = None
+    thread = None
     recv = None
+    outcome = {}
     sender = wire.MsgpackSendSocket()
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -932,8 +936,6 @@ def test_advertise_ready_response_completes_zmq_msgpack_handshake(monkeypatch, r
             output_sock = context.socket(zmq.PULL)
             output_addr = f"ipc://{os.path.join(tmp, 'out.sock')}"
             output_sock.bind(output_addr)
-
-            outcome = {}
 
             def engine_side():
                 try:
@@ -982,10 +984,14 @@ def test_advertise_ready_response_completes_zmq_msgpack_handshake(monkeypatch, r
             assert "error" not in outcome, f"handshake failed: {outcome.get('error')!r}"
             recv = outcome["recv"]
     finally:
+        if thread is not None:
+            thread.join(timeout=10.0)
+        recv = recv or outcome.get("recv")
         if recv is not None:
             recv.close()
         sender.close()
         for sock in (handshake, input_sock, output_sock):
             if sock is not None:
                 sock.close(linger=0)
-        context.destroy(linger=0)
+        if thread is None or not thread.is_alive():
+            context.term()
