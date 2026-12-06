@@ -217,7 +217,8 @@ const IN_GATEWAY_DOCUMENTS: usize = 0;
 /// every page there is, and to links that resolve. No other walk of this
 /// file reads a page of this list, and each name of the list is a page: the
 /// case of the links refuses a name that `docs/` does not hold.
-const DESIGN: [&str; 13] = [
+const DESIGN: [&str; 14] = [
+    "admission-spec.md",
     "admission.md",
     "design-controller.md",
     "design-decisions.md",
