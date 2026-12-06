@@ -351,7 +351,7 @@ impl EncoderInput {
     }
 
     /// The input as normalized `f32`, owned: a move for floats.
-    pub(crate) fn into_f32(self) -> ArrayD<f32> {
+    pub fn into_f32(self) -> ArrayD<f32> {
         match self {
             Self::F32(array) => array,
             other => other.as_f32().into_owned(),

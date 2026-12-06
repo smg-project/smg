@@ -371,7 +371,7 @@ impl PreProcessorConfig {
     /// Get patch size as a simple usize.
     ///
     /// Returns the height value from PatchSize if available, falling back to provided default.
-    pub(crate) fn get_patch_size(&self, default: usize) -> usize {
+    pub fn get_patch_size(&self, default: usize) -> usize {
         self.patch_size
             .as_ref()
             .and_then(|p| p.height)
@@ -390,7 +390,7 @@ impl PreProcessorConfig {
     }
 
     /// Get image mean as fixed array, with fallback to CLIP defaults.
-    pub(crate) fn get_image_mean(&self) -> [f64; 3] {
+    pub fn get_image_mean(&self) -> [f64; 3] {
         self.image_mean
             .as_ref()
             .and_then(|v| {
@@ -404,7 +404,7 @@ impl PreProcessorConfig {
     }
 
     /// Get image std as fixed array, with fallback to CLIP defaults.
-    pub(crate) fn get_image_std(&self) -> [f64; 3] {
+    pub fn get_image_std(&self) -> [f64; 3] {
         self.image_std
             .as_ref()
             .and_then(|v| {
@@ -479,7 +479,7 @@ impl PreProcessorConfig {
     }
 
     /// Get rescale factor with default.
-    pub(crate) fn get_rescale_factor(&self) -> f64 {
+    pub fn get_rescale_factor(&self) -> f64 {
         self.rescale_factor.unwrap_or(1.0 / 255.0)
     }
 
@@ -515,8 +515,8 @@ impl PreProcessorConfig {
     }
 
     // Common default values
-    pub(crate) const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
-    pub(crate) const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
+    pub const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
+    pub const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 }
 
 #[cfg(test)]
