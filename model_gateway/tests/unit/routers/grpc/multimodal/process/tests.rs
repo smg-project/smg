@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use llm_multimodal::{
-    vision::processors::Qwen2VLProcessor, ImageDetail, ImageSource, ModelRegistry, Tokenizer,
-    VideoSamplingInfo, VideoSource,
+    audio::DecodedAudio, vision::processors::Qwen2VLProcessor, AudioSource, ImageDetail,
+    ImageSource, ModelRegistry, Tokenizer, VideoSamplingInfo, VideoSource,
 };
 
 use super::*;
@@ -916,6 +916,64 @@ fn the_intermediate_carries_the_specs_answer_on_the_grids() {
 
     assert!(!intermediate("MiniMax-M3", "minimax_m3_vl").language_model_reads_grids());
     assert!(intermediate("Qwen2-VL-7B-Instruct", "qwen2_vl").language_model_reads_grids());
+}
+
+/// Assembly reads an audio clip for its hash alone: a clip the batch alone
+/// holds reaches the intermediate with no upload and no samples, its hash,
+/// source and sample rate kept; a clip held elsewhere too stays whole.
+#[test]
+fn an_audio_clip_reaches_the_intermediate_without_its_upload_and_samples() {
+    let registry = ModelRegistry::new();
+    let config = serde_json::json!({ "model_type": "qwen2_vl" });
+    let spec = registry
+        .lookup(&ModelMetadata {
+            model_id: "Qwen2-VL-7B-Instruct",
+            tokenizer: &NoTokenizer,
+            config: &config,
+        })
+        .expect("the family's spec");
+    let clip = |hash: &str| {
+        Arc::new(AudioClip::new(
+            Bytes::from(vec![7u8; 44]),
+            DecodedAudio {
+                samples: vec![0.25; 160],
+                sample_rate: 16000,
+            },
+            AudioSource::InlineBytes,
+            hash.to_string(),
+        ))
+    };
+    let shared = clip("shared");
+    let part = PreparedMultimodalPart {
+        preprocessed: PreprocessedEncoderInputs::new(
+            ndarray::Array2::<f32>::zeros((2, 1)),
+            vec![1, 1],
+            vec![(1, 1), (1, 1)],
+        ),
+        media: MediaBatch::Audios(vec![clip("alone"), Arc::clone(&shared)]),
+        prompt_replacements: Vec::new(),
+        search_token_id: None,
+        placeholder_token_id: None,
+        field_layouts: spec.encoder_field_layouts_for(Modality::Audio),
+        keep_on_cpu_keys: Vec::new(),
+        encoder_input_key: None,
+    };
+
+    let intermediate =
+        intermediate_of(vec![part], vec![Vec::new()], spec).expect("one audio batch");
+
+    let MediaBatch::Audios(clips) = &intermediate.batches()[0].media else {
+        panic!("the batch stays an audio batch");
+    };
+    let alone = &clips[0];
+    assert!(alone.raw_bytes.is_empty());
+    assert!(alone.decoded.samples.is_empty());
+    assert_eq!(alone.decoded.sample_rate, 16000);
+    assert_eq!(alone.hash, "alone");
+    assert!(matches!(alone.source, AudioSource::InlineBytes));
+    assert!(Arc::ptr_eq(&clips[1], &shared));
+    assert_eq!(shared.raw_bytes.len(), 44);
+    assert_eq!(shared.decoded.samples.len(), 160);
 }
 
 #[test]
