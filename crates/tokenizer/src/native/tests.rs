@@ -7094,6 +7094,41 @@ fn fixed_texts_match_tokenizers_for_every_sentencepiece_shape() {
     }
 }
 
+/// The raw set of a shape holds `<think>` beside its special tokens; the
+/// texts leave it out, so every raw spelling they hold is a special token.
+#[test]
+fn plain_segments_keep_the_normalized_tokens_as_tokenizers_with_special_tokens_as_text() {
+    let mut state = 0x7A1E_5EED_0000_0002u64;
+    let added = ["<s>", "</s>", "<|strip|>", "[note]"];
+    for shape in sentencepiece_shapes() {
+        let tokenizer = sentencepiece_tokenizer(&shape, &mut state);
+        let native = seeded(&tokenizer);
+        let model = tokenizer.get_model();
+        for at_start in [true, false] {
+            let mut reference = plain_tokenizer(&tokenizer, at_start);
+            reference.with_added_vocabulary(tokenizer.get_added_vocabulary().clone());
+            reference.set_encode_special_tokens(true);
+            for round in 0..120 {
+                let mut text = random_text(&mut state, 1 + round % 60, &added);
+                if round % 3 == 1 {
+                    text.insert(0, ' ');
+                }
+                let expected = reference
+                    .encode(text.as_str(), false)
+                    .expect("tokenizers encodes")
+                    .get_ids()
+                    .to_vec();
+                assert_eq!(
+                    native.encode_plain_keeping_normalized(Some(model), &text, at_start),
+                    Ok(expected),
+                    "{}: {text:?} (at_start {at_start})",
+                    shape.name
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn plain_segments_match_tokenizers_without_its_added_vocabulary_for_every_sentencepiece_shape() {
     let mut state = 0x7A1E_5EED_0000_0001u64;

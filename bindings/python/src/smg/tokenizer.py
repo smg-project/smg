@@ -141,8 +141,8 @@ _UNSUPPORTED_CHAT_ARGUMENTS = {
     "return_dict": "render_chat() returns the text, the ids and how they were rendered",
     "return_assistant_tokens_mask": "SMG's renderers record no assistant spans",
     "tokenizer_kwargs": "chat prompts encode without special tokens, as SMG serving encodes them",
-    "sanitize_control_tokens": "SMG serving has no such switch: control-token text in a message "
-    "encodes as its renderer encodes it",
+    "sanitize_control_tokens": "read from tokenizer_config.json when the tokenizer loads, as the "
+    "gateway reads it at startup",
 }
 
 # Template variables SMG's render context fills itself, which a keyword

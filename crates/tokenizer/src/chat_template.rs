@@ -5,8 +5,11 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
-    fs, io, iter,
+    cell::Cell,
+    collections::{hash_map::RandomState, HashMap, HashSet},
+    fs,
+    hash::{BuildHasher, Hasher},
+    io, iter,
     ops::Range,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -3086,9 +3089,59 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
 fn python_random_filter(state: &State, value: &Value) -> Result<Value, MinijinjaError> {
     if value.kind() == ValueKind::Iterable {
         let items: Vec<Value> = value.try_iter()?.collect();
-        return minijinja_contrib::filters::random(state, &Value::from(items));
+        return python_random_filter(state, &Value::from(items));
     }
-    minijinja_contrib::filters::random(state, value)
+    let seeded = state
+        .lookup("RAND_SEED")
+        .is_some_and(|seed| u64::try_from(seed).is_ok());
+    match SHARED_DRAWS.get() {
+        Some(bits) if !seeded && matches!(value.kind(), ValueKind::Seq | ValueKind::String) => {
+            // minijinja-contrib's generator and pick (its generator type is
+            // private to it), the state kept by `draws_from`.
+            let mut bits = bits;
+            bits ^= bits << 13;
+            bits ^= bits >> 7;
+            bits ^= bits << 17;
+            SHARED_DRAWS.set(Some(bits));
+            let len = value.len().unwrap_or(0);
+            let index = ((bits as f64) / (u64::MAX as f64) * len as f64) as usize;
+            let selected = value.get_item_by_index(index)?;
+            match selected.as_str() {
+                Some(text) if value.kind() == ValueKind::String && value.is_safe() => {
+                    Ok(Value::from_safe_string(text.to_string()))
+                }
+                _ => Ok(selected),
+            }
+        }
+        _ => minijinja_contrib::filters::random(state, value),
+    }
+}
+
+thread_local! {
+    /// The generator state the `random` draws of a render take inside
+    /// [`draws_from`] where its context sets no `RAND_SEED`.
+    static SHARED_DRAWS: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// A seed for [`draws_from`], drawn as minijinja-contrib's `random` filter
+/// draws its own for a render.
+pub(crate) fn draw_seed() -> u64 {
+    RandomState::new().build_hasher().finish()
+}
+
+/// `render` with the `random` draws of its render on this thread taken
+/// from `seed` where its context sets no `RAND_SEED`: two renders handed
+/// one seed draw alike, as one render seeded by `RAND_SEED` draws the same
+/// each time.
+pub(crate) fn draws_from<T>(seed: u64, render: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARED_DRAWS.set(self.0);
+        }
+    }
+    let _restore = Restore(SHARED_DRAWS.replace(Some(seed)));
+    render()
 }
 
 /// `str(value)` as Jinja2's string filters apply it: a string is itself, a
@@ -3503,7 +3556,7 @@ fn strftime(
 /// `SOURCE_DATE_EPOCH` (seconds since the Unix epoch, the reproducible-builds
 /// convention), that instant in local time, read once, so a prompt that writes
 /// the date can be reproduced on another day.
-fn render_instant() -> DateTime<FixedOffset> {
+pub(crate) fn render_instant() -> DateTime<FixedOffset> {
     static SOURCE_DATE_EPOCH: OnceLock<Option<DateTime<FixedOffset>>> = OnceLock::new();
     SOURCE_DATE_EPOCH
         .get_or_init(|| {
