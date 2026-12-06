@@ -138,14 +138,16 @@ impl<K: Clone + Eq + Hash> Order<K> {
         }
     }
 
-    /// The stamp of the entry that stands for `id`.
-    #[cfg(test)]
+    /// The stamp of the entry that stands for `id`. Every entry joins at the
+    /// back with the next sequence, so the queue is in sequence order and the
+    /// entry is found by a binary search.
     fn stamp_of(&self, id: &K) -> Option<DateTime<Utc>> {
         let seq = *self.live.get(id)?;
-        self.queue
-            .iter()
-            .find(|(_, entry, _)| *entry == seq)
-            .map(|(stamp, _, _)| *stamp)
+        let at = self
+            .queue
+            .binary_search_by_key(&seq, |(_, entry, _)| *entry)
+            .ok()?;
+        Some(self.queue[at].0)
     }
 
     /// Evicts from the front while the entry there is expired at `now` or the
@@ -1018,9 +1020,11 @@ impl InnerStore {
     /// unless a record of another tenant stands under the id: that record
     /// stays and the write is refused. One lookup finds the id for the check
     /// and the write. Only a write that meets another tenant's record drops
-    /// what is over `bounds` at `now` and looks again, so a record past the
-    /// retention refuses no write, as for an absent write; every other write
-    /// takes the steps of [`Self::insert`].
+    /// what is over `bounds` at `now` and looks again; where the pass ends
+    /// before that record (the count bound queued it again behind a newer
+    /// entry), its own stamp decides. So a record past the retention refuses
+    /// no write, as for an absent write; every other write takes the steps of
+    /// [`Self::insert`].
     fn insert_unless_held(
         &mut self,
         stored: Arc<StoredResponse>,
@@ -1032,7 +1036,14 @@ impl InnerStore {
             Entry::Occupied(held) if held.get().tenant != stored.tenant => {
                 self.evict(bounds, now);
                 if self.responses.contains_key(&entry) {
-                    return Err(id_held_by_another_record());
+                    let past_retention = self
+                        .order
+                        .stamp_of(&entry)
+                        .is_some_and(|stamp| bounds.expired(stamp, now));
+                    if !past_retention {
+                        return Err(id_held_by_another_record());
+                    }
+                    self.remove(&entry);
                 }
                 self.responses.insert(entry.clone(), stored.clone())
             }

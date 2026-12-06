@@ -2334,6 +2334,54 @@ async fn a_write_over_an_expired_record_of_its_tenant_keeps_its_place() {
     assert_eq!(store.stats().response_count, 0);
 }
 
+/// A running record the count bound passed over is queued again behind a
+/// newer entry, where the pass of a write ends before it: its own stamp
+/// decides whether it refuses a write of another tenant under its id.
+#[tokio::test]
+async fn a_record_queued_again_is_judged_by_its_own_stamp() {
+    for (age, stored) in [(61, true), (40, false)] {
+        let store = MemoryResponseStorage::with_config(&MemoryConfig {
+            max_responses: 2,
+            retention_secs: Some(60),
+            ..MemoryConfig::default()
+        });
+        let base = Utc::now();
+        let at = |seconds: i64| base - TimeDelta::seconds(age - seconds);
+        let held = tenant_record("resp_held", Some("a"), "old");
+        assert!(store.store_response_if_absent_at(held, at(0)).is_ok());
+        // Two finished records over the bound: the running one is queued
+        // again behind them and the older finished one goes.
+        for (seconds, id) in [(30, "resp_done_1"), (31, "resp_done_2")] {
+            let mut done = tenant_record(id, Some("a"), "done");
+            done.raw_response["status"] = json!("completed");
+            assert!(store.store_response_if_absent_at(done, at(seconds)).is_ok());
+        }
+        assert_eq!(store.stats().response_count, 2);
+
+        let written = store
+            .store_response(tenant_record("resp_held", Some("b"), "new"))
+            .await;
+        let kept = store
+            .get_response(&ResponseId::from("resp_held"))
+            .await
+            .unwrap()
+            .expect("a record under the id");
+        if stored {
+            assert!(written.is_ok(), "{age}: {written:?}");
+            assert_eq!(kept.tenant.as_deref(), Some("b"));
+            assert_eq!(kept.raw_response["text"], "new");
+        } else {
+            assert!(
+                matches!(written, Err(ResponseStorageError::StorageError(_))),
+                "{age}: {written:?}"
+            );
+            assert_eq!(kept.tenant.as_deref(), Some("a"));
+            assert_eq!(kept.raw_response["text"], "old");
+        }
+        assert_eq!(store.stats().response_count, 2);
+    }
+}
+
 /// A conditional write that meets a closed record copies it behind the lock,
 /// as a lookup does: the lock covers the check and one reference count, so a
 /// store or a lookup does not wait for the copy of a large record.
