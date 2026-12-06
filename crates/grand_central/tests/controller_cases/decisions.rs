@@ -105,17 +105,17 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
             .await
             .expect("the stream opens")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor: 0,
-                frame: Some(gateway_frame::Frame::Hello(hello)),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = 0;
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .expect("the stream takes the Hello");
@@ -143,17 +143,19 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
             .into_inner();
         for id in 0..window {
             requests
-                .send(DecideRequest {
-                    request_id: id.to_be_bytes().to_vec(),
-                    facts: Some(RequestFacts {
-                        model: MODEL.to_owned(),
-                        seed: u64::from(id),
-                        budget_micros: 5_000_000,
-                        ..RequestFacts::default()
-                    }),
-                    constraints: None,
-                    again: false,
-                    ..Default::default()
+                .send({
+                    let mut decide_request = DecideRequest::default();
+                    decide_request.request_id = id.to_be_bytes().to_vec();
+                    decide_request.facts = Some({
+                        let mut request_facts = RequestFacts::default();
+                        request_facts.model = MODEL.to_owned();
+                        request_facts.seed = u64::from(id);
+                        request_facts.budget_micros = 5_000_000;
+                        request_facts
+                    });
+                    decide_request.constraints = None;
+                    decide_request.again = false;
+                    decide_request
                 })
                 .await
                 .expect("the stream takes the request");
@@ -178,7 +180,7 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
                     assert!(workers.contains(&target), "{target}");
                     decided += 1;
                 }
-                Some(decide_answer::Answer::Credit(Credit { window: grant })) => {
+                Some(decide_answer::Answer::Credit(Credit { window: grant, .. })) => {
                     assert!(answer.request_id.is_empty());
                     assert_eq!((grant, decided % grant), (window / 2, 0));
                     credit += grant;
@@ -191,15 +193,17 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
         // A request that brings no budget has none left: the gateway's to
         // decide, and counted at its reason on the controller's scrape.
         requests
-            .send(DecideRequest {
-                request_id: vec![0xff],
-                facts: Some(RequestFacts {
-                    model: MODEL.to_owned(),
-                    ..RequestFacts::default()
-                }),
-                constraints: None,
-                again: false,
-                ..Default::default()
+            .send({
+                let mut decide_request = DecideRequest::default();
+                decide_request.request_id = vec![0xff];
+                decide_request.facts = Some({
+                    let mut request_facts = RequestFacts::default();
+                    request_facts.model = MODEL.to_owned();
+                    request_facts
+                });
+                decide_request.constraints = None;
+                decide_request.again = false;
+                decide_request
             })
             .await
             .expect("the stream takes the request");
@@ -280,17 +284,17 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
             .await
             .expect("the stream opens")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor: 0,
-                frame: Some(gateway_frame::Frame::Hello(hello)),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = 0;
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .expect("the stream takes the Hello");
@@ -313,21 +317,22 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
         // The add of a worker whose policy turns its probes off: the call's
         // connect signal readies it. No call asks for a build: there is
         // none.
-        let request = RegisterWorkerRequest {
-            spec: Some(WorkerSpec {
-                url: "http://w.fleet:8000".to_owned(),
-                wire: WireMode::Grpc as i32,
-                role: proto::Role::Single as i32,
-                models: vec![MODEL.to_owned()],
-                health_policy: Some(proto::HealthPolicy {
-                    disabled: true,
-                    ..Default::default()
-                }),
-                ..WorkerSpec::default()
-            }),
-            mode: Mode::Add as i32,
-            wait_ready: false,
-        };
+        let mut request = RegisterWorkerRequest::default();
+        request.spec = Some({
+            let mut worker_spec = WorkerSpec::default();
+            worker_spec.url = "http://w.fleet:8000".to_owned();
+            worker_spec.wire = WireMode::Grpc as i32;
+            worker_spec.role = proto::Role::Single as i32;
+            worker_spec.models = vec![MODEL.to_owned()];
+            worker_spec.health_policy = Some({
+                let mut health_policy = proto::HealthPolicy::default();
+                health_policy.disabled = true;
+                health_policy
+            });
+            worker_spec
+        });
+        request.mode = Mode::Add as i32;
+        request.wait_ready = false;
         let added = operator
             .register_worker(stating(Some("operator-w"), request))
             .await
@@ -344,17 +349,19 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
         loop {
             asked += 1;
             requests
-                .send(DecideRequest {
-                    request_id: asked.to_be_bytes().to_vec(),
-                    facts: Some(RequestFacts {
-                        model: MODEL.to_owned(),
-                        seed: u64::from(asked),
-                        budget_micros: 5_000_000,
-                        ..RequestFacts::default()
-                    }),
-                    constraints: None,
-                    again: false,
-                    ..Default::default()
+                .send({
+                    let mut decide_request = DecideRequest::default();
+                    decide_request.request_id = asked.to_be_bytes().to_vec();
+                    decide_request.facts = Some({
+                        let mut request_facts = RequestFacts::default();
+                        request_facts.model = MODEL.to_owned();
+                        request_facts.seed = u64::from(asked);
+                        request_facts.budget_micros = 5_000_000;
+                        request_facts
+                    });
+                    decide_request.constraints = None;
+                    decide_request.again = false;
+                    decide_request
                 })
                 .await
                 .expect("the stream takes the request");
@@ -550,14 +557,16 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
                     .expect("a session")
                     .into_inner();
                 frames
-                    .send(GatewayFrame {
-                        frame: Some(gateway_frame::Frame::Hello(Hello {
-                            gateway_id: GATEWAY.to_owned(),
-                            protocol_min: 2,
-                            protocol_max: 2,
-                            ..Hello::default()
-                        })),
-                        ..GatewayFrame::default()
+                    .send({
+                        let mut built = GatewayFrame::default();
+                        built.frame = Some(gateway_frame::Frame::Hello({
+                            let mut hello = Hello::default();
+                            hello.gateway_id = GATEWAY.to_owned();
+                            hello.protocol_min = 2;
+                            hello.protocol_max = 2;
+                            hello
+                        }));
+                        built
                     })
                     .await
                     .expect("the Hello");
@@ -593,17 +602,19 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
                         asks += 1;
                         let asked = Instant::now();
                         requests
-                            .send(DecideRequest {
-                                request_id: request_id.clone(),
-                                facts: Some(RequestFacts {
-                                    model: MODEL.to_owned(),
-                                    prompt_tokens: TOKENS,
-                                    budget_micros: BUDGET_MICROS,
-                                    ..RequestFacts::default()
-                                }),
-                                constraints: None,
-                                again: false,
-                                ..Default::default()
+                            .send({
+                                let mut decide_request = DecideRequest::default();
+                                decide_request.request_id = request_id.clone();
+                                decide_request.facts = Some({
+                                    let mut request_facts = RequestFacts::default();
+                                    request_facts.model = MODEL.to_owned();
+                                    request_facts.prompt_tokens = TOKENS;
+                                    request_facts.budget_micros = BUDGET_MICROS;
+                                    request_facts
+                                });
+                                decide_request.constraints = None;
+                                decide_request.again = false;
+                                decide_request
                             })
                             .await
                             .expect("a request");
@@ -649,15 +660,17 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
                         first = Some(target);
                         let lease_id = answer.leases[0].id;
                         frames
-                            .send(GatewayFrame {
-                                seq: 1,
-                                frame: Some(gateway_frame::Frame::Dispatched(Dispatched {
-                                    lease_id,
-                                    side: Side::Single.into(),
-                                    since_decision_micros: 83,
-                                    ..Dispatched::default()
-                                })),
-                                ..GatewayFrame::default()
+                            .send({
+                                let mut built = GatewayFrame::default();
+                                built.seq = 1;
+                                built.frame = Some(gateway_frame::Frame::Dispatched({
+                                    let mut dispatched = Dispatched::default();
+                                    dispatched.lease_id = lease_id;
+                                    dispatched.side = Side::Single.into();
+                                    dispatched.since_decision_micros = 83;
+                                    dispatched
+                                }));
+                                built
                             })
                             .await
                             .expect("a dispatch");
@@ -757,14 +770,16 @@ async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
                     .expect("a session")
                     .into_inner();
                 frames
-                    .send(GatewayFrame {
-                        frame: Some(gateway_frame::Frame::Hello(Hello {
-                            gateway_id: GATEWAY.to_owned(),
-                            protocol_min: 2,
-                            protocol_max: 2,
-                            ..Hello::default()
-                        })),
-                        ..GatewayFrame::default()
+                    .send({
+                        let mut built = GatewayFrame::default();
+                        built.frame = Some(gateway_frame::Frame::Hello({
+                            let mut hello = Hello::default();
+                            hello.gateway_id = GATEWAY.to_owned();
+                            hello.protocol_min = 2;
+                            hello.protocol_max = 2;
+                            hello
+                        }));
+                        built
                     })
                     .await
                     .expect("the Hello");
@@ -784,7 +799,13 @@ async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
                     .await
                     .expect("a decide stream")
                     .into_inner();
-                let stated = |form: Form| Some(Identity { form: Some(form) });
+                let stated = |form: Form| {
+                    Some({
+                        let mut identity = Identity::default();
+                        identity.form = Some(form);
+                        identity
+                    })
+                };
                 let acme = fingerprint(b"acme");
                 // Each frame: its model, its tenant, its band, and the
                 // profile that decides it, or none where no binding takes
@@ -811,18 +832,21 @@ async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
                 for (at, (model, tenant, priority, profile)) in frames_asked.into_iter().enumerate()
                 {
                     requests
-                        .send(DecideRequest {
-                            request_id: vec![b'r', u8::try_from(at).expect("a short list")],
-                            facts: Some(RequestFacts {
-                                model: model.to_owned(),
-                                tenant,
-                                priority,
-                                budget_micros: 1_470_000,
-                                ..RequestFacts::default()
-                            }),
-                            constraints: None,
-                            again: false,
-                            ..Default::default()
+                        .send({
+                            let mut decide_request = DecideRequest::default();
+                            decide_request.request_id =
+                                vec![b'r', u8::try_from(at).expect("a short list")];
+                            decide_request.facts = Some({
+                                let mut request_facts = RequestFacts::default();
+                                request_facts.model = model.to_owned();
+                                request_facts.tenant = tenant;
+                                request_facts.priority = priority;
+                                request_facts.budget_micros = 1_470_000;
+                                request_facts
+                            });
+                            decide_request.constraints = None;
+                            decide_request.again = false;
+                            decide_request
                         })
                         .await
                         .expect("a request");
@@ -915,16 +939,15 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
                 .await
                 .expect("a session")
                 .into_inner();
-            let hello = Hello {
-                gateway_id: GATEWAY.to_owned(),
-                protocol_min: 2,
-                protocol_max: 2,
-                ..Hello::default()
-            };
+            let mut hello = Hello::default();
+            hello.gateway_id = GATEWAY.to_owned();
+            hello.protocol_min = 2;
+            hello.protocol_max = 2;
             frames
-                .send(GatewayFrame {
-                    frame: Some(gateway_frame::Frame::Hello(hello)),
-                    ..GatewayFrame::default()
+                .send({
+                    let mut built = GatewayFrame::default();
+                    built.frame = Some(gateway_frame::Frame::Hello(hello));
+                    built
                 })
                 .await
                 .expect("the Hello");
@@ -943,18 +966,17 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
             // second goes to the least booked worker, the other one.
             let mut placed = Vec::new();
             for n in 0..2_u32 {
-                let facts = RequestFacts {
-                    model: MODEL.to_owned(),
-                    phase: proto::Phase::Prefill.into(),
-                    prompt_tokens: 3_000,
-                    budget_micros: 5_000_000,
-                    ..RequestFacts::default()
-                };
+                let mut facts = RequestFacts::default();
+                facts.model = MODEL.to_owned();
+                facts.phase = proto::Phase::Prefill.into();
+                facts.prompt_tokens = 3_000;
+                facts.budget_micros = 5_000_000;
                 requests
-                    .send(DecideRequest {
-                        request_id: n.to_be_bytes().to_vec(),
-                        facts: Some(facts),
-                        ..Default::default()
+                    .send({
+                        let mut decide_request = DecideRequest::default();
+                        decide_request.request_id = n.to_be_bytes().to_vec();
+                        decide_request.facts = Some(facts);
+                        decide_request
                     })
                     .await
                     .expect("a request");
@@ -1050,20 +1072,20 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
             .await
             .expect("the stream opens")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            locality: Some(Locality {
-                zone: "zone-s".to_owned(),
-                ..Locality::default()
-            }),
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
+        hello.locality = Some({
+            let mut locality = Locality::default();
+            locality.zone = "zone-s".to_owned();
+            locality
+        });
         frames
-            .send(GatewayFrame {
-                frame: Some(gateway_frame::Frame::Hello(hello)),
-                ..GatewayFrame::default()
+            .send({
+                let mut built = GatewayFrame::default();
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .expect("the stream takes the Hello");
@@ -1083,14 +1105,16 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
             .expect("a present gateway's stream opens")
             .into_inner();
         requests
-            .send(DecideRequest {
-                request_id: b"request-s".to_vec(),
-                facts: Some(RequestFacts {
-                    model: MODEL.to_owned(),
-                    budget_micros: 5_000_000,
-                    ..RequestFacts::default()
-                }),
-                ..Default::default()
+            .send({
+                let mut decide_request = DecideRequest::default();
+                decide_request.request_id = b"request-s".to_vec();
+                decide_request.facts = Some({
+                    let mut request_facts = RequestFacts::default();
+                    request_facts.model = MODEL.to_owned();
+                    request_facts.budget_micros = 5_000_000;
+                    request_facts
+                });
+                decide_request
             })
             .await
             .expect("the stream takes the request");
@@ -1104,10 +1128,8 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
         };
         let lease_id = decided.leases[0].id;
 
-        let asked = SnapshotRequest {
-            slices: vec![Slice::Leases.into()],
-            ..SnapshotRequest::default()
-        };
+        let mut asked = SnapshotRequest::default();
+        asked.slices = vec![Slice::Leases.into()];
         let mut told = async || {
             let answer = operator
                 .get_snapshot(stating(Some("operator"), asked.clone()))
@@ -1133,14 +1155,16 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
         assert!(lease.dispatch_ttl_ms > 0, "it waits for its dispatch");
 
         frames
-            .send(GatewayFrame {
-                seq: 1,
-                frame: Some(gateway_frame::Frame::Dispatched(Dispatched {
-                    lease_id,
-                    side: Side::Single.into(),
-                    ..Dispatched::default()
-                })),
-                ..GatewayFrame::default()
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 1;
+                built.frame = Some(gateway_frame::Frame::Dispatched({
+                    let mut dispatched = Dispatched::default();
+                    dispatched.lease_id = lease_id;
+                    dispatched.side = Side::Single.into();
+                    dispatched
+                }));
+                built
             })
             .await
             .expect("the stream takes the dispatch");
@@ -1163,10 +1187,8 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
         }
         // The gateway itself, while its session and its decide stream stand
         // and its one lease is dispatched.
-        let asked = SnapshotRequest {
-            slices: vec![Slice::Gateways.into()],
-            ..SnapshotRequest::default()
-        };
+        let mut asked = SnapshotRequest::default();
+        asked.slices = vec![Slice::Gateways.into()];
         let answer = operator
             .get_snapshot(stating(Some("operator"), asked))
             .await

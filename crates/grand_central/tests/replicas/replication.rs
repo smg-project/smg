@@ -258,20 +258,22 @@ struct Standby {
 }
 
 fn place(seq: u64, term: u64) -> proto::ReplicaHello {
-    proto::ReplicaHello {
-        replica_id: STANDBY.to_owned(),
-        last_applied_seq: seq,
-        term_seen: term,
-        max_backlog: 0,
-        last_applied_term: term,
-    }
+    let mut replica_hello = proto::ReplicaHello::default();
+    STANDBY.clone_into(&mut replica_hello.replica_id);
+    replica_hello.last_applied_seq = seq;
+    replica_hello.term_seen = term;
+    replica_hello.max_backlog = 0;
+    replica_hello.last_applied_term = term;
+    replica_hello
 }
 
 async fn replicate(addr: SocketAddr, hello: proto::ReplicaHello) -> Result<Standby, Status> {
     let (frames, sent) = mpsc::channel(16);
     frames
-        .send(proto::ReplicaFrame {
-            frame: Some(Frame::Hello(hello)),
+        .send({
+            let mut replica_frame = proto::ReplicaFrame::default();
+            replica_frame.frame = Some(Frame::Hello(hello));
+            replica_frame
         })
         .await
         .expect("the stream's own channel");
@@ -578,9 +580,10 @@ impl Twin {
                 .workers
                 .iter()
                 .map(|row| {
-                    let row = proto::WorkerRow {
-                        admitted_age_ms: 0,
-                        ..row.clone()
+                    let row = {
+                        let mut worker_row = row.clone();
+                        worker_row.admitted_age_ms = 0;
+                        worker_row
                     };
                     (row.id, row)
                 })

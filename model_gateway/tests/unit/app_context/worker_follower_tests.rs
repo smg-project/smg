@@ -1961,9 +1961,10 @@ async fn leases_the_controller_holds<T>(
         .expect("the control listener accepts");
     let listed = async {
         loop {
-            let mut read = Request::new(SnapshotRequest {
-                slices: vec![Slice::Leases.into()],
-                ..SnapshotRequest::default()
+            let mut read = Request::new({
+                let mut snapshot_request = SnapshotRequest::default();
+                snapshot_request.slices = vec![Slice::Leases.into()];
+                snapshot_request
             });
             let operator = AsciiMetadataValue::from_static("operator");
             read.metadata_mut().insert("x-smg-principal", operator);
@@ -4524,9 +4525,10 @@ async fn vetoes_the_controller_holds(control: SocketAddr) -> u32 {
     let mut client = GrandCentralClient::connect(format!("http://{control}"))
         .await
         .expect("the control listener accepts");
-    let mut read = Request::new(SnapshotRequest {
-        slices: vec![Slice::Health.into()],
-        ..SnapshotRequest::default()
+    let mut read = Request::new({
+        let mut snapshot_request = SnapshotRequest::default();
+        snapshot_request.slices = vec![Slice::Health.into()];
+        snapshot_request
     });
     let operator = AsciiMetadataValue::from_static("operator");
     read.metadata_mut().insert("x-smg-principal", operator);

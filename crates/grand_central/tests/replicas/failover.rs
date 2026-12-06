@@ -165,22 +165,25 @@ async fn through_the_door_as(
     engine: SocketAddr,
     role: proto::Role,
 ) -> Result<u64, String> {
-    let ask = proto::RegisterWorkerRequest {
-        spec: Some(proto::WorkerSpec {
-            url: format!("http://{engine}"),
-            wire: proto::WireMode::Grpc.into(),
-            role: role.into(),
-            runtime: RuntimeType::Vllm.as_str().to_owned(),
-            models: vec![MODEL.to_owned()],
-            health_policy: Some(proto::HealthPolicy {
-                disabled: true,
-                ..proto::HealthPolicy::default()
-            }),
-            ..proto::WorkerSpec::default()
-        }),
-        mode: Mode::Add.into(),
-        wait_ready: false,
-    };
+    let mut ask = proto::RegisterWorkerRequest::default();
+    ask.spec = Some({
+        let mut worker_spec = proto::WorkerSpec::default();
+        worker_spec.url = format!("http://{engine}");
+        worker_spec.wire = proto::WireMode::Grpc.into();
+        worker_spec.role = role.into();
+        RuntimeType::Vllm
+            .as_str()
+            .clone_into(&mut worker_spec.runtime);
+        worker_spec.models = vec![MODEL.to_owned()];
+        worker_spec.health_policy = Some({
+            let mut health_policy = proto::HealthPolicy::default();
+            health_policy.disabled = true;
+            health_policy
+        });
+        worker_spec
+    });
+    ask.mode = Mode::Add.into();
+    ask.wait_ready = false;
     let asked = Instant::now();
     loop {
         match door.register_worker(stating(ask.clone())).await {
@@ -248,10 +251,8 @@ fn dialed(replica: &Replica) -> Endpoint {
 /// The single leases the leader behind `door` holds, as its operator reads
 /// them.
 async fn leases(door: &mut GrandCentralClient<Channel>) -> Result<Vec<proto::LeaseRow>, String> {
-    let asked = proto::SnapshotRequest {
-        slices: vec![Slice::Leases.into()],
-        ..proto::SnapshotRequest::default()
-    };
+    let mut asked = proto::SnapshotRequest::default();
+    asked.slices = vec![Slice::Leases.into()];
     door.get_snapshot(stating(asked))
         .await
         .map(|told| told.into_inner().leases)
@@ -275,21 +276,22 @@ fn ended(error: &client::Error) -> bool {
 /// which a gateway hears at its next report: it opens its session again
 /// and says the report there. The case does both, inside the room.
 async fn placed(gateway: &mut Client, replica: &Replica, key: u64, n: u64) -> Result<u64, String> {
-    let ask = DecideRequest {
-        request_id: format!("ask-{n}").into_bytes(),
-        facts: Some(RequestFacts {
-            model: MODEL.to_owned(),
-            seed: n,
-            budget_micros: 5_000_000,
-            session_key: Some(Identity {
-                form: Some(Form::Hash(key)),
-            }),
-            ..RequestFacts::default()
-        }),
-        constraints: None,
-        again: false,
-        ..Default::default()
-    };
+    let mut ask = DecideRequest::default();
+    ask.request_id = format!("ask-{n}").into_bytes();
+    ask.facts = Some({
+        let mut request_facts = RequestFacts::default();
+        MODEL.clone_into(&mut request_facts.model);
+        request_facts.seed = n;
+        request_facts.budget_micros = 5_000_000;
+        request_facts.session_key = Some({
+            let mut identity = Identity::default();
+            identity.form = Some(Form::Hash(key));
+            identity
+        });
+        request_facts
+    });
+    ask.constraints = None;
+    ask.again = false;
     let began = Instant::now();
     let answer = loop {
         match gateway.decide(ask.clone()).await {
@@ -314,10 +316,11 @@ async fn placed(gateway: &mut Client, replica: &Replica, key: u64, n: u64) -> Re
     };
     let worker = pick.targets.first().ok_or("a pick with no target")?.id;
     for lease in leases {
-        let released = Released {
-            what: Some(released::What::LeaseId(lease.id)),
-            reason: released::Reason::ClientGone.into(),
-            ..Released::default()
+        let released = {
+            let mut built = Released::default();
+            built.what = Some(released::What::LeaseId(lease.id));
+            built.reason = released::Reason::ClientGone.into();
+            built
         };
         let reported = match gateway.released(released).await {
             Err(error) if ended(&error) => {
@@ -612,10 +615,11 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
         // A watch from the start, or from the place of the last event its
         // watcher took.
         let watch_after = |(resume_seq, resume_term): (u64, u64)| {
-            let mut watch = Request::new(proto::WatchWorkersRequest {
-                resume_seq,
-                resume_term,
-                ..Default::default()
+            let mut watch = Request::new({
+                let mut watch_workers_request = proto::WatchWorkersRequest::default();
+                watch_workers_request.resume_seq = resume_seq;
+                watch_workers_request.resume_term = resume_term;
+                watch_workers_request
             });
             watch
                 .metadata_mut()
@@ -1066,10 +1070,9 @@ async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head()
         // at the head.
         let wait = Duration::from_secs(30);
         let asked = Instant::now();
-        let down = proto::StepDownRequest {
-            successor: String::new(),
-            wait_ms: 30_000,
-        };
+        let mut down = proto::StepDownRequest::default();
+        down.successor = String::new();
+        down.wait_ms = 30_000;
         let answered = door.step_down(stating(down)).await;
         let answered = answered.expect("the leader steps down");
         assert_eq!(answered.into_inner(), proto::Ack::default());
@@ -1180,33 +1183,33 @@ async fn a_request_in_flight_keeps_its_lease_at_the_standby_that_takes_the_lead(
 
         // A request takes its lease at the leader, and its dispatch is
         // reported.
-        let ask = DecideRequest {
-            request_id: b"in-flight".to_vec(),
-            facts: Some(RequestFacts {
-                model: MODEL.to_owned(),
-                budget_micros: 5_000_000,
-                ..RequestFacts::default()
-            }),
-            ..Default::default()
-        };
+        let mut ask = DecideRequest::default();
+        ask.request_id = b"in-flight".to_vec();
+        ask.facts = Some({
+            let mut request_facts = RequestFacts::default();
+            request_facts.model = MODEL.to_owned();
+            request_facts.budget_micros = 5_000_000;
+            request_facts
+        });
         let (decision, _) = link.ask(ask, ROOM).await.expect("the leader answers");
         let (Some(Outcome::Pick(_)), [held]) = (&decision.outcome, decision.leases.as_slice())
         else {
             panic!("a single's pick under one lease: {decision:?}");
         };
-        link.queue_frame(gateway_frame::Frame::Dispatched(proto::Dispatched {
-            lease_id: held.id,
-            target_index: held.target_index,
-            side: held.side,
-            since_decision_micros: 0,
+        link.queue_frame(gateway_frame::Frame::Dispatched({
+            let mut dispatched = proto::Dispatched::default();
+            dispatched.lease_id = held.id;
+            dispatched.target_index = held.target_index;
+            dispatched.side = held.side;
+            dispatched.since_decision_micros = 0;
+            dispatched
         }));
 
         // The leader lets its lease go. The link dials the standby until
         // it leads: the pages behind its hello list the request's lease.
-        let down = proto::StepDownRequest {
-            successor: String::new(),
-            wait_ms: 30_000,
-        };
+        let mut down = proto::StepDownRequest::default();
+        down.successor = String::new();
+        down.wait_ms = 30_000;
         let answered = door.step_down(stating(down)).await;
         answered.expect("the leader steps down");
         let asked = Instant::now();
@@ -1245,11 +1248,12 @@ async fn a_request_in_flight_keeps_its_lease_at_the_standby_that_takes_the_lead(
         // over the session that stands. A report that states no class is
         // refused: its session ends, and the lease leaves a grace period
         // behind that.
-        link.queue_frame(gateway_frame::Frame::Completed(proto::Completed {
-            lease_id: held.id,
-            side: held.side,
-            class: proto::completed::Class::Ok.into(),
-            ..proto::Completed::default()
+        link.queue_frame(gateway_frame::Frame::Completed({
+            let mut built = proto::Completed::default();
+            built.lease_id = held.id;
+            built.side = held.side;
+            built.class = proto::completed::Class::Ok.into();
+            built
         }));
         let ended = Instant::now();
         while !leases(&mut promoted)
@@ -1360,16 +1364,15 @@ async fn a_pair_in_flight_keeps_both_sides_at_the_standby_that_takes_the_lead() 
 
         // A request takes its pair's lease at the leader, a side each, and
         // both dispatches are reported.
-        let ask = DecideRequest {
-            request_id: b"pair-in-flight".to_vec(),
-            facts: Some(RequestFacts {
-                model: MODEL.to_owned(),
-                budget_micros: 5_000_000,
-                phase: proto::Phase::Prefill.into(),
-                ..RequestFacts::default()
-            }),
-            ..Default::default()
-        };
+        let mut ask = DecideRequest::default();
+        ask.request_id = b"pair-in-flight".to_vec();
+        ask.facts = Some({
+            let mut request_facts = RequestFacts::default();
+            request_facts.model = MODEL.to_owned();
+            request_facts.budget_micros = 5_000_000;
+            request_facts.phase = proto::Phase::Prefill.into();
+            request_facts
+        });
         let (decision, _) = link.ask(ask, ROOM).await.expect("the leader answers");
         let (Some(Outcome::Pick(_)), [prefill, decode]) =
             (&decision.outcome, decision.leases.as_slice())
@@ -1378,20 +1381,21 @@ async fn a_pair_in_flight_keeps_both_sides_at_the_standby_that_takes_the_lead() 
         };
         assert_eq!(prefill.id, decode.id, "one id: {decision:?}");
         for side in [prefill, decode] {
-            link.queue_frame(gateway_frame::Frame::Dispatched(proto::Dispatched {
-                lease_id: side.id,
-                target_index: side.target_index,
-                side: side.side,
-                since_decision_micros: 0,
+            link.queue_frame(gateway_frame::Frame::Dispatched({
+                let mut dispatched = proto::Dispatched::default();
+                dispatched.lease_id = side.id;
+                dispatched.target_index = side.target_index;
+                dispatched.side = side.side;
+                dispatched.since_decision_micros = 0;
+                dispatched
             }));
         }
 
         // The leader lets its lease go. The link dials the standby until
         // it leads: the pages behind its hello list the pair's two sides.
-        let down = proto::StepDownRequest {
-            successor: String::new(),
-            wait_ms: 30_000,
-        };
+        let mut down = proto::StepDownRequest::default();
+        down.successor = String::new();
+        down.wait_ms = 30_000;
         let answered = door.step_down(stating(down)).await;
         answered.expect("the leader steps down");
         let asked = Instant::now();
@@ -1431,11 +1435,12 @@ async fn a_pair_in_flight_keeps_both_sides_at_the_standby_that_takes_the_lead() 
         // Each side ends: its report ends that side at the new leader,
         // over the session that stands, and the lease leaves with the last.
         for side in [prefill, decode] {
-            link.queue_frame(gateway_frame::Frame::Completed(proto::Completed {
-                lease_id: side.id,
-                side: side.side,
-                class: proto::completed::Class::Ok.into(),
-                ..proto::Completed::default()
+            link.queue_frame(gateway_frame::Frame::Completed({
+                let mut built = proto::Completed::default();
+                built.lease_id = side.id;
+                built.side = side.side;
+                built.class = proto::completed::Class::Ok.into();
+                built
             }));
         }
         let ended = Instant::now();
@@ -1477,18 +1482,19 @@ const SESSIONS: u64 = 8;
 /// An ask with no decision tells why the link's session ended, where it
 /// did.
 async fn sent_to(link: &Link, id: String, key: u64) -> Result<u64, String> {
-    let ask = DecideRequest {
-        request_id: id.into_bytes(),
-        facts: Some(RequestFacts {
-            model: MODEL.to_owned(),
-            budget_micros: 5_000_000,
-            session_key: Some(Identity {
-                form: Some(Form::Hash(key)),
-            }),
-            ..RequestFacts::default()
-        }),
-        ..Default::default()
-    };
+    let mut ask = DecideRequest::default();
+    ask.request_id = id.into_bytes();
+    ask.facts = Some({
+        let mut request_facts = RequestFacts::default();
+        MODEL.clone_into(&mut request_facts.model);
+        request_facts.budget_micros = 5_000_000;
+        request_facts.session_key = Some({
+            let mut identity = Identity::default();
+            identity.form = Some(Form::Hash(key));
+            identity
+        });
+        request_facts
+    });
     let answered = link.ask(ask, ROOM).await;
     let (decision, _) = answered
         .map_err(|none| format!("no decision: {none:?}; the session: {:?}", link.ended()))?;
@@ -1502,17 +1508,20 @@ async fn sent_to(link: &Link, id: String, key: u64) -> Result<u64, String> {
         .get(at)
         .ok_or("a lease on no target of its pick")?
         .id;
-    link.queue_frame(gateway_frame::Frame::Dispatched(proto::Dispatched {
-        lease_id: held.id,
-        target_index: held.target_index,
-        side: held.side,
-        since_decision_micros: 0,
+    link.queue_frame(gateway_frame::Frame::Dispatched({
+        let mut dispatched = proto::Dispatched::default();
+        dispatched.lease_id = held.id;
+        dispatched.target_index = held.target_index;
+        dispatched.side = held.side;
+        dispatched.since_decision_micros = 0;
+        dispatched
     }));
-    link.queue_frame(gateway_frame::Frame::Completed(proto::Completed {
-        lease_id: held.id,
-        side: held.side,
-        class: proto::completed::Class::Ok.into(),
-        ..proto::Completed::default()
+    link.queue_frame(gateway_frame::Frame::Completed({
+        let mut built = proto::Completed::default();
+        built.lease_id = held.id;
+        built.side = held.side;
+        built.class = proto::completed::Class::Ok.into();
+        built
     }));
     Ok(worker)
 }
@@ -1603,10 +1612,9 @@ async fn a_sessions_pin_follows_its_gateway_to_the_standby_that_takes_the_lead()
 
         // The leader lets its lease go. The link dials the standby until
         // it leads: the pages behind its hello list each session's pin.
-        let down = proto::StepDownRequest {
-            successor: String::new(),
-            wait_ms: 30_000,
-        };
+        let mut down = proto::StepDownRequest::default();
+        down.successor = String::new();
+        down.wait_ms = 30_000;
         let answered = door.step_down(stating(down)).await;
         answered.expect("the leader steps down");
         let asked = Instant::now();

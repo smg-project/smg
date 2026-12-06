@@ -28,6 +28,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // proto3 `optional` needs the flag below protoc 3.15, the oldest the
         // repository's build scripts run under.
         .protoc_arg("--experimental_allow_proto3_optional")
+        // Every generated message, enum and oneof is non-exhaustive, so a
+        // later wire field, value or case breaks no host's build: a host
+        // builds a message from its default and matches with a rest arm.
+        .type_attribute(".", "#[non_exhaustive]")
         .compile_protos(&CONTRACTS, &["contracts"])?;
     Ok(())
 }

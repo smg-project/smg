@@ -515,10 +515,9 @@ async fn a_served_controller_tells_the_overload_word_of_a_worker_its_monitor_jud
         let mut client = GrandCentralClient::connect(format!("http://{addr}"))
             .await
             .expect("the listener accepts");
-        let asked = RegimeRequest {
-            models: vec!["m".to_owned(), "absent".to_owned()],
-            interval_ms: 0,
-        };
+        let mut asked = RegimeRequest::default();
+        asked.models = vec!["m".to_owned(), "absent".to_owned()];
+        asked.interval_ms = 0;
         let mut frames = client
             .watch_regime(stating(Some("autoscaler"), asked))
             .await
@@ -635,14 +634,12 @@ async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
         let mut client = GrandCentralClient::connect(format!("http://{addr}"))
             .await
             .expect("the listener accepts");
-        let asked = SnapshotRequest {
-            slices: vec![
-                Slice::Workers.into(),
-                Slice::Health.into(),
-                Slice::Loads.into(),
-            ],
-            ..SnapshotRequest::default()
-        };
+        let mut asked = SnapshotRequest::default();
+        asked.slices = vec![
+            Slice::Workers.into(),
+            Slice::Health.into(),
+            Slice::Loads.into(),
+        ];
         let (healthy, overloaded) = (HealthFlag::Healthy as u32, HealthFlag::Overloaded as u32);
         let started = Instant::now();
         loop {
@@ -691,16 +688,15 @@ async fn placed(
     answers: &mut Streaming<DecideAnswer>,
     id: u8,
 ) -> Result<bool, String> {
-    let frame = DecideRequest {
-        request_id: vec![b'r', id],
-        facts: Some(RequestFacts {
-            model: "m".to_owned(),
-            priority: 0,
-            budget_micros: 1_470_000,
-            ..RequestFacts::default()
-        }),
-        ..Default::default()
-    };
+    let mut frame = DecideRequest::default();
+    frame.request_id = vec![b'r', id];
+    frame.facts = Some({
+        let mut request_facts = RequestFacts::default();
+        "m".clone_into(&mut request_facts.model);
+        request_facts.priority = 0;
+        request_facts.budget_micros = 1_470_000;
+        request_facts
+    });
     let sent = requests.send(frame).await;
     sent.map_err(|gone| format!("the decide stream: {gone}"))?;
     let answer = answers.message().await;
@@ -798,16 +794,15 @@ async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
             .await
             .expect("a session")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                frame: Some(gateway_frame::Frame::Hello(hello)),
-                ..GatewayFrame::default()
+            .send({
+                let mut built = GatewayFrame::default();
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .expect("the Hello");

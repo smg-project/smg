@@ -48,10 +48,8 @@ async fn the_blocking_client_asks_a_started_controller_from_a_thread_of_its_own(
                         .map(|told| told.subject.clone());
                     let decided = client.decide(ask(b"blocking"))?;
                     // A resume under a term with no place is refused by its field.
-                    let unplaced = WatchWorkersRequest {
-                        resume_term: 1,
-                        ..WatchWorkersRequest::default()
-                    };
+                    let mut unplaced = WatchWorkersRequest::default();
+                    unplaced.resume_term = 1;
                     let refused = match client.watch_workers(unplaced) {
                         Err(client::Error::Status(status)) => {
                             Some((status.code(), status.message().to_owned()))
@@ -154,10 +152,12 @@ async fn a_link_answers_sixty_four_asks_and_reports_the_end_of_each_lease() {
         }
         assert_eq!(harness.leases(GATEWAY), count);
         for (lease_id, side) in leases {
-            link.queue_frame(gateway_frame::Frame::Released(Released {
-                what: Some(released::What::LeaseId(lease_id)),
-                reason: released::Reason::ClientGone.into(),
-                side,
+            link.queue_frame(gateway_frame::Frame::Released({
+                let mut built = Released::default();
+                built.what = Some(released::What::LeaseId(lease_id));
+                built.reason = released::Reason::ClientGone.into();
+                built.side = side;
+                built
             }));
         }
         leases_before_expiry(&harness, &link, GATEWAY, 0, before)
@@ -188,18 +188,22 @@ async fn a_dispatched_lease_is_ended_by_a_report_on_the_links_next_session() {
         // A request in flight holds a clone of the link.
         let held = link.clone();
         let sent = |lease: Lease| {
-            gateway_frame::Frame::Dispatched(Dispatched {
-                lease_id: lease.id,
-                target_index: 0,
-                side: lease.side,
-                since_decision_micros: 0,
+            gateway_frame::Frame::Dispatched({
+                let mut dispatched = Dispatched::default();
+                dispatched.lease_id = lease.id;
+                dispatched.target_index = 0;
+                dispatched.side = lease.side;
+                dispatched.since_decision_micros = 0;
+                dispatched
             })
         };
         let ended = |lease: Lease| {
-            gateway_frame::Frame::Released(Released {
-                what: Some(released::What::LeaseId(lease.id)),
-                reason: released::Reason::ClientGone.into(),
-                side: lease.side,
+            gateway_frame::Frame::Released({
+                let mut built = Released::default();
+                built.what = Some(released::What::LeaseId(lease.id));
+                built.reason = released::Reason::ClientGone.into();
+                built.side = lease.side;
+                built
             })
         };
 
@@ -635,19 +639,23 @@ async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_dema
             .apply("round_robin")
             .expect("a preset of this build applies");
         let stated = [
-            Some(proto::DemandFacts {
-                runtime: 7,
-                references: true,
-                host_pipeline: true,
-                window: 4_096,
-                decoding: 0,
+            Some({
+                let mut demand_facts = proto::DemandFacts::default();
+                demand_facts.runtime = 7;
+                demand_facts.references = true;
+                demand_facts.host_pipeline = true;
+                demand_facts.window = 4_096;
+                demand_facts.decoding = 0;
+                demand_facts
             }),
-            Some(proto::DemandFacts {
-                runtime: 8,
-                references: true,
-                host_pipeline: false,
-                window: 0,
-                decoding: 0,
+            Some({
+                let mut demand_facts = proto::DemandFacts::default();
+                demand_facts.runtime = 8;
+                demand_facts.references = true;
+                demand_facts.host_pipeline = false;
+                demand_facts.window = 0;
+                demand_facts.decoding = 0;
+                demand_facts
             }),
             None,
         ];

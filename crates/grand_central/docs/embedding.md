@@ -348,6 +348,12 @@ The last column names the crate's own features that a feature turns on directly.
 
 - The stock controller is built with it: its binary requires `controller`, which enables it.
 
+**The `protocol` feature.**
+
+- Its generated messages, enums and oneofs (`service::proto`) are non-exhaustive.
+  Build a message from `Default::default()` and set its fields by name, and end a pattern of one in `..`.
+  A `match` on a wire enum or oneof takes a `_` arm.
+
 [Cargo features](../Cargo.toml)
 
 ## A decode chosen after its prefill
