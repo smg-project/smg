@@ -802,18 +802,16 @@ async fn a_pair_is_decoded_where_the_key_of_its_own_binding_stands_on_the_ring()
 
 /// The block size of the model's index of cache events in tokens, and the
 /// bound of the first binding's estimate under [`estimating_stage`]: two
-/// blocks.
-const BLOCK: usize = 16;
-const BOUND: usize = 2 * BLOCK;
+/// blocks. The encode mode's case of the estimate takes both.
+pub(super) const BLOCK: usize = 16;
+pub(super) const BOUND: usize = 2 * BLOCK;
 
 /// A pair stage over two prefills and two decodes of [`MODEL`], under a
 /// spec whose two `pd-pair` bindings are told apart by the estimate of a
 /// prompt's uncached tokens. A pair estimated at [`BOUND`] tokens or more
 /// takes the first binding, whose prefill profile says `cold`. Every other
 /// pair takes the second, whose prefill profile says `warm`. The engine is
-/// handed the caches that a gateway's start hands its own
-/// (`AppContext::engine_caches`): the monitor of the workers' cache
-/// events, which keeps the model's index and its block size. The index is
+/// handed the model's index by [`index_handed_to`], and the index is
 /// handed back with what the two profiles said.
 fn estimating_stage() -> (
     WorkerSelectionStage,
@@ -839,25 +837,47 @@ fn estimating_stage() -> (
         warm = sides("warm"),
     );
     let (spec, said) = hosted_spec(&text, &["cold", "warm"]);
-    let events = Arc::new(KvEventMonitor::new());
-    let index = Arc::new(KvIndex::chain());
-    events.set_index(MODEL, Arc::clone(&index));
-    events.set_block_size(MODEL, BLOCK);
     let policies = &stage.policy_registry;
     let engine = InProcess::new(spec);
+    let index = index_handed_to(&engine, policies, MODEL);
+    policies.set_engine(Box::leak(Box::new(engine)));
+    (stage, registry, said, index)
+}
+
+/// Hands `engine` the caches that a gateway's start hands its own
+/// (`AppContext::engine_caches`): the monitor of the workers' cache
+/// events, which keeps `model`'s index of chains and its block size of
+/// [`BLOCK`] tokens. The index is handed back. The encode mode's case of
+/// the estimate takes it too, so the two cases stand on one wiring.
+pub(super) fn index_handed_to(
+    engine: &InProcess,
+    policies: &PolicyRegistry,
+    model: &str,
+) -> Arc<KvIndex> {
+    let events = Arc::new(KvEventMonitor::new());
+    let index = Arc::new(KvIndex::chain());
+    events.set_index(model, Arc::clone(&index));
+    events.set_block_size(model, BLOCK);
     let caches = EngineCaches::of(Some(events), policies.lent_cell(), false);
     let caches = caches.expect("the monitor's caches");
     engine.affinity().set_indexes(Arc::new(caches));
-    policies.set_engine(Box::leak(Box::new(engine)));
-    (stage, registry, said, index)
+    index
 }
 
 /// The cache events of the worker at `url` store the first block of the
 /// prompts that [`placed_pair`] sends: the index learns that the worker
 /// holds it.
 fn stores_first_block(index: &KvIndex, url: &str) {
-    let held = KvBlock {
-        block_hash: 1,
+    stores_blocks(index, url, 1);
+}
+
+/// The cache events of the worker at `url` store the first `blocks` blocks
+/// of a prompt of the token id seven, as one chain in one event: the index
+/// learns that the worker holds them. The encode mode's case of the
+/// estimate sends such prompts too.
+pub(super) fn stores_blocks(index: &KvIndex, url: &str, blocks: i64) {
+    let held = |block_hash| KvBlock {
+        block_hash,
         token_ids: vec![7; BLOCK],
         block_size: i32::try_from(BLOCK).expect("a block's size"),
         ..Default::default()
@@ -865,7 +885,7 @@ fn stores_first_block(index: &KvIndex, url: &str) {
     let stored = KvCacheEvent {
         event_id: 1,
         data: Some(Data::Stored(KvBlocksStored {
-            blocks: vec![held],
+            blocks: (1..=blocks).map(held).collect(),
             ..Default::default()
         })),
     };
@@ -877,10 +897,10 @@ fn stores_first_block(index: &KvIndex, url: &str) {
     feed.apply(index, &batch);
 }
 
-/// How long the case waits for a list's holders to be read again: the
+/// How long a case waits for a list's holders to be read again: the
 /// engine reads them off a table that stands for a second, and a busy
 /// machine may take longer.
-const READ_WITHIN: Duration = Duration::from_secs(10);
+pub(super) const READ_WITHIN: Duration = Duration::from_secs(10);
 
 /// The prefill profile that decides one pair of `tokens` token ids.
 async fn decided_by(

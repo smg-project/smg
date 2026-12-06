@@ -12,15 +12,18 @@
 //! The last cases hold the shapes an `epd` binding takes beside a match: a
 //! decode profile for each binding with a profile a request names, an
 //! encode profile for each binding, a shadow for each side of a binding's
-//! pair, labels of a binding's own, and a routing key of a binding's own.
-//! Each spec is checked as the first two are, and requests are placed
-//! under it.
+//! pair, labels of a binding's own, a routing key of a binding's own, and
+//! a match on the estimate of a prompt's uncached tokens. Each spec is
+//! checked as the first two are, and requests are placed under it.
 
 use axum::http::StatusCode;
 use smg_grand_central::{document::PolicySpec, engine::Scorer, stages::StageRegistry};
 
 use super::{
-    pair_callers::{said_since, side_shadows, SaysProfile},
+    pair_callers::{
+        index_handed_to, said_since, side_shadows, stores_blocks, SaysProfile, BLOCK, BOUND,
+        READ_WITHIN,
+    },
     tests::{ec_registry, image_intermediate, prepared_ctx, retained_plan},
     *,
 };
@@ -33,6 +36,7 @@ use crate::{
         scheduler::{Class, StaticTenantPolicyResolver},
         TenantRequestMeta,
     },
+    policies::kv_index::index_backend::KvIndex,
     routers::{
         common::{
             place_request::{
@@ -692,5 +696,141 @@ async fn an_encode_requests_pair_follows_the_key_of_its_own_binding() {
         let turned = placed_four(&stage, &registry, tenant, (other, fresh), own).await;
         assert_eq!(taken(&turned, 1), 2, "{tenant}, four keys: {turned:?}");
         assert_eq!(taken(&turned, 2), 2, "{tenant}, four keys: {turned:?}");
+    }
+}
+
+/// The addresses of the encoder, of the second prefill and of the first
+/// decode that [`estimating_stage`] places an encode request over. The
+/// stage checks that each is such a worker of its fleet.
+const ENCODER: &str = "grpc://127.0.0.1:9190";
+const PREFILL: &str = "grpc://127.0.0.1:9192";
+const DECODE: &str = "grpc://127.0.0.1:9193";
+
+/// [`stage_over`] one encoder, two prefills and two decodes of [`MODEL`],
+/// each fit for an EPD set, under a spec whose two `epd` bindings are told
+/// apart by the estimate of a prompt's uncached tokens. A request
+/// estimated at [`BOUND`] tokens or more takes the first binding, whose
+/// prefill profile says `cold`. Every other request takes the second,
+/// whose prefill profile says `warm`. The check takes the estimate in the
+/// `match` of an `epd` binding. [`ENCODER`], [`PREFILL`] and [`DECODE`]
+/// are each a worker of the fleet in that role: a store at another address
+/// reaches no worker, and a step that shows a block is not read would then
+/// pass in silence. The stage's engine is handed the model's index by
+/// [`index_handed_to`], and the index is handed back with what the two
+/// profiles said.
+fn estimating_stage() -> (
+    WorkerSelectionStage,
+    Arc<WorkerRegistry>,
+    Said,
+    Arc<KvIndex>,
+) {
+    let registry = ec_registry(
+        MODEL,
+        &[
+            (9190, WorkerType::Encode, "ECCPUConnector"),
+            (9191, WorkerType::Prefill, "ECCPUConnector"),
+            (9192, WorkerType::Prefill, "ECCPUConnector"),
+            (9193, WorkerType::Decode, "ECCPUConnector"),
+            (9194, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    let sides = |prefill: &str| {
+        let profiles = format!(r#"{{"encode":"items","prefill":"{prefill}","decode":"later"}}"#);
+        format!(r#""plan":"epd","profiles":{profiles}"#)
+    };
+    let bindings = format!(
+        r#"{{"match":{{"model":"*","uncached_tokens":{{"min":{BOUND}}}}},{cold}}},
+           {{"match":{{"model":"*"}},{warm}}}"#,
+        cold = sides("cold"),
+        warm = sides("warm"),
+    );
+    let (says, turns) = (["cold", "warm"], ["items", "later"]);
+    let (stage, registry, said) = stage_over(registry, "", &says, &turns, &bindings);
+    for (url, role) in [
+        (ENCODER, WorkerType::Encode),
+        (PREFILL, WorkerType::Prefill),
+        (DECODE, WorkerType::Decode),
+    ] {
+        let worker = registry.get_by_url(url);
+        let found = worker.map(|worker| *worker.worker_type());
+        assert_eq!(found, Some(role), "{url} is such a worker of the fleet");
+    }
+    let policies = &stage.policy_registry;
+    let engine = policies.engine().expect("the stage's engine");
+    let index = index_handed_to(engine, policies, MODEL);
+    (stage, registry, said, index)
+}
+
+/// The prefill profile that decides one encode request of `tokens` token
+/// ids. Where `pictured` the request carries an image, and one encoder is
+/// placed for it. With none the request is its pair alone.
+async fn decided_by(
+    stage: &WorkerSelectionStage,
+    registry: &Arc<WorkerRegistry>,
+    said: &Said,
+    (tokens, pictured): (usize, bool),
+) -> Vec<&'static str> {
+    let mut ctx = encode_ctx(registry, None, None, pictured);
+    ctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![7; tokens],
+    });
+    stage.execute(&mut ctx).await.expect("a placement");
+    assert_eq!(encoders_of(&ctx), usize::from(pictured), "its encoders");
+    said_since(said)
+}
+
+/// The estimate of a prompt's uncached tokens chooses an encode request's
+/// binding, through the stage: for a request that carries an image, and
+/// for one that is its pair alone. The engine reads the estimate off the
+/// workers' cache events, over the request's prefills. While no prefill
+/// holds a block a prompt is estimated whole: a request at the bound takes
+/// the first binding, and a shorter one the second. Then the events of the
+/// encoder and of a decode store the prompt's first two blocks, and a
+/// prefill's events store the first one. The estimate is what lies past
+/// the prefill's block: the request at the bound takes the second binding.
+/// The engine reads a list's holders off a table that stands for a second,
+/// so that request is asked again until the prefill's block is read: the
+/// table then stands behind every store. A request one block longer still
+/// takes the first binding, as two blocks lie past the prefill's one. One
+/// block alone lies past the two that the encoder and the decode hold, so
+/// what they hold is not read. A wait that runs out says the request's
+/// last reading.
+#[tokio::test]
+async fn an_encode_request_takes_the_binding_its_estimated_uncached_tokens_name() {
+    let (stage, registry, said, index) = estimating_stage();
+    let decided = |tokens, pictured| decided_by(&stage, &registry, &said, (tokens, pictured));
+    for pictured in [true, false] {
+        // No prefill holds a block: a prompt is estimated whole.
+        let shape = format!("no block is held, an image: {pictured}");
+        assert_eq!(decided(BOUND, pictured).await, ["cold"], "{shape}");
+        assert_eq!(decided(BOUND - 1, pictured).await, ["warm"], "{shape}");
+    }
+    stores_blocks(&index, ENCODER, 2);
+    stores_blocks(&index, DECODE, 2);
+    stores_blocks(&index, PREFILL, 1);
+    for pictured in [true, false] {
+        // The estimate lies past the prefill's block, once the list's
+        // table of holders is read again.
+        let mut last = Vec::new();
+        let read = async {
+            loop {
+                last = decided(BOUND, pictured).await;
+                if last == ["warm"] {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let read = tokio::time::timeout(READ_WITHIN, read).await;
+        let shape = format!("an image: {pictured}");
+        assert!(
+            read.is_ok(),
+            "a prefill's block is read: last {last:?}, {shape}"
+        );
+        let longer = decided(BOUND + BLOCK, pictured).await;
+        assert_eq!(longer, ["cold"], "two blocks past the prefill's, {shape}");
+        let under = decided(BOUND + BLOCK - 1, pictured).await;
+        assert_eq!(under, ["warm"], "under the bound, {shape}");
     }
 }
