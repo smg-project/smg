@@ -69,18 +69,9 @@ impl PipelineStage for EmbeddingPreparationStage {
                     embedding_rows,
                 )?]
             }
-            CompletionPrompt::TokenIdBatches(batches) => batches
-                .into_iter()
-                .enumerate()
-                .map(|(b, ids)| {
-                    token_input(
-                        tokenizer.as_ref(),
-                        ids,
-                        format_args!("input[{b}]"),
-                        embedding_rows,
-                    )
-                })
-                .collect::<Result<_, _>>()?,
+            CompletionPrompt::TokenIdBatches(batches) => {
+                token_inputs(tokenizer.as_ref(), batches, embedding_rows)?
+            }
         };
 
         ctx.state.preparation = Some(PreparationOutput::Embedding { inputs });
@@ -215,6 +206,21 @@ fn token_input(
         text: None,
         token_ids: ids,
     })
+}
+
+/// The inputs of a batch of token-id lists, one per member in the batch's
+/// order: each member is checked as [`token_input`] checks it and refused
+/// under its place in the batch, `input[b]`; the first refusal ends the call.
+fn token_inputs(
+    tokenizer: &dyn Tokenizer,
+    batches: Vec<Vec<u32>>,
+    embedding_rows: impl FnOnce() -> Option<usize> + Copy,
+) -> Result<Vec<EmbeddingInput>, Response> {
+    batches
+        .into_iter()
+        .enumerate()
+        .map(|(b, ids)| token_input(tokenizer, ids, format_args!("input[{b}]"), embedding_rows))
+        .collect()
 }
 
 #[cfg(test)]
