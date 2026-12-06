@@ -110,8 +110,8 @@ commands_of() {
             # test = false).
             # One invocation for both packages: on its own, the harness's `-p` would unify the gateway
             # down to the harness's feature set and build the gateway lib a second time.
-            echo "-p smg -p smg-test-harness --lib"
-            echo "-p smg --doc" ;;
+            echo "-p smg -p smg-test-harness --lib --features smg/gateway-api"
+            echo "-p smg --doc --features smg/gateway-api" ;;
         gateway-integration)
             local selectors
             selectors=$(test_targets smg | sed 's/^/ --test /' | tr -d '\n')
