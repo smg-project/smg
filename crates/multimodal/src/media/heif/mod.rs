@@ -281,21 +281,61 @@ impl<'a> OpenedHeif<'a> {
     }
 }
 
-/// Returns whether `bytes` begins with an ISOBMFF `ftyp` box naming a HEIF, HEIC, or AVIF brand.
+/// Returns whether `bytes` begins with an ISOBMFF `ftyp` box naming a HEIF, HEIC, or AVIF brand
+/// as either its major brand or a compatible brand within the declared `ftyp` box size.
 pub(super) fn is_heif_container(bytes: &[u8]) -> bool {
     if bytes.len() < FTYP_HEADER_LEN || &bytes[4..8] != b"ftyp" {
         return false;
     }
-    let brand_offset = if u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 1 {
-        16
-    } else {
-        8
+    let raw_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let (brand_offset, box_end) = match raw_size {
+        0 => (8usize, bytes.len()),
+        1 => {
+            if bytes.len() < 24 {
+                return false;
+            }
+            let large_size = u64::from_be_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+            let Ok(box_size) = usize::try_from(large_size) else {
+                return false;
+            };
+            if box_size < 24 {
+                return false;
+            }
+            (16usize, box_size.min(bytes.len()))
+        }
+        size => {
+            let box_size = size as usize;
+            if box_size < FTYP_HEADER_LEN {
+                return false;
+            }
+            (8usize, box_size.min(bytes.len()))
+        }
     };
-    // Require both the 4-byte major brand and 4-byte minor version after the box header.
-    bytes.len() >= brand_offset + 8
-        && HEIF_MAJOR_BRANDS
+    if bytes.len() < brand_offset + 8 {
+        return false;
+    }
+    let is_heif_brand = |candidate: &[u8; 4]| HEIF_MAJOR_BRANDS.contains(candidate);
+    let major: [u8; 4] = [
+        bytes[brand_offset],
+        bytes[brand_offset + 1],
+        bytes[brand_offset + 2],
+        bytes[brand_offset + 3],
+    ];
+    if is_heif_brand(&major) {
+        return true;
+    }
+    // Also recognize compatible brands inside `ftyp` (e.g., an AVIF with major brand `isom` and
+    // compatible brand `avif`), while leaving `isom`-only files on the generic reader path.
+    let compat_start = brand_offset + 8;
+    compat_start < box_end
+        && bytes[compat_start..box_end]
+            .as_chunks::<4>()
+            .0
             .iter()
-            .any(|brand| &bytes[brand_offset..brand_offset + 4] == brand)
+            .any(is_heif_brand)
 }
 
 /// Reads header metadata and peak pixel-buffer requirements for a HEIF, HEIC, or AVIF container.
@@ -488,7 +528,28 @@ fn copy_decoded_plane(img: &Image, layout: OutputLayout, buf: &mut [u8]) -> Imag
         layout.row_size,
         layout.height as usize,
     );
+    if layout.format == OutputFormat::Rgba8 && img.is_premultiplied_alpha() {
+        unpremultiply_rgba8(buf);
+    }
     Ok(())
+}
+
+/// Converts packed RGBA8 pixels in-place from premultiplied alpha to straight alpha.
+pub(super) fn unpremultiply_rgba8(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(px[3]);
+        if alpha == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if alpha < 255 {
+            let half = alpha / 2;
+            for channel in &mut px[..3] {
+                let straight = (u16::from(*channel) * 255 + half) / alpha;
+                *channel = straight.min(255) as u8;
+            }
+        }
+    }
 }
 
 /// Copies `height` rows of `row_size` bytes from a strided `src` plane into a packed `dst` buffer.

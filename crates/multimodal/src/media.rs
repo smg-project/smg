@@ -6413,19 +6413,20 @@ pub(crate) fn decode_frame_bytes(
                         .unwrap_or(image::metadata::Orientation::NoTransforms);
                     oriented(eight_bit_into_pool(decoder, false)?, orientation)
                 }
-                None if bytes.starts_with(&ICO_SIGNATURE) => {
-                    // An icon goes to the crate's decoder as it reads it
-                    // (`PngInput::icon`), or as a cursor where nothing of it
-                    // is left out.
-                    let input = PngInput::icon(bytes);
-                    if input.entry.is_some() {
-                        decoded_icon(input)?
-                    } else {
-                        decoded_icon(std::io::Cursor::new(bytes))?
-                    }
-                }
                 None => match decode_heif(bytes) {
                     Some(result) => result?,
+                    None if bytes.starts_with(&ICO_SIGNATURE) => {
+                        // An icon goes to the crate's decoder as it reads it
+                        // (`PngInput::icon`), or as a cursor where nothing of it
+                        // is left out. Checked after HEIF because a 256-byte `ftyp`
+                        // box starts with `00 00 01 00`, matching `ICO_SIGNATURE`.
+                        let input = PngInput::icon(bytes);
+                        if input.entry.is_some() {
+                            decoded_icon(input)?
+                        } else {
+                            decoded_icon(std::io::Cursor::new(bytes))?
+                        }
+                    }
                     None => {
                         let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
                             .with_guessed_format()
@@ -7241,6 +7242,18 @@ fn read_image_header(
 ) -> Result<(ImageSize, image::metadata::Orientation), MediaConnectorError> {
     // The same entry the decode reads, so the two agree on an icon.
     let bytes = ico_png_entry(bytes).unwrap_or(bytes);
+    // Reserve container bytes before `libheif` opens a HEIF/HEIC/AVIF header so embedded ICC
+    // profiles (`libheif/nclx.cc:407-432`) and `mini` boxes (`mini.cc:50`) cannot allocate
+    // working memory when the request has no remaining budget.
+    #[cfg(feature = "heif")]
+    let pre_reserved_bytes = if reserve.is_some() && heif::is_heif_container(bytes) {
+        reserve_input_bytes(reserve, bytes.len())?;
+        bytes.len()
+    } else {
+        0
+    };
+    #[cfg(not(feature = "heif"))]
+    let pre_reserved_bytes = 0;
     // The JPEG decoder copies all it is handed before it reads the header,
     // so it is handed the part before the first scan, which holds the size
     // and the orientation tag. Where that part does not read, the whole file
@@ -7342,7 +7355,10 @@ fn read_image_header(
         let peak_bytes = heif_peak_decode_bytes.map_or(post_decode_bytes, |decode_peak| {
             decode_peak.max(post_decode_bytes)
         });
-        reserve_input_bytes(reserve, peak_bytes)?;
+        let remaining_bytes = peak_bytes.saturating_sub(pre_reserved_bytes);
+        if remaining_bytes > 0 {
+            reserve_input_bytes(reserve, remaining_bytes)?;
+        }
     }
     let (width, height) = resized.unwrap_or((width, height));
     Ok((ImageSize::new(width, height), orientation))

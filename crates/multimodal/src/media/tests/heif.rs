@@ -356,8 +356,8 @@ fn zero_dimension_images_are_rejected_with_decoding_error() {
 #[test]
 fn heif_container_detection_matches_supported_ftyp_brands_only() {
     for brand in [
-        b"mif1", b"mif2", b"msf1", b"jpgs", b"j2ki", b"heic", b"heix", b"hevc", b"hevx", b"avif",
-        b"avis",
+        b"mif1", b"mif2", b"mif3", b"msf1", b"jpgs", b"j2ki", b"heic", b"heix", b"hevc", b"hevx",
+        b"avif", b"avis",
     ] {
         let mut header = [0u8; 16];
         header[4..8].copy_from_slice(b"ftyp");
@@ -369,12 +369,20 @@ fn heif_container_detection_matches_supported_ftyp_brands_only() {
         );
     }
     assert!(
+        heif::is_heif_container(b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isomavif"),
+        "isom major brand with avif compatible brand must match"
+    );
+    assert!(
+        !heif::is_heif_container(b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isomavif"),
+        "compatible brand past declared ftyp box end must not match"
+    );
+    assert!(
         !heif::is_heif_container(&[0u8; 12]),
         "short header must not match"
     );
     assert!(
-        !heif::is_heif_container(b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00"),
-        "MP4 isom brand must not match"
+        !heif::is_heif_container(b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00iso2"),
+        "MP4 isom-only brand must not match"
     );
     assert!(
         !heif::is_heif_container(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
@@ -582,10 +590,11 @@ fn heif_feature_enforces_memory_limits_across_copy_and_native_phases() {
             .expect_err("1-byte allocation cap must reject decode");
         assert_too_large_memory_limit(err, &format!("{label} 1-byte cap"));
 
-        // 200 B is below the copy-phase requirement (12_495 B padded RGB8 plane + destination plus
-        // container bytes: 12_967 B HEIC / 12_812 B AVIF), rejecting before libheif decode.
+        // 8_000 B clears open-time checks (including `SAMPLE_HEIC`'s 4_096-pixel `ispe` and all
+        // container boxes) while staying below the copy-phase requirement (12_967 B HEIC /
+        // 12_812 B AVIF), exercising the copy-phase preflight before libheif pixel decoding.
         let mut copy_budget_limits = image::Limits::default();
-        copy_budget_limits.max_alloc = Some(200);
+        copy_budget_limits.max_alloc = Some(8_000);
         let err = heif::decode_into_pool_with_limits(bytes, copy_budget_limits)
             .expect_err("budget below copy phase must reject decode");
         assert_too_large_memory_limit(err, &format!("{label} copy-phase budget"));
@@ -851,9 +860,31 @@ fn heif_header_reservation_matches_live_libheif_planes_and_budget_bounds() {
             "{label} reservation must match estimated libheif peak"
         );
 
-        // Under-peak budget refuses admission.
+        // Zero budget refuses admission before `libheif` opens the container header.
+        let zero_budget = |additional: usize| {
+            if additional == 0 {
+                Ok(())
+            } else {
+                Err("request budget exhausted".to_string())
+            }
+        };
+        let zero_err = read_image_header(
+            &bytes[..24],
+            None,
+            TransparencyPolicy::KeepAlpha,
+            Some(&zero_budget),
+        )
+        .expect_err("zero budget must reject HEIF before header open");
+        assert!(
+            matches!(zero_err, MediaConnectorError::InputBudgetExhausted(_)),
+            "{label} expected pre-open InputBudgetExhausted, got {zero_err:?}"
+        );
+
+        // Under-peak cumulative budget refuses admission.
+        let under_used = AtomicUsize::new(0);
         let under_budget = |additional: usize| {
-            if additional < expected_peak {
+            let total = under_used.fetch_add(additional, Ordering::Relaxed) + additional;
+            if total < expected_peak {
                 Ok(())
             } else {
                 Err("request budget exhausted".to_string())
@@ -871,9 +902,11 @@ fn heif_header_reservation_matches_live_libheif_planes_and_budget_bounds() {
             "{label} expected InputBudgetExhausted, got {err:?}"
         );
 
-        // Exact-peak budget admits the image.
+        // Exact-peak cumulative budget admits the image.
+        let exact_used = AtomicUsize::new(0);
         let exact_budget = |additional: usize| {
-            if additional <= expected_peak {
+            let total = exact_used.fetch_add(additional, Ordering::Relaxed) + additional;
+            if total <= expected_peak {
                 Ok(())
             } else {
                 Err("request budget exhausted".to_string())
@@ -964,6 +997,27 @@ fn heif_plane_row_copy_handles_contiguous_and_strided_planes() {
 
 #[cfg(feature = "heif")]
 #[test]
+fn heif_unpremultiply_rgba8_converts_premultiplied_to_straight_alpha() {
+    let mut pixels = [
+        128, 128, 128, 128, // half-transparent white -> (255, 255, 255, 128)
+        99, 150, 200, 0, // zero alpha -> (0, 0, 0, 0) without dividing by zero
+        64, 128, 240, 255, // opaque -> unchanged
+        255, 200, 100, 128, // out-of-gamut -> clamped to 255
+    ];
+    heif::unpremultiply_rgba8(&mut pixels);
+    assert_eq!(
+        pixels,
+        [
+            255, 255, 255, 128, //
+            0, 0, 0, 0, //
+            64, 128, 240, 255, //
+            255, 255, 199, 128,
+        ]
+    );
+}
+
+#[cfg(feature = "heif")]
+#[test]
 fn heif_feature_recognizes_mif3_compact_and_extended_ftyp_containers() {
     let (_has_hevc, has_av1) = available_codecs();
 
@@ -1022,6 +1076,57 @@ fn heif_feature_recognizes_mif3_compact_and_extended_ftyp_containers() {
             .image()
             .expect_err("missing AV1 codec must return an error cleanly");
         assert_client_image_error(err, "extended ftyp avif");
+    }
+
+    // 256-byte `ftyp` box starts with `00 00 01 00` (`ICO_SIGNATURE`), verifying that both
+    // header inspection and pixel decoding route it to HEIF rather than the ICO decoder.
+    let extra_brands_bytes = 256 - 32; // 224 bytes = 56 compatible brand slots
+    let mut ico_prefix_avif = Vec::with_capacity(SAMPLE_AVIF.len() + extra_brands_bytes);
+    ico_prefix_avif.extend_from_slice(&256u32.to_be_bytes());
+    ico_prefix_avif.extend_from_slice(&SAMPLE_AVIF[4..32]);
+    for _ in 0..(extra_brands_bytes / 4) {
+        ico_prefix_avif.extend_from_slice(b"mif1");
+    }
+    ico_prefix_avif.extend_from_slice(&SAMPLE_AVIF[32..]);
+    let shifted_offset = (0x0121u32 + extra_brands_bytes as u32).to_be_bytes();
+    ico_prefix_avif[127 + extra_brands_bytes..131 + extra_brands_bytes]
+        .copy_from_slice(&shifted_offset);
+    assert!(ico_prefix_avif.starts_with(&[0x00, 0x00, 0x01, 0x00]));
+    assert!(heif::is_heif_container(&ico_prefix_avif));
+    let ico_prefix_frame = MediaConnector::decode_image(
+        Bytes::from(ico_prefix_avif),
+        ImageDetail::Auto,
+        None,
+        TransparencyPolicy::KeepAlpha,
+        ImageSource::InlineBytes,
+    )
+    .expect("256-byte ftyp AVIF header must succeed");
+    assert_eq!(ico_prefix_frame.size(), ImageSize::new(8, 8));
+    if has_av1 {
+        let img = ico_prefix_frame
+            .image()
+            .expect("256-byte ftyp AVIF must decode via HEIF, not ICO");
+        assert_eq!((img.width(), img.height()), (8, 8));
+    }
+
+    // AVIF with `isom` as major brand and `avif` as compatible brand must route to HEIF.
+    let mut isom_major_avif = SAMPLE_AVIF.to_vec();
+    isom_major_avif[8..12].copy_from_slice(b"isom");
+    assert!(heif::is_heif_container(&isom_major_avif));
+    let isom_frame = MediaConnector::decode_image(
+        Bytes::from(isom_major_avif),
+        ImageDetail::Auto,
+        None,
+        TransparencyPolicy::KeepAlpha,
+        ImageSource::InlineBytes,
+    )
+    .expect("isom-major AVIF with avif compatible brand header must succeed");
+    assert_eq!(isom_frame.size(), ImageSize::new(8, 8));
+    if has_av1 {
+        let img = isom_frame
+            .image()
+            .expect("isom-major AVIF with avif compatible brand must decode");
+        assert_eq!((img.width(), img.height()), (8, 8));
     }
 }
 
