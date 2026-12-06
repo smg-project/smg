@@ -22,6 +22,10 @@ One keeps every pick or shed that is counted.
 - With sampling on, a decision takes its decider's ring lock only when it keeps a record.
   That write can wait for an `Explain` read of the ring.
 
+- With sampling on, every decision costs its decider about 229 instructions more, and each kept decision about 468 beyond that.
+  Both are counts of one bench cell: a single request under a controller, over 64 workers.
+  What a sample costs in a host's own process is not counted.
+
 - At R counted decisions a second on that decider, a full ring covers about `1024 × N / R` seconds.
 
 - A new generation restarts counting.
