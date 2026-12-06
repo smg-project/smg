@@ -212,7 +212,17 @@ pub(crate) async fn prepare_chat_like(
                         &request.model,
                     )
                 },
-                // The same two for a render that takes the blocking pool,
+                // Asked only for a reasoning effort outside `low`, `medium`
+                // and `high`: the same table, by the same rule.
+                &|| {
+                    reading::clamps_effort(
+                        &ctx.components,
+                        ctx.state.parser,
+                        &ctx.input.model_id,
+                        &request.model,
+                    )
+                },
+                // The same three for a render that takes the blocking pool,
                 // which borrows nothing of this task: made from the bound on
                 // alone, over handles of their own.
                 || {
@@ -226,15 +236,25 @@ pub(crate) async fn prepare_chat_like(
                         );
                         move || reading::call_turns(&components, parser, &model_id, &asked.model)
                     };
-                    let needs_tool_descriptions = move || {
-                        reading::needs_tool_descriptions(
-                            &components,
-                            parser,
-                            &model_id,
-                            &asked.model,
-                        )
+                    let needs_tool_descriptions = {
+                        let (components, model_id, asked) = (
+                            Arc::clone(&components),
+                            model_id.clone(),
+                            Arc::clone(&asked),
+                        );
+                        move || {
+                            reading::needs_tool_descriptions(
+                                &components,
+                                parser,
+                                &model_id,
+                                &asked.model,
+                            )
+                        }
                     };
-                    (call_turns, needs_tool_descriptions)
+                    let clamps_effort = move || {
+                        reading::clamps_effort(&components, parser, &model_id, &asked.model)
+                    };
+                    (call_turns, needs_tool_descriptions, clamps_effort)
                 },
             )
             .await

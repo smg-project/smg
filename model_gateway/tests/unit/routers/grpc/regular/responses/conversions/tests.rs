@@ -1640,3 +1640,28 @@ fn a_tool_loop_turn_with_instructions_folds_as_the_whole_conversion() {
     }
     assert!(!folded.messages.is_empty(), "the loop kept no list");
 }
+
+/// A Responses request to a model the gpt-oss table reads hands the chat
+/// template its effort in the three tiers the template knows, the outer
+/// tiers clamped inward, as a Chat request does.
+#[tokio::test]
+async fn a_gpt_oss_responses_request_hands_its_template_the_effort_in_three_tiers() {
+    use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
+
+    for (effort, tier) in [
+        (ReasoningEffort::None, "low"),
+        (ReasoningEffort::Minimal, "low"),
+        (ReasoningEffort::Low, "low"),
+        (ReasoningEffort::Medium, "medium"),
+        (ReasoningEffort::High, "high"),
+        (ReasoningEffort::Xhigh, "high"),
+        (ReasoningEffort::Max, "high"),
+    ] {
+        let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "input": "weather?", "reasoning": {"effort": effort.as_str()}
+        }))
+        .expect("a responses request");
+        let chat = responses_to_chat(&request).expect("the request converts");
+        assert_eq!(effort_prompt_of(chat, "gpt_oss").await, tier, "{effort:?}");
+    }
+}

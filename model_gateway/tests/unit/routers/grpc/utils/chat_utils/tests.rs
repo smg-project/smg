@@ -1388,6 +1388,7 @@ fn kwargs_for(request: &ChatCompletionRequest) -> HashMap<String, Value> {
         ProviderProfile::for_model(&request.model),
         None,
         |_| true,
+        &|| false,
     )
 }
 
@@ -1398,6 +1399,7 @@ fn kwargs_for_switch(request: &ChatCompletionRequest) -> HashMap<String, Value> 
         ProviderProfile::for_model(&request.model),
         Some(ThinkingKeyName::ThinkingMode),
         |_| true,
+        &|| false,
     )
 }
 
@@ -1416,14 +1418,58 @@ fn effort_request(reasoning_effort: Option<&str>) -> ChatCompletionRequest {
 
 #[test]
 fn reasoning_effort_is_forwarded_verbatim() {
-    // The chat template owns level->value mapping, defaulting, and validation;
-    // the router forwards the string and omits it when absent so the template
-    // applies its own default.
-    let kwargs = kwargs_for(&effort_request(Some("high")));
-    assert_eq!(kwargs.get(REASONING_EFFORT_KEY), Some(&json!("high")));
+    // Where the template takes the effort as written (every table but the one
+    // that knows three tiers alone), the chat template owns level->value
+    // mapping, defaulting, and validation; the router forwards the string and
+    // omits it when absent so the template applies its own default.
+    for effort in ["none", "minimal", "high", "xhigh", "max", "deep"] {
+        let kwargs = kwargs_for(&effort_request(Some(effort)));
+        assert_eq!(kwargs.get(REASONING_EFFORT_KEY), Some(&json!(effort)));
+    }
 
     let kwargs = kwargs_for(&effort_request(None));
     assert!(!kwargs.contains_key(REASONING_EFFORT_KEY));
+}
+
+/// A template that takes the effort in three tiers alone is handed an outer
+/// word clamped inward and a word outside the tiers as `medium`; the table is
+/// asked for such a word alone, so `low`, `medium` and `high` ask nothing and
+/// reach the template as they stand.
+#[test]
+fn a_template_of_three_tiers_is_asked_for_an_outer_word_alone() {
+    let effort_kwarg = |effort: &str, clamps_effort: &dyn Fn() -> bool| {
+        let request = effort_request(Some(effort));
+        build_chat_template_kwargs(
+            &request,
+            ProviderProfile::for_model(&request.model),
+            None,
+            |_| true,
+            clamps_effort,
+        )
+        .remove(REASONING_EFFORT_KEY)
+    };
+    for (effort, handed) in [
+        ("none", "low"),
+        ("minimal", "low"),
+        ("xhigh", "high"),
+        ("max", "high"),
+        ("deep", "medium"),
+    ] {
+        assert_eq!(
+            effort_kwarg(effort, &|| true),
+            Some(json!(handed)),
+            "{effort}"
+        );
+    }
+    for effort in ["low", "medium", "high"] {
+        let asked = std::cell::Cell::new(false);
+        let handed = effort_kwarg(effort, &|| {
+            asked.set(true);
+            true
+        });
+        assert_eq!(handed, Some(json!(effort)));
+        assert!(!asked.get(), "{effort} asked the table");
+    }
 }
 
 /// The request-level `reasoning_effort` is written over a
@@ -1472,6 +1518,7 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
         ProviderProfile::for_model(&request.model),
         None,
         |_| true,
+        &|| false,
     );
     assert_eq!(read_all[TOOL_CHOICE_KEY], json!("auto"));
     assert_eq!(
@@ -1484,6 +1531,7 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
         ProviderProfile::for_model(&request.model),
         None,
         |_| false,
+        &|| false,
     );
     assert!(unread.is_empty(), "{unread:?}");
     assert_eq!(
@@ -1496,6 +1544,7 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
         ProviderProfile::for_model(&request.model),
         None,
         |name| name == RESPONSE_FORMAT_KEY,
+        &|| false,
     );
     assert!(!only_format.contains_key(TOOL_CHOICE_KEY));
     assert_eq!(
@@ -1510,6 +1559,7 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
         ProviderProfile::for_model(&request.model),
         None,
         |_| false,
+        &|| false,
     );
     assert_eq!(unread.get(REASONING_EFFORT_KEY), Some(&json!("high")));
     assert_eq!(unread.get("custom"), Some(&json!(true)));
@@ -2963,7 +3013,7 @@ fn resolved_template_thinking(request: &ChatCompletionRequest) -> Option<bool> {
 #[test]
 fn the_render_reads_the_carried_profile_not_the_model() {
     let effort_kwarg = |request: &ChatCompletionRequest, provider: ProviderProfile| {
-        build_chat_template_kwargs(request, provider, None, |_| true)
+        build_chat_template_kwargs(request, provider, None, |_| true, &|| false)
             .get(REASONING_EFFORT_KEY)
             .cloned()
     };
@@ -4327,7 +4377,8 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             ))
             .unwrap();
         let (in_place, _, _) = process_chat_messages_with_kept_calls(
@@ -4337,6 +4388,7 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
             MediaPartOrder::MediaFirst,
             provider,
             &CallTurns::default,
+            &|| false,
             &|| false,
         )
         .unwrap();
@@ -4387,7 +4439,8 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
             provider,
             &CallTurns::default,
             &|| false,
-            || (CallTurns::default, || false),
+            &|| false,
+            || (CallTurns::default, || false, || false),
         ))
         .unwrap();
     assert_ne!(
@@ -4409,6 +4462,7 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
             MediaPartOrder::MediaFirst,
             provider,
             &CallTurns::default,
+            &|| false,
             &|| false,
         )
         .unwrap()
@@ -4457,7 +4511,8 @@ fn a_render_that_panics_unwinds_in_place_and_answers_an_error_on_the_pool() {
                     provider,
                     &CallTurns::default,
                     &|| false,
-                    || (CallTurns::default, || false),
+                    &|| false,
+                    || (CallTurns::default, || false, || false),
                 ))
                 .err()
                 .map(|error| (error.to_string(), error.answer().status()))
@@ -4524,7 +4579,8 @@ fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             )
             .await
         })
@@ -4596,7 +4652,8 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             ))
             .unwrap();
         let (in_place, _, _) = process_chat_messages_with_kept_calls(
@@ -4606,6 +4663,7 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
             MediaPartOrder::MediaFirst,
             provider,
             &CallTurns::default,
+            &|| false,
             &|| false,
         )
         .unwrap();
@@ -4751,7 +4809,8 @@ fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
                     provider,
                     &CallTurns::default,
                     &|| false,
-                    || (CallTurns::default, || false),
+                    &|| false,
+                    || (CallTurns::default, || false, || false),
                 ))
                 .unwrap();
         }
@@ -4874,7 +4933,8 @@ fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             )
             .await
             .unwrap();
@@ -4913,7 +4973,8 @@ fn a_render_at_the_bound_waits_while_every_permit_is_taken() {
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             ));
             for _ in 0..2 {
                 assert!(
@@ -4957,7 +5018,8 @@ fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_ren
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             ));
             // The polls take the last permit and hand the render to the
             // blocking pool, where it parks.
@@ -5042,7 +5104,8 @@ fn a_request_dropped_while_its_render_waits_for_a_pool_thread_renders_nothing() 
                     provider,
                     &CallTurns::default,
                     &|| false,
-                    || (CallTurns::default, || false),
+                    &|| false,
+                    || (CallTurns::default, || false, || false),
                 ));
                 assert!(
                     futures::poll!(render.as_mut()).is_pending(),
@@ -5140,6 +5203,7 @@ fn rendered_in_place(
             ..CallTurns::default()
         },
         &|| descriptions,
+        &|| false,
     )
     .unwrap();
     in_place.text
@@ -5187,6 +5251,7 @@ fn rendered_with_told_askers(
                 tell(&told, "borrowed descriptions");
                 descriptions
             },
+            &|| false,
             || {
                 tell(&told, "made");
                 let (of_turns, of_descriptions) = (Arc::clone(&told), Arc::clone(&told));
@@ -5199,6 +5264,7 @@ fn rendered_with_told_askers(
                         tell(&of_descriptions, "owned descriptions");
                         descriptions
                     },
+                    || false,
                 )
             },
         ))
