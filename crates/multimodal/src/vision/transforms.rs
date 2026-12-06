@@ -410,6 +410,51 @@ pub(crate) fn extend_planes_by_table(out: &mut Vec<f32>, rgb: &[u8], table: &[[f
     out.extend(pixels.iter().map(|pixel| blue[usize::from(pixel[2])]));
 }
 
+/// [`extend_planes_by_table`] in tile order: the `tile` x `tile` tiles of an
+/// image `width` pixels wide, given as interleaved RGB bytes whose width and
+/// height are whole tiles, appended to `out` in row-major order, each tile as
+/// its red, green and blue planes in that order; `plane[c][i] =
+/// table[c][byte]`. Every float is written once, with no planar tensor of the
+/// image and no copy of a tile; on the caller's thread, as that function.
+pub(crate) fn extend_tiles_by_table(
+    out: &mut Vec<f32>,
+    rgb: &[u8],
+    width: usize,
+    tile: usize,
+    table: &[[f32; 256]; 3],
+) {
+    if tile == 0 || width == 0 {
+        return;
+    }
+    let (row_bytes, tile_bytes) = (width * 3, tile * 3);
+    let [red, green, blue] = table;
+    for band in rgb.chunks_exact(row_bytes * tile) {
+        for left in (0..width / tile).map(|column| column * tile_bytes) {
+            let rows = || {
+                band.chunks_exact(row_bytes)
+                    .map(|row| &row[left..left + tile_bytes])
+            };
+            extend_tile_plane::<0>(out, rows(), red);
+            extend_tile_plane::<1>(out, rows(), green);
+            extend_tile_plane::<2>(out, rows(), blue);
+        }
+    }
+}
+
+/// One plane of a tile for [`extend_tiles_by_table`]: channel `C` of every
+/// pixel of `rows`, through `levels`.
+#[inline(always)]
+fn extend_tile_plane<'a, const C: usize>(
+    out: &mut Vec<f32>,
+    rows: impl Iterator<Item = &'a [u8]>,
+    levels: &[f32; 256],
+) {
+    for row in rows {
+        let (pixels, _) = row.as_chunks::<3>();
+        out.extend(pixels.iter().map(|pixel| levels[usize::from(pixel[C])]));
+    }
+}
+
 /// Storage for the three planes of `pixels` pixels read from `raw`. Where
 /// `raw` holds exactly those pixels the deinterleave kernels write every
 /// float of the planes, so the buffer is taken as it was given back, with no
@@ -642,7 +687,9 @@ pub(crate) fn to_tensor_and_normalize_table(mean: &[f64; 3], std: &[f64; 3]) -> 
 /// the mean subtracted, the std divided, each rounded to `f32`. The fused
 /// [`to_tensor_and_normalize`] differs from these three roundings in the
 /// last bit on about half of the byte values; a reference that composes the
-/// two transforms takes this one.
+/// two transforms takes this one; a processor that writes the floats
+/// itself reads [`to_tensor_then_normalize_table`].
+#[cfg(test)]
 pub(crate) fn to_tensor_then_normalize(
     image: &DynamicImage,
     mean: &[f64; 3],
@@ -5808,36 +5855,48 @@ fn torch_cubic_dot(taps: [f32; 4], weights: [f32; 4]) -> f32 {
     taps[3].mul_add(weights[3], sum)
 }
 
-/// The output of [`resize_bicubic_torch_f32`] for every channel: the width
-/// dot of each of the four source rows, then the height dot of the four
-/// results, the kernel's own nesting. Inlined into its callers so that the
+/// The output of the cubic resize for every plane of a flat `source`: the
+/// width dot of each of the four source rows, then the height dot of the four
+/// results, the kernel's own nesting. A plane's value at row `y` and column
+/// `x` stands at `plane + y + x` in `source`, the axes' taps being the offsets
+/// of their rows and columns, so a planar tensor and a tiled one differ only
+/// in their axes. The output columns go in blocks of `block`, each block down
+/// every row before the next, so that a block of a tiled source reads one
+/// column of tiles from its top to its bottom. The four rows a value reads
+/// are cut to one length, the reach of the block's columns, so that a column
+/// is checked once for the four rows. Inlined into its callers so that the
 /// fused multiply-adds compile to the caller's instruction set.
 #[inline(always)]
 fn torch_cubic_passes(
-    tensor: &Array3<f32>,
+    source: &[f32],
+    planes: &[usize],
     x_axis: &[([usize; 4], [f32; 4])],
+    block: usize,
     y_axis: &[([usize; 4], [f32; 4])],
-) -> Array3<f32> {
-    let channels = tensor.shape()[0];
+    out: &mut [f32],
+) {
     let (out_h, out_w) = (y_axis.len(), x_axis.len());
-    // Every value is written below: the planes, their rows and the values of
-    // a row are exact chunks, each zipped with an axis of its own length.
-    let mut out = scratch::take_f32_for_whole_write(channels * out_h * out_w);
-    for (channel, plane) in out.chunks_exact_mut(out_h * out_w).enumerate() {
-        let source = tensor.index_axis(Axis(0), channel);
-        for ((rows, row_weights), out_row) in y_axis.iter().zip(plane.chunks_exact_mut(out_w)) {
-            for ((columns, column_weights), value) in x_axis.iter().zip(out_row.iter_mut()) {
-                let along_rows =
-                    rows.map(|y| torch_cubic_dot(columns.map(|x| source[[y, x]]), *column_weights));
-                *value = torch_cubic_dot(along_rows, *row_weights);
+    for (&plane, out_plane) in planes.iter().zip(out.chunks_exact_mut(out_h * out_w)) {
+        let source = &source[plane..];
+        for (left, x_block) in (0..).step_by(block).zip(x_axis.chunks(block)) {
+            let reach = x_block
+                .iter()
+                .flat_map(|(columns, _)| columns)
+                .max()
+                .map_or(0, |&x| x + 1);
+            for ((rows, row_weights), out_row) in
+                y_axis.iter().zip(out_plane.chunks_exact_mut(out_w))
+            {
+                let lines = rows.map(|y| &source[y..y + reach]);
+                let out_block = &mut out_row[left..left + x_block.len()];
+                for ((columns, column_weights), value) in x_block.iter().zip(out_block) {
+                    let along_rows = lines
+                        .map(|line| torch_cubic_dot(columns.map(|x| line[x]), *column_weights));
+                    *value = torch_cubic_dot(along_rows, *row_weights);
+                }
             }
         }
     }
-    #[expect(
-        clippy::expect_used,
-        reason = "out has exactly channels*out_h*out_w elements by construction"
-    )]
-    Array3::from_shape_vec((channels, out_h, out_w), out).expect("shape matches the buffer")
 }
 
 /// [`torch_cubic_passes`] compiled for the fused multiply-add instruction:
@@ -5846,11 +5905,80 @@ fn torch_cubic_passes(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
 fn torch_cubic_passes_fma(
+    source: &[f32],
+    planes: &[usize],
+    x_axis: &[([usize; 4], [f32; 4])],
+    block: usize,
+    y_axis: &[([usize; 4], [f32; 4])],
+    out: &mut [f32],
+) {
+    torch_cubic_passes(source, planes, x_axis, block, y_axis, out);
+}
+
+/// [`torch_cubic_passes`] through the fused multiply-add instruction where
+/// the processor has it.
+fn torch_cubic_resize(
+    source: &[f32],
+    planes: &[usize],
+    x_axis: &[([usize; 4], [f32; 4])],
+    block: usize,
+    y_axis: &[([usize; 4], [f32; 4])],
+    out: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("fma") {
+        #[expect(
+            unsafe_code,
+            reason = "the target-feature function runs only after this function detected its feature"
+        )]
+        // SAFETY: `is_x86_feature_detected!("fma")` answered true just above,
+        // the only requirement of a `target_feature(enable = "fma")` function.
+        return unsafe { torch_cubic_passes_fma(source, planes, x_axis, block, y_axis, out) };
+    }
+    torch_cubic_passes(source, planes, x_axis, block, y_axis, out);
+}
+
+/// [`torch_cubic_axis`] with every tap taken to its offset by `at`.
+fn torch_cubic_axis_at(
+    in_size: usize,
+    out_size: usize,
+    at: impl Fn(usize) -> usize,
+) -> Vec<([usize; 4], [f32; 4])> {
+    torch_cubic_axis(in_size, out_size)
+        .into_iter()
+        .map(|(taps, weights)| (taps.map(&at), weights))
+        .collect()
+}
+
+/// The cubic resize of a planar `[C, H, W]` tensor whose axes hold indices,
+/// into a buffer taken from the pool: the reference the tiled form is pinned
+/// against.
+#[cfg(test)]
+fn torch_cubic_planar(
     tensor: &Array3<f32>,
     x_axis: &[([usize; 4], [f32; 4])],
     y_axis: &[([usize; 4], [f32; 4])],
 ) -> Array3<f32> {
-    torch_cubic_passes(tensor, x_axis, y_axis)
+    let (channels, h, w) = tensor.dim();
+    let (out_h, out_w) = (y_axis.len(), x_axis.len());
+    let rows: Vec<_> = y_axis
+        .iter()
+        .map(|(taps, weights)| (taps.map(|y| y * w), *weights))
+        .collect();
+    let planes: Vec<usize> = (0..channels).map(|channel| channel * h * w).collect();
+    let source = tensor.as_standard_layout();
+    // Every value is written: the planes, their rows and the values of a row
+    // are exact chunks, each zipped with an axis of its own length.
+    let mut out = scratch::take_f32_for_whole_write(channels * out_h * out_w);
+    torch_cubic_resize(
+        source.as_slice().expect("standard layout"),
+        &planes,
+        x_axis,
+        x_axis.len().max(1),
+        &rows,
+        &mut out,
+    );
+    Array3::from_shape_vec((channels, out_h, out_w), out).expect("shape matches the buffer")
 }
 
 /// `torch.nn.functional.interpolate(mode="bicubic", align_corners=False)` on
@@ -5862,7 +5990,9 @@ fn torch_cubic_passes_fma(
 /// and at ratios whose fractions are not dyadic (the pinned 5:3, 13:7,
 /// 448:336 and 640:336 among them). A Keys kernel with `a = -0.5` and a
 /// single summation differs from it by up to a fifth of the normalized
-/// scale on a 2x downscale.
+/// scale on a 2x downscale. The processors read
+/// [`resize_bicubic_torch_f32_tiles`]: the same passes over a tiled tensor.
+#[cfg(test)]
 pub(crate) fn resize_bicubic_torch_f32(
     tensor: &Array3<f32>,
     out_h: usize,
@@ -5872,19 +6002,35 @@ pub(crate) fn resize_bicubic_torch_f32(
     if out_h == 0 || out_w == 0 || h == 0 || w == 0 {
         return Array3::zeros((tensor.shape()[0], out_h, out_w));
     }
-    let x_axis = torch_cubic_axis(w, out_w);
-    let y_axis = torch_cubic_axis(h, out_h);
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("fma") {
-        #[expect(
-            unsafe_code,
-            reason = "the target-feature function runs only after this function detected its feature"
-        )]
-        // SAFETY: `is_x86_feature_detected!("fma")` answered true just above,
-        // the only requirement of a `target_feature(enable = "fma")` function.
-        return unsafe { torch_cubic_passes_fma(tensor, &x_axis, &y_axis) };
+    torch_cubic_planar(
+        tensor,
+        &torch_cubic_axis(w, out_w),
+        &torch_cubic_axis(h, out_h),
+    )
+}
+
+/// [`resize_bicubic_torch_f32`] of a `[3, grid_h * tile, grid_w * tile]`
+/// tensor held as its tiles, written to `out` (`3 * out_h * out_w` floats,
+/// every one written): `tiles` holds the `grid_h` x `grid_w` tiles in
+/// row-major order, each as its three `tile` x `tile` planes. The same bits
+/// as the planar form on the same tensor: only where a tap is read moves.
+pub(crate) fn resize_bicubic_torch_f32_tiles(
+    tiles: &[f32],
+    (tile, grid_w, grid_h): (usize, usize, usize),
+    (out_h, out_w): (usize, usize),
+    out: &mut [f32],
+) {
+    if out_h == 0 || out_w == 0 || tile == 0 || grid_w == 0 || grid_h == 0 {
+        out.fill(0.0);
+        return;
     }
-    torch_cubic_passes(tensor, &x_axis, &y_axis)
+    let plane = tile * tile;
+    let x_axis = torch_cubic_axis_at(grid_w * tile, out_w, |x| x / tile * 3 * plane + x % tile);
+    let y_axis = torch_cubic_axis_at(grid_h * tile, out_h, |y| {
+        y / tile * grid_w * 3 * plane + y % tile * tile
+    });
+    let block = out_w.div_ceil(grid_w);
+    torch_cubic_resize(tiles, &[0, plane, 2 * plane], &x_axis, block, &y_axis, out);
 }
 
 #[cfg(test)]
@@ -9002,7 +9148,7 @@ mod whole_write_tests {
     use ndarray::Array3;
 
     use super::{
-        build_planar_tensor, build_planar_tensor_by_table, planar_storage, torch_cubic_passes,
+        build_planar_tensor, build_planar_tensor_by_table, planar_storage, torch_cubic_planar,
     };
     use crate::vision::scratch;
 
@@ -9111,8 +9257,8 @@ mod whole_write_tests {
             let (x_axis, y_axis) = (axis(in_w, out_w), axis(in_h, out_h));
             for (cap, given) in shapes(3 * out_w * out_h) {
                 let at = plant(cap, given);
-                let marked = torch_cubic_passes(&tensor, &x_axis, &y_axis);
-                let clean = torch_cubic_passes(&tensor, &x_axis, &y_axis);
+                let marked = torch_cubic_planar(&tensor, &x_axis, &y_axis);
+                let clean = torch_cubic_planar(&tensor, &x_axis, &y_axis);
                 check(
                     &format!("resize to {out_w}x{out_h} kept {cap}/{given}"),
                     at,
