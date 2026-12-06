@@ -54,7 +54,7 @@ use crate::{
     service::{
         client::{plain, Error, Link},
         protocol::SESSION_REPLACED,
-        watcher::{WatchStreamEnd, Watcher},
+        watcher::{WatchPositionLost, WatchStreamEnd, Watcher},
     },
     stages::StageRegistry,
     store::{MemoryStore, StaleGeneration},
@@ -732,6 +732,13 @@ async fn kept<G: Generation>(
 /// watcher holds: at once where the stream brought it to a place, behind
 /// the wait where it did not.
 ///
+/// One stream that brought no place is followed at once all the same: one
+/// its controller ended by its own word to start again
+/// ([`opens_at_once`]). A leader that held the watch while its list of
+/// workers was unproven says that word where the list is proven, and
+/// decides from that instant. Each answer then names a row of the new
+/// list, which this host holds only behind the next stream's snapshot.
+///
 /// Each event is taken with the link in hand
 /// ([`next_lifting`](crate::service::watcher::WatchStream::next_lifting)):
 /// where the host says its breaker vetoes over the link, the veto of a
@@ -748,6 +755,9 @@ async fn follow<G: Generation>(
     delay: &mut Duration,
     followed: &mut u32,
 ) -> Error {
+    // Whether a stream since the last place brought none and was followed
+    // at once, behind its controller's word.
+    let mut told = false;
     loop {
         let mut following = match watcher.open_on(link).await {
             Ok(following) => following,
@@ -755,8 +765,11 @@ async fn follow<G: Generation>(
         };
         // Whether this stream brought the watcher to a place. One that ends
         // before it does is opened again after the wait, so a snapshot that
-        // cannot land does not spin.
+        // cannot land does not spin. One its controller ended by its own word
+        // to start again goes at once instead, one time ([`opens_at_once`]).
         let mut placed = false;
+        // Why the watcher lost its place on this stream, where it did.
+        let mut lost_by = None;
         loop {
             // Behind each event's lay the link's breaker veto is lifted on
             // a worker whose breaker lets a request through again.
@@ -767,6 +780,7 @@ async fn follow<G: Generation>(
                 Ok(false) => break,
                 Err(WatchStreamEnd::Lost(lost)) => {
                     warn!(?lost, "Lost the controller's worker watch position");
+                    lost_by = Some(lost);
                     break;
                 }
                 Err(WatchStreamEnd::Client(error)) => return error,
@@ -784,11 +798,28 @@ async fn follow<G: Generation>(
                 }
             }
         }
-        if !placed {
+        let at_once = opens_at_once(placed, lost_by, told);
+        told = !placed && (told || at_once);
+        if !at_once {
             sleep(*delay).await;
             *delay = next_delay(*delay);
         }
     }
+}
+
+/// Whether the stream after one that ended is opened with no wait. `placed`
+/// says the ended stream brought the watcher to a place, `lost` why the
+/// watcher lost its place on it, where it did, and `told` that a stream
+/// since the last place brought none and was followed at once.
+///
+/// A stream that brought a place is followed at once. So is one that
+/// brought none where its controller ended it by its own word to start
+/// again ([`WatchPositionLost::Required`]), once: the list that word
+/// names is the next stream's snapshot. Each later such stream waits
+/// until one brings a place, as every other stream that brought no place
+/// does: a snapshot that cannot land does not spin.
+fn opens_at_once(placed: bool, lost: Option<WatchPositionLost>, told: bool) -> bool {
+    placed || (!told && lost == Some(WatchPositionLost::Required))
 }
 
 #[cfg(test)]

@@ -2117,6 +2117,153 @@ async fn a_new_leader_holds_the_lease_of_a_request_that_runs() {
     served.expect("the first controller stops clean");
 }
 
+/// The lines the case's own thread logs, each with the instant of its
+/// write. A controller served on that thread writes there, and so does the
+/// gateway's link keeper.
+#[derive(Clone, Default)]
+struct Stamped(Arc<std::sync::Mutex<Vec<(Instant, String)>>>);
+
+impl Stamped {
+    /// When the first line that holds `words` was written, `from` on.
+    fn at(&self, words: &str, from: Instant) -> Option<Instant> {
+        let lines = self.0.lock().expect("the lines");
+        let held = |(at, line): &&(Instant, String)| *at >= from && line.contains(words);
+        lines.iter().find(held).map(|(at, _)| *at)
+    }
+}
+
+impl std::io::Write for Stamped {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(line).into_owned();
+        let mut lines = self.0.lock().expect("the lines");
+        lines.push((Instant::now(), text));
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Stamped {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A controller that starts anew leads a list of workers nobody has proven.
+/// It holds the watch of a gateway that followed the run before, answers no
+/// request until its list is proven, and then tells that watch to start
+/// again. The gateway opens its watch again at once behind that word,
+/// whatever wait its failed dials left.
+///
+/// The case reads the two instants in the controller's own lines: the word
+/// that its list is proven, and the next watch it opens. The keeper's wait
+/// stands at its cap of five seconds by then: the dials that found nobody
+/// behind the gateway's address doubled it, and the case lets the new run
+/// in once the keeper says a wait of four seconds. A gateway that slept
+/// its wait behind the word would open the watch five seconds later.
+///
+/// The case holds how soon the watch opens behind the word, and then one
+/// request that the new run's answer places. It shows no dropped answer.
+/// It tells each run the worker under a life that the helper states, the
+/// same in both, where a controller's door numbers a life under its
+/// term. So the worker stands under one record id in both runs, as the
+/// case above holds of a lease, and the gateway places by the new run's
+/// answers ahead of that open too.
+#[tokio::test]
+async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() {
+    let lines = Stamped::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(lines.clone())
+        .finish();
+    // A second subscriber stays registered beside it: with one alone a
+    // line is on or off by the thread that reaches it first.
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _kept = tracing::subscriber::set_default(subscriber);
+    let began = Instant::now();
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
+    std::fs::write(&spec, PUSHED[1]).expect("the spec is written");
+    let first = replica_over(&lease, &spec).await;
+    let addresses = first.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = first.readiness();
+    let (store, holder) = (first.store(), first.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = first.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, _) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let (front, behind) = front_address(address).await;
+        let app = gateway_following(front, &url).await;
+        the_controller_places(&app).await;
+        let led = link(&app).term_floor();
+
+        // The first run stops, and nobody stands behind the gateway's
+        // address: each dial of the keeper fails, and its wait doubles.
+        stop.send(()).expect("the first run still serves");
+        until("the session's end", || !link(&app).stands()).await;
+
+        // The second run takes the lease, and leads a list with no row.
+        let second = replica_over(&lease, &spec).await;
+        let addresses = second.addresses();
+        let address = addresses
+            .of(Scope::Gateway)
+            .expect("the gateway scope is mounted");
+        let mut readiness = second.readiness();
+        let (store, holder) = (second.store(), second.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let served = second.serve(async {
+            let _ = stopped.await;
+        });
+        let under_it = async {
+            let leads = tokio::time::timeout(WITHIN, readiness.wait_for(State::Leader)).await;
+            assert_eq!(leads, Ok(Some(State::Leader)), "it takes the lease");
+            tell(&store, &holder, &url, Role::Single, MODEL);
+            // It stands behind the gateway's address once the keeper waits
+            // four seconds for its next dial. That dial reaches it, and
+            // leaves the keeper's wait at its cap.
+            let waits = || lines.at("delay=4s", began).is_some();
+            until("the keeper's wait of four seconds", waits).await;
+            behind.send_replace(address);
+            until("the session with the new run", || link(&app).stands()).await;
+            assert!(link(&app).term_floor() > led, "a take above term {led}");
+
+            // The new run holds the gateway's watch until its list is
+            // proven, and then says the word.
+            let word = || lines.at("a held watch is told to start again", began);
+            let said = || word().is_some();
+            until("the new run's word that its list is proven", said).await;
+            let told = word().expect("the word's line");
+            let open = || lines.at("watch opened", told);
+            let opened = || open().is_some();
+            until("the watch the new run opens behind its word", opened).await;
+            let span = open().expect("the open's line").duration_since(told);
+            assert!(
+                span < Duration::from_millis(2500),
+                "the watch opens again at once behind the word: {span:?}"
+            );
+            the_controller_places(&app).await;
+            stop.send(()).expect("the second run still serves");
+        };
+        let (served, ()) = tokio::join!(served, under_it);
+        served.expect("the second run stops clean");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the first run stops clean");
+}
+
 /// A gateway under a controller names a followed worker's model by its own
 /// aliases, as it names a registered worker's. The controller is told the
 /// model alone, and the gateway's configuration holds the alias: the card
@@ -3040,11 +3187,12 @@ impl Apart {
 }
 
 /// Under a controller that answers nothing a gateway's held requests never
-/// pass its room, round after round. The gateway is bounded at two
-/// requests in flight, so it keeps one held request. Its controller's
-/// thread is held still: the session stands, and no ask is answered. A
-/// request of band zero takes a ticket of the gateway's own, waits its
-/// pause and asks again with the ticket, for as long as the ticket has
+/// pass its room. The gateway is bounded at two requests in flight, so it
+/// keeps one held request. Its controller's thread is held still: the
+/// session stands, and no ask is answered. A
+/// request of band zero takes a ticket of the gateway's own that keeps
+/// its first ask, and asks again with the ticket: no frame leaves, and
+/// it waits for the first one's answer for as long as the ticket has
 /// left. It keeps its place all that time. So the next request of band
 /// zero is one too many and reads the full hold's 429 at once, and the
 /// front door keeps a place: a request of the band 100, which the
@@ -3072,7 +3220,7 @@ async fn a_controller_that_answers_nothing_holds_no_request_past_the_gateways_ro
     let app = front_door(&context, size).await;
     let let_go = apart.held().await;
 
-    // Band zero: a ticket of the gateway's own, its pause, the ask again.
+    // Band zero: a ticket of the gateway's own that keeps its ask, and the ask again.
     let mut first = Box::pin(generate_at_the_front_door(&app, None));
     let past_its_pause = Duration::from_millis(1_300);
     let waits = tokio::time::timeout(past_its_pause, &mut first).await;

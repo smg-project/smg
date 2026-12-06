@@ -1912,6 +1912,9 @@ Its lease stays on file.
 - A watch that fails while the session stands opens again on that session, behind the same wait.
   The asks the session carries go on.
 
+- A watch that the controller tells to start again opens again at once, one time, and asks for a snapshot.
+  A second such word in a row waits, as does every other watch that ends before it tells an event at a place.
+
 - `has_first_snapshot()` turns true at the first snapshot's last page and stays true.
 
 - `under_controller(objects)` hands a cell with what the host's requests ask through: the keeper's link and the host's `Objects`.

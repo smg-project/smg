@@ -53,6 +53,12 @@ The sections below give each row's rules.
 - The list is proven once it has a worker, and no worker still waits for its health probes.
 - It must also have gone 5 seconds with no change to a worker or a status.
 - It also counts as proven 120 seconds after the controller becomes the leader.
+- Once the list is proven, the controller decides again, and tells each gateway to read the new list from its start.
+- Each gateway asks for that list at once.
+- Until it has read that list, the controller's pick for a request names a worker that the gateway does not know.
+- The gateway drops such a pick, and decides that request by itself.
+- A [held request](#a-held-request) whose turn comes in that time loses its place: the pick ends its ticket, and the gateway decides it by itself.
+- Where the gateway's own engine would still hold it, it waits on a ticket of the gateway's own, and asks again as a new arrival.
 - After the restart, the controller restores the requests in flight that a controller had placed, on the workers registered again by then.
 - The requests that a gateway decided by itself are not restored: the controller keeps no count of them, before or after.
 - Under a spec with a sessions rule, it restores session pins too: the worker on which a controller last placed each sticky session's key.
@@ -71,6 +77,7 @@ The sections below give each row's rules.
 - The new leader restores the listed requests and session pins whose workers it knows; it restores a pin only under a spec with a sessions rule.
 - Each gateway also asks the new leader once for each [held request](#a-held-request), with its ticket.
 - The new leader keeps the number of a ticket that an older leader issued, so that request keeps its place among the held requests that have asked.
+- Under a new leader that copied no worker list, a held request can still lose its place, as [after a restart](#the-controller-restarts).
 
 What a new leader does not keep:
 
