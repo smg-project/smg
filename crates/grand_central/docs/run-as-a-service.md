@@ -60,7 +60,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 `--identity-as-told` lists the listeners that accept the name a caller gives, with no check.
 Use it on a loopback address, or behind a proxy or service mesh that checks callers first.
 A listener that is not listed refuses each call that needs a caller's name.
-A gateway presents no certificate, so list the gateway listener for your gateways.
+A gateway presents no certificate, so add `gateway` to `--identity-as-told` for your gateways.
 
 Each start needs exactly one source of the spec: `--spec-file` or `--spec-store`.
 On Kubernetes, [the deployment chart](../../../deploy/helm/smg/README.md#grand-central) can deploy the controller, and its value `router.grandCentralAddress` puts the chart's gateway under one.
@@ -238,7 +238,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 - This time the gateway waits for the answer as long as the ticket still has time, not 5 ms.
   With no answer the request keeps its ticket, and the gateway asks again.
 - When its first question gets no answer, the gateway does not decide by itself a request in a priority class that its own spec holds.
-  It holds the request on its own ticket, which keeps a question still out: it waits for that answer, and asks again where none is.
+  It holds the request on its own ticket, waits for that answer, and asks again where no question is out, until the ticket's wait ends.
 - A gateway holds at most one request fewer than its limit on requests in flight (`--max-concurrent-requests`).
   A request over that count gets a 429 `policy_hold_full` at once, with the header `Retry-After: 1`.
 - A gateway's admission metrics count a request held on the gateway's own ticket as `held`.

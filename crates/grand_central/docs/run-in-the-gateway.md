@@ -29,7 +29,7 @@ The same line with other `--policy` values prints these profiles:
 | `consistent_hashing` | `consistent-hash` | `best` | The binding gains a `routing_key` block of four header sources. |
 
 Each profile keeps the same three filters: `healthy`, `not-overloaded` and `not-tried`.
-Each spec has one binding, which sends every request that takes one worker to its one profile, whatever its model.
+Each spec has one binding, which sends every request that one worker answers alone to its one profile, whatever its model.
 The other three values are `cache_aware`, which is the default, `prefix_hash` and `manual`.
 Print each to read its spec.
 
@@ -77,9 +77,9 @@ Start the gateway with `--grand-central on --policy-spec FILE`, and take your ro
 The spec replaces the routing flags, so the gateway refuses each of them by name.
 That covers:
 
-- a policy name and a policy's own settings;
-- the overload switch and the shed flag;
-- the warm-up and pairing settings;
+- a policy name (`--policy`, `--prefill-policy`, `--decode-policy`, `--encode-policy`) and a policy's own settings;
+- the overload switch (`--worker-overload-protection`, `--disable-worker-overload-protection`) and the shed flag (`--worker-overload-shed`);
+- the warm-up settings (`--worker-warmup-secs`, `--worker-warmup-share`, `--worker-warmup-blocks`, `--worker-warmup-thin-ratio`, `--worker-warmup-divert-every`) and the pairing setting (`--pd-pairing-mode`);
 - `--routing-key-override`, `--grouped-dp-sticky` and `--dp-minimum-tokens-scheduler`.
 
 The two overload thresholds are not replaced: `--worker-overload-waiting-requests` and `--worker-overload-token-usage` stay on the line.
