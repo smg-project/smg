@@ -1992,7 +1992,8 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Under both the worker is handed with no second read of it.
 
    The one call for a request (`InProcess::place`) asks that pick ahead of its own maker, so that nothing of the request is gathered for it.
-   It does so where one pick decides every single place of the document, no binding names a target source, no stage, count of sends, session table or limit of tokens takes a lease's events and no sample is kept.
+   It does so where one pick decides every single place of the document, no binding names a target source, no stage, count of sends or session table takes a lease's events and no sample is kept.
+   A place whose admission states a limit of tokens is answered no pick there: its request is built, and takes its whole decision.
    Where the session table alone takes a lease's events, no sample is kept and one pick decides every single place for a request that states no key, the call asks first whether its request states one, by the sources its binding names.
    A request that states none is picked there.
    One that states a key is made with the key that word derived, and its rule decides it: no source is read twice.

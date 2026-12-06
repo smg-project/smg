@@ -34,12 +34,12 @@ use std::{cell::Cell, sync::Arc, time::Instant};
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
-    lists::LentList, place::Made, signals, single, single::Stepped, InProcess, Loaded, PoolMembers,
+    lists::LentList, place::Made, signals, single, single::Stepped, with_shadow::Beside, InProcess,
+    Loaded, PoolMembers,
 };
 use crate::engine::{
     decision::{Decision, ShedReason, BINDING_LABELS},
     decision_engine::{Request, RequestMaker},
-    explain::shadow::Shadowed,
     view::{Constraints, Phase},
 };
 
@@ -105,7 +105,7 @@ pub(super) fn decide<'a, S: Stepped>(
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
     stepped: S,
 ) -> Decision {
     let spec = &own.document.spec;
@@ -217,7 +217,7 @@ fn lent<S: Stepped>(
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
     stepped: S,
 ) -> Decision {
     let _lending = own.document.spec.engine().lend_binding(&request.facts, at);
@@ -247,7 +247,7 @@ fn behind<S: Stepped>(
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
     stepped: S,
 ) -> Decision {
     let spec = &own.document.spec;
@@ -277,7 +277,7 @@ fn with_cells<S: Stepped>(
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
     stepped: S,
 ) -> Decision {
     signals::lend(

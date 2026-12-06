@@ -1121,8 +1121,14 @@ struct Ask {
 /// limit.
 ///
 /// It keeps no word of the limits that charged the request: the judge of
-/// a document that states no limit of tokens ([`judge_marking`] is the
+/// a document that states no limit of tokens, and of an admission that
+/// states none under a document that states one ([`judge_marking`] is the
 /// other's).
+///
+/// Always in line: with its two callers a build left it out of line, and
+/// each charge under a document that states no limit of tokens paid 26
+/// instructions for the call, counted with Callgrind.
+#[inline(always)]
 pub(crate) fn judge(
     limits: &[Limit],
     enforces: bool,

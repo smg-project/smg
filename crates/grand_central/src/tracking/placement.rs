@@ -73,7 +73,7 @@ use smg_worker::registry::Generation;
 use super::lease::{LeaseId, Said};
 use super::{
     decision_guard::{micros, DecisionGuard},
-    lease::{EventKind, Outcome, Side},
+    lease::{Outcome, Side},
     rank_credit::{RankSend, SendSize},
 };
 use crate::{
@@ -732,7 +732,7 @@ impl Placement<'_> {
                 // lease goes to the stages that stood at its issue,
                 // whatever document is in force when the placement is
                 // split.
-                held.set_takes_end(engine.takes(EventKind::Completed));
+                held.set_takes_end(engine.tells_ends());
                 held.take(index)?;
                 Encoders::default()
             }

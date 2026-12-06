@@ -99,13 +99,13 @@ use super::{
     place::{first_ask, Made, Ticket},
     single,
     tickets::{self, Asked},
+    with_shadow::Beside,
     Loaded, PoolMembers,
 };
 use crate::{
     engine::{
         decision::{Decision, Queue, Shed, ShedReason, Trace, ADMISSION, ADMISSION_CLOSED},
         decision_engine::{DecideOutcome, Request, RequestMaker},
-        explain::shadow::Shadowed,
         framework::{
             admission::{
                 booked::{Booked, Key, Left},
@@ -807,7 +807,7 @@ pub(super) fn single<'a>(
     asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
 ) -> Decision {
     if lines.sized() {
         return single_sized(
@@ -891,7 +891,7 @@ fn single_sized<'a>(
     asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
 ) -> Decision {
     if request.facts.attempt != 0 || !first_ask(late) {
         let unstepped = single::Unstepped;
@@ -960,7 +960,7 @@ pub(super) fn single_charged<'a>(
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    said: &mut Option<Shadowed>,
+    said: &mut Option<Beside>,
     word: Charged,
 ) -> Decision {
     if lines.sized() {

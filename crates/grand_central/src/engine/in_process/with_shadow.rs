@@ -192,23 +192,62 @@ impl WholeDecision for ShadowByRequest<'_> {
     }
 }
 
-/// The issue of one single request's decision beside which its binding's
-/// shadow said `said` ([`single::issued`]), with that word counted behind
-/// the issue ([`count`]). A stage that panics at the issue is held there:
-/// the decision stands and its shadow is counted.
+/// What the decision of a made single request leaves beside itself, for
+/// the step that issues it ([`issued`]). The pass that places the request
+/// tests for it once, behind the decision, and a decision that leaves
+/// nothing is issued by the pass itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Beside {
+    /// What the binding's shadow said: it is counted behind the issue.
+    Shadow(Shadowed),
+    /// A limit of tokens charged the request, and the word of the charge
+    /// is kept: its pick keeps its lease whatever the document hears of
+    /// one, and the end of that lease trues the limit up. Beside it stands
+    /// what the binding's shadow said, where one was due.
+    Kept(Option<Shadowed>),
+}
+
+impl Beside {
+    /// What the binding's shadow said, where one was due.
+    pub(super) const fn shadow(self) -> Option<Shadowed> {
+        match self {
+            Self::Shadow(said) => Some(said),
+            Self::Kept(said) => said,
+        }
+    }
+
+    /// Says in `said` that a limit of tokens charged the request, beside
+    /// what its shadow said there.
+    pub(super) fn keep(said: &mut Option<Self>) {
+        *said = Some(Self::Kept(said.and_then(Self::shadow)));
+    }
+}
+
+/// The issue of one single request's decision that left `said` beside
+/// itself ([`Beside`]). A decision beside which its binding's shadow said
+/// a word is issued as any is ([`single::issued`]). The pick of one whose
+/// request a limit of tokens charged is issued a lease whatever the
+/// document hears of one ([`single::issued_kept`]). The shadow's word is
+/// counted behind the issue ([`count`]). A stage that panics at the issue
+/// is held there: the decision stands and its shadow is counted.
 ///
-/// Out of line: the path of a binding without a shadow holds no part of
-/// this one.
+/// Out of line: the path of a decision that leaves nothing holds no part
+/// of this one.
 #[inline(never)]
 pub(super) fn issued(
     own: Loaded<'_, '_>,
     decision: Decision,
     request: &Request<'_>,
     now: Instant,
-    said: Shadowed,
+    said: Beside,
 ) -> DecideOutcome {
-    let decided = single::issued(own, decision, request, now);
-    count(own, said, ShadowSide::Single);
+    let decided = match said {
+        Beside::Shadow(_) => single::issued(own, decision, request, now),
+        Beside::Kept(_) => single::issued_kept(own, decision, request, now),
+    };
+    if let Some(said) = said.shadow() {
+        count(own, said, ShadowSide::Single);
+    }
     decided
 }
 

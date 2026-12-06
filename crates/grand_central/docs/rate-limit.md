@@ -662,7 +662,10 @@ The request still charges every other limit that has room, so a limit under tria
 - **A request under a limit of tokens** pays at its end too.
   Its pick takes a lease, and its charge's word a record: one lock where it is kept and one where it is taken.
 
-- So no place under a limit of tokens is charged and then picked or drawn: its request takes its whole decision.
+- So no place whose admission states a limit of tokens is charged and then picked or drawn: its request takes its whole decision.
+
+- Where a draw decides every single place of the spec but for the limit, and that limit charges only some, a charged request is asked the draw's question first.
+  Where it charges them all, no draw is asked: each request takes its decision first.
 
 - **Its good end** then pays one lookup of its counter for each limit that charged it, the refill and one addition.
   The engine reads its clock for such an end alone.
@@ -670,22 +673,32 @@ The request still charges every other limit that has room, so a limit under tria
 - **The test of an end that is given nothing back** costs an end that states a count two instructions.
   An end that states none pays nothing more.
 
-- **A request whose binding names no admission** keeps the place that one pick decides, under a limit of tokens too.
-  It holds no lease for the limit, and pays nothing at its end.
+- **A request that no limit of tokens charges** is placed and leased as under a spec that states none.
+  Its binding names no admission, or one whose limits count no token.
 
-- Where one pick decides every single place of the spec, the pick ahead names that request's place: no instruction more.
+- It keeps the pick or the draw ahead of its maker, the charge ahead of them under a limit of requests, and the labelled pick.
+  Its whole decision takes no lease where its placement states its send itself.
 
-- **Three words of a spec turn under a limit of tokens**, for all its requests.
-  No draw is asked ahead, each whole decision of a made request takes a lease, and no lease's word is told in line.
+- **Under a spec that states a limit of tokens no lease's word is told in line**, for all its requests.
+  Each placement that holds a lease there asks its host for the request's end.
 
-- A request that a draw would have decided takes a whole decision over its bare facts, and no lease: its placement states its send itself.
-  The second table under this list counts what the three cost a request that no limit charges.
+- A request that no limit of tokens charges pays for that where it holds a lease, and nothing where it holds none.
+  The second table under this list counts it.
 
 - **A spec with no limit of tokens** takes no lease, no record and no lock for it, and runs the functions that it ran.
   An engine with an admission on holds an empty table for the words: 1,536 bytes, once.
 
 - **Such a spec moves under an admission**, between 16 instructions fewer a request and 9 more.
   The first table under this list counts them.
+
+- **Leasing the charged requests alone** moves a spec with no limit of tokens between 11 instructions fewer a request and 4 more, at 8 workers.
+  A pair with no admission pays the 4 at the placing call, and a whole decision by `least_load` with none pays 1.
+
+- **A charged request that is asked the draw's question** reads 132.8 instructions more by it under `power_of_two`, at 8 workers: 2.20 percent of 6,027.4.
+  The question takes 124 of them: 126 and 7 in its two functions and 19 in a compare, less 28 in the placing call.
+
+- **A request that no limit charges, beside places that a limit of tokens charges**, reads 895.4 instructions fewer by it under `power_of_two`, and 855.8 fewer under `least_load`.
+  The first keeps its draw ahead, and the second takes no lease.
 
 - **A host's counters.**
   A limit holds 65,536 at most, an admission four limits and a spec 16 admissions: 4,194,304 counters.
@@ -747,9 +760,9 @@ Under a spec that states a limit of tokens, at 8 workers, beside the same spec w
 
 | The request | A single request | A pair |
 |---|---|---|
-| A limit of tokens charges it. | 1,422 to 3,990 more: its whole decision, its lease and its end. | 1,386 more. |
-| No limit charges it, and its binding names no admission. | Level at a bare place, 382 to 847 more at a whole decision, 893 where a draw decided. | 912 more. |
-| No limit charges it, under an admission that states lines alone. | 491 more. | 1,015 to 1,023 more. |
+| A limit of tokens charges it. | 1,437 to 4,071 more: its whole decision, its lease, its end, and the draw's question where one is asked. | 1,379 more. |
+| No limit charges it, and its binding names no admission. | Level where it holds no lease: at a pick, a draw or a whole decision. 309 more under `bucket`, whose pick holds one. | 646 to 647 more. |
+| No limit charges it, under an admission that states lines alone. | 429 more. | 663 to 664 more. |
 
 ## Decisions for the maintainer
 
