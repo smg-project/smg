@@ -158,7 +158,7 @@ The `least-cost` weight is at most 1e15.
 | `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Unset; required with a load limit | The range a refusal's retry hint is drawn from, in seconds. |
 | `bands` | list of entries | At most 4; only with a load limit | `[]` | What a range of the held bands states of its own tickets. |
 | `share` | number | Above 0, at most 1 | `1` | The part of a load limit's room and a rate limit's budget one host may use. |
-| `rate_limits` | list of limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
+| `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
 ### `admissions.<name>.load_limits[]`
 

@@ -25,7 +25,7 @@ A *load limit* is the admission's other tool, and its hold works by it.
 It reads how full a *pool* is, the workers that serve one model, and can make low-priority requests wait while that pool is full.
 The two differ like this:
 
-| | A load limit | A limit |
+| | A load limit | A rate limit |
 |---|---|---|
 | What it protects | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
 | Whose number | The pool's, against what its workers report. | Yours: no report moves it. |

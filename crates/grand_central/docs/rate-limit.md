@@ -67,7 +67,7 @@ No flag is new.
 
 **A load limit guards room, and a rate limit guards a budget.**
 
-| | A load limit | A limit |
+| | A load limit | A rate limit |
 |---|---|---|
 | What it guards | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
 | Whose number | The pool's: one worker's capacity times its workers, against what they report. | The operator's. No report moves it. |
@@ -155,7 +155,7 @@ A limit is one entry of an admission's `rate_limits` list.
   A binding with `match.tenant` names another admission, and two admissions are two budgets.
 
 - **An admission with no load limit keeps no order.**
-  A binding that names it counts as naming none for the hold's rule of one admission, and its bindings need not state one `match.labels` or one tally of sends.
+  A binding that names it counts as naming none for the hold's rule of one admission, and its bindings need not state one `match.labels` or tally of sends.
   Two may stand over one model, and one budget may span different workers.
 
 The validator refuses these, each by its path:

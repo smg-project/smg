@@ -230,7 +230,7 @@ const TENANTS: &str = "<!-- a host that states tenants -->";
 /// page of a rate limit by tenant.
 const TENANT_DOCUMENTS: usize = 1;
 
-/// The mark on the load limit before a document that turns on a hold. It runs
+/// The mark on the line before a document that turns on a hold. It runs
 /// under a host that states each request's priority band and says that it
 /// holds requests, as an SMG gateway does with its priority scheduler off,
 /// and the stock catalog refuses it at the admission's `enabled`.
