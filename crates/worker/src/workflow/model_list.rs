@@ -6,8 +6,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use tracing::warn;
 
-/// Public model objects carried through the existing discovery/refresh pipeline.
-pub(super) const MODEL_OBJECTS_LABEL: &str = "upstream_model_objects";
+pub(super) use crate::labels::MODEL_OBJECTS_LABEL;
 
 /// Bound the public metadata copied into worker labels and per-rank cards.
 pub(super) const MAX_MODEL_OBJECTS_BYTES: usize = 64 * 1024;
