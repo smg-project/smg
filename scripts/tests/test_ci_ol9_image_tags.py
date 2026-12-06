@@ -66,7 +66,11 @@ def run_step(step, tmp_path, **environment):
     "name", ["release-docker.yml", "nightly-docker.yml", "_build-engine-image.yml"]
 )
 def test_product_images_build_on_github_hosted_runners(name):
-    assert workflow(name)["jobs"]["build-and-push"]["runs-on"] == "ubuntu-latest"
+    runner = workflow(name)["jobs"]["build-and-push"]["runs-on"]
+    if name == "_build-engine-image.yml":
+        assert runner == "${{ vars.SMG_RUNNER_DOCKER_ENGINE || 'ubuntu-latest' }}"
+    else:
+        assert runner == "ubuntu-latest"
 
 
 def test_gateway_backfill_builds_the_tagged_source_and_publishes_only_its_version(tmp_path):
@@ -104,7 +108,9 @@ def test_gateway_backfill_builds_the_tagged_source_and_publishes_only_its_versio
     )
     assert report.returncode == 0, report.stderr
     assert "::warning::" not in report.stdout
-    assert DIGEST in (tmp_path / "summary").read_text()
+    text = (tmp_path / "summary").read_text()
+    assert DIGEST in text
+    assert "**not** published" not in text
     for incompatible in [
         {"GATEWAY_RELEASE_TAG": "v1.16.0"},
         {"GATEWAY_RELEASE_TAG": "main"},
@@ -138,11 +144,18 @@ def test_nightly_pairs_ol9_tags_and_express_does_not_move_the_floating_tag(tmp_p
     assert ("ghcr.io/example/smg:nightly-ol9" in found["ol9_list"]) == (express == "false")
 
 
-@pytest.mark.parametrize("event,expected", [("push", "false"), ("workflow_dispatch", "true")])
-def test_only_a_manual_release_dispatch_can_push(tmp_path, event, expected):
+@pytest.mark.parametrize(
+    "event,dry_run,expected",
+    [
+        ("push", "", "false"),
+        ("workflow_dispatch", "false", "true"),
+        ("workflow_dispatch", "true", "false"),
+    ],
+)
+def test_only_a_manual_release_dispatch_can_push(tmp_path, event, dry_run, expected):
     release = steps("release-docker.yml")
     gate = next(s for s in release if s.get("id") == "should-push")
-    assert run_step(gate, tmp_path, EVENT_NAME=event).returncode == 0
+    assert run_step(gate, tmp_path, EVENT_NAME=event, DRY_RUN=dry_run).returncode == 0
     assert outputs(tmp_path / "output")["push"] == expected
     ol9 = next(s for s in release if s.get("id") == "build-ol9")
     assert ol9["with"]["push"] == "${{ steps.should-push.outputs.push }}"
