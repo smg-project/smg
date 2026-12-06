@@ -24,9 +24,13 @@ on:
         required: false
         type: string
       gateway_release_tag:
-        description: 'Backfill only the versioned gateway image from an existing Git release tag, e.g. v1.15.0'
+        description: 'Backfill only the versioned gateway image from a final release tag, e.g. v1.15.0'
         required: false
         type: string
+      dry_run:
+        description: 'Build and validate the images without publishing to either registry'
+        type: boolean
+        default: false
       mirror_existing:
         description: 'Mirror the existing Docker Hub release to GHCR without rebuilding'
         required: false
@@ -48,6 +52,7 @@ jobs:
       packages: write
     env:
       MIRROR_EXISTING: ${{ github.event_name == 'workflow_dispatch' && inputs.mirror_existing }}
+      DRY_RUN: ${{ inputs.dry_run }}
       GATEWAY_RELEASE_TAG: ${{ inputs.gateway_release_tag }}
     steps:
       - uses: actions/checkout@v7
@@ -62,6 +67,10 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           SOURCE_VERSION=$(grep -m1 '^version = ' bindings/python/pyproject.toml | sed 's/version = "\(.*\)"/\1/')
+          if [[ "${DRY_RUN}" == "true" && "${MIRROR_EXISTING}" == "true" ]]; then
+            echo "::error::A build-only run cannot mirror registry tags."
+            exit 1
+          fi
           if [[ -n "${GATEWAY_RELEASE_TAG}" ]]; then
             if [[ ! "${GATEWAY_RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "${GATEWAY_RELEASE_TAG}" != "v${SOURCE_VERSION}" ]]; then
               echo "::error::The release tag must match the version in the checked-out source (v${SOURCE_VERSION})."
@@ -83,7 +92,7 @@ jobs:
         run: |
           # Only a manual dispatch publishes; a push run validates the build.
           PUSH="false"
-          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${DRY_RUN}" != "true" ]]; then
             PUSH="true"
           fi
           echo "push=${PUSH}" >> "$GITHUB_OUTPUT"
@@ -334,11 +343,13 @@ jobs:
             fi
           elif [[ "${PUBLISH_OUTCOME}" == "success" ]]; then
             {
-              echo "### ⚠️ Docker images built but NOT pushed"
+              echo "### Docker build validation passed"
               echo ""
-              echo "\`${IMAGE}\` was built and validated (its \`-slurm\` variant: \`${SLURM_OUTCOME}\`, the Grand Central image: \`${CONTROLLER_OUTCOME}\`), but not published — the images are published on a manual dispatch only."
+              echo "Built \`${IMAGE}\` for linux/amd64 and linux/arm64."
+              if [[ -z "${GATEWAY_RELEASE_TAG}" ]]; then
+                echo "Slurm build: \`${SLURM_OUTCOME}\`. Grand Central build: \`${CONTROLLER_OUTCOME}\`."
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning::Docker image ${IMAGE} was built but not pushed."
           else
             if [[ "${MIRROR_EXISTING}" == "true" ]]; then
               {

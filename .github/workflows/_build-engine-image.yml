@@ -62,7 +62,7 @@ on:
 jobs:
   build-and-push:
     if: github.repository == 'smg-project/smg'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.SMG_RUNNER_DOCKER_ENGINE || 'ubuntu-latest' }}
     steps:
       - name: Print inputs to summary
         env:
