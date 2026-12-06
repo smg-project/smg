@@ -291,3 +291,877 @@ fn the_healthy_filter_reads_the_hosts_mask_beside_the_rows_own_bits() {
     Healthy.retain(&facts, &pool, &Constraints::default(), &mut whole);
     assert_eq!(whole, [0, 1, 2, 3, 5]);
 }
+
+#[test]
+fn prefer_labels_matches_with_without_and_combined_bitmasks_preserving_order() {
+    let facts = RequestFacts::default();
+    let cx = Constraints::default();
+    // Labels: bit 0 = a, bit 1 = b.
+    let masks = [0b00u64, 0b01, 0b10, 0b11, 0b01, 0b10];
+    let pool: Vec<Candidate> = masks
+        .iter()
+        .enumerate()
+        .map(|(pos, &labels)| Candidate {
+            labels,
+            ..candidate(pos as u32, 0)
+        })
+        .collect();
+
+    // labels: [a] -> keeps positions with bit 0 set in ascending order.
+    let with_a = PreferLabels::new(0b01, 0);
+    assert_eq!(with_a.name(), "prefer-labels");
+    assert!(with_a.soft());
+    assert!(!with_a.row_wise());
+    assert!(!with_a.refuses_by_reports());
+    assert_eq!(with_a.needs(), Needs::default());
+    assert_eq!(RowTests::of(&[Box::new(with_a)]), None);
+    let mut k = kept(6);
+    with_a.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [1, 3, 4]);
+    for row in &pool {
+        assert_eq!(with_a.keep(&facts, row, &cx), row.labels & 0b01 == 0b01);
+    }
+
+    // without: [a] -> keeps positions with bit 0 clear.
+    let without_a = PreferLabels::new(0, 0b01);
+    let mut k = kept(6);
+    without_a.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 2, 5]);
+
+    // labels: [a], without: [b] -> bit 0 set AND bit 1 clear.
+    let a_not_b = PreferLabels::new(0b01, 0b10);
+    let mut k = kept(6);
+    a_not_b.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [1, 4]);
+
+    // Soft fallback: when no kept candidate matches, `kept` stands untouched.
+    let bit2 = PreferLabels::new(0b100, 0);
+    let mut k = vec![1, 3, 5];
+    bit2.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [1, 3, 5]);
+}
+
+#[test]
+#[should_panic(expected = "with_mask and without_mask must be disjoint")]
+fn prefer_labels_new_rejects_overlapping_masks() {
+    let _ = PreferLabels::new(0b01, 0b11);
+}
+
+#[test]
+fn prefer_labels_never_sheds_under_engine_decide() {
+    use crate::{
+        document::PolicySpec,
+        engine::{PoolFacts, Scratch},
+    };
+
+    let spec: PolicySpec = serde_yaml::from_str(
+        r"
+apiVersion: smg.policy/v1
+view:
+  labels: [tier=gold]
+profiles:
+  p:
+    filter:
+      - healthy
+      - prefer-labels:
+          labels: [tier=gold]
+    score: [least-requests]
+    pick: best
+bindings:
+  - profile: p
+",
+    )
+    .expect("valid yaml");
+    let engine = spec.validate().expect("validates");
+    // No candidate carries bit 0 (tier=gold); engine must pick rather than shed.
+    let fleet: Vec<Candidate> = (0..3)
+        .map(|pos| Candidate {
+            labels: 0,
+            in_flight: pos + 1,
+            ..candidate(pos, pos + 1)
+        })
+        .collect();
+    let facts = RequestFacts {
+        model: "m",
+        ..RequestFacts::default()
+    };
+    let pool = PoolFacts {
+        pool_size: fleet.len() as u32,
+        ..PoolFacts::default()
+    };
+    let decision = engine.decide(
+        &facts,
+        &pool,
+        &fleet,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let picked = decision
+        .pick()
+        .and_then(|pick| pick.targets.first())
+        .map(|target| target.id);
+    assert_eq!(picked, Some(fleet[0].id));
+}
+
+#[test]
+fn prefer_labels_cap_in_flight_spills_over_and_falls_back_softly() {
+    let facts = RequestFacts::default();
+    let cx = Constraints::default();
+    // Preferred = bit 0 (positions 0, 2); non-preferred = positions 1, 3.
+    let make_pool = |loads: [u32; 4]| -> Vec<Candidate> {
+        [0b1u64, 0, 0b1, 0]
+            .into_iter()
+            .zip(loads)
+            .enumerate()
+            .map(|(pos, (labels, in_flight))| Candidate {
+                labels,
+                ..candidate(pos as u32, in_flight)
+            })
+            .collect()
+    };
+    let cap = prefer_labels_capped(
+        0b1,
+        0,
+        HasRoomRule::new(&[(CostTerm::InFlight, 1.0)], 0.0, 0.0, 2.0, 0.0, None),
+        Box::new([]),
+        None,
+        None,
+    );
+    assert_eq!(cap.name(), "prefer-labels");
+    assert!(cap.soft());
+    assert!(!cap.row_wise());
+    assert!(!cap.refuses_by_reports());
+    assert_eq!(cap.needs(), Needs::default());
+
+    // Both preferred workers under cap (< 2): keeps both preferred rows.
+    let pool = make_pool([0, 0, 1, 0]);
+    let mut k = kept(4);
+    cap.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 2]);
+    assert!(cap.keep(&facts, &pool[0], &cx));
+    assert!(!cap.keep(&facts, &pool[1], &cx));
+    assert!(cap.keep(&facts, &pool[2], &cx));
+
+    // One preferred at cap (== 2, strict <), one under cap (1): keeps only open preferred.
+    let pool = make_pool([2, 0, 1, 0]);
+    let mut k = kept(4);
+    cap.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [2]);
+    assert!(!cap.keep(&facts, &pool[0], &cx));
+    assert!(cap.keep(&facts, &pool[2], &cx));
+
+    // All preferred at/above cap (>= 2): spills over to non-preferred workers in order.
+    let pool = make_pool([2, 5, 3, 4]);
+    let mut k = kept(4);
+    cap.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [1, 3]);
+
+    // No preferred worker in `kept`: leaves non-preferred workers untouched.
+    let mut k = vec![1, 3];
+    cap.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [1, 3]);
+
+    // Only preferred workers in `kept` and all saturated: soft fallback keeps them.
+    let mut k = vec![0, 2];
+    cap.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 2]);
+}
+
+#[test]
+fn prefer_labels_cap_respects_load_reports_and_max_report_age_ms() {
+    let cx = Constraints::default();
+    let now = 5_000_000u64; // 5s in micros
+    let facts = RequestFacts {
+        now_micros: now,
+        ..RequestFacts::default()
+    };
+    let report = |resident_tokens: u32| {
+        Some(LoadRow {
+            resident_tokens,
+            resident_counted: true,
+            ..LoadRow::default()
+        })
+    };
+    let cap = prefer_labels_capped(
+        0b1,
+        0,
+        HasRoomRule::new(
+            &[(CostTerm::named("load.resident_tokens").expect("term"), 1.0)],
+            0.0,
+            0.0,
+            1_000.0,
+            0.0,
+            None,
+        ),
+        Box::new([]),
+        None,
+        Some(1_000), // 1s max report age
+    );
+    assert!(cap.needs().loads);
+    assert!(!cap.needs().signal_cells);
+
+    // Preferred 0 has stale report (age 2s > 1s); preferred 1 has fresh report under cap;
+    // non-preferred 2 is spillover.
+    let pool = vec![
+        Candidate {
+            labels: 0b1,
+            load: report(100),
+            load_sampled_at_micros: now - 2_000_000,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            load: report(800),
+            load_sampled_at_micros: now - 500_000,
+            ..candidate(1, 0)
+        },
+        Candidate {
+            labels: 0,
+            load: report(9_000),
+            load_sampled_at_micros: now - 100_000,
+            ..candidate(2, 0)
+        },
+    ];
+    let mut k = kept(3);
+    cap.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [1]);
+    assert!(!cap.keep(&facts, &pool[0], &cx));
+    assert!(cap.keep(&facts, &pool[1], &cx));
+
+    // When preferred 1 lacks a report or is stale too, spill over to non-preferred 2.
+    let mut stale_pool = pool.clone();
+    stale_pool[1].load = None;
+    let mut k = kept(3);
+    cap.retain(&facts, &stale_pool, &cx, &mut k);
+    assert_eq!(k, [2]);
+}
+
+#[test]
+fn prefer_labels_cap_counts_dispatch_credit_sent_requests_and_tokens() {
+    use crate::{
+        engine::Target,
+        tracking::{dispatch_credit::SentSettings, Lease, Side},
+    };
+
+    let cx = Constraints::default();
+    let now = 10_000_000u64;
+    let facts = RequestFacts {
+        now_micros: now,
+        ..RequestFacts::default()
+    };
+    let credit = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: Some(5_000),
+        ..SentSettings::default()
+    }));
+    let pool = vec![
+        Candidate {
+            labels: 0b1,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0,
+            ..candidate(1, 0)
+        },
+    ];
+    let cap_reqs = prefer_labels_capped(
+        0b1,
+        0,
+        HasRoomRule::new(
+            &[(CostTerm::SentRequests, 1.0)],
+            0.0,
+            0.0,
+            2.0,
+            0.0,
+            Some(Arc::clone(&credit)),
+        ),
+        Box::new([]),
+        None,
+        None,
+    );
+    let cap_tokens = prefer_labels_capped(
+        0b1,
+        0,
+        HasRoomRule::new(
+            &[(CostTerm::SentTokens, 1.0)],
+            0.0,
+            0.0,
+            1_000.0,
+            0.0,
+            Some(Arc::clone(&credit)),
+        ),
+        Box::new([]),
+        None,
+        None,
+    );
+    assert!(cap_reqs.needs().loads);
+    assert!(!cap_reqs.needs().prompt_size);
+    assert!(cap_tokens.needs().loads);
+    assert!(cap_tokens.needs().prompt_size);
+
+    let target0 = Target {
+        position: pool[0].position,
+        id: pool[0].id,
+        dp_rank: pool[0].dp_rank,
+        ..Target::default()
+    };
+    let lease = Lease {
+        issued_micros: now - 1_000,
+        tokens: 600,
+        ..Lease::default()
+    };
+    // 1 dispatch (600 tokens): under both caps (1 < 2, 600 < 1000).
+    credit.dispatched(&lease, &target0, Side::Single, 0, || true);
+    let mut k = kept(2);
+    cap_reqs.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0]);
+    let mut k = kept(2);
+    cap_tokens.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0]);
+
+    // 2nd dispatch (total 2 requests, 1200 tokens): hits both caps -> spills to worker 1.
+    credit.dispatched(&lease, &target0, Side::Single, 0, || true);
+    let mut k = kept(2);
+    cap_reqs.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [1]);
+    let mut k = kept(2);
+    cap_tokens.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [1]);
+}
+
+#[test]
+fn prefer_labels_cap_reads_signals_in_used_and_under() {
+    use crate::load::signals::{SignalCell, SignalCells};
+
+    let cx = Constraints::default();
+    let now = 2_000_000u64;
+    let load_col = SignalColumn::new("queue_depth", "requests", 0, Some(1_000));
+    let under_col = SignalColumn::new("queue_cap", "requests", 1, Some(1_000));
+    let cap = prefer_labels_capped(
+        0b1,
+        0,
+        HasRoomRule::new(&[], 0.0, 0.0, 1.0, 0.0, None),
+        Box::new([(load_col, 1.0)]),
+        Some(under_col),
+        None,
+    );
+    assert!(cap.needs().signal_cells);
+    assert!(!cap.needs().loads);
+
+    let pool = vec![
+        Candidate {
+            labels: 0b1,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            ..candidate(1, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            ..candidate(2, 0)
+        },
+        Candidate {
+            labels: 0,
+            ..candidate(3, 0)
+        },
+    ];
+    // Row 0: depth=4, cap=4 (at cap -> full)
+    // Row 1: depth=2, cap=4 (under cap -> open)
+    // Row 2: depth=1, cap=0 (non-positive cap -> closed)
+    // Row 3: non-preferred spillover
+    let cells = SignalCells::new(
+        vec![
+            SignalCell::of(4.0, now),
+            SignalCell::of(4.0, now),
+            SignalCell::of(2.0, now),
+            SignalCell::of(4.0, now),
+            SignalCell::of(1.0, now),
+            SignalCell::of(0.0, now),
+            SignalCell::NONE,
+            SignalCell::NONE,
+        ],
+        2,
+    );
+    let facts = RequestFacts {
+        now_micros: now,
+        signal_cells: Some(&cells),
+        ..RequestFacts::default()
+    };
+    let mut k = kept(4);
+    cap.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [1]);
+    assert!(!cap.keep(&facts, &pool[0], &cx));
+    assert!(cap.keep(&facts, &pool[1], &cx));
+    assert!(!cap.keep(&facts, &pool[2], &cx));
+    assert!(!cap.keep(&facts, &pool[3], &cx));
+
+    // When all preferred rows lack fresh signals (or exceed cap), spill over to row 3.
+    let stale_cells = SignalCells::new(
+        vec![
+            SignalCell::of(4.0, now),
+            SignalCell::of(4.0, now),
+            SignalCell::of(1.0, now - 2_000_000), // stale depth
+            SignalCell::of(4.0, now),
+            SignalCell::NONE,
+            SignalCell::NONE,
+            SignalCell::NONE,
+            SignalCell::NONE,
+        ],
+        2,
+    );
+    let stale_facts = RequestFacts {
+        now_micros: now,
+        signal_cells: Some(&stale_cells),
+        ..RequestFacts::default()
+    };
+    let mut k = kept(4);
+    cap.retain(&stale_facts, &pool, &cx, &mut k);
+    assert_eq!(k, [3]);
+}
+
+#[test]
+fn prefer_labels_runs_whole_pass_behind_sampled_best() {
+    use crate::{
+        document::PolicySpec,
+        engine::{PoolFacts, Scratch},
+    };
+
+    let spec: PolicySpec = serde_yaml::from_str(
+        r"
+apiVersion: smg.policy/v1
+view:
+  labels: [pp_size=8]
+profiles:
+  heavy:
+    filter:
+      - healthy
+      - prefer-labels:
+          labels: [pp_size=8]
+          cap:
+            used: { candidate.in_flight: 1 }
+            under: 2
+    score: [least-requests]
+    pick:
+      best:
+        sample: 2
+bindings:
+  - profile: heavy
+",
+    )
+    .expect("valid yaml");
+    let engine = spec.validate().expect("validates");
+    // 24 candidates: only position 23 carries pp_size=8 (in_flight=0),
+    // while positions 0..23 are general workers (in_flight=0).
+    // With row_wise() == false, SampledBest runs the whole filter pass first,
+    // so every seed picks position 23 while it is under cap.
+    let mut fleet: Vec<Candidate> = (0..24)
+        .map(|pos| Candidate {
+            labels: u64::from(pos == 23),
+            ..candidate(pos, 0)
+        })
+        .collect();
+    let pool = PoolFacts {
+        pool_size: fleet.len() as u32,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    for seed in 1..=32u64 {
+        let facts = RequestFacts {
+            model: "m",
+            seed,
+            ..RequestFacts::default()
+        };
+        let decision = engine.decide(&facts, &pool, &fleet, &Constraints::default(), &mut scratch);
+        let picked = decision
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .id;
+        assert_eq!(
+            picked, fleet[23].id,
+            "seed {seed} must pick preferred worker"
+        );
+    }
+
+    // Once position 23 hits cap (in_flight == 2), every seed spills over to 0..23
+    // and never picks position 23.
+    fleet[23].in_flight = 2;
+    for seed in 1..=32u64 {
+        let facts = RequestFacts {
+            model: "m",
+            seed,
+            ..RequestFacts::default()
+        };
+        let decision = engine.decide(&facts, &pool, &fleet, &Constraints::default(), &mut scratch);
+        let picked = decision
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .id;
+        assert_ne!(
+            picked, fleet[23].id,
+            "seed {seed} must spill over off saturated preferred worker"
+        );
+    }
+}
+
+#[test]
+fn prefer_labels_borrow_in_flight_boundaries_and_degraded_fallback() {
+    let facts = RequestFacts::default();
+    let cx = Constraints::default();
+    // Preferred = without bit 0 (main pool: positions 0, 1);
+    // non-preferred = bit 0 set (long pool: positions 2, 3).
+    let make_pool = |loads: [u32; 4]| -> Vec<Candidate> {
+        [0u64, 0, 0b1, 0b1]
+            .into_iter()
+            .zip(loads)
+            .enumerate()
+            .map(|(pos, (labels, in_flight))| Candidate {
+                labels,
+                ..candidate(pos as u32, in_flight)
+            })
+            .collect()
+    };
+    let borrow = prefer_labels_borrowing(
+        0,
+        0b1,
+        HasRoomRule::new(&[(CostTerm::InFlight, 1.0)], 0.0, 0.0, 1.0, 0.0, None),
+        2.0,
+        Box::new([]),
+        None,
+        None,
+    );
+    assert_eq!(borrow.name(), "prefer-labels");
+    assert!(borrow.soft());
+    assert!(!borrow.row_wise());
+    assert!(!borrow.refuses_by_reports());
+    assert_eq!(borrow.needs(), Needs::default());
+
+    // main=[0, 0], long=[0, 0] -> keeps main only.
+    let pool = make_pool([0, 0, 0, 0]);
+    let mut k = kept(4);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+    assert!(borrow.keep(&facts, &pool[0], &cx));
+    assert!(!borrow.keep(&facts, &pool[2], &cx));
+
+    // main=[3, 1], long=[0, 0] -> main[1] < at_least(2), so warm holder main[0]
+    // stays routable while long stays excluded.
+    let pool = make_pool([3, 1, 0, 0]);
+    let mut k = kept(4);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+
+    // main=[2, 2], long=[0, 1] -> every main >= 2, so idle long[0] (< 1) joins;
+    // long[1] (== 1) stays excluded.
+    let pool = make_pool([2, 2, 0, 1]);
+    let mut k = kept(4);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1, 2]);
+
+    // Once long[0] rises to 1 (main=[2, 2], long=[1, 1]), borrowing stops -> main only.
+    let pool = make_pool([2, 2, 1, 1]);
+    let mut k = kept(4);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+
+    // Degraded: main absent, long=[0, 2] -> keeps idle long[0] alone.
+    let pool = make_pool([0, 0, 0, 2]);
+    let mut k = vec![2, 3];
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [2]);
+
+    // Degraded: main absent, long=[2, 2] -> no idle non-preferred worker, so soft
+    // fallback leaves all remaining workers untouched.
+    let pool = make_pool([0, 0, 2, 2]);
+    let mut k = vec![2, 3];
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [2, 3]);
+
+    // Only preferred workers present -> untouched.
+    let mut k = vec![0, 1];
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+
+    // Interleaved layout preserves ascending candidate order when borrowing.
+    let interleaved = vec![
+        Candidate {
+            labels: 0b1,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0,
+            ..candidate(1, 2)
+        },
+        Candidate {
+            labels: 0b1,
+            ..candidate(2, 1)
+        },
+        Candidate {
+            labels: 0,
+            ..candidate(3, 3)
+        },
+    ];
+    let mut k = kept(4);
+    borrow.retain(&facts, &interleaved, &cx, &mut k);
+    assert_eq!(k, [0, 1, 3]);
+}
+
+#[test]
+fn prefer_labels_borrow_handles_unreported_and_stale_load_reports() {
+    let cx = Constraints::default();
+    let now = 5_000_000u64;
+    let facts = RequestFacts {
+        now_micros: now,
+        ..RequestFacts::default()
+    };
+    let report = |running: u32| {
+        Some(LoadRow {
+            running,
+            ..LoadRow::default()
+        })
+    };
+    let borrow = prefer_labels_borrowing(
+        0,
+        0b1,
+        HasRoomRule::new(
+            &[(CostTerm::named("load.running").expect("term"), 1.0)],
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            None,
+        ),
+        2.0,
+        Box::new([]),
+        None,
+        Some(1_000),
+    );
+    assert!(borrow.needs().loads);
+    assert!(!borrow.needs().signal_cells);
+
+    // Preferred 0 is busy (running=3), preferred 1 has a stale report (age 2s > 1s):
+    // preferred 1 is not confirmed busy, so borrowing must NOT trigger.
+    let pool = vec![
+        Candidate {
+            labels: 0,
+            load: report(3),
+            load_sampled_at_micros: now - 100_000,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0,
+            load: report(5),
+            load_sampled_at_micros: now - 2_000_000,
+            ..candidate(1, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            load: report(0),
+            load_sampled_at_micros: now - 100_000,
+            ..candidate(2, 0)
+        },
+    ];
+    let mut k = kept(3);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+
+    // When both preferred workers have fresh busy reports, an unreported non-preferred
+    // worker is NOT borrowed as idle, while a fresh idle non-preferred worker IS borrowed.
+    let pool = vec![
+        Candidate {
+            labels: 0,
+            load: report(2),
+            load_sampled_at_micros: now - 100_000,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0,
+            load: report(4),
+            load_sampled_at_micros: now - 100_000,
+            ..candidate(1, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            load: None,
+            load_sampled_at_micros: now,
+            ..candidate(2, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            load: report(0),
+            load_sampled_at_micros: now - 100_000,
+            ..candidate(3, 0)
+        },
+    ];
+    let mut k = kept(4);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1, 3]);
+}
+
+#[test]
+fn prefer_labels_borrow_counts_dispatch_credit_sent_requests() {
+    use crate::{
+        engine::Target,
+        tracking::{dispatch_credit::SentSettings, Lease, Side},
+    };
+
+    let cx = Constraints::default();
+    let now = 10_000_000u64;
+    let facts = RequestFacts {
+        now_micros: now,
+        ..RequestFacts::default()
+    };
+    let credit = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: Some(5_000),
+        ..SentSettings::default()
+    }));
+    let pool = vec![
+        Candidate {
+            labels: 0,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            ..candidate(1, 0)
+        },
+    ];
+    let borrow = prefer_labels_borrowing(
+        0,
+        0b1,
+        HasRoomRule::new(
+            &[(CostTerm::SentRequests, 1.0)],
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            Some(Arc::clone(&credit)),
+        ),
+        2.0,
+        Box::new([]),
+        None,
+        None,
+    );
+    assert!(borrow.needs().loads);
+    let target_for = |row: &Candidate| Target {
+        position: row.position,
+        id: row.id,
+        dp_rank: row.dp_rank,
+        ..Target::default()
+    };
+    let lease = Lease {
+        issued_micros: now - 1_000,
+        tokens: 256,
+        ..Lease::default()
+    };
+
+    // 1 dispatch on preferred 0 (< at_least=2): no borrowing yet.
+    credit.dispatched(&lease, &target_for(&pool[0]), Side::Single, 0, || true);
+    let mut k = kept(2);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0]);
+
+    // 2nd dispatch on preferred 0 (== at_least=2): idle non-preferred 1 (0 < 1) joins.
+    credit.dispatched(&lease, &target_for(&pool[0]), Side::Single, 0, || true);
+    let mut k = kept(2);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+
+    // 1 dispatch onto borrowed worker 1 (== under=1): borrowing caps immediately.
+    credit.dispatched(&lease, &target_for(&pool[1]), Side::Single, 0, || true);
+    let mut k = kept(2);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0]);
+}
+
+#[test]
+fn prefer_labels_borrow_reads_signals_in_used_and_under() {
+    use crate::load::signals::{SignalCell, SignalCells};
+
+    let cx = Constraints::default();
+    let now = 2_000_000u64;
+    let load_col = SignalColumn::new("queue_depth", "requests", 0, Some(1_000));
+    let under_col = SignalColumn::new("borrow_cap", "requests", 1, Some(1_000));
+    let borrow = prefer_labels_borrowing(
+        0,
+        0b1,
+        HasRoomRule::new(&[], 0.0, 0.0, 1.0, 0.0, None),
+        2.0,
+        Box::new([(load_col, 1.0)]),
+        Some(under_col),
+        None,
+    );
+    assert!(borrow.needs().signal_cells);
+    assert!(!borrow.needs().loads);
+
+    let pool = vec![
+        Candidate {
+            labels: 0,
+            ..candidate(0, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            ..candidate(1, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            ..candidate(2, 0)
+        },
+        Candidate {
+            labels: 0b1,
+            ..candidate(3, 0)
+        },
+    ];
+    // Preferred 0: depth=2.0 >= at_least(2.0), borrow_cap=NONE (not required on preferred).
+    // Other 1: depth=0.0, borrow_cap=1.0 -> idle, borrowed.
+    // Other 2: depth=1.0, borrow_cap=1.0 -> at cap, not borrowed.
+    // Other 3: depth=0.0, borrow_cap=0.0 -> non-positive cap, not borrowed.
+    let cells = SignalCells::new(
+        vec![
+            SignalCell::of(2.0, now),
+            SignalCell::NONE,
+            SignalCell::of(0.0, now),
+            SignalCell::of(1.0, now),
+            SignalCell::of(1.0, now),
+            SignalCell::of(1.0, now),
+            SignalCell::of(0.0, now),
+            SignalCell::of(0.0, now),
+        ],
+        2,
+    );
+    let facts = RequestFacts {
+        now_micros: now,
+        signal_cells: Some(&cells),
+        ..RequestFacts::default()
+    };
+    let mut k = kept(4);
+    borrow.retain(&facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0, 1]);
+
+    // Missing/stale depth signal on preferred 0 must not trigger borrowing.
+    let stale_cells = SignalCells::new(
+        vec![
+            SignalCell::of(5.0, now - 2_000_000),
+            SignalCell::NONE,
+            SignalCell::of(0.0, now),
+            SignalCell::of(1.0, now),
+            SignalCell::NONE,
+            SignalCell::NONE,
+            SignalCell::NONE,
+            SignalCell::NONE,
+        ],
+        2,
+    );
+    let stale_facts = RequestFacts {
+        now_micros: now,
+        signal_cells: Some(&stale_cells),
+        ..RequestFacts::default()
+    };
+    let mut k = kept(4);
+    borrow.retain(&stale_facts, &pool, &cx, &mut k);
+    assert_eq!(k, [0]);
+}

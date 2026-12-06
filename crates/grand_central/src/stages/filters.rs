@@ -14,6 +14,11 @@ use crate::{
     tracking::{dispatch_credit::DispatchCredit, rank_credit::DispatchCounts},
 };
 
+pub(crate) mod prefer_labels;
+
+pub use prefer_labels::PreferLabels;
+pub(crate) use prefer_labels::{prefer_labels, prefer_labels_borrowing, prefer_labels_capped};
+
 /// Ready, breaker closed, not stalled, not draining.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
@@ -167,19 +172,23 @@ impl Filter for HasRoom {
 /// flag left on for a name it does not read would drop a row for a value
 /// nobody named. A stage that wraps the rule asks its rule the same way.
 macro_rules! by_names {
-    ($rule:expr, $method:ident($($arg:expr),*)) => {
+    ($receiver:expr, $rule:expr, $method:ident($($arg:expr),*)) => {
         match ($rule.resident, $rule.waiting, $rule.kv_or_running) {
-            (false, false, false) => $rule.$method::<false, false, false>($($arg),*),
-            (false, false, true) => $rule.$method::<false, false, true>($($arg),*),
-            (false, true, false) => $rule.$method::<false, true, false>($($arg),*),
-            (false, true, true) => $rule.$method::<false, true, true>($($arg),*),
-            (true, false, false) => $rule.$method::<true, false, false>($($arg),*),
-            (true, false, true) => $rule.$method::<true, false, true>($($arg),*),
-            (true, true, false) => $rule.$method::<true, true, false>($($arg),*),
-            (true, true, true) => $rule.$method::<true, true, true>($($arg),*),
+            (false, false, false) => $receiver.$method::<false, false, false>($($arg),*),
+            (false, false, true) => $receiver.$method::<false, false, true>($($arg),*),
+            (false, true, false) => $receiver.$method::<false, true, false>($($arg),*),
+            (false, true, true) => $receiver.$method::<false, true, true>($($arg),*),
+            (true, false, false) => $receiver.$method::<true, false, false>($($arg),*),
+            (true, false, true) => $receiver.$method::<true, false, true>($($arg),*),
+            (true, true, false) => $receiver.$method::<true, true, false>($($arg),*),
+            (true, true, true) => $receiver.$method::<true, true, true>($($arg),*),
         }
     };
+    ($rule:expr, $method:ident($($arg:expr),*)) => {
+        by_names!($rule, $rule, $method($($arg),*))
+    };
 }
+pub(super) use by_names;
 
 /// `has-room` by a rule the document writes: a row has room where what it
 /// holds is at most its capacity less the headroom. What a row holds is the
@@ -196,17 +205,17 @@ pub(crate) struct HasRoomRule {
     /// does not name it.
     output_tokens: f64,
     /// The capacity less the headroom.
-    bound: f64,
+    pub(super) bound: f64,
     /// Whether a term reads the row's count in flight.
     in_flight: bool,
     /// Whether a term reads the row's report.
-    loads: bool,
+    pub(super) loads: bool,
     // The optional values of a report, each tested where the rule names it.
-    resident: bool,
-    waiting: bool,
-    kv_or_running: bool,
+    pub(super) resident: bool,
+    pub(super) waiting: bool,
+    pub(super) kv_or_running: bool,
     /// The profile's count of sends, where a term reads it.
-    sent: Option<Arc<DispatchCredit>>,
+    pub(super) sent: Option<Arc<DispatchCredit>>,
 }
 
 impl HasRoomRule {
@@ -249,7 +258,7 @@ impl HasRoomRule {
     /// keeps the rows it kept. Every row of a pass is handed the same, so a
     /// pass works it once.
     #[inline(always)]
-    fn asked(&self, facts: &RequestFacts<'_>) -> f64 {
+    pub(super) fn asked(&self, facts: &RequestFacts<'_>) -> f64 {
         f64::from(facts.max_output_tokens) * self.output_tokens
             + f64::from(facts.prompt_size()) * self.request_tokens
     }
@@ -265,7 +274,11 @@ impl HasRoomRule {
     ///
     /// [`DispatchCreditPass::counts`]: crate::tracking::dispatch_credit::DispatchCreditPass::counts
     #[inline(always)]
-    fn fits_with<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
+    pub(super) fn fits_with<
+        const RESIDENT: bool,
+        const WAITING: bool,
+        const KV_OR_RUNNING: bool,
+    >(
         &self,
         asked: f64,
         facts: &RequestFacts<'_>,
@@ -300,7 +313,7 @@ impl HasRoomRule {
     /// the count holds them now. `within` closes the sum
     /// ([`Self::fits_with`]).
     #[inline(always)]
-    fn keep_row<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
+    pub(super) fn keep_row<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
         &self,
         facts: &RequestFacts<'_>,
         row: &Candidate,

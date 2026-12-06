@@ -35,7 +35,11 @@ pub(crate) use crate::document::applied::AppliedSpec;
 use crate::{
     document::spec::routing_key::KeySources,
     engine::view::{Phase, MAX_LOAD_REPORT_AGE_MS},
-    stages::{registry::StageRegistry, scorers::LeastCost},
+    stages::{
+        filters::{HasRoomRule, PreferLabels},
+        registry::StageRegistry,
+        scorers::LeastCost,
+    },
 };
 
 mod digest;
@@ -49,11 +53,11 @@ pub use self::{
     digest::Digest,
     presets::{MANUAL_SESSION_HEADER, PRESETS},
     stages::{
-        AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
-        Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage, HasRoomParams,
-        KvPressureParams, LeastCostParams, LeastLoadParams, PickSpec, PickStage,
-        PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage, SpillParams, Unreported,
-        WarmupSliceParams, Weight,
+        AffinitySource, BestParams, BestWithTemperatureParams, BorrowParams, BoundedLoadParams,
+        BucketParams, Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage,
+        HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams, LoadCapParams, PickSpec,
+        PickStage, PreferLabelsParams, PrefixAffinityParams, ResidentWorkParams, ScoreSpec,
+        ScoreStage, SpillParams, Unreported, WarmupSliceParams, Weight,
     },
     view_lists::{ViewListPositions, ViewLists},
 };
@@ -123,12 +127,13 @@ pub const MAX_ZONES: usize = 256;
 pub const MAX_ENGINES: usize = 64;
 
 /// The filters this build carries.
-pub const FILTERS: [&str; 5] = [
+pub const FILTERS: [&str; 6] = [
     "healthy",
     "not-overloaded",
     "has-capacity",
     "has-room",
     "not-tried",
+    PreferLabels::NAME,
 ];
 
 /// The scorers of v1. Each has a parameter struct; the ones
@@ -843,6 +848,10 @@ where
 
     deserializer.deserialize_seq(Bindings)
 }
+
+/// The built-in filters a document writes with parameters: the keys the
+/// reader reads into [`FilterStage`].
+pub(super) const TYPED_FILTERS: [&str; 2] = [HasRoomRule::NAME, PreferLabels::NAME];
 
 /// The built-in pickers a document writes with parameters: the keys the
 /// reader reads into [`PickStage`].

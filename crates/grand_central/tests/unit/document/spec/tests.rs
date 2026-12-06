@@ -1687,7 +1687,15 @@ fn every_catalog_stage_says_no_line_on_what_gateways_report_of_leases() {
     // refused by name in each of its forms and is no reader.
     let bounded = r#"{"consistent-hash":{"bounded_load":{"factor":1.0,"abs_margin":0}}}"#;
     let tempered = r#"{"best-with-temperature":{"temperature":1.0}}"#;
+    let preferred = r#"{"prefer-labels":{"labels":["zone=a"]}}"#;
+    let preferred_capped = r#"{"prefer-labels":{"labels":["zone=a"],"cap":{"used":{"candidate.in_flight":1},"under":2}}}"#;
     let mut profiles: Vec<Vec<String>> = vec![
+        vec![format!(
+            r#"{{"filter":[{preferred}],{sessions},"pick":"best"}}"#
+        )],
+        vec![format!(
+            r#"{{"filter":[{preferred_capped}],{sessions},"pick":"best"}}"#
+        )],
         vec![r#"{"score":[{"resident-work":{"request_tokens":512}}],"pick":"best"}"#.into()],
         vec![
             r#"{"score":[{"least-cost":{"terms":{"candidate.in_flight":3}}}],"pick":"best"}"#
@@ -1696,9 +1704,14 @@ fn every_catalog_stage_says_no_line_on_what_gateways_report_of_leases() {
         vec![format!(r#"{{"score":[{bounded}],"pick":"best"}}"#)],
         vec![scored(tempered), alone(tempered)],
     ];
-    let apart = ["resident-work", "least-cost", "best-with-temperature"];
+    let apart = [
+        "prefer-labels",
+        "resident-work",
+        "least-cost",
+        "best-with-temperature",
+    ];
 
-    for name in FILTERS {
+    for name in FILTERS.iter().filter(|name| !apart.contains(name)) {
         profiles.push(vec![format!(
             r#"{{"filter":["{name}"],{sessions},"pick":"best"}}"#
         )]);
@@ -1716,7 +1729,7 @@ fn every_catalog_stage_says_no_line_on_what_gateways_report_of_leases() {
     }
     let document = |profile: &String| {
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{profile}}}}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"labels":["zone=a"]}},"profiles":{{"p":{profile}}}}}"#
         ))
     };
     let lacked =

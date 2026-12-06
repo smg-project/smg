@@ -7,21 +7,21 @@
 //! resolves, as [`has_room_of`] does for `has-room` and [`picker_of`] for a
 //! picker.
 
-use std::{cmp::Ordering, sync::Arc};
+use std::{cmp::Ordering, collections::BTreeMap, sync::Arc};
 
 use super::{
-    above_zero, at_least_one, at_or_above_zero, named_term, unit_interval, At, Named, NamedHold,
-    StageInputs,
+    above_zero, at_least_one, at_or_above_zero, check_unique, named_term, unit_interval, At, Named,
+    NamedHold, StageInputs,
 };
 use crate::{
     document::spec::{
         Capacity, ConsistentHashParams, FilterSpec, FilterStage, HasRoomParams, HashDepth,
-        HashDepths, LeastCostParams, Needs, PickSpec, PickStage, ProfileSpec, ScoreSpec,
-        ScoreStage, SpecError, Unreported, ViewSpec, COST_PARAMETER_LIMIT, MAX_SAMPLE,
-        RELATIVE_MARGIN_LIMIT, SAMPLING_PICKERS, TYPED_PICKERS,
+        HashDepths, LeastCostParams, Needs, PickSpec, PickStage, PreferLabelsParams, ProfileSpec,
+        ScoreSpec, ScoreStage, SpecError, Unreported, ViewSpec, COST_PARAMETER_LIMIT, MAX_SAMPLE,
+        RELATIVE_MARGIN_LIMIT, SAMPLING_PICKERS, TYPED_FILTERS, TYPED_PICKERS,
     },
     engine::framework::{Filter, Picker, Profile, Scorer, WeightedScorer},
-    load::signals::{column_named, SignalColumn},
+    load::signals::{column_named, SignalColumn, SignalTerm},
     policies::{
         bucket::Bucket,
         cache_aware::{Gates, KvPressure, PrefixAffinity, WarmupSlice},
@@ -29,8 +29,11 @@ use crate::{
         least_load::LeastLoad,
     },
     stages::{
-        cost_terms::signal_named,
-        filters::{has_room_rule, HasRoomRule, HasRoomSignals},
+        cost_terms::{signal_named, CostTerm},
+        filters::{
+            has_room_rule, prefer_labels, prefer_labels_borrowing, prefer_labels_capped,
+            HasRoomRule, HasRoomSignals, PreferLabels,
+        },
         pickers::{BestWithTemperature, SampledBest},
         registry::{
             profile_sent, FilterFactory, Found, PickerFactory, SentSlot, StageBuild, StageKind,
@@ -706,17 +709,28 @@ fn filtered<'a>(
         }
         // Only a document built in code: the parser reads the built-in's
         // key into its parameter struct. The catalog holds the name for
-        // its bare form, and that arm's refusal would name the bare form.
-        (_, FilterSpec::Added { .. }) if name == HasRoomRule::NAME => Err(SpecError::BadField {
+        // its bare form (or typed form), and that arm's refusal would name
+        // the bare form.
+        (_, FilterSpec::Added { .. }) if TYPED_FILTERS.contains(&name) => Err(SpecError::BadField {
             path: format!("{}.filter[{index}]", at.0),
             value: name.to_string(),
             reason: "a filter added in code: a built-in's parameters are typed",
         }),
         // A built-in's parameters are the validator's to check, under a
         // name the catalog holds.
-        (Some(Found::Built(_) | Found::With(_)), FilterSpec::Params(stage)) => {
+        (Some(Found::Built(_) | Found::With(_) | Found::Typed), FilterSpec::Params(stage)) => {
             Ok(Filtered::Typed(stage))
         }
+        (Some(Found::Typed), FilterSpec::Name(_)) => Err(SpecError::BadField {
+            path: format!("{}.filter[{index}]", at.0),
+            value: name.to_string(),
+            reason: match name {
+                PreferLabels::NAME => {
+                    "a filter with its labels: { prefer-labels: { labels } } or { prefer-labels: { without } }"
+                }
+                _ => "a filter with its required parameters",
+            },
+        }),
         (Some(Found::Built(filter)), FilterSpec::Name(_)) => {
             no_cells_without_a_context(
                 filter.needs(),
@@ -762,7 +776,8 @@ fn filtered<'a>(
                 name: name.to_string(),
             }),
         },
-        // The catalog holds no filter by its type alone.
+        // A name the catalog holds no filter under, or a typed entry whose
+        // form was not handled above.
         (Some(Found::Typed), _) => Err(SpecError::UnknownFilter {
             profile: profile.to_string(),
             name: name.to_string(),
@@ -773,8 +788,20 @@ fn filtered<'a>(
 /// The stage's filter, made under the build's age limit of load reports,
 /// the one `from.reports` holds. `sent` hands out the profile's count of
 /// sends.
+#[cfg(test)]
 fn filter_of(
     stage: &FilterStage,
+    from: StageInputs<'_>,
+    sent: impl FnOnce() -> Arc<DispatchCredit>,
+    at: &At,
+) -> Result<Box<dyn Filter>, SpecError> {
+    filter_with_labels(stage, &[], from, sent, at)
+}
+
+/// [`filter_of`] with the view's declared labels for `prefer-labels`.
+fn filter_with_labels(
+    stage: &FilterStage,
+    view_labels: &[String],
     from: StageInputs<'_>,
     sent: impl FnOnce() -> Arc<DispatchCredit>,
     at: &At,
@@ -783,6 +810,14 @@ fn filter_of(
         FilterStage::HasRoom(p) => {
             has_room_of(p, from.signals, sent, from.reports.max_age_ms(), at)
         }
+        FilterStage::PreferLabels(p) => prefer_labels_of(
+            p,
+            view_labels,
+            from.signals,
+            sent,
+            from.reports.max_age_ms(),
+            at,
+        ),
     }
 }
 
@@ -796,46 +831,55 @@ pub(super) fn capacity_of(
     signals: &[SignalColumn],
     at: &At,
 ) -> Result<(f64, Option<SignalColumn>), SpecError> {
+    capacity_of_field(capacity, "capacity", signals, at)
+}
+
+fn capacity_of_field(
+    capacity: &Capacity,
+    field: &'static str,
+    signals: &[SignalColumn],
+    at: &At,
+) -> Result<(f64, Option<SignalColumn>), SpecError> {
     match capacity {
         Capacity::Fixed(capacity) if capacity.is_finite() && *capacity > 0.0 => {
             Ok((*capacity, None))
         }
-        Capacity::Fixed(capacity) => {
-            Err(at.bad("capacity", capacity, "a finite number above zero"))
-        }
+        Capacity::Fixed(capacity) => Err(at.bad(field, capacity, "a finite number above zero")),
         // A name is a declared signal's: no field of this build holds a
         // capacity.
         Capacity::Field(name) => match signal_named(name) {
             Some(signal) => {
                 let column = column_named(signals, signal)
-                    .ok_or_else(|| at.bad("capacity", name, "a signal the document declares"))?;
+                    .ok_or_else(|| at.bad(field, name, "a signal the document declares"))?;
                 Ok((1.0, Some(column.clone())))
             }
-            None => Err(at.bad("capacity", name, "a declared signal, written signal.<name>")),
+            None => Err(at.bad(field, name, "a declared signal, written signal.<name>")),
         },
     }
 }
 
-/// Check the rule's parameters while resolving the field names into
-/// readers and the signals' names into their columns. Only a term that
-/// reads sends makes the profile's count.
-fn has_room_of(
-    p: &HasRoomParams,
+struct UsedTerms {
+    terms: Vec<(CostTerm, f64)>,
+    signal_terms: Vec<(SignalColumn, f64)>,
+    request_tokens: f64,
+    output_tokens: f64,
+}
+
+fn validate_used_terms<'a>(
+    used: &'a BTreeMap<String, f64>,
     signals: &[SignalColumn],
-    sent: impl FnOnce() -> Arc<DispatchCredit>,
-    max_age_ms: Option<u64>,
     at: &At,
-) -> Result<Box<dyn Filter>, SpecError> {
+) -> Result<(&'a str, UsedTerms), SpecError> {
     // The first name, in name order, which is the map's own: a rule that
     // comes to read nothing of a worker is refused by it.
-    let Some(first) = p.used.keys().next().map(String::as_str) else {
+    let Some(first) = used.keys().next().map(String::as_str) else {
         return Err(at.bad("used", "{}", "at least one field with its coefficient"));
     };
     let mut terms = Vec::new();
     let mut signal_terms = Vec::new();
     let mut request_tokens = 0.0;
     let mut output_tokens = 0.0;
-    for (name, &coefficient) in &p.used {
+    for (name, &coefficient) in used {
         // The request's own values are read off the request: no term of a
         // worker stands for one.
         let term = if name == HasRoomRule::REQUEST_TOKENS || name == HasRoomRule::OUTPUT_TOKENS {
@@ -859,6 +903,28 @@ fn has_room_of(
             None => request_tokens = coefficient,
         }
     }
+    Ok((
+        first,
+        UsedTerms {
+            terms,
+            signal_terms,
+            request_tokens,
+            output_tokens,
+        },
+    ))
+}
+
+/// Check the rule's parameters while resolving the field names into
+/// readers and the signals' names into their columns. Only a term that
+/// reads sends makes the profile's count.
+fn has_room_of(
+    p: &HasRoomParams,
+    signals: &[SignalColumn],
+    sent: impl FnOnce() -> Arc<DispatchCredit>,
+    max_age_ms: Option<u64>,
+    at: &At,
+) -> Result<Box<dyn Filter>, SpecError> {
+    let (first, used) = validate_used_terms(&p.used, signals, at)?;
     let (capacity, capacity_signal) = capacity_of(&p.capacity, signals, at)?;
     // Under a capacity that is a number, the request's own values alone are
     // one answer for every row: such a rule reads nothing of a worker, and
@@ -866,7 +932,7 @@ fn has_room_of(
     // and so does a capacity read of each worker, so both are settled
     // first. Every name of such a rule is the request's, since any other
     // became a term or was refused: the refusal names the first of them.
-    if terms.is_empty() && signal_terms.is_empty() && capacity_signal.is_none() {
+    if used.terms.is_empty() && used.signal_terms.is_empty() && capacity_signal.is_none() {
         return Err(at.bad(
             "used",
             first,
@@ -876,27 +942,176 @@ fn has_room_of(
     if !(0.0..1.0).contains(&p.headroom) {
         return Err(at.bad("headroom", p.headroom, "a number from 0 to under 1"));
     }
-    let reads_sent = terms.iter().any(|&(term, _)| term.reads_sent());
+    let reads_sent = used.terms.iter().any(|&(term, _)| term.reads_sent());
     let rule = HasRoomRule::new(
-        &terms,
-        request_tokens,
-        output_tokens,
+        &used.terms,
+        used.request_tokens,
+        used.output_tokens,
         capacity,
         p.headroom,
         reads_sent.then(sent),
     );
     // The signal form is a type of its own: a rule that names no signal
     // is built as it is with no signal declared.
-    Ok(if signal_terms.is_empty() && capacity_signal.is_none() {
-        has_room_rule(rule, max_age_ms)
-    } else {
-        Box::new(HasRoomSignals::new(
-            rule,
-            signal_terms.into_boxed_slice(),
-            capacity_signal,
-            max_age_ms,
-        ))
+    Ok(
+        if used.signal_terms.is_empty() && capacity_signal.is_none() {
+            has_room_rule(rule, max_age_ms)
+        } else {
+            Box::new(HasRoomSignals::new(
+                rule,
+                used.signal_terms.into_boxed_slice(),
+                capacity_signal,
+                max_age_ms,
+            ))
+        },
+    )
+}
+
+struct BoundRule {
+    rule: HasRoomRule,
+    signals: Box<[SignalTerm]>,
+    under_signal: Option<SignalColumn>,
+}
+
+/// Builds the shared `HasRoomRule` and signal terms for `prefer-labels.cap` and
+/// `prefer-labels.borrow`.
+fn bound_rule_of(
+    used_map: &BTreeMap<String, f64>,
+    at_least: Option<f64>,
+    under_cap: &Capacity,
+    require_worker_for_signal_under: bool,
+    signals: &[SignalColumn],
+    sent: impl FnOnce() -> Arc<DispatchCredit>,
+    at: &At,
+) -> Result<BoundRule, SpecError> {
+    let (first, used) = validate_used_terms(used_map, signals, at)?;
+    if let Some(threshold) = at_least {
+        if !threshold.is_finite() || threshold <= 0.0 {
+            return Err(at.bad("at_least", threshold, "a finite number above zero"));
+        }
+    }
+    let (under, under_signal) = capacity_of_field(under_cap, "under", signals, at)?;
+    let lacks_worker_term = used.terms.is_empty()
+        && used.signal_terms.is_empty()
+        && (require_worker_for_signal_under || under_signal.is_none());
+    if lacks_worker_term {
+        return Err(at.bad(
+            "used",
+            first,
+            "at least one field or signal of the worker beside the request's own values",
+        ));
+    }
+    let reads_sent = used.terms.iter().any(|&(term, _)| term.reads_sent());
+    let rule = HasRoomRule::new(
+        &used.terms,
+        used.request_tokens,
+        used.output_tokens,
+        under,
+        0.0,
+        reads_sent.then(sent),
+    );
+    Ok(BoundRule {
+        rule,
+        signals: used.signal_terms.into_boxed_slice(),
+        under_signal,
     })
+}
+
+/// Validates `prefer-labels` against `view.labels` and the document's signals,
+/// building the bitmask filter and optional bounded spillover (`cap`) or idle
+/// borrowing (`borrow`) rule.
+fn prefer_labels_of(
+    p: &PreferLabelsParams,
+    view_labels: &[String],
+    signals: &[SignalColumn],
+    sent: impl FnOnce() -> Arc<DispatchCredit>,
+    max_age_ms: Option<u64>,
+    at: &At,
+) -> Result<Box<dyn Filter>, SpecError> {
+    if p.labels.is_empty() && p.without.is_empty() {
+        return Err(SpecError::BadStage {
+            path: at.0.clone(),
+            reason: "prefer-labels requires at least one selector in `labels` or `without`"
+                .to_owned(),
+        });
+    }
+    let mut masks = [0_u64; 2];
+    for (slot, (field, list)) in [("labels", &p.labels), ("without", &p.without)]
+        .into_iter()
+        .enumerate()
+    {
+        check_unique(list, &at.field(field))?;
+        for (i, label) in list.iter().enumerate() {
+            let Some(bit) = view_labels.iter().position(|listed| listed == label) else {
+                return Err(SpecError::LabelNotListed {
+                    path: format!("{}.{field}[{i}]", at.0),
+                    name: label.clone(),
+                });
+            };
+            masks[slot] |= 1_u64 << bit;
+        }
+    }
+    let [with_mask, without_mask] = masks;
+    if with_mask & without_mask != 0 {
+        if let Some(overlapping) = p.without.iter().find(|label| {
+            view_labels
+                .iter()
+                .position(|listed| listed == *label)
+                .is_some_and(|bit| (with_mask & (1_u64 << bit)) != 0)
+        }) {
+            return Err(at.bad(
+                "without",
+                overlapping,
+                "disjoint from `labels`: no worker can both carry and lack one selector",
+            ));
+        }
+    }
+    match (&p.cap, &p.borrow) {
+        (Some(_), Some(_)) => Err(SpecError::BadStage {
+            path: at.0.clone(),
+            reason: "`cap` and `borrow` cannot both be set on one `prefer-labels` entry".to_owned(),
+        }),
+        (Some(cap), None) => {
+            let bound = bound_rule_of(
+                &cap.used,
+                None,
+                &cap.under,
+                false,
+                signals,
+                sent,
+                &at.sub("cap"),
+            )?;
+            Ok(prefer_labels_capped(
+                with_mask,
+                without_mask,
+                bound.rule,
+                bound.signals,
+                bound.under_signal,
+                max_age_ms,
+            ))
+        }
+        (None, Some(borrow)) => {
+            let bound = bound_rule_of(
+                &borrow.used,
+                Some(borrow.at_least),
+                &borrow.under,
+                true,
+                signals,
+                sent,
+                &at.sub("borrow"),
+            )?;
+            Ok(prefer_labels_borrowing(
+                with_mask,
+                without_mask,
+                bound.rule,
+                borrow.at_least,
+                bound.signals,
+                bound.under_signal,
+                max_age_ms,
+            ))
+        }
+        (None, None) => Ok(prefer_labels(with_mask, without_mask)),
+    }
 }
 
 /// What a score entry stands for.
@@ -1102,13 +1317,13 @@ type BuiltProfile = (Profile, bool, Option<Arc<DispatchCredit>>);
 /// its pick. `depth` is
 /// deepened to what the built stages read of a request's block hashes.
 ///
-/// The build reads four values of the view and no header: the block size,
-/// the boundaries and the bound of block hashes off `view`, and the age
-/// limit of load reports through `from`, whose reading the document's
-/// build makes of the view's field. The keep of a profile across a new
-/// header list rests on that (`AppliedSpec::keep_from`). `shared` answers
-/// the count of sends that an earlier profile's stages asked for under the
-/// same two send settings.
+/// The build reads five values of the view and no header: the block size,
+/// the boundaries, the bound of block hashes, the label selectors off
+/// `view`, and the age limit of load reports through `from`, whose reading
+/// the document's build makes of the view's field. The keep of a profile
+/// across a new header list rests on that (`AppliedSpec::keep_from`). `shared`
+/// answers the count of sends that an earlier profile's stages asked for
+/// under the same two send settings.
 pub(super) fn check_profile(
     name: &str,
     p: &ProfileSpec,
@@ -1148,7 +1363,7 @@ pub(super) fn check_profile(
             Filtered::Typed(stage) => {
                 let stage_at = At::new(format!("{}.filter[{index}].{}", at.0, stage.name()));
                 let count = || profile_sent(&mut sent, settings);
-                filter_of(stage, from, count, &stage_at)?
+                filter_with_labels(stage, &view.labels, from, count, &stage_at)?
             }
         };
         filters.push(filter);

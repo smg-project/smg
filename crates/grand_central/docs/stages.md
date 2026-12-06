@@ -19,10 +19,11 @@ A *soft* filter steps aside when it would drop the last ones.
 | `has-capacity` | Hard | The host's bit for a free prefill admission slot. | Workers whose bit is open. |
 | `has-room` | Soft | Written bare, the host's bit for a room in the decode running window. Written with a rule, the values the rule names. | Workers with room. |
 | `not-tried` | Soft | Earlier attempts and the host's exclusions. | Workers outside both lists, while any remain. |
+| `prefer-labels` | Soft | Worker label bits from `view.labels`, and optionally `cap.used` or `borrow.used`. | Workers matching `labels` and `without`, spilling on `cap` or borrowing idle workers under `borrow`. |
 <!-- filters: end -->
 
 No filter takes a parameter under its bare name.
-`has-room` alone can be written with a rule.
+`has-room` and `prefer-labels` take rules, and `prefer-labels` requires one.
 
 ### `not-overloaded`
 
@@ -110,6 +111,68 @@ profiles:
 
 - A profile that names the rule is asked a filter at a time.
   The bare name still folds into the one test of a row.
+
+### `prefer-labels`
+
+`prefer-labels` prefers workers matching label selectors from `view.labels`:
+
+```yaml
+apiVersion: smg.policy/v1
+view:
+  labels: [pp_size=8]
+profiles:
+  heavy-prefill:
+    filter:
+      - healthy
+      - prefer-labels:
+          labels: [pp_size=8]
+          cap:
+            used: { candidate.in_flight: 1 }
+            under: 2
+    score: [least-load]
+    pick: best
+```
+
+For idle borrowing, write `borrow` in place of `cap`:
+
+```text
+prefer-labels:
+  without: [pp_size=8]
+  borrow:
+    used: { candidate.in_flight: 1 }
+    at_least: 2
+    under: 1
+```
+
+- `labels` names selectors a preferred worker carries, and `without` names selectors a preferred worker lacks.
+  At least one list is non-empty.
+
+- Both lists are unique, disjoint, and listed in `view.labels`.
+
+- Without `cap` or `borrow`, the filter keeps preferred workers when any stand, or leaves the rest otherwise.
+
+- `cap` and `borrow` cannot both be set on one `prefer-labels` entry.
+
+- With `cap`, `used` sums fields and signals as `has-room` does, and keeps preferred workers where `used < under`.
+
+- `under` is a number above zero, or a declared signal written `signal.<name>`.
+  A worker with a missing, stale, or non-positive limit does not fit `cap` or `borrow`.
+
+- Under a numeric `cap.under`, `used` names at least one field or signal of the worker.
+  A worker lacking a named value does not fit `cap`.
+
+- When no preferred worker fits `cap`, the filter spills over to the non-preferred workers.
+  If none exist, it keeps the preferred workers instead of shedding.
+
+- With `borrow`, the filter keeps preferred workers alone while any preferred worker stands under `at_least` or lacks a named value.
+  Once every preferred worker reaches `at_least`, non-preferred workers with `used < under` join in candidate order.
+
+- Under `borrow`, `used` names at least one field or signal of the worker, and `at_least` is a finite number above zero.
+  When no preferred worker stands, it keeps idle non-preferred workers if any exist, or leaves all remaining workers otherwise.
+
+- A `sent.` term in `cap.used` or `borrow.used` reads the profile's tally of sends, and `view.max_report_age_ms` limits report age.
+
+- Unlike `match.labels`, `prefer-labels` acts on one profile alone, so a pair's decode side stays unaffected.
 
 ## Scorers
 

@@ -395,7 +395,10 @@
           "maxProperties": 1,
           "propertyNames": {
             "not": {
-              "const": "has-room"
+              "enum": [
+                "has-room",
+                "prefer-labels"
+              ]
             }
           },
           "additionalProperties": {
@@ -405,7 +408,7 @@
       ]
     },
     "FilterStage": {
-      "description": "A built-in filter with its parameters, keyed by the filter's name:\n`{ has-room: { used, capacity } }`. One key per entry.",
+      "description": "A built-in filter with its parameters, keyed by the filter's name:\n`{ has-room: { used, capacity } }` or `{ prefer-labels: { labels,\nwithout, cap, borrow } }`. One key per entry.",
       "oneOf": [
         {
           "type": "object",
@@ -416,6 +419,18 @@
           },
           "required": [
             "has-room"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "prefer-labels": {
+              "$ref": "#/$defs/PreferLabelsParams"
+            }
+          },
+          "required": [
+            "prefer-labels"
           ],
           "additionalProperties": false
         }
@@ -492,6 +507,160 @@
           "type": "string",
           "pattern": "^signal\\.[a-z][a-z0-9_]{0,62}$"
         }
+      ]
+    },
+    "PreferLabelsParams": {
+      "description": "Soft worker-label preference with optional load-bounded spillover\n(`cap`) or bounded idle borrowing (`borrow`). Keeps preferred workers\nwhere `labels` match and `without` do not, spilling over under `cap`\nwhen no preferred worker fits or borrowing idle non-preferred workers\nunder `borrow` when every preferred worker is busy.",
+      "type": "object",
+      "properties": {
+        "labels": {
+          "description": "Worker labels a preferred candidate carries, each listed in `view.labels`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "without": {
+          "description": "Worker labels a preferred candidate does not carry, each listed in `view.labels`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "cap": {
+          "description": "Optional load cap on preferred workers: once no preferred worker\nstands under `under`, the filter spills over to the other kept\nworkers.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LoadCapParams"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "borrow": {
+          "description": "Optional bounded idle borrowing: once every preferred worker's load\nis at least `at_least`, non-preferred workers under `under` join the\ncandidates.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BorrowParams"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "LoadCapParams": {
+      "description": "Load bound for `prefer-labels.cap`: keeps preferred workers where `used < under`.",
+      "type": "object",
+      "properties": {
+        "used": {
+          "description": "What a worker holds: field names and their coefficients, summed. At\nleast one is required. A name written `signal.<name>` reads a\nsignal the document declares. Under a fixed numeric `under`, a\nfield or a signal of the worker is required: the request's own\nvalues alone read nothing of a worker there. A worker that lacks a\nnamed value does not fit the cap.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double",
+            "minimum": -1000000000000000.0,
+            "maximum": 1000000000000000.0,
+            "not": {
+              "const": 0
+            }
+          },
+          "minProperties": 1,
+          "propertyNames": {
+            "anyOf": [
+              {
+                "enum": [
+                  "candidate.in_flight",
+                  "load.active_kv_permille",
+                  "load.kv_usage_permille",
+                  "load.queued",
+                  "load.resident_tokens",
+                  "load.running",
+                  "load.waiting_uncached_tokens",
+                  "request.max_output_tokens",
+                  "request.prompt_tokens",
+                  "sent.requests",
+                  "sent.tokens"
+                ]
+              },
+              {
+                "pattern": "^signal\\.[a-z][a-z0-9_]{0,62}$"
+              }
+            ]
+          }
+        },
+        "under": {
+          "description": "Upper bound (exclusive) in the units of `used`: a number above zero,\nor `signal.<name>`.",
+          "$ref": "#/$defs/Capacity"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "used",
+        "under"
+      ]
+    },
+    "BorrowParams": {
+      "description": "Bounded idle borrowing rule for `prefer-labels.borrow`.",
+      "type": "object",
+      "properties": {
+        "used": {
+          "description": "What a worker holds: field names and their coefficients, summed. At\nleast one is required. A name written `signal.<name>` reads a\nsignal the document declares. A field or signal of the worker is\nrequired beside the request's own values. A worker that lacks a\nnamed value is neither treated as busy nor borrowed as idle.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double",
+            "minimum": -1000000000000000.0,
+            "maximum": 1000000000000000.0,
+            "not": {
+              "const": 0
+            }
+          },
+          "minProperties": 1,
+          "propertyNames": {
+            "anyOf": [
+              {
+                "enum": [
+                  "candidate.in_flight",
+                  "load.active_kv_permille",
+                  "load.kv_usage_permille",
+                  "load.queued",
+                  "load.resident_tokens",
+                  "load.running",
+                  "load.waiting_uncached_tokens",
+                  "request.max_output_tokens",
+                  "request.prompt_tokens",
+                  "sent.requests",
+                  "sent.tokens"
+                ]
+              },
+              {
+                "pattern": "^signal\\.[a-z][a-z0-9_]{0,62}$"
+              }
+            ]
+          }
+        },
+        "at_least": {
+          "description": "Borrowing starts when every preferred worker's `used` is at or above\nthis threshold; above zero.",
+          "type": "number",
+          "format": "double",
+          "exclusiveMinimum": 0
+        },
+        "under": {
+          "description": "Non-preferred workers whose `used` is strictly under this bound join\nthe candidates: a number above zero, or `signal.<name>`.",
+          "$ref": "#/$defs/Capacity"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "used",
+        "at_least",
+        "under"
       ]
     },
     "ScoreSpec": {

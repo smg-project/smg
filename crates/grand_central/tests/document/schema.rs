@@ -184,23 +184,78 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
             "not-overloaded",
             "has-capacity",
             "has-room",
-            "not-tried"
+            "not-tried",
+            "prefer-labels",
         ]
     );
+    let bare: Vec<&str> = filters
+        .iter()
+        .copied()
+        .filter(|name| *name != "prefer-labels")
+        .collect();
     assert_eq!(
         defs["FilterSpec"]["anyOf"],
         serde_json::json!([
-            { "type": "string", "examples": filters },
+            { "type": "string", "examples": bare },
             { "$ref": "#/$defs/FilterStage" },
             {
                 "type": "object",
                 "minProperties": 1,
                 "maxProperties": 1,
-                "propertyNames": { "not": { "const": "has-room" } },
+                "propertyNames": { "not": { "enum": ["has-room", "prefer-labels"] } },
                 "additionalProperties": { "type": "object" }
             }
         ])
     );
+    let filter_stages = defs["FilterStage"]["oneOf"]
+        .as_array()
+        .expect("the filter stages");
+    let prefer_entry = filter_stages
+        .iter()
+        .find(|entry| entry["properties"].get("prefer-labels").is_some())
+        .expect("the prefer-labels entry");
+    assert_eq!(
+        prefer_entry["required"],
+        serde_json::json!(["prefer-labels"])
+    );
+    assert_eq!(
+        prefer_entry["properties"]["prefer-labels"]["$ref"],
+        "#/$defs/PreferLabelsParams"
+    );
+    let prefer = &defs["PreferLabelsParams"];
+    assert_eq!(prefer["additionalProperties"], false);
+    assert_eq!(prefer["properties"]["labels"]["uniqueItems"], true);
+    assert_eq!(prefer["properties"]["without"]["uniqueItems"], true);
+    assert_eq!(
+        prefer["properties"]["cap"]["anyOf"][0]["$ref"],
+        "#/$defs/LoadCapParams"
+    );
+    assert_eq!(
+        prefer["properties"]["borrow"]["anyOf"][0]["$ref"],
+        "#/$defs/BorrowParams"
+    );
+    let cap = &defs["LoadCapParams"];
+    assert_eq!(cap["required"], serde_json::json!(["used", "under"]));
+    assert_eq!(cap["additionalProperties"], false);
+    assert_eq!(cap["properties"]["used"]["minProperties"], 1);
+    assert_eq!(
+        cap["properties"]["used"]["propertyNames"]["anyOf"],
+        defs["HasRoomParams"]["properties"]["used"]["propertyNames"]["anyOf"]
+    );
+    assert_eq!(cap["properties"]["under"]["$ref"], "#/$defs/Capacity");
+    let borrow = &defs["BorrowParams"];
+    assert_eq!(
+        borrow["required"],
+        serde_json::json!(["used", "at_least", "under"])
+    );
+    assert_eq!(borrow["additionalProperties"], false);
+    assert_eq!(borrow["properties"]["used"]["minProperties"], 1);
+    assert_eq!(
+        borrow["properties"]["used"]["propertyNames"]["anyOf"],
+        defs["HasRoomParams"]["properties"]["used"]["propertyNames"]["anyOf"]
+    );
+    assert_eq!(borrow["properties"]["at_least"]["exclusiveMinimum"], 0);
+    assert_eq!(borrow["properties"]["under"]["$ref"], "#/$defs/Capacity");
     // The rule of `has-room`: its two required parts, no other key, and
     // the names it may sum.
     let rule = &defs["HasRoomParams"];
@@ -289,6 +344,12 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "IndexSpec",
         "PlansSpec",
         "ProfileSpec",
+        "FilterSpec",
+        "FilterStage",
+        "HasRoomParams",
+        "PreferLabelsParams",
+        "LoadCapParams",
+        "BorrowParams",
         "ScoreSpec",
         "ScoreStage",
         "PickSpec",
@@ -535,6 +596,8 @@ fn the_schema_refuses_a_name_listed_twice() {
         ("SessionsSpec", "headers"),
         ("RoutingKeySpec", "sources"),
         ("Match", "labels"),
+        ("PreferLabelsParams", "labels"),
+        ("PreferLabelsParams", "without"),
         ("HeaderMatch", "values"),
         ("CanarySpec", "tenants"),
     ] {
