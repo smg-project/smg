@@ -544,6 +544,10 @@ An entry of `bands` states what the hold keeps for a range of its bands:
 - The `reserved_share` of an admission's entries sum under 1, so the lowest band keeps a part of every load limit.
   Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
 
+- A request larger than its band's ceiling does not fit, though the load limit's whole ceiling could take it.
+  Under `enforce` it waits for a larger pool or its ticket's end, and under `count-only` it is placed and counted `would-hold`.
+  So keep each band's ceiling over its largest request.
+
 - Under a controller a band's ceiling is one number for the fleet.
   With no controller each gateway takes it inside its `share`.
 

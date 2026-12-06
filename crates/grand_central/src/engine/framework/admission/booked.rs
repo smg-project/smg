@@ -399,7 +399,10 @@ impl LoadLimits {
     /// A part of a band that an entry's reserve lies over ([`Under`]) reads
     /// its band's ceiling wherever a part reads a ceiling here: the load
     /// limit's, less the reserves over the band
-    /// ([`BandEntries::ceiling_of`]).
+    /// ([`BandEntries::ceiling_of`]). One word stays the load limit's own:
+    /// a part is over the whole ceiling by that ceiling. A part over its
+    /// band's ceiling alone holds nowhere, and the reserves over its band
+    /// stay free.
     ///
     /// The caller says by the part's type whether these load limits read the
     /// tokens left to prefill ([`Booked`]). A part of such load limits moves
@@ -545,11 +548,11 @@ impl LoadLimits {
             } else {
                 (asked, tried, added)
             };
-            let (held, ceiling) = sums.whole();
+            let (held, whole) = sums.whole();
             // The ceiling of the part's band: the load limit's own, less
             // the reserves of the entries over the band. A part that states
             // no level reads the load limit's own, and multiplies nothing.
-            let ceiling = self.hold.entries.ceiling_of(part.level(), ceiling);
+            let ceiling = self.hold.entries.ceiling_of(part.level(), whole);
             // The load limit's use, as the judge reads it: no tried part.
             let used = held + added;
             // A full load limit ends its own pass out of line and cold
@@ -562,7 +565,10 @@ impl LoadLimits {
                 holds &= !self.closes_full(rule, sums, ceiling, part.level());
                 continue;
             }
-            holds &= if asked > ceiling {
+            // A part is over the whole ceiling by the load limit's own. One
+            // over its band's ceiling alone holds nowhere: the reserves over
+            // its band stay free.
+            holds &= if asked > whole {
                 // The parts that the other requests try.
                 let others = if own {
                     used + tried - asked

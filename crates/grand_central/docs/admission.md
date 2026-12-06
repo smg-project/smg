@@ -969,6 +969,10 @@ Decisions 29 to 34 are this section's.
   A load limit that is crossed for a band is crossed for every band under it, and each level clears at `reopen` of its own ceiling.
   Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
 
+- **A part between two ceilings takes no reserved room.**
+  Over its band's ceiling and at or under the load limit's, it fits no load limit by its band's ceiling.
+  A part over the whole ceiling still fits a quiet load limit, at or under its band's `reopen` mark.
+
 - **A reserve is kept whole.**
   The scheduler holds back only a reserve's unused part: it counts each class's slots, and it can preempt.
   A pool's reports state no band, and the engine puts no request out.
@@ -1614,6 +1618,7 @@ Log lines come at an edge, and none at a request:
 | Work that nobody marked floods the pool. | Not answered. A request with no band is in band 0, and the default does not hold it. |
 | A load limit is set too low or too high. | Count-only comes first. `load_limit_use_ratio` shows where the pool stands against the load limit. |
 | One request is larger than a load limit's whole ceiling. | It fits under the ceiling, at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
+| One request is larger than its band's ceiling under a reserve, and no larger than the load limit's. | Under `enforce` its ticket stays at the head of its band until its wait ends, and the tickets behind it wait. Under `count-only` it counts as `would-hold`. |
 | A request waits twice: for its turn, then for a prefill slot. | Each wait has its own bound. A load limit that closes before the slots fill keeps the second wait short. |
 | A long request that was just placed still runs when pressure rises. | By design: the step puts no placed request out. The wire's `Preempt` stays reserved. |
 | The controller is late, gone or replaced. | With no answer the gateway holds a held band's request, keeps an ask that is out, and asks again where none is. Other bands are placed as today. |

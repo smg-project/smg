@@ -171,6 +171,54 @@ fn a_reserve_under_count_only_counts_what_it_would_hold_and_places_it() {
     drop((sent, over, high));
 }
 
+/// A request whose part is over its band's ceiling alone takes no reserved
+/// room: it waits, on an idle pool too, and a request of the entry's own
+/// band is placed into the reserve past it. Only a part over the load
+/// limit's whole ceiling waits for a quiet pool and passes.
+#[test]
+fn a_request_over_its_bands_ceiling_alone_waits_on_an_idle_pool() {
+    // One worker of one send: the load limit's ceiling is one, and the
+    // bands under the entry read half of it, less than one request.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = hosted(&reserving(holding(stock("round_robin"), 1, load_limits, 3)));
+    let members = PublishedList::new(pool(1));
+    let place = |priority: i32| {
+        let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let waits = place(-100).map(|_| ());
+    let held_at_once = matches!(waits, Err(Unplaced::Held(_)));
+    assert!(held_at_once, "half a request's room: {waits:?}");
+    assert_eq!(held(engine).0, [0.0], "the whole load limit stands free");
+    let high = place(-5).expect("the reserve");
+    assert_eq!(held(engine).0, [1.0]);
+    drop(high);
+}
+
+/// Under `count-only` such a request is placed and counted `would-hold`:
+/// its band's ceiling holds less than its part, on an idle pool too.
+#[test]
+fn a_request_over_its_bands_ceiling_alone_is_counted_would_hold() {
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let engine = log_hosted(&reserving(logging(
+        stock("round_robin"),
+        1,
+        load_limits,
+        1.0,
+    )));
+    let members = PublishedList::new(pool(1));
+    let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    let placed = engine.place(&request).expect("a placement");
+    let low = |result| counted_in(engine, Some(-100), result);
+    assert_eq!(
+        low(AdmissionResult::WouldHold),
+        1,
+        "over its band's ceiling"
+    );
+    assert_eq!(low(AdmissionResult::Passed), 0);
+    drop(placed);
+}
+
 /// A load limit is crossed and clears for a band by the band's own ceiling.
 /// At its whole ceiling it is crossed for every band, and it clears first
 /// for the bands over the reserve, at the reopen mark of the whole ceiling.
