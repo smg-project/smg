@@ -95,6 +95,8 @@ use crate::{
     tenant::{RouteRequestMeta, TenantKey},
 };
 
+mod limit_trued_up;
+
 pub(crate) const MODEL: &str = "sample-model";
 /// The path a worker answers a transcription on.
 const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
