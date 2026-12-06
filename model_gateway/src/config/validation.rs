@@ -1372,6 +1372,11 @@ impl ConfigValidator {
         let listeners: Vec<_> = listeners.into_iter().flatten().collect();
         validate_distinct_listener_ports(&listeners)?;
 
+        #[cfg(feature = "gateway-api")]
+        config
+            .gateway_api
+            .validate(config.port, config.admin_port, config.health_check_port)?;
+
         require_positive("max_payload_size", config.max_payload_size)?;
 
         if config.mm_per_request_image_limit == Some(0) {

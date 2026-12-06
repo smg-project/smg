@@ -1074,3 +1074,86 @@ fn sglang_epd_routing_part_pins_grpc_and_sglang_runtime_even_with_http_urls() {
         assert_eq!(cfg.startup_worker_runtime_type, Some(RuntimeType::Sglang));
     }
 }
+
+#[cfg(feature = "gateway-api")]
+#[test]
+fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
+    use crate::gateway_api::{DEFAULT_GATEWAY_CLASS_NAME, DEFAULT_GATEWAY_CONTROLLER_NAME};
+
+    let argv = |args: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(args.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+
+    // Default invocation leaves Gateway API disabled with zero requirements.
+    let default_cfg = router_config(&argv(&[])).expect("default RouterConfig validates");
+    assert!(!default_cfg.gateway_api.enabled);
+    assert_eq!(
+        default_cfg.gateway_api.gateway_class_name,
+        DEFAULT_GATEWAY_CLASS_NAME
+    );
+    assert_eq!(
+        default_cfg.gateway_api.controller_name,
+        DEFAULT_GATEWAY_CONTROLLER_NAME
+    );
+    assert!(!default_cfg.gateway_api.watch_secrets);
+    assert!(!default_cfg.gateway_api.watch_backend_tls);
+
+    // Full opt-in invocation via `launch` subcommand flows through CommandLine::split + clap + ConfigValidator.
+    let enabled_cfg = router_config(&argv(&[
+        "launch",
+        "--gateway-api",
+        "--gateway-name",
+        "ml-serving/inference.gw",
+        "--gateway-class-name",
+        "custom-smg",
+        "--gateway-controller-name",
+        "example.com/smg-controller",
+        "--gateway-watch-secrets",
+        "--gateway-watch-backend-tls",
+        "--gateway-lease-name",
+        "custom-lease",
+        "--admin-port",
+        "9001",
+        "--health-check-port",
+        "8081",
+    ]))
+    .expect("valid gateway-api RouterConfig passes ConfigValidator");
+
+    assert!(enabled_cfg.gateway_api.enabled);
+    assert_eq!(
+        enabled_cfg.gateway_api.gateway_name.as_deref(),
+        Some("ml-serving/inference.gw")
+    );
+    assert_eq!(enabled_cfg.gateway_api.gateway_class_name, "custom-smg");
+    assert_eq!(
+        enabled_cfg.gateway_api.controller_name,
+        "example.com/smg-controller"
+    );
+    assert!(enabled_cfg.gateway_api.watch_secrets);
+    assert!(enabled_cfg.gateway_api.watch_backend_tls);
+    assert_eq!(
+        enabled_cfg
+            .gateway_api
+            .effective_lease_name()
+            .unwrap()
+            .as_deref(),
+        Some("custom-lease")
+    );
+
+    // Missing `--admin-port` fails `ConfigValidator` through the real CLI path.
+    let err = router_config(&argv(&[
+        "--gateway-api",
+        "--gateway-name",
+        "ml-serving/inference-gw",
+    ]))
+    .expect_err("ConfigValidator rejects unisolated gateway-api mode");
+    assert!(err.contains("--admin-port"), "{err}");
+
+    // Missing `--gateway-name` fails `ConfigValidator` through the real CLI path.
+    let err = router_config(&argv(&["--gateway-api", "--admin-port", "9001"]))
+        .expect_err("ConfigValidator rejects missing --gateway-name");
+    assert!(err.contains("--gateway-name"), "{err}");
+}
