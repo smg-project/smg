@@ -315,6 +315,8 @@ pub(crate) fn reached(
 /// be sent to when the call comes to it: no longer ready, or refused by
 /// the route's rule as a pick. Any other answer of [`super::single`]
 /// stands as it is.
+///
+/// [`super::single`]: fn@super::single
 #[inline(never)]
 pub(super) fn single<'a>(
     engine: Loaded<'static, '_>,

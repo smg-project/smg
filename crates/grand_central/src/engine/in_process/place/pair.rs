@@ -285,7 +285,7 @@ fn side_trees(engine: Loaded<'_, '_>, lists: &PairLists<'_>) -> bool {
 /// new out.
 ///
 /// `RULE` says whether the request may state a rule, as a single
-/// request's ask is told ([`super::ask`]): the instance that asks none
+/// request's ask is told ([`super::single::ask`]): the instance that asks none
 /// reads each side of a target by its state alone ([`sides`]).
 ///
 /// `TURNLESS` says whether the ask's picks take no turn of a list: the

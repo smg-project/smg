@@ -1974,7 +1974,7 @@ impl<G: Generation> Asked<'_, G> {
                     // a controller older than the wire's field names none,
                     // and the cell then reads none.
                     refused @ Decision::Shed(shed) if shed.emptied_by == ADMISSION_LIMIT => {
-                        super::names_amount(request, refused);
+                        super::single::names_amount(request, refused);
                         unplaced
                     }
                     _ => unplaced,

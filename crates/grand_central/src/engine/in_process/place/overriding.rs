@@ -318,6 +318,8 @@ impl InProcess {
 ///
 /// Out of line and cold: a request that names no profile, and one whose
 /// binding no estimate found, run none of it.
+///
+/// [`single`]: fn@single
 #[cold]
 #[inline(never)]
 fn placed_by_count<'a>(
