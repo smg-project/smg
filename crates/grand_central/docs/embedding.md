@@ -27,6 +27,12 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 
 - Call `Engine::decide` with request facts, pool facts, rows, constraints and a reusable `Scratch`.
 
+A host that builds its spec from routing settings can ask which kinds of request a spec serves for no model.
+The kinds are three, one for each plan: a single request (`single`), a pair (`pd-pair`) and a request with encode items (`epd`).
+`RoutingSettings::left_out` answers them by plan name, as `LeftOut` records.
+A record of the settings' own spec carries the reason its plan was kept out: a setting that no spec says, or the check's refusal.
+A supplied spec's record carries none.
+
 **With booking.**
 
 - A host that needs booking makes an `InProcess` from an `AppliedSpec`.
