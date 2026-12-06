@@ -229,7 +229,7 @@ pub(crate) fn prepare(
                     reasoning,
                 )
                 .map_err(|e| {
-                    error!(function = stage, error = %e, "Invalid tool configuration");
+                    error!(function = stage, error = ?e, "Invalid tool configuration");
                     error::bad_request(
                         "invalid_tool_configuration",
                         format!("Invalid tool configuration: {e}"),
@@ -1501,6 +1501,74 @@ mod tests {
                 "{case}: the table's own tag where the schema cannot spell the request"
             );
         }
+    }
+
+    /// A tool configuration the legacy constraint refuses is logged on one line of the plain
+    /// format: its error, which holds a definition name of the request, is written quoted with
+    /// the name's newline escaped, and the request is still answered 400.
+    #[test]
+    fn a_refused_tool_configuration_is_logged_on_one_line() {
+        const LOGGED: &str =
+            r#"error="Tool definition 'place\nlater' has multiple conflicting schemas""#;
+        #[derive(Clone, Default)]
+        struct Written(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Written {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("unpoisoned").extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let tool = |name: &str, place: &str| {
+            json!({"type": "function", "function": {"name": name, "parameters": {
+                "type": "object", "$defs": {"place\nlater": {"type": place}},
+            }}})
+        };
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": NO_TABLE_MODEL, "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": "required",
+                "tools": [tool("lookup", "string"), tool("route", "integer")],
+            }))
+            .expect("chat request"),
+        );
+        let mut ctx =
+            RequestContext::for_chat(Arc::clone(&chat), None, NO_TABLE_MODEL.into(), components());
+        ctx.state.parser = Some(ParserChoice::Symphony);
+        let tools = chat.tools.clone().unwrap_or_default();
+        let tokenizer = hiding(&["<think>", "</think>"]);
+        let written = Written::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer({
+                let written = written.clone();
+                move || written.clone()
+            })
+            .finish();
+        let refused = tracing::subscriber::with_default(subscriber, || {
+            prepare(
+                &ctx,
+                Asks::Chat(&chat),
+                &tools,
+                None,
+                PROMPT,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .err()
+            .map(|response| response.status())
+        });
+        assert_eq!(refused, Some(http::StatusCode::BAD_REQUEST));
+        let log = String::from_utf8(written.0.lock().expect("unpoisoned").clone()).expect("UTF-8");
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("Invalid tool configuration"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(lines[0].contains(LOGGED), "{log}");
     }
 
     /// The reader of a forced call under the schema starts the same on a table that has a tag
