@@ -221,7 +221,7 @@ The controller keeps one count for all its gateways together, and charges each r
 A gateway's own engine charges the requests that the gateway decides by itself.
 
 A budget for one kind of token works there for single requests.
-For a prefill-decode pair it does not work there yet: the controller refuses a spec that sets one in an [admission](glossary.md#holding-requests) that is on and that a `pd-pair` binding names.
+For a prefill-decode pair it does not work there yet: the controller refuses a spec that sets one in an admission that is on and that a `pd-pair` binding names.
 
 The spec's `share` is the part of each budget that one gateway may hand out by itself.
 The controller ignores `share`: its budget is the limit's full amount.
