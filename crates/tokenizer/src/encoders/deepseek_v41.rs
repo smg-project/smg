@@ -252,7 +252,7 @@ fn render_reasoning_effort(
 // ---------------------------------------------------------------------------
 /// Mirrors V4.1's `TOOLS_TEMPLATE`: the V4 family's text with this dialect's
 /// block name and spaced tags.
-fn render_tools(tools: &[Value]) -> String {
+fn render_tools(tools: &[&Value]) -> String {
     render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &tool_schemas(tools))
 }
 
