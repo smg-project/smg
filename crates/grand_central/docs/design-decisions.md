@@ -1,5 +1,7 @@
 # Grand Central: the design's decisions
 
+Section 15 of [the design](design.md), on a page of its own: a section number below names a section of that page.
+
 ## 15. Decisions
 
 Each is the maintainer's.

@@ -16,7 +16,7 @@
 //! `docs/run-in-the-gateway.md` is the page of the gateway's three flags
 //! and its start, held as the try-it page is. Each page `docs/` gains beside
 //! these is held the same way with no row of its own here: a walk of the
-//! folder finds it, the design's three pages aside, and its own mark states
+//! folder finds it, the design's pages aside, and its own mark states
 //! the documents it shows running. A refused document on such a page still
 //! raises the one count of refusals here.
 //! `REFERENCE.md` holds the rest of the detail. Seventeen things are read:
