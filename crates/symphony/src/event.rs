@@ -308,6 +308,18 @@ malformed_reasons! {
     /// syntax gives the reason: the other syntaxes of tags count a closing tag between a
     /// call's members as a tag out of its place ([`Self::TagOutOfPlace`]).
     StrayClosingTag => "a closing tag that names nothing open",
+    /// An element of the XML syntax that the close of an element around it (its closing tag) or
+    /// of the call (its closing marker, the block's close or the next invoke's opening) found
+    /// open: the model left the element's own close out, and the syntax closes it there with what
+    /// it holds (its text as its value, nothing as the empty value of its declared type, its
+    /// members as they stand), and the elements between it and the one the tag names after it.
+    /// The call's close counts only an element that holds text or nothing yet: a container it
+    /// finds open closes with its members as every end of a call closes one, uncounted. Inside a
+    /// key written again ([`Self::KeyWrittenTwice`]) only an element outside the repeated one
+    /// counts. Nothing is refused and the call stays whole. The event carries no bytes and stands
+    /// before the first fragment that closes an element. A streamed string the call's marker
+    /// found open says [`Self::OpenAtTheMarker`] instead.
+    OpenAtTheParentsClose => "an element left open at the close of its parent or of the call",
 }
 
 impl std::fmt::Display for MalformedReason {
