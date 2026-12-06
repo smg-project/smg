@@ -106,6 +106,7 @@ The five built-in filters:
 
 A worker is *overloaded* when its queue reaches 8 requests or its KV-cache use reaches 0.8.
 Those are the defaults; a worker's registration can set others.
+A request with a routing key can keep its key's worker while that worker is overloaded, even beside free workers: [the conditions](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
 A *circuit breaker* is a switch that repeated failures open on a worker, and `healthy` keeps that worker out while it is open.
 
 ## The three outcomes
@@ -124,9 +125,10 @@ Where the request had no worker to choose from, so that no stage removed one, th
 A kept decision record shows both, as `reason` and `emptied_by` under `decision.shed`.
 The gateway's answers:
 
-- A request no worker can take answers 503 `no_available_workers`.
-  Where every usable worker is overloaded and the binding sets `overload.shed_when_all_vetoed: true`, the answer is the overload refusal: 503 `worker_overload_protection_shed`.
-  Both carry `Retry-After`.
+- A request no worker can take answers 503 `no_available_workers`, with `Retry-After`.
+- Where every usable worker is overloaded and the binding sets `overload.shed_when_all_vetoed: true`, the answer is the overload refusal: 503 `worker_overload_protection_shed`, with `Retry-After`.
+  With that setting on every binding, a request whose chosen worker became overloaded before the gateway sent it gets the same answer.
+- A pair over gRPC gets the overload refusal too, whatever the binding sets, when its decode worker frees no room for the request in time.
 - A full hold answers 429 `policy_hold_full`, as does a band at its own cap under `bands`, and a wait that ran out answers 429 `policy_hold_timeout`.
   Both carry `Retry-After`.
 - A request over a rate limit answers 429 `policy_rate_limit_exceeded`, with `Retry-After`.
@@ -154,7 +156,6 @@ A `single` plan does not refuse at once when its filters leave no worker.
 It runs the filters again, first ignoring the overload check.
 If that still leaves nobody, it runs them once more, and also lets in workers that only look unresponsive.
 In that fallback it prefers the worker with the fewest requests in flight.
-A request with a routing key can keep its key's worker instead, while that worker is overloaded: [the conditions](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
 
 Some workers stay out even then:
 
@@ -195,7 +196,7 @@ The gateway holds it on a ticket of its own: it waits for an answer that is stil
 | turn | The moment a held request may go on to its profile. |
 | priority band | A request's priority: 200, 100, 0 or -100; 0 when the request states none. |
 | admission | A named block of the spec that holds rate limits, a hold, or both. |
-| `load_limits` | An admission's load limits: each compares how busy the workers of one model are with a capacity that the spec writes. |
+| `load_limits` | An admission's load limits: each compares how busy one model's workers on one side of a plan are with their capacity, which the spec states or each worker reports. |
 | `rate_limits` | An admission's rate limits: budgets of requests or tokens a minute. |
 | overload check | What keeps an overloaded worker out of a decision: the `not-overloaded` filter. Other pages call it the overload veto. |
 | circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. |
