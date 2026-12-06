@@ -1695,7 +1695,11 @@ pub(crate) async fn gateway_following(address: SocketAddr, url: &str) -> Arc<App
 
 /// [`gateway_following`], with the gateway's other settings as `settings`
 /// state them.
-async fn gateway_of(settings: RouterConfig, address: SocketAddr, url: &str) -> Arc<AppContext> {
+pub(crate) async fn gateway_of(
+    settings: RouterConfig,
+    address: SocketAddr,
+    url: &str,
+) -> Arc<AppContext> {
     let config = RouterConfig {
         grand_central: true,
         grand_central_address: Some(address.to_string()),
@@ -1946,10 +1950,12 @@ async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
     (format!("http://{address}"), taken, let_go)
 }
 
-/// What `wanted` reads of the single leases a controller holds, as its
-/// operator reads them on `control`, the controller's control listener.
+/// What `wanted` reads of the leases a controller holds, as its operator
+/// reads them on `control`, the controller's control listener. The rows
+/// name each side in flight: a single's lease is one row, and a pair's is
+/// two rows of one id while both its sides are in flight.
 /// The call is asked until `wanted` answers, and `what` names the wait.
-async fn leases_the_controller_holds<T>(
+pub(crate) async fn leases_the_controller_holds<T>(
     control: SocketAddr,
     what: &str,
     wanted: impl Fn(&[LeaseRow]) -> Option<T>,
@@ -1982,6 +1988,21 @@ async fn leases_the_controller_holds<T>(
     tokio::time::timeout(WITHIN, listed)
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+/// A reader for [`leases_the_controller_holds`]: the id of the one lease on
+/// the controller's file, once that lease stands there in `sides` rows and
+/// each of them dispatched. A single's lease has one side, and a pair's
+/// has two.
+pub(crate) fn dispatched_whole(sides: usize) -> impl Fn(&[LeaseRow]) -> Option<u64> {
+    move |rows| {
+        let id = rows.first()?.lease.as_ref()?.id;
+        let of_it = |row: &LeaseRow| {
+            let lease = row.lease.as_ref();
+            row.dispatched && lease.is_some_and(|lease| lease.id == id)
+        };
+        (rows.len() == sides && rows.iter().all(of_it)).then_some(id)
+    }
 }
 
 /// A request that runs crosses a change of leader. The gateway dials one
@@ -2569,8 +2590,9 @@ async fn a_transcription_whose_audio_is_held_goes_where_the_controller_decides()
 /// hand: checked over the table of the same settings with no address, and
 /// handed to the registry's own door for a push
 /// ([`PolicyRegistry::put_pushed`]) under the engine's next number. The
-/// keeper dials and waits, so every ask of the controller finds no answer
-/// and the gateway's own engine decides the request.
+/// keeper dials and waits, so every ask of the controller finds no answer.
+/// The gateway's own engine then decides a request of no held band, and a
+/// request of a held band waits its whole wait for a turn nobody tells.
 pub(crate) async fn gateway_no_controller_answers(
     settings: RouterConfig,
     spec: PolicySpec,
@@ -3350,7 +3372,7 @@ async fn a_fleets_queue_over_each_gateways_bound_holds_no_request_of_a_higher_ba
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
 )]
-async fn front_that_ends(behind: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
+pub(crate) async fn front_that_ends(behind: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port");
@@ -3374,6 +3396,25 @@ async fn front_that_ends(behind: SocketAddr) -> (SocketAddr, watch::Sender<bool>
         }
     });
     (address, end)
+}
+
+/// A link keeper that says `Hello` to the controller at `address` under
+/// `name`, as the start of the gateway of that name would once its process
+/// started again. A keeper is the part of a gateway that says its `Hello`.
+/// This one holds nothing, and its `Hello` says so. It is answered once its
+/// session stands: the controller's welcome counts no restored lease.
+pub(crate) async fn keeper_under(address: SocketAddr, name: String) -> LinkKeeper {
+    let under_its_name = WorkerFollowerSettings::of(address.to_string(), None, name);
+    let registry = Arc::new(WorkerRegistry::new());
+    let again = LinkKeeper::start(
+        under_its_name,
+        Arc::new(MemoryStore::new()),
+        Arc::new(Objects::new(registry)),
+        || {},
+    );
+    until("the session under the name", || again.link().stands()).await;
+    assert_eq!(again.link().welcome().leases_restored, 0);
+    again
 }
 
 /// A gateway that starts again under its name gives its controller's load
@@ -3441,10 +3482,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() 
         let at_the_worker = || taken.load(Ordering::SeqCst);
         // The id of the one lease on the controller's file, once that
         // lease stands dispatched.
-        let dispatched = |rows: &[LeaseRow]| match rows {
-            [row] if row.dispatched => row.lease.as_ref().map(|lease| lease.id),
-            _ => None,
-        };
+        let dispatched = dispatched_whole(1);
 
         // The process before: its request runs on the worker, and the
         // controller holds the request's lease, dispatched.
@@ -3458,7 +3496,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() 
         let Either::Right(_) = select(running.as_mut(), Box::pin(sent)).await else {
             panic!("the worker holds its answer");
         };
-        let left = leases_the_controller_holds(control, "the running lease", dispatched).await;
+        let left = leases_the_controller_holds(control, "the running lease", &dispatched).await;
 
         // Another gateway's request waits behind that send. Under port 0
         // that gateway states a name of its own.
@@ -3480,19 +3518,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() 
         // The first gateway goes with no word. Inside the grace period a
         // keeper says `Hello` under its name, and holds nothing.
         end.send_replace(true);
-        let under_its_name = WorkerFollowerSettings::of(address.to_string(), None, name);
-        let registry = Arc::new(WorkerRegistry::new());
-        let again = LinkKeeper::start(
-            under_its_name,
-            Arc::new(MemoryStore::new()),
-            Arc::new(Objects::new(registry)),
-            || {},
-        );
-        until("the session under the first one's name", || {
-            again.link().stands()
-        })
-        .await;
-        assert_eq!(again.link().welcome().leases_restored, 0);
+        let again = keeper_under(address, name).await;
 
         // The controller released the lease that the process before left,
         // and its send ended there: the request that waited is told its
@@ -3504,7 +3530,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() 
         let Either::Right(_) = select(held.as_mut(), Box::pin(passed)).await else {
             panic!("the worker holds this answer too");
         };
-        let later = leases_the_controller_holds(control, "the later lease", dispatched).await;
+        let later = leases_the_controller_holds(control, "the later lease", &dispatched).await;
         assert_ne!(later, left, "the lease of the process before is gone");
 
         // The worker answers both.

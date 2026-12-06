@@ -13817,6 +13817,11 @@ mod under_controller;
 #[path = "../../../tests/unit/routers/http/pd_router/stated_id.rs"]
 mod stated_id;
 
+// The binding a pair's request takes in a gateway alone, and its key.
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/own_binding.rs"]
+mod own_binding;
+
 // The handoff params a KV connector attempt splices into its decode side.
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/kv_params_splice.rs"]
