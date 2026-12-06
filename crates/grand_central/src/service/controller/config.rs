@@ -20,7 +20,7 @@ use smg_worker::health::overload::{
 
 #[cfg(feature = "discovery")]
 pub use super::discovery::DiscoverySettings;
-use super::election::{ElectionConfig, LeasePlace};
+use super::replication::election::{ElectionConfig, LeasePlace};
 use crate::service::elector::ElectError;
 
 /// Worker discovery's settings in a build without the `discovery` feature:

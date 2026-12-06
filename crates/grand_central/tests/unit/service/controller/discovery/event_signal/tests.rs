@@ -39,10 +39,12 @@ use crate::{
     service::{
         controller::{
             decision_slots::tests::{holder, preset},
-            election::{ElectionObservation, LeasePlace},
             membership::{MembershipCalls, ReplicaMembershipWriter},
             principal::Principal,
-            replication::tests::journaled_from,
+            replication::{
+                election::{ElectionObservation, LeasePlace},
+                tests::journaled_from,
+            },
         },
         elector::{ElectionSettings, Elector},
         replication::{Event, Log},

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::service::controller::{
-    election::tests::Said,
+    replication::election::tests::Said,
     service::{names_successor, not_leader},
 };
 

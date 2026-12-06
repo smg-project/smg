@@ -30,10 +30,9 @@ use crate::{
     service::{
         controller::{
             decision_slots::tests::holder,
-            election::LeasePlace,
             membership::{MembershipCalls, ReplicaMembershipWriter},
             principal::Principal,
-            replication::tests::journaled_from,
+            replication::{election::LeasePlace, tests::journaled_from},
             Config,
         },
         elector::{ElectionSettings, Elector},

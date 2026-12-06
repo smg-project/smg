@@ -44,7 +44,6 @@ mod decide;
 mod decision_slots;
 #[cfg(feature = "discovery")]
 mod discovery;
-pub(crate) mod election;
 mod floor;
 mod frame_decision;
 mod frame_loads;
@@ -68,7 +67,6 @@ mod service;
 mod session;
 mod snapshot;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
-mod standby;
 pub(crate) mod tls;
 mod watch_regime;
 mod watch_workers;
@@ -96,20 +94,22 @@ pub(crate) use self::admin::VERSION;
 pub use self::{
     admin::Version,
     config::{Config, ConfigError, DiscoverySettings, Listener, Scope, Tls},
-    election::{ElectionConfig, LeaseError, LeasePlace},
     readiness::{Readiness, State},
+    replication::election::{ElectionConfig, LeaseError, LeasePlace},
     run::run,
     spec_store::StoreRefused,
     tls::TlsError,
 };
 use self::{
-    election::ElectionObservation,
     policy::spec_file::SpecFile,
     principal::Layer,
     readiness::Phase,
+    replication::{
+        election::ElectionObservation,
+        standby::{Lag, LagWriter, Standby},
+    },
     service::{Service, Shared},
     spec_store::SpecStore,
-    standby::{Lag, LagWriter, Standby},
 };
 // The protocol's two versions and the principal's entry stand in
 // `service::protocol`, where a build with no controller reads them too.
@@ -633,8 +633,8 @@ impl Controller {
             .map(|bound| bound.addr)
             .ok_or(ConfigError::ScopeUnmounted(Scope::Gateway))?;
         let address = config.election.address(gateway)?;
-        let identity = election::identity(&config.controller_id, address.as_deref());
-        let elector = election::elector(&config.election, identity.clone())
+        let identity = replication::election::identity(&config.controller_id, address.as_deref());
+        let elector = replication::election::elector(&config.election, identity.clone())
             .await
             .map_err(Error::Lease)?;
         let settings = elector.settings();
@@ -688,7 +688,9 @@ impl Controller {
         // The standby's lag, made once from the configured interval, with
         // its one writer: the serve hands the writer to the standby it
         // runs, and `Shared` and the readiness hold the lag to read it.
-        let (lag_writer, lag) = Lag::new(standby::synced_within(config.load_poll_interval));
+        let (lag_writer, lag) = Lag::new(replication::standby::synced_within(
+            config.load_poll_interval,
+        ));
         // The prober reads in that lag when this replica last heard a
         // leader: a term's loop arms its rows from there.
         let prober =

@@ -231,7 +231,7 @@ const LIMITS: [Limit; 25] = [
         "The watched events kept for replication",
         "4,096",
         &[(
-            "service/controller/replication.rs",
+            "service/controller/replication/mod.rs",
             "pub(crate) const WATCHED_EVENTS: usize = 4_096;",
         )],
     ),
@@ -239,7 +239,7 @@ const LIMITS: [Limit; 25] = [
         "The snapshot restores a leader holds at once",
         "4",
         &[(
-            "service/controller/replication.rs",
+            "service/controller/replication/mod.rs",
             "const RESTORES: usize = 4;",
         )],
     ),

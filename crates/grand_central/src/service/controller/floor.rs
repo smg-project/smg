@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 
 use parking_lot::Mutex;
 
-use super::election::ElectionNotifier;
+use super::replication::election::ElectionNotifier;
 use crate::service::elector::{term_said, TERM_CEILING};
 
 /// How far above the term a gateway's floor is believed. A floor counts the

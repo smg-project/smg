@@ -62,10 +62,6 @@ use super::{
     config::{self, Scope},
     decide::{self, Streams},
     decision_slots::{self, DecisionSlots, Reads},
-    election::{
-        self, ElectionNotifier, ElectionObservation, Leader, Leadership, LeasePlace, NotLed,
-        Running,
-    },
     floor::Floors,
     gateways::{Gateways, Presence, Refused, SessionPlace},
     hello_pages::{self, Asserted, KeysRead, Pages, Pinned},
@@ -75,10 +71,16 @@ use super::{
         Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
     },
     principal::{self, Layer, Principal},
-    replication::{Batches, Replication},
+    replication::{
+        election::{
+            self, ElectionNotifier, ElectionObservation, Leader, Leadership, LeasePlace, NotLed,
+            Running,
+        },
+        standby::{Follower, Lag, Lapse},
+        Batches, Replication,
+    },
     session,
     snapshot::{self, SnapshotQuery},
-    standby::{Follower, Lag, Lapse},
     watch_regime::{self, Regimes, Seats},
     watch_workers::{self, Feed, Readers, Source, Start, Watching},
     wire, PROTOCOL_FLOOR, PROTOCOL_VERSION,
@@ -268,7 +270,7 @@ pub(crate) struct Shared {
     /// far behind its leader this replica is while it follows one. The
     /// standby writes that lag, through the one writer the bind made with
     /// it, and this state reads it. The lag holds the bound a standby reads
-    /// synced under ([`synced_within`](super::standby::synced_within)): the
+    /// synced under ([`synced_within`](super::replication::standby::synced_within)): the
     /// bind makes it once, where the configuration is known. A watch of the
     /// rows holds this reader too ([`Self::watch`]).
     follows: Arc<Follows>,

@@ -209,11 +209,11 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 use super::{
-    election::Leadership,
     frame_decision::{self, DecodeUnissued, FrameBuffers},
     frame_loads::FrameLoads,
     lease_words::issuing,
     lifecycle,
+    replication::election::Leadership,
     wire::{self, Checked},
 };
 use crate::{

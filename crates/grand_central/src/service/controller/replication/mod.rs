@@ -3,6 +3,9 @@
 //! log does not continue the standby, the snapshot it is restored from, in
 //! parts on the same stream, then the log from the snapshot's place.
 //!
+//! Two modules stand under this module: `election`, the election wired into
+//! the run loop, and `standby`, the standby's half of this scope.
+//!
 //! One invariant: a standby is sent only the history it stands in, by the
 //! replica the fence calls leader, and a write never waits for a standby.
 //! The log judges the first ([`Log::holds`] at the hello, [`Log::first`]
@@ -27,6 +30,9 @@
 //! that leads itself over a lease in its own process can have no standby,
 //! and the call is refused by that state of its configuration.
 
+pub(crate) mod election;
+pub(super) mod standby;
+
 use std::{
     collections::hash_map::RandomState,
     fmt,
@@ -49,8 +55,8 @@ use tokio::{
 use tonic::{codegen::tokio_stream::Stream, Code, Status, Streaming};
 use tracing::{info, warn};
 
+use self::election::LeasePlace;
 use super::{
-    election::LeasePlace,
     floor::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
     policy::generations::Generations,
     service::{names_successor, not_leader},
@@ -228,7 +234,7 @@ impl Replication {
     /// Names `successor` for the leave of the lease held under `term`, and
     /// says the word that asks that leave of the election, both under one
     /// hold of the cell. `say` says it, with the sender of the election's
-    /// answer ([`super::election::ElectionNotifier::hand_over_told`]). Each
+    /// answer ([`self::election::ElectionNotifier::hand_over_told`]). Each
     /// stream that stands under `term` ends behind that answer and names
     /// the successor ([`Leave`]).
     ///
@@ -1299,5 +1305,5 @@ impl Stream for Batches {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/service/controller/replication/tests.rs"]
+#[path = "../../../../tests/unit/service/controller/replication/tests.rs"]
 pub(super) mod tests;

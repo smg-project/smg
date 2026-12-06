@@ -17,7 +17,7 @@ use super::{super::lead::tests::lasting, *};
 use crate::{
     engine::view::{Role, WireModes, WorkerId},
     service::{
-        controller::{standby::LagWriter, worker_objects::FoundDial, Config},
+        controller::{replication::standby::LagWriter, worker_objects::FoundDial, Config},
         elector::{ElectError, Elector},
     },
     store::{

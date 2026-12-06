@@ -26,7 +26,7 @@ use std::{
 
 use tokio::sync::watch;
 
-use super::{
+use super::replication::{
     election::ElectionObservation,
     standby::{Lag, Lapse},
 };

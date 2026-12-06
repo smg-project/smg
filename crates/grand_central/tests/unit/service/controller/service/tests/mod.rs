@@ -27,7 +27,6 @@ use crate::{
         controller::{
             config::Scope,
             decision_slots::{tests as bed, Job, TERM_MARK},
-            election::{self, ElectionObservation, LeasePlace},
             gateways::tests::PATIENT,
             policy::generations::{tests::LEAST_LOAD, Format, Unanswered},
             principal::{
@@ -35,9 +34,13 @@ use crate::{
                 tests::{stating, told, NO_PRINCIPAL},
                 Layer,
             },
-            replication::{journaled_at, tests::journaled_from},
+            replication::{
+                election::{self, ElectionObservation, LeasePlace},
+                journaled_at,
+                standby::{Lag, LagWriter},
+                tests::journaled_from,
+            },
             spec_store::{tests::names, SpecStore},
-            standby::{Lag, LagWriter},
             wire::Checked,
             PROTOCOL_FLOOR, PROTOCOL_VERSION,
         },

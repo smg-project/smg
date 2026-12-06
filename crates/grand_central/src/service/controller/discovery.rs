@@ -38,7 +38,8 @@ use self::{
     jobs::Jobs,
 };
 use super::{
-    election::ElectionObservation, readiness::reached, worker_objects::FoundDial, ConfigError,
+    readiness::reached, replication::election::ElectionObservation, worker_objects::FoundDial,
+    ConfigError,
 };
 use crate::{
     service::elector::Fence,

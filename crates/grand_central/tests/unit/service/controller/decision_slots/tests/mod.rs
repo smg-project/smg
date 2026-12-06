@@ -38,7 +38,6 @@ use crate::{
     policies::{power_of_two::PowerOfTwoMetric, random::Random},
     service::{
         controller::{
-            election::{ElectionObservation, Leadership, LeasePlace},
             frame_loads::{self, FrameLoads},
             frame_request::FrameRequest,
             gateways::{
@@ -46,8 +45,11 @@ use crate::{
                 Gateways, Vetoed,
             },
             lifecycle,
-            replication::journaled_at,
-            standby::{self, Lag, LagWriter},
+            replication::{
+                election::{ElectionObservation, Leadership, LeasePlace},
+                journaled_at,
+                standby::{self, Lag, LagWriter},
+            },
             watch_workers::Feed,
             wire::{self, Checked},
             worker_objects::WorkerObjects,
