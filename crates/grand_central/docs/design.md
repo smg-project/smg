@@ -1885,6 +1885,8 @@ A `least-cost` scorer with no send term and no signal term orders no single requ
 
 A binding that names an admission that is on is decided by none: wherever this section asks for no shadow and no canary, it asks for no such admission too.
 
+A binding that lists labels is decided by none either, but for the pick that the one call for a request makes among the workers that carry them (section 3.1): wherever this section asks for no shadow and no canary, it asks for no label too.
+
 A profile whose picker leaves the placement to its binding's sessions rule is decided by one pick too, for a request that states no key of the rule: where the rule's assignment is `random`, the profile holds no scorer and no filter beyond the health tests, and the binding names no shadow and no canary.
 The pick is the `random` picker's draws (the table below): they come from the calling thread's sequence, where the assignment's draw on the full path reads the decision's seed.
 Under any other assignment such a request takes the full path.
@@ -3875,7 +3877,7 @@ request ──> route (HTTP or gRPC, any family)
   Where a prefill and a decode can pair and the document binds the model no encode plan, the engine declines the request under `binding`, behind a named worker's answer.
   That request is refused as a pair with no pair plan is: a 501 under the code `no_policy_plan_for_model`, with no retry hint.
   A decision the engine itself refused reads the 500 above, as a pair's does.
-  And a limit's refusal of the policy spec reads the 429 of [the rate limit's page](rate-limit.md#the-answer): no engine makes one yet.
+  And a limit's refusal of the policy spec reads the 429 of [the rate limit's page](rate-limit.md#the-answer).
 
   A gateway's encode side runs consistent hashing, round robin or random, the three policies its configuration takes.
   Under the first an item's encoder is the one the classic policy's walk names.
