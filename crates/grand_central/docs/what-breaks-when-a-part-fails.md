@@ -193,11 +193,13 @@ A client's retry carries no mark, and counts as a second request.
 - At shutdown, a gateway stays connected to its controller until its requests in flight have reported their ends.
 - At its shutdown, each [held request](#a-held-request) that waits at the gateway gets 503 with the code `server_shutting_down`.
 - A gateway that crashes reports no ends, so the controller still counts its requests in flight on their workers.
-- It stops counting them 10 seconds after that stream of reports ended, unless the gateway connects again within that time.
-- A gateway gives its controller a name: the value of `HOSTNAME`, a dash and its listen port.
+- A gateway gives its controller a name: the value of the environment variable `HOSTNAME`, a dash and the gateway's own port (`--port`).
+- The controller stops counting those requests 10 seconds after that stream of reports ended, unless a gateway connects again under that name within that time.
 - A gateway process that starts again under that name within that time has none of the old process's requests: at its first connection the controller stops counting those at once.
 - That time can run to 20 seconds where the controller has not yet closed an earlier stream of reports from that gateway.
 - A change of leader starts that time anew.
+- With no `HOSTNAME`, a gateway gets a new random name at each start, so the controller keeps counting the crashed process's requests for all of that time.
+  [Watch it](watch-it.md#under-a-controller) lists the other cases of a random name, and the log line that shows a gateway's name.
 - When the controller stops counting a gateway's requests, it also drops that gateway's held requests, and forgets which workers the gateway's own breakers shut out.
 
 ## A held request

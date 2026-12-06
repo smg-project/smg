@@ -282,7 +282,7 @@ A caller's sustained rate is then at most two budgets a minute: the controller's
 That is a rate, not a cap on one minute's spend.
 Each budget is a bucket that starts full and refills over a minute, so a single minute can spend up to twice its amount.
 A change of leader adds one full bucket once: the new leader's counters start full.
-A request can be charged twice, at the controller and at its gateway, when its answer came late or went unused.
+A request can be charged twice, by the controller and by its gateway's own engine, when the controller's answer comes after the gateway's 5 ms wait.
 
 [Several gateways](rate-limit-tenants.md#several-gateways) has the rules next to a worked spec, and [the rate limit](rate-limit.md) is the design.
 
