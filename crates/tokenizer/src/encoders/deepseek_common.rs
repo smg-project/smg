@@ -220,47 +220,40 @@ pub(super) enum IncomingBlocks {
     Kept,
 }
 
-pub(super) fn merge_tool_messages(messages: &[Value], incoming: IncomingBlocks) -> Vec<Value> {
+pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks) -> Vec<Value> {
     let mut merged: Vec<Value> = Vec::with_capacity(messages.len());
-    for msg in messages {
-        let msg = msg.clone();
+    for mut msg in messages {
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        if role == "tool" {
+        let (is_tool, is_user) = (role == "tool", role == "user");
+        if is_tool {
             let tool_block = json!({
                 "type": "tool_result",
-                "tool_use_id": msg.get("tool_call_id").cloned().unwrap_or(Value::String(String::new())),
-                "content": msg.get("content").cloned().unwrap_or(Value::String(String::new())),
+                "tool_use_id": taken_or_empty(&mut msg, "tool_call_id"),
+                "content": taken_or_empty(&mut msg, "content"),
             });
             // Append to a previous user message that already has content_blocks.
-            let appended = if let Some(prev) = merged.last_mut() {
+            let prev_blocks = merged.last_mut().and_then(|prev| {
                 let prev_role = prev.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                if prev_role == "user" && prev.get("content_blocks").is_some() {
-                    if let Some(blocks) = prev
-                        .get_mut("content_blocks")
+                if prev_role == "user" {
+                    prev.get_mut("content_blocks")
                         .and_then(|v| v.as_array_mut())
-                    {
-                        blocks.push(tool_block.clone());
-                        true
-                    } else {
-                        false
-                    }
                 } else {
-                    false
+                    None
                 }
-            } else {
-                false
-            };
-            if !appended {
-                merged.push(json!({
+            });
+            match prev_blocks {
+                Some(blocks) => blocks.push(tool_block),
+                None => merged.push(json!({
                     "role": "user",
                     "content_blocks": [tool_block],
-                }));
+                })),
             }
-        } else if role == "user" {
+        } else if is_user {
             let own = match incoming {
-                IncomingBlocks::Kept => {
-                    msg.get("content_blocks").and_then(Value::as_array).cloned()
-                }
+                IncomingBlocks::Kept => msg
+                    .get_mut("content_blocks")
+                    .and_then(Value::as_array_mut)
+                    .map(std::mem::take),
                 IncomingBlocks::Rebuilt => None,
             }
             .unwrap_or_else(|| {
@@ -269,51 +262,59 @@ pub(super) fn merge_tool_messages(messages: &[Value], incoming: IncomingBlocks) 
                     "text": msg.get("content").cloned().unwrap_or(Value::String(String::new())),
                 })]
             });
-            let merged_into_prev = if let Some(prev) = merged.last_mut() {
+            let prev_blocks = merged.last_mut().and_then(|prev| {
                 let prev_role = prev.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                let prev_has_blocks = prev.get("content_blocks").is_some();
                 let prev_task_none = prev.get("task").map(Value::is_null).unwrap_or(true);
-                if prev_role == "user" && prev_has_blocks && prev_task_none {
-                    if let Some(blocks) = prev
-                        .get_mut("content_blocks")
+                if prev_role == "user" && prev_task_none {
+                    prev.get_mut("content_blocks")
                         .and_then(|v| v.as_array_mut())
-                    {
-                        blocks.extend(own.iter().cloned());
-                        true
-                    } else {
-                        false
-                    }
                 } else {
-                    false
+                    None
                 }
-            } else {
-                false
-            };
-            if !merged_into_prev {
-                let mut new_msg = match incoming {
-                    // The reference keeps the message as written, its blocks set.
-                    IncomingBlocks::Kept => msg.clone(),
-                    IncomingBlocks::Rebuilt => json!({
+            });
+            if let Some(blocks) = prev_blocks {
+                blocks.extend(own);
+                continue;
+            }
+            let new_msg = match incoming {
+                // The reference keeps the message as written, its blocks set.
+                IncomingBlocks::Kept => {
+                    if let Some(obj) = msg.as_object_mut() {
+                        obj.insert("content_blocks".to_string(), Value::Array(own));
+                    }
+                    msg
+                }
+                IncomingBlocks::Rebuilt => {
+                    let mut rebuilt = json!({
                         "role": "user",
-                        "content": msg.get("content").cloned().unwrap_or(Value::String(String::new())),
-                    }),
-                };
-                if let Some(obj) = new_msg.as_object_mut() {
-                    obj.insert("content_blocks".to_string(), Value::Array(own));
-                    // Preserve extra fields (task, wo_eos, mask, etc.).
-                    for key in ["task", "wo_eos", "mask"] {
-                        if let Some(v) = msg.get(key) {
-                            obj.insert(key.to_string(), v.clone());
+                        "content": taken_or_empty(&mut msg, "content"),
+                    });
+                    if let Some(obj) = rebuilt.as_object_mut() {
+                        obj.insert("content_blocks".to_string(), Value::Array(own));
+                        // Preserve extra fields (task, wo_eos, mask, etc.).
+                        for key in ["task", "wo_eos", "mask"] {
+                            if let Some(v) = msg.get_mut(key) {
+                                obj.insert(key.to_string(), v.take());
+                            }
                         }
                     }
+                    rebuilt
                 }
-                merged.push(new_msg);
-            }
+            };
+            merged.push(new_msg);
         } else {
             merged.push(msg);
         }
     }
     merged
+}
+
+/// The value of `key` moved out of a message that is consumed, or an empty
+/// string where the message has none.
+fn taken_or_empty(msg: &mut Value, key: &str) -> Value {
+    msg.get_mut(key)
+        .map(Value::take)
+        .unwrap_or_else(|| Value::String(String::new()))
 }
 
 /// Sort `tool_result` blocks within user messages by the tool-call order
@@ -399,28 +400,28 @@ pub(super) const KEPT_ROLES: &[&str] = &[
 /// roles and drops such a message before the last user turn. The rest of the
 /// filtering is the same for every revision.
 pub(super) fn drop_thinking_messages(
-    messages: &[Value],
+    mut messages: Vec<Value>,
     last_user_idx: Option<usize>,
     kept_roles: &[&str],
 ) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
-    for (idx, msg) in messages.iter().enumerate() {
+    let mut idx = 0;
+    messages.retain_mut(|msg| {
+        let at = idx;
+        idx += 1;
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        let always_keep = kept_roles.contains(&role) || at_or_after_last_user(idx, last_user_idx);
-        if always_keep {
-            out.push(msg.clone());
-            continue;
+        if kept_roles.contains(&role) || at_or_after_last_user(at, last_user_idx) {
+            return true;
         }
         if role == "assistant" {
-            let mut cloned = msg.clone();
-            if let Some(obj) = cloned.as_object_mut() {
+            if let Some(obj) = msg.as_object_mut() {
                 obj.remove("reasoning_content");
             }
-            out.push(cloned);
+            return true;
         }
         // developer + other roles before last_user_idx are dropped.
-    }
-    out
+        false
+    });
+    messages
 }
 
 /// Encode a single tool call's `arguments` value into `<DSML_TOKEN><parameter>`
@@ -1029,12 +1030,12 @@ mod tests {
             "content": "ignored",
             "content_blocks": [{ "type": "text", "text": "from the block" }],
         })];
-        let rebuilt = merge_tool_messages(&with_block, IncomingBlocks::Rebuilt);
+        let rebuilt = merge_tool_messages(with_block.to_vec(), IncomingBlocks::Rebuilt);
         assert_eq!(
             rebuilt[0]["content_blocks"],
             json!([{ "type": "text", "text": "ignored" }])
         );
-        let kept = merge_tool_messages(&with_block, IncomingBlocks::Kept);
+        let kept = merge_tool_messages(with_block.to_vec(), IncomingBlocks::Kept);
         assert_eq!(
             kept[0]["content_blocks"],
             json!([{ "type": "text", "text": "from the block" }])
@@ -1042,8 +1043,26 @@ mod tests {
         assert_eq!(kept[0]["content"], json!("ignored"));
         let without = [json!({ "role": "user", "content": "hello" })];
         assert_eq!(
-            merge_tool_messages(&without, IncomingBlocks::Kept)[0]["content_blocks"],
+            merge_tool_messages(without.to_vec(), IncomingBlocks::Kept)[0]["content_blocks"],
             json!([{ "type": "text", "text": "hello" }])
         );
+    }
+
+    /// The tool merge and the thinking drop move each message of the
+    /// conversation they consume: a kept turn holds the very text it came
+    /// with, not a copy of it, and loses only its reasoning.
+    #[test]
+    fn the_merge_and_the_thinking_drop_move_the_messages_they_keep() {
+        let conversation = vec![
+            json!({ "role": "user", "content": "question" }),
+            json!({ "role": "assistant", "content": "answer", "reasoning_content": "thought" }),
+            json!({ "role": "user", "content": "follow-up" }),
+        ];
+        let answer = conversation[1]["content"].as_str().map(str::as_ptr);
+        let merged = merge_tool_messages(conversation, IncomingBlocks::Kept);
+        let kept = drop_thinking_messages(merged, Some(2), KEPT_ROLES);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept[1]["content"].as_str().map(str::as_ptr), answer);
+        assert_eq!(kept[1].get("reasoning_content"), None);
     }
 }
