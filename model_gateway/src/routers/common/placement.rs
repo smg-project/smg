@@ -2112,8 +2112,8 @@ pub(crate) const POLICY_RATE_LIMIT_CODE: &str = "policy_rate_limit_exceeded";
 /// one: the first that had no room for the request
 /// ([`PlaceRequest::refusal_amount`]). The message says it by the word that
 /// a limit's series labels it by, under the same status and code. A
-/// refusal that names none keeps the message as it was: one that the
-/// gateway's controller made.
+/// refusal that names none keeps the message as it was: its controller is
+/// older than the wire's `amount`, or names one this build does not know.
 pub(crate) fn rate_limited(
     retry_after: Option<NonZeroU16>,
     amount: Option<LimitAmount>,
