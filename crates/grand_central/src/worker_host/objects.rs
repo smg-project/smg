@@ -166,6 +166,21 @@ pub(crate) enum RowLent {
     At(u64),
 }
 
+/// What a put does with the object that another row holds under the put's
+/// URL: the old life of the row's key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OldLife {
+    /// It ends first, and the row's object is registered under a new id,
+    /// on a running state of its own. A controller's word of a key's next
+    /// life is laid so, and a standby's restore.
+    Ends,
+    /// It stands until the registry's write lays the row's object in its
+    /// place, with its running state. A watcher's snapshot is laid so: its
+    /// host counts a request on its worker's address by a guard, whatever
+    /// id its controller gives the row.
+    HandsOn,
+}
+
 /// What stands, by each of its keys.
 #[derive(Default)]
 struct Held {
@@ -898,7 +913,7 @@ impl<G: Generation> Objects<G> {
                 models: stood.models.clone(),
                 ..RowRemainder::of(&row)
             };
-            self.put_beside(&row, self.build_again(&row), beside);
+            self.put_beside(&row, self.build_again(&row), beside, OldLife::Ends);
             // What lays an object in another's place settles the two.
             self.settle_row(store, row.id, row.revision, leads);
             laid += 1;
@@ -1267,7 +1282,13 @@ impl<G: Generation> Objects<G> {
     /// of them at every write of the registry. One that no put ended is
     /// dropped behind the lays: no object outlives the cut that dropped
     /// its row.
-    fn reconcile(&self, rows: &[WorkerRow], gone: Vec<WorkerId>) {
+    ///
+    /// `old` says what that put does with the row that went
+    /// ([`OldLife`]). Under a watcher's snapshot its object stays until the
+    /// registry's write lays the new row's in its place, with its running
+    /// state: a request in flight at the address still counts on the
+    /// object that stands, and the registry removes nothing.
+    fn reconcile(&self, rows: &[WorkerRow], gone: Vec<WorkerId>, old: OldLife) {
         let taken: HashSet<&str> = if gone.is_empty() {
             HashSet::new()
         } else {
@@ -1287,7 +1308,7 @@ impl<G: Generation> Objects<G> {
                     self.restate(row);
                 }
             } else {
-                self.lay(row);
+                self.lay(row, old);
             }
         }
         for id in replaced {
@@ -1472,9 +1493,10 @@ impl<G: Generation> Objects<G> {
         self.held.write().leave(id);
     }
 
-    /// Lay `row`'s object: one built from the row.
-    fn lay(&self, row: &WorkerRow) {
-        self.put(row, self.build(row));
+    /// Lay `row`'s object: one built from the row. `old` is the put's
+    /// word on an object another row holds under the URL.
+    fn lay(&self, row: &WorkerRow, old: OldLife) {
+        self.put_beside(row, self.build(row), RowRemainder::of(row), old);
     }
 
     /// State the entry of the object that stands for `row` again, from the
@@ -1677,23 +1699,43 @@ impl<G: Generation> Objects<G> {
     /// line), a lease booked between the two writes stays on the standing
     /// object's count for its life.
     fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>) {
-        self.put_beside(row, object, RowRemainder::of(row));
+        self.put_beside(row, object, RowRemainder::of(row), OldLife::Ends);
     }
 
     /// [`Self::put`] with what the entry keeps beside the object handed
     /// in: `beside`. A put behind a write of the row states it of that
     /// row. A lay that writes no row hands the standing entry's own
     /// statement of the models ([`Self::state_overload_switch`]).
-    fn put_beside(&self, row: &WorkerRow, object: Arc<dyn Worker>, beside: RowRemainder) {
+    ///
+    /// `old` says what the put does with an object another row holds
+    /// under the URL ([`OldLife`]). Where that object stays, its entry
+    /// alone leaves here. The put then finds an object the holder holds no
+    /// entry for, and the registry's write lays `object` in its place.
+    /// That write is the one a registration of the URL makes: a removal's
+    /// drain of the old row's object does not take the new row's with it.
+    fn put_beside(
+        &self,
+        row: &WorkerRow,
+        object: Arc<dyn Worker>,
+        beside: RowRemainder,
+        old: OldLife,
+    ) {
         // The id first, then the entry, then the registry's write: its
         // event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         // A key's next life finds its old life's object under the URL:
-        // that one leaves first.
+        // that one leaves first, or its entry alone where it hands its
+        // running state on.
         let others = |other: &RowRevision| other.row != row.id;
+        let mut handed = None;
         if let Some(other) = self.standing(&id).filter(others) {
-            self.end(other.row);
-            id = self.registry.reserve_id_for_url(&row.facts.key);
+            if old == OldLife::HandsOn {
+                handed = self.object_of(other.row);
+                self.held.write().leave(other.row);
+            } else {
+                self.end(other.row);
+                id = self.registry.reserve_id_for_url(&row.facts.key);
+            }
         }
         // A row this host does not dial stands as its entry alone.
         if !self.dials_row(row.facts.reachable_from) {
@@ -1746,13 +1788,21 @@ impl<G: Generation> Objects<G> {
             };
             entries.replace(row.id, Some((id.clone(), first)))
         };
-        self.registry.register_or_replace(Arc::clone(&object));
+        if handed.is_some() {
+            let object = Arc::clone(&object);
+            self.registry.register_or_replace_clearing_drain(object);
+        } else {
+            self.registry.register_or_replace(Arc::clone(&object));
+        }
         // The status the object stands in behind the registry's write: the
         // one it was built in, or the one it took from an object it was
         // laid in the place of. A word that names another is dated here.
         self.date_status(&id, object.revision(), Since::follow);
         if let Some(standing) = &standing {
             self.release_verdict(&standing.object, &object);
+        }
+        if let Some(handed) = &handed {
+            self.release_verdict(handed, &object);
         }
         if standing.is_some() || left.is_some() {
             // Behind the registry's write the object counts on the running

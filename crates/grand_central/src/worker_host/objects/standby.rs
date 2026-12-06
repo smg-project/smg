@@ -68,6 +68,9 @@
 //! watch's tail ([`Objects::follow_at`]), and the watch's snapshot at its
 //! last page ([`Objects::watch_from`]). The snapshot is laid as a restore
 //! is, by the store's own door for it.
+//! One thing differs: where the snapshot names a standing address under
+//! another id, the row's object takes the standing one's place and its
+//! running state, and a restore ends that object first.
 //!
 //! The locks, in their order: the applier's hold of its event's place in
 //! the log, which is a mark and no lock, then the holder's turn, then the
@@ -81,7 +84,7 @@ use std::sync::{atomic::Ordering::Release, Arc};
 
 use smg_worker::registry::Generation;
 
-use super::{leave_whole, status::served, Objects, Since};
+use super::{leave_whole, status::served, Objects, OldLife, Since};
 use crate::{
     engine::view::WorkerId,
     store::{MembershipChange, MemoryStore, Position, StoreCheckpoint, WorkerRow},
@@ -216,7 +219,7 @@ impl<G: Generation> Objects<G> {
     /// where the store refuses the cut's place.
     pub(crate) fn restore_from(&self, store: &MemoryStore, cut: StoreCheckpoint) -> bool {
         let _turn = self.turn.lock();
-        self.laid_whole(store, cut, MemoryStore::restore_handed)
+        self.laid_whole(store, cut, MemoryStore::restore_handed, OldLife::Ends)
     }
 
     /// A watch's snapshot whole, at its last page: the write of
@@ -227,6 +230,14 @@ impl<G: Generation> Objects<G> {
     /// it was admitted at ([`Self::keep_admitted`]): a restore keeps none.
     /// `false`, with the store and the objects as they were, where the
     /// store refuses the snapshot's place.
+    ///
+    /// A controller started anew numbers its workers anew, so its snapshot
+    /// names a standing address under another id. The watcher's host
+    /// counts a request on that address by a guard, and the request still
+    /// runs. So the row's object is laid in the place of the one that
+    /// stands there, with its running state ([`OldLife::HandsOn`]): the
+    /// count goes on, and the registry removes nothing. A restore ends
+    /// that object first, as a told next life does.
     #[cfg_attr(
         not(any(test, feature = "follower")),
         expect(dead_code, reason = "a gateway's watcher lays its snapshot here")
@@ -236,7 +247,7 @@ impl<G: Generation> Objects<G> {
         for row in &mut cut.rows {
             self.keep_admitted(row);
         }
-        self.laid_whole(store, cut, MemoryStore::watch_handed)
+        self.laid_whole(store, cut, MemoryStore::watch_handed, OldLife::HandsOn)
     }
 
     /// One body for a cut the store takes whole, under the holder's turn
@@ -251,12 +262,14 @@ impl<G: Generation> Objects<G> {
     /// The rows the cut drops are listed once ([`Self::dropped_by`]). The
     /// store's entry is handed each, read back from its object
     /// ([`Self::row_before`]), and the pass ends their objects by the same
-    /// list.
+    /// list. `old` is the pass's word on a dropped row whose address a row
+    /// of the cut takes.
     fn laid_whole(
         &self,
         store: &MemoryStore,
         cut: StoreCheckpoint,
         door: impl FnOnce(&MemoryStore, StoreCheckpoint, Vec<WorkerRow>) -> bool,
+        old: OldLife,
     ) -> bool {
         let rows = cut.rows.clone();
         let gone = self.dropped_by(&rows);
@@ -270,7 +283,7 @@ impl<G: Generation> Objects<G> {
             self.leaving.fetch_sub(1, Release);
             return false;
         }
-        self.reconcile(&rows, gone);
+        self.reconcile(&rows, gone, old);
         self.leaving.fetch_sub(1, Release);
         // A cut's statuses are told ones, as a status event's is. A cut
         // tells no move its rows missed: each status stands from this lay.
