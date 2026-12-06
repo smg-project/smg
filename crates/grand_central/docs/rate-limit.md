@@ -8,6 +8,7 @@ Proposed and not built: three budgets under a controller or an `epd` binding, th
 A named admission of [the admission step](admission.md) states its `rate_limits`, and this page proposes what a limit there does.
 The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together.
 [Decisions for the maintainer](#decisions-for-the-maintainer) lists every open choice.
+[Rate limit tenants](rate-limit-tenants.md) is the operator's page: how to write a limit, try it and watch it.
 
 Three kinds of tokens, each with a budget of its own, are built in a host's own process: [Three kinds of tokens](#three-kinds-of-tokens) defines them.
 
@@ -146,16 +147,16 @@ A limit is one entry of an admission's `rate_limits` list.
   Its `mode`, `priority`, `queue_timeout_ms`, `queue_size`, `retry_after_s` and `bands` are its hold's words: they switch no rate limit, and the table below refuses each with no load limit.
 
 - **With no load limit, a hold's rules fall away.**
-  The hold's words stay unset or at their defaults, and two refusals do not stand: a host that states no band, and no load limit of a `sent.` term.
+  The hold's words stay unset or at their defaults, and the spec then needs neither a band from its host nor a load limit of a `sent.` term.
 
 - **No public field is re-typed.**
   On main `load_limits` defaults to empty, and `queue_timeout_ms`, `queue_size` and `retry_after_s` are optional.
 
 - **A tenant's own amount is written with bindings.**
-  A binding with `match.tenant` names another admission, and two admissions are two budgets.
+  A binding with [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band) names another admission, and two admissions are two budgets.
 
 - **An admission with no load limit keeps no order.**
-  A binding that names it counts as naming none for the hold's rule of one admission, and its bindings need not state one `match.labels` or tally of sends.
+  A binding that names it does not count for the hold's rule of one admission, and its bindings need not state one `match.labels` or tally of sends.
   Two may stand over one model, and one budget may span different workers.
 
 The validator refuses these, each by its path:
@@ -194,7 +195,8 @@ bindings:
 Here each tenant may send 600 requests and two million tokens a minute.
 All tenants together may send thirty million tokens a minute: that limit is only counted, since `count-only` is its default.
 
-A host's own process runs the limit below, and a controller refuses it until piece 12.
+A host's own process runs the limit below.
+A controller refuses it: that part is piece 12 of the [build order](#build-order).
 It gives each tenant three budgets of tokens in place of one:
 
 ```yaml
@@ -653,7 +655,7 @@ The request still charges every other limit that has room, so a limit under tria
 
 | What | How this design answers it |
 |---|---|
-| A tenant retries at once against a refusal. | A refusal charges nothing, and a retry is refused until the budget has room; the hint rounds that wait up to a whole second. The gateway's own limiter still charges each retry. |
+| A tenant retries at once against a refusal. | A refusal charges nothing, and a retry is refused until the budget has room; the hint rounds up to a whole second. The gateway's own limiter still charges each retry. |
 | One tenant fills an admission's hold. | A request is charged when it takes its ticket. An enforced budget bounds a tenant's tickets. |
 | A tenant spends a minute's budget in one burst. | By design, as in the gateway's limiter. A load limit of the same admission still guards the pool. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key. A limit `by: admission` bounds them together. |

@@ -432,7 +432,7 @@ The engine does so in a host that says it holds requests, as an SMG gateway whos
 A held request waits on a ticket for `queue_timeout_ms` at most, the higher band first and then the earlier arrival.
 At `queue_size` tickets the next request is shed under `admission`.
 
-An entry of `bands` states the two for a range of the held bands: a longest wait of their own, and a cap of their own beside the admission's.
+An entry of `bands` sets `queue_timeout_ms` and `queue_size` for a range of the held bands: a longest wait of their own, and a cap of their own beside the admission's.
 A band at its entry's cap is shed the same way, while the other bands still take tickets.
 
 The standalone service takes `enforce` too.
@@ -463,7 +463,7 @@ It keeps fewer held requests than that bound instead: the next one that would wa
 | `queue_timeout_ms` | The longest a ticket waits, from 1 to 3599999. | Required with a load limit |
 | `queue_size` | The most requests the admission holds in one host, from 1 to 65535. | Required with a load limit |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required with a load limit |
-| `bands` | What a range of the held bands states of its own tickets, at most 4 entries. With none, every band reads the admission's two. | None |
+| `bands` | What a range of the held bands states of its own tickets, at most 4 entries. With none, every band reads the admission's `queue_size` and `queue_timeout_ms`. | None |
 | `share` | A host's part of a load limit's room and of a rate limit's budget: above 0, at most 1. Under 1, a `count-only` pass stays booked until its send. | `1` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
@@ -520,14 +520,18 @@ An entry of `bands` states what the hold keeps for the tickets of a range of its
 - With no load limit, `mode` and `priority` stay at their defaults, and `queue_timeout_ms`, `queue_size` and `retry_after_s` stay unwritten.
   `bands` then lists no entry.
 
+- A bound that an entry's `priority` leaves out is open.
+  Such an entry is inside the admission's `priority` only where the admission leaves that bound out too.
+
 - No band stands in two entries of `bands`.
   A band that no entry names reads the admission's own `queue_size` and `queue_timeout_ms`.
 
 - The admission's `queue_size` still bounds the tickets of every band together.
+  The entries' sizes may sum to more than the admission's.
   A band at its entry's `queue_size` is refused as at a full hold: the same shed, retry hint and count.
 
 - Under a controller an entry's `queue_size` is the fleet's, as the admission's is.
-  A gateway bounds by entry the tickets of its own that it takes where its controller gives no answer.
+  Where its controller gives no answer, a gateway bounds its own tickets by each entry's `queue_size` too.
 
 - A pushed spec that changes `bands` puts no ticket out, and each ticket keeps the wait it was told.
   The later entries count the tickets that wait, each by its band.
@@ -913,6 +917,8 @@ A tenant id is the gateway's own key for the caller, in one of four forms.
 | `ip:<address>` | A caller known by its address alone. |
 | `anonymous` | A caller the gateway knows nothing of. |
 
+A tenant API key is written as `tenant_id:key`, with `--tenant-api-key` or in the file that `--tenant-api-keys-file` names.
+
 A priority band is the request's class, by the numbers the plugin contract names.
 The class is the one the `x-smg-priority` header names, held under the tenant's `max_class` in the priority scheduler's settings.
 Both are read with that scheduler off too.
@@ -930,15 +936,15 @@ Each refusal names the field's path, its value and the reason.
 
 - A `match.tenant` in none of the four forms.
 
-- A `header:` key while `tenant_resolution.trust_tenant_header` is off.
+- A `header:` key while `tenant_resolution.trust_tenant_header` is off: `--trust-tenant-header` switches it on.
   No request has that form then.
 
 - A `match.priority` range that holds none of the four bands.
 
 Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
 
-The gateway reads a band's class by the priority scheduler's settings.
-Where it cannot read them, its start refuses a spec that reads a band.
+The gateway reads a band's class by the priority scheduler's settings: `--priority-scheduler-default-max-class`, and the file that `--priority-scheduler-config` names.
+Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that reads a band.
 Such a spec has an admission that is on and states a load limit, under `count-only` too, or a binding with a `match.priority`.
 The refusal names that field, the setting, its file and the reason.
 

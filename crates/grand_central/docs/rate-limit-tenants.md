@@ -30,7 +30,7 @@ The two differ like this:
 | What it protects | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
 | Whose number | The pool's, against what its workers report. | Yours: no report moves it. |
 | A request over it | Waits, where its priority is one that may wait. | Is refused, with the time to try again. |
-| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. Where a gateway decides by itself, a request that succeeds can give a limit of tokens some back. |
+| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. When a request succeeds its charge is corrected, which can give tokens back: under a controller, for a single request alone. |
 | Counted over | One model's pool. | Every model that the admission's bindings match. |
 
 ## A worked example
@@ -88,6 +88,7 @@ The admission's `mode`, `priority`, `queue_timeout_ms`, `queue_size`, `retry_aft
 To give one tenant a budget of its own, write a binding with `match.tenant` that names another admission.
 Put it ahead of the binding with `model: "*"`: the first binding that matches a request decides it.
 That tenant is then counted in the other admission alone: it leaves this one's limits, the limit `by: admission` too.
+A binding may also name no admission: its requests then meet no limit of the spec.
 
 ## How a budget is counted
 
@@ -168,7 +169,7 @@ retry-after: 1
 
 The message ends with the amount that had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
 Where a controller refused the request, the message names the amount too.
-A controller older than the wire's field for the amount names none, and the message then ends at `request`.
+A controller older than the wire's field for the amount names none, and the message then names no amount.
 
 `Retry-After` is the wait until every limit that refused has room for the request, rounded up to a whole second.
 Where no retry can help, because the request asks more than a whole budget, the gateway sends no `Retry-After`.
@@ -212,7 +213,7 @@ Set the admission's `share` to one over the number of gateways, or together they
 Under a controller, the controller counts once for every gateway, and reads no `share`.
 A gateway there still decides some requests by itself, for example when the controller gives no answer within 5 ms or answers `Busy`.
 It counts those requests itself, by `share`, so set `share` there too.
-A held band's request waits on a ticket instead, which keeps an ask still out, and the gateway asks again where none left or that ask ends with nothing decided.
+A request of a band that an admission holds waits instead on the gateway's own ticket: the gateway waits for an answer still due, or asks again.
 The last table of this page says what a change of the controller's leader does.
 
 ## Try a limit first in `count-only`
@@ -228,6 +229,8 @@ Leave `mode` out, and each limit only counts:
 `rate_limit` is the limit's place in its list, from 0.
 A request that a `count-only` limit would refuse still charges every other limit that has room, so a limit under trial loosens no enforced one.
 When `would-refuse` counts the requests you mean to refuse, write `mode: enforce`.
+A gateway that runs alone reads its spec once, at its start, so each change needs a restart.
+Under a controller, the controller pushes a changed spec, and no gateway restarts.
 
 ## What the spec refuses
 
