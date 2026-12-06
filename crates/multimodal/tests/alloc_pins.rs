@@ -48,7 +48,8 @@ use llm_multimodal::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processors::{
-            nemotron_omni::NemotronGeometry, Gemma4Processor, MiniMaxM3VisionProcessor,
+            nemotron_omni::NemotronGeometry, DeepseekV41Processor, Gemma4Processor,
+            Inkling2ImageProcessor, InklingImageProcessor, MiniMaxM3VisionProcessor,
             NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
         },
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
@@ -894,7 +895,8 @@ fn floats(inputs: &PreprocessedEncoderInputs) -> &[f32] {
 /// finds none it allocates one buffer less, the tensor's own, and it writes the same
 /// values into the storage it took. Every road of a processor that appends its tensor,
 /// and one view, a batch of several views written back to back and a batch whose wide
-/// images add crops beside their views. The batch of views alone allocates less than two
+/// images add crops beside their views, and one image of each processor that reserves its
+/// tensor whole before it writes it. The batch of views alone allocates less than two
 /// tensors beside the storage it took, so no view is copied into it.
 #[test]
 fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
@@ -923,6 +925,10 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         "video_maintain_aspect_ratio": true
     })));
     let step3 = Step3VLProcessor::new();
+    let deepseek = DeepseekV41Processor::new();
+    let gemma4 = Gemma4Processor::new();
+    let inkling = InklingImageProcessor::new();
+    let inkling2 = Inkling2ImageProcessor::new();
     let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }));
@@ -942,7 +948,7 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         frame_indices: vec![0, 15],
     };
     type Road<'a> = (&'a str, Box<dyn Fn() -> PreprocessedEncoderInputs + 'a>);
-    let roads: [Road<'_>; 8] = [
+    let roads: [Road<'_>; 12] = [
         (
             "packed image",
             Box::new(|| packed.preprocess(&[&image]).expect("preprocess")),
@@ -982,6 +988,22 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         (
             "two views and their crops in one batch",
             Box::new(|| step3.preprocess(&[&wide, &wide]).expect("preprocess")),
+        ),
+        (
+            "deepseek_v41 image",
+            Box::new(|| deepseek.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "gemma4 image",
+            Box::new(|| gemma4.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "inkling image",
+            Box::new(|| inkling.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "inkling2 image",
+            Box::new(|| inkling2.preprocess(&[&image]).expect("preprocess")),
         ),
     ];
     let mut failures = Vec::new();
