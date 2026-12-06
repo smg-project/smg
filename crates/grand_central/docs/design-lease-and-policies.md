@@ -1,6 +1,6 @@
 # Grand Central: the design of the lease and the built-in policies
 
-Sections 6 and 7 of [the design](design.md), on a page of their own: a section number below names a section of that page.
+Sections 6 and 7 of [the design](design.md), on a page of their own: sections 6 and 7 and their parts are below, and any other section number names a section that `design.md` holds or points to.
 
 ## 6. The lease and its events **[built]**
 

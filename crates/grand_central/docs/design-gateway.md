@@ -1,6 +1,6 @@
 # Grand Central: the design of the gateway as a host
 
-Sections 9 and 11 of [the design](design.md), on a page of their own: a section number below names a section of that page.
+Sections 9 and 11 of [the design](design.md), on a page of their own: sections 9 and 11 and their parts are below, and any other section number names a section that `design.md` holds or points to.
 
 ## 9. The gateway as a host **[partly]**
 
@@ -289,7 +289,7 @@ request ──> route (HTTP or gRPC, any family)
   Classic's `least_load` credits the worker it picks among several with the request's work at the pick, until a report of that worker sampled behind the pick, and takes no pick back (`decide` in `model_gateway/src/policies/least_load.rs`).
   The engine's counts of sends take a send at its dispatch, and a pair's decode where its side is issued.
   So of a pair that a route refuses between its selection and its send, classic's count keeps both sides and the engine's keeps the decode alone.
-  The maintainer decided on 2026-11-24 (decision 16) that the engine's count stays, and that a request that is never sent is not counted.
+  Decision 16 settles that the engine's count stays, and that a request that is never sent is not counted.
   That decision was turned for a pair's decode alone.
 
   The regular HTTP router's typed route and its streamed pass-through tell the engine that end's outcome, through the handle of section 8.2: the status the route records on the worker, and its class by the gateway's one mapping.

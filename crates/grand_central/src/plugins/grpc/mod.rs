@@ -1,4 +1,4 @@
-//! The gRPC user plugin (design section 8, "the user plugin over gRPC"): a
+//! The gRPC user plugin (design section 12, a stage served over gRPC): a
 //! routing policy that answers the committed `smg.policy.v1` protocol as a
 //! server, bound to a profile as the framework's filter, scorer and picker
 //! through the stage adapters every plugin kind shares ([`crate::plugins::shared`]).

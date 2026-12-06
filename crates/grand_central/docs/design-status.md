@@ -1,6 +1,6 @@
 # Grand Central: the design's status and order of work
 
-Sections 14 and 16 of [the design](design.md) and its table of the crate's size, on a page of their own: a section number below names a section of that page.
+Sections 14 and 16 of [the design](design.md) and its table of the crate's size, on a page of their own: sections 14 and 16 and their parts are below, and any other section number names a section that `design.md` holds or points to.
 
 ### The crate today, by size
 
