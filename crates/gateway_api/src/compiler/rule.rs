@@ -15,12 +15,14 @@ use thiserror::Error;
 
 use crate::{
     crds::{
-        HTTPHeaderFilter, HTTPPathModifier, HTTPPathModifierType, HTTPRouteFilter,
-        HTTPRouteFilterType, HTTPRouteMatch, HTTPRouteTimeouts, PathMatchType, StringMatchType,
+        Fraction, HTTPHeaderFilter, HTTPPathModifier, HTTPPathModifierType,
+        HTTPRequestMirrorFilter, HTTPRouteFilter, HTTPRouteFilterType, HTTPRouteMatch,
+        HTTPRouteRetry, HTTPRouteTimeouts, PathMatchType, StringMatchType,
     },
     matcher::{
-        HeaderModifier, PathMatcher, PathModifier, RequestMatcher, RequestRedirect, RouteFilter,
-        RouteTimeouts, UrlRewrite, ValueMatcher,
+        BackendTarget, HeaderModifier, MirrorFraction, PathMatcher, PathModifier, RequestMatcher,
+        RequestMirror, RequestRedirect, RouteFilter, RouteRetry, RouteTimeouts, UrlRewrite,
+        ValueMatcher,
     },
 };
 
@@ -308,17 +310,49 @@ fn compile_filter(filter: &HTTPRouteFilter) -> Result<RouteFilter, RuleError> {
     }
 }
 
-/// Compile the filters of a rule. A redirect cannot be combined with a
-/// rewrite, and no filter kind may appear twice. An unsupported filter is
-/// reported before either conflict.
-pub fn compile_filters(filters: Option<&[HTTPRouteFilter]>) -> Result<Vec<RouteFilter>, RuleError> {
-    let filters = filters.unwrap_or_default();
-    let compiled = filters
-        .iter()
-        .map(compile_filter)
-        .collect::<Result<Vec<_>, _>>()?;
+/// Compile a `RequestMirror` ratio (`percent` or `fraction`, defaulting to
+/// 100% when neither is set). Rejects mutually exclusive or out-of-range
+/// ratios fail-closed.
+pub fn compile_mirror_fraction(
+    percent: Option<i32>,
+    fraction: Option<Fraction>,
+) -> Result<MirrorFraction, RuleError> {
+    match (percent, fraction) {
+        (Some(_), Some(_)) => Err(invalid(
+            "requestMirror",
+            "percent and fraction are mutually exclusive",
+        )),
+        (Some(p), None) => {
+            if !(0..=100).contains(&p) {
+                return Err(invalid("requestMirror.percent", p.to_string()));
+            }
+            Ok(MirrorFraction {
+                numerator: p.unsigned_abs(),
+                denominator: 100,
+            })
+        }
+        (None, Some(f)) => {
+            let denom = f.denominator.unwrap_or(100);
+            if denom <= 0 || f.numerator < 0 || f.numerator > denom {
+                return Err(invalid(
+                    "requestMirror.fraction",
+                    format!("{}/{denom}", f.numerator),
+                ));
+            }
+            Ok(MirrorFraction {
+                numerator: f.numerator.unsigned_abs(),
+                denominator: denom.unsigned_abs(),
+            })
+        }
+        (None, None) => Ok(MirrorFraction::ALL),
+    }
+}
+
+fn validate_filter_combinations(filters: &[HTTPRouteFilter]) -> Result<(), RuleError> {
     for (i, filter) in filters.iter().enumerate() {
-        if filters[..i].iter().any(|f| f.type_ == filter.type_) {
+        if filter.type_ != HTTPRouteFilterType::RequestMirror
+            && filters[..i].iter().any(|f| f.type_ == filter.type_)
+        {
             return Err(RuleError::IncompatibleFilters(format!(
                 "{:?} appears twice",
                 filter.type_
@@ -331,6 +365,51 @@ pub fn compile_filters(filters: Option<&[HTTPRouteFilter]>) -> Result<Vec<RouteF
             "RequestRedirect with URLRewrite".to_owned(),
         ));
     }
+    Ok(())
+}
+
+/// Compile the filters of a rule without resolving backends. A
+/// `RequestMirror` filter is refused as unsupported here; mirrors compile
+/// only through [`compile_rule_filters`]. A redirect cannot be combined with
+/// a rewrite, and no filter kind may appear twice. An unsupported filter is
+/// reported before either conflict.
+pub fn compile_filters(filters: Option<&[HTTPRouteFilter]>) -> Result<Vec<RouteFilter>, RuleError> {
+    let filters = filters.unwrap_or_default();
+    let compiled = filters
+        .iter()
+        .map(compile_filter)
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_filter_combinations(filters)?;
+    Ok(compiled)
+}
+
+/// Compile the filters of a rule, resolving `RequestMirror` backends via
+/// `resolve_mirror`. Returning `None` from `resolve_mirror` omits an
+/// unresolved or unauthorized mirror fail-closed.
+pub fn compile_rule_filters(
+    filters: Option<&[HTTPRouteFilter]>,
+    mut resolve_mirror: impl FnMut(&HTTPRequestMirrorFilter) -> Option<BackendTarget>,
+) -> Result<Vec<RouteFilter>, RuleError> {
+    let filters = filters.unwrap_or_default();
+    let mut compiled = Vec::with_capacity(filters.len());
+    for filter in filters {
+        if filter.type_ == HTTPRouteFilterType::RequestMirror {
+            let mirror = filter
+                .request_mirror
+                .as_ref()
+                .ok_or_else(|| invalid("filter", "RequestMirror without settings"))?;
+            let fraction = compile_mirror_fraction(mirror.percent, mirror.fraction)?;
+            if let Some(target) = resolve_mirror(mirror) {
+                compiled.push(RouteFilter::RequestMirror(RequestMirror {
+                    target,
+                    fraction,
+                }));
+            }
+        } else {
+            compiled.push(compile_filter(filter)?);
+        }
+    }
+    validate_filter_combinations(filters)?;
     Ok(compiled)
 }
 
@@ -445,6 +524,38 @@ pub fn compile_timeouts(timeouts: Option<&HTTPRouteTimeouts>) -> Result<RouteTim
         request,
         backend_request,
     })
+}
+
+/// Compile the GEP-1731 retry policy of a rule, validating HTTP status codes
+/// (`400..=599`, upstream `HTTPRouteRetryStatusCode`), the attempt limit
+/// (`0..=u32::MAX`) and parsing `backoff` via GEP-2257 duration syntax. The
+/// CRD fields keep the upstream wire types so an out-of-range value rejects
+/// only this route instead of failing to decode the whole route list.
+pub fn compile_retry(retry: Option<&HTTPRouteRetry>) -> Result<Option<RouteRetry>, RuleError> {
+    let Some(retry) = retry else {
+        return Ok(None);
+    };
+    let codes = retry
+        .codes
+        .iter()
+        .flatten()
+        .map(|&code| {
+            u16::try_from(code)
+                .ok()
+                .filter(|c| (400..=599).contains(c))
+                .ok_or_else(|| invalid("retry status code", code.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let attempts = retry
+        .attempts
+        .map(|a| u32::try_from(a).map_err(|_| invalid("retry attempts", a.to_string())))
+        .transpose()?;
+    let backoff = retry.backoff.as_deref().map(parse_duration).transpose()?;
+    Ok(Some(RouteRetry {
+        codes,
+        backoff,
+        attempts,
+    }))
 }
 
 #[cfg(test)]
