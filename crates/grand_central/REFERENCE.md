@@ -133,10 +133,12 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Where the gateway serves more than one model, its regular HTTP router states a request that names none under the wildcard `unknown`: a labelled binding that names a model does not take it.
 
 - A match by a request's estimated uncached tokens (`match.uncached_tokens`), beside these things.
-  The engine's placing calls take the estimate, so a host that asks by them takes the field on a `single` binding: `StageRegistry::asking_by_placing_calls`.
+  The engine's placing calls take the estimate, so a host that asks by them takes the field on a `single` and on a `pd-pair` binding: `StageRegistry::asking_by_placing_calls`.
   Every other host refuses the field, the standalone service among them: no frame carries an estimate.
-  A `pd-pair` and an `epd` binding are refused it.
+  An `epd` binding is refused it.
   So is a binding beside `override: allowed`, where one request can take both.
+  A pair's estimate reads its prefill list alone.
+  A pair's decode that is decided after its prefill takes no estimate: it is decided by the number of the pair's first call.
   The field stands beside an admission that holds requests: a ticket keeps the depth its request's estimate read, and the call at the ticket's turn matches by it.
   The estimate reads the model's index of cache events alone.
   It reads no record of sent prefixes and no tree a host lends, and under a lent placement map it reads the whole prompt.
@@ -205,7 +207,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 - A `pd-pair` binding beside a match on a prompt size or a priority band in such a document, on the HTTP pair router of an SMG gateway under a controller.
   No case checks those two there yet: one case places that router's pair by a tenant and by a header.
   Under a controller, the gateway's other cases of either plan beside such a match run on its gRPC routes.
-  The stock controller takes either plan beside any request field but `match.uncached_tokens`, as a host does where the engine runs in its own process.
+  The stock controller takes either plan beside any request field but `match.uncached_tokens`.
+  A host where the engine runs in its own process takes that field too on a `pd-pair` binding, and not on an `epd` one.
   It keeps each of a pair's two records under the binding its own frame's facts resolve to.
   `match.tenant` and `match.priority` need a host that states the fact, as on a binding of one profile.
   The stock controller states both.

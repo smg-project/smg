@@ -1049,7 +1049,8 @@ impl StageRegistry {
     ///
     /// The validator takes over this catalog a binding that matches by the
     /// estimate (`match.uncached_tokens`), on a binding of the `single`
-    /// plan. Over any other it refuses the field as not in this build, by
+    /// plan or of the `pd-pair` plan: a pair is estimated over its prefill
+    /// list. Over any other it refuses the field as not in this build, by
     /// its path: under a host that states no estimate such a binding would
     /// take no request, or every one. So it does over the standalone
     /// controller's catalog, whose requests are made of frames

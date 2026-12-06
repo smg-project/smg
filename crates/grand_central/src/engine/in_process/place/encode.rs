@@ -262,7 +262,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     // placement is a copy.
     if let Some(placement) = walked {
         placement.routing_key = key;
-        placement.decode_profile = Some(decode_label_under(engine, request, canary));
+        placement.decode_profile = Some(decode_label_under(engine, request, call, canary));
         // A decision that placed no item names no encoder, and allocates
         // nothing for one.
         if !workers.is_empty() {

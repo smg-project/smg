@@ -932,6 +932,12 @@ pub(super) struct Made<'r, 'a> {
     /// Whether the request is a pair's decode decided again: a target's
     /// prefill was sent already, and its decode alone is asked.
     decode_alone: bool,
+    /// The count a pair's first call took for the request's estimated
+    /// uncached tokens, as the pair's guard keeps it
+    /// ([`DecisionGuard::held_blocks`](crate::tracking::DecisionGuard::held_blocks)):
+    /// the pair's decode decided again states it and takes no estimate of
+    /// its own ([`Self::held_blocks`]). `0` for every other request.
+    held_first: u16,
     /// Whether a stage of the document the request's decisions run under
     /// reads a request's size: a plain pick's lease sizes the text by it
     /// ([`RequestMaker::prompt_chars`]). A call says it ([`Made::asked`]).
@@ -1041,6 +1047,7 @@ impl<'r, 'a> Made<'r, 'a> {
             decodes: Cell::new(Sent::NONE),
             encoders: RefCell::new(Answered(Vec::new())),
             decode_alone: false,
+            held_first: 0,
             sized: false,
             side_trees: false,
             named_decode: None,
@@ -1385,18 +1392,18 @@ impl<'r, 'a> Made<'r, 'a> {
     /// ([`Self::matched`]), what the request's estimated uncached tokens
     /// read under `spec`, a document a binding of which matches by them
     /// ([`RequestFacts::uncached_tokens`]): the leading blocks of the
-    /// prompt that a worker of the request's list holds, the call's one
-    /// count ([`Self::held_blocks`]), and the size those blocks were
-    /// counted with. Where no making hashed the prompt yet it is hashed
-    /// here, into the call's one value and as its making hashes it: whole,
-    /// since the estimate itself reads the list under such a document, and
-    /// placed on no ring. The making behind this borrows the value and the
-    /// count kept with it.
+    /// prompt that a worker of the request's list holds, a pair's prefill
+    /// list, the call's one count ([`Self::held_blocks`]), and the size
+    /// those blocks were counted with. Where no making hashed the prompt
+    /// yet it is hashed here, into the call's one value and as its making
+    /// hashes it: whole, since the estimate itself reads the list under
+    /// such a document, and placed on no ring. The making behind this
+    /// borrows the value and the count kept with it.
     ///
-    /// A request over a pair's lists, or over none, is estimated whole
-    /// with no block hashed: no list is asked for it, and the facts stay
-    /// as they are. So do those of a call that states no prompt, whose
-    /// estimate is zero.
+    /// A request over an encode request's three lists, or over none, is
+    /// estimated whole with no block hashed: no list is asked for it, and
+    /// the facts stay as they are. So do those of a call that states no
+    /// prompt, whose estimate is zero.
     ///
     /// Out of line and cold: a request under any other document runs none
     /// of it.
@@ -1404,8 +1411,9 @@ impl<'r, 'a> Made<'r, 'a> {
     #[inline(never)]
     fn estimated(&self, spec: &AppliedSpec, facts: &mut RequestFacts<'_>) {
         let prompt = self.request.prompt;
-        let single = matches!(self.request.lists, WorkerLists::Single(_));
-        if single && (prompt.tokens.is_some() || prompt.text.is_some()) {
+        let lists = &self.request.lists;
+        let listed = matches!(lists, WorkerLists::Single(_) | WorkerLists::Pair(_));
+        if listed && (prompt.tokens.is_some() || prompt.text.is_some()) {
             let hashes = self.hashes_of_call(spec, false);
             facts.block_size = hashes.block_size();
             facts.held_blocks = self.held_blocks(spec, hashes);
@@ -1416,9 +1424,10 @@ impl<'r, 'a> Made<'r, 'a> {
     /// list holds by the model's index of cache events
     /// ([`super::overlap::deepest_held`]): what the estimate of the
     /// request's uncached tokens takes off its prompt's size
-    /// ([`RequestFacts::uncached_tokens`]). None where the index names no
-    /// worker for the request, and for a request over a pair's lists or
-    /// over none: such a request is estimated whole.
+    /// ([`RequestFacts::uncached_tokens`]). A pair's list is its prefill
+    /// list: a prefill computes the prompt. None where the index names no
+    /// worker for the request, and for a request over an encode request's
+    /// three lists or over none: such a request is estimated whole.
     ///
     /// One estimate a call. The first count taken is kept with the call's
     /// value of the prompt's hashes (`hashes`), and every later statement
@@ -1435,6 +1444,12 @@ impl<'r, 'a> Made<'r, 'a> {
     /// with: the first call's size, but where the model's workers taught
     /// its host another between the two.
     ///
+    /// A pair's decode decided again is asked no list either. It states
+    /// the count its pair's guard keeps of the call that placed the pair
+    /// ([`Self::held_first`]), zero where that call took none: the pair's
+    /// own prefill has moved the record since. So the decode's decision
+    /// finds the binding that the pair's first decision found.
+    ///
     /// The lookup is dated here, on the engine's clock: the list's table
     /// stands by that instant, as it does by a decision's.
     ///
@@ -1446,14 +1461,21 @@ impl<'r, 'a> Made<'r, 'a> {
         if let Some(taken) = hashes.held_blocks() {
             return taken;
         }
-        if let Some(kept) = self.held_blocks_of_ticket() {
+        let kept = if self.decode_alone {
+            Some(self.held_first)
+        } else {
+            self.held_blocks_of_ticket()
+        };
+        if let Some(kept) = kept {
             hashes.keep_held_blocks(kept);
             return kept;
         }
-        let members = match &self.request.lists {
-            WorkerLists::Single(lent) => self.engine.members_under(spec, *lent),
-            _ => None,
+        let lent = match &self.request.lists {
+            WorkerLists::Single(lent) => Some(*lent),
+            WorkerLists::Pair(lists) => Some(lists.prefill),
+            WorkerLists::None | WorkerLists::Encode(_) => None,
         };
+        let members = lent.and_then(|lent| self.engine.members_under(spec, lent));
         let held = members.map_or(0, |members| {
             let clock = self.engine.clock();
             let mut facts = matched_of(self.request);
@@ -3823,6 +3845,19 @@ impl Call {
             }),
             left => Ok(left),
         }
+    }
+
+    /// The count the call took for its request's estimated uncached tokens
+    /// ([`Made::held_blocks`]), as the call's value of the prompt's hashes
+    /// keeps it: zero where no statement of the request took one. A pair's
+    /// ask reads it for the pair's lease ([`pair::ask`]). Out of line and
+    /// cold: a call under a document no binding of which matches by the
+    /// estimate runs none of it.
+    #[cold]
+    #[inline(never)]
+    fn held_taken(&self) -> u16 {
+        let taken = self.hashes.get().and_then(PromptHashes::held_blocks);
+        taken.unwrap_or(0)
     }
 
     /// What an ask answers where no target of its decision can be sent to:

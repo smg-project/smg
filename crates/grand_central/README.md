@@ -259,7 +259,7 @@ It still calls the policy spec "the policy document".
 
 - An SMG gateway that presents a certificate of its own to a standalone service.
 
-- A match on a request's estimated uncached tokens (`match.uncached_tokens`) under a standalone service, or on a `pd-pair` or an `epd` binding.
+- A match on a request's estimated uncached tokens (`match.uncached_tokens`) under a standalone service, or on an `epd` binding.
 
 - A match on that estimate beside `override: allowed`.
 

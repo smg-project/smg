@@ -169,7 +169,18 @@ enum Owed {
     /// worker.
     Nothing,
     /// A chosen decode with no booking. Its original pick can still dispatch.
-    Later { lease: LeaseId, decided: Instant },
+    Later {
+        lease: LeaseId,
+        decided: Instant,
+        /// The leading blocks of the request's prompt that a prefill of
+        /// the pair held, as the call that placed the pair counted them
+        /// for the request's estimated uncached tokens
+        /// ([`DecisionGuard::keep_held_blocks`]): the decode call that
+        /// decides this side states them. `0` where no call stated one.
+        /// The variant had the room: a handle is no larger for it.
+        #[cfg(feature = "in-process")]
+        held_blocks: u16,
+    },
     /// A dispatch, or a release in its place: the lease stands as issued
     /// since `decided`, the decision's instant.
     Dispatch {
@@ -197,7 +208,7 @@ impl Owed {
     /// stage dates a dispatch by the two together. Any other state stands.
     fn sent_later(self) -> Self {
         match self {
-            Self::Later { lease, decided } => Self::Dispatch {
+            Self::Later { lease, decided, .. } => Self::Dispatch {
                 lease,
                 side: Side::Decode,
                 decided,
@@ -336,6 +347,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 Owed::Later {
                     lease,
                     decided: now,
+                    #[cfg(feature = "in-process")]
+                    held_blocks: 0,
                 }
             } else {
                 Owed::Dispatch {
@@ -697,6 +710,33 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[must_use]
     pub(crate) fn takes_end(&self) -> bool {
         self.takes_end
+    }
+
+    /// Keeps the count the call that placed a pair took for its request's
+    /// estimated uncached tokens: the leading blocks of the prompt that a
+    /// prefill held then. The pair's decode decided again states that
+    /// count ([`Self::held_blocks`]) by a call of its own, which takes no
+    /// estimate: the request's own first send has moved the record since.
+    /// The count stands with the decode side while that side stands chosen
+    /// ([`Self::decode_chosen`]), and a handle of any other state keeps
+    /// none: no decode of it is decided again.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn keep_held_blocks(&mut self, blocks: u16) {
+        if let Owed::Later { held_blocks, .. } = &mut self.decode {
+            *held_blocks = blocks;
+        }
+    }
+
+    /// The count kept of the call that placed the pair
+    /// ([`Self::keep_held_blocks`]): `0` where that call took no estimate,
+    /// and for a handle whose decode side does not stand chosen.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn held_blocks(&self) -> u16 {
+        match self.decode {
+            Owed::Later { held_blocks, .. } => held_blocks,
+            _ => 0,
+        }
     }
 
     /// The engine of this process the handle decides by. `None` for a
@@ -1667,7 +1707,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             held.say(lease, Side::Decode, released, now);
         };
         let turn = self.decode_turn();
-        let (Ok(()), Owed::Later { lease, decided }) = (turn, self.decode) else {
+        let (Ok(()), Owed::Later { lease, decided, .. }) = (turn, self.decode) else {
             if let DecodeAnswer::Picked(issued) = &answer {
                 if let Some(leased) = issued.lease {
                     give_back(self, leased.lease.id, ReleaseReason::CommitFailed);
