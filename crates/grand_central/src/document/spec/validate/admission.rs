@@ -86,8 +86,8 @@ const KIND_ON_EPD_BY_FRAMES: &str =
 
 /// What this build lacks under a host whose requests are made of frames,
 /// for an admission that a binding of the plan `pd-pair` names: such a
-/// host trues up a single request alone, so a kind's budget would be
-/// charged a pair's body whole and take nothing of what its end tells.
+/// host trues a pair up at its decode's end, and no case of it runs a
+/// kind's budget through that end yet.
 const KIND_ON_A_PAIR_BY_FRAMES: &str =
     "a rate limit's budget of one kind of token, in an admission that a binding of the plan `pd-pair` names, under a host whose requests are made of frames";
 
@@ -137,7 +137,8 @@ pub(super) struct Host {
     /// term ([`AdmissionLoadLimit::UNCACHED_TOKENS`]).
     pub(super) sizes_by_estimate: bool,
     /// Whether the host's requests are made of frames: the limits of such
-    /// a host correct a kind at a single request's end, and at no pair's.
+    /// a host are proved to correct a kind at a single request's end, and
+    /// not yet at a pair's.
     pub(super) asks_by_frames: bool,
 }
 
@@ -188,11 +189,12 @@ pub(super) fn check_admissions(
             let path = format!("{}.rate_limits[{index}].by", at.0);
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
         }
-        // A kind's budget is corrected at each request's end. A host of
-        // frames trues up a single request alone. So there the end of a
+        // A kind's budget is corrected at each request's end. A host's own
+        // process trues up each request. A host of frames trues up no
         // request with an item to encode, which a binding of the plan `epd`
-        // takes, corrects no kind, and neither does a pair's: the first
-        // such word is named. A host's own process trues up each of them.
+        // takes: its end corrects no kind there. It trues a pair up at its
+        // decode's end, and no case of it runs a kind's budget through that
+        // end yet. The first such word is named.
         let kinds = admission
             .rate_limits
             .iter()

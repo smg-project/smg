@@ -355,16 +355,18 @@ pub(in crate::engine) struct InForce {
     /// ([`Admitted::trues_up`](crate::engine::framework::admission::Admitted::trues_up)),
     /// read once, here. Such a document keeps what such a limit charged a
     /// request until its lease's end, in a host's own process and for a
-    /// single request that a controller decides, and a request that one
-    /// charged takes a road of its own for it. A request
+    /// single request or a pair that a controller decides, and a request
+    /// that one charged takes a road of its own for it. A request
     /// that none charged keeps the road of a document that states no
     /// limit of tokens: its binding names no admission, or one whose
     /// limits count no token. A made single request tests the word in its
     /// admission's arm ([`super::signals::decide`]): at a call's first ask
     /// behind the word that a limit stands ([`Self::charges`]), at a later
-    /// ask behind the word that an admission is on. Two more places test
+    /// ask behind the word that an admission is on. Three more places test
     /// it, each once: a pair's first decision under a document that turns
-    /// an admission on, ahead of its judge ([`super::pair::decided`]), and
+    /// an admission on, ahead of its judge, at the entry that leases the
+    /// pair ([`super::pair::decided`]) and at the one that a controller's
+    /// deciding thread asks ([`Loaded::decide_without_lease_beside`]), and
     /// the decode call of a pair behind a lease told apart, where it
     /// issues the side. A request of a document that turns no admission on
     /// tests it nowhere. A lease's word tests it behind the compare that

@@ -898,16 +898,7 @@ impl<'a> PairLists<'a> {
         // request for its wires. A pair that a limit of its admission
         // refuses is answered here, shed, and is decided no further.
         let (facts, first) = (&request.facts, held.is_none());
-        let refused = judge_first(
-            engine,
-            self,
-            facts,
-            WireModes::NONE,
-            first,
-            None,
-            loads,
-            now,
-        );
+        let refused = judge_first(engine, self, facts, WireModes::NONE, first, loads, now);
         if let Some(refused) = refused {
             *room = refused;
             return;
@@ -2397,7 +2388,8 @@ fn issue_decode_apart(
 /// workers' reports in `loads`, as a single's do.
 ///
 /// The decision holds no judge. Its caller judges a first decision ahead
-/// of it, and ahead of the hold where it asks one ([`judge_first`]).
+/// of it, and ahead of the hold where it asks one
+/// ([`Loaded::decide_without_lease_beside`]).
 ///
 /// A request held to wires is its host's to hand lists for. Where a worker
 /// of either list is dialed on a wire the request does not state, the
@@ -2472,44 +2464,41 @@ pub(super) fn unanswered() -> DecideOutcome {
     }
 }
 
-/// Judges a pair's first decision at an entry that is handed no call's
-/// request: the lists' own decision ([`PairLists::decide_over`]) and the
-/// one a deciding thread asks, ahead of [`decide`] and of the hold that
-/// entry asks ([`Loaded::decide_without_lease_beside`]). The pair's decision holds no
-/// judge, and the entry of the engine's own call judges by the byte it
-/// reads for its shadows ([`decided`]). An entry here reads that byte for
-/// the judge alone: one test, which a pair under a document that turns no
-/// admission on pays too. No call says here that it decides again, so
-/// each first decision is judged ([`admitted::pair_unleased`]). The judge
-/// counts for an admission that keeps no booking. A pair whose admission
-/// keeps one under `count-only` is counted against the room that the kept
-/// bookings leave, and its own part ends there: no lease is issued here
-/// whose word would end it. A request whose admission holds requests is
-/// the hold's, at the entries that ask it ([`decided_holding`]). `wires`
-/// are the wires the entry's decision declines a request for, and none
-/// where it declines nobody so.
+/// Judges a pair's first decision at the entry that is handed no call's
+/// request and no asker's word: the lists' own decision
+/// ([`PairLists::decide_over`]), ahead of [`decide`]. The pair's decision
+/// holds no judge, and the entry of the engine's own call judges by the
+/// byte it reads for its shadows ([`decided`]). The entry here reads that
+/// byte for the judge alone: one test, which a pair under a document that
+/// turns no admission on pays too. No call says here that it decides
+/// again, so each first decision is judged ([`admitted::pair_unleased`]).
+/// The judge counts for an admission that keeps no booking. A pair whose
+/// admission keeps one under `count-only` is counted against the room that
+/// the kept bookings leave, and its own part ends there: no lease is
+/// issued here whose word would end it. A request whose admission holds
+/// requests is the hold's, at the entries that ask it
+/// ([`decided_holding`]). `wires` are the wires the entry's decision
+/// declines a request for, and none where it declines nobody so.
 ///
 /// The answer is the shed of a pair that a limit of its admission
 /// refuses ([`admitted::pair_unleased`]): the entry answers it in the
-/// place of its decision. `None` for every other pair. `asker` is what a
-/// controller says of the ask ([`Asker`](super::Asker)), which the limits'
-/// step reads ([`admitted::charge`]): the lists' own decision hands none.
+/// place of its decision. `None` for every other pair.
 ///
-/// An entry here issues its pair no lease. So under a document that
+/// The entry here issues its pair no lease. So under a document that
 /// states a limit of tokens its pair is judged as under any other
 /// admission: the limits charge it, and no end trues that charge up.
+///
+/// The entry that a deciding thread asks states who asks, and asks its
+/// pair's admission by a function of its own, behind the same byte
+/// ([`Loaded::decide_without_lease_beside`]): the judge and the hold's
+/// step, and the word of a charge that its host's filing keeps.
 #[inline(always)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a pair's judge at an entry with no call's request, and a controller's word of the ask"
-)]
 pub(super) fn judge_first(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     facts: &RequestFacts<'_>,
     wires: WireModes,
     first: bool,
-    asker: Option<&super::Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<Decision> {
@@ -2518,7 +2507,7 @@ pub(super) fn judge_first(
         PairBeside::Judges | PairBeside::Holds
     );
     if admits && first {
-        return admitted::pair_unleased(own, facts, lists, wires, asker, loads, now);
+        return admitted::pair_unleased(own, facts, lists, wires, None, loads, now);
     }
     None
 }

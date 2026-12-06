@@ -2295,7 +2295,8 @@ impl Loaded<'_, '_> {
     /// The entry is stated `asker` too, by a host that states what the
     /// admission step reads of the request's asker ([`Asker`]): a
     /// controller, of each ask of a gateway. The step of a made single
-    /// request reads it, and so does a pair's ([`Self::pair_asked`]). It
+    /// request reads it, and so does a pair's
+    /// ([`Self::pair_asked_first`]). It
     /// reads the ticket the ask states, the word a new ticket's number is
     /// minted under, and whether the gateway holds requests. The limits'
     /// step reads the ticket the ask states too, and its gateway: an ask
@@ -2308,10 +2309,18 @@ impl Loaded<'_, '_> {
     ///
     /// A pair's first decision is judged here, ahead of the hold's step
     /// and of the pair's decision, under a document that turns an
-    /// admission on ([`pair::judge_first`]). The judge charges the pair's
-    /// limits, so a pair the hold's step answers is charged as one that
-    /// passes it. A pair that a limit in `enforce` refuses is answered its
-    /// shed, ahead of that step.
+    /// admission on ([`Self::pair_asked_first`]). The judge charges the
+    /// pair's limits, so a pair the hold's step answers is charged as one
+    /// that passes it. A pair that a limit in `enforce` refuses is
+    /// answered its shed, ahead of that step.
+    ///
+    /// Under a document that states a limit of tokens, a pair that a
+    /// stated asker's host decides leaves the word of its charge with the
+    /// calling thread, behind its decision and under no seed
+    /// ([`hold::Unfiled`]). That host files the pair's lease on the same
+    /// thread, and its filing takes the word. A pair of any other document
+    /// leaves none, and pays no test for it: the word and the hold's
+    /// booking are one value behind the decision.
     ///
     /// In line in its callers: [`Self::decide_without_lease`] keeps the
     /// code it had. In the crate's own test program the entry stands out of
@@ -2360,33 +2369,34 @@ impl Loaded<'_, '_> {
                 ) => {
                     let read = own.loads_read(maker);
                     let loads = read.snapshot();
-                    // A first decision is judged here where its document
-                    // turns an admission on, and charged its limits: the
-                    // pair's decision holds no judge. The judge stands
-                    // ahead of the hold, as at the engine's own call
-                    // ([`pair::decided`]). One the decision declines for
-                    // its wires is not judged.
-                    let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-                    let refused =
-                        pair::judge_first(own, &lists, facts, wires, true, asker, loads, now);
-                    // A pair that a limit of its admission refuses is
-                    // answered that shed: it is neither held nor decided.
-                    if let Some(refused) = refused {
-                        return Ok((refused, None));
-                    }
-                    // A pair of a band an admission holds is that
-                    // admission's to answer first, where the host states
-                    // who asks: a ticket or a refusal is the answer.
-                    let booking = match asker {
-                        Some(asker) if own.document.pair_beside == PairBeside::Holds => {
-                            let lent = maker.workers();
-                            match own.pair_asked(&request.facts, lent, asker, loads, now) {
-                                hold::Step::Go => None,
-                                hold::Step::Answer(decision) => return Ok((decision, None)),
-                                hold::Step::Booked(booking) => Some(booking),
-                            }
+                    // A first decision is its admission's to ask first,
+                    // where its document turns one on: the pair's decision
+                    // holds no judge. One byte of the document says so, and
+                    // a pair of any other document pays this one test of
+                    // it. The asks stand out of line
+                    // ([`Self::pair_asked_first`]): the judge, which
+                    // charges the pair its limits, ahead of the hold, as
+                    // at the engine's own call ([`pair::decided`]). A pair
+                    // that either answers is not decided: the shed of a
+                    // limit, or the hold's ticket or refusal, is its
+                    // answer. What the two leave for behind the decision
+                    // comes back as one value: the part that the hold
+                    // booked, and the word of a charge that its host's
+                    // filing keeps.
+                    let admits = matches!(
+                        own.document.pair_beside,
+                        PairBeside::Judges | PairBeside::Holds
+                    );
+                    let unfiled = if admits {
+                        let (facts, wires) = (&request.facts, request.constraints.wire_modes);
+                        let pairs = matches!(maker.workers(), WorkerLists::Pair(_));
+                        let lent = (&lists, pairs);
+                        match own.pair_asked_first(facts, lent, wires, asker, loads, now) {
+                            Ok(unfiled) => unfiled,
+                            Err(answer) => return Ok((answer, None)),
                         }
-                        _ => None,
+                    } else {
+                        None
                     };
                     let sends_to = |target: &_| maker.sends_to(target);
                     let counted = || maker.session_counted_under();
@@ -2411,10 +2421,12 @@ impl Loaded<'_, '_> {
                         counted,
                         room,
                     );
-                    if let Some(booking) = booking {
-                        // Kept under the request's seed: the host moves
-                        // it under the lease it files.
-                        booking.keep_unfiled(own, &mut decision);
+                    if let Some(unfiled) = unfiled {
+                        // The booking is kept under the request's seed,
+                        // and the word of a charge waits with this thread
+                        // under no seed: the host moves the one and takes
+                        // the other under the lease that it files.
+                        unfiled.keep(own, &mut decision);
                     }
                     Ok(decision)
                 }
@@ -2431,38 +2443,93 @@ impl Loaded<'_, '_> {
         })
     }
 
-    /// The admission step of a pair whose host states who asks
-    /// ([`Asker`]), ahead of the pair's decision: [`hold::pair`] over the
-    /// two lists the host lends. It is asked under a document one of
-    /// whose admissions keeps a booking, and answers for a band one of
-    /// them may hold. Every other request goes on, and so does one that
-    /// hands an encode request's three lists: its own entry asks it of
-    /// its admission, and takes the pair's step for it beside the asker's
-    /// word ([`Loaded::decide_encode_without_lease`]).
+    /// What a pair's admission asks ahead of the pair's decision, at the
+    /// entry that issues no lease ([`Self::decide_without_lease_beside`]),
+    /// under a document that turns an admission on: the judge of a first
+    /// decision, then the hold's step. `lent` are the pair's two lists as
+    /// the host lends them, and whether they are a pair's own: a request
+    /// may hand an encode request's three, and is decided over the pair's
+    /// two of them.
     ///
-    /// Out of line and cold: a pair under a document that keeps no
-    /// booking pays one test of the document's byte for it.
+    /// **The judge.** The pair is charged its limits and judged, as at
+    /// each entry that issues no lease ([`admitted::pair_unleased`]): one
+    /// that the decision declines for its `wires` is not judged. Under a
+    /// document that states a limit of tokens, a pair whose host states
+    /// who asks ([`Asker`]) is judged by the step that keeps the word of
+    /// its charge ([`admitted::pair_unleased_keeping`]). That host, a
+    /// controller, files the pair's lease behind this entry, and the end
+    /// of the pair's decode trues the limits up by the word. A request
+    /// that hands an encode request's three lists keeps no word: no end
+    /// trues such a request up.
+    ///
+    /// **The hold.** The admission step of a pair whose host states who
+    /// asks: [`hold::pair`] over the two lists, under a document one of
+    /// whose admissions keeps a booking. It answers for a band one of them
+    /// may hold. Every other request goes on, and so does one that hands
+    /// an encode request's three lists: its own entry asks it of its
+    /// admission, and takes the pair's step for it beside the asker's word
+    /// ([`Loaded::decide_encode_without_lease`]).
+    ///
+    /// The answer is what the two leave for behind the pair's decision
+    /// ([`hold::Unfiled`]): the part that the hold booked, and the word of
+    /// a charge. None for a pair that booked no part and that no limit of
+    /// tokens charged.
+    ///
+    /// # Errors
+    ///
+    /// The answer that stands in the place of the pair's decision: the
+    /// shed of a pair that a limit in `enforce` refuses, which is neither
+    /// held nor decided, and the hold's ticket or refusal. A pair that the
+    /// hold answers was charged as one that passes it.
+    ///
+    /// Out of line and cold: a pair under a document that turns no
+    /// admission on pays one test of the document's byte for it.
     #[cold]
     #[inline(never)]
-    fn pair_asked<'m>(
+    #[expect(
+        clippy::result_large_err,
+        reason = "matched where it is returned: the answer is the pair's decision, and a boxed one would allocate at each pair that is answered here"
+    )]
+    fn pair_asked_first<'m>(
         self,
         facts: &super::view::RequestFacts<'_>,
-        lent: WorkerLists<'m>,
-        asker: &Asker,
+        (lists, pairs): (&pair::PairLists<'m>, bool),
+        wires: WireModes,
+        asker: Option<&Asker>,
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
-    ) -> hold::Step<'m> {
-        let WorkerLists::Pair(lists) = lent else {
-            return hold::Step::Go;
+    ) -> Result<Option<hold::Unfiled<'m>>, super::decision::Decision> {
+        let keeps = pairs && self.document.settles;
+        let word = match asker.filter(|_| keeps) {
+            Some(asker) => Some(admitted::pair_unleased_keeping(
+                self, facts, lists, wires, asker, loads, now,
+            )?),
+            None => {
+                let refused = admitted::pair_unleased(self, facts, lists, wires, asker, loads, now);
+                if let Some(refused) = refused {
+                    return Err(refused);
+                }
+                None
+            }
         };
-        if !self.document.holds_band(facts.priority) {
-            return hold::Step::Go;
-        }
-        let sides = [
-            self.members_of(lists.prefill),
-            self.members_of(lists.decode),
-        ];
-        hold::pair(self, facts, sides, None, Some(asker), loads, now)
+        // A pair of a band that an admission holds is that admission's to
+        // answer next: a ticket or a refusal is the answer.
+        let holds = pairs && self.document.pair_beside == PairBeside::Holds;
+        let booking = match asker.filter(|_| holds && self.document.holds_band(facts.priority)) {
+            Some(asker) => {
+                let sides = [
+                    self.members_of(lists.prefill),
+                    self.members_of(lists.decode),
+                ];
+                match hold::pair(self, facts, sides, None, Some(asker), loads, now) {
+                    hold::Step::Go => None,
+                    hold::Step::Answer(decision) => return Err(decision),
+                    hold::Step::Booked(booking) => Some(booking),
+                }
+            }
+            None => None,
+        };
+        Ok(hold::Unfiled::of(booking, word))
     }
 
     /// A pair's decode decided again behind the prefill of `held`, the

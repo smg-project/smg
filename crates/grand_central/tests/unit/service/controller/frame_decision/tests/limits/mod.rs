@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::{
     document::spec::SpecError,
-    engine::decision::LimitAmount,
+    engine::{decision::LimitAmount, in_process::take_unfiled},
     service::controller::{
         decision_slots::tests::encode::{frame_of, member_of, ENCODED, PUSHING},
         Controller,
@@ -158,7 +158,11 @@ fn a_frame_is_charged_at_its_controller_by_the_size_it_states() {
     let now = Instant::now();
     let decided = |id: u8, size: u32, attempt: u32| {
         let frame = sized(frame_for(MODEL, id, u64::from(id)), size, attempt);
-        served(&store, &objects, frame, GATEWAY, (now, now), None)
+        let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
+        // The case files no lease. It takes the word that a charged
+        // frame's decision left with this thread, as a filing does.
+        let _unfiled = take_unfiled();
+        decision
     };
     let page = series_of(&store);
     assert!(page.contains("# TYPE smg_policy_admission_rate_limit_requests_total counter\n"));
@@ -229,7 +233,11 @@ fn a_frame_over_a_limit_in_enforce_is_refused_at_its_controller() {
     let now = Instant::now();
     let decided = |id: u8, size: u32| {
         let frame = sized(frame_for(MODEL, id, u64::from(id)), size, 0);
-        served(&store, &objects, frame, GATEWAY, (now, now), None)
+        let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
+        // The case files no lease. It takes the word that a charged
+        // frame's decision left with this thread, as a filing does.
+        let _unfiled = take_unfiled();
+        decision
     };
     // Eleven tokens never fit the ten: no retry helps.
     let over = decided(1, 11);

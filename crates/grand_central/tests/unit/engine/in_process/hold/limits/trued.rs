@@ -520,3 +520,149 @@ fn a_controllers_single_request_leaves_its_word_with_its_thread() {
     assert!(refused.pick().is_none(), "{refused:?}");
     assert!(!take_unfiled().any(), "a refusal leaves no word");
 }
+
+/// A pair that a controller asks for keeps no word of its charge under a
+/// key, where its booking stands. The word waits with the thread that
+/// decided the pair, and is taken there once. No other pair at that entry
+/// leaves a word, since no filing would take it: one that hands an encode
+/// request's three lists, one of a host's own call, which states no asker,
+/// and one that the limits refuse.
+#[test]
+fn a_controllers_pair_leaves_its_word_with_its_thread() {
+    use crate::engine::in_process::{hold::take_unfiled, EncodeLists};
+
+    let load_limits = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&sixty(presets, load_limits, 8));
+    let sides = Sides::two();
+    let encoders = PublishedList::new(pool(1));
+    // A pair of the held band under the seed `seed`, over the pair's two
+    // lists or over an encode request's `three`. A controller asks for it
+    // where `body_tokens` states its size, and a host's own call hands it
+    // where it states none.
+    let decided = |seed: u64, three: bool, body_tokens: Option<u32>| {
+        let asker = body_tokens.map(|body_tokens| Asker {
+            ticket: None,
+            wait_left: None,
+            minted_under: 3 << LeaseId::MINTED_UNDER,
+            holds: true,
+            gateway: GatewayId(7),
+            body_tokens,
+        });
+        let pair = PairLists {
+            prefill: sides.published[0].lent(),
+            decode: sides.published[1].lent(),
+            classes: &sides.classes,
+            admission: &Open,
+            prefill_places: None,
+            decode_places: None,
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        let members = if three {
+            WorkerLists::Encode(EncodeLists {
+                pair,
+                encoders: encoders.lent(),
+                encoders_places: None,
+                encoders_stalled: &[],
+                encoders_held: &[],
+                facts: &[],
+                prefill_classes: &[],
+            })
+        } else {
+            WorkerLists::Pair(pair)
+        };
+        let mut request = stated();
+        request.facts.priority = -100;
+        request.facts.phase = Phase::Prefill;
+        request.facts.seed = seed;
+        let asks = Asks {
+            members,
+            ..Asks::of(request, None)
+        };
+        let document = engine.in_force();
+        let front = engine.under(&document);
+        let decided =
+            front.decide_without_lease_beside(&asks, asker.as_ref(), Instant::now(), None);
+        decided.expect("a decision").0
+    };
+    let picked = decided(7, false, Some(20));
+    assert!(picked.pick().is_some(), "{picked:?}");
+    assert_eq!(kept(engine), (1, 0), "the part under its seed, and no word");
+    spent(engine, 20.0);
+    assert!(take_unfiled().any(), "the word waits with this thread");
+    assert!(!take_unfiled().any(), "and is taken once");
+
+    // Three lists are charged as under any other document, and keep no
+    // word: no end trues such a request up.
+    let three = decided(8, true, Some(20));
+    assert!(three.pick().is_some(), "{three:?}");
+    spent(engine, 40.0);
+    assert!(!take_unfiled().any(), "three lists leave no word");
+
+    // A host's own call states no asker: it files no lease behind this
+    // entry.
+    let own = decided(9, false, None);
+    assert!(own.pick().is_some(), "{own:?}");
+    assert!(!take_unfiled().any(), "a host's own pair leaves no word");
+
+    // Thirty more are over the sixty: the refusal leaves no word.
+    let refused = decided(10, false, Some(30));
+    assert!(refused.pick().is_none(), "{refused:?}");
+    assert!(!take_unfiled().any(), "a refusal leaves no word");
+}
+
+/// A deciding thread files its pick, or takes the word where it counts a
+/// fault, ahead of its next decision. A thread that did neither may leave
+/// no second word: a debug build fails that put, and the engine answers
+/// the decision as one that faulted. The first request's word still waits,
+/// and no second one stands over it.
+#[test]
+#[cfg(debug_assertions)]
+fn a_second_word_left_with_a_thread_that_took_none_faults_its_decision() {
+    use crate::engine::in_process::hold::take_unfiled;
+
+    // Two workers of two sends each: the load limit's ceiling is four.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = hosted(&sixty(stock("round_robin"), load_limits, 8));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    // A request of the held band that states twenty tokens, as a
+    // controller asks for it under the seed `seed`.
+    let asked = |seed: u64| {
+        let asker = Asker {
+            ticket: None,
+            wait_left: None,
+            minted_under: 3 << LeaseId::MINTED_UNDER,
+            holds: true,
+            gateway: GatewayId(7),
+            body_tokens: 20,
+        };
+        let mut request = stated();
+        request.facts.priority = -100;
+        request.facts.seed = seed;
+        let asks = Asks {
+            members: WorkerLists::Single(members.lent()),
+            ..Asks::of(request, None)
+        };
+        let document = engine.in_force();
+        let front = engine.under(&document);
+        let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
+        decided.map(|(decision, _)| decision)
+    };
+    let first = asked(7).expect("a decision");
+    assert!(first.pick().is_some(), "{first:?}");
+    // No filing took the first word, and no fault's count.
+    let second = asked(8);
+    assert!(
+        second.is_err(),
+        "the put of a second word fails: {second:?}"
+    );
+    assert!(take_unfiled().any(), "the first request's word still waits");
+    assert!(!take_unfiled().any(), "and no second one stood over it");
+}

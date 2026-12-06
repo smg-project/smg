@@ -1,9 +1,9 @@
 # A rate limit in a policy spec: a design
 
 **Status: pieces 1 to 11 and 13 of the [build order](#build-order) are built, pieces 12 and 14 in part, and piece 15 is not.
-Built: a limit counts and refuses; it trues up in a host's own process, and a single request under a controller.
+Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
 A host's own process keeps a budget for each kind of token, and charges a single request's cached part by estimate; the wire carries a refusal's amount.
-Proposed and not built: a controller's true-up and three budgets for a pair and an `epd` binding, and a pair's, an encode request's or a controller's estimate.**
+Proposed and not built: a controller's three budgets for a pair, its true-up and three budgets for an `epd` binding, and a pair's, an encode request's or a controller's estimate.**
 
 A named admission of [the admission step](admission.md) states its `rate_limits`, and this page proposes what a limit there does.
 The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together.
@@ -74,7 +74,7 @@ No flag is new.
 | What it guards | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
 | Whose number | The pool's: one worker's capacity times its workers, against what they report. | The operator's. No report moves it. |
 | A request over it | Waits for its turn, where its band may wait. | Is refused, with the time to try again. |
-| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. A good end that states its counts can give a limit of tokens some back: under a controller, a single request's alone. |
+| What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. A good end that states its counts can give a limit of tokens some back. |
 | Counted over | One model's pool. | Every model that the admission's bindings take. |
 
 **One count of requests serves both.**
@@ -170,7 +170,7 @@ The validator refuses these, each by its path:
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant, as `match.tenant` is refused there today. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
-| `admissions.NAME.rate_limits[N]`, at its first kind's word | A kind's budget in an admission that is on and that a `pd-pair` binding names, under a controller: it trues no pair up yet. |
+| `admissions.NAME.rate_limits[N]`, at its first kind's word | A kind's budget in an admission that is on and that a `pd-pair` binding names, under a controller: it keeps no kind's budget for a pair yet. |
 | `admissions.NAME.rate_limits[N]`, at its first kind's word | A kind's budget in an admission that is on and that an `epd` binding names, under a controller: it trues up no request with an item to encode yet. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `bands`, `mode`, `priority` | A hold's word with no load limit: the first three where written, `bands` where it lists an entry, the last two where not at their default. |
@@ -310,7 +310,7 @@ Its answers may hold 400,000 tokens.
   The host states the request's counts on that end, and the true-up hears them there.
 
 - **Under a controller the end is a frame.**
-  A single request's `Completed` frame states its counts, and the controller trues its limits up by them.
+  A `Completed` frame states the request's counts, and the controller trues its limits up by them.
   It finds the request's charge under the lease that it filed for it.
   Two requests of one seed keep a charge each there.
 
@@ -349,8 +349,8 @@ Its answers may hold 400,000 tokens.
   A good end that states its output and no prompt takes the output, and the prompt's charge stands.
   A request with an item to encode settles at its pair's decode's end too.
 
-- **Under a controller a single request alone settles.**
-  A pair that a controller decides is charged and not trued up yet.
+- **A controller settles the same ends.**
+  A pair that it decides settles at its decode's `Completed` frame, and a request with an item to encode stays charged.
 
 - **Which ends keep the charge.**
   An end that failed keeps it, and so does a request that is given up: what a failed attempt put out is never counted.
@@ -524,7 +524,7 @@ Each budget is the limit's whole amount: the controller's count reads no `share`
 Its validator still refuses `enforce` where an amount times `share` is under 1, a limit that it could count whole.
 Each gateway under it would refuse that spec, and keep the one before it.
 
-**A single request's good end trues the controller's count up**, by the counts that its `Completed` frame states.
+**A good end trues the controller's count up**, by the counts that its `Completed` frame states: a single request's end, and a pair's decode's.
 [The counter](#the-counter) names the ends that settle there and those that keep the charge.
 
 **A gateway's own engine** counts what the gateway decides alone, by `share`: a request with no answer in time, and every road that is not asked yet.
@@ -831,6 +831,14 @@ The table stays for the decisions that cite it, and the rows under it are the de
 - **Under a controller a charged single request pays 630 instructions for its true-up**: 272 at its ask, 52 at the filing and 306 at its good end.
   Those are sums by function at 64 members, and the good end reads the clock once beside.
 
+- **A pair's true-up costs a single request nothing**, charged or not: it reads 5 fewer at its ask and 2 more at each word of its lease.
+  A charged one's good end reads level, by the same sums.
+
+- **A pair pays nothing for it either**, with no limit of tokens: its word reads 4 fewer or level, and its deciding path 2 fewer or level.
+  A decode call's cell, which tells three words, reads 11 fewer.
+
+- **No cell runs a pair under a limit of tokens**: a charged pair's price is not counted.
+
 - **Under a limit of tokens** the new cells show a charge with its end, at one thread and at many.
 
 The cells with no limit of tokens, by the placing call, in instructions a request, head against parent:
@@ -1001,9 +1009,9 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 
 9. **The true-up.**
    A good end that states its counts settles each limit of tokens that charged its request.
-   Built: in a host's own process, and under a controller for a single request.
+   Built: in a host's own process and under a controller.
    The gateway's routes state those counts with piece 4.
-   Not built: a controller's true-up of a pair.
+   No case of the gateway trues a pair up under a controller yet.
 
 10. **The end's third count.**
     Built: the crate's field and its two calls, and the wire's field, which a controller's stages hear.
@@ -1014,7 +1022,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
     Built: the three words, the counter's slot, the charge and its correction, the answer's amount, the label `amount` and the series of tokens.
 
     Piece 14 gives a single request's decision its estimate: any other charges the whole body as uncached.
-    A controller's validator refuses a kind's budget of an admission that is on and that a `pd-pair` binding names, until a controller trues a pair up.
+    A controller's validator refuses a kind's budget of an admission that is on and that a `pd-pair` binding names, until piece 12 builds the three for a pair.
     A controller's validator refuses a kind's budget of an admission that is on and that an `epd` binding names, until a controller trues such a request up.
 
 12. **Three budgets under a controller**, on piece 8.
